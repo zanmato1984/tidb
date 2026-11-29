@@ -500,6 +500,22 @@ func testStrToFloat(t *testing.T, str string, expect float64, truncateAsErr bool
 }
 
 func TestStrToNum(t *testing.T) {
+	t.Run("retained integer truncation warning", func(t *testing.T) {
+		warnings := &warnStore{}
+		ctx := NewContext(FlagTruncateAsWarning, time.UTC, warnings)
+		buf := []byte("1x0")
+		d := NewBytesDatum(buf)
+		val, err := StrToInt(ctx, d.GetString(), true)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), val)
+
+		// A statement can read its warnings after the next row has reused the input.
+		copy(buf, "111")
+		got := warnings.GetWarnings()
+		require.Len(t, got, 1)
+		require.EqualError(t, got[0], ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", "1x0").Error())
+	})
+
 	testStrToInt(t, "0", 0, true, nil)
 	testStrToInt(t, "-1", -1, true, nil)
 	testStrToInt(t, "100", 100, true, nil)

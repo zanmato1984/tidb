@@ -410,7 +410,8 @@ func getValidIntPrefix(ctx Context, str string, isFuncCast bool) (string, error)
 		valid = "0"
 	}
 	if validLen == 0 || validLen != len(str) {
-		return valid, errors.Trace(ctx.HandleTruncate(ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", str)))
+		// The diagnostic may be formatted after the input chunk has been reused.
+		return valid, errors.Trace(ctx.HandleTruncate(ErrTruncatedWrongVal.GenWithStackByArgs("INTEGER", strings.Clone(str))))
 	}
 	return valid, nil
 }
