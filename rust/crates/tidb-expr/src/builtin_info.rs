@@ -282,7 +282,10 @@ impl FunctionClass for TidbDecodeSqlDigestsFunctionClass {
             EvalType::String,
             &arg_tps[..args_len],
         )
-        .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::tidb_decode_sql_digests)))
+        .map(|mut bf| {
+            bf.sig = crate::builtin::SigFields::DigestLookup;
+            bf.evaluated_by(crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::tidb_decode_sql_digests))
+        })
     }
 }
 

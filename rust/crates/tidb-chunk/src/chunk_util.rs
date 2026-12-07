@@ -659,9 +659,11 @@ impl DiskFileReaderWriter {
         cipher: Option<encrypt::CtrCipher>,
     ) -> io::Result<()> {
         let (file, path) = storage.create_file(file_name)?;
+        // Own the path before the fallible clone so Drop also unlinks a
+        // file whose second handle could not be opened.
+        self.path = Some(path);
         let write_handle = file.try_clone()?;
         self.file = Some(file);
-        self.path = Some(path);
         self.writer = Some(match cipher {
             None => DiskWriter::Plaintext(checksum::Writer::new(write_handle)),
             Some(cipher) => {
@@ -786,6 +788,30 @@ impl DiskFileReaderWriter {
         }
     }
 
+    /// Combined framing buffer capacity for one native writer.
+    pub const fn scratch_bytes(encryption: SpillEncryptionMethod) -> usize {
+        checksum::CHECKSUM_BLOCK_SIZE + match encryption {
+            SpillEncryptionMethod::Plaintext => 0,
+            SpillEncryptionMethod::Aes128Ctr => encrypt::DEFAULT_ENCRYPT_BLOCK_SIZE as usize,
+        }
+    }
+
+    /// Flushes both framing layers, releases the writer buffers and closes
+    /// the handles. Each sealed reader opens its own short-lived handle.
+    /// The pathname is still owned and removed by the returned file.
+    pub fn seal(mut self) -> io::Result<SealedDiskFile> {
+        let writer = self.writer.take().ok_or_else(|| io::Error::other("spill file is not open"))?;
+        let cipher = match &writer {
+            DiskWriter::Aes128Ctr { cipher, .. } => Some(cipher.clone()),
+            _ => None,
+        };
+        writer.close()?;
+        Ok(SealedDiskFile {
+            path: self.path.take().expect("opened spill has a path"),
+            cipher,
+        })
+    }
+
     /// Closes the file and REMOVES it, as Go's `DataInDiskByChunks.Close`
     /// does. Any flush error is dropped for the same reason Go's
     /// `terror.Call` drops it: the data is being discarded anyway.
@@ -793,6 +819,17 @@ impl DiskFileReaderWriter {
         if let Some(writer) = self.writer.take() {
             let _ = writer.close();
         }
+        self.remove_file();
+    }
+
+    /// Abandons an unsealed file and its buffered tail. Unlike close, no
+    /// checksum or cipher bytes need publication before unlinking.
+    pub fn discard(&mut self) {
+        drop(self.writer.take());
+        self.remove_file();
+    }
+
+    fn remove_file(&mut self) {
         self.file = None;
         if let Some(path) = self.path.take() {
             let _ = std::fs::remove_file(path);
@@ -806,9 +843,200 @@ impl Drop for DiskFileReaderWriter {
     }
 }
 
+/// The native sealed spill file and its optional decryption key.
+pub struct SealedDiskFile {
+    path: PathBuf,
+    cipher: Option<encrypt::CtrCipher>,
+}
+
+impl SealedDiskFile {
+    /// Framing buffer capacity live during a sealed read. The checksum
+    /// reader requests aligned physical frames and stops at the final one.
+    pub fn read_scratch_bytes(&self) -> usize {
+        let frame = checksum::CHECKSUM_BLOCK_SIZE;
+        frame + self.cipher.as_ref().map_or(0, |cipher| {
+            cipher.aligned_file_read_scratch_bytes(frame)
+        })
+    }
+
+    /// Open a positional reader for this sealed file.
+    pub fn open_reader(&self) -> io::Result<SealedDiskReader<'_>> {
+        Ok(SealedDiskReader {
+            file: File::open(&self.path)?,
+            cipher: self.cipher.as_ref(),
+        })
+    }
+}
+
+impl Drop for SealedDiskFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A short-lived reader for the native checksum/encryption stream.
+pub struct SealedDiskReader<'a> {
+    file: File,
+    cipher: Option<&'a encrypt::CtrCipher>,
+}
+
+impl SealedDiskReader<'_> {
+    /// Fill a logical byte range after decrypting and verifying native framing.
+    pub fn read_full_at(&self, destination: &mut [u8], offset: i64) -> io::Result<usize> {
+        match self.cipher {
+            None => crate::chunk_in_disk::read_full_at(
+                &checksum::Reader::new(&self.file),
+                destination,
+                offset,
+            ),
+            Some(cipher) => crate::chunk_in_disk::read_full_at(
+                &checksum::Reader::new(encrypt::FileReader::new(&self.file, cipher)),
+                destination,
+                offset,
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod disk_writer_failure_tests {
     use super::*;
+
+    #[test]
+    fn native_spill_discard_leaves_buffered_tail_unwritten() {
+        for encryption in [SpillEncryptionMethod::Plaintext, SpillEncryptionMethod::Aes128Ctr] {
+            let storage = crate::test_temp_storage::isolated_storage("unsealed-discard", encryption);
+            let payload = b"buffered native spill";
+
+            let mut abandoned = DiskFileReaderWriter::default();
+            abandoned.init_with_file_name(&storage, "abandoned").unwrap();
+            abandoned.write(payload).unwrap();
+            let path = abandoned.path().unwrap().clone();
+            let observer = File::open(&path).unwrap();
+            assert_eq!(observer.metadata().unwrap().len(), 0);
+            abandoned.discard();
+            drop(abandoned);
+            assert!(!path.exists());
+            assert_eq!(observer.metadata().unwrap().len(), 0);
+
+            let mut legacy = DiskFileReaderWriter::default();
+            legacy.init_with_file_name(&storage, "legacy").unwrap();
+            legacy.write(payload).unwrap();
+            let path = legacy.path().unwrap().clone();
+            let observer = File::open(&path).unwrap();
+            assert_eq!(observer.metadata().unwrap().len(), 0);
+            legacy.close();
+            assert!(!path.exists());
+            assert!(observer.metadata().unwrap().len() > 0);
+
+            let mut finished = DiskFileReaderWriter::default();
+            finished.init_with_file_name(&storage, "sealed").unwrap();
+            finished.write(payload).unwrap();
+            let path = finished.path().unwrap().clone();
+            let observer = File::open(&path).unwrap();
+            assert_eq!(observer.metadata().unwrap().len(), 0);
+            let finished = finished.seal().unwrap();
+            assert!(observer.metadata().unwrap().len() > 0);
+            let mut out = [0; 21];
+            assert_eq!(finished.open_reader().unwrap().read_full_at(&mut out, 0).unwrap(), payload.len());
+            assert_eq!(&out, payload);
+            drop(finished);
+            assert!(!path.exists());
+            std::fs::remove_dir(storage.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_spill_reads_encrypted_frames_with_the_actual_scratch() {
+        let frame = checksum::CHECKSUM_BLOCK_SIZE;
+        let payload_per_frame = frame - size_of::<u32>();
+        let size = 2 * payload_per_frame + 23;
+        let payload: Vec<_> = (0..size).map(|index| (index % 251) as u8).collect();
+
+        for block in [encrypt::DEFAULT_ENCRYPT_BLOCK_SIZE, 512, 2048] {
+            let storage = crate::test_temp_storage::isolated_storage(
+                "aligned-sealed-read",
+                SpillEncryptionMethod::Aes128Ctr,
+            );
+            let cipher = encrypt::CtrCipher::new_with_block_size(block).unwrap();
+            let mut file = DiskFileReaderWriter::default();
+            file.init_with_file_name_and_cipher(&storage, "sealed", cipher).unwrap();
+            file.write(&payload).unwrap();
+            let sealed = file.seal().unwrap();
+            let expected_scratch = if block == encrypt::DEFAULT_ENCRYPT_BLOCK_SIZE {
+                frame
+            } else {
+                frame + block as usize
+            };
+            assert_eq!(sealed.read_scratch_bytes(), expected_scratch);
+            let reader = sealed.open_reader().unwrap();
+            let mut all = vec![0; size];
+            assert_eq!(reader.read_full_at(&mut all, 0).unwrap(), size);
+            assert_eq!(all, payload);
+            let mut across = [0; 20];
+            let start = payload_per_frame - 3;
+            assert_eq!(reader.read_full_at(&mut across, start as i64).unwrap(), across.len());
+            assert_eq!(&across, &payload[start..start + across.len()]);
+
+            let mut tail = [0; 24];
+            let start = size - 6;
+            let error = reader.read_full_at(&mut tail, start as i64).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(&tail[..6], &payload[start..]);
+            assert_eq!(&tail[6..], &[0; 18]);
+            for end in [size, size + 1] {
+                let mut eof = [0; 1];
+                let error = reader.read_full_at(&mut eof, end as i64).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                assert_eq!(eof, [0]);
+            }
+
+            let mut raw = std::fs::read(&sealed.path).unwrap();
+            *raw.last_mut().unwrap() ^= 1;
+            std::fs::write(&sealed.path, raw).unwrap();
+            let error = reader.read_full_at(&mut tail[..6], start as i64).unwrap_err();
+            assert_eq!(error.to_string(), "error checksum");
+            drop(reader);
+            drop(sealed);
+            std::fs::remove_dir(storage.path()).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_spill_file_reader_keeps_unaligned_reads_and_os_errors() {
+        let storage = crate::test_temp_storage::isolated_storage(
+            "aligned-file-read",
+            SpillEncryptionMethod::Aes128Ctr,
+        );
+        let cipher = encrypt::CtrCipher::new().unwrap();
+        let block = encrypt::DEFAULT_ENCRYPT_BLOCK_SIZE as usize;
+        let payload: Vec<_> = (0..2 * block + 5).map(|index| (index % 251) as u8).collect();
+        let (file, path) = storage.create_file("payload").unwrap();
+        let mut writer = encrypt::Writer::new(file, &cipher);
+        writer.write_all(&payload).unwrap();
+        writer.close().unwrap();
+
+        let file = File::open(&path).unwrap();
+        let reader = encrypt::FileReader::new(&file, &cipher);
+        let mut output = vec![0; block];
+        let result = reader.read_at(&mut output, 3);
+        assert!(result.error.is_none());
+        assert_eq!(result.n, output.len());
+        assert_eq!(output, payload[3..block + 3]);
+        let result = reader.read_at(&mut output, (2 * block) as i64);
+        assert!(matches!(result.error, Some(tidb_layered_io::ReadAtError::Eof)));
+        assert_eq!(result.n, 5);
+        assert_eq!(output[..5], payload[2 * block..]);
+
+        let write_only = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let result = encrypt::FileReader::new(&write_only, &cipher).read_at(&mut output, 0);
+        assert_eq!(result.n, 0);
+        assert!(matches!(result.error, Some(tidb_layered_io::ReadAtError::Io(_))));
+        drop(write_only);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(storage.path()).unwrap();
+    }
 
     struct PartialThenError {
         first_write: bool,
