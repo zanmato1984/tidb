@@ -562,6 +562,7 @@ pub trait OpenClusterTransaction: Send {
         _presume_not_exists: BTreeSet<Vec<u8>>,
         _duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
         _wait: tidb_txnkv::transaction::LockWaitTime,
+        _cancellation: Option<&tidb_txnkv::rpc::UnaryCancellation>,
     ) -> Result<LockKeysOutcome, String> {
         self.lock_staged_keys(keys)
     }
@@ -625,6 +626,7 @@ pub fn stage_pessimistic_statement<T>(
                 presume_not_exists,
                 duplicate_hints,
                 tidb_txnkv::transaction::LockWaitTime::Timeout(lock_wait_timeout),
+                None,
             )
         },
         build,
@@ -1131,7 +1133,7 @@ impl ClusterSnapshot for DeferredSnapshot {
             return Ok(());
         };
         let outcome = transaction
-            .lock_staged_keys_with_assertions(keys, BTreeSet::new(), BTreeMap::new(), wait)
+            .lock_staged_keys_with_assertions(keys, BTreeSet::new(), BTreeMap::new(), wait, None)
             .map_err(StorageError::Backend)?;
         match outcome {
             LockKeysOutcome::Locked { .. } => Ok(()),
@@ -1770,6 +1772,7 @@ where
         presume_not_exists: BTreeSet<Vec<u8>>,
         duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
         wait: tidb_txnkv::transaction::LockWaitTime,
+        cancellation: Option<&tidb_txnkv::rpc::UnaryCancellation>,
     ) -> Result<LockKeysOutcome, String> {
         SessionTransaction::lock_keys_with_assertions(
             self,
@@ -1778,6 +1781,7 @@ where
             duplicate_hints,
             false,
             wait,
+            cancellation,
         )
         .map_err(|error| error.to_string())
     }
