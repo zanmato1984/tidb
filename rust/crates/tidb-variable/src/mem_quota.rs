@@ -222,17 +222,43 @@ struct SessionMemoryConfig {
     oom_action: OomAction,
 }
 
+/// An original statement tracker and the lock shared with its native detach.
+pub struct TiForthStatementAccount {
+    tracker: Arc<Tracker>,
+    gate: Mutex<()>,
+}
+
+impl TiForthStatementAccount {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Serialize a native retained charge or release with statement retirement.
+    pub fn with_tracker<R>(&self, f: impl FnOnce(&Arc<Tracker>) -> R) -> R {
+        let _guard = self.lock();
+        f(&self.tracker)
+    }
+}
+
 pub struct StatementLifetime {
     stmt: Arc<Tracker>,
     pub disk_stmt: Arc<Tracker>,
     finished: AtomicBool,
+    retained: OnceLock<Arc<TiForthStatementAccount>>,
 }
 
 impl StatementLifetime {
+    /// Whether the originating statement has entered its native teardown.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(SeqCst)
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, SeqCst) {
             return;
         }
+        // A late release walks the same native tracker parent links as detach.
+        // Unselected statements never create this account or acquire a lock.
+        let _retained = self.retained.get().map(|a| a.lock());
         self.stmt.detach_mem_arbitrator(false);
         self.stmt.detach();
         self.disk_stmt.detach();
@@ -412,9 +438,10 @@ impl SessionMemory {
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.disk_session);
 
+        let mut registered_with_arbitrator = false;
         if let (Some(arbitrator), Some(wait_averse)) = (config.arbitrator.as_ref(), wait_averse) {
             if arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable {
-                let _ = stmt.init_mem_arbitrator(
+                registered_with_arbitrator = stmt.init_mem_arbitrator(
                     Arc::clone(arbitrator),
                     Arc::clone(&self.session.killer),
                     tidb_memory::ArbitrationPriority::Medium,
@@ -430,11 +457,14 @@ impl SessionMemory {
                 stmt,
                 disk_stmt,
                 finished: AtomicBool::new(false),
+                retained: OnceLock::new(),
             }),
             session: Arc::clone(&self.session),
             disk_session: Arc::clone(&self.disk_session),
             spill_storage: config.spill_storage,
             tmp_storage_on_oom: config.tmp_storage_on_oom,
+            private_budget: !registered_with_arbitrator,
+            logs_quota_excess: config.oom_action == OomAction::Log,
             killer,
             coprocessor_scope: None,
         }
@@ -468,6 +498,8 @@ impl SessionMemory {
 /// [`tidb_kv::StmtContext`]'s single constructor.
 #[derive(Clone)]
 pub struct StatementMemory {
+    private_budget: bool,
+    logs_quota_excess: bool,
     /// Shared final-clone cleanup for this statement's tracker children.
     /// Operators clone `StatementMemory`; only the last handle may detach.
     pub lifetime: Arc<StatementLifetime>,
@@ -543,6 +575,31 @@ impl Default for StatementMemory {
 }
 
 impl StatementMemory {
+    /// Capture this specific statement. A block holds the account, not a
+    /// StatementMemory clone: its lifetime cannot delay native query teardown.
+    pub fn tiforth_account(&self) -> Arc<TiForthStatementAccount> {
+        Arc::clone(self.lifetime.retained.get_or_init(|| Arc::new(TiForthStatementAccount {
+            tracker: Arc::clone(self.stmt_tracker()),
+            gate: Mutex::new(()),
+        })))
+    }
+
+    /// Selection and projection adopt the statement's native LOG or CANCEL policy.
+    /// Their reader and host parents retain any native spill actions.
+    pub fn allows_tiforth_page_budget(&self) -> bool {
+        self.private_budget
+    }
+
+    /// A compacted warning page needs a private, non-cancelling SQL budget.
+    pub fn allows_tiforth_warning_batches(&self) -> bool {
+        self.private_budget && self.logs_quota_excess
+    }
+
+    /// The private serial COUNT controller leaves spill and arbitration to the host.
+    pub fn allows_tiforth_serial_budget(&self) -> bool {
+        self.allows_tiforth_page_budget() && !self.tmp_storage_on_oom
+    }
+
     /// Go `ParallelNestedLoopApplyExec.Next`'s deferred worker context,
     /// independent of the statement's SQL killer.
     /// It becomes active at Open; a serial fallback keeps inheriting its parent.
@@ -788,7 +845,7 @@ impl StatementMemory {
     /// materialization must not be reused as a new statement's tracker.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.lifetime.finished.load(SeqCst)
+        self.lifetime.is_finished()
     }
 
     /// Ends the statement-scoped tracker/action lifetime after every source
