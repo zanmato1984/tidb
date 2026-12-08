@@ -83,6 +83,11 @@ impl Registry {
             }
             codes.entry(class).or_default().insert(TerrorCode::new(code));
         }
+        // Retain the SelectResponse codes when they reach the statement condition area.
+        codes.entry(TerrorClass::TiKv)
+            .or_default()
+            .extend([1235, 3854, 8030].into_iter().map(TerrorCode::new));
+
         Self {
             descriptions,
             classes_by_description,
