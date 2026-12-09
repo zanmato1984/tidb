@@ -1,0 +1,2542 @@
+//! Ordinary (non-cursor) SELECT: one BP group on TiDB's ready-task pool.
+//! Each data task is polled independently. Synchronous range reads use TiDB
+//! I/O workers. A full outlet parks the publishers until there is capacity.
+
+macro_rules! eprintln {
+    ($($arg:tt)*) => { super::row_executor_trace::log_adapter(format_args!($($arg)*)) };
+}
+use super::*;
+use futures::channel::oneshot;
+use futures::future::{BoxFuture, FutureExt, poll_fn};
+use futures::task::{ArcWake, waker_ref};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Condvar, Mutex, MutexGuard, mpsc};
+use std::task::{Context, Poll, Waker};
+use tidb_cpuprofile::labels;
+use tidb_executor_internal_exec::ruv2::{
+    Ruv2NextCache, add_ruv2_executor_metric_cached, calc_cell_count,
+};
+use tidb_goruntime::worker_pool::{self, LanePool};
+#[path = "tiforth_sql_push_stages.rs"]
+mod stages;
+use stages::{PushProgress, StageCounts};
+#[path = "tiforth_partition_window.rs"]
+pub(in crate::driver::physical_builder) mod partition_window;
+#[path = "tiforth_sql_window.rs"]
+pub(in crate::driver::physical_builder) mod window;
+#[path = "tiforth_pipeline_run.rs"]
+mod pipeline_run;
+use pipeline_run::GroupNotify;
+#[path = "tiforth_sql_run.rs"]
+pub(in crate::driver::physical_builder) mod host_run;
+
+/// Test probe, on for the current thread: counts deliveries whose `take`
+/// still counted its demand after releasing the outlet.
+#[cfg(test)]
+mod delivery_probe {
+    use super::{lock, Outlet};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static ON: Cell<bool> = const { Cell::new(false) };
+        pub(super) static WITH_DEMAND: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn check(outlet: &Outlet) {
+        if ON.get()
+            && lock(&outlet.state)
+                .help
+                .as_ref()
+                .is_some_and(|help| help.waiting > 0)
+        {
+            WITH_DEMAND.set(WITH_DEMAND.get() + 1);
+        }
+    }
+}
+
+// Test hook: the host pool jobs a run submitted (lane pulls and producer
+// polls) and the producer polls run outside a waiting loop.
+#[cfg(test)]
+mod test_jobs {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub(super) struct Jobs {
+        pub(super) pool_jobs: AtomicUsize,
+        pub(super) pool_polls: AtomicUsize,
+        // Steps and reads the waiting thread ran inside its producer poll.
+        pub(super) inline_steps: AtomicUsize,
+        // Steps and reads queued for a lane, the pool or a waiting thread.
+        pub(super) queued_steps: AtomicUsize,
+        // Every step and read is queued, as without inline steps.
+        pub(super) no_inline: std::sync::atomic::AtomicBool,
+        // A waiting `take` has seen the run finished or closed.
+        pub(super) saw_end: std::sync::atomic::AtomicBool,
+        // Runs on a lane thread (true: I/O) after a pulled step returned and
+        // before it is counted done.
+        pub(super) before_step_done:
+            std::sync::Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>>,
+    }
+
+    impl Jobs {
+        pub(super) fn pool_job(&self) {
+            self.pool_jobs.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn pool_poll(&self) {
+            self.pool_polls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn inline_step(&self) {
+            self.inline_steps.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn queued_step(&self) {
+            self.queued_steps.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn before_step_done(&self, io: bool) {
+            let hook = super::lock(&self.before_step_done).clone();
+            if let Some(hook) = hook {
+                hook(io);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tiforth_sql_push_tests.rs"]
+mod tests;
+
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn check(statement: &crate::StatementMemory) -> Result<(), ExecError> {
+    statement
+        .check()
+        .map_err(|e| ExecError::Mysql(e.to_mysql_error()))
+}
+
+// Unlike a newly spawned goroutine, a persistent worker already has its own
+// labels. Restore them even if a synchronous native read unwinds.
+fn with_worker_labels<T>(wanted: Option<&labels::LabelSet>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<labels::LabelSet>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if labels::goroutine_labels() != self.0 {
+                labels::set_goroutine_labels(self.0.take());
+            }
+        }
+    }
+    let previous = labels::goroutine_labels();
+    let restore = Restore(previous);
+    if restore.0.as_ref() != wanted {
+        labels::set_goroutine_labels(wanted.cloned());
+    }
+    run()
+}
+
+fn with_producer_labels<F: Future + Send + 'static>(future: F) -> BoxFuture<'static, F::Output> {
+    // Also clear an unrelated worker digest for a statement without labels.
+    let statement_labels = labels::goroutine_labels();
+    let mut future = Box::pin(future);
+    poll_fn(move |cx| with_worker_labels(statement_labels.as_ref(), || future.as_mut().poll(cx)))
+        .boxed()
+}
+
+type Page = Arc<RecordBatch>;
+type OutputPage = Arc<RetainedSqlPage>;
+
+#[derive(Default)]
+struct OutletState {
+    page: Option<OutputPage>,
+    // The writer has taken this page (freeing sink capacity) and still
+    // needs its rows starting at this offset.
+    remainder: Option<(OutputPage, usize)>,
+    // A filled outlet (`Outlet::filled`) holds its accepted pages here,
+    // oldest first, instead of in `page`. The writer takes up to `fill` rows
+    // across these pages; a publisher waits unless the writer waits for more
+    // rows than are queued.
+    fill: usize,
+    queue: VecDeque<OutputPage>,
+    // The queued rows the writer has not taken. The first page's rows
+    // before `queue_taken` are already taken.
+    queued_rows: usize,
+    queue_taken: usize,
+    // The rows the waiting writer of a filled outlet needs: a publication
+    // that reaches them wakes it, one that does not leaves it waiting.
+    wanted: usize,
+    accepted: usize,
+    blocked: Vec<Waker>,
+    // Indices into the stable list of publishers on the first held page.
+    #[cfg(test)]
+    first_page_yields: std::collections::BTreeSet<usize>,
+    #[cfg(test)]
+    retired_producers: usize,
+    // Whether each retirement ran in the trace subject, and where.
+    #[cfg(test)]
+    retired_in_subject: Vec<(bool, std::thread::ThreadId)>,
+    parked: bool,
+    needs_pool_probe: bool,
+    closed: bool,
+    finished: bool,
+    // A producer failure stops further reads and publications. The writer
+    // can drain accepted pages while the group joins all tasks and reads.
+    error: Option<Arc<ExecError>>,
+    killed_pages: Option<Vec<OutputPage>>,
+    releasing_killed_pages: bool,
+    // Set for a run whose waiting writer helps run its own work.
+    help: Option<RunHelp>,
+}
+
+type Step = Box<dyn FnOnce() + Send>;
+
+/// The work of one run that the thread waiting on its outlet may take over:
+/// steps that the run's dispatch queued for the host pool or an I/O lane,
+/// and the run's producer polls. Only this run's work is here. Each queued
+/// step is removed under the outlet lock, so it runs exactly once, on
+/// whichever thread removes it first.
+#[derive(Default)]
+struct RunHelp {
+    cpu: VecDeque<Step>,
+    io: VecDeque<Step>,
+    // Held until it finishes: a wake left to a waiting thread queues no
+    // pool job that would keep it alive.
+    producers: Vec<Arc<HostTask>>,
+    // Whether the waiting thread runs this work. Off only under the starved
+    // pool replay's test hook; the lanes then run every queued step.
+    assist: bool,
+    // A strictly on-demand run starts queued steps only while the writer
+    // waits for a page that is not there yet. Its writer returns only once
+    // no step of the run is still running.
+    on_demand: bool,
+    waiting: usize,
+    // Threads in a waiting loop (`take` or the producer join) that are not
+    // running work: queued work up to this many needs no lane pull, and a
+    // producer wake needs no pool poll.
+    idle: usize,
+    running: usize,
+    // Lane pulls submitted and not yet run, [CPU, I/O].
+    pulls: [usize; 2],
+    // Submits one more pull to a lane (true: I/O).
+    repost: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    // Steps and producer polls the waiting thread ran itself.
+    helped_steps: usize,
+    helped_polls: usize,
+}
+
+enum Help {
+    Step(Step),
+    Poll(Arc<HostTask>),
+}
+
+impl RunHelp {
+    fn take(&mut self) -> Option<Help> {
+        if !self.assist {
+            return None;
+        }
+        // A notified producer first: once this thread starts a step, what
+        // is left to it goes to the pool (`OutletState::handoff`).
+        // Lock order: outlet state, then the producer's poll slot.
+        if let Some(producer) = self.producers.iter().find(|task| task.is_ready()).cloned() {
+            self.helped_polls += 1;
+            return Some(Help::Poll(producer));
+        }
+        let step = self.cpu.pop_front().or_else(|| self.io.pop_front())?;
+        self.helped_steps += 1;
+        self.running += 1;
+        Some(Help::Step(step))
+    }
+}
+
+fn outlet_error(error: Option<Arc<ExecError>>) -> ExecError {
+    error.map_or_else(
+        || ExecError::internal("TiForth result outlet closed"),
+        Arc::unwrap_or_clone,
+    )
+}
+
+impl OutletState {
+    fn accepts_work(&self) -> bool {
+        !self.closed && self.error.is_none()
+    }
+
+    /// Whether accepted rows wait for the writer.
+    fn holds_rows(&self) -> bool {
+        self.page.is_some() || self.remainder.is_some() || self.queued_rows > 0
+    }
+
+    /// Whether queued steps may start now.
+    fn gate_open(&self) -> bool {
+        let Some(help) = &self.help else {
+            return true;
+        };
+        !help.on_demand
+            || self.closed
+            || self.finished
+            || self.error.is_some()
+            || (help.waiting > 0 && !self.holds_rows())
+    }
+
+    /// The queued steps that need a lane pull once the gate is open: those
+    /// beyond what idle waiting threads take themselves. `here` counts the
+    /// calling thread when it runs this run's help work: it returns to its
+    /// loop right after. The pulls are counted here; the caller submits them
+    /// after releasing the lock.
+    fn missing_pulls(&mut self, outlet: &Outlet, here: bool) -> [usize; 2] {
+        if !self.gate_open() {
+            return [0, 0];
+        }
+        let Some(help) = self.help.as_mut() else {
+            return [0, 0];
+        };
+        let capacity = if help.assist {
+            help.idle + usize::from(here && helping(outlet))
+        } else {
+            0
+        };
+        let cpu = help.cpu.len().saturating_sub(help.pulls[0]);
+        let io = help.io.len().saturating_sub(help.pulls[1]);
+        // A waiting thread takes CPU steps first (`RunHelp::take`).
+        let cpu_kept = capacity.min(cpu);
+        let io_kept = (capacity - cpu_kept).min(io);
+        let missing = [cpu - cpu_kept, io - io_kept];
+        help.pulls[0] += missing[0];
+        help.pulls[1] += missing[1];
+        missing
+    }
+
+    /// What no idle waiting thread will take once the gate is open: lane
+    /// pulls for the queued steps beyond them, and the producers notified
+    /// but not yet given to the pool. Called where a waiting thread leaves
+    /// or starts work, and when the run is closed or fails; the caller
+    /// submits it after releasing the lock.
+    fn handoff(&mut self, outlet: &Outlet) -> Handoff {
+        let pulls = self.missing_pulls(outlet, false);
+        let repost = self.help.as_ref().and_then(|help| help.repost.clone());
+        let mut producers = Vec::new();
+        if self.gate_open() {
+            if let Some(help) = self
+                .help
+                .as_ref()
+                .filter(|help| !help.assist || help.idle == 0)
+            {
+                // Lock order: outlet state, then the producer's poll slot.
+                for task in &help.producers {
+                    if task.claim_for_pool() {
+                        producers.push(task.clone());
+                    }
+                }
+            }
+        }
+        Handoff {
+            pulls,
+            repost,
+            producers,
+        }
+    }
+
+    fn check_open(&self) -> Result<(), ExecError> {
+        if self.closed {
+            Err(outlet_error(self.error.clone()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Work handed to the lanes and the host pool, submitted after the outlet
+/// lock is released.
+#[must_use]
+struct Handoff {
+    pulls: [usize; 2],
+    repost: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    producers: Vec<Arc<HostTask>>,
+}
+
+impl Handoff {
+    fn submit(self) {
+        if let Some(repost) = self.repost {
+            for _ in 0..self.pulls[0] {
+                repost(false);
+            }
+            for _ in 0..self.pulls[1] {
+                repost(true);
+            }
+        }
+        for task in &self.producers {
+            HostTask::enqueue(task);
+        }
+    }
+}
+
+thread_local! {
+    // The outlet whose help work (a queued step or a producer poll) this
+    // thread is running from a waiting loop, if any.
+    static HELPING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The outlet whose producer this thread polls from a waiting loop, if
+    // any: a step that run dispatches meanwhile may run inline.
+    static POLLING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn helping(outlet: &Outlet) -> bool {
+    HELPING.get() == std::ptr::from_ref(outlet) as usize
+}
+
+/// The waiting writer's demand on an outlet, from `take` or `prime` until
+/// it returns. It opens an on-demand run's gate while no page is there, and
+/// the writer counts as an idle waiting thread while it can take the run's
+/// work. Withdrawing it, under the lock that decides to return or on drop,
+/// hands what was left to this thread to the lanes and the pool in that
+/// lock (an on-demand run's gate is closed then: it waits for the next
+/// `take`).
+struct WriterDemand<'a> {
+    outlet: Option<&'a Outlet>,
+    // Counted in `RunHelp::idle`. A waiting thread counted there must take
+    // the run's work: queued steps up to `idle` get no lane pull and a
+    // producer wake gets no pool poll (`keeps_poll`).
+    counted: bool,
+}
+
+impl<'a> WriterDemand<'a> {
+    fn enter(outlet: &'a Outlet) -> Self {
+        let mut counted = false;
+        if let Some(help) = lock(&outlet.state).help.as_mut() {
+            help.waiting += 1;
+            counted = help.assist;
+            help.idle += usize::from(counted);
+        }
+        Self {
+            outlet: Some(outlet),
+            counted,
+        }
+    }
+
+    /// The writer waits without taking work: no longer an idle waiting
+    /// thread. What was left to it goes to the lanes and the pool.
+    fn stand_by(&mut self, state: &mut OutletState) -> Option<Handoff> {
+        if !self.counted {
+            return None;
+        }
+        let outlet = self.outlet?;
+        self.counted = false;
+        state.help.as_mut()?.idle -= 1;
+        Some(state.handoff(outlet))
+    }
+
+    /// The writer can take work again.
+    fn resume(&mut self, state: &mut OutletState) {
+        if self.counted || self.outlet.is_none() {
+            return;
+        }
+        if let Some(help) = state.help.as_mut().filter(|help| help.assist) {
+            help.idle += 1;
+            self.counted = true;
+        }
+    }
+
+    fn withdraw(&mut self, state: &mut OutletState) -> Option<Handoff> {
+        let outlet = self.outlet.take()?;
+        let help = state.help.as_mut()?;
+        help.waiting -= 1;
+        help.idle -= usize::from(std::mem::take(&mut self.counted));
+        Some(state.handoff(outlet))
+    }
+}
+
+impl Drop for WriterDemand<'_> {
+    fn drop(&mut self) {
+        if let Some(outlet) = self.outlet {
+            let handoff = self.withdraw(&mut lock(&outlet.state));
+            if let Some(handoff) = handoff {
+                handoff.submit();
+            }
+        }
+    }
+}
+
+struct Outlet {
+    projection: i32,
+    projection_output: Arc<ProjectionOutputMemory>,
+    state: Mutex<OutletState>,
+    changed: Condvar,
+    // Print the SQL Push delivery lines (the push and window routes do).
+    quiet: bool,
+    // Print the line counting the waiting thread's help at the end.
+    report_help: bool,
+    // Charge each delivered page's Arrow objects to the statement.
+    charge: bool,
+    #[cfg(test)]
+    jobs: test_jobs::Jobs,
+}
+
+impl Outlet {
+    /// The thread waiting on this outlet also runs this run's queued steps
+    /// and polls its producer, so the run finishes even when the host pool
+    /// has no free thread (for example under a native HashJoin probe fetcher
+    /// that waits here from a pool thread).
+    fn new(projection: i32, proof: Proof, projection_output: Arc<ProjectionOutputMemory>) -> Self {
+        Self {
+            projection,
+            projection_output,
+            state: Mutex::new(OutletState {
+                needs_pool_probe: !matches!(proof, Proof::Off),
+                help: Some(RunHelp {
+                    // A proof writer holds pages back without running the
+                    // run's steps, so the producer runs on the host pool, as
+                    // the push driver's did, where it can park.
+                    assist: crate::tiforth_window_probe::helps() && matches!(proof, Proof::Off),
+                    ..RunHelp::default()
+                }),
+                ..OutletState::default()
+            }),
+            changed: Condvar::new(),
+            quiet: false,
+            report_help: true,
+            charge: true,
+            #[cfg(test)]
+            jobs: test_jobs::Jobs::default(),
+        }
+    }
+
+    /// Run queued steps only while the writer waits for a page: no step
+    /// runs ahead of the writer's demand.
+    fn on_demand(self) -> Self {
+        lock(&self.state)
+            .help
+            .as_mut()
+            .expect("an on-demand run queues its steps")
+            .on_demand = true;
+        self
+    }
+
+    /// Hand the writer the rows it asks for, at most `rows`, across the
+    /// accepted pages, as a native operator fills its chunk across its
+    /// input's batches. Pages are accepted only for the waiting writer's
+    /// rows, so the run reads ahead of the writer no further than one page
+    /// per sink task.
+    fn filled(self, rows: usize) -> Self {
+        lock(&self.state).fill = rows.max(1);
+        self
+    }
+
+    /// Deliver pages without the SQL Push lines or a delivery charge.
+    fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self.charge = false;
+        self
+    }
+
+    /// Without the line counting the waiting thread's help.
+    fn without_help_report(mut self) -> Self {
+        self.report_help = false;
+        self
+    }
+
+    fn set_repost(&self, repost: Arc<dyn Fn(bool) + Send + Sync>) {
+        if let Some(help) = lock(&self.state).help.as_mut() {
+            help.repost = Some(repost);
+        }
+    }
+
+    /// Queues a step of this run for the waiting thread. Returns the lane
+    /// pulls, [CPU, I/O], the caller submits now: none while the gate is
+    /// closed (the thread that opens it submits them), and none for what an
+    /// idle waiting thread, or this thread returning to its waiting loop,
+    /// takes itself.
+    fn queue_step(&self, io: bool, step: Step) -> [usize; 2] {
+        let mut state = lock(&self.state);
+        let help = state.help.as_mut().expect("a helped run");
+        if io {
+            help.io.push_back(step)
+        } else {
+            help.cpu.push_back(step)
+        }
+        let missing = state.missing_pulls(self, true);
+        drop(state);
+        self.changed.notify_all();
+        missing
+    }
+
+    /// Whether a producer wake leaves the poll to this run's waiting
+    /// threads: one is idle in its loop, or the wake comes from the waiting
+    /// thread's own help work, or an on-demand run's gate is closed (the
+    /// next `take` polls it). Otherwise the pool polls it.
+    fn keeps_poll(&self) -> bool {
+        let state = lock(&self.state);
+        state.help.as_ref().is_some_and(|help| {
+            help.assist && (help.idle > 0 || helping(self) || !state.gate_open())
+        })
+    }
+
+    /// Whether a step or read the run dispatches now runs on the calling
+    /// thread, inside the producer poll, instead of being queued: the
+    /// calling thread is this run's waiting thread polling its producer and
+    /// the gate is open. A wake of the producer meanwhile is kept as for any
+    /// wake during a poll, so the producer is polled again after it.
+    fn runs_inline(&self) -> bool {
+        if POLLING.get() != std::ptr::from_ref(self) as usize {
+            return false;
+        }
+        #[cfg(test)]
+        if self
+            .jobs
+            .no_inline
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let state = lock(&self.state);
+        state.help.as_ref().is_some_and(|help| help.assist) && state.gate_open()
+    }
+
+    /// One lane pull: removes a queued step if the gate is open.
+    fn pop_step(&self, io: bool) -> Option<Step> {
+        let mut state = lock(&self.state);
+        let open = state.gate_open();
+        let help = state.help.as_mut()?;
+        help.pulls[usize::from(io)] = help.pulls[usize::from(io)].saturating_sub(1);
+        if !open {
+            return None;
+        }
+        let step = if io {
+            help.io.pop_front()
+        } else {
+            help.cpu.pop_front()
+        };
+        if step.is_some() {
+            help.running += 1;
+        }
+        step
+    }
+
+    /// A step removed by `pop_step` or by the waiting thread has returned.
+    fn step_done(&self) {
+        let mut state = lock(&self.state);
+        if let Some(help) = state.help.as_mut() {
+            help.running -= 1;
+            let wake = help.on_demand && help.running == 0;
+            drop(state);
+            if wake {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// The lane pulls the gate now admits, beyond the calling waiting
+    /// thread and any other idle one.
+    fn deficit(&self, state: &mut OutletState) -> Option<Handoff> {
+        let pulls = state.missing_pulls(self, false);
+        if pulls == [0, 0] {
+            return None;
+        }
+        let repost = state.help.as_ref().and_then(|help| help.repost.clone());
+        Some(Handoff {
+            pulls,
+            repost,
+            producers: Vec::new(),
+        })
+    }
+
+    /// The one wake-up for the waiting thread. Every event it acts on (a
+    /// page, a queued step, a producer that needs a poll, the run's end)
+    /// signals the same condition under the same lock, so an event between
+    /// its last check and its wait cannot be lost.
+    fn signal(&self) {
+        let state = lock(&self.state);
+        if state.help.is_some() {
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Runs one piece of this run's work on the calling thread, if any is
+    /// ready. Returns the reacquired guard and whether it ran something.
+    fn help<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, OutletState>,
+    ) -> (MutexGuard<'a, OutletState>, bool) {
+        let Some(work) = state.help.as_mut().and_then(RunHelp::take) else {
+            return (state, false);
+        };
+        // Busy now. A producer poll is short and this thread returns to its
+        // loop right after, so it keeps what was left to it. A step may run
+        // long: what was left to this thread goes to the lanes and the pool,
+        // unless another waiting thread is idle.
+        state.help.as_mut().expect("a helped run").idle -= 1;
+        let handoff = matches!(work, Help::Step(_)).then(|| state.handoff(self));
+        drop(state);
+        if let Some(handoff) = handoff {
+            handoff.submit();
+        }
+        let here = std::ptr::from_ref(self) as usize;
+        let outer = HELPING.replace(here);
+        let polling = matches!(work, Help::Poll(_));
+        let outer_poll = POLLING.replace(if polling { here } else { 0 });
+        match work {
+            Help::Step(step) => {
+                step();
+                self.step_done();
+            }
+            Help::Poll(task) => HostTask::poll_once(&task),
+        }
+        POLLING.set(outer_poll);
+        HELPING.set(outer);
+        let mut state = lock(&self.state);
+        state.help.as_mut().expect("a helped run").idle += 1;
+        (state, true)
+    }
+
+    fn register_producer(&self, task: &Arc<HostTask>) {
+        if let Some(help) = lock(&self.state).help.as_mut() {
+            help.producers.push(task.clone());
+        }
+    }
+
+    fn retire_producer(&self, task: &Arc<HostTask>) {
+        if let Some(help) = lock(&self.state).help.as_mut() {
+            help.producers.retain(|held| !Arc::ptr_eq(held, task));
+        }
+    }
+
+    /// Waits for the producer group to retire, helping its run meanwhile.
+    fn join_producers(&self, done: &mpsc::Receiver<()>) {
+        let mut state = lock(&self.state);
+        let help = state.help.as_mut().expect("a helped run");
+        let counted = help.assist;
+        help.idle += usize::from(counted);
+        loop {
+            if !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            if let Some(missing) = self.deficit(&mut state) {
+                drop(state);
+                missing.submit();
+                state = lock(&self.state);
+                continue;
+            }
+            let helped;
+            (state, helped) = self.help(state);
+            if !helped {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        state.help.as_mut().expect("a helped run").idle -= usize::from(counted);
+    }
+
+    fn check_producer(&self) -> Result<(), ExecError> {
+        let state = lock(&self.state);
+        if state.accepts_work() {
+            return Ok(());
+        }
+        let error = state.error.clone();
+        drop(state);
+        Err(outlet_error(error))
+    }
+
+    fn fail_producer(&self, statement: &crate::StatementMemory, error: ExecError) {
+        let mut state = lock(&self.state);
+        if !state.accepts_work() {
+            return;
+        }
+        // Retire admission before waking any peer. Accepted deliveries belong
+        // to the writer, including its partial page. Unaccepted offers do not.
+        state.error = Some(Arc::new(error));
+        let wake = std::mem::take(&mut state.blocked);
+        // The gate is open now: no step or poll may wait for a `take`.
+        let handoff = state.handoff(self);
+        drop(state);
+        handoff.submit();
+        statement.cancel_coprocessor_workers();
+        for publisher in wake {
+            publisher.wake();
+        }
+        self.changed.notify_all();
+    }
+
+    async fn publish(
+        &self,
+        page: Page,
+        statement: &crate::StatementMemory,
+    ) -> Result<(), ExecError> {
+        let rows = page.num_rows();
+        self.check_producer()?;
+        // An empty page is no delivery: the writer would write its 0-row
+        // chunk, which ends the parent's input. The producer goes on to its
+        // next page or its end.
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut page = Some(Arc::new(if self.charge {
+            RetainedSqlPage::new(page, statement, &self.projection_output)?
+        } else {
+            RetainedSqlPage::uncharged(page)
+        }));
+        let mut waited = false;
+        poll_fn(|cx| {
+            let mut state = lock(&self.state);
+            let id = self.projection;
+            let index = state.accepted + 1;
+            if !state.accepts_work() {
+                let error = state.error.clone();
+                drop(state);
+                return Poll::Ready(Err(outlet_error(error)));
+            }
+            if state.fill > 0 {
+                // Invariant: a publication is accepted only while the writer
+                // waits (`wanted > 0`, set and cleared under this lock) and
+                // the queued rows are short of what it asks for; the
+                // accepted page may run past them. Once they are queued no
+                // page is accepted, even before the woken writer takes them,
+                // and none while no writer waits. Each sink task then holds
+                // at most one page it cannot publish, and reads no further
+                // while it waits here: the run reads at most the pages whose
+                // rows the writer received and one page more per sink task
+                // (window and partition window: one), the reads a native
+                // window makes ahead of its parent.
+                // This check and the waker's registration hold the outlet
+                // state lock, under which the writer sets `wanted` and takes
+                // the waiting publishers' wakers (`take_rows`): either this
+                // publisher sees the writer waiting or the writer finds it
+                // registered, so no wake is lost.
+                if !(state.wanted > 0 && state.queued_rows < state.wanted) {
+                    if !waited && !self.quiet {
+                        eprintln!("TiForth SQL Push full projection={id} page={index} rows={rows}");
+                        waited = true;
+                    }
+                    if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
+                        state.blocked.push(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                if waited && !self.quiet {
+                    eprintln!("TiForth SQL Push resumed projection={id} page={index} rows={rows}");
+                }
+                let page = page.take().expect("one accepted delivery");
+                if !self.quiet {
+                    eprintln!("TiForth SQL Push accepted projection={id} page={index} rows={rows}");
+                }
+                state.queue.push_back(page);
+                state.queued_rows += rows;
+                state.accepted = index;
+                // The waiting writer wakes once its rows are there; the
+                // run's end and a failure wake it on their own.
+                if state.wanted > 0 && state.queued_rows >= state.wanted {
+                    self.changed.notify_all();
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if state.page.is_some() {
+                if !waited && !self.quiet {
+                    eprintln!("TiForth SQL Push full projection={id} page={index} rows={rows}");
+                    waited = true;
+                }
+                if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
+                    state.blocked.push(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            if waited && !self.quiet {
+                eprintln!("TiForth SQL Push resumed projection={id} page={index} rows={rows}");
+            }
+            let page = page.take().expect("one accepted delivery");
+            if !self.quiet {
+                eprintln!(
+                    "TiForth SQL Push accepted projection={id} page={index} rows={}",
+                    page.batch.num_rows()
+                );
+            }
+            state.page = Some(page);
+            state.accepted = index;
+            self.changed.notify_all();
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
+    // Called only AFTER the producer future returned Pending to the host pool.
+    // Tests count the first page's yields by the producer's waker.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn yielded(self: &Arc<Self>, waker: &Waker) {
+        let mut state = lock(&self.state);
+        #[cfg(test)]
+        if let Some(index) = state.blocked.iter().position(|w| w.will_wake(waker)) {
+            if state.accepted == 1 && state.first_page_yields.insert(index) {
+                self.changed.notify_all();
+            }
+        }
+        // The producer gave its poll up while a page waits for the writer:
+        // the producer's own delivery, or a step of its outlet sink.
+        let waiting = !state.blocked.is_empty();
+        if !state.parked && waiting {
+            state.parked = true;
+            if state.needs_pool_probe {
+                // The test writer stays paused until a different ready job
+                // runs on the same host pool, after the producer gave up
+                // ownership of its poll slot. This job does not consume data.
+                let outlet = self.clone();
+                worker_pool::enqueue_public(Box::new(move || {
+                    let mut state = lock(&outlet.state);
+                    state.needs_pool_probe = false;
+                    #[cfg(test)]
+                    crate::host_parity::bounded_history::producer_parked();
+                    eprintln!("TiForth SQL Push parked projection={}", outlet.projection);
+                    eprintln!(
+                        "TiForth SQL Push pool_ready projection={}",
+                        outlet.projection
+                    );
+                    outlet.changed.notify_all();
+                }));
+                return;
+            }
+            if !self.quiet {
+                eprintln!("TiForth SQL Push parked projection={}", self.projection);
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    fn finish(&self, dop: usize, counts: StageCounts) {
+        let mut state = lock(&self.state);
+        let id = self.projection;
+        let failed = !state.accepts_work();
+        if !self.quiet && (!failed || dop == 2) {
+            let event = if failed {
+                "TiForth Compute partial"
+            } else {
+                "TiForth SQL Push done"
+            };
+            eprintln!(
+                "{event} projection={id} filter_batches={} input_rows={} kept_rows={} projection_batches={} projected_rows={}",
+                counts.filter_batches,
+                counts.input_rows,
+                counts.kept_rows,
+                counts.projection_batches,
+                counts.projected_rows
+            );
+        }
+        if failed && !self.quiet {
+            eprintln!("TiForth SQL Push error projection={id}");
+        }
+        if let Some(help) = state
+            .help
+            .as_ref()
+            .filter(|_| !self.quiet && self.report_help)
+        {
+            eprintln!(
+                "TiForth SQL Push helped projection={id} steps={} polls={}",
+                help.helped_steps, help.helped_polls
+            );
+        }
+        state.finished = true;
+        self.changed.notify_all();
+    }
+
+    fn close(&self, error: Option<ExecError>) -> Vec<OutputPage> {
+        let error = error.map(Arc::new);
+        let mut state = lock(&self.state);
+        if !state.closed && error.is_some() {
+            // A writer abort or KILL pre-empts pending deliveries and their
+            // later producer terminal.
+            state.error = error;
+        }
+        state.closed = true;
+        // Rows the writer has not taken are not delivered.
+        let mut pages: Vec<_> = state
+            .page
+            .take()
+            .into_iter()
+            .chain(state.remainder.take().map(|(page, _)| page))
+            .collect();
+        pages.extend(state.queue.drain(..));
+        state.queued_rows = 0;
+        state.queue_taken = 0;
+        let wake = std::mem::take(&mut state.blocked);
+        // The gate is open now: the run ends without another `take`.
+        let handoff = state.handoff(self);
+        drop(state);
+        handoff.submit();
+        for publisher in wake {
+            publisher.wake();
+        }
+        self.changed.notify_all();
+        pages
+    }
+
+    fn interrupt(self: &Arc<Self>, error: ExecError) {
+        let pages = self.close(Some(error));
+        if !pages.is_empty() {
+            // A quota KILL can originate inside the TiForth allocator's
+            // tracker lock. Releasing its Arrow buffers on that stack would
+            // recursively acquire the lock. Close can also claim this work.
+            let mut state = lock(&self.state);
+            state.killed_pages = Some(pages);
+            state.releasing_killed_pages = true;
+            drop(state);
+            let outlet = Arc::downgrade(self);
+            worker_pool::enqueue_public(Box::new(move || {
+                if let Some(outlet) = outlet.upgrade() {
+                    outlet.release_killed_pages();
+                }
+            }));
+        }
+    }
+
+    fn release_killed_pages(&self) {
+        let pages = lock(&self.state).killed_pages.take();
+        if let Some(pages) = pages {
+            drop(pages);
+            lock(&self.state).releasing_killed_pages = false;
+            self.changed.notify_all();
+        }
+    }
+
+    fn join_killed_page_release(&self) {
+        self.release_killed_pages();
+        let _guard = self
+            .changed
+            .wait_while(lock(&self.state), |state| state.releasing_killed_pages)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    /// The writer lets an on-demand run go on without taking a page: as
+    /// [`Self::take`] waits, but it returns, leaving any page for the next
+    /// `take`, once a page is there, the run has ended, or `held()`: the run
+    /// waits for a read the writer holds back. Like `take` it returns only
+    /// once no step of the run runs. A run that failed returns its error.
+    fn prime(&self, held: &dyn Fn() -> bool) -> Result<(), ExecError> {
+        // As in `take`: the demand is withdrawn under the lock that decides
+        // to return, so no step starts after that, and on every return.
+        let mut demand = WriterDemand::enter(self);
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(missing) = self.deficit(&mut state) {
+                drop(state);
+                missing.submit();
+                state = lock(&self.state);
+                continue;
+            }
+            let delivered = state.holds_rows();
+            let terminal = state.finished || state.closed;
+            // Lock order: the outlet, then the read service.
+            let stop = delivered || terminal || held();
+            if stop {
+                if state
+                    .help
+                    .as_ref()
+                    .is_some_and(|help| help.on_demand && help.running > 0)
+                {
+                    // As in `take`: this wait takes no work.
+                    if let Some(handoff) = demand.stand_by(&mut state) {
+                        drop(state);
+                        handoff.submit();
+                        state = lock(&self.state);
+                        continue;
+                    }
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                let handoff = demand.withdraw(&mut state);
+                let error = (terminal && !delivered)
+                    .then(|| state.error.clone())
+                    .flatten();
+                drop(state);
+                if let Some(handoff) = handoff {
+                    handoff.submit();
+                }
+                return error.map_or(Ok(()), |error| Err(Arc::unwrap_or_clone(error)));
+            }
+            demand.resume(&mut state);
+            let helped;
+            (state, helped) = self.help(state);
+            if helped {
+                continue;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Takes `need` queued rows, or all of them if fewer, oldest first, and
+    /// the publishers waiting for room.
+    fn take_queued(
+        &self,
+        state: &mut OutletState,
+        need: usize,
+    ) -> (Vec<(OutputPage, std::ops::Range<usize>)>, Vec<Waker>) {
+        let rows = need.min(state.queued_rows);
+        let first = state.accepted + 1 - state.queue.len();
+        let mut pages = Vec::new();
+        let mut left = rows;
+        while left > 0 {
+            let start = state.queue_taken;
+            let page_rows = state.queue.front().expect("queued rows").batch.num_rows();
+            let end = page_rows.min(start + left);
+            left -= end - start;
+            if end == page_rows {
+                pages.push((state.queue.pop_front().expect("queued page"), start..end));
+                state.queue_taken = 0;
+            } else {
+                let page = Arc::clone(state.queue.front().expect("queued page"));
+                pages.push((page, start..end));
+                state.queue_taken = end;
+            }
+        }
+        state.queued_rows -= rows;
+        if !self.quiet {
+            eprintln!(
+                "TiForth SQL Push take projection={} pages={first}..={} rows={rows}",
+                self.projection,
+                first + pages.len() - 1,
+            );
+        }
+        state.parked = false;
+        (pages, std::mem::take(&mut state.blocked))
+    }
+
+    // Only the native result writer waits. It never polls the producer.
+    fn take(
+        &self,
+        required_rows: usize,
+        proof: &mut Proof,
+    ) -> Result<Option<(OutputPage, std::ops::Range<usize>)>, ExecError> {
+        let taken = self.take_rows(required_rows, proof)?;
+        Ok(taken.map(|mut pages| {
+            assert_eq!(pages.len(), 1, "a one-page outlet delivers one page");
+            pages.pop().expect("one page")
+        }))
+    }
+
+    /// The writer's next rows: one page's (or the rest of one) from a
+    /// one-page outlet; from a filled outlet, `required_rows` rows across
+    /// its queued pages, fewer only at the run's end or after a failure.
+    fn take_rows(
+        &self,
+        required_rows: usize,
+        proof: &mut Proof,
+    ) -> Result<Option<Vec<(OutputPage, std::ops::Range<usize>)>>, ExecError> {
+        // A delivery withdraws the demand under the lock that takes the
+        // page, so no step starts once the page is taken.
+        let mut demand = WriterDemand::enter(self);
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(missing) = self.deficit(&mut state) {
+                drop(state);
+                missing.submit();
+                state = lock(&self.state);
+                continue;
+            }
+            // An on-demand writer returns only once no step of its run runs,
+            // on every return: with a page, at the run's end (a lane thread
+            // may still be returning the last step, whose admission ended
+            // before it is counted done) and after a kill (a step may still
+            // be inside a native read; the kill cancels its transport).
+            let delivered = state.holds_rows();
+            #[cfg(test)]
+            if state.finished || state.closed {
+                self.jobs
+                    .saw_end
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if (delivered || state.finished || state.closed)
+                && state
+                    .help
+                    .as_ref()
+                    .is_some_and(|help| help.on_demand && help.running > 0)
+            {
+                // This wait only lets the running steps return and takes no
+                // work, so the writer is not an idle waiting thread meanwhile:
+                // a step queued after a close goes to a lane and a producer
+                // wake to the pool.
+                if let Some(handoff) = demand.stand_by(&mut state) {
+                    drop(state);
+                    handoff.submit();
+                    state = lock(&self.state);
+                    continue;
+                }
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            }
+            demand.resume(&mut state);
+            let terminal = state.finished || state.closed;
+            let hold = match (*proof, state.parked && !state.needs_pool_probe, terminal) {
+                (Proof::Off, _, _) | (_, _, true) => false,
+                (_, false, _) | (Proof::CloseFirst, true, _) => true,
+                (Proof::FailFirst, true, _) => {
+                    return Err(ExecError::internal("injected TiForth push writer failure"));
+                }
+                (Proof::PauseFirst, true, _) => {
+                    eprintln!("TiForth SQL Push release projection={}", self.projection);
+                    *proof = Proof::Off;
+                    false
+                }
+            };
+            if !hold && state.fill > 0 {
+                // A native operator fills its chunk across its input and
+                // returns a short one only at its input's end; after a
+                // failure the accepted rows go first. A close (KILL or
+                // stop) took the queue: its rows are not delivered.
+                let need = required_rows.max(1).min(state.fill);
+                let ready = state.queued_rows >= need
+                    || (state.queued_rows > 0 && (state.finished || state.error.is_some()));
+                if ready {
+                    state.wanted = 0;
+                    let (pages, wake) = self.take_queued(&mut state, need);
+                    let handoff = demand.withdraw(&mut state);
+                    drop(state);
+                    if let Some(handoff) = handoff {
+                        handoff.submit();
+                    }
+                    for publisher in wake {
+                        publisher.wake();
+                    }
+                    #[cfg(test)]
+                    delivery_probe::check(self);
+                    return Ok(Some(pages));
+                }
+                if terminal && state.queued_rows == 0 {
+                    state.wanted = 0;
+                    let error = state.error.clone();
+                    drop(state);
+                    return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
+                }
+                state.wanted = need;
+                // The writer now waits for `need` rows: the publishers waiting
+                // for room (registered under this lock) go on.
+                if !state.blocked.is_empty() {
+                    let wake = std::mem::take(&mut state.blocked);
+                    drop(state);
+                    for publisher in wake {
+                        publisher.wake();
+                    }
+                    state = lock(&self.state);
+                    continue;
+                }
+                let helped;
+                (state, helped) = self.help(state);
+                if helped {
+                    continue;
+                }
+            } else if !hold {
+                let delivery = if let Some((page, offset)) = state.remainder.take() {
+                    Some((page, offset, Vec::new()))
+                } else if let Some(page) = state.page.take() {
+                    if !self.quiet {
+                        eprintln!(
+                            "TiForth SQL Push take projection={} page={} rows={}",
+                            self.projection,
+                            state.accepted,
+                            page.batch.num_rows()
+                        );
+                    }
+                    state.parked = false;
+                    Some((page, 0, std::mem::take(&mut state.blocked)))
+                } else {
+                    None
+                };
+                if let Some((page, offset, wake)) = delivery {
+                    let end = offset + required_rows.max(1).min(page.batch.num_rows() - offset);
+                    if end < page.batch.num_rows() {
+                        state.remainder = Some((Arc::clone(&page), end));
+                    }
+                    let handoff = demand.withdraw(&mut state);
+                    drop(state);
+                    if let Some(handoff) = handoff {
+                        handoff.submit();
+                    }
+                    for publisher in wake {
+                        publisher.wake();
+                    }
+                    #[cfg(test)]
+                    delivery_probe::check(self);
+                    return Ok(Some(vec![(page, offset..end)]));
+                }
+                if terminal {
+                    let error = state.error.clone();
+                    drop(state);
+                    return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
+                }
+                let helped;
+                (state, helped) = self.help(state);
+                if helped {
+                    continue;
+                }
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Proof {
+    Off,
+    PauseFirst,
+    FailFirst,
+    CloseFirst,
+}
+
+impl Proof {
+    fn mode() -> Self {
+        match std::env::var("TIFORTH_EXPERIMENT_SQL_PUSH_PROOF").as_deref() {
+            Ok("pause-first") => Self::PauseFirst,
+            Ok("fail-first") => Self::FailFirst,
+            Ok("close-first") => Self::CloseFirst,
+            _ => Self::Off,
+        }
+    }
+}
+
+// Only one ready job can hold the future. A wake during a poll schedules
+// another job after Pending, so another CPU worker never waits for that poll.
+struct HostTask {
+    state: Mutex<PollState>,
+    outlet: Arc<Outlet>,
+}
+
+struct PollState {
+    future: Option<BoxFuture<'static, ()>>,
+    notified: bool,
+    // A pool job for this task is queued and has not started.
+    scheduled: bool,
+}
+
+impl HostTask {
+    /// Marks a pending notification for a pool poll unless one is queued.
+    fn claim_for_pool(&self) -> bool {
+        let mut state = lock(&self.state);
+        if state.notified && state.future.is_some() && !state.scheduled {
+            state.scheduled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Queues the pool poll `claim_for_pool` marked.
+    fn enqueue(this: &Arc<Self>) {
+        let task = Arc::clone(this);
+        #[cfg(test)]
+        this.outlet.jobs.pool_job();
+        worker_pool::enqueue_public(Box::new(move || {
+            lock(&task.state).scheduled = false;
+            Self::poll_once(&task);
+        }));
+    }
+
+    /// After a wake: the pool polls unless the run's waiting threads do.
+    fn schedule(this: &Arc<Self>) {
+        if !this.outlet.keeps_poll() && this.claim_for_pool() {
+            Self::enqueue(this);
+        }
+        this.outlet.signal();
+    }
+
+    /// A notification is pending and no thread holds the future.
+    fn is_ready(&self) -> bool {
+        let state = lock(&self.state);
+        state.notified && state.future.is_some()
+    }
+
+    /// Polls the future once if a notification is pending. A thread that
+    /// finds the future taken by another poll, or the notification already
+    /// consumed, returns at once instead of waiting for that poll.
+    fn poll_once(task: &Arc<Self>) {
+        let mut future = {
+            let mut state = lock(&task.state);
+            if !state.notified {
+                return;
+            }
+            let Some(future) = state.future.take() else {
+                return;
+            };
+            state.notified = false;
+            future
+        };
+        #[cfg(test)]
+        if !helping(&task.outlet) {
+            task.outlet.jobs.pool_poll();
+        }
+        let waker = waker_ref(task);
+        if future
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+        {
+            task.outlet.yielded(&waker);
+            let mut state = lock(&task.state);
+            state.future = Some(future);
+            if state.notified {
+                drop(state);
+                Self::schedule(task);
+            }
+        } else {
+            task.outlet.retire_producer(task);
+        }
+    }
+}
+
+impl ArcWake for HostTask {
+    fn wake_by_ref(this: &Arc<Self>) {
+        let mut state = lock(&this.state);
+        if !state.notified {
+            state.notified = true;
+            if state.future.is_some() {
+                drop(state);
+                Self::schedule(this);
+            }
+        }
+    }
+}
+
+struct ChargedChunk {
+    chunk: Chunk,
+    tracker: Arc<tidb_memory::Tracker>,
+}
+
+impl Drop for ChargedChunk {
+    fn drop(&mut self) {
+        self.tracker.replace_bytes_used(0);
+    }
+}
+
+// NativeCopResponse retains its request-local leaf, but not the execution
+// handle its transport bound it under. CancelHandle registers children weakly.
+// Keep that intermediate owner alive exactly as long as the real response;
+// otherwise retiring the fragment cannot wake an already running RPC.
+#[derive(Debug)]
+struct ScopedClient(Arc<dyn tidb_txnkv::Client>);
+
+impl tidb_txnkv::Client for ScopedClient {
+    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+        Box::new(ScopedResponse {
+            response: self.0.send(request),
+            _execution: Arc::clone(request.execution_cancellation()),
+        })
+    }
+
+    fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
+        self.0.is_request_type_supported(request_type, sub_type)
+    }
+}
+
+struct ScopedResponse {
+    response: Box<dyn tidb_txnkv::Response + Send>,
+    _execution: Arc<tidb_txnkv::CancelHandle>,
+}
+
+impl tidb_txnkv::Response for ScopedResponse {
+    fn next(
+        &mut self,
+    ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+        self.response.next()
+    }
+
+    fn next_with_required_rows(
+        &mut self,
+        rows: usize,
+    ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+        self.response.next_with_required_rows(rows)
+    }
+
+    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+        self.response.close()
+    }
+
+    fn limiter_wait_stats(&self) -> tidb_txnkv::LimiterWaitStats {
+        self.response.limiter_wait_stats()
+    }
+
+    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+        self.response.cop_info()
+    }
+
+    fn store_batch_counts(&self) -> Option<Arc<tidb_txnkv::StoreBatchCounts>> {
+        self.response.store_batch_counts()
+    }
+}
+
+struct Source {
+    reader: Box<dyn Executor>,
+    input: Option<ChargedChunk>,
+    // The partition-window fixture's per-read line, switched when the source
+    // opens rather than on every read.
+    read_trace: bool,
+}
+
+impl Source {
+    fn open(
+        &mut self,
+        statement: &crate::StatementMemory,
+        projection: i32,
+    ) -> Result<(), ExecError> {
+        self.reader.open()?;
+        let input = ChargedChunk {
+            chunk: self.reader.new_chunk(),
+            tracker: statement.operator_tracker(i64::from(projection)),
+        };
+        input.tracker.consume(input.chunk.memory_usage());
+        check(statement)?;
+        self.input = Some(input);
+        self.read_trace = std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on");
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        schema: &SchemaRef,
+        memory: &HostMemory,
+        statement: &crate::StatementMemory,
+        outlet: &Outlet,
+    ) -> Result<Option<Page>, ExecError> {
+        check(statement)?;
+        let input = self.input.as_mut().expect("opened reader");
+        let before = input.chunk.memory_usage();
+        // The source mutex is held. This is the admission point even for a
+        // worker queued before Close or a peer failure. Native Next can
+        // consume buffered rows without ever consulting its transport.
+        outlet.check_producer()?;
+        let result = {
+            // No executor's Next counts this read, wherever the step runs:
+            // the old driver read on its own lanes, where none was current.
+            // A step the writer runs inline would otherwise add the native
+            // rows to the input of the Next the writer is in.
+            let _no_next = ruv2::with_next_io_acc(None);
+            self.reader.next(&mut input.chunk)
+        };
+        if self.read_trace {
+            std::eprintln!(
+                "TiForth Partition Window window={} phase=native event=next rows={} worker={:?}",
+                outlet.projection, input.chunk.num_rows(), std::thread::current().id(),
+            );
+        }
+        input.tracker.consume(input.chunk.memory_usage() - before);
+        result?;
+        let rows = input.chunk.num_rows();
+        if rows == 0 {
+            return Ok(None);
+        }
+        // An already-admitted Next may return rows after retirement.
+        // Recheck before charging the statement for a frozen Arrow page.
+        outlet.check_producer()?;
+        input_page(&input.chunk, schema, self.reader.ret_field_types(), memory)
+            .map(Some)
+            .map_err(|e| diagnostic(statement, e))
+    }
+}
+
+fn close_sources(sources: &[Arc<Mutex<Source>>]) -> Result<(), ExecError> {
+    let mut first_error = Ok(());
+    for source in sources {
+        let closed = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            let mut source = lock(source);
+            source.input.take();
+            source.reader.close()
+        });
+        if first_error.is_ok() {
+            first_error = closed;
+        }
+    }
+    first_error
+}
+
+pub(super) fn native_reader(
+    reader: &mut Box<dyn Executor>,
+) -> &mut crate::table_reader::TableReaderExecutor {
+    reader
+        .union_scan_reader()
+        .and_then(|reader| reader.downcast_mut())
+        .expect("push binding requires an unopened ordinary TableReader")
+}
+
+// The native reader retains its own Next meter. These three executors instead
+// run as BP pipes: reader I/O on another worker and outlet fetches on the writer
+// cannot measure their parent/child boundaries with nested Next calls.
+#[derive(Clone, Default)]
+struct StageMeters {
+    selection: Option<Ruv2NextCache>,
+    limit: Option<Ruv2NextCache>,
+    projection: Option<Ruv2NextCache>,
+}
+
+impl StageMeters {
+    fn record(
+        &self,
+        stages: StageCounts,
+        limit_rows: Option<usize>,
+        input_cols: usize,
+        output_cols: usize,
+    ) {
+        let record = |cache: &Option<Ruv2NextCache>, input_rows, output_rows, output_cols| {
+            if let Some(cache) = cache {
+                add_ruv2_executor_metric_cached(
+                    &cache.metrics,
+                    cache.info,
+                    &cache.recorder,
+                    input_rows as i64,
+                    output_rows as i64,
+                    calc_cell_count(input_rows, input_cols),
+                    calc_cell_count(output_rows, output_cols),
+                );
+            }
+        };
+        record(
+            &self.selection,
+            stages.input_rows,
+            stages.kept_rows,
+            input_cols,
+        );
+        if let Some(emitted) = limit_rows {
+            // A final survivor run may be longer than the remaining LIMIT.
+            record(&self.limit, stages.kept_rows, emitted, input_cols);
+        }
+        // Projection is 1:1. Native Next charges its input and output only
+        // after projection succeeds; a child can have handed it more rows.
+        record(
+            &self.projection,
+            stages.projected_rows,
+            stages.projected_rows,
+            output_cols,
+        );
+    }
+}
+
+enum PushBinding {
+    Projection(Binding),
+    Window(window::WindowBinding),
+    PartitionWindow(partition_window::PartitionWindowBinding),
+}
+
+impl PushBinding {
+    fn output_schema(&self) -> &ArrowSchema {
+        match self {
+            Self::Projection(binding) => &binding.output_schema,
+            Self::Window(binding) => &binding.output,
+            Self::PartitionWindow(binding) => &binding.window.output,
+        }
+    }
+}
+
+pub(super) struct SqlPush {
+    tcp_probe: Option<Arc<crate::tiforth_window_tcp_probe::Probe>>,
+    meta: ExecutorMeta,
+    binding: PushBinding,
+    statement: crate::StatementMemory,
+    // Whether `statement` is in the host-parity trace subject, asked when the
+    // executor opens rather than on every Next.
+    joins_subject: Option<bool>,
+    sources: Vec<Arc<Mutex<Source>>>,
+    dop: usize,
+    reader_id: i32,
+    projection_id: i32,
+    limit: Option<(i32, NonZeroUsize)>,
+    meters: StageMeters,
+    // The route's run, on the adapter's runner.
+    runner: Option<host_run::StatementRun>,
+}
+
+pub(super) fn executor(
+    binding: Binding,
+    reader: Box<dyn Executor>,
+    second: Option<Box<dyn Executor>>,
+    dop: usize,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    projection_id: i32,
+    limit: Option<(i32, NonZeroUsize)>,
+) -> Box<SqlPush> {
+    let split = second.is_some();
+    let scoped = ctx.clone().with_coprocessor_worker_scope();
+    let mut sources = Vec::new();
+    for (index, mut reader) in std::iter::once(reader).chain(second).enumerate() {
+        let native = native_reader(&mut reader);
+        if split {
+            native.assign_tiforth_half(index == 1);
+        }
+        native.scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
+        sources.push(Arc::new(Mutex::new(Source {
+            reader,
+            input: None,
+            read_trace: false,
+        })));
+    }
+    let meter = |ty| Ruv2NextCache::new(ty, ctx.ruv2_metrics());
+    let BoundOperator::Projection {
+        selection: Some(selected),
+        ..
+    } = &binding.operator
+    else {
+        unreachable!("push binding requires a local Selection and Projection");
+    };
+    let meters = StageMeters {
+        selection: selected.meter.clone(),
+        limit: limit.and_then(|_| meter("*executor.LimitExec")),
+        projection: meter("*executor.ProjectionExec"),
+    };
+    Box::new(SqlPush {
+        tcp_probe: None,
+        dop,
+        binding: PushBinding::Projection(binding),
+        meta,
+        statement: scoped.statement_memory(),
+        joins_subject: None,
+        reader_id,
+        projection_id,
+        limit,
+        meters,
+        sources,
+        runner: None,
+    })
+}
+
+/// A single ordered child chunk stream feeds one Window pipe.
+pub(in crate::driver::physical_builder) fn window_executor(
+    binding: window::WindowBinding,
+    reader: Box<dyn Executor>,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    window_id: i32,
+) -> Box<dyn Executor> {
+    make_window_executor(
+        PushBinding::Window(binding),
+        reader,
+        meta,
+        ctx,
+        reader_id,
+        window_id,
+    )
+}
+
+pub(in crate::driver::physical_builder) fn partition_window_executor(
+    binding: partition_window::PartitionWindowBinding,
+    reader: Box<dyn Executor>,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    window_id: i32,
+) -> Box<dyn Executor> {
+    make_window_executor(
+        PushBinding::PartitionWindow(binding),
+        reader,
+        meta,
+        ctx,
+        reader_id,
+        window_id,
+    )
+}
+
+fn make_window_executor(
+    binding: PushBinding,
+    mut reader: Box<dyn Executor>,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    window_id: i32,
+) -> Box<dyn Executor> {
+    let scoped = ctx.clone().with_coprocessor_worker_scope();
+    native_reader(&mut reader)
+        .scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
+    Box::new(SqlPush {
+        tcp_probe: None,
+        binding,
+        meta,
+        statement: scoped.statement_memory(),
+        joins_subject: None,
+        sources: vec![Arc::new(Mutex::new(Source {
+            reader,
+            input: None,
+            read_trace: false,
+        }))],
+        dop: 1,
+        reader_id,
+        projection_id: window_id,
+        limit: None,
+        meters: StageMeters::default(),
+        runner: None,
+    })
+}
+
+pub(in crate::driver::physical_builder) fn is_window_reader(reader: &mut Box<dyn Executor>) -> bool {
+    reader.union_scan_reader()
+        .is_some_and(|native| native.is::<crate::table_reader::TableReaderExecutor>())
+}
+
+// Armed before the native reader opens (and creates its requests).
+struct ReaderScope {
+    statement: crate::StatementMemory,
+    outlet: Arc<Outlet>,
+    // The run's pipeline drivers, woken on KILL and stop.
+    wakes: Mutex<Vec<GroupNotify>>,
+}
+
+impl ReaderScope {
+    fn new(statement: crate::StatementMemory, outlet: Arc<Outlet>) -> Self {
+        Self {
+            statement,
+            outlet,
+            wakes: Mutex::default(),
+        }
+    }
+
+    fn register_wake(&self, wake: GroupNotify) {
+        lock(&self.wakes).push(wake);
+    }
+
+    fn notify_partition(&self) {
+        let wakes = lock(&self.wakes).clone();
+        for wake in wakes {
+            wake.notify();
+        }
+    }
+
+    fn subscribe(self: &Arc<Self>) -> tidb_sqlkiller::KillSubscription {
+        let scope = Arc::downgrade(self);
+        self.statement.sql_killer().subscribe_kill(move |error| {
+            if let Some(scope) = scope.upgrade() {
+                scope.outlet.interrupt(error.into());
+                scope.statement.cancel_coprocessor_workers();
+                scope.notify_partition();
+            }
+        })
+    }
+}
+
+impl Drop for ReaderScope {
+    fn drop(&mut self) {
+        self.statement.cancel_coprocessor_workers();
+    }
+}
+
+struct GroupJoin {
+    remaining: usize,
+}
+
+struct ProducerGroup {
+    outlet: Arc<Outlet>,
+    statement: crate::StatementMemory,
+    // BP tasks, for the end lines.
+    tasks: usize,
+    join: Mutex<GroupJoin>,
+    complete: mpsc::Sender<()>,
+    progress: PushProgress,
+    meters: StageMeters,
+    input_cols: usize,
+    output_cols: usize,
+}
+
+impl ProducerGroup {
+    /// Spawns one producer. It retires in `scope`, as its steps run: the
+    /// group's end (the last retirement's lines) belongs to the statement's
+    /// trace subject whichever thread polled the producer last.
+    fn spawn(
+        self: &Arc<Self>,
+        scope: host_run::StepScope,
+        producer: impl Future<Output = Result<(), ExecError>> + Send + 'static,
+    ) {
+        // Capture the statement's labels before submitting each independent poll.
+        let producer = with_producer_labels(AssertUnwindSafe(producer).catch_unwind());
+        let group = self.clone();
+        let future = async move {
+            let end = producer
+                .await
+                .unwrap_or_else(|_| Err(ExecError::internal("TiForth producer panicked")));
+            scope.enter(|| group.retire(end));
+        }
+        .boxed();
+        let task = Arc::new(HostTask {
+            state: Mutex::new(PollState {
+                future: Some(future),
+                notified: false,
+                scheduled: false,
+            }),
+            outlet: self.outlet.clone(),
+        });
+        self.outlet.register_producer(&task);
+        HostTask::wake_by_ref(&task);
+    }
+
+    fn retire(&self, end: Result<(), ExecError>) {
+        if let Err(error) = end {
+            self.outlet.fail_producer(&self.statement, error);
+        }
+        let mut join = lock(&self.join);
+        join.remaining -= 1;
+        #[cfg(test)]
+        {
+            let mut state = lock(&self.outlet.state);
+            state.retired_producers += 1;
+            state.retired_in_subject.push((
+                super::row_executor_trace::enabled(),
+                std::thread::current().id(),
+            ));
+            drop(state);
+            self.outlet.changed.notify_all();
+        }
+        if join.remaining != 0 {
+            return;
+        }
+        // Only the last retirement publishes a terminal.
+        drop(join);
+        let (counts, limit_rows) = self.progress.snapshot();
+        self.meters
+            .record(counts, limit_rows, self.input_cols, self.output_cols);
+        self.outlet.finish(self.tasks, counts);
+        let _ = self.complete.send(());
+        self.outlet.signal();
+    }
+}
+
+struct Run {
+    tcp_probe: Option<Arc<crate::tiforth_window_tcp_probe::Probe>>,
+    scope: Arc<ReaderScope>,
+    kill_subscription: Option<tidb_sqlkiller::KillSubscription>,
+    done: mpsc::Receiver<()>,
+    proof: Proof,
+}
+
+impl Run {
+    fn stop(&self, error: Option<ExecError>) {
+        drop(self.scope.outlet.close(error));
+        // A writer wake only reaches a blocked sink. A refill waiting on
+        // transport must receive native cancellation BEFORE the producer join.
+        self.scope.statement.cancel_coprocessor_workers();
+        self.scope.notify_partition();
+        if let Some(probe) = &self.tcp_probe {
+            probe.disarm_on_stop();
+        }
+    }
+
+    fn write_next(
+        &mut self,
+        statement: &crate::StatementMemory,
+        output_schema: &ArrowSchema,
+        types: &[FieldType],
+        req: &mut Chunk,
+    ) -> Result<(), ExecError> {
+        check(statement)?;
+        let taken = self
+            .scope
+            .outlet
+            .take_rows(req.required_rows(), &mut self.proof)?;
+        for (page, rows) in taken.into_iter().flatten() {
+            write_page(&page.batch, rows, output_schema, types, req)?;
+        }
+        check(statement)?;
+        lock(&self.scope.outlet.state).check_open()
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Unsubscribe and synchronize before another Open renews this
+        // reader's coprocessor scope or reuses its SQL killer.
+        drop(self.kill_subscription.take());
+        self.stop(None);
+        self.scope.outlet.join_killed_page_release();
+        // No producer or queued read can outlive the originating statement.
+        self.scope.outlet.join_producers(&self.done);
+    }
+}
+
+// Push may evaluate the next page before the writer asks for it. The binder
+// admits only trees with no reporting calls, including nested arguments.
+// A violated contract must terminate the fragment before it publishes a page.
+fn unexpected_condition(
+    _: usize,
+    _: ConditionLevel,
+    _: ReportedCondition<'_>,
+) -> Result<(), KernelError> {
+    Err(KernelError::TypeMismatch)
+}
+
+impl SqlPush {
+    fn fragment(
+        &self,
+        memory: &HostMemory,
+        projection_output: Arc<ProjectionOutputMemory>,
+    ) -> Result<
+        (
+            SharedPipeOp<ArrowTypes>,
+            SharedPipeOp<ArrowTypes>,
+            SchemaRef,
+            i32,
+        ),
+        ExecError,
+    > {
+        let PushBinding::Projection(binding) = &self.binding else {
+            return Err(ExecError::internal("expected a projection binding"));
+        };
+        let BoundOperator::Projection {
+            outputs,
+            selection: Some(selected),
+        } = &binding.operator
+        else {
+            return Err(ExecError::internal(
+                "TiForth push requires Selection and Projection",
+            ));
+        };
+        let source = lock(&self.sources[0]);
+        let fields = input_fields(source.reader.as_ref())
+            .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
+        let input =
+            LogicalSchema::new(&fields, [0; 32]).map_err(|e| diagnostic(&self.statement, e))?;
+        let schema = Arc::new(input_schema(&fields));
+        let flags = binding.statement_policy.0;
+        #[cfg(test)]
+        let _selection_scope = tiforth_expression::host_parity_binding::planning("selection");
+        let plan = selection_pipe::SelectionPlan::compile(&selected.predicate, input)
+            .map_err(|e| diagnostic(&self.statement, e))?;
+        let selection = selection_pipe::SelectionPipe::from_bound(plan, memory.clone(), self.dop)
+            .with_statement(flags, unexpected_condition);
+        #[cfg(test)]
+        let _projection_scope = tiforth_expression::host_parity_binding::planning("projection");
+        let projection = Projection::build_bound(outputs, input, memory.clone(), 0)
+            .map_err(|e| diagnostic(&self.statement, e))?
+            .with_output_effect_order(binding.output_effect_order)
+            .with_statement(flags, unexpected_condition);
+        let projection = SqlProjectionPipe {
+            projection,
+            statement: self.statement.clone(),
+            outputs: projection_output,
+            warning_batch: None,
+            pending_input: Mutex::default(),
+            session_id: tidb_exprctx::Columns::connection_id(&binding.statement_policy.1),
+        };
+        Ok((
+            Arc::new(selection),
+            Arc::new(projection),
+            schema,
+            selected.id,
+        ))
+    }
+}
+
+/// The ranges of a push or Window route as the run's read service reads
+/// them, as the push driver read them: an empty queue is refilled with one
+/// page of each range not at its end (two ranges are read at once), and
+/// the queue is delivered in range order.
+struct RangeRead {
+    readers: Vec<Arc<Mutex<Source>>>,
+    exhausted: Vec<bool>,
+    ready: VecDeque<(usize, Page)>,
+    // The lanes reading two ranges at once.
+    lanes: Option<LanePool>,
+    schema: SchemaRef,
+    memory: HostMemory,
+    statement: crate::StatementMemory,
+    outlet: Arc<Outlet>,
+}
+
+impl RangeRead {
+    fn refill(&mut self) -> Result<(), ExecError> {
+        let mut pages = Vec::new();
+        if let [source] = self.readers.as_slice() {
+            // The read service's step already carries the statement's labels
+            // and recovers a native panic.
+            let page = lock(source)
+                .read(&self.schema, &self.memory, &self.statement, &self.outlet)
+                .unwrap_or_else(|error| {
+                    self.outlet.fail_producer(&self.statement, error);
+                    None
+                });
+            pages.push((0, page));
+        } else {
+            let lanes = self
+                .lanes
+                .get_or_insert_with(|| LanePool::new("tidb-tiforth-reader", 2));
+            let labels = labels::goroutine_labels();
+            // This read step waits for both reads: a failing read acts for
+            // the step's I/O lane, so the pulls its failure hands to the
+            // lanes do not wait for the lane this step holds.
+            let lane = host_run::LanePull::current();
+            let mut replies = Vec::new();
+            for (index, source) in self.readers.iter().enumerate() {
+                if self.exhausted[index] {
+                    continue;
+                }
+                let source = source.clone();
+                let scope = self.statement.clone();
+                let outlet = self.outlet.clone();
+                let schema = self.schema.clone();
+                let memory = self.memory.clone();
+                let labels = labels.clone();
+                let (reply, result) = mpsc::channel();
+                let submitted = lanes.submit(move || {
+                    let _lane = host_run::LanePull::adopt(lane);
+                    let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                        with_worker_labels(labels.as_ref(), || {
+                            lock(&source).read(&schema, &memory, &scope, &outlet)
+                        })
+                    });
+                    let page = read.unwrap_or_else(|error| {
+                        outlet.fail_producer(&scope, error);
+                        None
+                    });
+                    if let Some(page) = &page {
+                        eprintln!(
+                            "TiForth Source refill range={index} rows={}",
+                            page.num_rows()
+                        );
+                    }
+                    let _ = reply.send(page);
+                });
+                if submitted.is_err() {
+                    self.outlet.fail_producer(
+                        &self.statement,
+                        ExecError::internal("TiForth reader pool closed"),
+                    );
+                    break;
+                }
+                replies.push((index, result));
+            }
+            // Every admitted read returns before this one does, even after a
+            // sibling failed.
+            for (index, result) in replies {
+                let page = result.recv().unwrap_or_else(|_| {
+                    self.outlet.fail_producer(
+                        &self.statement,
+                        diagnostic(&self.statement, "reader did not return"),
+                    );
+                    None
+                });
+                pages.push((index, page));
+            }
+        }
+        self.outlet.check_producer()?;
+        for (index, page) in pages {
+            if let Some(page) = page {
+                self.ready.push_back((index, page));
+            } else {
+                self.exhausted[index] = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl host_run::NativeRead for RangeRead {
+    fn read(&mut self) -> Result<Option<Page>, ExecError> {
+        if self.ready.is_empty() && self.exhausted.contains(&false) {
+            self.refill()?;
+        }
+        let page = self.ready.pop_front();
+        if self.readers.len() == 2 {
+            if let Some((index, page)) = &page {
+                eprintln!(
+                    "TiForth Source deliver range={index} rows={} pending={}",
+                    page.num_rows(),
+                    self.ready.len()
+                );
+            }
+        }
+        Ok(page.map(|(_, page)| page))
+    }
+}
+
+impl SqlPush {
+    /// The push and ordinary Window routes: one run on the adapter's
+    /// runner, reading ahead of the writer as the push driver did.
+    fn open_on_runner(
+        &mut self,
+        statement: crate::StatementMemory,
+        memory: HostMemory,
+    ) -> Result<(), ExecError> {
+        let id = self.projection_id;
+        let progress = PushProgress::default();
+        let projection_output = Arc::new(ProjectionOutputMemory::default());
+        let (name, pipes, schema, tasks, limit, selection_id, proof) = match &self.binding {
+            PushBinding::Projection(_) => {
+                let (selection, projection, schema, selection_id) =
+                    self.fragment(&memory, projection_output.clone())?;
+                if self.dop == 0 {
+                    return Err(diagnostic(
+                        &statement,
+                        "catalog push requires at least one BP task",
+                    ));
+                }
+                // The LIMIT path keeps its serial read and early stop.
+                let limit = self.limit.map(|(_, rows)| rows);
+                let tasks = if limit.is_some() { 1 } else { self.dop };
+                let pipes = stages::pipes(selection, projection, limit, &progress, tasks);
+                (
+                    "catalog Selection and Projection",
+                    pipes,
+                    schema,
+                    tasks,
+                    limit,
+                    Some(selection_id),
+                    Proof::mode(),
+                )
+            }
+            PushBinding::Window(binding) => {
+                let pipe = binding.run_pipe(&memory, &statement, self.tcp_probe.as_ref())?;
+                (
+                    binding.name(),
+                    vec![pipe],
+                    binding.input.clone(),
+                    1,
+                    None,
+                    None,
+                    Proof::Off,
+                )
+            }
+            PushBinding::PartitionWindow(_) => {
+                unreachable!("the partition window runs its own stages")
+            }
+        };
+        #[cfg(test)]
+        tiforth_expression::host_parity_binding::graph();
+        let mut run = host_run::StatementRun::open_with(
+            &statement,
+            id,
+            host_run::RunOptions {
+                on_demand: false,
+                quiet: false,
+                report_help: false,
+                step_events: false,
+                // The native window fills its chunk across partitions; a projection does not.
+                fill: matches!(self.binding, PushBinding::Window(_))
+                    .then(|| self.meta.max_chunk_size())
+                    .unwrap_or(0),
+            },
+            host_run::RunReport {
+                tasks,
+                progress: progress.clone(),
+                meters: self.meters.clone(),
+                input_cols: schema.fields().len(),
+                output_cols: self.meta.ret_field_types().len(),
+                proof,
+                projection_output,
+            },
+        );
+        run.set_tcp_probe(self.tcp_probe.clone());
+        let host = run.host("tidb-tiforth-reader", 1);
+        let outlet = host.reader_scope().outlet.clone();
+        for (index, source) in self.sources.iter().enumerate() {
+            let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+                check(&statement)?;
+                lock(&outlet.state).check_open()?;
+                lock(source).open(&statement, id)?;
+                lock(&outlet.state).check_open()
+            });
+            if let Err(error) = opened {
+                drop(host);
+                drop(run);
+                let _ = close_sources(&self.sources[..=index]);
+                return Err(error);
+            }
+        }
+        match &self.binding {
+            PushBinding::Projection(binding) => {
+                let selection_id = selection_id.expect("bound Selection");
+                if !binding.signatures.is_empty() {
+                    eprintln!(
+                        "TiForth SQL bound reader={} selection={selection_id} projection={id} calls={}",
+                        self.reader_id,
+                        binding.signatures.iter()
+                            .map(ScalarFuncSig::as_str_name)
+                            .collect::<Vec<_>>().join(",")
+                    );
+                }
+                let limit_id = self.limit.map_or(0, |(plan_id, _)| plan_id);
+                eprintln!(
+                    "TiForth SQL Push start reader={} selection={selection_id} limit={limit_id} projection={id} capacity=1",
+                    self.reader_id
+                );
+            }
+            PushBinding::Window(_) => {
+                eprintln!(
+                    "TiForth SQL Window open window={id} child={} operator={name}",
+                    self.reader_id
+                );
+            }
+            PushBinding::PartitionWindow(_) => unreachable!("not on this run"),
+        }
+        eprintln!(
+            "TiForth SQL Push group projection={id} dop={tasks} ranges={}",
+            self.sources.len()
+        );
+        // Each page and end a task takes, as the push driver counted its
+        // reads.
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let pulled: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |rows| {
+            let read = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("TiForth SQL Push input projection={id} read={read} rows={rows}");
+        });
+        let input = host.input_with_pulls::<ArrowTypes>(
+            "host reader",
+            Arc::new(Mutex::new(RangeRead {
+                exhausted: vec![false; self.sources.len()],
+                readers: self.sources.clone(),
+                ready: VecDeque::new(),
+                lanes: None,
+                schema,
+                memory,
+                statement: statement.clone(),
+                outlet,
+            })),
+            Some(pulled),
+        );
+        let input: broken_pipeline::SharedSourceOp<ArrowTypes> = if selection_id.is_some() {
+            Arc::new(stages::PushInput {
+                input,
+                progress,
+                limit,
+            })
+        } else {
+            input
+        };
+        let sink = host.outlet::<ArrowTypes>(tasks, None);
+        run.spawn(async move {
+            let pipeline = broken_pipeline::Pipeline::new(
+                name,
+                vec![broken_pipeline::PipelineChannel::new(input, pipes)],
+                sink,
+            );
+            let result = host
+                .run(&pipeline, tasks, &host_run::context::<ArrowTypes>())
+                .await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| window::diagnostic_error(&statement, error))
+        });
+        self.runner = Some(run);
+        Ok(())
+    }
+}
+
+impl SqlPush {
+    /// The partition window: its three stages as one run on the adapter's
+    /// runner, its native reader behind the run's read service.
+    fn open_partition_window(
+        &mut self,
+        statement: crate::StatementMemory,
+        memory: HostMemory,
+    ) -> Result<(), ExecError> {
+        let PushBinding::PartitionWindow(binding) = &self.binding else {
+            unreachable!("a partition window binding");
+        };
+        let id = self.projection_id;
+        let partition = binding.prepare(&memory, &statement, id)?;
+        let run = host_run::StatementRun::open_with(
+            &statement,
+            id,
+            host_run::RunOptions {
+                on_demand: false,
+                quiet: false,
+                // Its outlet printed the line before it ran here.
+                report_help: true,
+                step_events: true,
+                // The native window fills its chunk across partitions.
+                fill: self.meta.max_chunk_size(),
+            },
+            host_run::RunReport {
+                tasks: 1,
+                meters: self.meters.clone(),
+                input_cols: binding.window.input.fields().len(),
+                output_cols: self.meta.ret_field_types().len(),
+                ..Default::default()
+            },
+        );
+        let host = run.host(
+            "tidb-tiforth-window-resume",
+            partition_window::PartitionRun::IO_LANES,
+        );
+        let outlet = host.reader_scope().outlet.clone();
+        for (index, source) in self.sources.iter().enumerate() {
+            let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+                check(&statement)?;
+                lock(&outlet.state).check_open()?;
+                lock(source).open(&statement, id)?;
+                lock(&outlet.state).check_open()
+            });
+            if let Err(error) = opened {
+                drop(host);
+                drop(run);
+                let _ = close_sources(&self.sources[..=index]);
+                return Err(error);
+            }
+        }
+        eprintln!(
+            "TiForth SQL Partition Window open window={id} reader={} replaced_sort={} operator={}",
+            self.reader_id,
+            binding.sort_id,
+            binding.window.name()
+        );
+        eprintln!(
+            "TiForth SQL Push group projection={id} dop=1 ranges={}",
+            self.sources.len()
+        );
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let pulled: Arc<dyn Fn(usize) + Send + Sync> = Arc::new(move |rows| {
+            let read = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("TiForth SQL Push input projection={id} read={read} rows={rows}");
+        });
+        let input = host.input_with_pulls::<ArrowTypes>(
+            "TiDB TableReader",
+            Arc::new(Mutex::new(partition.traced(RangeRead {
+                exhausted: vec![false; self.sources.len()],
+                readers: self.sources.clone(),
+                ready: VecDeque::new(),
+                lanes: None,
+                schema: binding.window.input.clone(),
+                memory,
+                statement: statement.clone(),
+                outlet,
+            }))),
+            Some(pulled),
+        );
+        let sink = host.outlet::<ArrowTypes>(partition.tasks(), None);
+        run.spawn(async move {
+            let result = partition.run(&host, input, sink).await;
+            // Every admitted step returns before the run ends, whatever
+            // the stages did.
+            host.join().await;
+            result
+        });
+        self.runner = Some(run);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl SqlPush {
+    /// The open run, on the runner.
+    fn test_runner(&self) -> &host_run::StatementRun {
+        self.runner.as_ref().expect("a run on the runner")
+    }
+
+    /// The open run's outlet.
+    fn test_outlet(&self) -> &Arc<Outlet> {
+        self.test_runner().outlet()
+    }
+}
+
+impl SqlPush {
+    fn subject(&self) -> impl Drop {
+        let joins = self
+            .joins_subject
+            .unwrap_or_else(|| super::row_executor_trace::joins_subject(&self.statement));
+        super::row_executor_trace::enter_joined(joins)
+    }
+}
+
+impl Executor for SqlPush {
+    fn open(&mut self) -> Result<(), ExecError> {
+        let joins = super::row_executor_trace::joins_subject(&self.statement);
+        self.joins_subject = Some(joins);
+        let _subject = super::row_executor_trace::enter_joined(joins);
+        if self.runner.is_some() {
+            self.close()?;
+        }
+        let statement = self.statement.clone();
+        check(&statement)?;
+        let memory =
+            tidb_tiforth_statement::bind_page(&statement).map_err(|e| diagnostic(&statement, e))?;
+        self.tcp_probe = match &self.binding {
+            PushBinding::Projection(_) | PushBinding::PartitionWindow(_) => None,
+            PushBinding::Window(binding) =>
+                crate::tiforth_window_tcp_probe::Probe::new(&statement, binding.name()),
+        };
+        if matches!(self.binding, PushBinding::PartitionWindow(_)) {
+            return self.open_partition_window(statement, memory);
+        }
+        self.open_on_runner(statement, memory)
+    }
+
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        let _subject = self.subject();
+        req.grow_and_reset(self.meta.max_chunk_size());
+        let result = self
+            .runner
+            .as_mut()
+            .ok_or_else(|| ExecError::internal("TiForth push is not open"))
+            .and_then(|runner| {
+                runner.write_next(
+                    self.binding.output_schema(),
+                    self.meta.ret_field_types(),
+                    req,
+                )
+            });
+        let result = result.and_then(|()| match &self.tcp_probe {
+            Some(probe) => probe.hold_first_fetch(|| check(&self.statement)),
+            None => Ok(()),
+        });
+        if let Err(error) = &result {
+            // The client may delay Close after seeing an error. Free capacity
+            // and wake the active transport as soon as the writer stops.
+            if let Some(runner) = &self.runner {
+                runner.stop(Some(error.clone()));
+            }
+        } else if matches!(
+            self.binding,
+            PushBinding::Window(_) | PushBinding::PartitionWindow(_)
+        ) {
+            // Window is 1:1 across lookahead and drain. Attribute each input
+            // once when its result is delivered on the SQL session thread.
+            if let Some(acc) = ruv2::current_next_io_acc() {
+                acc.add_input(req.num_rows(), req.num_cols() - 1);
+            }
+        }
+        result
+    }
+
+    fn close(&mut self) -> Result<(), ExecError> {
+        let _subject = self.subject();
+        drop(self.runner.take());
+        let closed = close_sources(&self.sources);
+        if let Some(probe) = self.tcp_probe.take() {
+            probe.closed();
+        }
+        eprintln!("TiForth SQL Push close projection={}", self.projection_id);
+        closed
+    }
+    fn schema(&self) -> &Schema {
+        self.meta.schema()
+    }
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.meta.ret_field_types()
+    }
+    fn init_cap(&self) -> usize {
+        self.meta.init_cap()
+    }
+    fn max_chunk_size(&self) -> usize {
+        self.meta.max_chunk_size()
+    }
+    fn new_chunk(&self) -> Chunk {
+        self.meta.new_chunk()
+    }
+}
+
+impl Drop for SqlPush {
+    fn drop(&mut self) {
+        if self.runner.is_some() {
+            let _ = self.close();
+        }
+    }
+}
+
+#[path = "tiforth_sql_hashjoin.rs"]
+pub(crate) mod hashjoin;

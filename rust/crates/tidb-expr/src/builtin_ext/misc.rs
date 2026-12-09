@@ -50,11 +50,100 @@ pub(crate) fn tidb_decode_sql_digests(
     truncate_length: Option<&Datum>,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
+    let prepared = match prepare_sql_digests(digests, truncate_length, ctx)? {
+        SqlDigestArguments::Null => return Ok(Datum::Null),
+        SqlDigestArguments::InvalidJson(message) => {
+            ctx.append_go_warning(&crate::expression_errors::ERR_INCORRECT_ARGS, &message);
+            return Ok(Datum::Null);
+        }
+        SqlDigestArguments::Read(prepared) => prepared,
+    };
+    let texts = match ctx.retrieve_sql_digest_texts(prepared.requested()) {
+        Some(Ok(texts)) => texts,
+        // Go `errUnknown.FastGen(...)` (1105), the builtin answering NULL.
+        Some(Err(message)) => {
+            ctx.append_warning(
+                1105,
+                &sql_digest_read_warning(&message),
+            );
+            return Ok(Datum::Null);
+        }
+        None => {
+            return Err(EvalError::Unsupported(
+                "TIDB_DECODE_SQL_DIGESTS needs a session to read statement summaries",
+            ))
+        }
+    };
+    Ok(prepared.finish(&texts))
+}
+
+/// Prepared native digest arguments. Ordered items and SQL truncation policy
+/// are retained until the read completes, without retaining the session.
+pub struct PreparedSqlDigests {
+    items: Vec<serde_json::Value>,
+    requested: Vec<String>,
+    truncate_length: i64,
+}
+
+impl PreparedSqlDigests {
+    /// Unique original string digests, in sorted order.
+    pub fn requested(&self) -> &[String] {
+        &self.requested
+    }
+
+    /// Render the native SQL result with the original JSON item order.
+    pub fn finish(self, texts: &std::collections::HashMap<String, String>) -> Datum {
+        let Self {
+            items,
+            truncate_length: stmt_truncate_length,
+            ..
+        } = self;
+        // Go `json.Marshal(result)` over `[]any` holding nil or the texts.
+        let mut result = String::from("[");
+        for (position, item) in items.iter().enumerate() {
+            if position > 0 {
+                result.push(',');
+            }
+            let text = item
+                .as_str()
+                .and_then(|digest| texts.get(digest))
+                .filter(|text| !text.is_empty());
+            match text {
+                Some(text) => {
+                    let mut stmt = text.as_bytes().to_vec();
+                    if stmt_truncate_length > 0 && stmt.len() as i64 > stmt_truncate_length {
+                        stmt.truncate(stmt_truncate_length as usize);
+                        stmt.extend_from_slice(b"...");
+                    }
+                    result.push_str(&tidb_goruntime::GoString::from_bytes(stmt).to_go_json_literal());
+                }
+                None => result.push_str("null"),
+            }
+        }
+        result.push(']');
+        Datum::new_string_datum(result.into_bytes())
+    }
+}
+
+/// Native outcomes from checking the digest arguments, before starting I/O.
+pub enum SqlDigestArguments {
+    Null,
+    /// The byte-faithful message for warning 1210.
+    InvalidJson(String),
+    Read(PreparedSqlDigests),
+}
+
+/// Apply the native privilege, conversion and JSON checks before starting I/O.
+pub fn prepare_sql_digests(
+    digests: &Datum,
+    truncate_length: Option<&Datum>,
+    ctx: &dyn crate::Columns,
+) -> Result<SqlDigestArguments, EvalError> {
     if !ctx.has_process_privilege() {
         return Err(err_specific_access_denied());
     }
     let Some(digests_str) = crate::arg_eval_type::eval_string(digests)? else {
-        return Ok(Datum::Null);
+        return Ok(SqlDigestArguments::Null);
     };
     let stmt_truncate_length = match truncate_length {
         Some(value) => crate::arg_eval_type::eval_int(value)?.unwrap_or(0),
@@ -72,15 +161,11 @@ pub(crate) fn tidb_decode_sql_digests(
             shown.truncate(ERR_MSG_MAX_LENGTH);
             shown.extend_from_slice(b"...");
         }
-        // Go `errIncorrectArgs.FastGen(...)` (`ErrWrongArguments`, 1210).
-        ctx.append_go_warning(
-            &crate::expression_errors::ERR_INCORRECT_ARGS,
-            &format!(
-                "The argument can't be unmarshalled as JSON array: '{}'",
-                String::from_utf8_lossy(&shown)
-            ),
-        );
-        return Ok(Datum::Null);
+        // Go `errIncorrectArgs.FastGen` (1210).
+        return Ok(SqlDigestArguments::InvalidJson(format!(
+            "The argument can't be unmarshalled as JSON array: '{}'",
+            String::from_utf8_lossy(&shown)
+        )));
     };
     let mut requested: Vec<String> = items
         .iter()
@@ -88,46 +173,16 @@ pub(crate) fn tidb_decode_sql_digests(
         .collect();
     requested.sort_unstable();
     requested.dedup();
-    let texts = match ctx.retrieve_sql_digest_texts(&requested) {
-        Some(Ok(texts)) => texts,
-        // Go `errUnknown.FastGen(...)` (1105), the builtin answering NULL.
-        Some(Err(message)) => {
-            ctx.append_warning(
-                1105,
-                &format!("Retrieving statements information failed with error: {message}"),
-            );
-            return Ok(Datum::Null);
-        }
-        None => {
-            return Err(EvalError::Unsupported(
-                "TIDB_DECODE_SQL_DIGESTS needs a session to read statement summaries",
-            ))
-        }
-    };
-    // Go `json.Marshal(result)` over `[]any` holding nil or the texts.
-    let mut result = String::from("[");
-    for (position, item) in items.iter().enumerate() {
-        if position > 0 {
-            result.push(',');
-        }
-        let text = item
-            .as_str()
-            .and_then(|digest| texts.get(digest))
-            .filter(|text| !text.is_empty());
-        match text {
-            Some(text) => {
-                let mut stmt = text.as_bytes().to_vec();
-                if stmt_truncate_length > 0 && stmt.len() as i64 > stmt_truncate_length {
-                    stmt.truncate(stmt_truncate_length as usize);
-                    stmt.extend_from_slice(b"...");
-                }
-                result.push_str(&tidb_goruntime::GoString::from_bytes(stmt).to_go_json_literal());
-            }
-            None => result.push_str("null"),
-        }
-    }
-    result.push(']');
-    Ok(Datum::new_string_datum(result.into_bytes()))
+    Ok(SqlDigestArguments::Read(PreparedSqlDigests {
+        items,
+        requested,
+        truncate_length: stmt_truncate_length,
+    }))
+}
+
+/// Format the native 1105 warning for a failed restricted read.
+pub fn sql_digest_read_warning(message: &str) -> String {
+    format!("Retrieving statements information failed with error: {message}")
 }
 
 #[derive(Default)]

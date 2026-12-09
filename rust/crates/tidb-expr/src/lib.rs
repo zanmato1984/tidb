@@ -40,6 +40,7 @@ mod builtin_cast;
 mod builtin_control;
 mod builtin_encryption;
 mod builtin_ext;
+pub use builtin_ext::misc::{SqlDigestArguments, prepare_sql_digests, sql_digest_read_warning};
 mod builtin_json;
 mod builtin_other;
 mod builtin_regexp;
@@ -101,6 +102,10 @@ mod regexp;
 pub mod rewriter;
 mod row;
 pub mod scalar_function;
+#[cfg(feature = "tiforth-binding")]
+pub mod tiforth_binding;
+#[cfg(feature = "tiforth-binding")]
+pub mod tiforth_scalar;
 pub mod scalar_subquery;
 pub mod schema;
 pub mod simple_expr;
