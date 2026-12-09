@@ -40,6 +40,15 @@ use crate::WarningCollector;
 
 use tidb_copr::response_channel::*;
 
+/// Decode the optional full MySQL diagnostic bytes. The original UTF-8 `msg`
+/// remains a valid reply from a producer that has not set the new field.
+pub fn sql_diagnostic_message(diagnostic: &tidb_proto::tipb::Error) -> String {
+    match diagnostic.mysql_message.as_deref() {
+        Some(raw) => tidb_hack::raw_bytes::bytes_to_str(raw).into_owned(),
+        None => diagnostic.msg().to_owned(),
+    }
+}
+
 /// The statement-wide consumer of every coprocessor response a select result
 /// reads: Go's `selectResult.fetchResp` merges each response's
 /// `CopRuntimeStats` into `StmtCtx.ExecDetails` (`MergeCopExecDetails`) and
@@ -1016,6 +1025,7 @@ impl SelectResponseIter {
         runtime_stats: Option<&ResponseRuntimeStats>,
     ) -> Result<(), ResponseChannelError> {
         // Go `fetchResp`: release the previous response, charge this one.
+        let bytes = ROW_PARITY_RESPONSE.with_borrow_mut(|slot| slot.take()).unwrap_or(bytes);
         if let Some((tracker, charged)) = self.memory_tracker.as_mut() {
             let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
             tracker.consume(size - *charged);
@@ -1042,7 +1052,7 @@ impl SelectResponseIter {
         if let Some(error) = response.error.as_ref() {
             return Err(ResponseChannelError::SelectResponse {
                 code: error.code.unwrap_or_default(),
-                message: error.msg.clone().unwrap_or_default(),
+                message: sql_diagnostic_message(error),
             });
         }
         if response.intermediate_outputs.len() != self.intermediate_output_types.len() {
@@ -1054,7 +1064,7 @@ impl SelectResponseIter {
         for warning in &response.warnings {
             self.warnings.append_tikv_warning(
                 warning.code.unwrap_or_default(),
-                warning.msg.clone().unwrap_or_default(),
+                sql_diagnostic_message(warning),
             );
         }
         if let (Some(binding), Some(sample), Some(sink)) = (
@@ -1269,4 +1279,18 @@ mod tests {
         assert_eq!(output.num_rows(), 4);
         assert_eq!(output.memory_usage(), 336);
     }
+}
+
+thread_local! {
+    static ROW_PARITY_RESPONSE: std::cell::RefCell<Option<prost::bytes::Bytes>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub fn row_parity_replay_response(raw: Vec<u8>) {
+    ROW_PARITY_RESPONSE.with_borrow_mut(|slot| assert!(slot.replace(raw.into()).is_none()));
+}
+
+pub fn row_parity_replay_consumed() -> bool {
+    ROW_PARITY_RESPONSE.with_borrow_mut(|slot| slot.take().is_none())
 }
