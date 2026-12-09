@@ -332,16 +332,16 @@ impl ClusterPeerClient {
                 for response in responses {
                     let response = tipb::SelectResponse::decode(response.data.as_ref())
                         .map_err(|error| DriverError::unsupported(error.to_string()))?;
-                    if let Some(error) = response.error {
+                    if let Some(error) = response.error.as_ref() {
                         return Err(DriverError::Mysql(MysqlError::sql_error(
                             error.code.unwrap_or(1105) as u16,
-                            error.msg.unwrap_or_default(),
+                            tidb_distsql::select_response::sql_diagnostic_message(error),
                         )));
                     }
                     for warning in &response.warnings {
                         result.warnings.push((
                             warning.code.unwrap_or(1105) as u16,
-                            warning.msg.clone().unwrap_or_default(),
+                            tidb_distsql::select_response::sql_diagnostic_message(warning),
                         ));
                     }
                     result
@@ -400,6 +400,7 @@ impl ClusterPeerClient {
                         warnings: vec![tipb::Error {
                             code: Some(code),
                             msg: Some(message),
+                            mysql_message: None,
                         }],
                         ..Default::default()
                     }
@@ -654,6 +655,7 @@ fn handle_tidb_send_req_err(error: &tikv_client::Error, address: &str) -> (tidb_
             warnings: vec![tipb::Error {
                 code: Some(code),
                 msg: Some(message),
+                mysql_message: None,
             }],
             ..Default::default()
         }
