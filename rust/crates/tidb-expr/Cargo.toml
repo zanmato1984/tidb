@@ -12,7 +12,13 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+tiforth-binding = ["dep:tiforth-expression", "dep:tiforth-types", "dep:tiforth-collation"]
+
 [dependencies]
+tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
+tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
+tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
 tikv-client.workspace = true
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-kv = { path = "../tidb-kv" }
