@@ -531,6 +531,13 @@ pub(crate) enum WeightStringPadding {
     AsBinary,
 }
 
+/// Advisory-lock operation selected by the native function class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdvisoryCall {
+    Acquire,
+    Access,
+}
+
 /// The fields a Go signature struct carries beside its `baseBuiltinFunc`,
 /// for the signatures whose `pbCode` does not name them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -566,6 +573,10 @@ pub(crate) enum SigFields {
     /// Go `builtinAes*Sig.aesModeAttr`: the block encryption mode the class
     /// read at build.
     Aes { mode: tidb_exprctx::BlockEncryptionMode },
+    AdvisoryLock(AdvisoryCall),
+    DigestLookup,
+    /// Native GETVAR and SETVAR signatures, which have no protobuf code.
+    UserVariable { write: bool },
     /// Go `extensionFuncSig`: the extension's definition.
     Extension(crate::extension::ExtensionSig),
 }
