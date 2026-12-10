@@ -1,0 +1,4182 @@
+//! The adapter's one runner for a statement's TiForth pipelines.
+//!
+//! Each pipeline runs through the driver in `pipeline_run`. Its CPU steps go
+//! to the host CPU pool and its I/O steps to this run's own I/O lane; both go
+//! through the run's queue on its outlet, so the thread waiting for a page
+//! can run them as well. A native child is read only by the read service
+//! below, one `next` at a time. Pages reach the SQL writer through the
+//! run's outlet.
+
+use super::*;
+use broken_pipeline::{
+    Awaiter, CompileError, OpOutput, Pipeline, PipelineTypes, SharedAwaiter, SharedResumer,
+    SharedSourceOp, SinkOperator, SourceOperator, TaskContext, TaskHintType, TaskId, TaskStatus,
+};
+use broken_pipeline_schedule::detail::CallbackResumer;
+use std::any::Any;
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use tiforth_operator::spill::{poll_spill, SpillFuture, SpillPoll};
+
+use super::pipeline_run::{DispatchError, DispatchHost, GroupNotify, GroupWait, PipelineRun};
+
+/// The host error of a route's BP types.
+pub(in crate::driver::physical_builder) trait HostError:
+    Sized + Send + 'static
+{
+    fn host(message: &'static str) -> Self;
+
+    /// BP's `compile` rejected a pipeline before any of it ran.
+    fn compile(error: CompileError) -> Self;
+}
+
+impl HostError for ArrowError {
+    fn host(message: &'static str) -> Self {
+        ArrowError::ComputeError(message.into())
+    }
+
+    fn compile(error: CompileError) -> Self {
+        ArrowError::ComputeError(format!("BP rejected the pipeline: {error}"))
+    }
+}
+
+struct Wait(Vec<SharedResumer>);
+
+impl Awaiter for Wait {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn waiters<E: HostError>(wait: &SharedAwaiter) -> Result<&[SharedResumer], E> {
+    wait.as_any()
+        .downcast_ref::<Wait>()
+        .map(|wait| wait.0.as_slice())
+        .ok_or_else(|| E::host("unexpected TiDB BP awaiter"))
+}
+
+/// The BP task context of every run: callback resumers and one awaiter
+/// over all of a step's resumers.
+pub(in crate::driver::physical_builder) fn context<T>() -> Arc<TaskContext<T>>
+where
+    T: PipelineTypes<Context = ()>,
+    T::Error: HostError,
+{
+    Arc::new(TaskContext::new(
+        (),
+        Arc::new(|| Ok(Arc::new(CallbackResumer::default()) as SharedResumer)),
+        Arc::new(|resumers| Ok(Arc::new(Wait(resumers)) as SharedAwaiter)),
+    ))
+}
+
+#[derive(Default)]
+struct DispatchState {
+    active: usize,
+    waiter: Option<Waker>,
+}
+
+#[derive(Default)]
+struct DispatchDrain {
+    state: Mutex<DispatchState>,
+}
+
+impl DispatchDrain {
+    async fn join(&self) {
+        poll_fn(|cx| {
+            let mut state = lock(&self.state);
+            if state.active == 0 {
+                Poll::Ready(())
+            } else {
+                state.waiter = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+struct Admission(Arc<DispatchDrain>);
+
+impl Admission {
+    fn new(drain: &Arc<DispatchDrain>) -> Self {
+        lock(&drain.state).active += 1;
+        Self(drain.clone())
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let wake = {
+            let mut state = lock(&self.0.state);
+            state.active -= 1;
+            if state.active == 0 {
+                state.waiter.take()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.wake();
+        }
+    }
+}
+
+struct Work<F> {
+    step: F,
+    // Release the step and its BP ownership before retiring this admission.
+    _admission: Admission,
+}
+
+struct DispatchTicket<F>(Arc<Mutex<Option<Work<F>>>>);
+
+impl<F> DispatchTicket<F> {
+    fn new(step: F, drain: &Arc<DispatchDrain>) -> Self {
+        Self(Arc::new(Mutex::new(Some(Work {
+            step,
+            _admission: Admission::new(drain),
+        }))))
+    }
+}
+
+impl<F> Drop for DispatchTicket<F> {
+    fn drop(&mut self) {
+        // A queued native job now retains only an empty slot. If it already
+        // acquired the step, its admission keeps the fragment's join pending.
+        let revoked = lock(&self.0).take();
+        drop(revoked);
+    }
+}
+
+/// What a host worker takes on for one of the statement's steps: its
+/// profiler labels, its trace subject and, in host parity, its recorder.
+#[derive(Clone)]
+pub(in crate::driver::physical_builder) struct StepScope {
+    labels: Option<labels::LabelSet>,
+    // Whether a step joins its statement's trace subject, decided once at
+    // capture (`row_executor_trace::joins_subject`), not on every step.
+    joins: bool,
+    #[cfg(test)]
+    forward: Option<crate::host_parity::Forward>,
+    // The steps' events are dropped rather than handed over.
+    #[cfg(test)]
+    drop_events: bool,
+}
+
+impl StepScope {
+    /// Capture on the thread that opens the run. Without `events`, what the
+    /// steps record is dropped, wherever they run.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(super) fn capture(subject: Option<&crate::StatementMemory>, events: bool) -> Self {
+        Self {
+            labels: labels::goroutine_labels(),
+            joins: subject.is_some_and(super::row_executor_trace::joins_subject),
+            #[cfg(test)]
+            forward: crate::host_parity::forward(),
+            #[cfg(test)]
+            drop_events: !events,
+        }
+    }
+
+    pub(super) fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        with_worker_labels(self.labels.as_ref(), || {
+            let _subject = super::row_executor_trace::join(self.joins);
+            #[cfg(test)]
+            return crate::host_parity::with_forward(self.forward.as_ref(), f);
+            #[cfg(not(test))]
+            f()
+        })
+    }
+
+    /// Hand the events recorded on host workers to the opening thread.
+    fn flush(&self) {
+        #[cfg(test)]
+        match &self.forward {
+            Some(forward) if self.drop_events => forward.lock().unwrap().clear(),
+            forward => crate::host_parity::flush_forward(forward.as_ref()),
+        }
+    }
+
+    fn wrap<F: Future + Send + 'static>(self, future: F) -> BoxFuture<'static, F::Output> {
+        let mut future = Box::pin(future);
+        poll_fn(move |cx| self.enter(|| future.as_mut().poll(cx))).boxed()
+    }
+}
+
+/// Dispatches a run's steps to the host CPU pool and the run's I/O lane.
+pub(in crate::driver::physical_builder) struct HostDispatch {
+    io: Arc<LanePool>,
+    scope: StepScope,
+    drain: Arc<DispatchDrain>,
+    // A helped run queues each step where the waiting writer can take it.
+    outlet: Arc<Outlet>,
+    // The BP tasks of this run whose steps may run now, a backend group's
+    // included (`DispatchHost::enter_tasks`).
+    tasks: AtomicUsize,
+    // I/O pulls asked for on one of this run's lanes, run by that lane
+    // after its current step (`LanePull`).
+    deferred_io: Arc<AtomicUsize>,
+}
+
+thread_local! {
+    // The outlet whose I/O lane pull this thread is running, if any.
+    static IO_PULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the calling thread as one of `outlet`'s I/O lanes while a pull
+/// runs. A lane admits no more pulls than it has lanes, and this pull holds
+/// one, so a pull this thread asks for meanwhile (a read step that fails
+/// the producer and hands its queued peer read to the lanes) must not wait
+/// for a lane: the lane runs it after its current step instead.
+pub(super) struct LanePull(usize);
+
+impl LanePull {
+    fn enter(outlet: &Outlet) -> Self {
+        Self(IO_PULL.replace(std::ptr::from_ref(outlet) as usize))
+    }
+
+    /// The lane the calling thread runs a pull for, for a thread that works
+    /// for that pull's step and that the step waits for (`adopt`).
+    pub(super) fn current() -> usize {
+        IO_PULL.get()
+    }
+
+    /// Acts for the lane of `current()` on another thread while the lane's
+    /// step waits for it: a pull asked for here is the lane's to run.
+    pub(super) fn adopt(lane: usize) -> Self {
+        Self(IO_PULL.replace(lane))
+    }
+
+    fn on_lane(outlet: &Outlet) -> bool {
+        IO_PULL.get() == std::ptr::from_ref(outlet) as usize
+    }
+}
+
+impl Drop for LanePull {
+    fn drop(&mut self) {
+        IO_PULL.set(self.0);
+    }
+}
+
+impl HostDispatch {
+    pub(super) fn new(
+        name: &'static str,
+        io_lanes: usize,
+        scope: StepScope,
+        outlet: Arc<Outlet>,
+    ) -> Arc<Self> {
+        let io = Arc::new(LanePool::new(name, io_lanes));
+        let lanes = Arc::downgrade(&io);
+        let pulled = Arc::downgrade(&outlet);
+        let deferred_io = Arc::new(AtomicUsize::new(0));
+        let deferred = deferred_io.clone();
+        // A pull the gate turned away is submitted again once it opens.
+        outlet.set_repost(Arc::new(move |io| {
+            let Some(outlet) = pulled.upgrade() else {
+                return;
+            };
+            #[cfg(test)]
+            outlet.jobs.pool_job();
+            if io {
+                if LanePull::on_lane(&outlet) {
+                    deferred.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                if let Some(lanes) = lanes.upgrade() {
+                    let _ = lanes.submit(Self::pull(outlet, io, deferred.clone()));
+                }
+            } else {
+                worker_pool::enqueue_public(Box::new(Self::pull(outlet, io, deferred.clone())));
+            }
+        }));
+        Arc::new(Self {
+            io,
+            scope,
+            drain: Arc::default(),
+            outlet,
+            tasks: AtomicUsize::new(0),
+            deferred_io,
+        })
+    }
+
+    /// Whether the step dispatched now runs inline: the run has one task
+    /// whose steps may run now, so no other step of it could run meanwhile
+    /// or wait for this one, and the outlet's waiting
+    /// thread is polling the producer with the gate open
+    /// (`Outlet::runs_inline`).
+    fn runs_inline(&self) -> bool {
+        let inline = self.tasks.load(Ordering::SeqCst) == 1 && self.outlet.runs_inline();
+        #[cfg(test)]
+        if inline {
+            self.outlet.jobs.inline_step();
+        } else {
+            self.outlet.jobs.queued_step();
+        }
+        inline
+    }
+
+    /// One lane pull. An I/O lane then runs the pulls asked for on it
+    /// meanwhile (`LanePull`), one queued step each.
+    fn pull(
+        outlet: Arc<Outlet>,
+        io: bool,
+        deferred: Arc<AtomicUsize>,
+    ) -> impl FnOnce() + Send + 'static {
+        move || {
+            let _lane = io.then(|| LanePull::enter(&outlet));
+            let mut pulls = 1;
+            while pulls > 0 {
+                pulls -= 1;
+                if let Some(step) = outlet.pop_step(io) {
+                    if io {
+                        step();
+                    } else {
+                        // A CPU pull runs on a pool thread: the producer
+                        // poll its step's result wakes runs here next, before
+                        // the step is counted done (`carrying`). An I/O lane
+                        // polls no producer.
+                        super::carrying(&outlet, false, step);
+                    }
+                    #[cfg(test)]
+                    outlet.jobs.before_step_done(io);
+                    outlet.step_done();
+                }
+                if io {
+                    pulls += deferred.swap(0, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    fn submit(&self, io: bool, work: Step) -> Result<(), ()> {
+        let helped = lock(&self.outlet.state).help.is_some();
+        if helped {
+            // A lane gets one pull per queued step that no idle waiting
+            // thread takes. Whichever thread removes a step first runs it; a
+            // later pull finds another step or nothing.
+            let [cpu, io_pulls] = self.outlet.queue_step(io, work);
+            for (lane, pulls) in [(false, cpu), (true, io_pulls)] {
+                for _ in 0..pulls {
+                    #[cfg(test)]
+                    self.outlet.jobs.pool_job();
+                    if lane && LanePull::on_lane(&self.outlet) {
+                        self.deferred_io.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    let pull = Self::pull(self.outlet.clone(), lane, self.deferred_io.clone());
+                    if lane {
+                        self.io.submit(pull)?;
+                    } else {
+                        worker_pool::enqueue_public(Box::new(pull));
+                    }
+                }
+            }
+        } else if io {
+            self.io.submit(work)?;
+        } else {
+            worker_pool::enqueue_public(work);
+        }
+        Ok(())
+    }
+
+    /// Runs a host step that is not a BP callback, such as a native read,
+    /// under this run's admission: the run is not joined until it returns.
+    fn spawn(&self, io: bool, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
+        if self.runs_inline() {
+            // Already in the step scope: the producer runs in it.
+            step();
+            return Ok(());
+        }
+        let admission = Admission::new(&self.drain);
+        let scope = self.scope.clone();
+        self.submit(
+            io,
+            Box::new(move || {
+                scope.enter(step);
+                drop(admission);
+            }),
+        )
+    }
+
+    /// Waits until no step admitted by this run can still run.
+    pub(super) async fn join(&self) {
+        self.drain.join().await
+    }
+}
+
+impl<E: HostError> GroupWait<E> for HostDispatch {
+    fn watch(&self, wait: &SharedAwaiter, notify: GroupNotify) -> Result<(), E> {
+        for resumer in waiters::<E>(wait)? {
+            let resumer = resumer
+                .as_any()
+                .downcast_ref::<CallbackResumer>()
+                .ok_or_else(|| E::host("unexpected TiDB BP resumer"))?;
+            let notify = notify.clone();
+            resumer.add_callback(move || notify.notify());
+        }
+        Ok(())
+    }
+
+    fn is_ready(&self, wait: &SharedAwaiter) -> Result<bool, E> {
+        Ok(waiters::<E>(wait)?
+            .iter()
+            .any(|resumer| resumer.is_resumed()))
+    }
+}
+
+impl<T> DispatchHost<T> for HostDispatch
+where
+    T: PipelineTypes,
+    T::Error: HostError,
+{
+    fn enter_tasks(&self, count: usize) {
+        self.tasks.fetch_add(count, Ordering::SeqCst);
+    }
+
+    fn leave_tasks(&self, count: usize) {
+        self.tasks.fetch_sub(count, Ordering::SeqCst);
+    }
+
+    async fn dispatch(
+        &self,
+        lane: TaskHintType,
+        step: impl FnOnce() -> TaskStatus + Send + 'static,
+    ) -> Result<TaskStatus, T::Error> {
+        if self.runs_inline() {
+            // Already in the step scope, and the producer cannot reach its
+            // join while the step runs inside its poll.
+            return Ok(step());
+        }
+        let (reply, done) = oneshot::channel();
+        let ticket = DispatchTicket::new(step, &self.drain);
+        let queued = ticket.0.clone();
+        let scope = self.scope.clone();
+        let worker = move || {
+            let work = lock(&queued).take();
+            if let Some(Work { step, _admission }) = work {
+                if reply.is_canceled() {
+                    drop(step);
+                    return;
+                }
+                let result = scope.enter(step);
+                super::carry_from_here();
+                let _ = reply.send(result);
+            }
+        };
+        self.submit(matches!(lane, TaskHintType::Io), Box::new(worker))
+            .map_err(|()| T::Error::host("TiDB BP I/O lanes closed"))?;
+        let result = done
+            .await
+            .map_err(|_| T::Error::host("TiDB BP worker did not return"));
+        drop(ticket);
+        result
+    }
+}
+
+/// The run's dispatch and statement scope, owned by its producer.
+pub(in crate::driver::physical_builder) struct RunHost {
+    dispatch: Arc<HostDispatch>,
+    scope: Arc<ReaderScope>,
+}
+
+impl RunHost {
+    pub(in crate::driver::physical_builder) fn statement(&self) -> &crate::StatementMemory {
+        &self.scope.statement
+    }
+
+    /// The statement and outlet this run's native readers answer to.
+    pub(super) fn reader_scope(&self) -> &Arc<ReaderScope> {
+        &self.scope
+    }
+
+    /// Runs one pipeline through the driver and returns its sink's
+    /// implicit source.
+    pub(in crate::driver::physical_builder) async fn run<T>(
+        &self,
+        pipeline: &Pipeline<T>,
+        dop: usize,
+        context: &Arc<TaskContext<T>>,
+    ) -> Result<Option<SharedSourceOp<T>>, T::Error>
+    where
+        T: PipelineTypes + 'static,
+        T::Error: HostError,
+    {
+        let run = PipelineRun::default();
+        self.scope.register_wake(run.notifier());
+        let admission = self.scope.clone();
+        let result = run
+            .run(pipeline, dop, context.clone(), &*self.dispatch, move || {
+                check(&admission.statement)
+                    .and_then(|()| admission.outlet.check_producer())
+                    .map_err(|_| T::Error::host("TiDB statement stopped"))
+            })
+            .await;
+        match result {
+            Ok(source) => Ok(source),
+            Err(DispatchError::Compile(error)) => Err(T::Error::compile(error)),
+            Err(DispatchError::Callback(error)) => Err(error),
+            Err(DispatchError::Cancelled) => Err(T::Error::host("TiDB BP stage cancelled")),
+            Err(DispatchError::Panicked) => Err(T::Error::host("TiDB BP stage panicked")),
+        }
+    }
+
+    /// A BP source over one native child, read by this run's read service.
+    pub(in crate::driver::physical_builder) fn input<T: 'static>(
+        &self,
+        name: &'static str,
+        reader: Arc<Mutex<dyn NativeRead>>,
+    ) -> Arc<NativeInput<T>> {
+        self.input_with_pulls(name, reader, None)
+    }
+
+    /// As [`Self::input`], telling `pulled` what each task takes.
+    pub(in crate::driver::physical_builder) fn input_with_pulls<T: 'static>(
+        &self,
+        name: &'static str,
+        reader: Arc<Mutex<dyn NativeRead>>,
+        pulled: Option<Pulled>,
+    ) -> Arc<NativeInput<T>> {
+        let service = Arc::new(ReadService {
+            reader,
+            next_seq: AtomicU64::new(0),
+            state: Mutex::default(),
+            dispatch: self.dispatch.clone(),
+            scope: self.scope.clone(),
+            pulled,
+            #[cfg(test)]
+            after_read: Mutex::default(),
+        });
+        let killed = Arc::downgrade(&service);
+        self.scope.on_kill(Arc::new(move || {
+            if let Some(service) = killed.upgrade() {
+                service.kill();
+            }
+        }));
+        Arc::new(NativeInput {
+            name,
+            service,
+            ordered: AtomicBool::new(false),
+            _types: PhantomData,
+        })
+    }
+
+    /// The BP sink that delivers pages to the SQL writer.
+    pub(in crate::driver::physical_builder) fn outlet<T: 'static>(
+        &self,
+        dop: usize,
+        accepted: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    ) -> Arc<OutletSink<T>> {
+        Arc::new(OutletSink {
+            outlet: self.scope.outlet.clone(),
+            statement: self.scope.statement.clone(),
+            pending: (0..dop).map(|_| Mutex::default()).collect(),
+            accepted,
+            _types: PhantomData,
+        })
+    }
+
+    /// The run's outlet releases the outputs of its `tasks` sink tasks in
+    /// the order of their inputs (`Outlet::release_in_order`): each input's
+    /// number is given where its task takes it (`NativeInput::in_order`, or
+    /// the push route's LIMIT queue). Only for several tasks: one task
+    /// publishes in its input's order anyway.
+    pub(in crate::driver::physical_builder) fn release_in_order(&self, tasks: usize) {
+        if tasks > 1 {
+            self.scope.outlet.release_in_order(tasks);
+        }
+    }
+
+    /// Each sink task of this run holds its page until the writer takes it
+    /// from the one-page outlet (`Outlet::hold_until_taken`).
+    pub(in crate::driver::physical_builder) fn hold_pages_until_taken(&self) {
+        self.scope.outlet.hold_until_taken();
+    }
+
+    /// Fails this run with a task's error in the order of the inputs
+    /// (`Outlet::fail_in_order`).
+    pub(in crate::driver::physical_builder) fn input_ordered_failure(&self) -> InputOrderedFailure {
+        InputOrderedFailure(self.scope.clone())
+    }
+
+    /// Waits for every admitted step of this run.
+    pub(in crate::driver::physical_builder) async fn join(&self) {
+        self.dispatch.join().await
+    }
+}
+
+/// Fails an ordered run in input order: the error of the earliest input
+/// that failed, as the native ProjectionExec returns it.
+#[derive(Clone)]
+pub(in crate::driver::physical_builder) struct InputOrderedFailure(Arc<ReaderScope>);
+
+impl InputOrderedFailure {
+    /// Task `task` failed on its current input with `error`. Ready once
+    /// the run has failed: with `error` if no earlier input failed.
+    pub(in crate::driver::physical_builder) fn fail(
+        &self,
+        task: TaskId,
+        error: ExecError,
+    ) -> SpillFuture<()> {
+        let scope = self.0.clone();
+        Box::pin(async move {
+            scope.outlet.fail_in_order(&scope.statement, task, error).await;
+            Err(ArrowError::ComputeError("TiDB SQL input failed".into()))
+        })
+    }
+}
+
+thread_local! {
+    // Set while a task of an ordered run evaluates on this thread: the
+    // error its calls reported (`keep_task_error`).
+    static TASK_ERROR: std::cell::RefCell<Option<Option<tidb_terror::MysqlError>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs one task's evaluation and returns, with its result, the error it
+/// reported on this thread (`keep_task_error`): several tasks report at
+/// once, and each run keeps the error of its earliest failed input.
+pub(in crate::driver::physical_builder) fn with_task_errors<R>(
+    evaluate: impl FnOnce() -> R,
+) -> (R, Option<tidb_terror::MysqlError>) {
+    /// Puts the enclosing slot back on every exit, a panic included: the
+    /// driver catches a pipe's panic and keeps the thread, and a slot left
+    /// set would swallow a later run's error on this thread.
+    struct Restore(Option<Option<Option<tidb_terror::MysqlError>>>);
+    impl Restore {
+        fn finish(mut self) -> Option<Option<tidb_terror::MysqlError>> {
+            let outer = self.0.take().expect("restored once");
+            TASK_ERROR.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), outer))
+        }
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(outer) = self.0.take() {
+                TASK_ERROR.with(|slot| *slot.borrow_mut() = outer);
+            }
+        }
+    }
+    let restore = Restore(Some(TASK_ERROR.with(|slot| slot.borrow_mut().replace(None))));
+    let result = evaluate();
+    let error = restore.finish();
+    (result, error.flatten())
+}
+
+/// A reported error: kept for the task evaluating on this thread
+/// (`with_task_errors`), or returned to the caller when none does.
+pub(in crate::driver::physical_builder) fn keep_task_error(
+    error: tidb_terror::MysqlError,
+) -> Option<tidb_terror::MysqlError> {
+    TASK_ERROR.with(|slot| match &mut *slot.borrow_mut() {
+        Some(kept) => {
+            // As the one task's slot (`SqlFragment::sql_error`).
+            *kept = Some(error);
+            None
+        }
+        None => Some(error),
+    })
+}
+
+/// A native child executor as the read service sees it.
+pub(in crate::driver::physical_builder) trait NativeRead:
+    Send
+{
+    /// One native `next`, converted. None at the child's end.
+    fn read(&mut self) -> Result<Option<Page>, ExecError>;
+
+    /// [`Self::read`] for the request of BP task `task`.
+    fn read_for(&mut self, task: TaskId) -> Result<Option<Page>, ExecError> {
+        let _ = task;
+        self.read()
+    }
+}
+
+enum Request {
+    Idle,
+    Waiting(SharedResumer),
+    // A page with its number in the child's read order.
+    Ready(Result<Option<(u64, Page)>, ()>),
+}
+
+#[derive(Default)]
+struct InputState {
+    // Per BP task.
+    requests: Vec<Request>,
+    // Tasks waiting for a read, in arrival order.
+    queue: VecDeque<TaskId>,
+    ended: bool,
+    // While set, the read steps that may still start; a request beyond
+    // them waits in the queue without a step (`held`).
+    budget: Option<usize>,
+    held: usize,
+}
+
+/// One native child shared by the tasks of a BP source. Each request of a
+/// task is served by one read step on the run's I/O lane, and the steps
+/// call the child under the reader's own lock, in arrival order, so the
+/// child sees one `next` at a time on whichever thread runs the step.
+/// After the child's end or a failure, the child is not called again.
+pub(in crate::driver::physical_builder) struct NativeInput<T> {
+    name: &'static str,
+    service: Arc<ReadService>,
+    // Each task's page carries its read number to the outlet's ordered
+    // release (`in_order`).
+    ordered: AtomicBool,
+    _types: PhantomData<fn() -> T>,
+}
+
+type Pulled = Arc<dyn Fn(usize) + Send + Sync>;
+
+struct ReadService {
+    // The read service's lock: the only thing that orders native calls.
+    reader: Arc<Mutex<dyn NativeRead>>,
+    // The number of the child's next page, taken under the reader's lock:
+    // the child's read order.
+    next_seq: AtomicU64,
+    // Lock order: the reader, then the run's outlet, then this state.
+    // Nothing calls into the outlet while holding it (`Outlet::prime` asks
+    // `held` under the outlet lock).
+    state: Mutex<InputState>,
+    dispatch: Arc<HostDispatch>,
+    scope: Arc<ReaderScope>,
+    // Told the rows of each page the child returns, under the reader's lock
+    // so that nothing the child traces comes between them, and 0 for each
+    // end a task takes, whether or not it calls the child.
+    pulled: Option<Pulled>,
+    // Tests: a stop point after the child returns, before the state lock.
+    #[cfg(test)]
+    after_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
+}
+
+impl ReadService {
+    fn read_one(&self) {
+        let mut reader = lock(&self.reader);
+        let Some(task) = lock(&self.state).queue.pop_front() else {
+            return;
+        };
+        let ended = lock(&self.state).ended;
+        let result = if ended {
+            Ok(None)
+        } else {
+            // Admission: no native call after a KILL (the statement's kill
+            // signal: an atomic read, no lock, stored before any KILL
+            // subscription runs), Close or a failure.
+            self.check_stopped().and_then(|()| self.scope.outlet.check_producer()).and_then(|()| {
+                // A panic in the native child is its error, as on the old
+                // HashJoin reader: it must not unwind through a lane, the
+                // waiting thread's help or the driver. The step's scope
+                // already carries the statement's labels.
+                #[cfg(test)]
+                NATIVE_READS_HERE.set(NATIVE_READS_HERE.get() + 1);
+                tidb_driver_error::panic_recovery::recover_worker_panic(|| reader.read_for(task))
+            })
+        };
+        if !matches!(result, Ok(Some(_))) {
+            // Recorded before the next step can take the reader: the child
+            // is not called after its end or a failure.
+            lock(&self.state).ended = true;
+        }
+        if let (Ok(Some(page)), Some(pulled)) = (&result, &self.pulled) {
+            pulled(page.num_rows());
+        }
+        let result = result.map(|page| {
+            page.map(|page| (self.next_seq.fetch_add(1, Ordering::Relaxed), page))
+        });
+        drop(reader);
+        let result = result.map_err(|error| {
+            // The writer receives the native error itself.
+            self.scope
+                .outlet
+                .fail_producer(&self.scope.statement, error);
+        });
+        #[cfg(test)]
+        if let Some(stop) = lock(&self.after_read).as_mut() {
+            stop();
+        }
+        let mut state = lock(&self.state);
+        // A KILL while the child ran or since: the page is not stored, and
+        // is released below (never on the KILL's stack). Checked under the
+        // lock the page would be stored under: a signal read as 0 here was
+        // stored after this read, and the KILL's release, queued after that
+        // store, takes this lock after this page is stored and finds it.
+        let (result, stopped) = match result {
+            Ok(Some(page)) => match self.check_stopped() {
+                Ok(()) => (Ok(Some(page)), None),
+                Err(error) => (Err(()), Some((page, error))),
+            },
+            other => (other, None),
+        };
+        let Request::Waiting(resume) =
+            std::mem::replace(&mut state.requests[task], Request::Ready(result))
+        else {
+            unreachable!("a queued read has a waiting task");
+        };
+        drop(state);
+        if let Some((page, error)) = stopped {
+            drop(page);
+            self.scope
+                .outlet
+                .fail_producer(&self.scope.statement, error);
+        }
+        resume.resume();
+    }
+}
+
+impl<T> SourceOperator<T> for NativeInput<T>
+where
+    T: PipelineTypes<Batch = Page>,
+    T::Error: HostError,
+{
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn source(&self, ctx: &TaskContext<T>, task: TaskId) -> Result<OpOutput<Page>, T::Error> {
+        let service = &self.service;
+        let ordered = self.ordered.load(Ordering::Relaxed);
+        if ordered {
+            // The task asks for its next input only once its sink accepted
+            // every output of its current one, if any.
+            service.scope.outlet.order_next(task);
+        }
+        let mut state = lock(&service.state);
+        if state.requests.len() <= task {
+            state.requests.resize_with(task + 1, || Request::Idle);
+        }
+        // The input number this task takes, recorded with the outlet once
+        // the state lock is released: lock order is the outlet, then the
+        // read service (`Outlet::prime` asks `held` under the outlet lock),
+        // so nothing here calls into the outlet under `state`. Recording it
+        // later is safe: no other task can finish this number, and this
+        // task publishes nothing of it before it returns.
+        let mut took = None;
+        let taken = match std::mem::replace(&mut state.requests[task], Request::Idle) {
+            Request::Ready(Ok(Some((seq, page)))) => {
+                if ordered {
+                    took = Some(seq);
+                }
+                Some(Some(page))
+            }
+            Request::Ready(Ok(None)) => Some(None),
+            Request::Ready(Err(())) => return Err(T::Error::host("TiDB native input failed")),
+            Request::Waiting(resume) => {
+                state.requests[task] = Request::Waiting(resume.clone());
+                return Ok(OpOutput::Blocked(resume));
+            }
+            Request::Idle if state.ended => Some(None),
+            Request::Idle => None,
+        };
+        if let Some(page) = taken {
+            drop(state);
+            if let Some(seq) = took {
+                service.scope.outlet.order_take(task, seq);
+            }
+            if let (None, Some(pulled)) = (&page, &service.pulled) {
+                pulled(0);
+            }
+            return Ok(match page {
+                Some(page) => OpOutput::SourcePipeHasMore(page),
+                None => OpOutput::Finished(None),
+            });
+        }
+        let resume = ctx.make_resumer()?;
+        state.requests[task] = Request::Waiting(resume.clone());
+        state.queue.push_back(task);
+        let start = match state.budget.as_mut() {
+            None => true,
+            Some(0) => false,
+            Some(reads) => {
+                *reads -= 1;
+                true
+            }
+        };
+        if !start {
+            state.held += 1;
+        }
+        drop(state);
+        if !start {
+            // The writer waiting for this run to need a read learns it.
+            service.scope.outlet.signal();
+            return Ok(OpOutput::Blocked(resume));
+        }
+        service
+            .start_read()
+            .map_err(|()| T::Error::host("TiDB reader lanes closed"))?;
+        Ok(OpOutput::Blocked(resume))
+    }
+}
+
+impl ReadService {
+    /// Whether the statement was stopped (KILL, or a quota KILL): its kill
+    /// signal, an atomic read.
+    fn check_stopped(&self) -> Result<(), ExecError> {
+        check(&self.scope.statement)
+    }
+
+    /// The statement's KILL subscription, on the KILL's own stack (possibly
+    /// inside the TiForth allocator's tracker lock): nothing is locked or
+    /// released here. The pages read and not yet taken are moved out under
+    /// the state lock and released on the public pool; the writer joins
+    /// that release before it returns.
+    fn kill(self: &Arc<Self>) {
+        let service = self.clone();
+        self.scope
+            .outlet
+            .release_on_pool(Box::new(move || service.release_ready()));
+    }
+
+    fn release_ready(&self) {
+        let mut pages = Vec::new();
+        let mut state = lock(&self.state);
+        for request in &mut state.requests {
+            if matches!(request, Request::Ready(Ok(Some(_)))) {
+                if let Request::Ready(Ok(Some(page))) =
+                    std::mem::replace(request, Request::Ready(Err(())))
+                {
+                    pages.push(page);
+                }
+            }
+        }
+        drop(state);
+        drop(pages);
+    }
+
+    fn start_read(self: &Arc<Self>) -> Result<(), ()> {
+        let read = self.clone();
+        self.dispatch.spawn(true, move || read.read_one())
+    }
+}
+
+impl<T> NativeInput<T> {
+    /// Each page a task takes carries its read number to the run's ordered
+    /// release (`RunHost::release_in_order`). Set before the run starts.
+    pub(in crate::driver::physical_builder) fn in_order(&self) {
+        self.ordered.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on at most `reads` read steps start; a request beyond
+    /// them waits without one until [`Self::unlimit_reads`].
+    pub(in crate::driver::physical_builder) fn limit_reads(&self, reads: usize) {
+        let mut state = lock(&self.service.state);
+        state.budget = Some(reads);
+    }
+
+    /// Whether a request waits for a read that the limit holds back.
+    pub(in crate::driver::physical_builder) fn reads_held(&self) -> bool {
+        lock(&self.service.state).held > 0
+    }
+
+    /// Lifts the limit and starts the reads it held back.
+    pub(in crate::driver::physical_builder) fn unlimit_reads(&self) {
+        let held = {
+            let mut state = lock(&self.service.state);
+            state.budget = None;
+            std::mem::take(&mut state.held)
+        };
+        for _ in 0..held {
+            if self.service.start_read().is_err() {
+                let service = &self.service;
+                service.scope.outlet.fail_producer(
+                    &service.scope.statement,
+                    ExecError::internal("TiDB reader lanes closed"),
+                );
+            }
+        }
+    }
+}
+
+/// Delivers each page to the run's outlet; a page waits there for
+/// capacity without holding a host worker.
+pub(in crate::driver::physical_builder) struct OutletSink<T> {
+    outlet: Arc<Outlet>,
+    statement: crate::StatementMemory,
+    pending: Vec<Mutex<Option<SpillFuture<usize>>>>,
+    accepted: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    _types: PhantomData<fn() -> T>,
+}
+
+impl<T> SinkOperator<T> for OutletSink<T>
+where
+    T: PipelineTypes<Batch = Page>,
+    T::Error: HostError,
+{
+    fn name(&self) -> &str {
+        "TiDB SQL result outlet"
+    }
+
+    fn sink(
+        &self,
+        ctx: &TaskContext<T>,
+        task: TaskId,
+        input: Option<Page>,
+    ) -> Result<OpOutput<Page>, T::Error> {
+        let mut slot = lock(&self.pending[task]);
+        if let Some(page) = input {
+            if slot.is_some() {
+                return Err(T::Error::host("TiDB BP resumed outlet with a second page"));
+            }
+            let outlet = self.outlet.clone();
+            let statement = self.statement.clone();
+            *slot = Some(Box::pin(async move {
+                let rows = page.num_rows();
+                match outlet.publish_from(page, &statement, Some(task)).await {
+                    Ok(_) => Ok(rows),
+                    Err(error) => {
+                        // The writer receives the delivery's own error.
+                        outlet.fail_producer(&statement, error);
+                        Err(ArrowError::ComputeError("TiDB SQL outlet closed".into()))
+                    }
+                }
+            }));
+        }
+        // BP retries a parked sink with no batch.
+        let Some(future) = slot.as_mut() else {
+            return Ok(OpOutput::PipeSinkNeedsMore);
+        };
+        match poll_spill(ctx, future)? {
+            SpillPoll::Blocked(resume) => Ok(OpOutput::Blocked(resume)),
+            SpillPoll::Ready(result) => {
+                slot.take();
+                let rows = result.map_err(|_| T::Error::host("TiDB SQL outlet closed"))?;
+                if let Some(accepted) = self.accepted.as_ref().filter(|_| rows > 0) {
+                    accepted(rows);
+                }
+                Ok(OpOutput::PipeSinkNeedsMore)
+            }
+        }
+    }
+}
+
+/// How a route's run delivers and when its steps may run.
+pub(in crate::driver::physical_builder) struct RunOptions {
+    /// Steps run only while the writer waits for a page.
+    pub(in crate::driver::physical_builder) on_demand: bool,
+    /// Without the SQL Push lines and the per-page delivery charge.
+    pub(in crate::driver::physical_builder) quiet: bool,
+    /// With the line counting what the waiting thread ran. The window and
+    /// push routes did not print it before they ran here.
+    pub(in crate::driver::physical_builder) report_help: bool,
+    /// The host-parity events of the run's steps reach the statement's
+    /// recorder. The window and push routes ran their steps on host workers,
+    /// whose events were not recorded.
+    pub(in crate::driver::physical_builder) step_events: bool,
+    /// Above 0: the outlet queues accepted pages up to this many rows and
+    /// the writer takes the rows it asks for across them (`Outlet::filled`),
+    /// as the native window fills its chunk across partitions.
+    pub(in crate::driver::physical_builder) fill: usize,
+}
+
+/// The SQL writer's side of one run: opened on the SQL session thread,
+/// joined when dropped.
+pub(in crate::driver::physical_builder) struct StatementRun {
+    // Dropped first: a spawned producer holds its own handle until it
+    // retires, so the join below waits only for a spawned producer. A run
+    // dropped before `spawn` (a failure between open and spawn) has none
+    // and the join returns at once.
+    group: Arc<ProducerGroup>,
+    // Joins the producer.
+    run: Run,
+    // Dropped last: hands over what the producer recorded.
+    step_scope: FlushOnDrop,
+}
+
+struct FlushOnDrop(StepScope);
+
+impl Drop for FlushOnDrop {
+    fn drop(&mut self) {
+        self.0.flush();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // The runs a statement on this thread opens run their steps off the
+    // waiting writer, as with a busy writer.
+    static STEPS_OFF_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // ... and their waiting writer takes none of their steps.
+    static WRITER_TAKES_NO_STEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The runs a statement on this thread opens leave every queued step to
+    // their waiting writer: no lane or pool pull is submitted.
+    static STEPS_ON_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Native child calls this thread made.
+    static NATIVE_READS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Host-parity tests: the statements this thread runs next leave every
+/// step to the run's lanes (`on`): their waiting writer neither runs steps
+/// inline nor helps.
+#[cfg(test)]
+pub(crate) fn writer_takes_no_steps(on: bool) {
+    WRITER_TAKES_NO_STEPS.set(on);
+}
+
+/// Host-parity tests: the statements this thread runs next leave every
+/// queued step to their waiting writer (`on`); no lane or pool pull runs
+/// one. Producer polls still go to the pool when the writer is busy, and
+/// the steps they queue wait for the writer.
+#[cfg(test)]
+pub(crate) fn run_steps_on_writer(on: bool) {
+    STEPS_ON_WRITER.set(on);
+}
+
+/// Host-parity tests: the native child calls this thread has made.
+#[cfg(test)]
+pub(crate) fn native_reads_here() -> usize {
+    NATIVE_READS_HERE.get()
+}
+
+/// Host-parity tests: the statements this thread runs next run their steps
+/// off the waiting writer (`on`) or inline as usual.
+#[cfg(test)]
+pub(crate) fn run_steps_off_writer(on: bool) {
+    STEPS_OFF_WRITER.set(on);
+}
+
+/// What a run reports at its end: the push route's stage counts, meters
+/// and proof mode. Other routes report nothing of their own.
+pub(super) struct RunReport {
+    // BP tasks of the run's pipeline.
+    pub(super) tasks: usize,
+    pub(super) progress: PushProgress,
+    pub(super) meters: StageMeters,
+    pub(super) input_cols: usize,
+    pub(super) output_cols: usize,
+    pub(super) proof: Proof,
+    pub(super) projection_output: Arc<ProjectionOutputMemory>,
+}
+
+impl Default for RunReport {
+    fn default() -> Self {
+        Self {
+            tasks: 1,
+            progress: PushProgress::default(),
+            meters: StageMeters::default(),
+            input_cols: 0,
+            output_cols: 0,
+            proof: Proof::Off,
+            projection_output: Arc::default(),
+        }
+    }
+}
+
+impl StatementRun {
+    pub(in crate::driver::physical_builder) fn open(
+        statement: &crate::StatementMemory,
+        id: i32,
+        options: RunOptions,
+    ) -> Self {
+        Self::open_with(statement, id, options, RunReport::default())
+    }
+
+    pub(super) fn open_with(
+        statement: &crate::StatementMemory,
+        id: i32,
+        options: RunOptions,
+        report: RunReport,
+    ) -> Self {
+        let mut outlet = Outlet::new(id, report.proof, report.projection_output);
+        if options.on_demand {
+            outlet = outlet.on_demand();
+        }
+        if options.quiet {
+            outlet = outlet.quiet();
+        }
+        if !options.report_help {
+            outlet = outlet.without_help_report();
+        }
+        if options.fill > 0 {
+            outlet = outlet.filled(options.fill);
+        }
+        let outlet = Arc::new(outlet);
+        #[cfg(test)]
+        if STEPS_OFF_WRITER.get() {
+            outlet.jobs.no_inline.store(true, Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        if STEPS_ON_WRITER.get() {
+            outlet.jobs.writer_only.store(true, Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        if WRITER_TAKES_NO_STEPS.get() {
+            outlet.jobs.no_inline.store(true, Ordering::SeqCst);
+            if let Some(help) = lock(&outlet.state).help.as_mut() {
+                help.assist = false;
+            }
+        }
+        statement.renew_coprocessor_worker_scope();
+        let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
+        let kill_subscription = scope.subscribe();
+        let (complete, done) = mpsc::channel();
+        let group = Arc::new(ProducerGroup {
+            outlet,
+            statement: statement.clone(),
+            tasks: report.tasks,
+            join: Mutex::new(GroupJoin { remaining: 1 }),
+            complete,
+            progress: report.progress,
+            meters: report.meters,
+            input_cols: report.input_cols,
+            output_cols: report.output_cols,
+        });
+        Self {
+            run: Run {
+                tcp_probe: None,
+                scope,
+                kill_subscription: Some(kill_subscription),
+                done,
+                proof: report.proof,
+                output_check: OutputCheck::default(),
+            },
+            group,
+            step_scope: FlushOnDrop(StepScope::capture(Some(statement), options.step_events)),
+        }
+    }
+
+    /// The producer's handle on this run, with an I/O lane of its own.
+    pub(in crate::driver::physical_builder) fn host(
+        &self,
+        io_lane: &'static str,
+        io_lanes: usize,
+    ) -> RunHost {
+        RunHost {
+            dispatch: HostDispatch::new(
+                io_lane,
+                io_lanes,
+                self.step_scope.0.clone(),
+                self.run.scope.outlet.clone(),
+            ),
+            scope: self.run.scope.clone(),
+        }
+    }
+
+    /// Starts the run's one producer. Its error, if any, is the writer's:
+    /// the statement's own error if it was stopped meanwhile. A KILL stops
+    /// the statement before its subscription interrupts the outlet, and a
+    /// step stopped in between fails as `TiDB statement stopped`.
+    pub(in crate::driver::physical_builder) fn spawn(
+        &self,
+        producer: impl Future<Output = Result<(), ExecError>> + Send + 'static,
+    ) {
+        let statement = self.run.scope.statement.clone();
+        let scope = self.step_scope.0.clone();
+        let producer = scope.clone().wrap(async move {
+            producer
+                .await
+                .map_err(|error| check(&statement).err().unwrap_or(error))
+        });
+        self.group.spawn(scope, producer);
+    }
+
+    /// The next delivered rows, at most `required_rows` (at least one).
+    pub(in crate::driver::physical_builder) fn take(
+        &mut self,
+        required_rows: usize,
+    ) -> Result<Option<(Page, std::ops::Range<usize>)>, ExecError> {
+        let taken = self
+            .run
+            .scope
+            .outlet
+            .take(required_rows, &mut self.run.proof);
+        self.step_scope.0.flush();
+        let taken = taken?;
+        Ok(taken.map(|(page, rows)| (page.batch.clone(), rows)))
+    }
+
+    /// Lets an on-demand run go on without taking a page, until a page is
+    /// there, the run ends, or `held()`: the run waits for a read its writer
+    /// holds back. Returns only once no step of the run runs; the run's
+    /// failure once it has ended.
+    pub(in crate::driver::physical_builder) fn prime(
+        &mut self,
+        held: &dyn Fn() -> bool,
+    ) -> Result<(), ExecError> {
+        let primed = self.run.scope.outlet.prime(held);
+        self.step_scope.0.flush();
+        primed
+    }
+
+    pub(in crate::driver::physical_builder) fn write_next(
+        &mut self,
+        output_schema: &SchemaRef,
+        types: &[FieldType],
+        req: &mut Chunk,
+    ) -> Result<(), ExecError> {
+        let statement = self.run.scope.statement.clone();
+        let written = self.run.write_next(&statement, output_schema, types, req);
+        self.step_scope.0.flush();
+        written
+    }
+
+    /// The writer stopped: no further steps start, and native transport
+    /// is cancelled before the producer is joined.
+    pub(in crate::driver::physical_builder) fn stop(&self, error: Option<ExecError>) {
+        self.run.stop(error);
+    }
+
+    #[cfg(test)]
+    pub(super) fn outlet(&self) -> &Arc<Outlet> {
+        &self.run.scope.outlet
+    }
+
+    /// The run's BP tasks and its stage counts so far.
+    #[cfg(test)]
+    pub(super) fn tasks_and_counts(&self) -> (usize, StageCounts) {
+        (self.group.tasks, self.group.progress.snapshot().0)
+    }
+
+    /// The Window TCP fixture's probe, disarmed when the writer stops.
+    pub(in crate::driver::physical_builder) fn set_tcp_probe(
+        &mut self,
+        probe: Option<Arc<crate::tiforth_window_tcp_probe::Probe>>,
+    ) {
+        self.run.tcp_probe = probe;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field};
+    use broken_pipeline::traits::arrow::ArrowTypes;
+    use broken_pipeline::PipelineChannel;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// A native child that counts what the read service's invariants forbid.
+    struct FakeRead {
+        pages: usize,
+        served: usize,
+        probe: Arc<ReadProbe>,
+    }
+
+    #[derive(Default)]
+    struct ReadProbe {
+        // Inside `read` right now.
+        inside: AtomicBool,
+        // A `read` entered while another was inside.
+        overlaps: AtomicUsize,
+        reads: AtomicUsize,
+        // End-of-input answers, and reads after the first.
+        ends: AtomicUsize,
+        after_end: AtomicUsize,
+        threads: Mutex<HashSet<std::thread::ThreadId>>,
+        // Strict on-demand: the writer is inside `take`, and reads seen
+        // while it is not.
+        writer_waiting: AtomicBool,
+        undemanded: AtomicUsize,
+        // A step of the run still running when `take` returned.
+        running_at_return: AtomicUsize,
+        // With `check_end`, the EOF answer starts a checker that holds the
+        // service's state, so the end cannot be recorded, and counts the
+        // reader lock coming free meanwhile.
+        check_end: AtomicBool,
+        service: Mutex<Option<std::sync::Weak<ReadService>>>,
+        checker: Mutex<Option<std::thread::JoinHandle<()>>>,
+        released_before_end: AtomicUsize,
+        // Deliveries whose `take` still counted its demand once the outlet
+        // was released (`delivery_probe`).
+        delivered_with_demand: AtomicUsize,
+        // The run's outlet and the writer thread, for checks between takes.
+        outlet: Mutex<Option<Arc<Outlet>>>,
+        writer: Mutex<Option<std::thread::ThreadId>>,
+        // The writer stops after this many takes (0: at the end).
+        stop_after: AtomicUsize,
+        // With `slow_writer_sink`, the counting sink holds the writer's first
+        // sink step until a sink step runs on another thread, and counts the
+        // holds that timed out.
+        slow_writer_sink: AtomicBool,
+        slowed: AtomicBool,
+        sinks_elsewhere: AtomicUsize,
+        busy_starved: AtomicUsize,
+        // The waiting writer does not help: every step runs on a lane.
+        no_assist: AtomicBool,
+        // The host pool thread of the first pulled CPU step holds it after
+        // the step returned and before it is counted done, until `take` has
+        // seen the run end and returned (or 100 ms passed). The run goes on
+        // on other threads meanwhile. (An I/O lane step cannot be in that
+        // window at the end: the run's lanes are joined before it ends.)
+        hold_step_done: AtomicBool,
+        held: AtomicUsize,
+        // The second read kills the run and stays in the child until `take`
+        // has seen the kill and returned (or 100 ms passed).
+        kill_in_read: AtomicBool,
+        killed_in_read: AtomicUsize,
+        take_errors: AtomicUsize,
+        // Holds that gave up waiting for `take` to see the end.
+        hold_timeouts: AtomicUsize,
+    }
+
+    /// Waits until the outlet's `take` has seen the run's end, then until
+    /// the writer has left `take` or 100 ms have passed.
+    fn until_take_saw_the_end(probe: &ReadProbe, outlet: &Outlet) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !outlet.jobs.saw_end.load(Ordering::SeqCst) {
+            if Instant::now() > deadline {
+                probe.hold_timeouts.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while probe.writer_waiting.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    fn page(row: usize) -> Page {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "v",
+            DataType::Int64,
+            false,
+        )]));
+        let value = Int64Array::from(vec![i64::try_from(row).unwrap()]);
+        Arc::new(RecordBatch::try_new(schema, vec![Arc::new(value)]).unwrap())
+    }
+
+    impl NativeRead for FakeRead {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            let probe = &self.probe;
+            if probe.inside.swap(true, Ordering::SeqCst) {
+                probe.overlaps.fetch_add(1, Ordering::SeqCst);
+            }
+            if !probe.writer_waiting.load(Ordering::SeqCst) {
+                probe.undemanded.fetch_add(1, Ordering::SeqCst);
+            }
+            probe.reads.fetch_add(1, Ordering::SeqCst);
+            lock(&probe.threads).insert(std::thread::current().id());
+            if self.served == 1 && probe.kill_in_read.load(Ordering::SeqCst) {
+                let outlet = lock(&probe.outlet).clone().expect("the run's outlet");
+                let killer = outlet.clone();
+                std::thread::spawn(move || killer.interrupt(ExecError::internal("killed")));
+                until_take_saw_the_end(probe, &outlet);
+                probe.killed_in_read.fetch_add(1, Ordering::SeqCst);
+            }
+            if probe.ends.load(Ordering::SeqCst) > 0 {
+                probe.after_end.fetch_add(1, Ordering::SeqCst);
+            }
+            // Widen the window a second caller would have to enter.
+            let until = Instant::now() + Duration::from_micros(20);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            let result = if self.served == self.pages {
+                probe.ends.fetch_add(1, Ordering::SeqCst);
+                if probe.check_end.load(Ordering::SeqCst) {
+                    check_end(probe);
+                }
+                None
+            } else {
+                self.served += 1;
+                Some(page(self.served))
+            };
+            probe.inside.store(false, Ordering::SeqCst);
+            Ok(result)
+        }
+    }
+
+    /// Holds the read service's state from a second thread and, while the
+    /// end cannot be recorded, waits a few milliseconds for the reader lock
+    /// to come free. It does only if the caller releases the reader before
+    /// recording the end. The window can only miss a regression (on a busy
+    /// machine the checker may not run within it); correct code never
+    /// releases the reader there, so it cannot fail.
+    fn check_end(probe: &Arc<ReadProbe>) {
+        let service = lock(&probe.service)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        let Some(service) = service else { return };
+        let probe_ = probe.clone();
+        let (locked, held) = mpsc::channel();
+        let checker = std::thread::spawn(move || {
+            let state = lock(&service.state);
+            locked.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(5);
+            while Instant::now() < deadline {
+                if service.reader.try_lock().is_ok() {
+                    if !state.ended {
+                        probe_.released_before_end.fetch_add(1, Ordering::SeqCst);
+                    }
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        });
+        held.recv().unwrap();
+        *lock(&probe.checker) = Some(checker);
+    }
+
+    /// Counts rows without holding a task back, so every task keeps a read
+    /// request outstanding.
+    struct CountSink(AtomicUsize, Arc<ReadProbe>);
+
+    impl SinkOperator<ArrowTypes> for CountSink {
+        fn name(&self) -> &str {
+            "count"
+        }
+
+        fn sink(
+            &self,
+            _: &TaskContext<ArrowTypes>,
+            _: TaskId,
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            let probe = &self.1;
+            if input.is_some() && probe.slow_writer_sink.load(Ordering::SeqCst) {
+                let on_writer = *lock(&probe.writer) == Some(std::thread::current().id());
+                if !on_writer {
+                    probe.sinks_elsewhere.fetch_add(1, Ordering::SeqCst);
+                } else if !probe.slowed.swap(true, Ordering::SeqCst) {
+                    // A long step on the waiting writer: another task's step
+                    // must run meanwhile on a host thread.
+                    let before = probe.sinks_elsewhere.load(Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while probe.sinks_elsewhere.load(Ordering::SeqCst) == before {
+                        if Instant::now() > deadline {
+                            probe.busy_starved.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
+            }
+            if let Some(page) = input {
+                self.0.fetch_add(page.num_rows(), Ordering::SeqCst);
+            }
+            Ok(OpOutput::PipeSinkNeedsMore)
+        }
+    }
+
+    /// One native child read by `dop` BP tasks through the read service.
+    /// Pages go to the writer's outlet, or with `counted` to a sink that
+    /// never parks. Returns the rows delivered.
+    fn read_through_service(
+        pages: usize,
+        dop: usize,
+        options: RunOptions,
+        counted: bool,
+        probe: &Arc<ReadProbe>,
+        mut between_takes: impl FnMut(&ReadProbe) + Send + 'static,
+    ) -> usize {
+        let statement = crate::StatementMemory::default();
+        let mut run = StatementRun::open(&statement, 7, options);
+        let host = run.host("tidb-tiforth-read-service-test", 2);
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(FakeRead {
+            pages,
+            served: 0,
+            probe: probe.clone(),
+        }));
+        let input = host.input::<ArrowTypes>("fake native child", reader);
+        *lock(&probe.service) = Some(Arc::downgrade(&input.service));
+        let outlet = run.run.scope.outlet.clone();
+        *lock(&probe.outlet) = Some(outlet.clone());
+        if probe.no_assist.load(Ordering::SeqCst) {
+            lock(&outlet.state)
+                .help
+                .as_mut()
+                .expect("a helped run")
+                .assist = false;
+        }
+        if probe.hold_step_done.load(Ordering::SeqCst) {
+            let held = probe.clone();
+            let weak = Arc::downgrade(&outlet);
+            *lock(&outlet.jobs.before_step_done) = Some(Arc::new(move |io| {
+                if io || held.held.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return;
+                }
+                if let Some(outlet) = weak.upgrade() {
+                    until_take_saw_the_end(&held, &outlet);
+                }
+            }));
+        }
+        let count = Arc::new(CountSink(AtomicUsize::new(0), probe.clone()));
+        let sink: Arc<dyn SinkOperator<ArrowTypes>> = if counted {
+            count.clone()
+        } else {
+            host.outlet::<ArrowTypes>(dop, None)
+        };
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "read-service-test",
+                vec![PipelineChannel::new(input, vec![])],
+                sink,
+            );
+            let result = host.run(&pipeline, dop, &context::<ArrowTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        let (sender, done) = mpsc::channel();
+        let probe = probe.clone();
+        let writer = std::thread::spawn(move || {
+            let mut rows = 0;
+            let mut takes = 0;
+            *lock(&probe.writer) = Some(std::thread::current().id());
+            super::super::delivery_probe::ON.set(true);
+            loop {
+                probe.writer_waiting.store(true, Ordering::SeqCst);
+                let taken = run.take(1024);
+                let running = lock(&run.run.scope.outlet.state)
+                    .help
+                    .as_ref()
+                    .map_or(0, |help| help.running);
+                probe.writer_waiting.store(false, Ordering::SeqCst);
+                if running > 0 {
+                    probe.running_at_return.fetch_add(1, Ordering::SeqCst);
+                }
+                let Ok(Some((_, range))) = taken else {
+                    if taken.is_err() {
+                        probe.take_errors.fetch_add(1, Ordering::SeqCst);
+                    }
+                    break;
+                };
+                rows += range.len();
+                takes += 1;
+                between_takes(&probe);
+                if takes == probe.stop_after.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            probe.delivered_with_demand.store(
+                super::super::delivery_probe::WITH_DEMAND.get(),
+                Ordering::SeqCst,
+            );
+            drop(run);
+            let _ = sender.send(rows);
+        });
+        let rows = done
+            .recv_timeout(TIMEOUT)
+            .expect("the read service run hung");
+        writer.join().unwrap();
+        rows + count.0.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn cancelled_dispatch_releases_queued_bp_ownership() {
+        let drain = Arc::new(DispatchDrain::default());
+        let page = Arc::new(());
+        let owner = Arc::downgrade(&page);
+        let ticket = DispatchTicket::new(move || drop(page), &drain);
+        let queued = ticket.0.clone();
+        drop(ticket);
+        assert!(lock(&queued).is_none());
+        assert!(owner.upgrade().is_none());
+        let mut join = std::pin::pin!(drain.join());
+        assert!(join
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready());
+    }
+
+    #[test]
+    fn acquired_dispatch_keeps_join_pending_until_its_step_is_dropped() {
+        let drain = Arc::new(DispatchDrain::default());
+        let page = Arc::new(());
+        let owner = Arc::downgrade(&page);
+        let ticket = DispatchTicket::new(move || drop(page), &drain);
+        let acquired = lock(&ticket.0).take().unwrap();
+        drop(ticket);
+        let mut join = std::pin::pin!(drain.join());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(join.as_mut().poll(&mut context).is_pending());
+        assert!(owner.upgrade().is_some());
+        drop(acquired);
+        assert!(join.as_mut().poll(&mut context).is_ready());
+        assert!(owner.upgrade().is_none());
+    }
+
+    // Counterexample 2: four BP tasks share one native child. The read
+    // steps run on two I/O lane threads and on the waiting writer, but the
+    // child sees one `read` at a time, EOF once and nothing after it.
+    #[test]
+    fn read_service_calls_the_child_one_at_a_time_on_any_thread() {
+        const PAGES: usize = 3000;
+        let mut threads = HashSet::new();
+        for _ in 0..4 {
+            let probe = Arc::new(ReadProbe::default());
+            let rows = read_through_service(
+                PAGES,
+                4,
+                RunOptions {
+                    on_demand: false,
+                    quiet: true,
+                    report_help: true,
+                    step_events: true,
+                    fill: 0,
+                },
+                true,
+                &probe,
+                |_| {},
+            );
+            assert_eq!(
+                probe.overlaps.load(Ordering::SeqCst),
+                0,
+                "overlapping native reads"
+            );
+            assert_eq!(rows, PAGES);
+            assert_eq!(
+                probe.ends.load(Ordering::SeqCst),
+                1,
+                "EOF not read exactly once"
+            );
+            assert_eq!(
+                probe.after_end.load(Ordering::SeqCst),
+                0,
+                "a read after EOF"
+            );
+            assert_eq!(probe.reads.load(Ordering::SeqCst), PAGES + 1);
+            threads.extend(lock(&probe.threads).iter().copied());
+        }
+        // Otherwise the test could not see an overlap.
+        eprintln!("native reads ran on {} threads", threads.len());
+        assert!(threads.len() >= 2, "reads ran on one thread only");
+    }
+
+    // The end is recorded before the reader lock is released, so a read
+    // that takes the lock next does not call the child after its end. One
+    // task, so that no other read is waiting for the lock.
+    #[test]
+    fn the_end_is_recorded_before_the_reader_is_released() {
+        const PAGES: usize = 8;
+        for _ in 0..20 {
+            let probe = Arc::new(ReadProbe {
+                check_end: AtomicBool::new(true),
+                ..ReadProbe::default()
+            });
+            let rows = read_through_service(
+                PAGES,
+                1,
+                RunOptions {
+                    on_demand: false,
+                    quiet: true,
+                    report_help: true,
+                    step_events: true,
+                    fill: 0,
+                },
+                true,
+                &probe,
+                |_| {},
+            );
+            let checker = lock(&probe.checker).take().expect("EOF was read");
+            checker.join().unwrap();
+            assert_eq!(rows, PAGES);
+            assert_eq!(
+                probe.released_before_end.load(Ordering::SeqCst),
+                0,
+                "the reader was released before the end was recorded"
+            );
+            assert_eq!(
+                probe.ends.load(Ordering::SeqCst),
+                1,
+                "EOF not read exactly once"
+            );
+        }
+    }
+
+    // Counterexample 6: a strictly on-demand run reads its child only while
+    // the writer waits in `take`, and nothing runs once `take` returns.
+    #[test]
+    fn on_demand_run_reads_only_while_the_writer_waits() {
+        check_on_demand(1);
+    }
+
+    // Counterexample 6 with two tasks: the waiting writer runs one step and
+    // the other goes to the host, so a host step can still run when the
+    // page arrives; `take` returns only once it has returned.
+    #[test]
+    fn on_demand_run_with_two_tasks_reads_only_while_the_writer_waits() {
+        for _ in 0..5 {
+            check_on_demand(2);
+        }
+    }
+
+    fn check_on_demand(dop: usize) {
+        const PAGES: usize = 200;
+        let probe = Arc::new(ReadProbe::default());
+        let reads_at_return = Arc::new(Mutex::new(Vec::new()));
+        let seen = reads_at_return.clone();
+        let rows = read_through_service(
+            PAGES,
+            dop,
+            RunOptions {
+                on_demand: true,
+                quiet: true,
+                report_help: true,
+                step_events: true,
+                fill: 0,
+            },
+            false,
+            &probe,
+            move |probe| {
+                // Give stray steps time to run, then check none did.
+                let before = probe.reads.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                lock(&seen).push((before, probe.reads.load(Ordering::SeqCst)));
+            },
+        );
+        assert_eq!(rows, PAGES);
+        assert_eq!(
+            probe.undemanded.load(Ordering::SeqCst),
+            0,
+            "a read while no take waited"
+        );
+        assert_eq!(
+            probe.delivered_with_demand.load(Ordering::SeqCst),
+            0,
+            "a delivery kept its demand after releasing the outlet"
+        );
+        assert_eq!(
+            probe.running_at_return.load(Ordering::SeqCst),
+            0,
+            "a step still ran when take returned"
+        );
+        let moved: Vec<_> = lock(&reads_at_return)
+            .iter()
+            .copied()
+            .filter(|(before, after)| before != after)
+            .collect();
+        assert!(moved.is_empty(), "reads ran between takes: {moved:?}");
+        assert_eq!(probe.overlaps.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.ends.load(Ordering::SeqCst), 1);
+    }
+
+    fn on_demand() -> RunOptions {
+        RunOptions {
+            on_demand: true,
+            quiet: true,
+            report_help: true,
+            step_events: true,
+            fill: 0,
+        }
+    }
+
+    fn read_ahead() -> RunOptions {
+        RunOptions {
+            on_demand: false,
+            quiet: true,
+            report_help: true,
+            step_events: true,
+            fill: 0,
+        }
+    }
+
+    fn outlet_of(probe: &ReadProbe) -> Arc<Outlet> {
+        lock(&probe.outlet).clone().expect("the run's outlet")
+    }
+
+    // One task, on demand: the writer waiting in `take` polls the runner and
+    // runs its steps and reads itself; the host pool gets (almost) nothing.
+    // Before, every runner wake queued a pool poll, about one per page.
+    #[test]
+    fn a_one_task_on_demand_run_stays_on_the_waiting_thread() {
+        const PAGES: usize = 200;
+        let probe = Arc::new(ReadProbe::default());
+        let rows = read_through_service(PAGES, 1, on_demand(), false, &probe, |_| {});
+        assert_eq!(rows, PAGES);
+        let outlet = outlet_of(&probe);
+        let pool_polls = outlet.jobs.pool_polls.load(Ordering::SeqCst);
+        let pool_jobs = outlet.jobs.pool_jobs.load(Ordering::SeqCst);
+        eprintln!(
+            "one task on demand: {PAGES} pages, pool jobs {pool_jobs}, pool polls {pool_polls}"
+        );
+        assert!(
+            pool_polls <= 1,
+            "the runner was polled on the pool {pool_polls} times"
+        );
+        assert!(pool_jobs <= 4, "the run queued {pool_jobs} pool jobs");
+        assert_eq!(probe.undemanded.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.overlaps.load(Ordering::SeqCst), 0);
+        // The steps and reads run inside the writer's producer poll: after
+        // a page closes the gate, the runner dispatches its next step only
+        // in the next `take`'s poll.
+        let inline = outlet.jobs.inline_steps.load(Ordering::SeqCst);
+        let queued = outlet.jobs.queued_steps.load(Ordering::SeqCst);
+        eprintln!("one task on demand: inline steps {inline}, queued steps {queued}");
+        assert!(inline >= 2 * PAGES, "only {inline} steps ran inline");
+        assert!(queued <= 4, "{queued} steps were queued");
+    }
+
+    // The run's end: a lane thread is held after its step returned (the
+    // step's admission ended, so the run can finish) and before the step is
+    // counted done. An on-demand `take` that sees the end waits for it.
+    #[test]
+    fn an_on_demand_take_at_the_end_waits_for_a_returning_step() {
+        for _ in 0..5 {
+            let probe = Arc::new(ReadProbe {
+                no_assist: AtomicBool::new(true),
+                hold_step_done: AtomicBool::new(true),
+                ..ReadProbe::default()
+            });
+            let rows = read_through_service(0, 1, on_demand(), false, &probe, |_| {});
+            assert_eq!(rows, 0);
+            assert!(probe.held.load(Ordering::SeqCst) > 0, "no step was held");
+            assert_eq!(probe.hold_timeouts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                probe.running_at_return.load(Ordering::SeqCst),
+                0,
+                "take returned at the end while a step was still running"
+            );
+        }
+    }
+
+    // A kill while a read is inside the native child: the on-demand `take`
+    // returns the kill only once the read step has returned.
+    #[test]
+    fn an_on_demand_take_after_a_kill_waits_for_the_running_read() {
+        for _ in 0..5 {
+            let probe = Arc::new(ReadProbe {
+                no_assist: AtomicBool::new(true),
+                kill_in_read: AtomicBool::new(true),
+                ..ReadProbe::default()
+            });
+            read_through_service(50, 1, on_demand(), false, &probe, |_| {});
+            assert_eq!(probe.killed_in_read.load(Ordering::SeqCst), 1);
+            assert_eq!(probe.hold_timeouts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                probe.take_errors.load(Ordering::SeqCst),
+                1,
+                "the kill was not returned"
+            );
+            assert_eq!(
+                probe.running_at_return.load(Ordering::SeqCst),
+                0,
+                "take returned the kill while a read was still running"
+            );
+        }
+    }
+
+    // A step run inline wakes the producer while it runs: the wake is kept
+    // and the producer is polled again after the step, so the run finishes.
+    #[test]
+    fn a_wake_during_an_inline_step_polls_the_producer_again() {
+        const ROUNDS: usize = 50;
+        for _ in 0..10 {
+            let statement = crate::StatementMemory::default();
+            let mut run = StatementRun::open(&statement, 7, on_demand());
+            let outlet = run.run.scope.outlet.clone();
+            let host = run.host("tidb-tiforth-inline-wake-test", 2);
+            run.spawn(async move {
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+                for _ in 0..ROUNDS {
+                    let woken = Arc::new(AtomicBool::new(false));
+                    let parked: Arc<Mutex<Option<Waker>>> = Arc::default();
+                    // Polled first, so its waker is parked when the step runs.
+                    let waiter = poll_fn(|cx| {
+                        if woken.load(Ordering::SeqCst) {
+                            return Poll::Ready(());
+                        }
+                        *lock(&parked) = Some(cx.waker().clone());
+                        Poll::Pending
+                    });
+                    let (wake, slot) = (woken.clone(), parked.clone());
+                    let step = DispatchHost::<ArrowTypes>::dispatch(
+                        &*host.dispatch,
+                        TaskHintType::Cpu,
+                        move || {
+                            wake.store(true, Ordering::SeqCst);
+                            if let Some(waker) = lock(&slot).take() {
+                                waker.wake();
+                            }
+                            TaskStatus::Finished
+                        },
+                    );
+                    let ((), status) = futures::join!(waiter, step);
+                    status.map_err(|error| ExecError::internal(error.to_string()))?;
+                }
+                Ok(())
+            });
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let taken = run.take(1024).map(|page| page.is_none());
+                drop(run);
+                let _ = sender.send(taken);
+            });
+            let ended = done
+                .recv_timeout(TIMEOUT)
+                .expect("a wake during an inline step was lost");
+            writer.join().unwrap();
+            assert!(ended.unwrap(), "the run delivered a page");
+            let inline = outlet.jobs.inline_steps.load(Ordering::SeqCst);
+            assert_eq!(inline, ROUNDS, "not every step ran inline");
+        }
+    }
+
+    // A read step that fails the producer on the run's only I/O lane hands
+    // the queued peer read to the lanes. That pull must not wait for the
+    // lane this step holds: the lane runs it after the step. The peer read
+    // was queued for an idle waiting thread that has since gone to poll the
+    // producer (`idle` 0): here it is queued without a pull directly.
+    #[test]
+    fn a_pull_asked_for_on_the_io_lane_runs_after_its_step() {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRun::open(&statement, 7, read_ahead());
+        let outlet = run.run.scope.outlet.clone();
+        outlet.jobs.no_inline.store(true, Ordering::SeqCst);
+        let host = run.host("tidb-tiforth-lane-repost-test", 1);
+        let (returned, step_returned) = mpsc::channel();
+        let peer_ran = Arc::new(AtomicBool::new(false));
+        let (failing, ran) = (outlet.clone(), peer_ran.clone());
+        run.spawn(async move {
+            DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 2);
+            let status = DispatchHost::<ArrowTypes>::dispatch(
+                &*host.dispatch,
+                TaskHintType::Io,
+                move || {
+                    let peer: Step = Box::new(move || ran.store(true, Ordering::SeqCst));
+                    lock(&failing.state).help.as_mut().unwrap().io.push_back(peer);
+                    failing.fail_producer(
+                        &crate::StatementMemory::default(),
+                        ExecError::internal("injected native read failure"),
+                    );
+                    let _ = returned.send(std::thread::current().name().map(str::to_owned));
+                    TaskStatus::Finished
+                },
+            )
+            .await;
+            status.map_err(|error| ExecError::internal(error.to_string()))?;
+            Ok(())
+        });
+        let Ok(lane) = step_returned.recv_timeout(TIMEOUT) else {
+            // The run cannot be joined: leave it rather than hang the test.
+            std::mem::forget(run);
+            panic!("the failing step waited for its own lane");
+        };
+        assert_eq!(lane.as_deref(), Some("tidb-tiforth-lane-repost-test"));
+        let deadline = Instant::now() + TIMEOUT;
+        while !peer_ran.load(Ordering::SeqCst) {
+            if Instant::now() > deadline {
+                std::mem::forget(run);
+                panic!("the lane did not run the peer read");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (sender, done) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut run = run;
+            let taken = run.take(1024).map(|page| page.is_some());
+            drop(run);
+            let _ = sender.send(taken);
+        });
+        let taken = done.recv_timeout(TIMEOUT).expect("the run did not end");
+        writer.join().unwrap();
+        assert!(taken.is_err(), "the run delivered a page");
+    }
+
+    // B1c: a pool thread whose pulled step's result wakes the producer
+    // polls the producer itself once the step returns, instead of waking
+    // another pool thread for that poll. No thread waits on the run, so
+    // its polls and its step go to the pool: the first poll and the step's
+    // pull are pool jobs, the poll the step's result wakes is not (it is
+    // carried, on the step's thread). Without carrying it is a third pool
+    // job. The step waits a little so that the first poll has returned
+    // when its result wakes the producer.
+    #[test]
+    fn a_pool_thread_polls_the_producer_its_step_woke() {
+        for carry in [true, false] {
+            let statement = crate::StatementMemory::default();
+            let run = StatementRun::open(&statement, 7, read_ahead());
+            let outlet = run.run.scope.outlet.clone();
+            outlet.jobs.no_inline.store(true, Ordering::SeqCst);
+            outlet.jobs.no_carry.store(!carry, Ordering::SeqCst);
+            let host = run.host("tidb-tiforth-carry-test", 1);
+            let (sender, polled) = mpsc::channel();
+            run.spawn(async move {
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+                let (ran, step_thread) = mpsc::channel();
+                let status = DispatchHost::<ArrowTypes>::dispatch(
+                    &*host.dispatch,
+                    TaskHintType::Cpu,
+                    move || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        let _ = ran.send(std::thread::current().id());
+                        TaskStatus::Finished
+                    },
+                )
+                .await;
+                let step_thread = step_thread.recv().expect("the step ran");
+                let _ = sender.send((
+                    step_thread,
+                    std::thread::current().id(),
+                    std::thread::current().name().map(str::to_owned),
+                ));
+                status
+                    .map(drop)
+                    .map_err(|error| ExecError::internal(error.to_string()))
+            });
+            let (step_thread, poll_thread, name) = polled
+                .recv_timeout(TIMEOUT)
+                .expect("the producer was not polled after its step");
+            assert_eq!(name.as_deref(), Some("tidb-exec-pool"));
+            if carry {
+                assert_eq!(poll_thread, step_thread, "the step's thread did not poll");
+            }
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mut run = run;
+                let taken = run.take(1024).map(|page| page.is_some());
+                drop(run);
+                let _ = sender.send(taken);
+            });
+            let taken = done.recv_timeout(TIMEOUT).expect("the run did not end");
+            writer.join().unwrap();
+            assert!(matches!(taken, Ok(false)), "the run ended with {taken:?}");
+            let jobs = outlet.jobs.pool_jobs.load(Ordering::SeqCst);
+            let carried = outlet.jobs.carried_polls.load(Ordering::SeqCst);
+            if carry {
+                assert_eq!((jobs, carried), (2, 1), "pool jobs, carried polls");
+            } else {
+                assert_eq!((jobs, carried), (3, 0), "pool jobs, carried polls");
+            }
+        }
+    }
+
+    // B1c: a producer wake while a pulled step still runs is not kept for
+    // that step's thread: the step may run long. Here the step wakes the
+    // producer and waits for the poll that wake asks for; kept for after
+    // the step, it would come only once the step gave up. No writer waits
+    // until the producer is done, so the step runs on a pool thread (a
+    // waiting writer would run it and keep that wake itself).
+    #[test]
+    fn a_wake_during_a_pulled_step_goes_to_the_pool() {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRun::open(&statement, 7, read_ahead());
+        let outlet = run.run.scope.outlet.clone();
+        outlet.jobs.no_inline.store(true, Ordering::SeqCst);
+        let host = run.host("tidb-tiforth-carry-test", 1);
+        let polled_mid = Arc::new(AtomicBool::new(false));
+        let waited_out = Arc::new(AtomicBool::new(false));
+        let (seen, waited) = (polled_mid.clone(), waited_out.clone());
+        let (produced, producer_done) = mpsc::channel();
+        run.spawn(async move {
+            DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+            let (mid, woken) = oneshot::channel::<()>();
+            let step = DispatchHost::<ArrowTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, {
+                let seen = seen.clone();
+                move || {
+                    // The poll that dispatched this step has returned.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = mid.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !seen.load(Ordering::SeqCst) {
+                        if Instant::now() > deadline {
+                            waited.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    TaskStatus::Finished
+                }
+            });
+            let mid_poll = async {
+                let _ = woken.await;
+                seen.store(true, Ordering::SeqCst);
+            };
+            let ((), status) = futures::join!(mid_poll, step);
+            let _ = produced.send(());
+            status
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        producer_done
+            .recv_timeout(TIMEOUT)
+            .expect("the producer did not finish");
+        let (sender, done) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut run = run;
+            let taken = run.take(1024).map(|page| page.is_some());
+            drop(run);
+            let _ = sender.send(taken);
+        });
+        let taken = done.recv_timeout(TIMEOUT).expect("the run did not end");
+        writer.join().unwrap();
+        assert!(matches!(taken, Ok(false)), "the run ended with {taken:?}");
+        assert!(polled_mid.load(Ordering::SeqCst));
+        assert!(
+            !waited_out.load(Ordering::SeqCst),
+            "the producer was not polled while its step waited for it"
+        );
+    }
+
+    /// A producer that wakes itself on every poll: `poll(n)` decides poll n.
+    fn self_waking(
+        mut poll: impl FnMut(usize) -> Option<Result<(), ExecError>> + Send + 'static,
+    ) -> impl Future<Output = Result<(), ExecError>> + Send + 'static {
+        let mut polls = 0;
+        futures::future::poll_fn(move |cx| {
+            polls += 1;
+            if let Some(end) = poll(polls) {
+                return std::task::Poll::Ready(end);
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+    }
+
+    /// Takes from `run` until its end, on a thread of its own.
+    fn take_to_end(run: StatementRun) -> Result<bool, ExecError> {
+        let (sender, done) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut run = run;
+            let taken = run.take(1024).map(|page| page.is_some());
+            drop(run);
+            let _ = sender.send(taken);
+        });
+        let taken = done.recv_timeout(TIMEOUT).expect("the run did not end");
+        writer.join().unwrap();
+        taken
+    }
+
+    // B1c: a pool thread polls a producer its own job woke at most
+    // CARRIED_POLLS times in a row; the next poll goes back to the pool
+    // queue, behind other jobs. A producer woken by each of its 40 pending
+    // polls: the first poll is a pool job, then each pool job polls 16
+    // more times, so 41 polls take 3 pool jobs and 38 carried polls. No
+    // writer waits until the producer is done.
+    #[test]
+    fn a_pool_thread_polls_a_producer_at_most_16_times_in_a_row() {
+        assert_eq!(super::CARRIED_POLLS, 16);
+        let statement = crate::StatementMemory::default();
+        let run = StatementRun::open(&statement, 7, read_ahead());
+        let outlet = run.run.scope.outlet.clone();
+        let (finished, done) = mpsc::channel();
+        run.spawn(self_waking(move |n| {
+            (n == 41).then(|| {
+                let _ = finished.send(());
+                Ok(())
+            })
+        }));
+        done.recv_timeout(TIMEOUT)
+            .expect("the producer did not finish");
+        assert!(matches!(take_to_end(run), Ok(false)));
+        let jobs = outlet.jobs.pool_jobs.load(Ordering::SeqCst);
+        let carried = outlet.jobs.carried_polls.load(Ordering::SeqCst);
+        assert_eq!((jobs, carried), (3, 38), "pool jobs, carried polls");
+    }
+
+    // B1c: a KILL that lands while a pool thread polls a producer again and
+    // again (carried polls) is seen at the producer's next poll, as at any
+    // poll: the producer checks the statement on every poll, as the run's
+    // stage loop does, and the statement ends with the kill. Here the fifth
+    // poll (a carried one) stores the kill and the sixth (carried) ends the
+    // producer.
+    #[test]
+    fn a_kill_during_carried_polls_ends_the_statement() {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRun::open(&statement, 7, read_ahead());
+        let outlet = run.run.scope.outlet.clone();
+        let (ended, done) = mpsc::channel();
+        let killed = statement.clone();
+        run.spawn(self_waking(move |n| {
+            if let Err(error) = check(&killed) {
+                let _ = ended.send(n);
+                return Some(Err(error));
+            }
+            if n == 5 {
+                killed
+                    .sql_killer()
+                    .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            }
+            (n > 1000).then(|| Ok(()))
+        }));
+        let ended_at = done.recv_timeout(TIMEOUT).expect("the producer did not end");
+        assert_eq!(ended_at, 6, "the kill was not seen at the next poll");
+        assert_eq!(outlet.jobs.carried_polls.load(Ordering::SeqCst), 5);
+        assert!(take_to_end(run).is_err(), "the statement did not end with the kill");
+        assert!(statement.check().is_err());
+    }
+
+    // A step the writer runs inline keeps the writer's trace subject even
+    // when the step's statement is not the subject session's (the row
+    // corpus's bound projection opens its own `StmtContext`); a writer
+    // outside the subject does not enter it for such a statement.
+    #[test]
+    fn an_inline_step_keeps_the_writers_trace_subject() {
+        for subject in [true, false] {
+            let statement = crate::StatementMemory::default();
+            let mut run = StatementRun::open(&statement, 7, on_demand());
+            let outlet = run.run.scope.outlet.clone();
+            let host = run.host("tidb-tiforth-inline-subject-test", 2);
+            let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+            let record = seen.clone();
+            run.spawn(async move {
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+                let record = record.clone();
+                DispatchHost::<ArrowTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, move || {
+                    lock(&record).push(super::super::row_executor_trace::enabled());
+                    TaskStatus::Finished
+                })
+                .await
+                .map_err(|error| ExecError::internal(error.to_string()))?;
+                Ok(())
+            });
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _subject = super::super::row_executor_trace::test_subject(subject);
+                let taken = run.take(1024).map(|page| page.is_none());
+                drop(run);
+                let after = super::super::row_executor_trace::enabled();
+                let _ = sender.send((taken, after));
+            });
+            let (taken, after) = done.recv_timeout(TIMEOUT).expect("the run did not end");
+            writer.join().unwrap();
+            assert!(taken.unwrap(), "the run delivered a page");
+            assert_eq!(outlet.jobs.inline_steps.load(Ordering::SeqCst), 1, "the step was queued");
+            assert_eq!(*lock(&seen), [subject], "subject {subject}");
+            assert_eq!(after, subject, "the writer's subject after the run");
+        }
+    }
+
+    /// A step that runs off the writer, on a pool thread or a lane, joins its
+    /// statement's trace subject as the run decided when it opened: exactly
+    /// when the statement belongs to the subject session.
+    #[test]
+    fn a_step_off_the_writer_joins_its_statements_subject() {
+        let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+        let _observed = super::super::row_executor_trace::test_session_subject(&session);
+        for (statement, subject) in [
+            (session.statement(), true),
+            (crate::StatementMemory::default(), false),
+        ] {
+            super::writer_takes_no_steps(true);
+            let mut run = StatementRun::open(&statement, 7, on_demand());
+            super::writer_takes_no_steps(false);
+            let outlet = run.run.scope.outlet.clone();
+            let host = run.host("tidb-tiforth-step-subject-test", 2);
+            let seen: Arc<Mutex<Vec<(bool, std::thread::ThreadId)>>> = Arc::default();
+            let record = seen.clone();
+            run.spawn(async move {
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+                let record = record.clone();
+                DispatchHost::<ArrowTypes>::dispatch(
+                    &*host.dispatch,
+                    TaskHintType::Cpu,
+                    move || {
+                        lock(&record).push((
+                            super::super::row_executor_trace::enabled(),
+                            std::thread::current().id(),
+                        ));
+                        TaskStatus::Finished
+                    },
+                )
+                .await
+                .map_err(|error| ExecError::internal(error.to_string()))?;
+                Ok(())
+            });
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _subject = super::super::row_executor_trace::test_subject(false);
+                let taken = run.take(1024).map(|page| page.is_none());
+                drop(run);
+                let _ = sender.send((taken, std::thread::current().id()));
+            });
+            let (taken, writer_id) = done.recv_timeout(TIMEOUT).expect("the run did not end");
+            writer.join().unwrap();
+            assert!(taken.unwrap(), "the run delivered a page");
+            assert_eq!(
+                outlet.jobs.inline_steps.load(Ordering::SeqCst),
+                0,
+                "the step ran inline"
+            );
+            let seen = lock(&seen).clone();
+            assert_eq!(seen.len(), 1, "subject {subject}: {seen:?}");
+            assert_ne!(seen[0].1, writer_id, "the writer ran the step");
+            assert_eq!(seen[0].0, subject, "subject {subject}");
+        }
+    }
+
+    /// The producer retires in its statement's trace subject, as its steps
+    /// run, wherever its last poll runs: the run's end lines belong to the
+    /// statement exactly when it belongs to the subject session.
+    #[test]
+    fn a_producer_retires_in_its_statements_subject_off_the_writer() {
+        let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+        let _observed = super::super::row_executor_trace::test_session_subject(&session);
+        for (statement, subject) in [
+            (session.statement(), true),
+            (crate::StatementMemory::default(), false),
+        ] {
+            super::writer_takes_no_steps(true);
+            let mut run = StatementRun::open(&statement, 7, on_demand());
+            super::writer_takes_no_steps(false);
+            let outlet = run.run.scope.outlet.clone();
+            let host = run.host("tidb-tiforth-retire-subject-test", 2);
+            run.spawn(async move {
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+                DispatchHost::<ArrowTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, || {
+                    TaskStatus::Finished
+                })
+                .await
+                .map_err(|error| ExecError::internal(error.to_string()))?;
+                Ok(())
+            });
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let _subject = super::super::row_executor_trace::test_subject(!subject);
+                let taken = run.take(1024).map(|page| page.is_none());
+                drop(run);
+                let _ = sender.send((taken, std::thread::current().id()));
+            });
+            let (taken, writer_id) = done.recv_timeout(TIMEOUT).expect("the run did not end");
+            writer.join().unwrap();
+            assert!(taken.unwrap(), "the run delivered a page");
+            let retired = lock(&outlet.state).retired_in_subject.clone();
+            assert_eq!(retired.len(), 1, "subject {subject}: {retired:?}");
+            assert_ne!(retired[0].1, writer_id, "the writer polled the producer");
+            assert_eq!(retired[0].0, subject, "subject {subject}");
+        }
+    }
+
+    /// A source with a backend group whose one step waits, on its thread,
+    /// for the source's first step to start, and counts the waits that
+    /// timed out.
+    struct BackendSource {
+        pages: usize,
+        served: AtomicUsize,
+        started: Arc<AtomicBool>,
+        starved: Arc<AtomicUsize>,
+    }
+
+    impl SourceOperator<ArrowTypes> for BackendSource {
+        fn name(&self) -> &str {
+            "backend source"
+        }
+
+        fn source(
+            &self,
+            _: &TaskContext<ArrowTypes>,
+            _: TaskId,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            self.started.store(true, Ordering::SeqCst);
+            let served = self.served.fetch_add(1, Ordering::SeqCst);
+            if served < self.pages {
+                Ok(OpOutput::SourcePipeHasMore(page(served + 1)))
+            } else {
+                Ok(OpOutput::Finished(None))
+            }
+        }
+
+        fn backend(&self) -> Option<broken_pipeline::TaskGroup<ArrowTypes>> {
+            let started = self.started.clone();
+            let starved = self.starved.clone();
+            let task = broken_pipeline::Task::new("waits for the foreground", move |_, _| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !started.load(Ordering::SeqCst) {
+                    if Instant::now() > deadline {
+                        starved.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                Ok(TaskStatus::Finished)
+            });
+            Some(broken_pipeline::TaskGroup::new("backend", task, 1))
+        }
+    }
+
+    // One foreground task and a backend group: the run may run two steps
+    // at once, so no step runs inline. A backend step run inline would
+    // hold the runner, and the foreground step it waits for could not be
+    // dispatched.
+    #[test]
+    fn a_backend_group_counts_as_a_task() {
+        const PAGES: usize = 20;
+        for _ in 0..10 {
+            let statement = crate::StatementMemory::default();
+            let mut run = StatementRun::open(&statement, 7, on_demand());
+            let outlet = run.run.scope.outlet.clone();
+            let host = run.host("tidb-tiforth-backend-test", 2);
+            let starved = Arc::new(AtomicUsize::new(0));
+            let source = Arc::new(BackendSource {
+                pages: PAGES,
+                served: AtomicUsize::new(0),
+                started: Arc::default(),
+                starved: starved.clone(),
+            });
+            let sink = host.outlet::<ArrowTypes>(1, None);
+            run.spawn(async move {
+                let pipeline = Pipeline::new(
+                    "backend-test",
+                    vec![PipelineChannel::new(source, vec![])],
+                    sink,
+                );
+                let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
+                drop(pipeline);
+                host.join().await;
+                result
+                    .map(drop)
+                    .map_err(|error| ExecError::internal(error.to_string()))
+            });
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let mut rows = 0;
+                while let Some((_, range)) = run.take(1024).unwrap() {
+                    rows += range.len();
+                }
+                drop(run);
+                let _ = sender.send(rows);
+            });
+            let rows = done.recv_timeout(TIMEOUT).expect("the backend run hung");
+            writer.join().unwrap();
+            assert_eq!(rows, PAGES);
+            assert_eq!(
+                starved.load(Ordering::SeqCst),
+                0,
+                "the backend step held the runner"
+            );
+            // Once the backend group has finished, the source's steps do
+            // run inline.
+            assert!(outlet.jobs.inline_steps.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    /// A native child that fails (or with `panics`, panics in) its
+    /// `fail_at`th read and otherwise never ends. Records the thread of the
+    /// failing read and counts reads after it.
+    struct FailingRead {
+        served: usize,
+        fail_at: usize,
+        panics: bool,
+        failed_on: Arc<Mutex<Option<String>>>,
+        after_failure: Arc<AtomicUsize>,
+    }
+
+    impl NativeRead for FailingRead {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            self.served += 1;
+            if self.fail_at > 0 && self.served > self.fail_at {
+                self.after_failure.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.served == self.fail_at {
+                let thread = std::thread::current();
+                *lock(&self.failed_on) = Some(thread.name().unwrap_or("").to_owned());
+                if self.panics {
+                    panic!("injected native read panic");
+                }
+                return Err(ExecError::internal("injected native read failure"));
+            }
+            Ok(Some(page(self.served)))
+        }
+    }
+
+    const FAULT_WRITER: &str = "tiforth-fault-writer";
+
+    #[derive(Clone, Copy, Debug)]
+    enum Fault {
+        // The native child fails a read.
+        Read,
+        // A BP sink step returns an error.
+        Step,
+        // A BP sink step sends the statement a kill.
+        Kill,
+        // As `Kill`, held after the kill's signal is stored and before the
+        // run's own subscription interrupts the outlet.
+        HeldKill,
+        // The outlet's charge for a page exceeds the statement's quota.
+        Memory,
+        // The native child panics in a read.
+        Panic,
+    }
+
+    /// Where the run's steps run.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Site {
+        // Inline in the waiting writer's producer poll.
+        Inline,
+        // Queued, and taken by the idle waiting writer.
+        Helper,
+        // Queued, and pulled by a host pool thread or the run's I/O lane:
+        // the writer does not help.
+        Lane,
+    }
+
+    /// What the writer of a faulted run saw.
+    struct Faulted {
+        error: String,
+        inline_steps: usize,
+        // The thread the failing read ran on.
+        failed_on: Option<String>,
+        reads_after_failure: usize,
+    }
+
+    /// Counts pages and injects `Step` or `Kill` at the third.
+    struct FaultSink {
+        fault: Fault,
+        statement: crate::StatementMemory,
+        pages: AtomicUsize,
+        hold: Arc<KillHold>,
+    }
+
+    /// A kill subscription registered before the run's own, so it runs
+    /// first: it holds the kill until released.
+    #[derive(Default)]
+    struct KillHold {
+        entered: AtomicBool,
+        released: Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+
+    impl KillHold {
+        fn subscribe(
+            self: &Arc<Self>,
+            statement: &crate::StatementMemory,
+        ) -> tidb_sqlkiller::KillSubscription {
+            let hold = self.clone();
+            statement.sql_killer().subscribe_kill(move |_| {
+                hold.entered.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + TIMEOUT;
+                let mut released = lock(&hold.released);
+                while !*released && Instant::now() < deadline {
+                    released = hold
+                        .wake
+                        .wait_timeout(released, Duration::from_millis(10))
+                        .unwrap()
+                        .0;
+                }
+            })
+        }
+
+        fn release(&self) {
+            *lock(&self.released) = true;
+            self.wake.notify_all();
+        }
+    }
+
+    impl SinkOperator<ArrowTypes> for FaultSink {
+        fn name(&self) -> &str {
+            "fault"
+        }
+
+        fn sink(
+            &self,
+            _: &TaskContext<ArrowTypes>,
+            _: TaskId,
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            if input.is_some() && self.pages.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                match self.fault {
+                    Fault::Step => {
+                        return Err(ArrowError::ComputeError("injected sink failure".into()));
+                    }
+                    Fault::Kill => self
+                        .statement
+                        .sql_killer()
+                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted),
+                    Fault::HeldKill => {
+                        // The step goes on once the signal is stored.
+                        let statement = self.statement.clone();
+                        std::thread::spawn(move || {
+                            statement
+                                .sql_killer()
+                                .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted)
+                        });
+                        let deadline = Instant::now() + TIMEOUT;
+                        while !self.hold.entered.load(Ordering::SeqCst) {
+                            assert!(Instant::now() < deadline, "the kill was not held");
+                            std::thread::yield_now();
+                        }
+                    }
+                    Fault::Read | Fault::Memory | Fault::Panic => {}
+                }
+            }
+            Ok(OpOutput::PipeSinkNeedsMore)
+        }
+    }
+
+    /// Runs a one-task pipeline into `fault` with its steps at `site`, and
+    /// returns what the writer saw.
+    fn writer_error(fault: Fault, site: Site) -> Faulted {
+        let statement = match fault {
+            Fault::Memory => crate::StatementMemory::new(1, tidb_vardef::OomAction::Cancel, 7),
+            _ => crate::StatementMemory::default(),
+        };
+        // On demand, every producer poll is the waiting writer's, so the
+        // inline run does run its steps inline.
+        let options = RunOptions {
+            on_demand: true,
+            // The outlet charges pages only when not quiet.
+            quiet: !matches!(fault, Fault::Memory),
+            report_help: true,
+            step_events: true,
+            fill: 0,
+        };
+        let hold = Arc::new(KillHold::default());
+        let _held = matches!(fault, Fault::HeldKill).then(|| hold.subscribe(&statement));
+        let mut run = StatementRun::open(&statement, 7, options);
+        let outlet = run.run.scope.outlet.clone();
+        outlet
+            .jobs
+            .no_inline
+            .store(site != Site::Inline, Ordering::SeqCst);
+        if site == Site::Lane {
+            lock(&outlet.state)
+                .help
+                .as_mut()
+                .expect("a helped run")
+                .assist = false;
+        }
+        let host = run.host("tidb-tiforth-inline-fault-test", 2);
+        let failed_on = Arc::new(Mutex::new(None));
+        let after_failure = Arc::new(AtomicUsize::new(0));
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(FailingRead {
+            served: 0,
+            fail_at: if matches!(fault, Fault::Read | Fault::Panic) {
+                3
+            } else {
+                0
+            },
+            panics: matches!(fault, Fault::Panic),
+            failed_on: failed_on.clone(),
+            after_failure: after_failure.clone(),
+        }));
+        let input = host.input::<ArrowTypes>("fake native child", reader);
+        let sink: Arc<dyn SinkOperator<ArrowTypes>> = match fault {
+            Fault::Memory => host.outlet::<ArrowTypes>(1, None),
+            _ => Arc::new(FaultSink {
+                fault,
+                statement: statement.clone(),
+                pages: AtomicUsize::new(0),
+                hold: hold.clone(),
+            }),
+        };
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "inline-fault-test",
+                vec![PipelineChannel::new(input, vec![])],
+                sink,
+            );
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        let (sender, done) = mpsc::channel();
+        let writer = std::thread::Builder::new()
+            .name(FAULT_WRITER.to_owned())
+            .spawn(move || {
+                let error = loop {
+                    match run.take(1024) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break "the run ended without an error".to_owned(),
+                        Err(error) => {
+                            break format!(
+                                "{:?}",
+                                crate::driver::DriverError::from(error).to_mysql_error()
+                            );
+                        }
+                    }
+                };
+                drop(run);
+                let _ = sender.send(error);
+            })
+            .unwrap();
+        let error = done.recv_timeout(TIMEOUT).expect("the faulted run hung");
+        hold.release();
+        writer.join().unwrap();
+        let failed_on = lock(&failed_on).clone();
+        Faulted {
+            error,
+            inline_steps: outlet.jobs.inline_steps.load(Ordering::SeqCst),
+            failed_on,
+            reads_after_failure: after_failure.load(Ordering::SeqCst),
+        }
+    }
+
+    // An inline step's error, a kill and a memory refusal reach the writer
+    // as the same error as when every step is dispatched.
+    #[test]
+    fn inline_steps_fail_with_the_dispatched_error() {
+        for fault in [Fault::Read, Fault::Step, Fault::Kill, Fault::Memory] {
+            for _ in 0..5 {
+                let dispatched = writer_error(fault, Site::Helper);
+                let inline = writer_error(fault, Site::Inline);
+                let (dispatched, none) = (dispatched.error, dispatched.inline_steps);
+                let (inline, ran) = (inline.error, inline.inline_steps);
+                eprintln!("{fault:?}: {inline} ({ran} inline steps)");
+                assert_eq!(none, 0, "{fault:?}: a step ran inline");
+                assert!(ran > 0, "{fault:?}: no step ran inline");
+                assert_eq!(inline, dispatched, "{fault:?}: the inline error differs");
+            }
+        }
+    }
+
+    /// Two tasks into a sink that breaks BP's protocol: task 1 parks on a
+    /// resumer nobody resumes; once it has, task 0 returns `PipeEven`, which
+    /// a sink may not return.
+    struct ViolatingSink {
+        parked: AtomicBool,
+        resumer: Mutex<Option<SharedResumer>>,
+        calls: [AtomicUsize; 2],
+    }
+
+    impl SinkOperator<ArrowTypes> for ViolatingSink {
+        fn name(&self) -> &str {
+            "protocol violation"
+        }
+
+        fn sink(
+            &self,
+            ctx: &TaskContext<ArrowTypes>,
+            task: TaskId,
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            self.calls[task].fetch_add(1, Ordering::SeqCst);
+            if task == 1 {
+                let resumer = ctx.make_resumer()?;
+                *lock(&self.resumer) = Some(resumer.clone());
+                self.parked.store(true, Ordering::SeqCst);
+                return Ok(OpOutput::Blocked(resumer));
+            }
+            let deadline = Instant::now() + TIMEOUT;
+            while !self.parked.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "task 1 never parked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(OpOutput::PipeEven(input.expect("a page")))
+        }
+    }
+
+    // bp 0.2.0 reports an operator output the protocol forbids through
+    // `PipelineTypes::protocol_error` (the old pin panicked in its
+    // executor). The statement fails with that error; the other task, parked
+    // on a resumer nobody resumes, is not called again and the run still
+    // joins every admitted step; no panic reaches the run.
+    #[test]
+    fn a_sink_protocol_violation_fails_the_statement_and_ends_the_other_task() {
+        for _ in 0..5 {
+            let statement = crate::StatementMemory::default();
+            let mut run = StatementRun::open(&statement, 7, read_ahead());
+            let outlet = run.run.scope.outlet.clone();
+            outlet.jobs.no_inline.store(true, Ordering::SeqCst);
+            let host = run.host("tidb-tiforth-protocol-violation-test", 2);
+            let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(FailingRead {
+                served: 0,
+                fail_at: 0,
+                panics: false,
+                failed_on: Arc::default(),
+                after_failure: Arc::default(),
+            }));
+            let input = host.input::<ArrowTypes>("fake native child", reader);
+            let sink = Arc::new(ViolatingSink {
+                parked: AtomicBool::new(false),
+                resumer: Mutex::default(),
+                calls: Default::default(),
+            });
+            let seen = sink.clone();
+            let joined = Arc::new(AtomicBool::new(false));
+            let joined_ = joined.clone();
+            run.spawn(async move {
+                let pipeline = Pipeline::new(
+                    "protocol-violation-test",
+                    vec![PipelineChannel::new(input, vec![])],
+                    seen as Arc<dyn SinkOperator<ArrowTypes>>,
+                );
+                let result = host.run(&pipeline, 2, &context::<ArrowTypes>()).await;
+                drop(pipeline);
+                host.join().await;
+                joined_.store(true, Ordering::SeqCst);
+                result
+                    .map(drop)
+                    .map_err(|error| ExecError::internal(error.to_string()))
+            });
+            let (sender, done) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                let error = loop {
+                    match run.take(1024) {
+                        Ok(Some(_)) => {}
+                        Ok(None) => break None,
+                        Err(error) => break Some(format!("{error:?}")),
+                    }
+                };
+                drop(run);
+                let _ = sender.send(error);
+            });
+            let error = done
+                .recv_timeout(TIMEOUT)
+                .expect("the violating run hung")
+                .expect("the violating run failed");
+            writer.join().expect("no panic reached the writer");
+            assert!(
+                error.contains("operator protocol violation: invalid sink output"),
+                "{error}"
+            );
+            assert!(!error.contains("panicked"), "{error}");
+            let deadline = Instant::now() + TIMEOUT;
+            while !joined.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "the run never joined");
+                std::thread::yield_now();
+            }
+            // Task 1 parked once, and was neither resumed nor called again.
+            assert_eq!(sink.calls[1].load(Ordering::SeqCst), 1);
+            assert!(!lock(&sink.resumer).as_ref().unwrap().is_resumed());
+            assert_eq!(sink.calls[0].load(Ordering::SeqCst), 1);
+        }
+    }
+
+    // A KILL stores its signal before its subscription interrupts the
+    // outlet; a step stopped in between fails as `TiDB statement stopped`.
+    // The writer receives the KILL itself, as when the outlet is
+    // interrupted first, wherever the steps run.
+    #[test]
+    fn a_kill_before_its_outlet_interruption_reaches_the_writer() {
+        for site in [Site::Inline, Site::Helper, Site::Lane] {
+            let killed = writer_error(Fault::Kill, site).error;
+            for _ in 0..5 {
+                let held = writer_error(Fault::HeldKill, site);
+                assert_eq!(held.error, killed, "{site:?}");
+            }
+        }
+    }
+
+    // A panic in the native child's `next` is the statement's error, the
+    // same as on the old HashJoin reader, wherever the read step runs:
+    // inline, on the waiting writer helping, or on the run's I/O lane. The
+    // run neither hangs nor aborts, and the child is not called again.
+    #[test]
+    fn a_native_read_panic_fails_the_statement_on_every_site() {
+        // The old HashJoin reader recovered the panic with
+        // `recover_worker_panic` and failed the producer with it.
+        let expected = format!(
+            "{:?}",
+            crate::driver::DriverError::from(ExecError::internal("injected native read panic"))
+                .to_mysql_error()
+        );
+        for site in [Site::Inline, Site::Helper, Site::Lane] {
+            for _ in 0..5 {
+                let faulted = writer_error(Fault::Panic, site);
+                eprintln!(
+                    "{site:?}: {} on {:?} ({} inline steps)",
+                    faulted.error, faulted.failed_on, faulted.inline_steps
+                );
+                assert_eq!(
+                    faulted.error, expected,
+                    "{site:?}: the panic's error differs"
+                );
+                let on_writer = faulted.failed_on.as_deref() == Some(FAULT_WRITER);
+                assert_eq!(
+                    on_writer,
+                    site != Site::Lane,
+                    "{site:?}: the read ran on {:?}",
+                    faulted.failed_on
+                );
+                assert_eq!(
+                    faulted.inline_steps > 0,
+                    site == Site::Inline,
+                    "{site:?}: inline steps"
+                );
+                assert_eq!(
+                    faulted.reads_after_failure, 0,
+                    "{site:?}: the child was called after its panic"
+                );
+            }
+        }
+    }
+
+    // A read-ahead run keeps going after the writer leaves `take` with a
+    // page: what was left to the writer (a queued step, a notified runner)
+    // is handed to the lanes and the pool as it leaves.
+    #[test]
+    fn a_read_ahead_run_continues_after_the_writer_leaves_take() {
+        const PAGES: usize = 6;
+        for _ in 0..20 {
+            let probe = Arc::new(ReadProbe {
+                stop_after: AtomicUsize::new(1),
+                ..ReadProbe::default()
+            });
+            let stalled = Arc::new(AtomicBool::new(false));
+            let seen = stalled.clone();
+            read_through_service(PAGES, 1, read_ahead(), false, &probe, move |probe| {
+                // No further `take`: the next page must arrive by itself.
+                let outlet = outlet_of(probe);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let state = lock(&outlet.state);
+                    if state.page.is_some() || state.finished {
+                        break;
+                    }
+                    drop(state);
+                    if Instant::now() > deadline {
+                        seen.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            assert!(
+                !stalled.load(Ordering::SeqCst),
+                "the run stalled once the writer left take"
+            );
+        }
+    }
+
+    // Two tasks: while the waiting writer runs a long step, a step of the
+    // other task runs on a host thread. A busy writer is no capacity.
+    #[test]
+    fn a_busy_waiting_thread_leaves_other_steps_to_the_host() {
+        const PAGES: usize = 400;
+        for _ in 0..20 {
+            let probe = Arc::new(ReadProbe {
+                slow_writer_sink: AtomicBool::new(true),
+                ..ReadProbe::default()
+            });
+            let rows = read_through_service(PAGES, 2, read_ahead(), true, &probe, |_| {});
+            assert_eq!(rows, PAGES);
+            assert!(
+                probe.slowed.load(Ordering::SeqCst),
+                "the writer ran no sink step"
+            );
+            assert_eq!(
+                probe.busy_starved.load(Ordering::SeqCst),
+                0,
+                "no step ran elsewhere while the waiting writer was busy"
+            );
+        }
+    }
+
+    // Close right after the first page of an on-demand run: the run ends
+    // without another `take`.
+    #[test]
+    fn closing_after_the_first_page_ends_an_on_demand_run() {
+        const PAGES: usize = 50;
+        for _ in 0..20 {
+            let probe = Arc::new(ReadProbe {
+                stop_after: AtomicUsize::new(1),
+                ..ReadProbe::default()
+            });
+            // read_through_service drops the run after the first take and
+            // fails on a hang.
+            let rows = read_through_service(PAGES, 1, on_demand(), false, &probe, |_| {});
+            assert_eq!(rows, 1);
+            assert!(probe.reads.load(Ordering::SeqCst) <= PAGES + 1);
+            assert_eq!(probe.overlaps.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    // A kill while the runner of an on-demand run is notified but not
+    // polled (left for the next `take`) ends the run without a `take`.
+    #[test]
+    fn a_kill_ends_a_notified_unpolled_on_demand_run() {
+        const PAGES: usize = 50;
+        for _ in 0..20 {
+            let probe = Arc::new(ReadProbe {
+                stop_after: AtomicUsize::new(1),
+                ..ReadProbe::default()
+            });
+            let ended = Arc::new(AtomicBool::new(false));
+            let seen = ended.clone();
+            read_through_service(PAGES, 1, on_demand(), false, &probe, move |probe| {
+                let outlet = outlet_of(probe);
+                let producer = lock(&outlet.state)
+                    .help
+                    .as_ref()
+                    .and_then(|help| help.producers.first().cloned())
+                    .expect("the run's producer");
+                HostTask::wake_by_ref(&producer);
+                {
+                    let state = lock(&producer.state);
+                    assert!(state.notified && state.future.is_some() && !state.scheduled);
+                }
+                let killer = outlet.clone();
+                std::thread::spawn(move || killer.interrupt(ExecError::internal("killed")))
+                    .join()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if lock(&outlet.state).finished {
+                        seen.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            assert!(
+                ended.load(Ordering::SeqCst),
+                "the killed run waited for a take"
+            );
+        }
+    }
+
+    // A run dropped between open and `spawn` (a failure in between) has no
+    // producer to wait for: its drop returns at once.
+    #[test]
+    fn a_run_dropped_before_its_producer_is_spawned_does_not_wait() {
+        for options in [on_demand as fn() -> RunOptions, read_ahead] {
+            let (sender, done) = mpsc::channel();
+            std::thread::spawn(move || {
+                let statement = crate::StatementMemory::default();
+                let run = StatementRun::open(&statement, 7, options());
+                let host = run.host("tidb-tiforth-unspawned-test", 1);
+                drop(host);
+                drop(run);
+                let _ = sender.send(());
+            });
+            done.recv_timeout(Duration::from_secs(5))
+                .expect("the unspawned run waited for a producer");
+        }
+    }
+
+    /// What the nested runs saw.
+    #[derive(Default)]
+    struct NestProbe {
+        outer: AtomicUsize,
+        inner: AtomicUsize,
+        // Outer reads (inner takes) made from the outer run's help.
+        nested_in_outer_help: AtomicUsize,
+        // An inner take that left the thread's help marks changed.
+        not_restored: AtomicUsize,
+        // A step of one run made from the other run's help.
+        crossed: AtomicUsize,
+    }
+
+    fn help_marks() -> (usize, usize) {
+        (super::super::HELPING.get(), super::super::POLLING.get())
+    }
+
+    /// Whether the thread helps the run whose outlet is at `outlet` (0
+    /// while not yet known).
+    fn helps(outlet: &AtomicUsize) -> bool {
+        let outlet = outlet.load(Ordering::SeqCst);
+        outlet != 0 && help_marks().0 == outlet
+    }
+
+    /// The inner run's native child: counts reads made from the outer
+    /// run's help.
+    struct InnerChild {
+        pages: usize,
+        served: usize,
+        probe: Arc<NestProbe>,
+    }
+
+    impl NativeRead for InnerChild {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            if helps(&self.probe.outer) {
+                self.probe.crossed.fetch_add(1, Ordering::SeqCst);
+            }
+            if self.served == self.pages {
+                return Ok(None);
+            }
+            self.served += 1;
+            Ok(Some(page(self.served)))
+        }
+    }
+
+    /// The outer run's native child is the inner run: each read is a
+    /// `take` of the inner run, on whichever thread runs the read step.
+    struct RunChild {
+        inner: StatementRun,
+        probe: Arc<NestProbe>,
+    }
+
+    impl NativeRead for RunChild {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            let probe = &self.probe;
+            let before = help_marks();
+            if helps(&probe.inner) {
+                probe.crossed.fetch_add(1, Ordering::SeqCst);
+            }
+            if helps(&probe.outer) {
+                probe.nested_in_outer_help.fetch_add(1, Ordering::SeqCst);
+            }
+            let taken = self.inner.take(1024);
+            if help_marks() != before {
+                probe.not_restored.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(taken?.map(|(page, rows)| Arc::new(page.slice(rows.start, rows.len()))))
+        }
+    }
+
+    fn outlet_address(run: &StatementRun) -> usize {
+        Arc::as_ptr(&run.run.scope.outlet) as usize
+    }
+
+    /// Opens a run over `reader` delivering to its outlet, and spawns it.
+    fn spawn_run(
+        statement: &crate::StatementMemory,
+        options: RunOptions,
+        lane: &'static str,
+        reader: Arc<Mutex<dyn NativeRead>>,
+    ) -> StatementRun {
+        let run = StatementRun::open(statement, 7, options);
+        let host = run.host(lane, 1);
+        let input = host.input::<ArrowTypes>("fake native child", reader);
+        let sink = host.outlet::<ArrowTypes>(1, None);
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "nested-run-test",
+                vec![PipelineChannel::new(input, vec![])],
+                sink,
+            );
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        run
+    }
+
+    // Two runs on one waiting thread: the outer run's native child is the
+    // inner run (a TiForth HashJoin over a TiForth aggregate), so the outer
+    // read step, inline or helped, waits in the inner `take` and helps the
+    // inner run there. The thread's help marks come back after the inner
+    // `take`, and neither run takes the other's steps.
+    #[test]
+    fn nested_runs_on_one_waiting_thread_keep_their_own_steps() {
+        const PAGES: usize = 30;
+        let modes = [on_demand as fn() -> RunOptions, read_ahead];
+        for (outer_mode, inner_mode) in modes.iter().flat_map(|o| modes.iter().map(move |i| (o, i)))
+        {
+            for _ in 0..10 {
+                let probe = Arc::new(NestProbe::default());
+                let statement = crate::StatementMemory::default();
+                let inner = spawn_run(
+                    &statement,
+                    inner_mode(),
+                    "tidb-tiforth-nested-inner-test",
+                    Arc::new(Mutex::new(InnerChild {
+                        pages: PAGES,
+                        served: 0,
+                        probe: probe.clone(),
+                    })),
+                );
+                probe.inner.store(outlet_address(&inner), Ordering::SeqCst);
+                let outer_on_demand = outer_mode().on_demand;
+                let child = Arc::new(Mutex::new(RunChild {
+                    inner,
+                    probe: probe.clone(),
+                }));
+                let mut outer = spawn_run(
+                    &statement,
+                    outer_mode(),
+                    "tidb-tiforth-nested-outer-test",
+                    child,
+                );
+                probe.outer.store(outlet_address(&outer), Ordering::SeqCst);
+                let (sender, done) = mpsc::channel();
+                let writer = std::thread::spawn(move || {
+                    let mut rows = 0;
+                    let result = loop {
+                        match outer.take(1024) {
+                            Ok(Some((_, range))) => rows += range.len(),
+                            Ok(None) => break Ok(rows),
+                            Err(error) => break Err(format!("{error:?}")),
+                        }
+                    };
+                    drop(outer);
+                    let _ = sender.send(result);
+                });
+                let rows = done.recv_timeout(TIMEOUT).expect("the nested runs hung");
+                writer.join().unwrap();
+                assert_eq!(rows, Ok(PAGES));
+                assert_eq!(
+                    probe.not_restored.load(Ordering::SeqCst),
+                    0,
+                    "help marks not restored"
+                );
+                assert_eq!(
+                    probe.crossed.load(Ordering::SeqCst),
+                    0,
+                    "a run took the other's step"
+                );
+                if outer_on_demand {
+                    // Every outer read is the waiting writer's.
+                    assert!(
+                        probe.nested_in_outer_help.load(Ordering::SeqCst) > 0,
+                        "no inner take ran in the outer run's help"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Pages 1..=`pages`, then the end. Counts reads; the read with ordinal
+    /// `hold.0` reports that it is inside the child and waits there until
+    /// released.
+    struct CountedRead {
+        pages: usize,
+        served: usize,
+        reads: Arc<AtomicUsize>,
+        hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl NativeRead for CountedRead {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((at, inside, release)) = &self.hold {
+                if *at == read {
+                    inside.send(()).unwrap();
+                    release.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            if self.served == self.pages {
+                return Ok(None);
+            }
+            self.served += 1;
+            Ok(Some(page(self.served)))
+        }
+    }
+
+    fn value(page: &Page) -> i64 {
+        page.column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    /// Passes the pages whose value `0` accepts, as a Selection that may
+    /// reject a whole page.
+    struct Keep(fn(i64) -> bool);
+
+    impl broken_pipeline::PipeOperator<ArrowTypes> for Keep {
+        fn name(&self) -> &str {
+            "keep"
+        }
+
+        fn pipe(
+            &self,
+            _: &TaskContext<ArrowTypes>,
+            _: TaskId,
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            let page = input.expect("an input page");
+            Ok(if (self.0)(value(&page)) {
+                OpOutput::PipeEven(page)
+            } else {
+                OpOutput::PipeSinkNeedsMore
+            })
+        }
+    }
+
+    /// An on-demand run of one task over `reader` and `pipe`, as the pull
+    /// route runs.
+    fn pull_run(
+        reader: CountedRead,
+        pipe: broken_pipeline::SharedPipeOp<ArrowTypes>,
+    ) -> (StatementRun, Arc<NativeInput<ArrowTypes>>) {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRun::open(&statement, 7, on_demand());
+        let host = run.host("tidb-tiforth-pull-test", 1);
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(reader));
+        let input = host.input::<ArrowTypes>("pull child", reader);
+        let source = input.clone();
+        let sink = host.outlet::<ArrowTypes>(1, None);
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "pull-test",
+                vec![PipelineChannel::new(source, vec![pipe])],
+                sink,
+            );
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        (run, input)
+    }
+
+    fn prime(run: &mut StatementRun, input: &NativeInput<ArrowTypes>) -> Result<(), ExecError> {
+        input.limit_reads(1);
+        let primed = run.prime(&|| input.reads_held());
+        input.unlimit_reads();
+        primed
+    }
+
+    fn running(run: &StatementRun) -> usize {
+        lock(&run.run.scope.outlet.state)
+            .help
+            .as_ref()
+            .map_or(0, |help| help.running)
+    }
+
+    // The batched Selection's prime: one read, whose page (if any survives)
+    // waits for the next take; a rejected page leaves the run waiting for
+    // a read that prime holds back. Nothing runs between the calls.
+    #[test]
+    fn prime_releases_one_read_and_delivers_nothing() {
+        for no_inline in [false, true] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reader = CountedRead {
+                pages: 5,
+                served: 0,
+                reads: reads.clone(),
+                hold: None,
+            };
+            // Odd values survive.
+            let (mut run, input) = pull_run(reader, Arc::new(Keep(|value| value % 2 == 1)));
+            run.run
+                .scope
+                .outlet
+                .jobs
+                .no_inline
+                .store(no_inline, Ordering::SeqCst);
+            let settled = |run: &StatementRun, wanted: usize, what: &str| {
+                std::thread::sleep(Duration::from_millis(5));
+                assert_eq!(reads.load(Ordering::SeqCst), wanted, "{what}");
+                assert_eq!(running(run), 0, "{what}: a step still runs");
+            };
+            let (first, _) = run.take(1).unwrap().unwrap();
+            assert_eq!(value(&first), 1);
+            settled(&run, 1, "the first take");
+            // Read 2 is rejected: the run then waits for read 3.
+            prime(&mut run, &input).unwrap();
+            settled(&run, 2, "prime released one read");
+            assert!(lock(&run.run.scope.outlet.state).page.is_none());
+            let (third, _) = run.take(1).unwrap().unwrap();
+            assert_eq!(value(&third), 3);
+            settled(&run, 3, "the held read ran in the next take");
+            prime(&mut run, &input).unwrap();
+            settled(&run, 4, "prime released one read");
+            let (fifth, _) = run.take(1).unwrap().unwrap();
+            assert_eq!(value(&fifth), 5);
+            // Read 6 is the end: the run finishes in prime.
+            prime(&mut run, &input).unwrap();
+            settled(&run, 6, "prime read the end");
+            assert!(run.take(1).unwrap().is_none());
+            settled(&run, 6, "no read after the end");
+        }
+        // A surviving page stops prime and waits for the next take.
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = CountedRead {
+            pages: 3,
+            served: 0,
+            reads: reads.clone(),
+            hold: None,
+        };
+        let (mut run, input) = pull_run(reader, Arc::new(Keep(|_| true)));
+        let (first, _) = run.take(1).unwrap().unwrap();
+        assert_eq!(value(&first), 1);
+        prime(&mut run, &input).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(lock(&run.run.scope.outlet.state).page.is_some(), "the page waits");
+        let (second, _) = run.take(1).unwrap().unwrap();
+        assert_eq!(value(&second), 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "take delivered the primed page");
+    }
+
+    // A kill while prime's read is inside the native child: prime returns
+    // the kill only once the read has returned, whether the read runs on
+    // the waiting writer or on the run's lane.
+    #[test]
+    fn a_kill_during_prime_waits_for_the_running_read() {
+        for no_inline in [false, true] {
+            let (inside, entered) = mpsc::channel();
+            let (release, held) = mpsc::channel();
+            let reader = CountedRead {
+                pages: 5,
+                served: 0,
+                reads: Arc::default(),
+                hold: Some((2, inside, held)),
+            };
+            let (mut run, input) = pull_run(reader, Arc::new(Keep(|_| true)));
+            let outlet = run.run.scope.outlet.clone();
+            outlet.jobs.no_inline.store(no_inline, Ordering::SeqCst);
+            run.take(1).unwrap().unwrap();
+            let returned = Arc::new(AtomicBool::new(false));
+            let seen = returned.clone();
+            let killer = std::thread::spawn(move || {
+                entered.recv_timeout(TIMEOUT).unwrap();
+                outlet.interrupt(ExecError::internal("killed"));
+                std::thread::sleep(Duration::from_millis(50));
+                let early = seen.load(Ordering::SeqCst);
+                release.send(()).unwrap();
+                early
+            });
+            let primed = prime(&mut run, &input);
+            returned.store(true, Ordering::SeqCst);
+            assert!(
+                !killer.join().unwrap(),
+                "prime returned while its read was inside the child"
+            );
+            assert!(primed.is_err(), "prime did not return the kill");
+            assert_eq!(running(&run), 0);
+        }
+    }
+
+    // A native page allocated by the statement's TiForth allocator, as a
+    // converted native chunk is: charged to the statement, and refunded
+    // through its TiForth account when the buffer drops.
+    fn charged_page(memory: &tiforth_memory::HostMemory, value: i64) -> Page {
+        const ROWS: usize = 256;
+        let mut values = tiforth_memory::ScalarLayout::<i64>::try_new(ROWS, 0)
+            .unwrap()
+            .try_allocate(memory, tiforth_memory::SiteId { version: 1, site: 0x4949 })
+            .unwrap();
+        for dest in values.as_mut_bytes().chunks_exact_mut(8) {
+            dest.copy_from_slice(&value.to_ne_bytes());
+        }
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let values = Int64Array::new(values.freeze(), None);
+        Arc::new(RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap())
+    }
+
+    /// Charged pages without end; read `hold.0` waits inside the child until
+    /// released.
+    struct ChargedRead {
+        memory: tiforth_memory::HostMemory,
+        reads: Arc<AtomicUsize>,
+        hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    impl NativeRead for ChargedRead {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            // Converted before the hold: a KILL meanwhile finds the page
+            // charged and not yet returned.
+            let page = charged_page(&self.memory, i64::try_from(read).unwrap());
+            if let Some((at, inside, release)) = &self.hold {
+                if *at == read {
+                    inside.send(()).unwrap();
+                    release.recv_timeout(TIMEOUT).unwrap();
+                }
+            }
+            Ok(Some(page))
+        }
+    }
+
+    /// A read-ahead run's read service over `reader`, driven directly: the
+    /// test calls `source` for each task, so a page read for a task waits in
+    /// its `Ready` request until the task takes it.
+    struct DirectInput {
+        _held: Option<tidb_sqlkiller::KillSubscription>,
+        statement: crate::StatementMemory,
+        run: StatementRun,
+        _host: RunHost,
+        input: Arc<NativeInput<ArrowTypes>>,
+        context: Arc<TaskContext<ArrowTypes>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    fn direct_input(hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>) -> DirectInput {
+        direct_input_held(hold, None)
+    }
+
+    /// As `direct_input`; with `kill_hold`, a KILL subscription registered
+    /// before the run's holds each KILL before the run sees it.
+    fn direct_input_held(
+        hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
+        kill_hold: Option<&Arc<KillHold>>,
+    ) -> DirectInput {
+        let statement = crate::StatementMemory::default();
+        let held = kill_hold.map(|kill_hold| kill_hold.subscribe(&statement));
+        let run = StatementRun::open(&statement, 7, read_ahead());
+        // A lane per task: a task's `source` never waits for a lane.
+        let host = run.host("tidb-tiforth-kill-test", 4);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(ChargedRead {
+            memory: tidb_tiforth_statement::bind_page(&statement).unwrap(),
+            reads: reads.clone(),
+            hold,
+        }));
+        let input = host.input::<ArrowTypes>("charged native child", reader);
+        DirectInput {
+            _held: held,
+            statement,
+            run,
+            _host: host,
+            input,
+            context: context::<ArrowTypes>(),
+            reads,
+        }
+    }
+
+    impl DirectInput {
+        fn source(&self, task: TaskId) -> Result<OpOutput<Page>, ArrowError> {
+            self.input.source(&self.context, task)
+        }
+
+        fn kill(&self) {
+            self.statement
+                .sql_killer()
+                .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        }
+
+        fn requests(&self, check: impl Fn(&[Request]) -> bool) -> bool {
+            check(&lock(&self.input.service.state).requests)
+        }
+
+        fn wait_for(&self, what: &str, check: impl Fn(&[Request]) -> bool) {
+            let deadline = Instant::now() + TIMEOUT;
+            while !self.requests(&check) {
+                if Instant::now() > deadline {
+                    let state = lock(&self.input.service.state);
+                    let requests = state.requests.iter().map(|request| match request {
+                        Request::Idle => "idle",
+                        Request::Waiting(_) => "waiting",
+                        Request::Ready(Ok(Some(_))) => "page",
+                        Request::Ready(Ok(None)) => "end",
+                        Request::Ready(Err(())) => "failed",
+                    }).collect::<Vec<_>>();
+                    panic!("{what}: {requests:?}, queue {:?}", state.queue);
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+
+        /// The statement's memory returns to `before` (a step may still be
+        /// releasing a page off its locks).
+        fn consumed_back_to(&self, before: i64, what: &str) {
+            let deadline = Instant::now() + TIMEOUT;
+            while self.statement.bytes_consumed() != before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            assert_eq!(self.statement.bytes_consumed(), before, "{what}");
+        }
+
+        fn ready_pages(&self) -> usize {
+            lock(&self.input.service.state)
+                .requests
+                .iter()
+                .filter(|request| matches!(request, Request::Ready(Ok(Some(_)))))
+                .count()
+        }
+
+        /// The kill's release has run (not the writer's join: the run is
+        /// still open).
+        fn released(&self) {
+            let outlet = &self.run.run.scope.outlet;
+            let (state, _) = outlet
+                .changed
+                .wait_timeout_while(lock(&outlet.state), TIMEOUT, |state| {
+                    state.releasing_inputs > 0 || !state.pending_releases.is_empty()
+                })
+                .unwrap();
+            assert_eq!(state.releasing_inputs, 0, "the release did not finish");
+            assert!(state.pending_releases.is_empty(), "the release did not start");
+        }
+    }
+
+    fn is_failed(request: &Request) -> bool {
+        matches!(request, Request::Ready(Err(())))
+    }
+
+    fn is_end(request: &Request) -> bool {
+        matches!(request, Request::Ready(Ok(None)))
+    }
+
+    // #refine:#49 B2 PR1: three tasks wait for reads while the first is
+    // inside the native child. A KILL stores its signal, and its run's
+    // subscription (which closes the outlet) is held back. The read in the
+    // child returns; no further native `next` starts, and no page waits.
+    #[test]
+    fn a_stopped_statement_makes_no_further_native_read() {
+        let (inside, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let hold = Arc::new(KillHold::default());
+        let run = direct_input_held(Some((1, inside, held)), Some(&hold));
+        for task in 0..3 {
+            assert!(matches!(run.source(task).unwrap(), OpOutput::Blocked(_)));
+        }
+        entered.recv_timeout(TIMEOUT).expect("the first read did not start");
+        let statement = run.statement.clone();
+        let killer = std::thread::spawn(move || {
+            statement
+                .sql_killer()
+                .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        });
+        let deadline = Instant::now() + TIMEOUT;
+        while !hold.entered.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the kill was not held");
+            std::thread::yield_now();
+        }
+        release.send(()).unwrap();
+        // The first stopped request fails; the service is then ended, and
+        // the later ones take its end (the writer receives the KILL).
+        run.wait_for("a task did not stop", |requests| {
+            requests.len() == 3
+                && requests.iter().all(|request| is_failed(request) || is_end(request))
+                && requests.iter().any(is_failed)
+        });
+        assert!(
+            !lock(&run.run.run.scope.outlet.state).closed,
+            "the outlet was closed: not the window before the subscription"
+        );
+        assert_eq!(run.reads.load(Ordering::SeqCst), 1, "a native read after the KILL");
+        assert_eq!(run.ready_pages(), 0);
+        for task in 0..3 {
+            let taken = run.source(task);
+            assert!(
+                !matches!(taken, Ok(OpOutput::SourcePipeHasMore(_) | OpOutput::Blocked(_))),
+                "task {task} did not stop"
+            );
+        }
+        hold.release();
+        killer.join().unwrap();
+        run.released();
+        assert_eq!(run.reads.load(Ordering::SeqCst), 1, "a native read after the KILL");
+    }
+
+    // Two pages read and not taken wait in their tasks' `Ready` requests. A
+    // KILL moves them out under the state lock and releases them on the
+    // pool: once its callback has returned and that release has run, the
+    // statement's memory is back where it was before the reads, while the
+    // run (and its writer) is still open.
+    #[test]
+    fn a_kill_releases_the_pages_read_and_not_taken() {
+        let run = direct_input(None);
+        let before = run.statement.bytes_consumed();
+        for task in 0..2 {
+            assert!(matches!(run.source(task).unwrap(), OpOutput::Blocked(_)));
+        }
+        run.wait_for("the reads did not finish", |requests| {
+            requests.len() == 2
+                && requests.iter().all(|request| matches!(request, Request::Ready(Ok(Some(_)))))
+        });
+        assert!(run.statement.bytes_consumed() > before, "the pages are charged");
+        run.kill();
+        run.released();
+        assert_eq!(run.ready_pages(), 0);
+        assert_eq!(run.statement.bytes_consumed(), before, "the read pages were not released");
+        assert!(run.source(0).is_err());
+    }
+
+    // A quota KILL can come from inside the TiForth account's lock, held
+    // alone (a charge under armed limits). Sent while another thread holds
+    // it so, the KILL returns without waiting for it: releasing a page takes
+    // the lock, so the release runs on the pool afterwards. As
+    // `push_kill_discards_parked_page_and_writer_remainder_before_next`.
+    #[test]
+    fn a_kill_under_the_account_lock_does_not_wait_for_it() {
+        let run = direct_input(None);
+        let before = run.statement.bytes_consumed();
+        assert!(matches!(run.source(0).unwrap(), OpOutput::Blocked(_)));
+        run.wait_for("the read did not finish", |requests| {
+            matches!(requests.first(), Some(Request::Ready(Ok(Some(_)))))
+        });
+        std::thread::scope(|threads| {
+            let (sent, returned) = mpsc::channel();
+            let result = run.statement.tiforth_account().with_tracker_alone(|_| {
+                let statement = run.statement.clone();
+                threads.spawn(move || {
+                    statement
+                        .sql_killer()
+                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                    let _ = sent.send(());
+                });
+                returned.recv_timeout(TIMEOUT)
+            });
+            result.expect("KILL waited for the TiForth accounting lock");
+        });
+        run.released();
+        assert_eq!(run.statement.bytes_consumed(), before);
+    }
+
+    // A KILL while a native `next` runs: the KILL's release finds nothing
+    // and finishes first. The page the call then returns is released by the
+    // read step itself, not kept in `Ready` until the writer joins.
+    #[test]
+    fn a_page_read_across_a_kill_is_released_by_its_read() {
+        let (inside, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let run = direct_input(Some((1, inside, held)));
+        let before = run.statement.bytes_consumed();
+        assert!(matches!(run.source(0).unwrap(), OpOutput::Blocked(_)));
+        entered.recv_timeout(TIMEOUT).expect("the read did not start");
+        run.kill();
+        run.released();
+        release.send(()).unwrap();
+        run.wait_for("the read did not finish", |requests| {
+            requests.first().is_some_and(|request| !matches!(request, Request::Waiting(_)))
+        });
+        assert_eq!(run.ready_pages(), 0, "the page waits in Ready");
+        // The step releases the page after it leaves the state lock, before
+        // it resumes the task.
+        run.consumed_back_to(before, "the page was not released");
+        assert_eq!(run.reads.load(Ordering::SeqCst), 1);
+    }
+
+    // #refine:#49 B2 PR1: a KILL between a native `next` returning and its
+    // page being stored. The page is read and charged; the step stops after
+    // the reader's lock, before the state lock. A KILL stores its signal and
+    // its release runs on the pool, finding no page yet. Let go, the step
+    // reads the signal under the state lock and releases the page itself:
+    // before the writer joins, no page waits in `Ready` and the statement's
+    // memory is back where it was before the read.
+    #[test]
+    fn a_kill_before_a_read_page_is_stored_releases_it() {
+        let run = direct_input(None);
+        let (inside, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        *lock(&run.input.service.after_read) = Some(Box::new(move || {
+            inside.send(()).unwrap();
+            lock(&held).recv_timeout(TIMEOUT).unwrap();
+        }));
+        let before = run.statement.bytes_consumed();
+        assert!(matches!(run.source(0).unwrap(), OpOutput::Blocked(_)));
+        entered.recv_timeout(TIMEOUT).expect("the read did not return");
+        assert!(run.statement.bytes_consumed() > before, "the page is charged");
+        run.kill();
+        run.released();
+        release.send(()).unwrap();
+        run.wait_for("the read did not finish", |requests| {
+            requests.first().is_some_and(|request| !matches!(request, Request::Waiting(_)))
+        });
+        assert_eq!(run.ready_pages(), 0, "the page waits in Ready");
+        // The step releases the page after it leaves the state lock, before
+        // it resumes the task.
+        run.consumed_back_to(before, "the page was not released");
+        assert!(run.requests(|requests| is_failed(&requests[0])));
+    }
+
+    // #refine:#49 B2 PR1: a KILL's release whose pool task never starts (a
+    // full public pool, or its threads inside native calls). The run's drop
+    // (the writer's join) runs the release itself: it returns, and the
+    // statement's memory is back where it was before the reads.
+    #[test]
+    fn the_writer_runs_a_kill_release_the_pool_has_not_started() {
+        let run = direct_input(None);
+        let before = run.statement.bytes_consumed();
+        for task in 0..2 {
+            assert!(matches!(run.source(task).unwrap(), OpOutput::Blocked(_)));
+        }
+        run.wait_for("the reads did not finish", |requests| {
+            requests.len() == 2
+                && requests.iter().all(|request| matches!(request, Request::Ready(Ok(Some(_)))))
+        });
+        lock(&run.run.run.scope.outlet.state).pool_releases_stalled = true;
+        run.kill();
+        assert_eq!(run.ready_pages(), 2, "the release ran without the pool");
+        assert!(run.statement.bytes_consumed() > before);
+        let DirectInput { run: statement_run, statement, input, _host, .. } = run;
+        let (dropped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(statement_run);
+            dropped.send(()).unwrap();
+        });
+        done.recv_timeout(TIMEOUT).expect("the run's drop waited for the pool");
+        assert_eq!(statement.bytes_consumed(), before, "the read pages were not released");
+        drop((input, _host));
+    }
+
+    /// Parks its call on an event another thread sends `delay` later (never
+    /// without one), as a Projection call into an external function host
+    /// does; the old pull driver rechecked such a wait every 10 ms.
+    struct External {
+        delay: Option<Duration>,
+        parked: Mutex<Option<Page>>,
+    }
+
+    impl broken_pipeline::PipeOperator<ArrowTypes> for External {
+        fn name(&self) -> &str {
+            "external"
+        }
+
+        fn pipe(
+            &self,
+            ctx: &TaskContext<ArrowTypes>,
+            _: TaskId,
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            let Some(page) = input else {
+                let page = lock(&self.parked).take().expect("a parked page");
+                return Ok(OpOutput::PipeEven(page));
+            };
+            let resumer = ctx.make_resumer()?;
+            *lock(&self.parked) = Some(page);
+            if let Some(delay) = self.delay {
+                let event = resumer.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    event.resume();
+                });
+            }
+            Ok(OpOutput::Blocked(resumer))
+        }
+    }
+
+    fn external_run(delay: Option<Duration>) -> StatementRun {
+        let reader = CountedRead {
+            pages: 1,
+            served: 0,
+            reads: Arc::default(),
+            hold: None,
+        };
+        let external = External {
+            delay,
+            parked: Mutex::default(),
+        };
+        pull_run(reader, Arc::new(external)).0
+    }
+
+    // The event wakes the run: the waiting writer polls the producer once
+    // for it, not on a timer.
+    #[test]
+    fn an_external_wait_goes_on_when_its_event_arrives() {
+        const DELAY: Duration = Duration::from_millis(300);
+        for no_inline in [false, true] {
+            let mut run = external_run(Some(DELAY));
+            let outlet = run.run.scope.outlet.clone();
+            outlet.jobs.no_inline.store(no_inline, Ordering::SeqCst);
+            let start = Instant::now();
+            let (page, _) = run.take(1).unwrap().unwrap();
+            assert_eq!(value(&page), 1);
+            assert!(start.elapsed() >= DELAY);
+            let helped = lock(&outlet.state)
+                .help
+                .as_ref()
+                .map_or(0, |help| help.helped_polls);
+            let polls = helped + outlet.jobs.pool_polls.load(Ordering::SeqCst);
+            eprintln!("external wait of {DELAY:?}: {polls} producer polls");
+            // The whole run's polls; a 10 ms recheck alone would add 30.
+            assert!(polls <= 8, "the producer was polled {polls} times");
+            assert!(run.take(1).unwrap().is_none());
+        }
+    }
+
+    // A kill during the wait ends it: the writer returns the kill and the
+    // run is joined although the event never arrives.
+    #[test]
+    fn a_kill_ends_an_external_wait() {
+        for no_inline in [false, true] {
+            let mut run = external_run(None);
+            let outlet = run.run.scope.outlet.clone();
+            outlet.jobs.no_inline.store(no_inline, Ordering::SeqCst);
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                outlet.interrupt(ExecError::internal("killed"));
+            });
+            let (done, ended) = mpsc::channel();
+            std::thread::spawn(move || {
+                let taken = run.take(1).map(|page| page.is_some());
+                drop(run);
+                let _ = done.send(taken);
+            });
+            let taken = ended
+                .recv_timeout(TIMEOUT)
+                .expect("the kill did not end the external wait");
+            assert!(taken.is_err(), "the writer did not return the kill");
+            killer.join().unwrap();
+        }
+    }
+
+    // #refine:#49 B2 PR3: a run of several tasks that releases in read order.
+
+    /// Charged pages without end, valued by their read ordinal; read
+    /// `fail.0` fails once `fail.1` lets it.
+    struct OrderedCharged {
+        memory: tiforth_memory::HostMemory,
+        reads: Arc<AtomicUsize>,
+        fail: Option<(usize, mpsc::Receiver<()>)>,
+    }
+
+    impl NativeRead for OrderedCharged {
+        fn read(&mut self) -> Result<Option<Page>, ExecError> {
+            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some((at, fail)) = &self.fail {
+                if *at == read {
+                    fail.recv_timeout(TIMEOUT).unwrap();
+                    return Err(ExecError::internal("injected native read failure"));
+                }
+            }
+            Ok(Some(charged_page(&self.memory, i64::try_from(read).unwrap())))
+        }
+    }
+
+    /// Holds the page read first until released.
+    struct HoldFirst {
+        inside: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl broken_pipeline::PipeOperator<ArrowTypes> for HoldFirst {
+        fn name(&self) -> &str {
+            "hold first"
+        }
+
+        fn pipe(
+            &self,
+            _: &TaskContext<ArrowTypes>,
+            _: TaskId,
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
+            let page = input.expect("an input page");
+            if value(&page) == 1 {
+                let _ = lock(&self.inside).send(());
+                let _ = lock(&self.release).recv_timeout(TIMEOUT);
+            }
+            Ok(OpOutput::PipeEven(page))
+        }
+    }
+
+    struct OrderedRun {
+        statement: crate::StatementMemory,
+        run: StatementRun,
+        release: mpsc::Sender<()>,
+        fail: mpsc::Sender<()>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    /// Waits, at most TIMEOUT, for `ready` on the run's outlet: a page that
+    /// starts to wait for its turn signals nothing to poll for.
+    fn wait_state(run: &StatementRun, ready: impl Fn(&OutletState) -> bool) -> bool {
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline {
+            if ready(&lock(&run.outlet().state)) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        false
+    }
+
+    /// A read-ahead run of `tasks` tasks releasing in read order over
+    /// charged pages. The task that takes the first page is held in its
+    /// pipe; the next `tasks - 1` pages wait for their turn in their tasks'
+    /// sinks before this returns.
+    fn ordered_run(tasks: usize, fail_at: Option<usize>, waiting: usize) -> OrderedRun {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRun::open(&statement, 7, read_ahead());
+        let host = run.host("tidb-tiforth-ordered-test", 1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (fail, failing) = mpsc::channel();
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(OrderedCharged {
+            memory: tidb_tiforth_statement::bind_page(&statement).unwrap(),
+            reads: reads.clone(),
+            fail: fail_at.map(|at| (at, failing)),
+        }));
+        let input = host.input::<ArrowTypes>("charged native child", reader);
+        input.in_order();
+        host.release_in_order(tasks);
+        let (inside, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let pipe: broken_pipeline::SharedPipeOp<ArrowTypes> = Arc::new(HoldFirst {
+            inside: Mutex::new(inside),
+            release: Mutex::new(held),
+        });
+        let sink = host.outlet::<ArrowTypes>(tasks, None);
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "ordered-test",
+                vec![PipelineChannel::new(input, vec![pipe])],
+                sink,
+            );
+            let result = host.run(&pipeline, tasks, &context::<ArrowTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        entered.recv_timeout(TIMEOUT).expect("the first page was not held");
+        assert!(
+            wait_state(&run, |state| ordered_waiting(state) == waiting),
+            "the later pages did not wait"
+        );
+        let state = lock(&run.outlet().state);
+        assert!(state.queue.is_empty() && state.page.is_none() && state.accepted == 0);
+        drop(state);
+        OrderedRun {
+            statement,
+            run,
+            release,
+            fail,
+            reads,
+        }
+    }
+
+    fn ordered_waiting(state: &OutletState) -> usize {
+        state
+            .order
+            .as_ref()
+            .map_or(0, |order| order.waiting.iter().filter(|w| w.is_some()).count())
+    }
+
+    impl OrderedRun {
+        /// Lets the held task go on; the run then ends, failed: no page
+        /// was delivered, the waiting pages are released, and the
+        /// statement's memory is back where it was before the reads while
+        /// the run (its writer) is still open.
+        fn released_after_failure(mut self, reads: usize) -> ExecError {
+            self.release.send(()).unwrap();
+            let outlet = self.run.outlet().clone();
+            let (state, _) = outlet
+                .changed
+                .wait_timeout_while(lock(&outlet.state), TIMEOUT, |state| !state.finished)
+                .unwrap();
+            assert!(state.finished, "the run did not end");
+            assert_eq!(state.accepted, 0, "a page was delivered after the failure");
+            assert_eq!(ordered_waiting(&state), 0);
+            drop(state);
+            let deadline = Instant::now() + TIMEOUT;
+            while self.statement.bytes_consumed() != 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            assert_eq!(self.statement.bytes_consumed(), 0, "a page was not released");
+            assert_eq!(self.reads.load(Ordering::SeqCst), reads);
+            let error = self.run.take(1).expect_err("the writer did not receive the failure");
+            let (dropped, done) = mpsc::channel();
+            std::thread::spawn(move || {
+                drop(self.run);
+                dropped.send(()).unwrap();
+            });
+            done.recv_timeout(TIMEOUT).expect("the writer's join did not return");
+            error
+        }
+    }
+
+    // A KILL while two pages wait for the held first one: their publishers
+    // are woken and fail, no page is delivered, and every page is released
+    // before the writer's join.
+    #[test]
+    fn an_ordered_run_kill_releases_the_pages_waiting_for_their_turn() {
+        let run = ordered_run(3, None, 2);
+        assert!(run.statement.bytes_consumed() > 0, "the pages are charged");
+        run.statement
+            .sql_killer()
+            .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        assert!(wait_state(&run.run, |state| state.closed));
+        assert_eq!(
+            ordered_waiting(&lock(&run.run.outlet().state)),
+            0,
+            "a waiting publisher was not woken"
+        );
+        run.released_after_failure(3);
+    }
+
+    // A native read error while a page waits for the held first one: the
+    // waiting publisher is woken and fails, no page is delivered, the
+    // writer receives the native error, and every page is released before
+    // the writer's join.
+    #[test]
+    fn an_ordered_run_read_error_releases_the_pages_waiting_for_their_turn() {
+        let run = ordered_run(3, Some(3), 1);
+        assert!(run.statement.bytes_consumed() > 0, "the pages are charged");
+        run.fail.send(()).unwrap();
+        assert!(wait_state(&run.run, |state| state.error.is_some()));
+        assert_eq!(
+            ordered_waiting(&lock(&run.run.outlet().state)),
+            0,
+            "a waiting publisher was not woken"
+        );
+        let error = run.released_after_failure(3);
+        let error = format!("{error:?}");
+        assert!(error.contains("injected native read failure"), "{error}");
+    }
+
+    #[test]
+    fn a_task_that_panics_leaves_no_error_slot_on_its_thread() {
+        let caught = std::panic::catch_unwind(|| {
+            super::with_task_errors(|| -> () { panic!("injected pipe panic") })
+        });
+        assert!(caught.is_err());
+        // A later run on this thread with no task evaluating: the error
+        // must come back to its caller, not into the panicked task's slot.
+        let error = tidb_terror::MysqlError::unknown("after the panic");
+        let returned = super::keep_task_error(error);
+        assert!(returned.is_some(), "the panicked task's slot kept the error");
+        // And a task's slot still works and is cleared afterwards.
+        let ((), kept) = super::with_task_errors(|| {
+            assert!(super::keep_task_error(tidb_terror::MysqlError::unknown("kept")).is_none());
+        });
+        assert!(kept.is_some());
+        assert!(super::keep_task_error(tidb_terror::MysqlError::unknown("free")).is_some());
+    }
+}
