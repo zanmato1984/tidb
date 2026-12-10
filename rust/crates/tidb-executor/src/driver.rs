@@ -63,6 +63,8 @@ pub use record_set::RecordSet;
 pub(crate) mod fk_trigger_plan;
 pub(crate) mod params;
 pub(crate) mod physical_builder;
+#[cfg(feature = "tiforth")]
+pub use physical_builder::begin_bounded_tiforth_read;
 pub mod plan_cache;
 pub(crate) mod planner_bridge;
 pub(crate) use tidb_planner::point_get_key;
@@ -1271,3 +1273,9 @@ mod field_name_tests {
         assert_eq!(label_of("select (select 1)"), "(select 1)");
     }
 }
+
+#[cfg(feature = "tiforth")]
+pub use physical_builder::row_bound_projection;
+#[cfg(all(test, feature = "tiforth"))]
+pub(crate) use physical_builder::{native_reads_here, record_next_rows, run_steps_off_writer, writer_takes_no_steps};
+pub use physical_builder::{begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture};
