@@ -158,6 +158,7 @@ impl UnaryCancellation {
 pub struct UnaryCallContext {
     deadline: Option<Instant>,
     cancellation: UnaryCancellation,
+    cancel_pessimistic_wait: bool,
     rpc_interceptor: crate::option::RpcInterceptorOption,
 }
 
@@ -174,6 +175,7 @@ impl UnaryCallContext {
         Self {
             deadline: Some(deadline),
             cancellation,
+            cancel_pessimistic_wait: false,
             rpc_interceptor: crate::option::RpcInterceptorOption(None),
         }
     }
@@ -188,6 +190,7 @@ impl UnaryCallContext {
         Self {
             deadline,
             cancellation,
+            cancel_pessimistic_wait: false,
             rpc_interceptor: crate::option::RpcInterceptorOption(None),
         }
     }
@@ -196,6 +199,20 @@ impl UnaryCallContext {
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
         Self::new(timeout, UnaryCancellation::new())
+    }
+
+    /// Allows an in-flight pessimistic lock RPC to observe caller cancellation.
+    /// The caller retains the transaction and rolls it back if the attempt is abandoned.
+    #[must_use]
+    pub const fn with_cancellable_pessimistic_wait(mut self) -> Self {
+        self.cancel_pessimistic_wait = true;
+        self
+    }
+
+    /// Whether a pessimistic lock RPC may be interrupted after dispatch.
+    #[must_use]
+    pub const fn cancels_pessimistic_wait(&self) -> bool {
+        self.cancel_pessimistic_wait
     }
 
     /// Go `kv.RPCInterceptor` on this call: binds the statement interceptor
