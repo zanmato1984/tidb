@@ -1,0 +1,666 @@
+//! Run the statement's aggregate pipelines on the adapter's runner.
+
+use super::input::Input;
+use crate::ExecError;
+use arrow_schema::{ArrowError, SchemaRef};
+use broken_pipeline::traits::arrow::Batch;
+use broken_pipeline::{
+    CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedSinkOp,
+    SharedSourceOp, SourceOperator, TaskContext, ThreadId,
+};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tidb_executor_aggregate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction};
+use tidb_memory::{ActionOnExceed, ArcAction, Tracker};
+use tiforth_functions::{
+    aggregate::{AggregateCall, CountArgument, CountMode},
+    cast::CivilTimeZone,
+};
+use tiforth_memory::HostMemory;
+use tiforth_operator::{
+    aggregate::AggregateError,
+    hash_agg::{
+        GlobalGroupConcat, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggSerialSpill,
+        HashAggSpill,
+    },
+    ordered_agg::OrderedAgg,
+    ordering::OrderingError,
+    projection::{Projection, ProjectionError},
+    scalar_agg::ScalarAgg,
+};
+use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
+
+use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
+    context, HostError, RunHost,
+};
+
+use super::spill_io;
+#[cfg(test)]
+pub(crate) use spill_io::pause_next_spill_seal;
+
+/// The native spill action of the replaced HashAgg (`SpillKind`), on the
+/// session soft-limit slot as the native executor registers it at open.
+pub(super) struct Spill {
+    service: Arc<spill_io::NativeSpill>,
+    action: SpillAction,
+    pub(super) tracker: Arc<Tracker>,
+}
+
+enum SpillAction {
+    /// The native serial `AggSpillDiskAction` and its "in spill mode" flag.
+    Serial {
+        action: Arc<AggSpillDiskAction>,
+        requested: Arc<AtomicBool>,
+    },
+    /// The native parallel flag action and its per-task generations.
+    Spilling {
+        action: Arc<ParallelAggSpillDiskAction>,
+        generations: Arc<SpillGenerations>,
+    },
+}
+
+impl SpillAction {
+    /// The native action's spill requests.
+    fn spill_times(&self) -> u32 {
+        match self {
+            Self::Serial { action, .. } => action.spill_times(),
+            Self::Spilling { action, .. } => action.spill_times(),
+        }
+    }
+}
+
+/// What `produce` binds the keyed sink with.
+pub(super) enum SpillBinding {
+    Serial(HashAggSerialSpill),
+    /// The spill route and the generations its input tasks finish.
+    Spilling(HashAggSpill, Arc<SpillGenerations>),
+}
+
+impl Spill {
+    /// For the native serial position (`SpillKind::SerialSpill`).
+    pub(super) fn serial(statement: &crate::StatementMemory, id: i64) -> Option<Self> {
+        let service = Arc::new(spill_io::NativeSpill::new(statement, id)?);
+        let tracker = statement.operator_tracker(id);
+        // The native serial action owns the soft-limit request and its
+        // spill-round cap. The existing Session hard-limit action still
+        // owns refusal during native admission.
+        let (action, requested) = AggSpillDiskAction::new(&tracker);
+        statement
+            .session_tracker()
+            .fallback_old_and_set_new_action_for_soft_limit(action.clone() as ArcAction);
+        Some(Self {
+            service,
+            action: SpillAction::Serial { action, requested },
+            tracker,
+        })
+    }
+
+    /// For the native parallel position with parallel spill
+    /// (`SpillKind::Spilling`), over `tasks` input tasks. The native
+    /// executor registers `ParallelAggSpillDiskAction` on the same slot;
+    /// its flag-only variant: the helper variant blocks the allocating
+    /// thread until the spill ends, which a BP task must never do.
+    pub(super) fn spilling(
+        statement: &crate::StatementMemory,
+        id: i64,
+        tasks: NonZeroUsize,
+    ) -> Option<Self> {
+        let service = Arc::new(spill_io::NativeSpill::new(statement, id)?);
+        let tracker = statement.operator_tracker(id);
+        let (action, flag) = ParallelAggSpillDiskAction::new(&tracker);
+        statement
+            .session_tracker()
+            .fallback_old_and_set_new_action_for_soft_limit(action.clone() as ArcAction);
+        Some(Self {
+            service,
+            action: SpillAction::Spilling {
+                action,
+                generations: Arc::new(SpillGenerations::new(flag, tasks)),
+            },
+            tracker,
+        })
+    }
+
+    /// `serial` or `spilling`, for the trace.
+    pub(super) fn kind(&self) -> &'static str {
+        match self.action {
+            SpillAction::Serial { .. } => "serial",
+            SpillAction::Spilling { .. } => "spilling",
+        }
+    }
+
+    pub(super) fn binding(&self) -> SpillBinding {
+        match &self.action {
+            SpillAction::Serial { requested, .. } => {
+                let reset = requested.clone();
+                let requested = requested.clone();
+                SpillBinding::Serial(HashAggSerialSpill {
+                    service: self.service.clone(),
+                    input_id: 0,
+                    // The native "in spill mode" flag stays set through the
+                    // pass. Clear it only after the old state's last output
+                    // and before BP opens the reader of its deferred rows.
+                    requested: Arc::new(move || requested.load(Ordering::SeqCst)),
+                    begin_pass: Arc::new(move || reset.store(false, Ordering::SeqCst)),
+                })
+            }
+            SpillAction::Spilling { generations, .. } => {
+                let requests = generations.clone();
+                SpillBinding::Spilling(
+                    HashAggSpill {
+                        service: self.service.clone(),
+                        input_id: 0,
+                        requested: Arc::new(move |task| requests.requested(task)),
+                    },
+                    generations.clone(),
+                )
+            }
+        }
+    }
+
+    /// The action's spill requests (a `spilling` generation each), and the
+    /// service's writes, reads, peak and live counts.
+    pub(super) fn close(&self) -> (u32, usize, usize, i64, i64) {
+        self.service.drain();
+        let (writes, reads, peak, live) = self.service.stats();
+        (self.action.spill_times(), writes, reads, peak, live)
+    }
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        match &self.action {
+            SpillAction::Serial { action, .. } => action.set_finished(),
+            SpillAction::Spilling { action, .. } => action.set_finished(),
+        }
+        // Remaining host blocks can retain the original tracker through their
+        // release owner even if native statement retirement already started.
+    }
+}
+
+/// The native parallel spill flag as per-task spill requests for
+/// `sink_with_spill`. Native spills every partial worker when the flag
+/// rises; TiForth spills each task on its own, between row ranges. Each
+/// rise of the flag opens a generation; `requested(task)` answers true once
+/// per task per generation, and the flag is cleared once every task has
+/// taken the generation or ended its input. While the flag is set, the
+/// native action counts a further soft-limit overrun as served, as native.
+///
+/// Memory ordering. Every change of `generation`, `pending`, `finished` and
+/// `live`, every write of `seen`, and every clear of the flag happen under
+/// `state`, so a generation is opened and closed exactly once: a holder of
+/// the lock that finds none open opens one only if the flag is still set,
+/// and the closer cleared it before releasing the lock, so a stale set flag
+/// from before the close cannot reopen. A true answer is given only under
+/// the lock. Outside it, the fast paths only answer false: a clear flag
+/// (one not raised yet is seen at the next poll), or `seen[task] == open`.
+/// Only `task` writes `seen[task]`, and its values only grow, so a value
+/// equal to the open generation means the task took it; a stale `open`
+/// (Release under the lock, Acquire here) delays a newer generation to the
+/// task's next poll and never loses it: it stays open until the task takes
+/// it or ends its input.
+pub(super) struct SpillGenerations {
+    /// The native `ParallelAggSpillDiskAction`'s flag (SeqCst, as the
+    /// action uses it).
+    flag: Arc<AtomicBool>,
+    /// The open generation, 0 while none is open.
+    open: AtomicU64,
+    /// The last generation each task took.
+    seen: Box<[AtomicU64]>,
+    state: Mutex<GenerationState>,
+}
+
+struct GenerationState {
+    /// The last generation opened.
+    generation: u64,
+    /// The live tasks that have not taken the open generation; 0 while
+    /// none is open.
+    pending: usize,
+    finished: Box<[bool]>,
+    live: usize,
+}
+
+impl SpillGenerations {
+    pub(super) fn new(flag: Arc<AtomicBool>, tasks: NonZeroUsize) -> Self {
+        Self {
+            flag,
+            open: AtomicU64::new(0),
+            seen: (0..tasks.get()).map(|_| AtomicU64::new(0)).collect(),
+            state: Mutex::new(GenerationState {
+                generation: 0,
+                pending: 0,
+                finished: vec![false; tasks.get()].into(),
+                live: tasks.get(),
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GenerationState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `task` spills now: true once per generation.
+    pub(super) fn requested(&self, task: usize) -> bool {
+        let Some(seen) = self.seen.get(task) else {
+            return false;
+        };
+        if !self.flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        let open = self.open.load(Ordering::Acquire);
+        if open != 0 && seen.load(Ordering::Relaxed) == open {
+            return false;
+        }
+        let mut state = self.state();
+        if state.pending == 0 {
+            // None is open, and a close clears the flag under this lock:
+            // a set flag is a rise no generation has taken yet.
+            if state.live == 0 || !self.flag.load(Ordering::SeqCst) {
+                return false;
+            }
+            state.generation += 1;
+            state.pending = state.live;
+            self.open.store(state.generation, Ordering::Release);
+        }
+        if state.finished[task] || seen.load(Ordering::Relaxed) == state.generation {
+            return false;
+        }
+        seen.store(state.generation, Ordering::Relaxed);
+        self.took(&mut state);
+        true
+    }
+
+    /// `task` ended its input: it takes no further generation, and the open
+    /// one no longer waits for it.
+    pub(super) fn finish(&self, task: usize) {
+        let Some(seen) = self.seen.get(task) else {
+            return;
+        };
+        let mut state = self.state();
+        if state.finished[task] {
+            return;
+        }
+        state.finished[task] = true;
+        state.live -= 1;
+        if state.pending != 0 && seen.load(Ordering::Relaxed) != state.generation {
+            self.took(&mut state);
+        }
+    }
+
+    fn took(&self, state: &mut GenerationState) {
+        state.pending -= 1;
+        if state.pending == 0 {
+            self.open.store(0, Ordering::Release);
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The generations opened so far.
+    #[cfg(test)]
+    pub(super) fn generations(&self) -> u64 {
+        self.state().generation
+    }
+}
+
+/// The `spilling` sink's input: a task whose input ended no longer holds
+/// the open spill generation (`SpillGenerations::finish`).
+struct SpillingInput {
+    input: SharedSourceOp<Types>,
+    generations: Arc<SpillGenerations>,
+}
+
+impl SourceOperator<Types> for SpillingInput {
+    fn name(&self) -> &str {
+        self.input.name()
+    }
+
+    fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        let output = self.input.source(ctx, thread)?;
+        if matches!(output, OpOutput::Finished(_)) {
+            self.generations.finish(thread);
+        }
+        Ok(output)
+    }
+
+    fn frontend(&self) -> Vec<broken_pipeline::TaskGroup<Types>> {
+        self.input.frontend()
+    }
+
+    fn backend(&self) -> Option<broken_pipeline::TaskGroup<Types>> {
+        self.input.backend()
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Error {
+    Operator(AggregateError),
+    Arrow(ArrowError),
+    Protocol(&'static str),
+    /// An operator output broke the BP protocol (`PipelineTypes::protocol_error`).
+    ProtocolViolation(String),
+    /// BP's `compile` rejected an aggregate pipeline.
+    Compile(CompileError),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Operator(error) => error.fmt(f),
+            Self::Arrow(error) => error.fmt(f),
+            Self::Protocol(error) => f.write_str(error),
+            Self::ProtocolViolation(message) => {
+                write!(f, "operator protocol violation: {message}")
+            }
+            Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
+        }
+    }
+}
+
+impl Error {
+    pub(super) fn native_error(&self) -> Option<ExecError> {
+        match self {
+            Self::Operator(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
+                tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()),
+            )),
+            Self::Operator(AggregateError::Arrow(ArrowError::ExternalError(error))) => error
+                .downcast_ref::<tidb_chunk::chunk_in_disk::DiskError>()
+                .map(|error| ExecError::SpillFailed(error.to_string())),
+            Self::Operator(AggregateError::Arrow(ArrowError::IoError(_, error))) => {
+                Some(ExecError::SpillFailed(error.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl From<AggregateError> for Error {
+    fn from(error: AggregateError) -> Self {
+        Self::Operator(error)
+    }
+}
+
+impl From<OrderingError> for Error {
+    fn from(error: OrderingError) -> Self {
+        Self::Arrow(error.into())
+    }
+}
+
+impl From<ProjectionError> for Error {
+    fn from(error: ProjectionError) -> Self {
+        Self::Arrow(error.into())
+    }
+}
+
+impl From<tiforth_memory::MemoryError> for Error {
+    fn from(error: tiforth_memory::MemoryError) -> Self {
+        Self::Operator(error.into())
+    }
+}
+
+impl HostError for Error {
+    fn host(message: &'static str) -> Self {
+        Self::Protocol(message)
+    }
+
+    fn compile(error: CompileError) -> Self {
+        Self::Compile(error)
+    }
+}
+
+pub(super) struct Types;
+impl PipelineTypes for Types {
+    type Batch = Batch;
+    type Error = Error;
+    type Context = ();
+
+    fn protocol_error(message: &str) -> Option<Error> {
+        Some(Error::ProtocolViolation(message.to_owned()))
+    }
+}
+
+pub(super) struct CountProjection {
+    plan: Projection<Types>,
+    pages: AtomicUsize,
+}
+
+impl CountProjection {
+    pub(super) fn new(slots: Box<[usize]>) -> Self {
+        Self {
+            plan: Projection::select(slots),
+            pages: AtomicUsize::new(0),
+        }
+    }
+
+    pub(super) fn pages(&self) -> usize {
+        self.pages.load(Ordering::Relaxed)
+    }
+}
+
+impl PipeOperator<Types> for CountProjection {
+    fn name(&self) -> &str {
+        self.plan.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<Types>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, Error> {
+        let output = self.plan.pipe(ctx, thread, input)?;
+        self.pages.fetch_add(1, Ordering::Relaxed);
+        Ok(output)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Proof {
+    pub(super) merges: AtomicUsize,
+    pub(super) output_calls: AtomicUsize,
+}
+
+struct ResultSource(SharedSourceOp<Types>, Arc<Proof>);
+
+impl SourceOperator<Types> for ResultSource {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        self.1.output_calls.fetch_add(1, Ordering::Relaxed);
+        self.0.source(ctx, thread)
+    }
+}
+
+fn check_statement(statement: &crate::StatementMemory) -> Result<(), ArrowError> {
+    statement
+        .check()
+        .map_err(|stop| ArrowError::ComputeError(stop.to_mysql_error().to_string()))
+}
+
+pub(super) fn bind(
+    input: &Input,
+    argument: CountArgument,
+    native_key: usize,
+    tasks: NonZeroUsize,
+) -> Result<HashAgg, Error> {
+    let argument = match argument {
+        CountArgument::Column(slot) if slot == native_key => CountArgument::Column(0),
+        // Native admission proves non-group input columns non-NULL.
+        CountArgument::Column(_) => CountArgument::Rows,
+        CountArgument::Rows | CountArgument::Null => argument,
+    };
+    let schema = input.schema();
+    let field = [LogicalField {
+        id: 0,
+        name: "key",
+        nullable: schema.field(0).is_nullable(),
+        sql_type: SqlType::new(SqlKind::Signed {
+            original_bits: 64,
+            display_width: None,
+        })
+        .map_err(AggregateError::from)?,
+    }];
+    let plan = HashAggPlan {
+        groups: vec![0],
+        calls: vec![AggregateCall::Count {
+            mode: CountMode::Complete,
+            argument,
+        }],
+        outputs: vec![
+            HashAggOutput {
+                column: HashAggColumn::Group(0),
+                name: "key".into(),
+            },
+            HashAggOutput {
+                column: HashAggColumn::Aggregate(0),
+                name: "count".into(),
+            },
+        ],
+    };
+    Ok(HashAgg::bind(
+        schema,
+        LogicalSchema::new(&field, [0; 32]).map_err(AggregateError::from)?,
+        plan,
+        CivilTimeZone::UTC,
+        tasks,
+        NonZeroUsize::new(32).unwrap(),
+    )?)
+}
+
+#[derive(Clone)]
+pub(super) enum BoundAggregate {
+    Single(HashAgg),
+    Scalar(ScalarAgg),
+    Ordered(OrderedAgg),
+    GlobalGroupConcat(GlobalGroupConcat),
+}
+
+impl BoundAggregate {
+    pub(super) fn output_schema(&self) -> &SchemaRef {
+        match self {
+            Self::Single(bound) => bound.output_schema(),
+            Self::Scalar(bound) => bound.output_schema(),
+            Self::Ordered(bound) => bound.output_schema(),
+            Self::GlobalGroupConcat(bound) => bound.output_schema(),
+        }
+    }
+
+    pub(super) fn output_types(&self) -> Option<&[tiforth_functions::scalar::ResultType]> {
+        match self {
+            Self::Single(bound) => Some(bound.output_types()),
+            Self::Scalar(bound) => Some(bound.output_types()),
+            Self::Ordered(bound) => Some(bound.output_types()),
+            Self::GlobalGroupConcat(_) => None,
+        }
+    }
+
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::Single(_) => "HashAgg",
+            Self::Scalar(_) => "ScalarAgg",
+            Self::Ordered(_) => "OrderedAgg",
+            Self::GlobalGroupConcat(_) => "GlobalGroupConcat",
+        }
+    }
+}
+
+async fn complete_sink(
+    host: &RunHost,
+    context: &Arc<TaskContext<Types>>,
+    source: SharedSourceOp<Types>,
+    sink: SharedSinkOp<Types>,
+    input_tasks: NonZeroUsize,
+) -> Result<SharedSourceOp<Types>, Error> {
+    let feed = Pipeline::new(
+        "statement HashAgg input",
+        vec![PipelineChannel::new(source, vec![])],
+        sink,
+    );
+    host.run(&feed, input_tasks.get(), context)
+        .await?
+        .ok_or(Error::Protocol("bound aggregate has no output"))
+}
+
+/// The aggregate's producer: its pipelines, in order, from the native
+/// input to the SQL outlet.
+pub(super) async fn produce(
+    bound: BoundAggregate,
+    input: SharedSourceOp<Types>,
+    memory: HostMemory,
+    spill: Option<SpillBinding>,
+    projection: Option<Arc<CountProjection>>,
+    proof: Arc<Proof>,
+    host: &RunHost,
+) -> Result<(), Error> {
+    let statement = host.statement().clone();
+    let check = move || check_statement(&statement);
+    let context = context::<Types>();
+    let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, None);
+    let (source, sink, input_tasks) = match bound {
+        BoundAggregate::Scalar(bound) => {
+            let sink = bound.sink_with_cancel::<Types>(memory, check)?;
+            (input, sink, bound.input_tasks())
+        }
+        BoundAggregate::Ordered(bound) => {
+            let pipe = bound.pipe::<Types>(0, memory, check)?;
+            let pipeline = Pipeline::new(
+                "statement OrderedAgg",
+                vec![PipelineChannel::new(input, vec![pipe])],
+                downstream,
+            );
+            host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
+                .await?;
+            return Ok(());
+        }
+        BoundAggregate::Single(bound) => {
+            let tasks = bound.input_tasks();
+            let (input, sink) = match spill {
+                Some(SpillBinding::Serial(spill)) => {
+                    // The native serial position runs one task
+                    // (`tiforth_tasks`); `serial_spill` takes no other.
+                    if tasks != NonZeroUsize::MIN {
+                        return Err(Error::Protocol("serial spill runs one input task"));
+                    }
+                    (input, bound.sink_with_serial_spill::<Types>(memory, spill, check)?)
+                }
+                Some(SpillBinding::Spilling(spill, generations)) => {
+                    let input: SharedSourceOp<Types> =
+                        Arc::new(SpillingInput { input, generations });
+                    (input, bound.sink_with_spill::<Types>(memory, spill, check)?)
+                }
+                None => (input, bound.sink_with_cancel::<Types>(memory, check)?),
+            };
+            (input, sink, tasks)
+        }
+        BoundAggregate::GlobalGroupConcat(bound) => {
+            let prepare = bound.preparation_sink::<Types>(memory.clone(), check.clone())?;
+            let prepared = complete_sink(host, &context, input, prepare, NonZeroUsize::MIN).await?;
+            sql_proof_trace!(
+                "TiForth BP GROUP_CONCAT prepared source={}",
+                prepared.name()
+            );
+            let sink = bound.concat_sink::<Types>(memory, check)?;
+            (prepared, sink, NonZeroUsize::MIN)
+        }
+    };
+    let output = complete_sink(host, &context, source, sink, input_tasks).await?;
+    proof.merges.fetch_add(1, Ordering::Relaxed);
+    let output = Arc::new(ResultSource(output, proof));
+    let pipes = projection.into_iter().map(|pipe| pipe as _).collect();
+    let pipeline = Pipeline::new(
+        "statement HashAgg result",
+        vec![PipelineChannel::new(output, pipes)],
+        downstream,
+    );
+    host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tiforth_hash_agg_serial_spill_tests.rs"]
+mod serial_spill_tests;
