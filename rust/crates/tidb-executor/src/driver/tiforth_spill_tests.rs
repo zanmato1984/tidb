@@ -1,0 +1,471 @@
+use super::*;
+use arrow_array::{BooleanArray, Int64Array, LargeBinaryArray, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
+use futures::executor::block_on;
+use tidb_spill_storage::{SpillEncryptionMethod, SpillStorageSpec};
+use tidb_vardef::OomAction;
+use tiforth_memory::ScalarLayout;
+
+use std::cell::RefCell;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::time::Duration;
+
+const DEADLINE: Duration = Duration::from_secs(15);
+
+pub(super) struct SpillPause {
+    started: SyncSender<()>,
+    resume: Receiver<()>,
+}
+
+thread_local! {
+    static NEXT_PAUSE: RefCell<Option<SpillPause>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn pause_next_spill_seal() -> (Receiver<()>, SyncSender<()>) {
+    let (started, event) = sync_channel(1);
+    let (release, resume) = sync_channel(1);
+    NEXT_PAUSE.with_borrow_mut(|pause| {
+        assert!(pause.replace(SpillPause { started, resume }).is_none());
+    });
+    (event, release)
+}
+
+pub(super) fn take_pause() -> Option<SpillPause> {
+    NEXT_PAUSE.with_borrow_mut(Option::take)
+}
+
+impl SpillPause {
+    pub(super) fn wait(self) {
+        if self.started.send(()).is_ok() {
+            let _ = self.resume.recv_timeout(DEADLINE);
+        }
+    }
+}
+
+fn setup(
+    encryption: SpillEncryptionMethod,
+    quota: i64,
+) -> (
+    tempfile::TempDir,
+    crate::StatementMemory,
+    NativeSpill,
+    Arc<SpillStorage>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(
+        SpillStorage::open(SpillStorageSpec {
+            path: dir.path().into(),
+            quota_bytes: quota,
+            encryption,
+        })
+        .unwrap(),
+    );
+    let statement = crate::StatementMemory::new(1 << 20, OomAction::Cancel, 1)
+        .with_spill_storage(storage.clone())
+        .with_tmp_storage_on_oom(true);
+    let spill = NativeSpill::new(&statement, 13).unwrap();
+    (dir, statement, spill, storage)
+}
+
+fn batch(statement: &crate::StatementMemory) -> RecordBatch {
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("encoded", DataType::LargeBinary, true)
+                .with_metadata([("group-state", "private/v1")]),
+            Field::new("ordinal", DataType::UInt64, false),
+            Field::new("subtotal", DataType::Int64, false),
+            Field::new("flag", DataType::Boolean, true),
+        ],
+        [("tiforth", "group-run/v1")],
+    ));
+    let memory = tidb_tiforth_statement::bind_page(statement).unwrap();
+    let mut signed = ScalarLayout::<i64>::try_new(4, 32)
+        .unwrap()
+        .try_allocate(&memory, WRITE_SCRATCH)
+        .unwrap();
+    for (output, value) in
+        signed
+            .as_mut_bytes()
+            .chunks_exact_mut(8)
+            .zip([0_i64, -19, i64::MIN, i64::MAX])
+    {
+        output.copy_from_slice(&value.to_ne_bytes());
+    }
+    let encoded = LargeBinaryArray::from(vec![
+        Some(&b"unselected-prefix"[..]),
+        Some(&b"private payload marker"[..]),
+        None,
+        Some(&b"unselected-suffix"[..]),
+    ]);
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(encoded),
+            Arc::new(UInt64Array::from(vec![0, u64::MAX, 1 << 63, 2])),
+            Arc::new(Int64Array::new(signed.freeze(), None)),
+            Arc::new(BooleanArray::from(vec![
+                Some(false),
+                None,
+                Some(true),
+                Some(false),
+            ])),
+        ],
+    )
+    .unwrap()
+    .slice(1, 2)
+}
+
+fn assert_clean(
+    dir: &tempfile::TempDir,
+    statement: &crate::StatementMemory,
+    spill: &NativeSpill,
+    storage: &SpillStorage,
+) {
+    spill.drain();
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    assert_eq!(storage.global_tracker().bytes_consumed(), 0);
+    assert_eq!(statement.stmt_disk_tracker().bytes_consumed(), 0);
+    assert_eq!(spill.0.disk.bytes_consumed(), 0);
+    assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+}
+
+#[test]
+fn native_spill_preserves_sliced_pages_and_native_framing() {
+    for method in [
+        SpillEncryptionMethod::Plaintext,
+        SpillEncryptionMethod::Aes128Ctr,
+    ] {
+        let (dir, statement, spill, storage) = setup(method, -1);
+        let input = batch(&statement);
+        let input_charge = statement.stmt_tracker().bytes_consumed();
+        assert!(input_charge > 0);
+        let schema = input.schema();
+        let empty = RecordBatch::new_empty(schema.clone());
+        let mut writer = block_on(spill.open_run(schema.clone())).unwrap();
+        writer = block_on(writer.append(input.clone())).unwrap();
+        writer = block_on(writer.append(empty.clone())).unwrap();
+        let run = block_on(writer.seal()).unwrap();
+        assert_eq!(statement.stmt_tracker().bytes_consumed(), input_charge);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        let marker = b"private payload marker";
+        let backing = dir
+            .path()
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let raw = std::fs::read(&backing).unwrap();
+        assert!(!raw.is_empty(), "even a sub-block spill must be flushed");
+        assert_eq!(
+            raw.windows(marker.len()).any(|span| span == marker),
+            method == SpillEncryptionMethod::Plaintext
+        );
+        assert!(storage.global_tracker().bytes_consumed() > 0);
+
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        for _ in 0..2 {
+            let reader = block_on(run.clone().open_reader(memory.clone())).unwrap();
+            let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+                panic!("missing sliced page");
+            };
+            assert_eq!(batch, input);
+            assert_eq!(batch.schema(), schema);
+            assert!(statement.stmt_tracker().bytes_consumed() > input_charge);
+            drop(batch);
+            assert_eq!(statement.stmt_tracker().bytes_consumed(), input_charge);
+            let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+                panic!("missing zero-row page");
+            };
+            assert_eq!(batch, empty);
+            drop(batch);
+            assert!(matches!(
+                block_on(reader.read_next()).unwrap(),
+                SpillRead::Eof
+            ));
+        }
+
+        let mut corrupted = raw;
+        corrupted[0] ^= 1;
+        std::fs::write(backing, corrupted).unwrap();
+        let reader = block_on(run.clone().open_reader(memory)).unwrap();
+        assert!(matches!(
+            block_on(reader.read_next()),
+            Err(ArrowError::IoError(_, _))
+        ));
+        drop(run);
+        drop(input);
+        assert_clean(&dir, &statement, &spill, &storage);
+    }
+}
+
+#[test]
+fn native_spill_refuses_global_disk_quota_and_discards_partial_file() {
+    let (dir, statement, spill, storage) = setup(SpillEncryptionMethod::Plaintext, 31);
+    let input = batch(&statement);
+    let writer = block_on(spill.open_run(input.schema())).unwrap();
+    let Err(ArrowError::ExternalError(error)) = block_on(writer.append(input)) else {
+        panic!("expected native temporary space quota")
+    };
+    assert!(matches!(
+        error.downcast_ref::<DiskError>(),
+        Some(DiskError::QuotaExceeded)
+    ));
+    assert_clean(&dir, &statement, &spill, &storage);
+}
+
+fn observe_unsealed_file(dir: &tempfile::TempDir) -> std::fs::File {
+    let mut entries = dir.path().read_dir().unwrap();
+    let path = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    let file = std::fs::File::open(path).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 0);
+    file
+}
+
+#[test]
+fn native_spill_drops_a_queued_append_and_discards_the_healthy_tail_after_cancel() {
+    for method in [
+        SpillEncryptionMethod::Plaintext,
+        SpillEncryptionMethod::Aes128Ctr,
+    ] {
+        let (dir, statement, spill, storage) = setup(method, -1);
+        let input = batch(&statement);
+        let writer = block_on(spill.open_run(input.schema())).unwrap();
+        let writer = block_on(writer.append(input.clone())).unwrap();
+        assert!(storage.global_tracker().bytes_consumed() > 0);
+        let observer = observe_unsealed_file(&dir);
+
+        let (started_tx, started_rx) = crossbeam_channel::bounded(2);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        for _ in 0..2 {
+            let started = started_tx.clone();
+            let release = release_rx.clone();
+            enqueue(Box::new(move || {
+                started.send(()).unwrap();
+                let _ = release.recv();
+            }));
+        }
+        for _ in 0..2 {
+            started_rx.recv_timeout(DEADLINE).unwrap();
+        }
+        drop(writer.append(input));
+        statement
+            .sql_killer()
+            .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        // Both work lanes are occupied. Disposal must unlink the file and
+        // refund its charges without waiting for either worker or flushing.
+        std::thread::scope(|scope| {
+            let (cleaned, done) = sync_channel(1);
+            scope.spawn(move || {
+                assert_clean(&dir, &statement, &spill, &storage);
+                assert_eq!(observer.metadata().unwrap().len(), 0);
+                cleaned.send(()).unwrap();
+            });
+            let outcome = done.recv_timeout(DEADLINE);
+            drop(release_tx);
+            outcome.expect("disposal waited for unrelated I/O");
+        });
+    }
+}
+
+#[test]
+fn native_spill_failed_append_discards_the_healthy_tail_on_the_work_lane() {
+    for method in [
+        SpillEncryptionMethod::Plaintext,
+        SpillEncryptionMethod::Aes128Ctr,
+    ] {
+        let (dir, statement, spill, storage) = setup(method, -1);
+        let input = batch(&statement);
+        let writer = block_on(spill.open_run(input.schema())).unwrap();
+        let writer = block_on(writer.append(input)).unwrap();
+        assert!(storage.global_tracker().bytes_consumed() > 0);
+        let observer = observe_unsealed_file(&dir);
+        let wrong_schema = RecordBatch::new_empty(Arc::new(Schema::empty()));
+        assert!(matches!(
+            block_on(writer.append(wrong_schema)),
+            Err(ArrowError::SchemaError(_))
+        ));
+        assert_clean(&dir, &statement, &spill, &storage);
+        assert_eq!(observer.metadata().unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn native_spill_admits_the_actual_aes_read_scratch_separately_from_write_scratch() {
+    let method = SpillEncryptionMethod::Aes128Ctr;
+    let (dir, statement, spill, storage) = setup(method, -1);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int64,
+        false,
+    )]));
+    let input = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values([42]))],
+    )
+    .unwrap();
+    let writer = block_on(spill.open_run(schema)).unwrap();
+    let writer = block_on(writer.append(input)).unwrap();
+    let write_scratch = DiskFileReaderWriter::scratch_bytes(method) as i64;
+    assert_eq!(write_scratch, 2_048);
+    assert_eq!(statement.stmt_tracker().bytes_consumed(), write_scratch);
+    let run = block_on(writer.seal()).unwrap();
+    assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+
+    // The checksum frame and the restored Arrow value fit. Two native
+    // framing blocks would still trip the real Session hard limit.
+    statement.session_tracker().set_bytes_limit(1_280);
+    let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+    let reader = block_on(run.open_reader(memory)).unwrap();
+    let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+        panic!("expected a restored page");
+    };
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        42
+    );
+    assert!(statement.check().is_ok());
+    drop(batch);
+    assert!(matches!(
+        block_on(reader.read_next()).unwrap(),
+        SpillRead::Eof
+    ));
+    assert_clean(&dir, &statement, &spill, &storage);
+}
+
+#[test]
+fn native_spill_refuses_a_restored_arrow_buffer_under_statement_admission() {
+    let method = SpillEncryptionMethod::Plaintext;
+    let (dir, statement, spill, storage) = setup(method, -1);
+    let input = batch(&statement);
+    let writer = block_on(spill.open_run(input.schema())).unwrap();
+    let writer = block_on(writer.append(input)).unwrap();
+    let run = block_on(writer.seal()).unwrap();
+    assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+    // The native framing buffer still fits. The first restored Arrow buffer
+    // must take the original statement's allocator path and fail admission.
+    let scratch = DiskFileReaderWriter::scratch_bytes(method) as i64;
+    statement.session_tracker().set_bytes_limit(scratch + 1);
+    let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+    let reader = block_on(run.clone().open_reader(memory)).unwrap();
+    let Err(ArrowError::ExternalError(error)) = block_on(reader.read_next()) else {
+        panic!("expected native statement to refuse restored Arrow storage");
+    };
+    assert_eq!(
+        error.downcast_ref::<tiforth_memory::MemoryError>(),
+        Some(&tiforth_memory::MemoryError::Denied),
+    );
+    assert!(statement.check().is_err());
+    drop(run);
+    assert_clean(&dir, &statement, &spill, &storage);
+}
+
+#[test]
+fn native_spill_interrupted_write_keeps_original_error_and_one_charge() {
+    let (dir, statement, spill, storage) = setup(SpillEncryptionMethod::Plaintext, -1);
+    let input = batch(&statement);
+    let mut charge = Charge::new(&spill.0);
+    let mut attempts = 0;
+    let result = write_page(&mut charge, &statement, &input, |_bytes| {
+        attempts += 1;
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native writer interrupted",
+        ))
+    });
+    let Err(ArrowError::IoError(_, error)) = result else {
+        panic!("expected the native interrupted error");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(error.to_string(), "native writer interrupted");
+    assert_eq!(attempts, 1);
+    assert_eq!(
+        storage.global_tracker().bytes_consumed(),
+        size_of::<u64>() as i64
+    );
+    drop(charge);
+    drop(input);
+    assert_clean(&dir, &statement, &spill, &storage);
+}
+
+#[test]
+fn native_spill_rejects_a_malformed_binary_page_before_the_next_page() {
+    let (dir, statement, spill, storage) = setup(SpillEncryptionMethod::Plaintext, -1);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "encoded",
+        DataType::LargeBinary,
+        false,
+    )]));
+    let valid = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(LargeBinaryArray::from(vec![Some(&b"valid"[..])]))],
+    )
+    .unwrap();
+
+    for malformed in [valid.clone(), RecordBatch::new_empty(schema.clone())] {
+        let mut bytes = Vec::new();
+        page::write(
+            &mut |data| {
+                bytes.extend_from_slice(data);
+                Ok(())
+            },
+            &malformed,
+        )
+        .unwrap();
+        // Each page starts with the row count, a validity tag and the
+        // lengths of its variable-width payload.
+        let payload_len = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
+        bytes[9..17].copy_from_slice(&(payload_len + 1).to_le_bytes());
+        page::write(
+            &mut |data| {
+                bytes.extend_from_slice(data);
+                Ok(())
+            },
+            &valid,
+        )
+        .unwrap();
+
+        let live = Live::new(spill.0.clone());
+        let mut writer = Writer {
+            file: UnsealedFile::default(),
+            scratch: Some(
+                spill
+                    .0
+                    .scratch(
+                        DiskFileReaderWriter::scratch_bytes(storage.encryption()),
+                        WRITE_SCRATCH,
+                    )
+                    .unwrap(),
+            ),
+            charge: Charge::new(&spill.0),
+            live,
+            schema: schema.clone(),
+        };
+        writer
+            .file
+            .0
+            .init_with_file_name(&storage, "malformed-")
+            .unwrap();
+        writer.charge.consume(bytes.len(), &statement).unwrap();
+        writer.file.0.write(&bytes).unwrap();
+        let run = block_on(Box::new(Dispose::new(writer)).seal()).unwrap();
+        let reader =
+            block_on(run.open_reader(tidb_tiforth_statement::bind_page(&statement).unwrap()))
+                .unwrap();
+        let Err(ArrowError::ParseError(message)) = block_on(reader.read_next()) else {
+            panic!("malformed first page read through into the next page");
+        };
+        assert_eq!(
+            message,
+            "native spill final byte offset differs from the page length"
+        );
+        assert_clean(&dir, &statement, &spill, &storage);
+    }
+}

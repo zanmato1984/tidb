@@ -305,10 +305,10 @@ struct Shared {
     signal: Condvar,
 }
 
+static PUBLIC_POOL: OnceLock<Arc<Shared>> = OnceLock::new();
+
 fn shared() -> &'static Arc<Shared> {
-    static POOL: OnceLock<Arc<Shared>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let shared = Arc::new(Shared::default());
+    PUBLIC_POOL.get_or_init(|| {
         // Go's GOMAXPROCS: one worker per core. Every task on this pool is
         // compute that runs to completion; a lane that blocks for a query's
         // lifetime (an aggregate partial lane, an index-join task draining
@@ -319,15 +319,32 @@ fn shared() -> &'static Arc<Shared> {
             .map(|n| n.get())
             .unwrap_or(4)
             .max(2);
-        for _ in 0..workers {
-            let worker_shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name("tidb-exec-pool".to_owned())
-                .spawn(move || worker_loop(worker_shared))
-                .expect("spawn persistent exec pool worker");
-        }
-        shared
+        start_public_pool(workers)
     })
+}
+
+/// Starts the process pool with one worker. Call only in an isolated test
+/// process, before any code uses the pool.
+#[cfg(feature = "test-util")]
+pub fn start_single_public_worker_for_test() {
+    let mut initialized = false;
+    PUBLIC_POOL.get_or_init(|| {
+        initialized = true;
+        start_public_pool(1)
+    });
+    assert!(initialized, "the public pool was already initialized");
+}
+
+fn start_public_pool(workers: usize) -> Arc<Shared> {
+    let shared = Arc::new(Shared::default());
+    for _ in 0..workers {
+        let worker_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("tidb-exec-pool".to_owned())
+            .spawn(move || worker_loop(worker_shared))
+            .expect("spawn persistent exec pool worker");
+    }
+    shared
 }
 
 fn worker_loop(shared: Arc<Shared>) {
