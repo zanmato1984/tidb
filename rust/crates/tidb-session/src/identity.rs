@@ -1602,13 +1602,25 @@ impl Session {
         self.vars.client_capability = capability;
     }
 
+    /// Starts the same native advisory-lock wait as the statement context.
+    pub fn start_advisory_lock(
+        &self,
+        name: String,
+        timeout: std::time::Duration,
+    ) -> Result<
+        tidb_sessionctx::AdvisoryLockFuture,
+        tidb_sessionctx::advisory_lock_state::AdvisoryLockError,
+    > {
+        self.advisory_locks.start_wait(self.sql_killer(), name, timeout)
+    }
+
     /// Installs the server/domain advisory-lock authority before this session
     /// evaluates lock functions.
     pub fn set_advisory_lock_service(
         &mut self,
         service: std::sync::Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>,
     ) {
-        self.advisory_locks.release_all();
+        self.advisory_locks.close();
         self.advisory_locks = tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::new(service);
         if let Some(connection_id) = self.vars.connection_id {
             self.advisory_locks.set_owner(connection_id);

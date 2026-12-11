@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "The Go runtime and standard-library semantics the TiDB Rust rewrite reproduces."
 
+[features]
+test-util = []
+
 [dependencies]
 ryu.workspace = true
 serde.workspace = true
