@@ -4447,3 +4447,23 @@ mod extension_connection_info_tests {
         assert_eq!(info.auth_method, tidb_mysql::AuthNativePassword);
     }
 }
+
+#[cfg(test)]
+#[path = "host_parity_legacy_cursor.rs"]
+mod legacy_cursor;
+
+#[cfg(test)]
+#[path = "host_parity_row_corpus.rs"]
+mod row_corpus;
+
+#[cfg(test)]
+#[path = "host_parity_row_packets.rs"]
+mod row_packets;
+
+#[cfg(test)]
+#[path = "host_parity_window_session.rs"]
+mod window_session;
+
+#[cfg(test)]
+#[path = "host_parity_hashjoin_session.rs"]
+mod hashjoin_session;

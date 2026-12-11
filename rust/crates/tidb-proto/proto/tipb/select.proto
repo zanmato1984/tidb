@@ -27,6 +27,7 @@ message Row {
 message Error {
 	optional int32 code = 1 [(gogoproto.nullable) = false];
 	optional string msg = 2 [(gogoproto.nullable) = false];
+	optional bytes mysql_message = 3;
 }
 
 // It is the data of a intermidiate output channel
