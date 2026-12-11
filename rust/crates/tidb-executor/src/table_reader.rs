@@ -918,6 +918,72 @@ impl tidb_executor_internal_exec::table_access::TableAccess for TableReaderExecu
     }
 }
 
+#[cfg(feature = "tiforth")]
+impl TableReaderExecutor {
+    /// Native post-processing or merged/key-ordered ranges cannot be bypassed.
+    pub(crate) fn supports_tiforth_input(&self) -> bool {
+        !self.dummy && self.virtual_column_index.is_empty() && !self.keep_order
+            && self.partitions.is_none() && self.grouped_ranges.is_empty()
+            && self.range_rebuild.is_none()
+    }
+
+    /// The catalog binding already requires a hidden row handle. Split only
+    /// its full, unordered signed range.
+    pub(crate) fn tiforth_full_handle_scan(&self) -> bool {
+        use tidb_datatype::Datum;
+        let [range] = self.ranges.as_slice() else {
+            return false;
+        };
+        self.supports_tiforth_input()
+            && !self.is_common_handle
+            && !self.desc
+            && self.by_items.is_empty()
+            && matches!(range.low_val.as_slice(), [Datum::Int(i64::MIN)])
+            && matches!(range.high_val.as_slice(), [Datum::Int(i64::MAX)])
+            && !range.low_exclude
+            && !range.high_exclude
+    }
+
+    pub(crate) fn tiforth_bounded_read_source(&self) -> Option<(i64, u64)> {
+        (self.tiforth_full_handle_scan()
+            && !self.dummy
+            && !self.ctx.is_staleness()
+            && self.start_ts != 0
+            && self.start_ts != u64::MAX)
+            .then_some((self.physical_table_id, self.start_ts))
+    }
+
+    pub(crate) fn same_tiforth_full_scan(&self, other: &Self) -> bool {
+        other.tiforth_full_handle_scan()
+            && self.physical_table_id == other.physical_table_id
+            && self.start_ts == other.start_ts
+            && self.schema_version == other.schema_version
+    }
+
+    pub(crate) fn assign_tiforth_half(&mut self, upper: bool) {
+        debug_assert!(self.tiforth_full_handle_scan());
+        // Fixed experiment boundary, before native Open encodes the KV keys.
+        let pivot = tidb_datatype::Datum::Int(256);
+        let range = &mut self.ranges[0];
+        if upper {
+            range.low_val[0] = pivot;
+        } else {
+            range.high_val[0] = pivot;
+            range.high_exclude = true;
+        }
+    }
+
+    /// Both readers share one generation of coprocessor request cancellation.
+    pub(crate) fn scope_tiforth_push_reads(
+        &mut self,
+        scoped: &crate::StmtContext,
+        wrap_client: impl FnOnce(Arc<dyn tidb_txnkv::Client>) -> Arc<dyn tidb_txnkv::Client>,
+    ) {
+        self.ctx = scoped.clone();
+        self.client = wrap_client(Arc::clone(&self.client));
+    }
+}
+
 impl Executor for TableReaderExecutor {
     fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)

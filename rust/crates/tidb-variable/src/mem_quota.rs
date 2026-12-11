@@ -57,7 +57,7 @@
 //! runs to completion here where TiDB cancels it.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tidb_datatype::{estimated_mem_usage, Datum};
 use tidb_memory::{
@@ -222,17 +222,60 @@ struct SessionMemoryConfig {
     oom_action: OomAction,
 }
 
+/// An original statement tracker and the lock shared with its native detach.
+///
+/// Charges and releases hold the gate shared: they only add to and take from
+/// the tracker's atomic counters, so the statement's threads (its writer and
+/// the host workers running its steps) do not wait for each other.
+/// Retirement holds it exclusively: no charge or release walks the tracker's
+/// parent links while the native detach rewrites them.
+pub struct TiForthStatementAccount {
+    tracker: Arc<Tracker>,
+    gate: RwLock<()>,
+}
+
+impl TiForthStatementAccount {
+    fn retire(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.gate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// A native retained charge or release, ordered with statement retirement.
+    pub fn with_tracker<R>(&self, f: impl FnOnce(&Arc<Tracker>) -> R) -> R {
+        let _guard = self
+            .gate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&self.tracker)
+    }
+    /// As `with_tracker`, with no other charge or release of this statement
+    /// meanwhile: for a charge that changes a limit around itself.
+    pub fn with_tracker_alone<R>(&self, f: impl FnOnce(&Arc<Tracker>) -> R) -> R {
+        let _guard = self.retire();
+        f(&self.tracker)
+    }
+}
+
 pub struct StatementLifetime {
     stmt: Arc<Tracker>,
     pub disk_stmt: Arc<Tracker>,
     finished: AtomicBool,
+    retained: OnceLock<Arc<TiForthStatementAccount>>,
 }
 
 impl StatementLifetime {
+    /// Whether the originating statement has entered its native teardown.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(SeqCst)
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, SeqCst) {
             return;
         }
+        // A late release walks the same native tracker parent links as detach.
+        // Unselected statements never create this account or acquire a lock.
+        let _retained = self.retained.get().map(|a| a.retire());
         self.stmt.detach_mem_arbitrator(false);
         self.stmt.detach();
         self.disk_stmt.detach();
@@ -412,9 +455,10 @@ impl SessionMemory {
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.disk_session);
 
+        let mut registered_with_arbitrator = false;
         if let (Some(arbitrator), Some(wait_averse)) = (config.arbitrator.as_ref(), wait_averse) {
             if arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable {
-                let _ = stmt.init_mem_arbitrator(
+                registered_with_arbitrator = stmt.init_mem_arbitrator(
                     Arc::clone(arbitrator),
                     Arc::clone(&self.session.killer),
                     tidb_memory::ArbitrationPriority::Medium,
@@ -430,11 +474,15 @@ impl SessionMemory {
                 stmt,
                 disk_stmt,
                 finished: AtomicBool::new(false),
+                retained: OnceLock::new(),
             }),
             session: Arc::clone(&self.session),
             disk_session: Arc::clone(&self.disk_session),
             spill_storage: config.spill_storage,
             tmp_storage_on_oom: config.tmp_storage_on_oom,
+            private_budget: !registered_with_arbitrator,
+            logs_quota_excess: config.oom_action == OomAction::Log,
+            restricted_sql: false,
             killer,
             coprocessor_scope: None,
         }
@@ -468,6 +516,11 @@ impl SessionMemory {
 /// [`tidb_kv::StmtContext`]'s single constructor.
 #[derive(Clone)]
 pub struct StatementMemory {
+    private_budget: bool,
+    logs_quota_excess: bool,
+    /// Go `StmtCtx.InRestrictedSQL`: the server's own SQL (what an internal
+    /// session runs), not a client's.
+    restricted_sql: bool,
     /// Shared final-clone cleanup for this statement's tracker children.
     /// Operators clone `StatementMemory`; only the last handle may detach.
     pub lifetime: Arc<StatementLifetime>,
@@ -543,6 +596,31 @@ impl Default for StatementMemory {
 }
 
 impl StatementMemory {
+    /// Capture this specific statement. A block holds the account, not a
+    /// StatementMemory clone: its lifetime cannot delay native query teardown.
+    pub fn tiforth_account(&self) -> Arc<TiForthStatementAccount> {
+        Arc::clone(self.lifetime.retained.get_or_init(|| Arc::new(TiForthStatementAccount {
+            tracker: Arc::clone(self.stmt_tracker()),
+            gate: RwLock::new(()),
+        })))
+    }
+
+    /// Selection and projection adopt the statement's native LOG or CANCEL policy.
+    /// Their reader and host parents retain any native spill actions.
+    pub fn allows_tiforth_page_budget(&self) -> bool {
+        self.private_budget
+    }
+
+    /// A compacted warning page needs a private, non-cancelling SQL budget.
+    pub fn allows_tiforth_warning_batches(&self) -> bool {
+        self.private_budget && self.logs_quota_excess
+    }
+
+    /// The private serial COUNT controller leaves spill and arbitration to the host.
+    pub fn allows_tiforth_serial_budget(&self) -> bool {
+        self.allows_tiforth_page_budget() && !self.tmp_storage_on_oom
+    }
+
     /// Go `ParallelNestedLoopApplyExec.Next`'s deferred worker context,
     /// independent of the statement's SQL killer.
     /// It becomes active at Open; a serial fallback keeps inheriting its parent.
@@ -599,6 +677,20 @@ impl StatementMemory {
     pub fn with_tmp_storage_on_oom(mut self, enabled: bool) -> Self {
         self.set_tmp_storage_on_oom(enabled);
         self
+    }
+
+    /// Marks the statement as restricted SQL (Go `StmtCtx.InRestrictedSQL`).
+    #[must_use]
+    pub fn with_restricted_sql(mut self, restricted: bool) -> Self {
+        self.restricted_sql = restricted;
+        self
+    }
+
+    /// Whether the statement is restricted SQL: the server's own, not a
+    /// client's.
+    #[must_use]
+    pub fn in_restricted_sql(&self) -> bool {
+        self.restricted_sql
     }
 
     /// Changes spill policy without replacing the statement's tracker owner.
@@ -788,7 +880,7 @@ impl StatementMemory {
     /// materialization must not be reused as a new statement's tracker.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.lifetime.finished.load(SeqCst)
+        self.lifetime.is_finished()
     }
 
     /// Ends the statement-scoped tracker/action lifetime after every source
@@ -906,5 +998,90 @@ mod kill_stop_tests {
             memory.check(),
             Err(KillStop::MemoryExceedForQuery { conn_id: 9 })
         );
+    }
+}
+
+#[cfg(test)]
+mod tiforth_account_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(10);
+    // Long enough for a waiting thread to have got past an unheld gate.
+    const HELD: Duration = Duration::from_millis(200);
+
+    /// A thread inside `with_tracker` until `leave` is sent.
+    fn charge_in_flight(account: &Arc<TiForthStatementAccount>) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (inside, entered) = mpsc::channel();
+        let (leave, left) = mpsc::channel::<()>();
+        let account = Arc::clone(account);
+        let holder = std::thread::spawn(move || {
+            account.with_tracker(|tracker| {
+                tracker.consume(64);
+                inside.send(()).unwrap();
+                left.recv().unwrap();
+                tracker.release(64);
+            });
+        });
+        entered
+            .recv_timeout(WAIT)
+            .expect("the first charge entered");
+        (leave, holder)
+    }
+
+    // B1c: the charges and releases of one statement do not wait for each
+    // other (its writer and the host workers running its steps charge at
+    // once); a charge alone does wait for them, and so does retirement.
+    #[test]
+    fn charges_share_the_gate_and_a_charge_alone_and_retirement_wait() {
+        let statement = StatementMemory::new(-1, OomAction::Cancel, 1);
+        let account = statement.tiforth_account();
+        let (leave, holder) = charge_in_flight(&account);
+
+        let (charged, done) = mpsc::channel();
+        let other = Arc::clone(&account);
+        std::thread::spawn(move || {
+            other.with_tracker(|tracker| {
+                tracker.consume(8);
+                tracker.release(8);
+            });
+            charged.send(()).unwrap();
+        });
+        done.recv_timeout(WAIT)
+            .expect("a charge waited for another charge of its statement");
+
+        let (alone_done, alone) = mpsc::channel();
+        let other = Arc::clone(&account);
+        let alone_thread = std::thread::spawn(move || {
+            other.with_tracker_alone(|_| ());
+            alone_done.send(()).unwrap();
+        });
+        assert!(
+            alone.recv_timeout(HELD).is_err(),
+            "a charge alone ran beside another charge"
+        );
+        leave.send(()).unwrap();
+        holder.join().unwrap();
+        alone.recv_timeout(WAIT).expect("the charge alone ran");
+        alone_thread.join().unwrap();
+
+        let (leave, holder) = charge_in_flight(&account);
+        let (retired_done, retired) = mpsc::channel();
+        let ending = statement.clone();
+        let retiring = std::thread::spawn(move || {
+            ending.finish_statement();
+            retired_done.send(()).unwrap();
+        });
+        assert!(
+            retired.recv_timeout(HELD).is_err(),
+            "the statement retired during a charge"
+        );
+        leave.send(()).unwrap();
+        holder.join().unwrap();
+        retired.recv_timeout(WAIT).expect("the statement retired");
+        retiring.join().unwrap();
+        assert!(statement.is_finished());
+        assert_eq!(account.tracker.bytes_consumed(), 0);
     }
 }

@@ -1119,6 +1119,24 @@ fn kv_vars_backoff_knobs_reach_the_transaction_options() {
     assert_eq!(options(&session).backoff_weight, 6);
 }
 
+/// A statement's memory carries its session's restricted SQL (Go
+/// `StmtCtx.InRestrictedSQL`), which every session of the domain's internal
+/// pool runs: the host-parity TCP fixtures attribute only the other
+/// statements on a connection to its client.
+#[test]
+fn a_statements_memory_carries_restricted_sql() {
+    let mut session = Session::new();
+    session.set_connection_id(42);
+    session.run("SELECT 1").unwrap();
+    assert!(!session.statement_context(false).statement_memory().in_restricted_sql());
+    session.set_restricted_sql(true);
+    session.run("SELECT 2").unwrap();
+    assert!(session.statement_context(false).statement_memory().in_restricted_sql());
+    session.set_restricted_sql(false);
+    session.run("SELECT 3").unwrap();
+    assert!(!session.statement_context(false).statement_memory().in_restricted_sql());
+}
+
 /// Go `session.setRequestSource` and `SetTxnOption`: a user statement's
 /// label is the session's request source, which the transaction activates
 /// with beside `tidb_request_source_type`; restricted SQL is internal and
