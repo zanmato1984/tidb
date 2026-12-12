@@ -134,9 +134,7 @@ pub(super) fn build_stream(
     // workers stay behind that cursor and its existing ordered merge.
     // The resident scalar state and the one open ordered group both use
     // the statement page account, regardless of the host spill setting.
-    let binding = if statement.allows_tiforth_page_budget()
-        && ctx.executor_runtime_stats_source().is_none()
-    {
+    let binding = if statement.allows_tiforth_page_budget() {
         typed::bind_stream(plan, descriptors, groups, child.as_ref(), division_increment(ctx), STREAM_TASKS)?
     } else {
         None
@@ -201,11 +199,11 @@ fn build_count(
     // TiForth spill route for that action is wired: grouped, and the
     // ordinary run mode. Native without an action spills nothing, so the
     // route runs resident and the hard limit applies as natively (CANCEL
-    // 8175, LOG runs on).
+    // 8175, LOG runs on). It is also taken while the statement collects
+    // runtime stats (#17).
     if !statement.allows_tiforth_page_budget()
         || !(plan.hash_agg_routes(!agg.group_by_items.is_empty())
             && (spill == SpillKind::None || mode == Mode::Run))
-        || ctx.executor_runtime_stats_source().is_some()
     {
         return Ok(None);
     }
@@ -400,8 +398,29 @@ fn build_count(
             run: None,
             output_check: Default::default(),
         };
+        let mut executor: Box<dyn Executor> = Box::new(exec);
+        // The native HashAgg's worker stats, when it would run parallel
+        // (#17).
+        let mut route = tiforth_route_stats::RouteStats::default()
+            .hash_agg_workers(state, agg_plan.id(), native.workers);
+        if projected {
+            // The HashAgg the fused Projection covers (#17): the Projection
+            // is 1:1, so its pages are the HashAgg's. The Projection
+            // registers the native ProjectionExec's `Concurrency`.
+            let workers = native_projection_workers(owner, executor.max_chunk_size(), ctx, state);
+            if !state.untraced && ctx.executor_runtime_stats_source().is_some() {
+                // The native ProjectionExec's `memTracker` (Go `memory.
+                // NewTracker(e.ID(), -1)`), for the memory column (#17 R4).
+                // The route charges its pages to the HashAgg's.
+                drop(ctx.statement_memory().operator_tracker(i64::from(owner.id())));
+            }
+            route = route
+                .mirror(state.covered_stats(agg_plan.id()))
+                .projection_concurrency(state, owner.id(), workers);
+        }
+        executor = route.wrap(executor);
         return Ok(Some(SelectedCount {
-            executor: state.meter(owner, Box::new(exec), ctx.statement_memory()),
+            executor: state.meter(owner, executor, ctx.statement_memory()),
             projected,
         }));
     }
@@ -456,7 +475,7 @@ fn build_group_concat(
                 agg_plan.id(), reader_plan.id()
             );
         }
-        Box::new(SqlCountExec {
+        let executor = Box::new(SqlCountExec {
             meta: meta(ctx, agg_plan, plan_schema(agg_plan)?),
             reader: AggRead::shared(child, &ctx.statement_memory()),
             run_statement: run_statement(ctx),
@@ -473,7 +492,12 @@ fn build_group_concat(
             mode: Mode::Run,
             run: None,
             output_check: Default::default(),
-        })
+        });
+        // The native HashAgg's worker stats, when it would run parallel
+        // (#17).
+        tiforth_route_stats::RouteStats::default()
+            .hash_agg_workers(state, agg_plan.id(), native.workers)
+            .wrap(executor)
     } else {
         // Reuse the same unopened native projection and its physical child.
         build_agg_from_child_exec(

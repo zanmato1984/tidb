@@ -125,6 +125,8 @@ struct SelectedInput {
     batched: bool,
     signature_count: usize,
     meter: Option<ruv2::Ruv2NextCache>,
+    // Its basic stats, when collected: the pages it hands up (#17).
+    stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
 }
 
 /// Use the same resolved expressions, child and result metadata that the
@@ -381,9 +383,10 @@ fn push_reader<'a>(
 /// projection concurrency. A pull fragment does not detach: the server
 /// uses its ordinary materialized cursor while the prepared statement
 /// account is live. The native reader keeps its own workers beneath it.
+/// They are also taken while the statement collects runtime stats: each
+/// plan id a route covers records them (`tiforth_route_stats`, #17).
 fn page_context(ctx: &crate::StmtContext) -> bool {
     ctx.statement_memory().allows_tiforth_page_budget()
-        && ctx.executor_runtime_stats_source().is_none()
         && tidb_config::tikvcfg::get_global_config().tikv_client.enable_chunk_rpc
 }
 
@@ -501,6 +504,7 @@ fn bind_composed(
         batched,
         signature_count: signatures.len(),
         meter: ruv2::Ruv2NextCache::new("*executor.SelectionExec", ctx.ruv2_metrics()),
+        stats: None,
     };
     // This Projection's locally resolved vector can be dropped on refusal;
     // only the surviving Selection vector needs restoration for its native caller.
@@ -698,7 +702,7 @@ impl ComposedRoot<'_> {
             } else {
                 None
             };
-            let executor = tiforth_sql_push::executor(
+            let mut executor = tiforth_sql_push::executor(
                 binding,
                 reader,
                 second,
@@ -711,11 +715,23 @@ impl ComposedRoot<'_> {
                 projection_id,
                 self.limit.map(|(plan, rows)| (plan.id(), rows)),
             );
-            // The producer records stage RU during execution. Preserve just the
-            // host's panic/killer boundary around the result handoff.
-            return Ok(BuiltSelection::Projected(checked_executor(
+            // The Selection's and the LIMIT's basic stats: the pages each
+            // stage hands up, counted with its RU (#17).
+            let selection_stats = state.segment_stats(selection.id());
+            let limit_stats = self.limit.and_then(|(plan, _)| state.segment_stats(plan.id()));
+            executor.cover(selection_stats.clone(), limit_stats.clone());
+            let executor = super::tiforth_route_stats::RouteStats::default()
+                .segment(selection_stats)
+                .segment(limit_stats)
+                .projection_concurrency(state, projection_id, native_workers)
+                .wrap(executor);
+            // The producer records stage RU during execution. Preserve the
+            // host's panic/killer boundary around the result handoff, with
+            // the Projection's basic stats (no `exec.Next` RU of its own).
+            return Ok(BuiltSelection::Projected(checked_executor_with_stats(
                 executor,
                 ctx.statement_memory(),
+                state.covered_stats(projection_id),
             )));
         }
         if self.pull {
@@ -742,8 +758,12 @@ impl ComposedRoot<'_> {
                     );
                     (state.meter(selection, selected, ctx.statement_memory()), selection.id(), Some(link))
                 } else {
+                    // The fused Selection's basic stats: its pages handed
+                    // up to the Projection (#17).
+                    binding.cover_selection(state.segment_stats(selection.id()));
                     (reader, reader_id, None)
                 };
+            let covered = binding.selection_stats();
             let executor = binding.executor_at(
                 reader,
                 output,
@@ -754,6 +774,10 @@ impl ComposedRoot<'_> {
                 native_workers,
                 link,
             );
+            let executor = super::tiforth_route_stats::RouteStats::default()
+                .segment(covered)
+                .projection_concurrency(state, projection_id, native_workers)
+                .wrap(executor);
             return Ok(BuiltSelection::Projected(state.meter(
                 self.projection,
                 executor,
@@ -765,6 +789,20 @@ impl ComposedRoot<'_> {
 }
 
 impl Binding {
+    /// Records the fused Selection's basic stats into `stats` (#17).
+    fn cover_selection(&mut self, stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>) {
+        if let BoundOperator::Projection { selection: Some(selected), .. } = &mut self.operator {
+            selected.stats = stats;
+        }
+    }
+
+    fn selection_stats(&self) -> Option<Arc<super::tiforth_route_stats::SegmentStats>> {
+        match &self.operator {
+            BoundOperator::Projection { selection: Some(selected), .. } => selected.stats.clone(),
+            _ => None,
+        }
+    }
+
     fn take_selection_boundary(&mut self, reader: &dyn Executor) -> Option<Self> {
         let BoundOperator::Projection { outputs, selection: Some(selected) } = &self.operator else {
             return None;
@@ -2305,6 +2343,8 @@ struct SelectionMeter {
     parent: std::sync::Mutex<Option<Arc<ruv2::NextIoAcc>>>,
     // Several tasks: where their handoffs count instead of `parent`.
     charge: Option<Arc<NextCharge>>,
+    // Its basic stats, when collected: each handoff is a loop (#17).
+    stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
 }
 
 impl SelectionMeter {
@@ -2334,6 +2374,9 @@ impl SelectionMeter {
     }
 
     fn record(&self, inputs: &ruv2::NextIoAcc, rows: usize, width: usize) {
+        if let Some(stats) = &self.stats {
+            stats.handed_up(1, rows);
+        }
         match &self.charge {
             Some(charge) => charge.add_input(rows, width),
             None => {
@@ -2606,6 +2649,7 @@ impl Executor for SqlFragment {
                             inputs: (0..tasks).map(|_| Default::default()).collect(),
                             parent: Default::default(),
                             charge: charge.clone(),
+                            stats: s.stats.clone(),
                         });
                         selection_meter = Some(meter.clone());
                         let selected = select(
@@ -2646,6 +2690,10 @@ impl Executor for SqlFragment {
         let chunk_charge = match (&floor, &self.binding.operator) {
             (Some(floor), BoundOperator::Projection { selection: None, .. }) => {
                 ChunkCharge::Floor { floor: floor.clone(), bytes: 0 }
+            }
+            // On the native SelectionExec's own tracker (#17 R4).
+            (_, BoundOperator::Projection { selection: Some(selected), .. }) => {
+                ChunkCharge::Tracker(self.statement.operator_tracker(i64::from(selected.id)))
             }
             _ => ChunkCharge::Tracker(self.statement.operator_tracker(i64::from(self.operator_id))),
         };

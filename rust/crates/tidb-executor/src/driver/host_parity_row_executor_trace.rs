@@ -33,6 +33,12 @@ pub(super) fn configure_fixture(ctx: &crate::StmtContext, state: &mut BuildState
         state.tiforth_selection_root = false;
         state.tiforth_push_root = false;
         state.tiforth_hashjoin_root = false;
+        // The StreamAgg route no longer declines under execution-info
+        // collection (#17), so a native EXPLAIN ANALYZE control clears it.
+        #[cfg(feature = "tiforth-product-hash-agg")]
+        {
+            state.tiforth_stream_agg = false;
+        }
     }
 }
 thread_local! { static IN_SUBJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }

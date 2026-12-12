@@ -2154,16 +2154,29 @@ struct StageMeters {
     selection: Option<Ruv2NextCache>,
     limit: Option<Ruv2NextCache>,
     projection: Option<Ruv2NextCache>,
+    // The Selection's and the LIMIT's basic stats, when collected (#17).
+    selection_stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+    limit_stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
 }
 
 impl StageMeters {
+    /// `pages`: the pages the Selection and the LIMIT handed up.
     fn record(
         &self,
         stages: StageCounts,
         limit_rows: Option<usize>,
+        pages: (usize, usize),
         input_cols: usize,
         output_cols: usize,
     ) {
+        // Each stage's pages and rows, its end one more page (as a native
+        // Next that returns no row).
+        if let Some(stats) = &self.selection_stats {
+            stats.handed_up(pages.0 + 1, stages.kept_rows);
+        }
+        if let (Some(stats), Some(emitted)) = (&self.limit_stats, limit_rows) {
+            stats.handed_up(pages.1 + 1, emitted);
+        }
         let record = |cache: &Option<Ruv2NextCache>, input_rows, output_rows, output_cols| {
             if let Some(cache) = cache {
                 add_ruv2_executor_metric_cached(
@@ -2323,6 +2336,8 @@ pub(super) fn executor(
         selection: selected.meter.clone(),
         limit: limit.and_then(|_| meter("*executor.LimitExec")),
         projection: meter("*executor.ProjectionExec"),
+        // Set by `cover` when the statement collects runtime stats.
+        ..StageMeters::default()
     };
     Box::new(SqlPush {
         tcp_probe: None,
@@ -2348,6 +2363,19 @@ pub(super) fn executor(
         #[cfg(test)]
         hooks: TestHooks::default(),
     })
+}
+
+impl SqlPush {
+    /// The basic stats of the Selection and the LIMIT this push runs, when
+    /// collected (#17).
+    pub(super) fn cover(
+        &mut self,
+        selection: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+        limit: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+    ) {
+        self.meters.selection_stats = selection;
+        self.meters.limit_stats = limit;
+    }
 }
 
 /// A single ordered child chunk stream feeds one Window pipe.
@@ -2578,8 +2606,13 @@ impl ProducerGroup {
         // Only the last retirement publishes a terminal.
         drop(join);
         let (counts, limit_rows) = self.progress.snapshot();
-        self.meters
-            .record(counts, limit_rows, self.input_cols, self.output_cols);
+        self.meters.record(
+            counts,
+            limit_rows,
+            self.progress.pages(),
+            self.input_cols,
+            self.output_cols,
+        );
         self.outlet.finish(self.tasks, counts);
         let _ = self.complete.send(());
         self.outlet.signal();
@@ -2968,7 +3001,9 @@ impl SqlPush {
             let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
                 check(&statement)?;
                 lock(&outlet.state).check_open()?;
-                lock(source).open(&statement, id)?;
+                // A push's child chunk is the native SelectionExec's, on
+                // its own tracker (#17 R4).
+                lock(source).open(&statement, selection_id.unwrap_or(id))?;
                 lock(&outlet.state).check_open()
             });
             if let Err(error) = opened {

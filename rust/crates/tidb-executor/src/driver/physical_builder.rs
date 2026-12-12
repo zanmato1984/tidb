@@ -83,6 +83,9 @@ mod tiforth_sql_projection;
 #[cfg(feature = "tiforth")]
 #[path = "tiforth_tasks.rs"]
 mod tiforth_tasks;
+#[cfg(feature = "tiforth")]
+#[path = "tiforth_route_stats.rs"]
+mod tiforth_route_stats;
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_projection::{native_reads_here, run_steps_off_writer, writer_takes_no_steps};
 #[cfg(all(test, feature = "tiforth"))]
@@ -97,7 +100,8 @@ struct CteBuildSlot {
 #[derive(Default)]
 struct BuildState {
     host_parity_warning_ctx: Option<crate::StmtContext>,
-    // Assigned only by the SELECT root, never by a recursive child, DML, or EXPLAIN.
+    // Assigned only by the SELECT root (also an EXPLAIN's), never by a
+    // recursive child or DML.
     #[cfg(feature = "tiforth")]
     tiforth_root: Option<tiforth_sql_count::Mode>,
     #[cfg(feature = "tiforth")]
@@ -2082,9 +2086,14 @@ fn partition_window_route(
     // The inner Sort's RU v2 recording (SortExec), which the route makes
     // for the Sort it replaces.
     let sort_meter = state.ruv2_cache(sort_plan, go_executor_next_region(sort_plan));
-    Ok(Ok(partition_window_executor(
+    let route = partition_window_executor(
         binding, reader, meta.clone(), ctx, reader_plan.id(), window_plan.id(), sort_meter,
-    )))
+    );
+    // The Sort's basic stats (#17 R5): the window is 1:1, so its pages are
+    // the Sort's rows; the Sort's memory is its own tracker already.
+    Ok(Ok(tiforth_route_stats::RouteStats::default()
+        .mirror(state.covered_stats(sort_plan.id()))
+        .wrap(route)))
 }
 
 /// The Shuffle arm under TiForth: a partition window's whole Shuffle below
@@ -5696,11 +5705,13 @@ pub(crate) fn prepare_plan_for_explain(
 /// Go `buildExplain`'s `b.build(v.TargetPlan)` for a plain EXPLAIN: the
 /// executor tree is built (its checks and side effects happen) and dropped
 /// unopened. A DML root's own executor is the write the session drives; its
-/// source plan is what is built here.
+/// source plan is what is built here. `query`: the explained query, whose
+/// TiForth routes it builds as ordinary execution does.
 pub(crate) fn build_for_explain(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
+    query: Option<&tidb_ast::QueryStmt>,
 ) -> Result<(), DriverError> {
     let target = match plan {
         PhysicalPlan::Dml(root) => match root.select_plan.as_deref() {
@@ -5709,10 +5720,7 @@ pub(crate) fn build_for_explain(
         },
         _ => plan,
     };
-    let mut state = BuildState {
-        projection_workers_allowed: true,
-        ..BuildState::default()
-    };
+    let mut state = explain_build_state(query, ctx);
     build_with_state(target, catalog, ctx, &mut state).map(drop)
 }
 
@@ -6961,6 +6969,9 @@ fn build_with_state(
                     if let Some((tasks, workers)) = binding.pull_tasks(plan, child.as_ref(), meta.max_chunk_size(), ctx, state) {
                         let link = state.take_selection_charge(reader_plan.id());
                         let executor = binding.executor_at(child, meta, ctx.statement_memory(), reader_plan.id(), plan.id(), tasks, workers, link);
+                        let executor = tiforth_route_stats::RouteStats::default()
+                            .projection_concurrency(state, plan.id(), workers)
+                            .wrap(executor);
                         return Ok(state.meter(plan, executor, ctx.statement_memory()));
                     }
                 }
@@ -8410,7 +8421,32 @@ pub(super) fn open_query(
     prepare_execution_plan(physical, catalog, ctx)?;
     crate::isolation_advise::advise_optimize_with_plan(ctx, physical, false);
     crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
-    let state = BuildState {
+    let state = query_build_state(query, ctx);
+    let root = build_root(physical, catalog, ctx, state)?;
+    let columns = match query {
+        tidb_ast::QueryStmt::Select(select) => {
+            result_columns(select, root.schema(), physical.base().base.output_names())
+        }
+        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, root.schema()),
+    };
+    // Go `recordSet.Fields()` reads the names captured before optimization.
+    let output_names = forwarded_output_names(physical)
+        .iter()
+        .map(|name| name.names.clone())
+        .collect();
+    let current_db = ctx.current_database_name().unwrap_or_default();
+    crate::notify_before_executor_first_run(ctx);
+    super::RecordSet::open(root, columns, ctx.statement_memory())
+        .map(|record_set| record_set.with_output_names(output_names, current_db))
+}
+
+/// The build state of `query`'s executor tree: the TiForth routes its
+/// SELECT root may take. An EXPLAIN [ANALYZE] of `query` builds with the
+/// same (#17 R3).
+fn query_build_state(query: &tidb_ast::QueryStmt, ctx: &crate::StmtContext) -> BuildState {
+    #[cfg(not(feature = "tiforth"))]
+    let _ = (query, ctx);
+    BuildState {
         #[cfg(feature = "tiforth-product-hash-agg")]
         tiforth_stream_agg: matches!(query, tidb_ast::QueryStmt::Select(_))
             && std::env::var("TIFORTH_EXPERIMENT_SQL_STREAM_AGG").as_deref() == Ok("on"),
@@ -8440,23 +8476,21 @@ pub(super) fn open_query(
         tiforth_shuffle_window: std::env::var("TIFORTH_EXPERIMENT_SQL_SHUFFLE_WINDOW").as_deref()
             == Ok("on"),
         ..BuildState::default()
-    };
-    let root = build_root(physical, catalog, ctx, state)?;
-    let columns = match query {
-        tidb_ast::QueryStmt::Select(select) => {
-            result_columns(select, root.schema(), physical.base().base.output_names())
-        }
-        tidb_ast::QueryStmt::SetOpr(_) => physical_result_columns(physical, root.schema()),
-    };
-    // Go `recordSet.Fields()` reads the names captured before optimization.
-    let output_names = forwarded_output_names(physical)
-        .iter()
-        .map(|name| name.names.clone())
-        .collect();
-    let current_db = ctx.current_database_name().unwrap_or_default();
-    crate::notify_before_executor_first_run(ctx);
-    super::RecordSet::open(root, columns, ctx.statement_memory())
-        .map(|record_set| record_set.with_output_names(output_names, current_db))
+    }
+}
+
+/// The build state of an EXPLAIN [ANALYZE] target: with the TiForth routes
+/// ordinary execution of `query` takes (#17 R3), none for a target with no
+/// query (a DML's source, a plan from the plan cache).
+fn explain_build_state(
+    query: Option<&tidb_ast::QueryStmt>,
+    ctx: &crate::StmtContext,
+) -> BuildState {
+    let mut state = query.map_or_else(BuildState::default, |query| query_build_state(query, ctx));
+    state.projection_workers_allowed = true;
+    #[cfg(feature = "tiforth")]
+    row_executor_trace::configure_fixture(ctx, &mut state);
+    state
 }
 
 /// Go `runStmt` -> `ExecStmt.Exec` for a planned SHOW: the executor built
@@ -8482,18 +8516,17 @@ pub(super) fn open_show(
 
 /// Builds and drains the target of `EXPLAIN ANALYZE` through the same
 /// physical executor switch used by ordinary and cached execution; its
-/// executors record into the statement's `RuntimeStatsColl`.
+/// executors record into the statement's `RuntimeStatsColl`. `query`: the
+/// analyzed query, whose TiForth routes it takes as ordinary execution does.
 pub(crate) fn execute_for_explain(
     physical: &mut PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     explain_fields: &[tidb_datatype::FieldType],
+    query: Option<&tidb_ast::QueryStmt>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = BuildState {
-        projection_workers_allowed: true,
-        ..BuildState::default()
-    };
+    let mut state = explain_build_state(query, ctx);
     let mut root = build_with_state(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx);
     let result = (|| {

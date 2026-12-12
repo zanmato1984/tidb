@@ -209,6 +209,7 @@ pub(super) fn native_projection(
                 batched: true,
                 signature_count: 0,
                 meter: None,
+                stats: None,
             }),
         },
         statement_policy: (source_flags(ctx).unwrap(), ctx.clone()),

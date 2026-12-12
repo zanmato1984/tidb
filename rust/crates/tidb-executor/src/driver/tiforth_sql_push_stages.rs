@@ -31,6 +31,9 @@ struct Counts {
     limit_rows: Option<usize>,
     limit_bound: Option<usize>,
     pending: Vec<PendingInputs>,
+    // The pages the Selection and the LIMIT handed up (#17).
+    kept_pages: usize,
+    limit_pages: usize,
 }
 
 impl Counts {
@@ -61,6 +64,12 @@ impl PushProgress {
     pub(super) fn snapshot(&self) -> (StageCounts, Option<usize>) {
         let counts = self.counts();
         (counts.stages, counts.limit_rows)
+    }
+
+    /// The pages the Selection and the LIMIT handed up.
+    pub(super) fn pages(&self) -> (usize, usize) {
+        let counts = self.counts();
+        (counts.kept_pages, counts.limit_pages)
     }
 }
 
@@ -106,6 +115,7 @@ impl MeasuredPipe {
                 if output_rows.is_some() || matches!(output, OpOutput::Finished(None)) {
                     counts.commit_inputs(task);
                 }
+                counts.kept_pages += usize::from(output_rows.is_some());
                 counts.stages.kept_rows += output_rows.unwrap_or_default();
             }
             Stage::Projection => {
@@ -182,6 +192,7 @@ impl PipeOperator<ArrowTypes> for Limit {
             Arc::new(page.slice(0, rows))
         };
         *emitted += rows;
+        counts.limit_pages += 1;
         Ok(OpOutput::PipeEven(page))
     }
 }

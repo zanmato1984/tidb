@@ -640,7 +640,10 @@ fn stop_query_after_first_page(fixture: &Fixture, spec: &Value, interrupt: bool)
            "diagnostics":diagnostics, "events":events, "opening_bytes":opening_bytes, "after_close":after_close})
 }
 
-fn analyze_grouped_count(fixture: &Fixture, spec: &Value, sql: &str) -> Value {
+/// EXPLAIN ANALYZE of the COUNT: the analyzed statement takes the route
+/// ordinary execution takes in a session collecting execution info (the
+/// default session), TiForth or native (#17 R3).
+fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> Value {
     use tidb_ast::{AdminStmt, QueryStmt, Stmt};
     let ctx = fixture.ctx(spec);
     let Stmt::Admin(admin) = ctx.parse(sql).unwrap() else {
@@ -680,14 +683,43 @@ fn analyze_grouped_count(fixture: &Fixture, spec: &Value, sql: &str) -> Value {
     assert_eq!(reader["task"], "root");
     let read_rows = reader["actRows"].as_str().unwrap().parse::<usize>().unwrap();
     assert_eq!(read_rows, spec["scan_expected"].as_array().unwrap().len());
-    assert!(events.iter().any(|event| event.contains("::HashAggExec<")));
-    assert!(events.iter().all(|event| !event.contains("TiForth") && !event.contains("::tiforth_sql_")));
     let diagnostics: Vec<_> = ctx
         .take_warnings()
         .iter()
         .map(|w| json!([w.level, w.code(), w.message()]))
         .collect();
     ctx.statement_memory().finish_statement();
+    // Whether events show a TiForth route, and the native HashAggExec.
+    let route = |events: &[String]| {
+        (
+            events.iter().any(|event| event.contains("TiForth") || event.contains("::tiforth_sql_")),
+            events.iter().any(|event| event.contains("::HashAggExec<")),
+        )
+    };
+    // The same SELECT run as ordinary execution, collecting execution info.
+    let plain = fixture.ctx(spec).with_executor_runtime_stats_source(Some(std::sync::Arc::new(
+        tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
+    )));
+    EVENTS.with_borrow_mut(|e| *e = Some(vec![]));
+    let mut rs =
+        driver::open_query_meta_stmt_with_physical(query, None, &fixture.catalog, "test", &plain)
+            .unwrap();
+    let mut chunk = rs.new_chunk();
+    loop {
+        rs.next(&mut chunk).unwrap();
+        if chunk.num_rows() == 0 {
+            break;
+        }
+    }
+    rs.finish().unwrap();
+    drop(rs);
+    let plain_events = EVENTS.with_borrow_mut(|e| e.take().unwrap());
+    plain.statement_memory().finish_statement();
+    assert_eq!(
+        route(&events),
+        route(&plain_events),
+        "EXPLAIN ANALYZE takes the route of ordinary execution: {events:#?}\n{plain_events:#?}"
+    );
     json!({"sql":sql, "fields":columns.iter().map(field).collect::<Vec<_>>(),
            "operators":operators, "events":events, "diagnostics":diagnostics})
 }
@@ -1242,9 +1274,10 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         result["result"]["scan_fields"] = scan_fields;
         result["result"]["result_next_calls"] = json!(result_reads);
     }
-    // The original switch-on control inspects the native reader's runtime statistics.
+    // The switch-on control inspects the reader's runtime statistics under
+    // EXPLAIN ANALYZE, which takes the route ordinary execution takes.
     if let ("on", Some(analyze_sql)) = (mode, spec["analyze_sql"].as_str()) {
-        result["result"]["explain_analyze"] = analyze_grouped_count(fixture, spec, analyze_sql);
+        result["result"]["explain_analyze"] = analyze_count_as_plain_route(fixture, spec, analyze_sql);
     }
     if id == "count/spill" {
         let spill_enabled = ctx.statement_memory().tmp_storage_on_oom();

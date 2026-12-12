@@ -3068,3 +3068,266 @@ fn small_quota_outcomes_against_the_native_serial_projection() {
         fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
 }
+
+/// The keys of an `execution info` cell (`time:.., loops:.., cop_task:
+/// {num:..}`), a key inside braces after its outer key and a dot
+/// (`partial_worker.max`).
+#[cfg(feature = "tiforth")]
+fn execution_info_keys(info: &str) -> Vec<String> {
+    let (mut parts, mut depth, mut start) = (vec![], 0i32, 0);
+    for (at, byte) in info.bytes().enumerate() {
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&info[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&info[start..]);
+    let mut keys = vec![];
+    for part in parts {
+        let (key, value) = part.split_once(':').unwrap_or((part, ""));
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        keys.push(key.to_owned());
+        if let Some(inner) = value.trim().strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+            keys.extend(execution_info_keys(inner).into_iter().map(|inner| format!("{key}.{inner}")));
+        }
+    }
+    keys
+}
+
+/// EXPLAIN ANALYZE of `sql` (`native`: on the native executors): each
+/// operator's id, task, actRows, execution info and memory, and the
+/// statement's events. `hashagg`: the HashAgg partial and final
+/// concurrency, if not the fixture's.
+#[cfg(feature = "tiforth")]
+fn analyzed(
+    fixture: &Fixture,
+    sql: &str,
+    native: bool,
+    hashagg: Option<(usize, usize)>,
+) -> (Vec<Value>, Vec<String>) {
+    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
+    let ctx = route_stats_ctx(fixture, hashagg);
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("not a SELECT: {sql}");
+    };
+    let tidb_ast::QueryStmt::Select(select) = &*query else {
+        panic!("not a SELECT: {sql}");
+    };
+    let format = crate::ExplainFormat::parse("row").unwrap();
+    let ctx = ctx
+        .with_in_explain_stmt(true)
+        .with_in_explain_analyze_stmt(true)
+        .with_explain_format(format);
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (columns, rows) =
+        crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format).unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    ctx.statement_memory().finish_statement();
+    let slot = |name: &str| columns.iter().position(|(n, _)| n == name).unwrap();
+    let operators = rows
+        .iter()
+        .map(|row| {
+            let text = |name: &str| super::cell(&row[slot(name)]);
+            json!({"id":text("id"), "task":text("task"), "actRows":text("actRows"),
+                   "info":text("execution info"), "memory":text("memory")})
+        })
+        .collect();
+    (operators, events)
+}
+
+/// The slow log's plans of `sql` run as an ordinary statement in a session
+/// collecting execution info (`native`: on the native executors): the
+/// binary plan (`Binary_plan`) and the encoded plan (`Plan`), each as the
+/// operators' id, task, actRows, execution info and memory, and the
+/// statement's events. The plans are rendered from the published
+/// [`crate::PlanSource`] after the record set closed, as
+/// `log_slow_query` renders them.
+#[cfg(feature = "tiforth")]
+fn slow_log_plans(
+    fixture: &Fixture,
+    sql: &str,
+    native: bool,
+    hashagg: Option<(usize, usize)>,
+) -> (Vec<Value>, Vec<Value>, Vec<String>) {
+    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
+    let sink = Arc::new(std::sync::Mutex::new(crate::ProcessPlanInfo::default()));
+    let ctx = route_stats_ctx(fixture, hashagg)
+        .with_executor_runtime_stats_source(Some(Arc::new(
+            tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
+        )))
+        .with_process_plan_info_sink(Arc::clone(&sink));
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    collect_query(sql, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let source = sink.lock().unwrap().plan_source.clone().expect("no plan source published");
+    let (encoded, binary) = source.render();
+    ctx.statement_memory().finish_statement();
+    // `row`: id, estRows, actRows, task, access object, execution info,
+    // operator info, memory, disk.
+    let binary = tidb_plancodec::decode_binary_plan_for_connection(&binary, "row", false)
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.len(), 9, "{sql}: binary plan without runtime stats: {row:?}");
+            json!({"id":row[0], "task":row[3], "actRows":row[2], "info":row[5], "memory":row[7]})
+        })
+        .collect();
+    // depth, type_id, task, estRows, operator info, actRows, execution
+    // info, memory, disk.
+    let encoded = String::from_utf8(tidb_plancodec::decompress(encoded.as_bytes()).unwrap()).unwrap();
+    let encoded = encoded
+        .lines()
+        .map(|line| {
+            let field: Vec<&str> = line.split('\t').collect();
+            assert_eq!(field.len(), 9, "{sql}: plan without runtime stats: {line}");
+            json!({"id":field[1], "task":field[2], "actRows":field[5], "info":field[6], "memory":field[7]})
+        })
+        .collect();
+    (binary, encoded, events)
+}
+
+/// `routed`'s operators against `native`'s, as #17 compares them: id,
+/// task and actRows equal, the same execution info keys and Concurrency,
+/// and memory `N/A` for the same operators.
+#[cfg(feature = "tiforth")]
+fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
+    assert_eq!(native.len(), routed.len(), "{at}: {native:#?}\n{routed:#?}");
+    for (native, routed) in native.iter().zip(routed) {
+        let at = format!("{at} {}", native["id"]);
+        for column in ["id", "task", "actRows"] {
+            assert_eq!(routed[column], native[column], "{at}: {column}");
+        }
+        let keys = |op: &Value| execution_info_keys(op["info"].as_str().unwrap());
+        assert_eq!(keys(routed), keys(native), "{at}: execution info {} / {}", routed["info"], native["info"]);
+        let concurrency = |op: &Value| {
+            op["info"]
+                .as_str()
+                .unwrap()
+                .split(", ")
+                .find(|part| part.starts_with("Concurrency:"))
+                .map(str::to_owned)
+        };
+        assert_eq!(concurrency(routed), concurrency(native), "{at}: Concurrency");
+        assert_eq!(routed["memory"] == "N/A", native["memory"] == "N/A", "{at}: memory {} / {}", routed["memory"], native["memory"]);
+    }
+}
+
+/// The statement context of [`route_runtime_stats_match_native`]'s cases.
+/// `hashagg`: a HashAgg partial and final concurrency; COUNT is then not
+/// pushed to the coprocessor either (Go `IsPushDownEnabled` of the
+/// aggregate's name), so the root HashAgg reads the TableScan itself, the
+/// only reader the COUNT route takes.
+#[cfg(feature = "tiforth")]
+fn route_stats_ctx(fixture: &Fixture, hashagg: Option<(usize, usize)>) -> crate::StmtContext {
+    let Some((partial, final_)) = hashagg else {
+        return fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    };
+    fixture
+        .ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt","count"]}))
+        .with_hashagg_concurrency_values(partial, final_)
+}
+
+/// #17: with execution info collected (the default session), the TiForth
+/// routes are taken, and EXPLAIN ANALYZE takes them as ordinary execution
+/// does (R3). Each operator has the native id, task and actRows and the
+/// native execution info keys (R1); a routed Projection registers the
+/// native `Concurrency` (R2); an operator with a native memory tracker has
+/// one (R4). A HashAgg route that replaces a parallel native HashAgg
+/// registers its worker stats with the native keys (grouped, at HashAgg
+/// concurrency 4). The slow log's `Binary_plan` and `Plan` of the
+/// statement run ordinarily compare the same way. Loops, times and memory
+/// amounts may differ (listed in
+/// the adapter notes). Run with `TIFORTH_EXPERIMENT_SQL_PROJECTION=on
+/// TIFORTH_EXPERIMENT_SQL_SELECTION=on`, the push switch on or off, and
+/// optionally `TIFORTH_EXPERIMENT_SQL_COUNT=on`
+/// `TIFORTH_EXPERIMENT_SQL_STREAM_AGG=on`; `TIFORTH_UNIT_ROUTE_STATS`
+/// names a file for the observations.
+#[cfg(feature = "tiforth")]
+#[test]
+#[ignore = "run with the route switches set"]
+fn route_runtime_stats_match_native() {
+    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_PROJECTION").as_deref(), Ok("on"));
+    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_SELECTION").as_deref(), Ok("on"));
+    let fixture = route_fixture("meters/route-runtime-stats");
+    let count = env::var("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref() == Ok("on");
+    let mut cases = vec![
+        ("projection", "SELECT v + w, v FROM t", true, None),
+        ("selection", "SELECT v FROM t WHERE a > 5", true, None),
+        ("filter_projection", "SELECT v, a < b FROM t WHERE a > 5", true, None),
+        ("selection_projection", "SELECT v + w FROM t WHERE a > 5", true, None),
+        ("limit", "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10", true, None),
+        // A parallel native HashAgg (4 partial and 4 final workers) over
+        // the TableScan: with the COUNT switch, the route takes it.
+        (
+            "grouped_count_parallel",
+            "SELECT /*+ HASH_AGG() */ a AS a, COUNT(*) AS n FROM t GROUP BY a",
+            count,
+            Some((4, 4)),
+        ),
+    ];
+    // Whether the planner gives these the routed aggregate shape is not
+    // asserted: their stats are compared either way.
+    for (name, sql) in [
+        ("count", "SELECT COUNT(v) FROM t"),
+        ("grouped_count", "SELECT COUNT(v) FROM t GROUP BY a"),
+        ("grouped_count_projection", "SELECT COUNT(*), a FROM t GROUP BY a"),
+    ] {
+        cases.push((name, sql, false, None));
+    }
+    // A route's trace lines, or a route executor's open (the push route
+    // prints no trace line of its own).
+    let tiforth = |events: &[String]| {
+        events
+            .iter()
+            .any(|event| event.starts_with("TiForth") || event.contains("::tiforth_sql_"))
+    };
+    let mut observed = json!({});
+    for (name, sql, routed_shape, hashagg) in cases {
+        let (native, native_events) = analyzed(&fixture, sql, true, hashagg);
+        let (routed, routed_events) = analyzed(&fixture, sql, false, hashagg);
+        assert!(!tiforth(&native_events), "{name}: the native control took a route: {native_events:#?}");
+        if routed_shape {
+            assert!(
+                tiforth(&routed_events),
+                "{name}: no route taken: {routed_events:#?}\nnative plan: {native:#?}"
+            );
+        }
+        if name == "grouped_count_parallel" && count {
+            // The case is the parallel HashAgg's: native registers its
+            // worker stats.
+            assert!(
+                native.iter().any(|op| op["info"].as_str().unwrap().contains("partial_worker:{")),
+                "{name}: no parallel native HashAgg: {native:#?}"
+            );
+        }
+        assert_route_stats(&format!("{name} EXPLAIN ANALYZE"), &native, &routed);
+        // Ordinary execution in a session collecting execution info: the
+        // route EXPLAIN ANALYZE took, and the slow log's plans.
+        let (native_binary, native_plan, native_plain_events) = slow_log_plans(&fixture, sql, true, hashagg);
+        let (binary, plan, plain_events) = slow_log_plans(&fixture, sql, false, hashagg);
+        assert!(!tiforth(&native_plain_events), "{name}: the native slow-log control took a route");
+        assert_eq!(tiforth(&plain_events), tiforth(&routed_events), "{name}: EXPLAIN ANALYZE route");
+        assert_route_stats(&format!("{name} slow-log Binary_plan"), &native_binary, &binary);
+        assert_route_stats(&format!("{name} slow-log Plan"), &native_plan, &plan);
+        // The slow log's binary plan is EXPLAIN ANALYZE's operators.
+        assert_eq!(binary.len(), routed.len(), "{name}: {binary:#?}\n{routed:#?}");
+        for (binary, analyzed) in binary.iter().zip(&routed) {
+            assert_eq!((&binary["id"], &binary["task"]), (&analyzed["id"], &analyzed["task"]), "{name}");
+        }
+        observed[format!("{name}/slow_log")] = json!({"native_binary":native_binary, "binary":binary,
+                                                      "native_plan":native_plan, "plan":plan});
+        observed[name] = json!({"native":native, "routed":routed});
+    }
+    if let Ok(path) = env::var("TIFORTH_UNIT_ROUTE_STATS") {
+        fs::write(path, serde_json::to_vec_pretty(&observed).unwrap()).unwrap();
+    }
+}
