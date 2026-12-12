@@ -1950,6 +1950,13 @@ fn write_selection_page(
     Ok(())
 }
 
+/// Whether a fused Selection hands up its survivors in row order, one per
+/// handoff: its predicate or the Projection's outputs may report a
+/// condition.
+fn fused_row_ordered(predicate: &[BoundExpression], outputs: &[(String, BoundExpression)]) -> bool {
+    predicate.iter().any(BoundExpression::may_report) || outputs.iter().any(|(_, e)| e.may_report())
+}
+
 struct NativeBatchSelection {
     pipe: selection_pipe::SelectionPipe,
     at_input_end: Arc<AtomicBool>,
@@ -1986,6 +1993,8 @@ struct Run {
     pages: usize,
     reported_eof: bool,
     native_batch_end: Option<Arc<AtomicBool>>,
+    // The writer fills its chunk across pages (a batched native Selection).
+    fill: bool,
     row_selection: bool,
     // Several tasks: the writer's Next their work counts toward.
     charge: Option<Arc<NextCharge>>,
@@ -2332,8 +2341,11 @@ struct SelectionMeter {
     parent: std::sync::Mutex<Option<Arc<ruv2::NextIoAcc>>>,
     // Several tasks: where their handoffs count instead of `parent`.
     charge: Option<Arc<NextCharge>>,
-    // Its basic stats, when collected: each handoff is a loop (#17).
+    // Its basic stats, when collected (#17): each handoff is a loop, or,
+    // when the writer fills its chunk across handoffs (`per_next`), each
+    // Next is, as the native SelectionExec's Next under its parent's.
     stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
+    per_next: bool,
 }
 
 impl SelectionMeter {
@@ -2345,26 +2357,35 @@ impl SelectionMeter {
     // Commit here, not when Projection succeeds or the host takes its page.
     fn handoff(&self, task: usize, rows: usize, width: usize) {
         let inputs = std::mem::take(&mut *self.inputs[task].lock().unwrap());
-        self.record(&inputs, rows, width);
+        self.record(&inputs, rows, width, !self.per_next);
+    }
+
+    /// A Next that filled its chunk across handoffs delivered rows: one
+    /// native Selection Next.
+    fn delivered_next(&self) {
+        if let (true, Some(stats)) = (self.per_next, &self.stats) {
+            stats.handed_up(1, 0);
+        }
     }
 
     /// The handoff of the fragment's end, once every task has finished:
     /// the reads no handoff took yet, with no row.
     fn handoff_end(&self, width: usize) {
         if self.inputs.len() == 1 {
-            return self.handoff(0, 0, width);
+            let inputs = std::mem::take(&mut *self.inputs[0].lock().unwrap());
+            return self.record(&inputs, 0, width, true);
         }
         let inputs = ruv2::NextIoAcc::default();
         for task in &self.inputs {
             let read: Arc<ruv2::NextIoAcc> = std::mem::take(&mut *task.lock().unwrap());
             inputs.absorb(&read);
         }
-        self.record(&inputs, 0, width);
+        self.record(&inputs, 0, width, true);
     }
 
-    fn record(&self, inputs: &ruv2::NextIoAcc, rows: usize, width: usize) {
+    fn record(&self, inputs: &ruv2::NextIoAcc, rows: usize, width: usize, is_loop: bool) {
         if let Some(stats) = &self.stats {
-            stats.handed_up(1, rows);
+            stats.handed_up(usize::from(is_loop), rows);
         }
         match &self.charge {
             Some(charge) => charge.add_input(rows, width),
@@ -2565,11 +2586,22 @@ impl Executor for SqlFragment {
             Ok(())
         };
         let mut row_selection = false;
-        let native_batch_end = matches!(
-            &self.binding.operator,
-            BoundOperator::Selection { batched: true, .. }
-        )
-        .then(|| Arc::new(AtomicBool::new(false)));
+        // A batched native SelectionExec fills its parent's chunk across its
+        // child's chunks, standalone or under the ProjectionExec a fused
+        // Projection replaces (whose Next hands that chunk up as it is), so
+        // the writer fills its chunk across pages. A row-ordered Selection
+        // hands up one row per Next instead.
+        let fill = match &self.binding.operator {
+            BoundOperator::Selection { batched, .. } => *batched,
+            BoundOperator::Projection { outputs, selection: Some(selected) } => {
+                selected.batched && !fused_row_ordered(&selected.predicate, outputs)
+            }
+            BoundOperator::Projection { selection: None, .. } => false,
+        };
+        // With one task, also the read a full parent makes at the end of a
+        // child chunk. Several tasks read ahead of the writer, as the native
+        // ProjectionExec's fetcher does.
+        let native_batch_end = (fill && self.tasks == 1).then(|| Arc::new(AtomicBool::new(false)));
         let projection_output = Arc::new(ProjectionOutputMemory::with_floor(page_floor));
         let tasks = self.tasks;
         // Several tasks: the writer's Next their work counts toward.
@@ -2581,7 +2613,7 @@ impl Executor for SqlFragment {
             let pipe = selection_pipe::SelectionPipe::from_bound(plan, memory.clone(), tasks)
                 .with_native_source_validity();
             let pipe = pipe.with_statement(flags, report.clone());
-            if let Some(at_input_end) = &native_batch_end {
+            if let (false, Some(at_input_end)) = (row_ordered, &native_batch_end) {
                 return Ok(Arc::new(NativeBatchSelection {
                     pipe: pipe.with_predicate_major_batch(),
                     at_input_end: at_input_end.clone(),
@@ -2639,13 +2671,10 @@ impl Executor for SqlFragment {
                             parent: Default::default(),
                             charge: charge.clone(),
                             stats: s.stats.clone(),
+                            per_next: fill,
                         });
                         selection_meter = Some(meter.clone());
-                        let selected = select(
-                            &s.predicate,
-                            s.predicate.iter().any(BoundExpression::may_report)
-                                || outputs.iter().any(|(_, e)| e.may_report()),
-                        )?;
+                        let selected = select(&s.predicate, fused_row_ordered(&s.predicate, outputs))?;
                         #[cfg(test)]
                         let selected = tiforth_sql_push::hooked(selected, self.hooks.selection.as_ref());
                         vec![
@@ -2817,6 +2846,7 @@ impl Executor for SqlFragment {
             pages: 0,
             reported_eof: false,
             native_batch_end,
+            fill,
             row_selection,
             charge,
             reads_held_until_next: tasks > 1,
@@ -2936,16 +2966,16 @@ impl Executor for SqlFragment {
                 req,
                 &self.output_check,
             )?;
-            let Some(at_input_end) = &run.native_batch_end else {
+            if !run.fill {
                 break;
-            };
+            }
             let Some(demand) = NonZeroUsize::new(limit.get().saturating_sub(req.num_rows())) else {
                 // Native Selection checks a full parent before the next
                 // physical row. At the end of a child chunk it reads and
                 // evaluates one new mask before that check can run again:
                 // the run goes on with one read at most, and its output
                 // waits for the next Next.
-                if at_input_end.load(Ordering::Relaxed) {
+                if run.native_batch_end.as_ref().is_some_and(|end| end.load(Ordering::Relaxed)) {
                     run.input.limit_reads(1);
                     let input = &run.input;
                     let primed = statement_run.prime(&|| input.reads_held());
@@ -2963,6 +2993,9 @@ impl Executor for SqlFragment {
         };
         if req.num_rows() != 0 {
             run.pages += 1;
+            if let Some(meter) = &run.selection {
+                meter.delivered_next();
+            }
             sql_proof_trace!(
                 "TiForth SQL {} output {} page={} rows={} reads={} input_eof={}",
                 self.label,

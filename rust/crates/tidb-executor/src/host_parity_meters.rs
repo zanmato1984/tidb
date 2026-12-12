@@ -2745,15 +2745,12 @@ fn pull_route_at_native_concurrency() {
                 "{at} runs {projection} tasks: {:#?}", events(&routed)
             );
             assert_eq!(routed["rows"], native["rows"], "{at}: rows");
-            // One page per writer Next: a Projection over a native child
-            // returns that child's chunks, as the native ProjectionExec. The
-            // FilterProjection returns one page per Selection run at one
-            // task already (not the native Selection's filled chunks).
-            if name.starts_with("filter_projection") {
-                assert_eq!(routed["chunks"], serial["chunks"], "{at}: chunks");
-            } else {
-                assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
-            }
+            // The native chunks: a Projection over a native child returns
+            // that child's chunks, as the native ProjectionExec; the
+            // FilterProjection fills its chunk across the Selection's runs,
+            // as the native batched SelectionExec under it (#17).
+            assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
+            assert_eq!(serial["chunks"], native["chunks"], "{name} at 1: chunks");
             let routed_reads = page_reads(&routed);
             if matches!(name, "projection" | "limit") {
                 // One page per child chunk; each task holds at most one
@@ -3330,4 +3327,85 @@ fn route_runtime_stats_match_native() {
     if let Ok(path) = env::var("TIFORTH_UNIT_ROUTE_STATS") {
         fs::write(path, serde_json::to_vec_pretty(&observed).unwrap()).unwrap();
     }
+}
+
+/// The `loops` of a plan's Projection and Selection (execution info). The
+/// TableReader below a routed Selection has one loop fewer than the native
+/// one on every Selection route: the native SelectionExec asks its child
+/// again in the Next after the one that saw its end; the route reads it to
+/// its end once.
+#[cfg(feature = "tiforth")]
+fn plan_loops(operators: &[Value]) -> Vec<(String, Option<String>)> {
+    operators
+        .iter()
+        .filter(|op| {
+            let id = op["id"].as_str().unwrap();
+            id.contains("Projection_") || id.contains("Selection_")
+        })
+        .map(|op| {
+            let info = op["info"].as_str().unwrap();
+            let loops = info.split(", ").find_map(|part| part.strip_prefix("loops:")).map(str::to_owned);
+            (op["id"].as_str().unwrap().to_owned(), loops)
+        })
+        .collect()
+}
+
+/// A fused Selection and Projection on the pull route fills its parent's
+/// chunk across its survivor pages, as the native batched SelectionExec
+/// under the ProjectionExec it replaces fills it across child chunks (#17):
+/// survivors one row apart are one page each, yet every Next returns the
+/// native rows, and the Selection's and the Projection's loops are the
+/// native ones. Run with `TIFORTH_EXPERIMENT_SQL_PROJECTION=on
+/// TIFORTH_EXPERIMENT_SQL_SELECTION=on TIFORTH_EXPERIMENT_SQL_PUSH=off`.
+#[cfg(feature = "tiforth")]
+#[test]
+#[ignore = "run with the pull route switches set"]
+fn fused_filter_projection_fills_chunks_as_native() {
+    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_PROJECTION").as_deref(), Ok("on"));
+    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_SELECTION").as_deref(), Ok("on"));
+    assert_ne!(env::var("TIFORTH_EXPERIMENT_SQL_PUSH").as_deref(), Ok("on"));
+    let fixture = route_fixture("meters/fused-sparse");
+    // `a > 5` keeps the rows `i % 7 == 6` of every other 32-row block: 70
+    // survivors, no two adjacent.
+    let sql = "SELECT v, a < b FROM t WHERE a > 5";
+    let run = |native: bool, stats: bool| {
+        let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
+        let ctx = route_stats_ctx(&fixture, None);
+        let ctx = if stats {
+            ctx.with_executor_runtime_stats_source(Some(Arc::new(
+                tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
+            )))
+        } else {
+            ctx
+        };
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        ctx.statement_memory().finish_statement();
+        (rows, chunks, events)
+    };
+    for stats in [false, true] {
+        let (native_rows, native_chunks, _) = run(true, stats);
+        let (rows, chunks, events) = run(false, stats);
+        assert!(
+            events.iter().any(|event| event.starts_with("TiForth SQL FilterProjection")),
+            "stats={stats}: not the fused pull route: {events:#?}"
+        );
+        assert_eq!(native_chunks, [32, 32, 6], "stats={stats}: native chunks");
+        assert_eq!(chunks, native_chunks, "stats={stats}: chunks");
+        assert_eq!(rows, native_rows, "stats={stats}: rows");
+    }
+    let (native, _) = analyzed(&fixture, sql, true, None);
+    let (routed, routed_events) = analyzed(&fixture, sql, false, None);
+    assert!(
+        routed_events.iter().any(|event| event.starts_with("TiForth SQL FilterProjection")),
+        "EXPLAIN ANALYZE: not the fused pull route: {routed_events:#?}"
+    );
+    assert_route_stats("fused sparse EXPLAIN ANALYZE", &native, &routed);
+    assert_eq!(plan_loops(&routed), plan_loops(&native), "EXPLAIN ANALYZE loops");
+    let (native_binary, native_plan, _) = slow_log_plans(&fixture, sql, true, None);
+    let (binary, plan, _) = slow_log_plans(&fixture, sql, false, None);
+    assert_eq!(plan_loops(&binary), plan_loops(&native_binary), "slow-log Binary_plan loops");
+    assert_eq!(plan_loops(&plan), plan_loops(&native_plan), "slow-log Plan loops");
 }
