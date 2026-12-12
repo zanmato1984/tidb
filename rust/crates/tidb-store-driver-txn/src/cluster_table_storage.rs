@@ -1027,6 +1027,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             BTreeMap::new(),
             false,
             LockWaitTime::default(),
+            None,
         )
     }
 
@@ -1087,7 +1088,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         return_values: bool,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_with_assertions(keys, BTreeSet::new(), BTreeMap::new(), return_values, wait)
+        self.lock_keys_with_assertions(keys, BTreeSet::new(), BTreeMap::new(), return_values, wait, None)
     }
 
     /// Acquires statement locks with the lazy INSERT assertions selected by
@@ -1099,13 +1100,20 @@ impl<S: StoreClient> SessionTransaction<S> {
         duplicate_hints: BTreeMap<Vec<u8>, DuplicateKeyHint>,
         return_values: bool,
         wait: LockWaitTime,
+        cancellation: Option<&tidb_txnkv::rpc::UnaryCancellation>,
     ) -> Result<LockKeysOutcome, StorageError> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         arm_fair_locking(&mut state, self.fair_locking);
-        let call = UnaryCallContext::with_timeout(self.timeout);
+        let call = cancellation.map_or_else(
+            || UnaryCallContext::with_timeout(self.timeout),
+            |cancel| {
+                UnaryCallContext::new(self.timeout, cancel.clone())
+                    .with_cancellable_pessimistic_wait()
+            },
+        );
         let lock_started = std::time::Instant::now();
         let outcome = match &mut *state {
             SessionTransactionState::Pessimistic {
@@ -1571,6 +1579,7 @@ pub fn lock_pessimistic_statement<S: StoreClient, T>(
                     duplicate_hints,
                     false,
                     LockWaitTime::default(),
+                    None,
                 )
                 .map_err(|error| error.to_string())
         },
