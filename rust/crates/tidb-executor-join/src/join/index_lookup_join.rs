@@ -32,7 +32,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
-use std::thread::JoinHandle;
+use super::index_join_workers::IndexJoinWorkers;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
 
@@ -59,8 +59,8 @@ pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
     meta: ExecutorMeta,
     /// Go `Children(0)`, lent to the outer worker while it runs.
     outer_child: Option<Box<dyn Executor>>,
-    outer_worker: Option<JoinHandle<Box<dyn Executor>>>,
-    inner_workers: Vec<JoinHandle<()>>,
+    /// The outer and inner workers' lanes, while they run.
+    workers: IndexJoinWorkers,
     source: Arc<Mutex<IndexLookupSource>>,
     shared: Arc<IndexTaskShared<C>>,
     outer_filter: Vec<Expression>,
@@ -214,8 +214,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         Ok(Self {
             meta: parts.meta,
             outer_child: Some(parts.outer),
-            outer_worker: None,
-            inner_workers: Vec::new(),
+            workers: IndexJoinWorkers::default(),
             source: Arc::new(Mutex::new(parts.source)),
             shared: parts.shared,
             outer_filter: parts.outer_filter,
@@ -261,17 +260,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         };
         let span = tidb_tracing::current_span();
         let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-        self.outer_worker = Some(
-            std::thread::Builder::new()
-                .name("IndexLookupJoinOuterWorker".to_owned())
-                .spawn(move || {
-                    let _span = tidb_tracing::with_thread_span(span);
-                    let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                    outer.run(child.as_mut(), &inner_tx, &result_tx);
-                    child
-                })
-                .map_err(|error| ExecError::internal(format!("index lookup join outer worker: {error}")))?,
-        );
+        self.workers.start_outer("IndexLookupJoinOuterWorker", move || {
+            let _span = tidb_tracing::with_thread_span(span);
+            let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+            outer.run(child.as_mut(), &inner_tx, &result_tx);
+            child
+        })?;
+        self.workers.start_inner("IndexLookupJoinInnerWorker", concurrency);
         for _ in 0..concurrency {
             // Go `newInnerWorker`: each worker's copy of the ranges is
             // charged to the statement for as long as the statement runs.
@@ -285,16 +280,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             let finished = Arc::clone(&self.finished);
             let span = tidb_tracing::current_span();
             let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-            self.inner_workers.push(
-                std::thread::Builder::new()
-                    .name("IndexLookupJoinInnerWorker".to_owned())
-                    .spawn(move || {
-                        let _span = tidb_tracing::with_thread_span(span);
-                        let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                        inner_worker_run(&shared, &source, &finished, &inner_rx);
-                    })
-                    .map_err(|error| ExecError::internal(format!("index lookup join inner worker: {error}")))?,
-            );
+            self.workers.submit_inner("IndexLookupJoinInnerWorker", move || {
+                let _span = tidb_tracing::with_thread_span(span);
+                let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+                inner_worker_run(&shared, &source, &finished, &inner_rx);
+            })?;
         }
         Ok(())
     }
@@ -584,14 +574,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         self.result_ch = None;
         self.task = None;
         self.inner_iter = None;
-        if let Some(worker) = self.outer_worker.take() {
-            match worker.join() {
-                Ok(child) => self.outer_child = Some(child),
-                Err(_) => return Err(ExecError::internal("the index lookup join outer worker panicked")),
-            }
-        }
-        for worker in self.inner_workers.drain(..) {
-            let _ = worker.join();
+        if let Some(child) = self.workers.stop("the index lookup join outer worker panicked")? {
+            self.outer_child = Some(child);
         }
         self.prepared = false;
         let closed = if self.shared.inner_opened.swap(false, Ordering::SeqCst) {
