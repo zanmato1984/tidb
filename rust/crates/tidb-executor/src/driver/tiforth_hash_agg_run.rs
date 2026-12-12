@@ -5,8 +5,8 @@ use crate::ExecError;
 use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{
-    CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedSinkOp,
-    SharedSourceOp, SourceOperator, TaskContext, ThreadId,
+    CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedResumer,
+    SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext, ThreadId,
 };
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -182,24 +182,50 @@ impl Drop for Spill {
 /// The native parallel spill flag as per-task spill requests for
 /// `sink_with_spill`. Native spills every partial worker when the flag
 /// rises; TiForth spills each task on its own, between row ranges. Each
-/// rise of the flag opens a generation; `requested(task)` answers true once
-/// per task per generation, and the flag is cleared once every task has
-/// taken the generation or ended its input. While the flag is set, the
-/// native action counts a further soft-limit overrun as served, as native.
+/// rise of the flag opens a generation, which every live task takes at its
+/// first `requested(task)` poll. While the flag is set, the native action
+/// counts a further soft-limit overrun as served, as native.
 ///
-/// Memory ordering. Every change of `generation`, `pending`, `finished` and
-/// `live`, every write of `seen`, and every clear of the flag happen under
-/// `state`, so a generation is opened and closed exactly once: a holder of
-/// the lock that finds none open opens one only if the flag is still set,
-/// and the closer cleared it before releasing the lock, so a stale set flag
-/// from before the close cannot reopen. A true answer is given only under
-/// the lock. Outside it, the fast paths only answer false: a clear flag
-/// (one not raised yet is seen at the next poll), or `seen[task] == open`.
-/// Only `task` writes `seen[task]`, and its values only grow, so a value
-/// equal to the open generation means the task took it; a stale `open`
-/// (Release under the lock, Acquire here) delays a newer generation to the
-/// task's next poll and never loses it: it stays open until the task takes
-/// it or ends its input.
+/// A generation closes, and only then is the flag cleared, once no live
+/// task still has to take it and no task that took it still writes it.
+/// TiForth's HashAgg sink is blocked while a write is in flight, and polls
+/// `requested` and asks for new input only after the write completes. So a
+/// task that took the open generation and polls `requested` again has
+/// written and continues the rest of its batch on a fresh lane: it is
+/// asked again (true), so it spills again after one bounded input range
+/// instead of growing a lane over the rest of its batch, and it writes the
+/// generation again while that small write is in flight. A task that took
+/// the generation has written all it holds once it asks for input again
+/// (`next_input`) or ends its input (`finish`). One that asks for input
+/// while the generation is still open (another task still writes it) is
+/// blocked until it closes: native `waitForTheEndOfSpill`, which keeps
+/// every partial worker from consuming more input during a spill. The
+/// closer wakes every such task.
+///
+/// No task waits forever: a blocked task has written and is not a writer,
+/// and a task that has not taken the open generation is never blocked, so
+/// the generation waits only on running tasks: those that still have to
+/// take it or end their input, and writers, each of which either writes
+/// one more range or, with its batch done, asks for input and stops
+/// writing.
+///
+/// Memory ordering. Every change of `generation`, `pending`, `hold`,
+/// `writers`, `finished` and `live`, every write of `seen` and `open`, and
+/// every clear of the flag happen under `state`, so a generation is opened
+/// and closed exactly once: a holder of the lock that finds none open opens
+/// one only if the flag is still set, and the closer cleared it before
+/// releasing the lock, so a stale set flag from before the close cannot
+/// reopen. A true `requested` answer and a block are given only under the
+/// lock. Outside it, the fast paths only answer "no": in `requested`, a
+/// clear flag (one not raised yet is seen at the next poll); in
+/// `next_input`, `seen[task] != open`. Only `task` writes `seen[task]`, and
+/// its values only grow, so a value equal to the open generation means the
+/// task took it. A task that took the open generation finds it in `open`
+/// (Release under the lock, Acquire here): its own lock acquisition when
+/// taking it ordered the store before, and the generation cannot close
+/// while the task still writes it. A stale `open` otherwise only means the
+/// task has not taken the generation open now, which `next_input` never
+/// blocks on.
 pub(super) struct SpillGenerations {
     /// The native `ParallelAggSpillDiskAction`'s flag (SeqCst, as the
     /// action uses it).
@@ -217,8 +243,33 @@ struct GenerationState {
     /// The live tasks that have not taken the open generation; 0 while
     /// none is open.
     pending: usize,
+    /// What each task holds of the open generation; all `Free` while none
+    /// is open.
+    hold: Box<[Hold]>,
+    /// How many `hold` are `Writing`; 0 while none is open.
+    writers: usize,
     finished: Box<[bool]>,
     live: usize,
+}
+
+/// A task's part in the open generation.
+enum Hold {
+    /// It has not taken the open generation, or none is open.
+    Free,
+    /// It took the open generation and has not asked for input since: a
+    /// write of it may be in flight, or the task is writing the rest of
+    /// its batch range by range (re-requested).
+    Writing,
+    /// It took the open generation, wrote all it held, and waits at its
+    /// next input pull for the generation to close.
+    Written(SharedResumer),
+}
+
+impl GenerationState {
+    /// Whether the last generation opened is still open.
+    fn is_open(&self) -> bool {
+        self.pending != 0 || self.writers != 0
+    }
 }
 
 impl SpillGenerations {
@@ -230,6 +281,8 @@ impl SpillGenerations {
             state: Mutex::new(GenerationState {
                 generation: 0,
                 pending: 0,
+                hold: (0..tasks.get()).map(|_| Hold::Free).collect(),
+                writers: 0,
                 finished: vec![false; tasks.get()].into(),
                 live: tasks.get(),
             }),
@@ -242,7 +295,9 @@ impl SpillGenerations {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether `task` spills now: true once per generation.
+    /// Whether `task` spills now: at its first poll in a generation (it
+    /// takes it), and at every later poll while the generation is open (it
+    /// wrote and continues its batch on a fresh lane).
     pub(super) fn requested(&self, task: usize) -> bool {
         let Some(seen) = self.seen.get(task) else {
             return false;
@@ -250,12 +305,8 @@ impl SpillGenerations {
         if !self.flag.load(Ordering::SeqCst) {
             return false;
         }
-        let open = self.open.load(Ordering::Acquire);
-        if open != 0 && seen.load(Ordering::Relaxed) == open {
-            return false;
-        }
         let mut state = self.state();
-        if state.pending == 0 {
+        if !state.is_open() {
             // None is open, and a close clears the flag under this lock:
             // a set flag is a rise no generation has taken yet.
             if state.live == 0 || !self.flag.load(Ordering::SeqCst) {
@@ -265,12 +316,69 @@ impl SpillGenerations {
             state.pending = state.live;
             self.open.store(state.generation, Ordering::Release);
         }
-        if state.finished[task] || seen.load(Ordering::Relaxed) == state.generation {
+        if state.finished[task] {
             return false;
         }
-        seen.store(state.generation, Ordering::Relaxed);
-        self.took(&mut state);
+        if seen.load(Ordering::Relaxed) != state.generation {
+            // A live task that has not taken the open generation is
+            // pending: it takes it now.
+            seen.store(state.generation, Ordering::Relaxed);
+            state.pending -= 1;
+        }
+        match std::mem::replace(&mut state.hold[task], Hold::Writing) {
+            Hold::Writing => {}
+            Hold::Free => state.writers += 1,
+            // A waiter does not consume; should it, it writes again.
+            Hold::Written(resumer) => {
+                state.writers += 1;
+                drop(state);
+                resumer.resume();
+            }
+        }
         true
+    }
+
+    /// `task` asks for its next input: it has written all it held of the
+    /// generation it took. The task waits on the returned resumer while
+    /// that generation stays open; `None` lets it pull.
+    fn next_input(
+        &self,
+        task: usize,
+        ctx: &TaskContext<Types>,
+    ) -> Result<Option<SharedResumer>, Error> {
+        let Some(seen) = self.seen.get(task) else {
+            return Ok(None);
+        };
+        let open = self.open.load(Ordering::Acquire);
+        if open == 0 || seen.load(Ordering::Relaxed) != open {
+            // It has not taken the open generation, if any: it neither
+            // writes it nor waits for it.
+            return Ok(None);
+        }
+        let mut state = self.state();
+        if matches!(state.hold[task], Hold::Writing) {
+            state.hold[task] = Hold::Free;
+            state.writers -= 1;
+        }
+        let wake = self.close(&mut state);
+        let blocked = if state.is_open()
+            && !state.finished[task]
+            && seen.load(Ordering::Relaxed) == state.generation
+        {
+            match &state.hold[task] {
+                // A task polled again before the close keeps its resumer.
+                Hold::Written(resumer) => Ok(Some(resumer.clone())),
+                _ => ctx.make_resumer().map(|resumer| {
+                    state.hold[task] = Hold::Written(resumer.clone());
+                    Some(resumer)
+                }),
+            }
+        } else {
+            Ok(None)
+        };
+        drop(state);
+        Self::wake(wake);
+        blocked
     }
 
     /// `task` ended its input: it takes no further generation, and the open
@@ -285,16 +393,42 @@ impl SpillGenerations {
         }
         state.finished[task] = true;
         state.live -= 1;
-        if state.pending != 0 && seen.load(Ordering::Relaxed) != state.generation {
-            self.took(&mut state);
+        if state.is_open() && seen.load(Ordering::Relaxed) != state.generation {
+            state.pending -= 1;
         }
+        let mut wake = Vec::new();
+        match std::mem::replace(&mut state.hold[task], Hold::Free) {
+            Hold::Free => {}
+            Hold::Writing => state.writers -= 1,
+            Hold::Written(resumer) => wake.push(resumer),
+        }
+        wake.extend(self.close(&mut state));
+        drop(state);
+        Self::wake(wake);
     }
 
-    fn took(&self, state: &mut GenerationState) {
-        state.pending -= 1;
-        if state.pending == 0 {
-            self.open.store(0, Ordering::Release);
-            self.flag.store(false, Ordering::SeqCst);
+    /// Closes the open generation once no task has to take it or still
+    /// writes it: clears the flag and returns the waiters to wake.
+    fn close(&self, state: &mut GenerationState) -> Vec<SharedResumer> {
+        if state.is_open() || self.open.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        self.open.store(0, Ordering::Release);
+        self.flag.store(false, Ordering::SeqCst);
+        state
+            .hold
+            .iter_mut()
+            .filter_map(|hold| match std::mem::replace(hold, Hold::Free) {
+                Hold::Written(resumer) => Some(resumer),
+                Hold::Free | Hold::Writing => None,
+            })
+            .collect()
+    }
+
+    /// Wakes the waiters of a closed generation, outside the lock.
+    fn wake(waiters: Vec<SharedResumer>) {
+        for waiter in waiters {
+            waiter.resume();
         }
     }
 
@@ -305,8 +439,11 @@ impl SpillGenerations {
     }
 }
 
-/// The `spilling` sink's input: a task whose input ended no longer holds
-/// the open spill generation (`SpillGenerations::finish`).
+/// The `spilling` sink's input. A task that took the open spill generation
+/// has written it once it asks for input again, and then waits here until
+/// every other task has written it too (`SpillGenerations::next_input`); a
+/// task whose input ended no longer holds the open generation
+/// (`SpillGenerations::finish`).
 struct SpillingInput {
     input: SharedSourceOp<Types>,
     generations: Arc<SpillGenerations>,
@@ -318,6 +455,9 @@ impl SourceOperator<Types> for SpillingInput {
     }
 
     fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        if let Some(resumer) = self.generations.next_input(thread, ctx)? {
+            return Ok(OpOutput::Blocked(resumer));
+        }
         let output = self.input.source(ctx, thread)?;
         if matches!(output, OpOutput::Finished(_)) {
             self.generations.finish(thread);

@@ -13,7 +13,13 @@ use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, Retaine
 #[cfg(feature = "jemalloc")]
 use tikv_jemalloc_sys as ffi;
 
-struct StatementAllocator(StatementMemory, Owner);
+/// A statement binding: its statement, where its grants are charged, and,
+/// for a spill binding, the lock that orders its growth requests.
+struct StatementAllocator(StatementMemory, Owner, Option<GrowthLock>);
+
+/// One spill binding's growth requests check the session's soft limit and
+/// charge under this lock, one at a time.
+type GrowthLock = Arc<std::sync::Mutex<()>>;
 
 /// Where a grant is charged: the statement tracker, an operator tracker
 /// attached to it, or an operator's [`ChargeFloor`].
@@ -400,22 +406,37 @@ pub fn bind_page_on(
 
 /// Charge a shared grouping table to the native operator controlling spill.
 /// The caller attaches the operator tracker before the table can allocate.
+/// Its growth requests (`HostAllocator::allocate_growth`), which the
+/// operator replaces by spilling when refused, are refused before they
+/// would take the session to its soft limit.
 pub fn bind_spill_groups(
     statement: &StatementMemory,
     owner: Arc<Tracker>,
 ) -> Result<tiforth_memory::HostMemory, MemoryError> {
-    bind_with_owner(statement, Owner::Tracker(owner))
+    bind_allocator(
+        statement,
+        Owner::Tracker(owner),
+        Some(GrowthLock::default()),
+    )
 }
 
 fn bind_with_owner(
     statement: &StatementMemory,
     owner: Owner,
 ) -> Result<tiforth_memory::HostMemory, MemoryError> {
+    bind_allocator(statement, owner, None)
+}
+
+fn bind_allocator(
+    statement: &StatementMemory,
+    owner: Owner,
+    growth: Option<GrowthLock>,
+) -> Result<tiforth_memory::HostMemory, MemoryError> {
     if !statement.allows_tiforth_page_budget() {
         return Err(MemoryError::Denied);
     }
     Ok(tiforth_memory::HostMemory::new(Arc::new(
-        StatementAllocator(statement.clone(), owner),
+        StatementAllocator(statement.clone(), owner, growth),
     )))
 }
 
@@ -618,6 +639,45 @@ impl HostAllocator for StatementAllocator {
         // SAFETY: fresh unique storage (or aligned empty pointer) and exactly
         // one per-block origin; preserve the requested public layout/site.
         Ok(unsafe { HostBlock::from_raw_parts(ptr, layout, site, origin) })
+    }
+
+    /// A spill binding's growth: check before charge. Under the binding's
+    /// growth lock, a request the session would reach its soft limit with
+    /// (`consumed + released + class >= soft`, the comparison of
+    /// `Tracker::consume`) is refused without touching any tracker: no
+    /// charge, no peak, no quota action, no kill. The operator spills
+    /// instead. Below it the request is an ordinary grant, charged under
+    /// the lock, so two growth requests that fit only one at a time are
+    /// not both granted. Without a soft limit, and for other bindings, it
+    /// is an ordinary allocation.
+    fn allocate_growth(
+        self: Arc<Self>,
+        layout: RetainedLayout,
+        site: SiteId,
+    ) -> Result<HostBlock, MemoryError> {
+        let Some(growth) = self.2.clone() else {
+            return self.allocate(layout, site);
+        };
+        let session = self.0.session_tracker();
+        let soft = session.get_bytes_soft_limit();
+        if soft <= 0 || self.0.is_finished() {
+            return self.allocate(layout, site);
+        }
+        // What `allocate` charges: the class, all of it on the binding's
+        // operator tracker (a spill binding has no floor).
+        let class = charge_bytes(layout.layout())?;
+        let _growth = growth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reached = session
+            .bytes_consumed()
+            .checked_add(session.bytes_released())
+            .and_then(|bytes| bytes.checked_add(class))
+            .ok_or(MemoryError::InvalidLayout)?;
+        if reached >= soft {
+            return Err(MemoryError::Denied);
+        }
+        Arc::clone(&self).allocate(layout, site)
     }
 }
 

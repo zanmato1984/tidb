@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use broken_pipeline::SharedResumer;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tidb_executor_aggregate::agg_spill::MAX_SPILL_TIMES;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_vardef::OomAction;
@@ -68,65 +69,227 @@ fn native_spill_serial_action_preserves_sticky_requests_and_native_limits() {
     assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
 }
 
+/// A test double of the aggregate's input: counts each task's pulls and
+/// yields an empty page until the task's input is ended.
+struct Pages {
+    pulls: Box<[AtomicUsize]>,
+    ended: Box<[AtomicBool]>,
+}
+
+impl Pages {
+    fn new(tasks: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pulls: (0..tasks).map(|_| AtomicUsize::new(0)).collect(),
+            ended: (0..tasks).map(|_| AtomicBool::new(false)).collect(),
+        })
+    }
+
+    fn pulls(&self, task: usize) -> usize {
+        self.pulls[task].load(Ordering::SeqCst)
+    }
+
+    fn end(&self, task: usize) {
+        self.ended[task].store(true, Ordering::SeqCst);
+    }
+
+    /// `spilling`'s input over these pages, as `produce` wraps it.
+    fn input(self: &Arc<Self>, generations: &Arc<SpillGenerations>) -> SpillingInput {
+        SpillingInput {
+            input: self.clone(),
+            generations: generations.clone(),
+        }
+    }
+}
+
+impl SourceOperator<Types> for Pages {
+    fn name(&self) -> &str {
+        "test pages"
+    }
+
+    fn source(&self, _: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        self.pulls[thread].fetch_add(1, Ordering::SeqCst);
+        if self.ended[thread].load(Ordering::SeqCst) {
+            return Ok(OpOutput::Finished(None));
+        }
+        let page = arrow_array::RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+        Ok(OpOutput::SourcePipeHasMore(Arc::new(page)))
+    }
+}
+
+/// One `SpillingInput::source` call of `task`, as BP makes it.
+fn pull(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) -> OpOutput<Batch> {
+    input.source(ctx, task).unwrap()
+}
+
+/// `task` pulled a page.
+#[track_caller]
+fn page(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) {
+    let output = pull(input, ctx, task);
+    assert!(
+        matches!(output, OpOutput::SourcePipeHasMore(_)),
+        "task {task}: {output:?}"
+    );
+}
+
+/// `task` waits for the open generation to close, on the returned resumer.
+#[track_caller]
+fn blocked(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) -> SharedResumer {
+    match pull(input, ctx, task) {
+        OpOutput::Blocked(resumer) => {
+            assert!(!resumer.is_resumed(), "task {task}");
+            resumer
+        }
+        output => panic!("task {task} is not blocked: {output:?}"),
+    }
+}
+
 /// `spilling`'s requests (#refine:#49 B2 PR4): a rise of the native flag is
-/// one generation; each task takes it once, a task that took it is not
-/// asked again until the next one, and the flag clears once every live
-/// task took it or ended its input.
+/// one generation, which each task takes at its first poll. A task that
+/// took it and polls again has written and continues its batch on a fresh
+/// lane: it is asked again while the generation is open. The flag clears
+/// once no live task has to take it and every task that took it asked for
+/// input again or ended its input; one that asks for input while the
+/// generation is open waits for it to close.
 #[test]
-fn spilling_generations_ask_each_task_once_per_rise() {
+fn spilling_generations_ask_each_task_until_every_write_ends() {
     let flag = Arc::new(AtomicBool::new(false));
-    let generations = SpillGenerations::new(flag.clone(), NonZeroUsize::new(3).unwrap());
+    let generations = Arc::new(SpillGenerations::new(
+        flag.clone(),
+        NonZeroUsize::new(3).unwrap(),
+    ));
+    let pages = Pages::new(3);
+    let input = pages.input(&generations);
+    let ctx = context::<Types>();
     assert!((0..3).all(|task| !generations.requested(task)));
     assert!(!generations.requested(3), "no such task");
+    (0..3).for_each(|task| page(&input, &ctx, task));
 
     flag.store(true, Ordering::SeqCst);
     assert!(generations.requested(0));
-    assert!(!generations.requested(0), "taken: not latched");
-    assert!(flag.load(Ordering::SeqCst), "tasks 1 and 2 have not taken it");
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "tasks 1 and 2 have not taken it"
+    );
     assert!(generations.requested(1));
-    assert!(!generations.requested(1));
-    assert!(!generations.requested(0));
+    // Task 0 wrote: it is asked again after its next range.
+    assert!(generations.requested(0));
     assert!(generations.requested(2));
-    assert!(!flag.load(Ordering::SeqCst), "every task took it");
-    assert!((0..3).all(|task| !generations.requested(task)));
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "every task took it; none asked for input"
+    );
+    // Each task's next pull ends its writes; the last one closes it.
+    let waits = [blocked(&input, &ctx, 0), blocked(&input, &ctx, 1)];
+    assert!(flag.load(Ordering::SeqCst), "task 2 still writes");
+    page(&input, &ctx, 2);
+    assert!(!flag.load(Ordering::SeqCst), "every task wrote");
+    assert!(waits.iter().all(|wait| wait.is_resumed()));
+    assert!((0..3).all(|task| !generations.requested(task)), "no rise");
+    page(&input, &ctx, 0);
+    page(&input, &ctx, 1);
     assert_eq!(generations.generations(), 1);
 
     // The next rise is the next generation, for every task again.
     flag.store(true, Ordering::SeqCst);
     assert!(generations.requested(2));
     assert!(generations.requested(0));
-    assert!(!generations.requested(2));
-    // Task 1 ends its input without taking it: the generation closes.
-    generations.finish(1);
-    assert!(!flag.load(Ordering::SeqCst));
+    // Task 1 ends its input without taking it; tasks 0 and 2 still write.
+    pages.end(1);
+    assert!(matches!(pull(&input, &ctx, 1), OpOutput::Finished(None)));
+    assert!(flag.load(Ordering::SeqCst));
     assert!(!generations.requested(1));
+    let wait = blocked(&input, &ctx, 0);
+    // Task 2 writes the rest of its batch range by range.
+    assert!(generations.requested(2) && generations.requested(2));
+    assert!(flag.load(Ordering::SeqCst) && !wait.is_resumed());
+    page(&input, &ctx, 2);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(wait.is_resumed());
+    page(&input, &ctx, 0);
     assert_eq!(generations.generations(), 2);
 
-    // An ended task is not waited for, nor asked.
+    // An ended task is not waited for, nor asked. A task whose input ends
+    // while it waits sees the end once the generation closed.
     flag.store(true, Ordering::SeqCst);
     assert!(!generations.requested(1));
     assert!(generations.requested(0));
-    assert!(!generations.requested(0));
-    assert!(flag.load(Ordering::SeqCst));
-    generations.finish(0);
+    pages.end(0);
+    let wait = blocked(&input, &ctx, 0);
+    assert_eq!(pages.pulls(0), 3, "a waiter does not pull");
     assert!(flag.load(Ordering::SeqCst), "task 2 has not taken it");
-    // A finish after taking it does not close it again.
-    generations.finish(0);
     assert!(generations.requested(2));
+    assert!(flag.load(Ordering::SeqCst), "task 2 writes");
+    page(&input, &ctx, 2);
     assert!(!flag.load(Ordering::SeqCst));
+    assert!(wait.is_resumed());
+    assert!(matches!(pull(&input, &ctx, 0), OpOutput::Finished(None)));
+    generations.finish(0);
     assert_eq!(generations.generations(), 3);
 
     // With every input ended no generation opens; the native action
     // counts a further overrun as served while the flag stays set.
-    generations.finish(2);
+    pages.end(2);
+    assert!(matches!(pull(&input, &ctx, 2), OpOutput::Finished(None)));
     flag.store(true, Ordering::SeqCst);
     assert!((0..3).all(|task| !generations.requested(task)));
     assert_eq!(generations.generations(), 3);
 }
 
+/// The open generation also closes when its last holder ends its input:
+/// the tasks that wrote it and wait are woken then. A task that has not
+/// taken it is never blocked, so it can take it or end its input; a task
+/// that takes it last, after the others wrote it, closes it with its own
+/// write. A waiter polled again keeps its resumer.
+#[test]
+fn spilling_generation_waiters_wake_at_the_close() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let generations = Arc::new(SpillGenerations::new(
+        flag.clone(),
+        NonZeroUsize::new(4).unwrap(),
+    ));
+    let pages = Pages::new(4);
+    let input = pages.input(&generations);
+    let ctx = context::<Types>();
+
+    flag.store(true, Ordering::SeqCst);
+    assert!((0..3).all(|task| generations.requested(task)));
+    // Tasks 0 and 1 wrote; task 2 had nothing to write and asks for input
+    // at once. All three wait for task 3, which has not taken it.
+    let waits: Vec<_> = (0..3).map(|task| blocked(&input, &ctx, task)).collect();
+    let again = blocked(&input, &ctx, 1);
+    assert!(Arc::ptr_eq(&again, &waits[1]));
+    page(&input, &ctx, 3);
+    assert_eq!(pages.pulls(3), 1, "a task that did not take it pulls");
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(waits.iter().all(|wait| !wait.is_resumed()));
+    assert!((0..3).all(|task| pages.pulls(task) == 0));
+    // Task 3's input ends: the generation closes and wakes every waiter.
+    pages.end(3);
+    assert!(matches!(pull(&input, &ctx, 3), OpOutput::Finished(None)));
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(waits.iter().all(|wait| wait.is_resumed()));
+    (0..3).for_each(|task| page(&input, &ctx, task));
+    assert_eq!(generations.generations(), 1);
+
+    // The last pending task takes it after the others wrote it.
+    flag.store(true, Ordering::SeqCst);
+    assert!(generations.requested(0) && generations.requested(1));
+    let waits = [blocked(&input, &ctx, 0), blocked(&input, &ctx, 1)];
+    assert!(generations.requested(2));
+    assert!(flag.load(Ordering::SeqCst), "task 2 writes");
+    assert!(waits.iter().all(|wait| !wait.is_resumed()));
+    page(&input, &ctx, 2);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(waits.iter().all(|wait| wait.is_resumed()));
+    page(&input, &ctx, 0);
+    page(&input, &ctx, 1);
+    assert_eq!(generations.generations(), 2);
+}
+
 /// Tasks poll from their own threads while the flag rises again and
-/// again: each task takes each generation exactly once, and every rise
-/// clears once all of them took it.
+/// again, waiting as BP does on a blocked input: each task takes each
+/// generation exactly once, and every rise clears once all of them took it
+/// and wrote it.
 #[test]
 fn spilling_generations_from_concurrent_tasks() {
     use std::sync::atomic::AtomicU64;
@@ -134,7 +297,12 @@ fn spilling_generations_from_concurrent_tasks() {
     const TASKS: usize = 4;
     const RISES: u64 = 200;
     let flag = Arc::new(AtomicBool::new(false));
-    let generations = SpillGenerations::new(flag.clone(), NonZeroUsize::new(TASKS).unwrap());
+    let generations = Arc::new(SpillGenerations::new(
+        flag.clone(),
+        NonZeroUsize::new(TASKS).unwrap(),
+    ));
+    let input = Pages::new(TASKS).input(&generations);
+    let ctx = context::<Types>();
     let taken: Vec<AtomicU64> = (0..TASKS).map(|_| AtomicU64::new(0)).collect();
     let stop = AtomicBool::new(false);
     // Stop the pollers also when an assertion below fails, so the scope
@@ -147,10 +315,17 @@ fn spilling_generations_from_concurrent_tasks() {
     }
     std::thread::scope(|scope| {
         for task in 0..TASKS {
-            let (generations, taken, stop) = (&generations, &taken, &stop);
+            let (generations, input, ctx) = (&generations, &input, &ctx);
+            let (taken, stop) = (&taken, &stop);
             scope.spawn(move || {
+                let mut wait: Option<SharedResumer> = None;
                 while !stop.load(Ordering::SeqCst) {
-                    if generations.requested(task) {
+                    if wait.as_ref().is_some_and(|wait| !wait.is_resumed()) {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    wait = pull(input, ctx, task).resumer().cloned();
+                    if wait.is_none() && generations.requested(task) {
                         taken[task].fetch_add(1, Ordering::SeqCst);
                     }
                     std::hint::spin_loop();
@@ -162,27 +337,233 @@ fn spilling_generations_from_concurrent_tasks() {
         for rise in 1..=RISES {
             flag.store(true, Ordering::SeqCst);
             while flag.load(Ordering::SeqCst)
-                || taken.iter().any(|count| count.load(Ordering::SeqCst) < rise)
+                || taken
+                    .iter()
+                    .any(|count| count.load(Ordering::SeqCst) < rise)
             {
-                assert!(Instant::now() < deadline, "rise {rise} was not taken by every task");
+                assert!(
+                    Instant::now() < deadline,
+                    "rise {rise} was not taken and written by every task"
+                );
                 std::thread::yield_now();
             }
-            let counts: Vec<u64> = taken.iter().map(|count| count.load(Ordering::SeqCst)).collect();
-            assert!(counts.iter().all(|&count| count == rise), "rise {rise}: {counts:?}");
+            let counts: Vec<u64> = taken
+                .iter()
+                .map(|count| count.load(Ordering::SeqCst))
+                .collect();
+            assert!(
+                counts.iter().all(|&count| count == rise),
+                "rise {rise}: {counts:?}"
+            );
         }
         // No task is asked again without a rise.
         std::thread::sleep(Duration::from_millis(20));
         stop.store(true, Ordering::SeqCst);
     });
-    let counts: Vec<u64> = taken.iter().map(|count| count.load(Ordering::SeqCst)).collect();
+    let counts: Vec<u64> = taken
+        .iter()
+        .map(|count| count.load(Ordering::SeqCst))
+        .collect();
     assert_eq!(counts, vec![RISES; TASKS]);
     assert_eq!(generations.generations(), RISES);
 }
 
+/// The 8175 race of a four-task `spilling` HashAgg under a 512 KiB CANCEL
+/// quota, with the session's real slots as production installs them:
+/// `CancelOnExceed` on the hard limit (the quota) and the native parallel
+/// flag action on the soft limit (`tidb-memory`'s `SOFT_SCALE`, 80%). While
+/// a generation is open, a task whose write ended admits one input range
+/// on its fresh lane and spills again, and asks for no input until the
+/// generation closes; the flag stays set, so neither slot fires and the
+/// statement stays below the quota. Once every write ended the generation
+/// closes and the native rules apply again.
+#[test]
+fn spilling_generation_holds_every_task_until_every_write_ends() {
+    const QUOTA: i64 = 512 << 10;
+    // `tidb-memory` `limits_for`: `(bytes_limit as f64 * SOFT_SCALE) as i64`.
+    const SOFT: i64 = 419_430;
+    // `agg_spill::has_enough_data_to_spill`: the aggregate holds a fifth.
+    const ENOUGH: i64 = QUOTA / 5;
+    // What the statement may grow by from the soft limit before the hard
+    // limit cancels it: 524,288 - 419,430 - 1 = 104,857.
+    const HEADROOM: i64 = QUOTA - SOFT - 1;
+    const TASKS: usize = 4;
+    // What each task's partial state holds when the flag rises.
+    const LANE: i64 = 100_000;
+    // The input chunk (TiDB's `max_chunk_size`) of one nullable BIGINT key.
+    const CHUNK_ROWS: i64 = 1_024;
+    // TiForth's parallel feed range: min(128 rows, 16 KiB / 8 B = 2,048
+    // rows, the rest of the chunk) = 128 rows.
+    const RANGE_ROWS: i64 = 128;
+    // A task spills after the first range of its chunk; the rest is
+    // 1,024 - 128 = 896 rows, 7 ranges.
+    const RANGES: i64 = (CHUNK_ROWS - RANGE_ROWS) / RANGE_ROWS;
+    // One group of the TiForth state: its key-index entry (hash and key
+    // range, 24 B), its representative (16 B), its COUNT (8 B) and its
+    // encoded key (INT flag and a varint of at most 10 bytes, 11 B): 59 B.
+    const GROUP: i64 = 24 + 16 + 8 + 11;
+    // Item 1: a fresh lane's groups after one range, every row a new group,
+    // without the lookup directory's capacity step: 128 * 59 = 7,552 B.
+    const ITEM1: i64 = RANGE_ROWS * GROUP;
+    // Item 2: the range's scratch, admitted rows and groups (u32 each) and
+    // new-group rows (usize): 128 * 16 = 2,048 B.
+    const ITEM2: i64 = RANGE_ROWS * (4 + 4 + 8);
+    // Item 3: the chunk the task holds, 1,024 i64 values and the validity
+    // bitmap: 8,192 + 128 = 8,320 B.
+    const ITEM3: i64 = CHUNK_ROWS * 8 + CHUNK_ROWS / 8;
+    // Every task at once: 4 * (7,552 + 2,048 + 8,320) = 71,680 <= 104,857.
+    const BOUND: i64 = TASKS as i64 * (ITEM1 + ITEM2 + ITEM3);
+    assert_eq!(SOFT, (QUOTA as f64 * 0.8) as i64);
+    const { assert!(HEADROOM == 104_857 && BOUND == 71_680 && BOUND <= HEADROOM) };
+    const { assert!(LANE < ENOUGH && RANGES == 7) };
+
+    let dir = tempfile::tempdir().unwrap();
+    let storage = SpillStorage::open(SpillStorageSpec {
+        path: dir.path().into(),
+        quota_bytes: -1,
+        encryption: SpillEncryptionMethod::Plaintext,
+    })
+    .unwrap();
+    let statement = crate::StatementMemory::new(QUOTA, OomAction::Cancel, 1)
+        .with_spill_storage(Arc::new(storage))
+        .with_tmp_storage_on_oom(true);
+    let session = statement.session_tracker().clone();
+    assert_eq!(session.get_bytes_limit(), QUOTA);
+    let killed = || {
+        statement.sql_killer().get_kill_signal()
+            != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
+    };
+    let spill = Spill::spilling(&statement, 4, NonZeroUsize::new(TASKS).unwrap()).unwrap();
+    let SpillBinding::Spilling(_, generations) = spill.binding() else {
+        panic!("the parallel action binds spilling");
+    };
+    let SpillAction::Spilling { action, .. } = &spill.action else {
+        unreachable!();
+    };
+    let flag = generations.flag.clone();
+    let agg = &spill.tracker;
+    let other = statement.operator_tracker(5);
+    let pages = Pages::new(TASKS);
+    let input = pages.input(&generations);
+    let ctx = context::<Types>();
+    // The extra small runs, and the rows each task fed since it was last
+    // asked to spill.
+    let mut runs = 0;
+    let mut fed = [0; TASKS];
+    // `tasks` write the rest of their chunks on fresh lanes, range by
+    // range, each asked to spill again after every range.
+    let mut write_rest = |tasks: std::ops::Range<usize>| {
+        other.consume(tasks.len() as i64 * ITEM3);
+        for _ in 0..RANGES {
+            for task in tasks.clone() {
+                agg.consume(ITEM1 + ITEM2);
+                fed[task] += RANGE_ROWS;
+            }
+            for task in tasks.clone() {
+                assert!(generations.requested(task), "task {task} is asked again");
+                assert!(fed[task] <= RANGE_ROWS, "task {task} fed {}", fed[task]);
+                fed[task] = 0;
+                runs += 1;
+            }
+            assert!(flag.load(Ordering::SeqCst));
+            assert_eq!(action.spill_times(), 1);
+            assert!(!killed() && statement.check().is_ok());
+            // The small writes release the ranges' lanes.
+            agg.release(tasks.len() as i64 * (ITEM1 + ITEM2));
+        }
+        other.release(tasks.len() as i64 * ITEM3);
+    };
+
+    // The four partial states reach the soft limit: one request.
+    (0..TASKS).for_each(|_| agg.consume(LANE));
+    other.consume(SOFT - 1 - TASKS as i64 * LANE);
+    assert_eq!(action.spill_times(), 0);
+    other.consume(1);
+    assert_eq!(session.bytes_consumed(), SOFT);
+    assert_eq!(action.spill_times(), 1);
+    assert!(flag.load(Ordering::SeqCst));
+
+    // Every task takes it and starts its write.
+    assert!((0..TASKS).all(|task| generations.requested(task)));
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "the generation is open while its writes are in flight"
+    );
+
+    // The writes of tasks 0 to 2 end and release their states. Other
+    // memory takes the statement past the soft limit again while the
+    // aggregate holds less than a fifth: served by the set flag.
+    agg.release(3 * LANE);
+    other.consume(SOFT + 1 - session.bytes_consumed());
+    assert!(agg.bytes_consumed() < ENOUGH);
+    assert_eq!(action.spill_times(), 1);
+    assert!(!killed() && statement.check().is_ok());
+    // Tasks 0 to 2 write the rest of their chunks in small runs, over the
+    // soft limit and with a fifth in the aggregate, all served; then each
+    // asks for input and waits, pulling nothing.
+    write_rest(0..3);
+    let waits: Vec<_> = (0..3).map(|task| blocked(&input, &ctx, task)).collect();
+    (0..3).for_each(|task| drop(blocked(&input, &ctx, task)));
+    assert!((0..TASKS).all(|task| pages.pulls(task) == 0));
+    assert_eq!(generations.generations(), 1);
+    let peak = session.max_consumed();
+    assert!(peak - (SOFT + 1) <= BOUND && peak < QUOTA, "peak {peak}");
+
+    // Task 3's write ends; it writes the rest of its chunk in small runs.
+    // The generation stays open through each of them.
+    agg.release(LANE);
+    write_rest(3..4);
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "task 3 has not asked for input"
+    );
+    assert!(waits.iter().all(|wait| !wait.is_resumed()));
+    assert_eq!(runs, TASKS as i64 * RANGES, "28 extra small runs");
+    // Its pull closes the generation, clears the flag and wakes the
+    // waiters, which pull again.
+    page(&input, &ctx, 3);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(waits.iter().all(|wait| wait.is_resumed()));
+    (0..3).for_each(|task| page(&input, &ctx, task));
+    assert!((0..TASKS).all(|task| pages.pulls(task) == 1));
+    assert!(!killed() && statement.check().is_ok());
+    let peak = session.max_consumed();
+    assert!(peak - (SOFT + 1) <= BOUND && peak < QUOTA, "peak {peak}");
+
+    // After the close the native rules apply: a soft overrun while the
+    // aggregate holds less than a fifth asks for nothing (the soft slot
+    // has no fallback here) ...
+    let below = SOFT + 1 - session.bytes_consumed();
+    other.consume(below);
+    assert!(agg.bytes_consumed() < ENOUGH);
+    assert_eq!(action.spill_times(), 1);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!((0..TASKS).all(|task| !generations.requested(task)));
+    other.release(below);
+    // ... and one with a fifth is a new request, a new generation.
+    agg.consume(ENOUGH);
+    assert!(session.bytes_consumed() > SOFT);
+    assert_eq!(action.spill_times(), 2);
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(generations.requested(0));
+    assert_eq!(generations.generations(), 2);
+    assert!(!killed() && statement.check().is_ok());
+    // The hard limit still cancels.
+    other.consume(QUOTA - session.bytes_consumed());
+    assert!(matches!(
+        statement.check(),
+        Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
+    ));
+    agg.release(agg.bytes_consumed());
+    other.release(other.bytes_consumed());
+    assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+}
+
 /// The native flag action on the session's soft-limit slot raises the
 /// generations: one request per rise (the action's `spill_times`), no cap
-/// as natively, an overrun while a generation is open is served without
-/// cancelling, and the hard limit still cancels.
+/// as natively, an overrun while a generation is open (not every task took
+/// it or wrote it) is served without cancelling, and the hard limit still
+/// cancels.
 #[test]
 fn spilling_registers_the_native_flag_action() {
     let dir = tempfile::tempdir().unwrap();
@@ -197,6 +578,8 @@ fn spilling_registers_the_native_flag_action() {
     let SpillAction::Spilling { action, .. } = &spill.action else {
         unreachable!();
     };
+    let input = Pages::new(2).input(&generations);
+    let ctx = context::<Types>();
 
     // Another operator past the soft limit while this aggregate is below
     // the native minimum resident fraction asks for nothing.
@@ -211,15 +594,21 @@ fn spilling_registers_the_native_flag_action() {
         spill.tracker.consume(8_200);
         assert_eq!(action.spill_times(), round);
         assert!((binding.requested)(1));
-        assert!(!(binding.requested)(1));
+        // Task 1 wrote: it is asked again after its next range.
+        assert!((binding.requested)(1));
         // Another overrun while task 0 has not taken it is served.
         spill.tracker.consume(100);
         spill.tracker.release(100);
         assert_eq!(action.spill_times(), round);
         assert!(statement.check().is_ok());
         assert!((binding.requested)(0));
-        assert!(!(binding.requested)(0));
+        // Their writes release the state; the generation closes once both
+        // asked for input again.
         spill.tracker.release(8_200);
+        let wait = blocked(&input, &ctx, 1);
+        page(&input, &ctx, 0);
+        assert!(wait.is_resumed());
+        page(&input, &ctx, 1);
     }
     assert_eq!(generations.generations(), u64::from(MAX_SPILL_TIMES + 2));
 
@@ -232,4 +621,230 @@ fn spilling_registers_the_native_flag_action() {
     ));
     spill.tracker.release(10_100);
     assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+}
+
+/// The 512 KiB CANCEL statement of the growth tests, its `spilling`
+/// HashAgg (the native flag action on the soft limit, `CancelOnExceed` on
+/// the hard limit, as production installs them) and its spill binding.
+struct Growth {
+    _dir: tempfile::TempDir,
+    statement: crate::StatementMemory,
+    spill: Spill,
+    memory: tiforth_memory::HostMemory,
+}
+
+impl Growth {
+    const QUOTA: i64 = 512 << 10;
+    // `tidb-memory` `limits_for`: `(bytes_limit as f64 * SOFT_SCALE) as i64`.
+    const SOFT: i64 = 419_430;
+    const ENOUGH: i64 = Self::QUOTA / 5;
+    const SITE: tiforth_memory::SiteId = tiforth_memory::SiteId {
+        version: 1,
+        site: 17,
+    };
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = SpillStorage::open(SpillStorageSpec {
+            path: dir.path().into(),
+            quota_bytes: -1,
+            encryption: SpillEncryptionMethod::Plaintext,
+        })
+        .unwrap();
+        let statement = crate::StatementMemory::new(Self::QUOTA, OomAction::Cancel, 1)
+            .with_spill_storage(Arc::new(storage))
+            .with_tmp_storage_on_oom(true);
+        assert_eq!(
+            statement.session_tracker().get_bytes_soft_limit(),
+            Self::SOFT
+        );
+        let spill = Spill::spilling(&statement, 4, NonZeroUsize::new(4).unwrap()).unwrap();
+        let memory =
+            tidb_tiforth_statement::bind_spill_groups(&statement, spill.tracker.clone()).unwrap();
+        Self {
+            _dir: dir,
+            statement,
+            spill,
+            memory,
+        }
+    }
+
+    fn spill_times(&self) -> u32 {
+        self.spill.action.spill_times()
+    }
+
+    /// The session's consumed bytes and peak, the statement's and the
+    /// aggregate's consumed bytes, the native requests and the kill signal.
+    fn books(&self) -> (i64, i64, i64, i64, u32, tidb_sqlkiller::KillSignal) {
+        let session = self.statement.session_tracker();
+        (
+            session.bytes_consumed(),
+            session.max_consumed(),
+            self.statement.stmt_tracker().bytes_consumed(),
+            self.spill.tracker.bytes_consumed(),
+            self.spill_times(),
+            self.statement.sql_killer().get_kill_signal(),
+        )
+    }
+
+    /// A growth request of `bytes` (a jemalloc size class: it charges
+    /// exactly `bytes`).
+    fn grow(
+        &self,
+        bytes: usize,
+    ) -> Result<tiforth_memory::UninitHostAllocation, tiforth_memory::MemoryError> {
+        let layout = tiforth_memory::RetainedLayout::new(bytes, 8, 0).unwrap();
+        self.memory.growth().try_allocate_uninit(layout, Self::SITE)
+    }
+}
+
+/// Check before charge: a growth request of the spill binding that would
+/// take the session from below its soft limit past the hard limit in one
+/// step is refused, and touches nothing: no charge, no peak, neither the
+/// soft-limit request nor the hard-limit cancel. Ordinary allocation is
+/// unchanged.
+#[test]
+fn spilling_growth_refuses_a_hard_crossing_without_charging() {
+    let growth = Growth::new();
+    let other = growth.statement.operator_tracker(5);
+    // The aggregate holds a fifth; the statement is 1,000 B below the soft
+    // limit, 105,858 B below the hard limit.
+    growth.spill.tracker.consume(Growth::ENOUGH);
+    other.consume(Growth::SOFT - 1_000 - Growth::ENOUGH);
+    let before = growth.books();
+    assert_eq!(before.4, 0);
+    // 128 KiB more would pass the hard limit at once.
+    const LARGE: usize = 128 << 10;
+    assert!(Growth::SOFT - 1_000 + LARGE as i64 > Growth::QUOTA);
+    assert!(matches!(
+        growth.grow(LARGE),
+        Err(tiforth_memory::MemoryError::Denied)
+    ));
+    assert_eq!(growth.books(), before);
+    assert!(growth.statement.check().is_ok());
+    assert!(!growth.spill.tracker.check_exceed());
+    // A growth that stays below the soft limit is an ordinary grant.
+    let block = growth.grow(512).unwrap();
+    assert_eq!(growth.books().0, before.0 + 512);
+    assert_eq!(growth.books().4, 0);
+    drop(block);
+    assert_eq!(growth.books().0, before.0);
+    // An ordinary allocation still answers only to the hard limit.
+    let layout = tiforth_memory::RetainedLayout::new(LARGE, 8, 0).unwrap();
+    assert!(growth
+        .memory
+        .try_allocate_uninit(layout, Growth::SITE)
+        .is_err());
+    assert!(matches!(
+        growth.statement.check(),
+        Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
+    ));
+    growth.spill.tracker.release(Growth::ENOUGH);
+    other.release(other.bytes_consumed());
+    assert_eq!(growth.statement.stmt_tracker().bytes_consumed(), 0);
+}
+
+/// Two growth requests that each fit below the soft limit but not both,
+/// made at once from two threads: exactly one is granted, the other
+/// refused, and the session stays below the soft limit.
+#[test]
+fn spilling_growth_admits_one_of_two_that_fit_only_alone() {
+    const EACH: usize = 40 << 10;
+    let growth = Growth::new();
+    let other = growth.statement.operator_tracker(5);
+    let base = Growth::SOFT - 60_000;
+    other.consume(base);
+    assert!(base + EACH as i64 * 2 >= Growth::SOFT && base + EACH as i64 * 2 < Growth::QUOTA);
+    let barrier = std::sync::Barrier::new(2);
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    growth.grow(EACH)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    let granted = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(
+        granted,
+        1,
+        "{:?}",
+        results.iter().map(Result::is_ok).collect::<Vec<_>>()
+    );
+    assert!(results
+        .iter()
+        .any(|result| matches!(result, Err(tiforth_memory::MemoryError::Denied))));
+    let session = growth.statement.session_tracker();
+    assert_eq!(session.bytes_consumed(), base + EACH as i64);
+    assert!(session.max_consumed() < Growth::SOFT);
+    assert_eq!(growth.spill_times(), 0);
+    assert!(growth.statement.check().is_ok());
+    drop(results);
+    other.release(base);
+    assert_eq!(growth.statement.stmt_tracker().bytes_consumed(), 0);
+}
+
+/// A refused growth request leaves no trace: the session's consumed bytes,
+/// its peak and the kill signal are exactly as before, and the native
+/// action did not run. The boundary is the soft limit's own comparison:
+/// a request the session would reach the soft limit with is refused, one
+/// that stops a byte short is granted and runs no action. Without a soft
+/// limit a growth request is an ordinary grant.
+#[test]
+fn spilling_growth_refusal_has_no_lasting_effect() {
+    const EACH: usize = 16 << 10;
+    let growth = Growth::new();
+    let other = growth.statement.operator_tracker(5);
+    let flag = {
+        let SpillAction::Spilling { generations, .. } = &growth.spill.action else {
+            unreachable!();
+        };
+        generations.flag.clone()
+    };
+    // The aggregate holds a fifth: a charge reaching the soft limit would
+    // raise a spill request.
+    growth.spill.tracker.consume(Growth::ENOUGH);
+    other.consume(Growth::SOFT - EACH as i64 - Growth::ENOUGH);
+    let before = growth.books();
+    assert!(matches!(
+        growth.grow(EACH),
+        Err(tiforth_memory::MemoryError::Denied)
+    ));
+    assert_eq!(growth.books(), before);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(growth.statement.check().is_ok());
+    // One byte less in the session: granted, and the session stops one
+    // byte short of the soft limit, so no request.
+    other.release(1);
+    let block = growth.grow(EACH).unwrap();
+    assert_eq!(
+        growth.statement.session_tracker().bytes_consumed(),
+        Growth::SOFT - 1
+    );
+    assert_eq!(growth.spill_times(), 0);
+    assert!(!flag.load(Ordering::SeqCst));
+    drop(block);
+    growth.spill.tracker.release(Growth::ENOUGH);
+    other.release(other.bytes_consumed());
+    assert_eq!(growth.statement.stmt_tracker().bytes_consumed(), 0);
+
+    // No quota, no soft limit: an ordinary grant.
+    let unlimited = crate::StatementMemory::new(0, OomAction::Cancel, 2);
+    assert_eq!(unlimited.session_tracker().get_bytes_soft_limit(), -1);
+    let memory =
+        tidb_tiforth_statement::bind_spill_groups(&unlimited, unlimited.operator_tracker(4))
+            .unwrap();
+    let layout = tiforth_memory::RetainedLayout::new(EACH, 8, 0).unwrap();
+    let block = memory
+        .growth()
+        .try_allocate_uninit(layout, Growth::SITE)
+        .unwrap();
+    assert_eq!(unlimited.stmt_tracker().bytes_consumed(), EACH as i64);
+    drop(block);
 }
