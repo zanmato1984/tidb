@@ -704,10 +704,7 @@ impl Executor for SqlHashJoin {
             build_side,
             inputs: [left.schema, right.schema],
             keys,
-            conditions: JoinConditions {
-                declared_inputs: Some([left_declared?, right_declared?]),
-                ..Default::default()
-            },
+            conditions: JoinConditions::new([left_declared?, right_declared?]),
             output: self.output.clone(),
             output_schema: self.output_schema.clone(),
         };
