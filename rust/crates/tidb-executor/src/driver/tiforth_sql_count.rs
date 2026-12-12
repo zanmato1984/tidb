@@ -208,10 +208,14 @@ fn build_count(
     #[cfg(feature = "tiforth-product-hash-agg")]
     if spill != SpillKind::None
         && (statement.configured_spill_storage().is_none()
-            || matches!(parent, PhysicalPlan::HashJoin(_)))
+            || (matches!(parent, PhysicalPlan::HashJoin(_)) && edge.pull != Pull::Caller))
     {
-        // The native HashJoin's probe fetcher calls child Next from its CPU
-        // pool. The spill route needs the SELECT's blocking pull terminal.
+        // The spill route must not block a shared CPU pool thread, as the V2
+        // HashJoin's probe fetcher would. A HashJoin child takes it only
+        // when the join pulls it on the caller's thread: the V1 join's
+        // children, not the V2 join's build lane or probe pool (#34). Other
+        // parents keep their edge's decision; `under_pool` grants nothing
+        // below a pool edge.
         return Ok(None);
     }
     // The route takes its position under the statement's page budget when
