@@ -3871,6 +3871,16 @@ impl StmtContext {
         self
     }
 
+    /// Starts the session's native GET_LOCK wait for converted SQL arguments.
+    /// Dropping the future or its acknowledgement cancels an unaccepted wait.
+    pub fn start_advisory_lock(
+        &self,
+        name: String,
+        timeout: std::time::Duration,
+    ) -> Result<crate::AdvisoryLockFuture, crate::advisory_lock_state::AdvisoryLockError> {
+        self.advisory_locks.start_wait(Arc::clone(self.memory.sql_killer()), name, timeout)
+    }
+
     /// The locking-query collector, absent outside a locking-capable session.
     #[must_use]
     pub fn selected_lock_keys(&self) -> Option<crate::select_lock::SelectedLockKeys> {
@@ -6677,6 +6687,12 @@ impl StmtContext {
             .len()
     }
 
+    /// Detail slots available to this statement's local diagnostic handler.
+    #[must_use]
+    pub fn remaining_warning_slots(&self) -> usize {
+        MAX_WARNING_COUNT.saturating_sub(self.warning_count())
+    }
+
     /// Go `StatementContext.TruncateWarnings`: drops the warnings recorded
     /// after the first `start`, for work that is redone from that point.
     pub fn truncate_warnings(&self, start: usize) {
@@ -7361,17 +7377,9 @@ impl Columns for StmtContext {
         name: &str,
         timeout: std::time::Duration,
     ) -> Result<bool, tidb_exprctx::EvalError> {
-        use crate::advisory_lock_state::AdvisoryLockError;
         match self.advisory_locks.acquire(name, timeout) {
             Ok(()) => Ok(true),
-            Err(AdvisoryLockError::Timeout) => Ok(false),
-            Err(AdvisoryLockError::Deadlock) => Err(tidb_exprctx::EvalError::AdvisoryLock {
-                code: 3058,
-                message: "Deadlock found when trying to get user-level lock; try rolling back transaction/releasing locks and restarting lock acquisition.".to_owned(),
-            }),
-            Err(AdvisoryLockError::Internal(message)) => {
-                Err(tidb_exprctx::EvalError::AdvisoryLock { code: 1105, message })
-            }
+            Err(error) => error.into_eval_error().map_or(Ok(false), Err),
         }
     }
 
@@ -8178,5 +8186,12 @@ pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode 
         ignore_space: mode.has_ignore_space_mode(),
         pipes_as_concat: mode.has_pipes_as_concat_mode(),
         strict_mode: mode.has_strict_mode(),
+    }
+}
+
+impl StmtContext {
+    pub fn row_parity_local_warnings(&self, offset: usize) -> Vec<SqlWarn> {
+        let warnings = self.warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        warnings.iter().skip(offset).cloned().collect()
     }
 }
