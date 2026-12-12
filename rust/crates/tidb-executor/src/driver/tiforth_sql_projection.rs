@@ -539,6 +539,10 @@ pub(super) struct ComposedRoot<'a> {
     retry_projection: bool,
 }
 
+/// The child of `projection`, a Projection built on `edge` that may take the
+/// routes `here`. The child composes with the Projection when it is a
+/// Selection, or a Selection under a pushed LIMIT.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_projection_child(
     projection: &PhysicalPlan,
     child: &PhysicalPlan,
@@ -546,9 +550,11 @@ pub(super) fn build_projection_child(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
     push: bool,
-    pull: bool,
     retry_projection: bool,
+    edge: RouteEdge,
+    here: RouteSet,
 ) -> Result<BuiltSelection, DriverError> {
+    let pull = here.contains(Route::Projection) && here.contains(Route::Selection);
     let rows = match child {
         PhysicalPlan::Limit(limit)
             if push
@@ -570,9 +576,10 @@ pub(super) fn build_projection_child(
     };
     let PhysicalPlan::Selection(selection) = selection_plan else {
         // Let the native Limit apply its own OFFSET and demand. Its Selection
-        // still uses the shared filter if the retained child can bind.
-        state.tiforth_selection_root = pull && matches!(child, PhysicalPlan::Limit(_));
-        return build_with_state(child, catalog, ctx, state).map(BuiltSelection::Child);
+        // still uses the shared filter if the retained child can bind: the
+        // edge to a Limit grants SELECTION when `pull` (`child_edge`).
+        let child_edge = child_edge(projection, child, Role::ProjectionChild, edge, here);
+        return build_with_state(child, catalog, ctx, state, child_edge).map(BuiltSelection::Child);
     };
     let root = ComposedRoot {
         projection,
@@ -590,8 +597,9 @@ pub(super) fn build_projection_child(
         ctx,
         state,
         // A native LIMIT can keep its demand boundary while its Selection
-        // independently uses the enabled pull adapter.
-        pull,
+        // independently uses the enabled pull adapter: the composed
+        // Selection's edge grants SELECTION when `pull`.
+        child_edge(projection, selection_plan, Role::ComposedSelection, edge, here),
         Some(root),
     )?;
     Ok(match (result, child) {
@@ -615,6 +623,7 @@ impl ComposedRoot<'_> {
         state: &mut BuildState,
         moved_bytes: &mut bool,
         selection_root: &mut bool,
+        edge: RouteEdge,
     ) -> Result<BuiltSelection, DriverError> {
         // A native Limit can narrow or reorder the schema inherited by Projection.
         // The BP Limit only truncates rows and preserves all input slots.
@@ -693,7 +702,8 @@ impl ComposedRoot<'_> {
             let second = if unordered_full_scan && split_range {
                 // Build the second unopened reader through the same native
                 // plan, statement snapshot, catalog and per-reader metering.
-                let mut other = build_with_state(reader_plan, self.catalog, ctx, state)?;
+                let reader_edge = child_edge(selection, reader_plan, Role::RouteReader, edge, RouteSet::EMPTY);
+                let mut other = build_with_state(reader_plan, self.catalog, ctx, state, reader_edge)?;
                 let same_scan = other
                     .union_scan_reader()
                     .and_then(|r| r.downcast_ref())

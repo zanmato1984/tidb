@@ -55,11 +55,12 @@ pub(super) enum Mode {
     RetainFirst,
 }
 
-pub(super) fn mode() -> Option<Mode> {
-    match std::env::var("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref() {
-        Ok("on") => Some(Mode::Run),
-        Ok("retain-first") => Some(Mode::RetainFirst),
-        Ok("fail-before-write") => Some(Mode::FailBeforeWrite),
+/// The mode a `TIFORTH_EXPERIMENT_SQL_COUNT` value selects.
+pub(super) fn mode_from(switch: Option<&str>) -> Option<Mode> {
+    match switch {
+        Some("on") => Some(Mode::Run),
+        Some("retain-first") => Some(Mode::RetainFirst),
+        Some("fail-before-write") => Some(Mode::FailBeforeWrite),
         _ => None,
     }
 }
@@ -75,9 +76,10 @@ pub(super) fn select(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
     mode: Mode,
+    edge: RouteEdge,
 ) -> Result<Option<Box<dyn Executor>>, DriverError> {
     Ok(
-        select_with_projection(root, catalog, ctx, state, mode, false)?
+        select_with_projection(root, catalog, ctx, state, mode, false, edge)?
             .map(|selection| selection.executor),
     )
 }
@@ -89,8 +91,9 @@ pub(super) fn select_with_projection(
     state: &mut BuildState,
     mode: Mode,
     project: bool,
+    edge: RouteEdge,
 ) -> Result<Option<SelectedCount>, DriverError> {
-    build_count(only_child(root)?, root, catalog, ctx, state, mode, project)
+    build_count(only_child(root)?, root, catalog, ctx, state, mode, project, edge)
 }
 
 /// Offer one grouped child while the native HashJoin keeps both input
@@ -102,9 +105,10 @@ pub(super) fn select_aggregate(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
     mode: Mode,
+    edge: RouteEdge,
 ) -> Result<Option<Box<dyn Executor>>, DriverError> {
     Ok(
-        build_count(agg_plan, parent, catalog, ctx, state, mode, false)?
+        build_count(agg_plan, parent, catalog, ctx, state, mode, false, edge)?
             .map(|selection| selection.executor),
     )
 }
@@ -162,6 +166,10 @@ pub(super) fn build_stream(
     build_agg_from_child_exec(plan, descriptors, groups, true, child, ctx, register)
 }
 
+/// The COUNT/aggregate route over `agg_plan` for the node built on `edge`
+/// (`parent`, or the HashAgg itself): its reader is built on a
+/// [`Role::RouteReader`] edge.
+#[allow(clippy::too_many_arguments)]
 fn build_count(
     agg_plan: &PhysicalPlan,
     parent: &PhysicalPlan,
@@ -170,6 +178,7 @@ fn build_count(
     state: &mut BuildState,
     mode: Mode,
     project: bool,
+    edge: RouteEdge,
 ) -> Result<Option<SelectedCount>, DriverError> {
     let PhysicalPlan::HashAgg(agg) = agg_plan else {
         return Ok(None);
@@ -223,7 +232,7 @@ fn build_count(
     #[cfg(feature = "tiforth-product-hash-agg")]
     if mode == Mode::Run && parent.id() == agg_plan.id() {
         if let Some(selected) =
-            build_group_concat(agg_plan, parent, input_plan, catalog, ctx, state, native)?
+            build_group_concat(agg_plan, parent, input_plan, catalog, ctx, state, native, edge)?
         {
             return Ok(Some(selected));
         }
@@ -263,7 +272,8 @@ fn build_count(
     }
     // Construction can shape the reader schema. Bind against that same
     // unopened reader; a rejection must not rebuild it or acquire its cursor.
-    let mut child = build_with_state(reader_plan, catalog, ctx, state)?;
+    let reader_edge = child_edge(agg_plan, reader_plan, Role::RouteReader, edge, RouteSet::EMPTY);
+    let mut child = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
     let ordinary_reader = child
         .union_scan_reader()
         .and_then(|r| r.downcast_ref::<crate::table_reader::TableReaderExecutor>())
@@ -440,6 +450,7 @@ fn build_count(
 }
 
 #[cfg(feature = "tiforth-product-hash-agg")]
+#[allow(clippy::too_many_arguments)]
 fn build_group_concat(
     agg_plan: &PhysicalPlan,
     parent: &PhysicalPlan,
@@ -448,6 +459,7 @@ fn build_group_concat(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
     native: NativeHashAgg,
+    edge: RouteEdge,
 ) -> Result<Option<SelectedCount>, DriverError> {
     let PhysicalPlan::HashAgg(agg) = agg_plan else {
         return Ok(None);
@@ -460,7 +472,8 @@ fn build_group_concat(
         spill: native.spill(ctx),
         global_group_concat: proof.binds_global_group_concat(),
     });
-    let child = build_with_state(reader_plan, catalog, ctx, state)?;
+    let reader_edge = child_edge(agg_plan, reader_plan, Role::RouteReader, edge, RouteSet::EMPTY);
+    let child = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
     let executor: Box<dyn Executor> = if let Some(binding) =
         typed::bind(agg_plan, agg, child.as_ref(), Some(&proof), division_increment(ctx), plan.tasks)?
     {

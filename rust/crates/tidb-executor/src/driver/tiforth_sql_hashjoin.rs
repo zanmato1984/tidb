@@ -165,8 +165,8 @@ pub(crate) fn route_join_type_for_test(join_type: LogicalJoinType) -> impl Drop 
 /// releasing in probe-input order; V2 builds and probes in
 /// `join.concurrency` tasks each, unordered. A native parent
 /// ProjectionExec fetches its child on its own thread, so the projection
-/// concurrency is no gate; LIMIT never reaches here (`tiforth_hashjoin_root`
-/// passes only through direct-column projections).
+/// concurrency is no gate; LIMIT never reaches here (HASHJOIN is granted
+/// only through direct-column projections, `child_edge`).
 pub(in crate::driver::physical_builder) fn bind(
     plan: &PhysicalPlan,
     join: &PhysicalHashJoin,

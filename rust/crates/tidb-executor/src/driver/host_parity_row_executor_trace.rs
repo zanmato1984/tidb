@@ -28,17 +28,8 @@ pub(super) fn configure_fixture(ctx: &crate::StmtContext, state: &mut BuildState
     if fixture != 0
         && std::sync::Arc::as_ptr(ctx.statement_memory().session_tracker()) as usize == fixture
     {
-        state.tiforth_root = None;
-        state.tiforth_projection_root = false;
-        state.tiforth_selection_root = false;
-        state.tiforth_push_root = false;
-        state.tiforth_hashjoin_root = false;
-        // The StreamAgg route no longer declines under execution-info
-        // collection (#17), so a native EXPLAIN ANALYZE control clears it.
-        #[cfg(feature = "tiforth-product-hash-agg")]
-        {
-            state.tiforth_stream_agg = false;
-        }
+        // Every route but the Window's (see `RoutePolicy::native_fixture`).
+        state.route_policy = state.route_policy.native_fixture();
     }
 }
 thread_local! { static IN_SUBJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }

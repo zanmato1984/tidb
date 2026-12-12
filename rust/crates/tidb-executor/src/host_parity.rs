@@ -136,6 +136,14 @@ pub(crate) fn recording() -> bool {
     EVENTS.with_borrow(|events| events.is_some())
 }
 
+/// Runs `f` with this thread's events recorded, as a host parity statement
+/// records them, and returns them.
+pub(crate) fn record_events<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let result = f();
+    (result, EVENTS.with_borrow_mut(|events| events.take().unwrap_or_default()))
+}
+
 /// Whether a case's route expectations are asserted: they are written for
 /// the harness's own concurrency. Under `TIFORTH_UNIT_CONCURRENCY` the
 /// routes a case takes are recorded (`route`, `route_evidence`) and its
