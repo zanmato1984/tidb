@@ -650,3 +650,15 @@ pub(crate) fn isolate_process_globals() -> bool {
 pub(crate) use tidb_session::domain::{log_mysql_listening, log_status_listen, log_status_listen_failed, open_spill_storage, MemoryArbitratorAuthority};
 pub(crate) use tidb_logutil::zap_error;
 pub(crate) use tidb_logutil::zap_stack;
+
+#[cfg(test)]
+mod tiforth_external_udf_sql;
+
+#[cfg(test)]
+mod tiforth_digest_native_sql;
+
+#[cfg(test)]
+mod tiforth_digest_socket_sql;
+
+#[cfg(test)]
+mod tiforth_digest_session_sql;
