@@ -3874,7 +3874,7 @@ fn render_built_plan(
     // Go `ExecStmt.Exec` over the `Explain` plan: its target's plan digest
     // is published (and runaway-checked) before the executor is built.
     publish_physical_process_info(ctx, physical, catalog)?;
-    crate::driver::physical_builder::build_for_explain(physical, catalog, ctx)?;
+    crate::driver::physical_builder::build_for_explain(physical, catalog, ctx, None)?;
     render_physical_plan(ctx, ctx, physical, catalog, format, false, false, scalar_subqueries)
 }
 
@@ -3894,7 +3894,7 @@ fn render_physical_query(
     } else {
         crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
         publish_physical_process_info(ctx, &physical, catalog)?;
-        crate::driver::physical_builder::build_for_explain(&physical, catalog, ctx)?;
+        crate::driver::physical_builder::build_for_explain(&physical, catalog, ctx, None)?;
     }
     if analyze {
         crate::driver::physical_builder::execute_for_explain(
@@ -3902,6 +3902,7 @@ fn render_physical_query(
             catalog,
             ctx,
             &explain_field_types(format, true)?,
+            Some(query),
         )?;
     }
     render_physical_plan(
@@ -4037,6 +4038,7 @@ pub fn explain_analyze_physical_plan(
         catalog,
         ctx,
         &explain_field_types(format, true)?,
+        None,
     )?;
     render_physical_plan(ctx, ctx, &physical, catalog, format, true, true, &[])
 }
