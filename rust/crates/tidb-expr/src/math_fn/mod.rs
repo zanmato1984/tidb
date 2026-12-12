@@ -196,15 +196,19 @@ pub(crate) fn crc32(vals: &[Datum]) -> Result<Datum, EvalError> {
     let Some(bytes) = coerce_str_bytes(&vals[0])? else {
         return Ok(Datum::Null);
     };
+    Ok(Datum::UInt(u64::from(crc32_bytes(&bytes))))
+}
+
+pub(crate) fn crc32_bytes(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
-    for byte in bytes {
+    for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
         }
     }
-    Ok(Datum::UInt(u64::from(!crc)))
+    !crc
 }
 
 /// `ABS(x)`. `absFunctionClass.getFunction` picks the signature from the
