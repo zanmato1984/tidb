@@ -389,3 +389,20 @@ pub(crate) fn notify_before_executor_first_run(ctx: &StmtContext) {
 }
 
 pub mod brie;
+
+pub mod tiforth_digest_socket;
+
+#[cfg(feature = "tiforth")]
+pub mod tiforth_digest_call;
+
+#[cfg(test)]
+mod host_parity;
+
+#[cfg(feature = "tiforth")]
+pub mod tiforth_window_probe;
+
+#[cfg(feature = "tiforth")]
+mod tiforth_window_tcp_probe;
+
+#[cfg(feature = "tiforth")]
+mod tiforth_hashjoin_tcp_probe;

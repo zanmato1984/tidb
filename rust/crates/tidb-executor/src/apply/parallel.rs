@@ -18,13 +18,12 @@
 
 use super::native::{ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
 use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
-use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select_biased};
 use std::collections::BTreeMap;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
     Arc, Mutex, MutexGuard,
+    atomic::{AtomicU64, Ordering},
 };
-use std::thread::JoinHandle;
 use tidb_chunk::{
     chunk::Chunk,
     iterator::{ChunkIterator, Iterator4List, LendingIterator, ListIteratorPosition},
@@ -34,6 +33,7 @@ use tidb_datatype::FieldType;
 use tidb_executor_internal_applycache::ApplyCache;
 use tidb_executor_join::joiner::{Joiner, NAAJType};
 use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
+use tidb_goruntime::worker_pool::LanePool;
 use tidb_memory::Tracker;
 
 /// Go `outerRow`: the row remains owned by outerList until Close.
@@ -409,6 +409,16 @@ impl Workers {
                 chk,
                 selected,
             )?;
+            // Match serial Apply: treat the default row of an empty outer
+            // aggregate as a join miss before binding correlated values.
+            let first = chk.get_row(0).idx();
+            if seq == 0
+                && chk.num_rows() == 1
+                && selected[first]
+                && lock(outer).agg_tree_input_empty()
+            {
+                selected[first] = false;
+            }
             let outgoing: Vec<_> = (0..chk.num_rows())
                 .map(|i| OuterRow {
                     row: RowPtr::new(chk_idx as u32, i as u32),
@@ -534,16 +544,6 @@ impl Workers {
         }
         Ok(())
     }
-    /// Go `ParallelNestedLoopApplyExec.notifyWorker` (ordered mode's bridge
-    /// uses the same join, with orderedResultCh closed by its last sender).
-    fn notify_worker(&self, handles: &Mutex<Vec<JoinHandle<()>>>, ordered: bool) {
-        for handle in lock(handles).drain(..) {
-            let _ = handle.join();
-        }
-        if !ordered {
-            self.put_result(Ok(None));
-        }
-    }
 }
 
 /// Go `ParallelNestedLoopApplyExec`.
@@ -561,8 +561,8 @@ pub(crate) struct ParallelNestedLoopApplyExec {
     shared: Option<Arc<Workers>>,
     outer_row_tx: Option<Sender<OuterRow>>,
     exit: Option<Sender<()>>,
-    worker_wg: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    notify_wg: Vec<JoinHandle<()>>,
+    worker_lanes: Option<Arc<LanePool>>,
+    notification_lanes: Option<LanePool>,
     started: bool,
     drained: bool,
     opened: bool,
@@ -600,8 +600,8 @@ impl ParallelNestedLoopApplyExec {
             shared: None,
             outer_row_tx: None,
             exit: None,
-            worker_wg: Arc::new(Mutex::new(Vec::new())),
-            notify_wg: Vec::new(),
+            worker_lanes: None,
+            notification_lanes: None,
             started: false,
             drained: false,
             opened: false,
@@ -611,41 +611,55 @@ impl ParallelNestedLoopApplyExec {
     /// Go `ParallelNestedLoopApplyExec.Next`'s first-call worker launch.
     fn start_workers(&mut self) -> Result<(), ExecError> {
         self.started = true;
+        // The outer producer and each inner consumer can block for the query's
+        // lifetime. Notification waits for those workers on a separate lane.
+        let workers = Arc::new(LanePool::new(
+            "parallel-apply-worker",
+            self.workers.len() + 1,
+        ));
+        self.worker_lanes = Some(Arc::clone(&workers));
+        let notifications = self.notification_lanes.insert(LanePool::new(
+            "parallel-apply-notify",
+            1 + usize::from(self.keep_order),
+        ));
         let e = self.shared.as_ref().unwrap().clone();
         let outer = self.outer_exec.clone();
         let filter = self.outer_filter.clone();
         let rows = self.outer_row_tx.take().unwrap();
-        lock(&self.worker_wg).push(spawn_worker(move || {
+        submit_worker(&workers, move || {
             e.handle_worker_panic(|| e.outer_worker(&outer, &filter, rows))
-        })?);
+        })?;
         let (ordered_tx, ordered_rx) = bounded(self.workers.len() * 2);
         for worker in &self.workers {
             let e = self.shared.as_ref().unwrap().clone();
             let worker = worker.clone();
             let ordered = self.keep_order.then(|| ordered_tx.clone());
-            lock(&self.worker_wg).push(spawn_worker(move || {
+            submit_worker(&workers, move || {
                 e.handle_worker_panic(|| match ordered {
                     Some(ordered) => e.inner_worker_ordered(&mut lock(&worker), ordered),
                     None => e.inner_worker(&mut lock(&worker)),
                 })
-            })?);
+            })?;
         }
         if self.keep_order {
             let e = self.shared.as_ref().unwrap().clone();
-            self.notify_wg.push(spawn_worker(move || {
+            submit_worker(notifications, move || {
                 e.handle_worker_panic(|| e.reorder_worker(ordered_rx))
-            })?);
+            })?;
         }
         let e = self.shared.as_ref().unwrap().clone();
-        let handles = self.worker_wg.clone();
         let ordered = self.keep_order;
-        self.notify_wg.push(spawn_worker(move || {
+        submit_worker(notifications, move || {
             e.handle_worker_panic(|| {
-                e.notify_worker(&handles, ordered);
+                workers.wait();
+                if !ordered {
+                    e.put_result(Ok(None));
+                }
+                // Ordered mode completes when its last sender goes away.
                 drop(ordered_tx);
                 Ok(())
             })
-        })?);
+        })?;
         Ok(())
     }
     /// Go `ParallelNestedLoopApplyExec.Close`: cancel before joining, and
@@ -654,23 +668,15 @@ impl ParallelNestedLoopApplyExec {
         self.exit.take();
         self.outer_row_tx.take();
         self.memory.cancel_coprocessor_workers();
-        for handle in self.notify_wg.drain(..) {
-            let _ = handle.join();
-        }
-        for handle in lock(&self.worker_wg).drain(..) {
-            let _ = handle.join();
-        }
+        drop(self.notification_lanes.take());
+        drop(self.worker_lanes.take());
         self.started = false;
     }
 }
 /// Go `ParallelNestedLoopApplyExec.Next`: launch workers with the parent's RU context.
-fn spawn_worker(work: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>, ExecError> {
-    std::thread::Builder::new()
-        .name("parallel-apply".to_owned())
-        .spawn(tidb_executor_internal_exec::ruv2::inherit_goroutine(work))
-        .map_err(|error| {
-            ExecError::internal(format!("cannot start parallel Apply worker: {error}"))
-        })
+fn submit_worker(pool: &LanePool, work: impl FnOnce() + Send + 'static) -> Result<(), ExecError> {
+    pool.submit(tidb_executor_internal_exec::ruv2::inherit_goroutine(work))
+        .map_err(|()| ExecError::internal("cannot start parallel Apply worker: lane pool closed"))
 }
 impl Executor for ParallelNestedLoopApplyExec {
     /// Go `ParallelNestedLoopApplyExec.Open`.
