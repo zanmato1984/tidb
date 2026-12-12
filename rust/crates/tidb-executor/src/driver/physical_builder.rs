@@ -98,6 +98,9 @@ mod tiforth_reopened_route_tests;
 #[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_hashjoin_child_spill_tests.rs"]
 mod tiforth_hashjoin_child_spill_tests;
+#[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_shuffle_stream_agg_tests.rs"]
+mod tiforth_shuffle_stream_agg_tests;
 #[cfg(feature = "tiforth")]
 use tiforth_route_edge::{Route, RoutePolicy};
 use tiforth_route_edge::{Open, Pull, Role, RouteEdge, RouteSet, child_edge};
@@ -378,8 +381,8 @@ impl BuildState {
     }
 
     /// The TiForth routes a node built on `edge` may take: those the
-    /// statement's policy allows and `edge` admits. None below a Shuffle
-    /// (see [`RouteEdge::in_shuffle`]).
+    /// statement's policy allows and `edge` admits. Below a Shuffle, only
+    /// StreamAgg at a worker's root (see [`RouteEdge::shuffle_worker`]).
     fn routes_at(&self, edge: &RouteEdge) -> RouteSet {
         #[cfg(feature = "tiforth")]
         return self.route_policy.routes_at(edge);
@@ -6243,10 +6246,11 @@ fn build_shuffle(
     edge: RouteEdge,
 ) -> Result<Box<dyn Executor>, DriverError> {
     // The sources and workers run on the Shuffle's own threads, one copy
-    // per worker, and no TiForth run has been shown free of deadlock there:
-    // their edges are `in_shuffle`, so no route is taken below. The
-    // partition window route takes a whole Shuffle instead
-    // (`build_shuffle_or_route`, #refine:#49 B2).
+    // per worker. Their edges are `in_shuffle`: no route is taken below,
+    // apart from the StreamAgg route at a worker's root, one binding per
+    // copy (`RouteEdge::shuffle_worker`, #34). The partition window route
+    // takes a whole Shuffle instead (`build_shuffle_or_route`, #refine:#49
+    // B2).
     let here = state.routes_at(&edge);
     use crate::shuffle::{
         FinishFlag, InboxHandle, PartitionHashSplitter, PartitionRangeSplitter, PartitionSplitter,
