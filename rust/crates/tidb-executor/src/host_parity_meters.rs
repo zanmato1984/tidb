@@ -1894,11 +1894,13 @@ fn shuffle_window_memory_by_rows_and_buckets() {
     }
 }
 
-// Shapes the route does not take stay inside the native Shuffle, with no
-// route below it, and return the native rows: a window the binding refuses
-// (RANK), a Shuffle with no outer Sort (its rows in no order: compared as a
-// multiset), temporary storage on, and a StreamAgg Shuffle below an outer
-// Sort. Native: temporary storage on, or for the StreamAgg its serial plan.
+// Shapes the window route does not take stay inside the native Shuffle,
+// with no route below it, and return the native rows: a window the binding
+// refuses (RANK), a Shuffle with no outer Sort (its rows in no order:
+// compared as a multiset) and temporary storage on. A StreamAgg Shuffle
+// below an outer Sort is declined by the window route too; only its
+// workers' root StreamAggs take their own route (#tiforth-general:#34 item
+// 2). Native: temporary storage on, or for the StreamAgg its serial plan.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the window and stream agg route switches set"]
@@ -1932,8 +1934,10 @@ fn shuffle_window_declines_stay_native() {
         assert_eq!(rows, expected, "{name}");
     }
     // A StreamAgg Shuffle below an outer Sort: the window route's outer Sort
-    // check sees a Shuffle, the route declines, and no StreamAgg route is
-    // taken below it (`no_route_below_a_shuffle`).
+    // check sees a Shuffle and declines. Each worker's root StreamAgg takes
+    // its own route (#tiforth-general:#34 item 2; below the worker roots no
+    // route, `no_route_below_a_shuffle`), and the rows equal the serial
+    // native plan's.
     let mut fixture = Fixture::new();
     let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
     fixture.setup(&json!({"id":"meters/shuffle-stream-agg-ordered","setup":[
@@ -1942,8 +1946,8 @@ fn shuffle_window_declines_stay_native() {
     let declined = shuffle_run(&fixture, sql, (1, 4), None, false);
     assert_eq!(declined.concurrency, 4);
     assert_eq!(declined.opened("open ", "::ShuffleExec"), 1, "{:#?}", declined.events);
-    assert_eq!(declined.opened("open ", "::StreamAggExec"), 4, "{:#?}", declined.events);
-    assert_eq!(declined.opened("open ", "::SqlCountExec"), 0, "a TiForth route below the Shuffle");
+    assert_eq!(declined.opened("open ", "::StreamAggExec"), 0, "{:#?}", declined.events);
+    assert_eq!(declined.opened("open ", "::SqlCountExec"), 4, "one route per worker: {:#?}", declined.events);
     let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "spill":true}));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
@@ -3157,9 +3161,12 @@ fn route_limit_reads_at_native_concurrency() {
 
 // #refine:#49 B2 PR1: no TiForth route below a Shuffle. With
 // `tidb_streamagg_concurrency` above 1 a StreamAgg over a Sort becomes a
-// Shuffle whose workers each build their own StreamAgg; the StreamAgg route
-// took every one of them (one TiForth run per worker thread). At
-// concurrency 1 the same statement still takes the route.
+// Shuffle whose workers each build their own StreamAgg. Since
+// #tiforth-general:#34 item 2 the StreamAgg at each worker's root takes its
+// own route (`tiforth_shuffle_stream_agg_tests`); every node below the
+// worker roots (the Sort, the receiver, the data source) still takes none,
+// so the only route opens are the worker roots' StreamAgg routes. At
+// concurrency 1 the same statement takes the route without a Shuffle.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the stream agg route switch set"]
@@ -3190,8 +3197,17 @@ fn no_route_below_a_shuffle() {
             assert_eq!(opened("::SqlCountExec"), 1, "{events:#?}");
         } else {
             assert_eq!(opened("::ShuffleExec"), 1, "{events:#?}");
-            assert_eq!(opened("::StreamAggExec"), concurrency, "{events:#?}");
-            assert_eq!(opened("::SqlCountExec"), 0, "a TiForth route below the Shuffle");
+            // The worker roots: one route each, no native StreamAgg.
+            assert_eq!(opened("::StreamAggExec"), 0, "{events:#?}");
+            assert_eq!(opened("::SqlCountExec"), concurrency, "{events:#?}");
+            // Below them: no other route.
+            let routes = events.iter().filter(|event| {
+                (event.starts_with("open_plan ")
+                    && event.contains("::tiforth_")
+                    && !event.ends_with("::SqlCountExec"))
+                    || event.starts_with("TiForth SQL Push group")
+            });
+            assert_eq!(routes.count(), 0, "a TiForth route below the worker roots: {events:#?}");
         }
         let mut rows = rows.iter().map(|row| format!("{row:?}")).collect::<Vec<_>>();
         rows.sort();

@@ -167,8 +167,18 @@ pub(super) struct RouteEdge {
     /// child through the statement's switch, whatever the parent is.
     pub(super) statement_wide: RouteSet,
     /// The child is built below a Shuffle, which runs one copy per worker on
-    /// its own threads. No route is taken there.
+    /// its own threads. No route is taken there, apart from
+    /// [`RouteEdge::shuffle_worker`].
     pub(super) in_shuffle: bool,
+    /// The child is a Shuffle worker's root, built once per worker on the
+    /// edge from a Shuffle that is not itself below one and is opened once
+    /// (not inside a reopened subtree such as an Apply's inner). Only the StreamAgg
+    /// route is taken there (#34): each copy binds its own aggregate,
+    /// reader and scope, and reads on demand, never at the open the Shuffle
+    /// runs before its sources start. A data source (built once, pulled by
+    /// the Shuffle's splitter thread) and everything below a worker's root
+    /// take none.
+    pub(super) shuffle_worker: bool,
     /// An ancestor pulls this subtree from the shared CPU pool. PR-B
     /// leaves the existing grants in place and adds none below that edge.
     pub(super) under_pool: bool,
@@ -184,6 +194,7 @@ impl RouteEdge {
             grants: RouteSet::EDGE_GRANTED,
             statement_wide: RouteSet::STATEMENT_WIDE,
             in_shuffle: false,
+            shuffle_worker: false,
             under_pool: false,
             open: Open::Once,
             pull: Pull::Caller,
@@ -197,6 +208,7 @@ impl RouteEdge {
             grants: RouteSet::EMPTY,
             statement_wide: RouteSet::EMPTY,
             in_shuffle: false,
+            shuffle_worker: false,
             under_pool: false,
             open,
             pull,
@@ -205,9 +217,12 @@ impl RouteEdge {
 
     /// The routes this edge admits (`edge.admits(route)` is
     /// `admitted().contains(route)`): its grants and the statement-wide
-    /// routes, none below a Shuffle.
+    /// routes. Below a Shuffle, only a worker root's statement-wide
+    /// StreamAgg.
     pub(super) const fn admitted(&self) -> RouteSet {
-        if self.in_shuffle {
+        if self.shuffle_worker {
+            self.statement_wide.intersection(RouteSet::of(&[Route::StreamAgg]))
+        } else if self.in_shuffle {
             RouteSet::EMPTY
         } else {
             self.grants.union(self.statement_wide)
@@ -306,7 +321,8 @@ pub(super) enum Role {
 /// exception is a detached sub-build ([`RouteEdge::detached`]). Parallel
 /// Apply carries StreamAgg into its workers, where it can reopen.
 /// A Shuffle's sources and workers are `in_shuffle`, and so is
-/// everything below them.
+/// everything below them; a worker's root edge is also `shuffle_worker` and
+/// admits the statement-wide StreamAgg alone.
 pub(super) fn child_edge(
     parent: &PhysicalPlan,
     child: &PhysicalPlan,
@@ -364,6 +380,10 @@ pub(super) fn child_edge(
     let (local_open, pull) = drive(parent, role);
     let open = if incoming.open == Open::Reopened { Open::Reopened } else { local_open };
     let in_shuffle = incoming.in_shuffle || matches!(role, Role::ShuffleSource | Role::ShuffleWorker);
+    // A Shuffle inside a reopened subtree (an Apply's inner) keeps its
+    // workers native: item 2 opens the worker root of a Shuffle built and
+    // opened once.
+    let shuffle_worker = !incoming.in_shuffle && role == Role::ShuffleWorker && open == Open::Once;
     let under_pool = incoming.under_pool || pull == Pull::Pool;
     let eligible = matches!(
         (parent, role),
@@ -400,6 +420,7 @@ pub(super) fn child_edge(
         grants,
         statement_wide: incoming.statement_wide,
         in_shuffle,
+        shuffle_worker,
         under_pool,
         open,
         pull,
