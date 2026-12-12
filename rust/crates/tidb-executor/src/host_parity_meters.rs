@@ -3329,25 +3329,33 @@ fn route_runtime_stats_match_native() {
     }
 }
 
-/// The `loops` of a plan's Projection and Selection (execution info). The
-/// TableReader below a routed Selection has one loop fewer than the native
-/// one on every Selection route: the native SelectionExec asks its child
-/// again in the Next after the one that saw its end; the route reads it to
-/// its end once.
+/// The plan ids of a plan's operators: the number after the last `_` of
+/// an id (`Projection_4`, `└─Selection_7`, or the encoded plan's `3_4`).
 #[cfg(feature = "tiforth")]
-fn plan_loops(operators: &[Value]) -> Vec<(String, Option<String>)> {
-    operators
+fn plan_id(op: &Value) -> &str {
+    let id = op["id"].as_str().unwrap();
+    id.rsplit_once('_').map_or(id, |(_, id)| id)
+}
+
+/// The `loops` of the operators with plan ids `ids` (execution info), each
+/// present and with loops. The TableReader below a routed Selection has
+/// one loop fewer than the native one on every Selection route: the native
+/// SelectionExec asks its child again in the Next after the one that saw
+/// its end; the route reads it to its end once.
+#[cfg(feature = "tiforth")]
+fn plan_loops(at: &str, operators: &[Value], ids: &[String]) -> Vec<(String, String)> {
+    let loops: Vec<(String, String)> = operators
         .iter()
-        .filter(|op| {
-            let id = op["id"].as_str().unwrap();
-            id.contains("Projection_") || id.contains("Selection_")
-        })
+        .filter(|op| ids.iter().any(|id| id == plan_id(op)))
         .map(|op| {
             let info = op["info"].as_str().unwrap();
-            let loops = info.split(", ").find_map(|part| part.strip_prefix("loops:")).map(str::to_owned);
-            (op["id"].as_str().unwrap().to_owned(), loops)
+            let loops = info.split(", ").find_map(|part| part.strip_prefix("loops:"));
+            let loops = loops.unwrap_or_else(|| panic!("{at}: no loops in {op}"));
+            (plan_id(op).to_owned(), loops.to_owned())
         })
-        .collect()
+        .collect();
+    assert_eq!(loops.len(), ids.len(), "{at}: operators {ids:?} in {operators:#?}");
+    loops
 }
 
 /// A fused Selection and Projection on the pull route fills its parent's
@@ -3403,9 +3411,22 @@ fn fused_filter_projection_fills_chunks_as_native() {
         "EXPLAIN ANALYZE: not the fused pull route: {routed_events:#?}"
     );
     assert_route_stats("fused sparse EXPLAIN ANALYZE", &native, &routed);
-    assert_eq!(plan_loops(&routed), plan_loops(&native), "EXPLAIN ANALYZE loops");
+    // The Projection's and the Selection's plan ids.
+    let ids: Vec<String> = native
+        .iter()
+        .filter(|op| {
+            let id = op["id"].as_str().unwrap();
+            id.contains("Projection_") || id.contains("Selection_")
+        })
+        .map(|op| plan_id(op).to_owned())
+        .collect();
+    assert_eq!(ids.len(), 2, "{native:#?}");
+    let loops = |at: &str, native: &[Value], routed: &[Value]| {
+        assert_eq!(plan_loops(at, routed, &ids), plan_loops(at, native, &ids), "{at} loops");
+    };
+    loops("EXPLAIN ANALYZE", &native, &routed);
     let (native_binary, native_plan, _) = slow_log_plans(&fixture, sql, true, None);
     let (binary, plan, _) = slow_log_plans(&fixture, sql, false, None);
-    assert_eq!(plan_loops(&binary), plan_loops(&native_binary), "slow-log Binary_plan loops");
-    assert_eq!(plan_loops(&plan), plan_loops(&native_plan), "slow-log Plan loops");
+    loops("slow-log Binary_plan", &native_binary, &binary);
+    loops("slow-log Plan", &native_plan, &plan);
 }
