@@ -26,7 +26,7 @@ mod tiforth_window_values;
 #[path = "tiforth_sql_functions.rs"]
 mod tiforth_sql_functions;
 use arrow_schema::ArrowError;
-use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
+use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
 use broken_pipeline::traits::arrow::{ArrowTypes, Batch};
 use tiforth_sql_push::host_run::{self, NativeInput, NativeRead, StatementRun};
 use tidb_executor_internal_exec::ruv2;
@@ -1960,6 +1960,50 @@ fn fused_row_ordered(predicate: &[BoundExpression], outputs: &[(String, BoundExp
 struct NativeBatchSelection {
     pipe: selection_pipe::SelectionPipe,
     at_input_end: Arc<AtomicBool>,
+    // A fused Projection above it: the single task's extra read stops here.
+    hold: Option<Arc<PrimeHold>>,
+}
+
+/// The extra read a full parent makes at the end of a child chunk, for a
+/// fused FilterProjection with one task (#17). The native SelectionExec
+/// reads its child's next chunk and evaluates its filter there; the
+/// ProjectionExec above it evaluates the survivors in its next Next. While
+/// the writer primes that read, the Selection holds its output and parks,
+/// so the run stops before the Projection; the next Next resumes it first.
+#[derive(Default)]
+struct PrimeHold(Mutex<HoldState>);
+
+#[derive(Default)]
+struct HoldState {
+    priming: bool,
+    held: Option<OpOutput<Batch>>,
+    resumer: Option<SharedResumer>,
+}
+
+impl PrimeHold {
+    fn priming(&self, priming: bool) {
+        self.0.lock().unwrap().priming = priming;
+    }
+
+    /// The Selection holds the primed read's output.
+    fn parked(&self) -> bool {
+        self.0.lock().unwrap().resumer.is_some()
+    }
+
+    /// Resume a parked Selection: BP re-enters it and its output goes on.
+    fn release(&self) {
+        let resumer = self.0.lock().unwrap().resumer.take();
+        if let Some(resumer) = resumer {
+            resumer.resume();
+        }
+    }
+
+    /// The run is closing: drop the held page and resume nothing.
+    fn clear(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.held = None;
+        state.resumer = None;
+    }
 }
 
 impl PipeOperator<ArrowTypes> for NativeBatchSelection {
@@ -1973,11 +2017,25 @@ impl PipeOperator<ArrowTypes> for NativeBatchSelection {
         task: ThreadId,
         input: Option<Batch>,
     ) -> Result<OpOutput<Batch>, ArrowError> {
+        if let Some(held) = self.hold.as_ref().and_then(|hold| hold.0.lock().unwrap().held.take()) {
+            // Resumed by the next Next: BP re-enters a parked pipe with no input.
+            debug_assert!(input.is_none());
+            return Ok(held);
+        }
         let output = self.pipe.pipe(ctx, task, input)?;
         // A run ending before a rejected row still leaves a physical row
         // for SelectionExec's full-parent check.
         self.at_input_end
             .store(matches!(output, OpOutput::PipeEven(_)), Ordering::Relaxed);
+        if let Some(hold) = &self.hold {
+            let mut state = hold.0.lock().unwrap();
+            if state.priming && matches!(output, OpOutput::PipeEven(_) | OpOutput::SourcePipeHasMore(_)) {
+                let resumer = ctx.make_resumer()?;
+                state.held = Some(output);
+                state.resumer = Some(resumer.clone());
+                return Ok(OpOutput::Blocked(resumer));
+            }
+        }
         Ok(output)
     }
 }
@@ -1993,6 +2051,8 @@ struct Run {
     pages: usize,
     reported_eof: bool,
     native_batch_end: Option<Arc<AtomicBool>>,
+    // A fused Projection's Selection, where that end's read stops.
+    prime_hold: Option<Arc<PrimeHold>>,
     // The writer fills its chunk across pages (a batched native Selection).
     fill: bool,
     row_selection: bool,
@@ -2008,6 +2068,9 @@ struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
+        if let Some(hold) = &self.prime_hold {
+            hold.clear();
+        }
         // No step of the run, and so no read, runs after the producer joins.
         drop(self.run.take());
         lock_read(&self.reader).input = None;
@@ -2602,6 +2665,10 @@ impl Executor for SqlFragment {
         // child chunk. Several tasks read ahead of the writer, as the native
         // ProjectionExec's fetcher does.
         let native_batch_end = (fill && self.tasks == 1).then(|| Arc::new(AtomicBool::new(false)));
+        // Under a fused Projection that read stops after the Selection.
+        let prime_hold = (native_batch_end.is_some()
+            && matches!(&self.binding.operator, BoundOperator::Projection { selection: Some(_), .. }))
+        .then(|| Arc::new(PrimeHold::default()));
         let projection_output = Arc::new(ProjectionOutputMemory::with_floor(page_floor));
         let tasks = self.tasks;
         // Several tasks: the writer's Next their work counts toward.
@@ -2617,6 +2684,7 @@ impl Executor for SqlFragment {
                 return Ok(Arc::new(NativeBatchSelection {
                     pipe: pipe.with_predicate_major_batch(),
                     at_input_end: at_input_end.clone(),
+                    hold: prime_hold.clone(),
                 }));
             }
             if !row_ordered {
@@ -2846,6 +2914,7 @@ impl Executor for SqlFragment {
             pages: 0,
             reported_eof: false,
             native_batch_end,
+            prime_hold,
             fill,
             row_selection,
             charge,
@@ -2931,6 +3000,11 @@ impl Executor for SqlFragment {
             // The first Next: the tasks start reading, with its read limit.
             run.input.unlimit_reads();
         }
+        if let Some(hold) = &run.prime_hold {
+            // The last Next's read stopped after the Selection: its output
+            // goes on to the Projection in this Next, as native's does.
+            hold.release();
+        }
         let statement_run = run.run.as_mut().expect("an open run");
         let mut remaining = limit;
         while let Some((page, rows)) = statement_run.take(remaining.get())? {
@@ -2966,6 +3040,9 @@ impl Executor for SqlFragment {
                 req,
                 &self.output_check,
             )?;
+            // The rows are in the parent's chunk: release the page before
+            // reading on, as native holds no other copy of them.
+            drop(page);
             if !run.fill {
                 break;
             }
@@ -2977,8 +3054,15 @@ impl Executor for SqlFragment {
                 // waits for the next Next.
                 if run.native_batch_end.as_ref().is_some_and(|end| end.load(Ordering::Relaxed)) {
                     run.input.limit_reads(1);
-                    let input = &run.input;
-                    let primed = statement_run.prime(&|| input.reads_held());
+                    let (input, hold) = (&run.input, run.prime_hold.as_deref());
+                    if let Some(hold) = hold {
+                        hold.priming(true);
+                    }
+                    let primed =
+                        statement_run.prime(&|| input.reads_held() || hold.is_some_and(PrimeHold::parked));
+                    if let Some(hold) = hold {
+                        hold.priming(false);
+                    }
                     run.input.unlimit_reads();
                     primed?;
                 }

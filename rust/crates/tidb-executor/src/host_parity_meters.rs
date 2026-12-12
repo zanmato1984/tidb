@@ -490,6 +490,140 @@ fn insert(table: &str, rows: impl Iterator<Item = String>) -> String {
     )
 }
 
+/// The meter tables of [`selection_handoffs`]: `meter` (`meter/filter_64`)
+/// and `meter_prefix` (`meter/prefix_64`).
+#[cfg(feature = "tiforth")]
+fn meter_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    let columns = "(a BIGINT, b BIGINT, v BIGINT, w BIGINT)";
+    let nullable_rows = (0..32).map(|i| {
+        let v = if i % 3 == 1 { "NULL" } else { "6" };
+        let w = if i % 3 == 2 { "NULL" } else { "7" };
+        format!("(1,2,{v},{w})")
+    });
+    fixture.setup(&json!({"id":"meters","setup":[format!("CREATE TABLE meter {columns}"),
+        insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned())), insert("meter", nullable_rows)]}));
+    let first = (0..32).map(|_| "(1,2,5,8)".to_owned());
+    let second = (0..32).map(|i| {
+        let v = if i % 3 == 0 { "NULL" } else { "5" };
+        let w = if i % 3 == 1 { "NULL" } else { "8" };
+        format!("(1,2,{v},{w})")
+    });
+    fixture.setup(&json!({"id":"meters/prefix","setup":[format!("CREATE TABLE meter_prefix {columns}"),
+        insert("meter_prefix", first.chain(second))]}));
+    fixture
+}
+
+/// The single task's extra read at the end of a full child chunk stops
+/// after the fused Selection (#17): the native SelectionExec reads its
+/// child's next chunk and evaluates its filter there, and the ProjectionExec
+/// above it evaluates those rows in its next Next. The written page is
+/// released before that read. So `meter/prefix_64`'s first Next returns its
+/// 32 rows with one Projection, and its second Next runs the second; every
+/// quota the native default path completes, the route completes. A KILL
+/// while the Selection holds the read's output ends the statement and
+/// releases everything. Run with `TIFORTH_EXPERIMENT_SQL_PROJECTION=on
+/// TIFORTH_EXPERIMENT_SQL_SELECTION=on TIFORTH_EXPERIMENT_SQL_PUSH=off`.
+#[cfg(feature = "tiforth")]
+#[test]
+#[ignore = "run with the pull route switches set"]
+fn fused_prime_stops_after_the_selection() {
+    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_PROJECTION").as_deref(), Ok("on"));
+    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_SELECTION").as_deref(), Ok("on"));
+    assert_ne!(env::var("TIFORTH_EXPERIMENT_SQL_PUSH").as_deref(), Ok("on"));
+    let fixture = meter_fixture();
+    let prefix = super::bounded::go_case("meter/prefix_64")["sql"].as_str().unwrap().to_owned();
+    let filter = super::bounded::go_case("meter/filter_64")["sql"].as_str().unwrap().to_owned();
+
+    // The first Next: 32 rows, two reads (the second is the extra read),
+    // and the Projection once; the second Next runs it again.
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    let memory = ctx.statement_memory();
+    let tidb_ast::Stmt::Query(query) = ctx.parse(&prefix).unwrap() else {
+        panic!("not a SELECT")
+    };
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut chunk = rs.new_chunk();
+    let projections = |marks: &[(usize, String)]| marks.iter().filter(|(_, m)| m.contains(" pipe=projection ")).count();
+    macro_rules! next {
+        () => {{
+            tidb_tiforth_statement::host_parity_record_grants(&memory);
+            super::mark_grants_of(&memory);
+            rs.next(&mut chunk).unwrap();
+            let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
+            super::take_grant_marks()
+        }};
+    }
+    let first = next!();
+    assert_eq!(chunk.num_rows(), 32);
+    assert_eq!(projections(&first), 1, "the extra read ran the Projection: {first:?}");
+    let events = EVENTS.with_borrow(|events| events.clone().unwrap());
+    assert!(
+        events.iter().any(|e| e.starts_with("TiForth SQL FilterProjection output ") && e.contains(" page=1 rows=32 reads=2 ")),
+        "{events:#?}"
+    );
+    let second = next!();
+    assert!(chunk.num_rows() > 0);
+    assert!(projections(&second) >= 1, "the held page reached the Projection: {second:?}");
+    let _ = rs.finish();
+    drop(rs);
+    EVENTS.with_borrow_mut(|events| events.take());
+    memory.finish_statement();
+    assert_eq!(memory.bytes_consumed(), 0);
+
+    // KILL while the Selection holds the extra read's output, then close.
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    let memory = ctx.statement_memory();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut chunk = rs.new_chunk();
+    rs.next(&mut chunk).unwrap();
+    assert_eq!(chunk.num_rows(), 32);
+    memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+    assert_eq!(rs.next(&mut chunk).unwrap_err().to_mysql_error().code, 1317);
+    let _ = rs.finish();
+    drop(rs);
+    memory.sql_killer().reset();
+    memory.finish_statement();
+    assert_eq!(memory.bytes_consumed(), 0, "a KILL while parked left memory charged");
+
+    // Close while parked, without another Next.
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    let memory = ctx.statement_memory();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut chunk = rs.new_chunk();
+    rs.next(&mut chunk).unwrap();
+    let _ = rs.finish();
+    drop(rs);
+    memory.finish_statement();
+    assert_eq!(memory.bytes_consumed(), 0, "a close while parked left memory charged");
+
+    // Every quota from 4 KiB to 32 KiB in 32 B steps: the route completes
+    // wherever the native default path does.
+    let mut thresholds = json!({});
+    for (name, sql) in [("meter/prefix_64", &prefix), ("meter/filter_64", &filter)] {
+        let (mut route_first, mut native_first) = (None, None);
+        let mut failed = vec![];
+        for quota in (4096..=32768).step_by(32) {
+            let route = Attempt::run(&fixture, sql, quota);
+            let native = Attempt::run_on(&fixture, sql, quota, true);
+            if route.error.is_none() {
+                route_first.get_or_insert(quota);
+            }
+            if native.error.is_none() {
+                native_first.get_or_insert(quota);
+                if route.error.is_some() {
+                    failed.push((quota, route.rows.len(), route.refusal));
+                }
+            }
+        }
+        thresholds[name] = json!({"route":route_first, "native":native_first});
+        assert!(failed.is_empty(), "{name}: the route failed where native completed: {failed:?}");
+        assert!(route_first <= native_first, "{name}: {thresholds}");
+    }
+    println!("fused prime thresholds: {thresholds}");
+}
+
 #[test]
 #[ignore = "run host-tests/tidb/run.sh to isolate executor route switches"]
 fn selection_handoffs() {
