@@ -1,0 +1,554 @@
+//! Which TiForth routes a node of the executor tree may take (#35).
+//!
+//! Two inputs decide it:
+//! - A [`RoutePolicy`], computed once per statement: the statement kind, its
+//!   lock, prepared execution and the `TIFORTH_EXPERIMENT_SQL_*` switches. It
+//!   is read-only while the tree is built.
+//! - A [`RouteEdge`], which each parent hands to each child it builds
+//!   ([`child_edge`]). It carries the routes the child may take on that edge.
+//!
+//! A node may take `route` when `policy.allows(route) && edge.admits(route)`,
+//! and the route's own binder accepts it.
+//!
+//! The edge also records how the parent drives the child ([`Open`],
+//! [`Pull`]). These are descriptive facts for later work and decide nothing
+//! here.
+
+use tidb_expr::expression::Expression;
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
+
+/// A TiForth route a node may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    /// The COUNT/aggregate route (`TIFORTH_EXPERIMENT_SQL_COUNT`) in its mode.
+    Count,
+    Projection,
+    Selection,
+    Push,
+    HashJoin,
+    Window,
+    StreamAgg,
+}
+
+impl Route {
+    const ALL: [Route; 7] = [
+        Route::Count,
+        Route::Projection,
+        Route::Selection,
+        Route::Push,
+        Route::HashJoin,
+        Route::Window,
+        Route::StreamAgg,
+    ];
+
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// The one-letter code [`RouteSet`]'s `Debug` prints.
+    const fn code(self) -> char {
+        match self {
+            Route::Count => 'C',
+            Route::Projection => 'P',
+            Route::Selection => 'S',
+            Route::Push => 'U',
+            Route::HashJoin => 'J',
+            Route::Window => 'W',
+            Route::StreamAgg => 'A',
+        }
+    }
+}
+
+/// A set of [`Route`]s.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RouteSet(u8);
+
+impl RouteSet {
+    pub(super) const EMPTY: RouteSet = RouteSet(0);
+    /// The routes a parent grants a child edge by edge (see [`child_edge`]).
+    pub(super) const EDGE_GRANTED: RouteSet = RouteSet::of(&[
+        Route::Count,
+        Route::Projection,
+        Route::Selection,
+        Route::Push,
+        Route::HashJoin,
+    ]);
+    /// The routes that reach every node of the statement's tree that is not
+    /// below a Shuffle. They do not depend on what the parent decides.
+    pub(super) const STATEMENT_WIDE: RouteSet = RouteSet::of(&[Route::Window, Route::StreamAgg]);
+
+    pub(super) const fn of(routes: &[Route]) -> RouteSet {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < routes.len() {
+            bits |= routes[i].bit();
+            i += 1;
+        }
+        RouteSet(bits)
+    }
+
+    pub(super) const fn contains(self, route: Route) -> bool {
+        self.0 & route.bit() != 0
+    }
+
+    /// `self` with `route` added when `on`.
+    #[must_use]
+    pub(super) const fn with_if(self, route: Route, on: bool) -> RouteSet {
+        if on { RouteSet(self.0 | route.bit()) } else { self }
+    }
+
+    #[must_use]
+    pub(super) const fn without(self, route: Route) -> RouteSet {
+        RouteSet(self.0 & !route.bit())
+    }
+
+    #[must_use]
+    pub(super) const fn union(self, other: RouteSet) -> RouteSet {
+        RouteSet(self.0 | other.0)
+    }
+
+    #[must_use]
+    pub(super) const fn intersection(self, other: RouteSet) -> RouteSet {
+        RouteSet(self.0 & other.0)
+    }
+}
+
+impl std::fmt::Debug for RouteSet {
+    /// `CPSUJWA`, one letter per route, `.` for a route not in the set.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for route in Route::ALL {
+            let code = if self.contains(route) { route.code() } else { '.' };
+            std::fmt::Write::write_char(f, code)?;
+        }
+        Ok(())
+    }
+}
+
+/// How often the parent opens the child across one execution of the parent.
+/// An edge below a [`Open::Reopened`] edge is [`Open::Reopened`] too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Open {
+    Once,
+    /// Closed and opened again, or rebuilt, while the parent runs. Examples
+    /// are an Apply's inner side (once per outer row) and a recursive CTE's
+    /// recursive part (once per iteration).
+    Reopened,
+}
+
+/// The thread that calls the child's `next`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pull {
+    /// The thread that runs the parent's own `next`.
+    Caller,
+    /// A thread of the parent's own (`std::thread`), for example a Union
+    /// puller, a HashAgg fetcher, a Shuffle worker or an index-join outer
+    /// worker.
+    Thread,
+    /// A lane: TiForth's IO lane, or the V2 HashJoin's build lane.
+    Lane,
+    /// The shared CPU pool. Example: the V2 HashJoin's probe after the
+    /// first chunk.
+    Pool,
+}
+
+/// The edge from a parent to a child it builds: the routes the child may
+/// take there, and descriptive facts about how the parent drives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RouteEdge {
+    /// Edge-granted routes ([`RouteSet::EDGE_GRANTED`]) the parent grants
+    /// this child, decided by [`child_edge`].
+    pub(super) grants: RouteSet,
+    /// Statement-wide routes ([`RouteSet::STATEMENT_WIDE`]) that reach the
+    /// child through the statement's switch, whatever the parent is.
+    pub(super) statement_wide: RouteSet,
+    /// The child is built below a Shuffle, which runs one copy per worker on
+    /// its own threads. No route is taken there.
+    pub(super) in_shuffle: bool,
+    pub(super) open: Open,
+    pub(super) pull: Pull,
+}
+
+impl RouteEdge {
+    /// The edge into a statement's root: every route, as far as the policy
+    /// allows.
+    pub(super) const fn root() -> RouteEdge {
+        RouteEdge {
+            grants: RouteSet::EDGE_GRANTED,
+            statement_wide: RouteSet::STATEMENT_WIDE,
+            in_shuffle: false,
+            open: Open::Once,
+            pull: Pull::Caller,
+        }
+    }
+
+    /// The edge into a separate sub-build with an empty policy of its own:
+    /// the parallel Apply's per-worker inner tree and an index join's
+    /// per-task inner HashJoin side. No route reaches it.
+    pub(super) const fn detached(open: Open, pull: Pull) -> RouteEdge {
+        RouteEdge {
+            grants: RouteSet::EMPTY,
+            statement_wide: RouteSet::EMPTY,
+            in_shuffle: false,
+            open,
+            pull,
+        }
+    }
+
+    /// The routes this edge admits (`edge.admits(route)` is
+    /// `admitted().contains(route)`): its grants and the statement-wide
+    /// routes, none below a Shuffle.
+    pub(super) const fn admitted(&self) -> RouteSet {
+        if self.in_shuffle {
+            RouteSet::EMPTY
+        } else {
+            self.grants.union(self.statement_wide)
+        }
+    }
+
+    /// This edge after the parent has already offered `route` to the child
+    /// itself, so the child's own build does not offer it again. Example:
+    /// the V2 HashJoin's `select_aggregate` before it builds the child.
+    #[must_use]
+    pub(super) const fn without(mut self, route: Route) -> RouteEdge {
+        self.grants = self.grants.without(route);
+        self
+    }
+}
+
+/// The role a child has in its parent's build. Together with the parent
+/// node, it decides the child's [`RouteEdge`] in [`child_edge`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Role {
+    /// The native child of a unary node: Lock, Projection (native path),
+    /// Selection, Limit, Sort, TopN, StreamAgg, Expand, MaxOneRow,
+    /// NominalSort, Window, UnionScan.
+    Child,
+    /// A HashAgg's native child. `parallel`: the native HashAgg has partial
+    /// workers, so its fetcher thread pulls the child.
+    HashAggChild { parallel: bool },
+    /// The child a Projection builds through `build_projection_child`
+    /// because it is not the Selection the Projection composes with.
+    ProjectionChild,
+    /// The Selection a Projection composes with (directly below it, or below
+    /// a pushed LIMIT). `build_selection` builds it without
+    /// `build_with_state`.
+    ComposedSelection,
+    /// A reader that a TiForth route builds and reads itself. Examples: the
+    /// window partition route's reader, the push route's second reader, and
+    /// the COUNT/aggregate route's reader.
+    RouteReader,
+    /// Child `index` of a native HashJoin. `v2`: the V2 join.
+    HashJoin { index: usize, v2: bool },
+    /// Child `index` of the TiForth HashJoin route's bound join.
+    HashJoinRoute { index: usize },
+    /// Child `index` of a MergeJoin.
+    MergeJoin { index: usize },
+    /// An IndexJoin or IndexHashJoin's outer side.
+    IndexJoinOuter,
+    /// Child `index` of an Apply (its outer or inner side).
+    Apply { index: usize },
+    /// The inner tree a parallel Apply builds per worker.
+    ApplyWorkerInner,
+    /// A child of a UnionAll.
+    UnionChild,
+    /// A CTE's seed part.
+    CteSeed,
+    /// A CTE's recursive part.
+    CteRecursive,
+    /// A Shuffle's data source.
+    ShuffleSource,
+    /// A Shuffle's worker subtree, built once per worker.
+    ShuffleWorker,
+}
+
+/// The edge `parent` hands `child`, the child in `role`. `incoming` is the
+/// edge `parent` was built on. `here` is the set of routes `parent` itself
+/// may take (`policy ∩ incoming.admitted()`).
+///
+/// Edge-granted routes are granted only along these edges. Each is ANDed
+/// with the parent's own `here`:
+///
+/// | parent → child | grants |
+/// |---|---|
+/// | direct-column Projection → Selection | SELECTION |
+/// | direct-column Projection → Projection | SELECTION, PROJECTION, PUSH, HASHJOIN |
+/// | direct-column Projection → HashJoin | HASHJOIN, COUNT |
+/// | Projection → `build_projection_child` child that is a Limit | SELECTION if PROJECTION and SELECTION |
+/// | Projection → composed Selection | SELECTION if PROJECTION and SELECTION |
+/// | Limit → Selection | SELECTION |
+/// | native V2 HashJoin → either child | COUNT (the join offers it through `select_aggregate`) |
+///
+/// Every other edge grants none.
+///
+/// Statement-wide routes reach the child as they reach the parent. The
+/// exception is a detached sub-build ([`RouteEdge::detached`]), which they
+/// do not reach. A Shuffle's sources and workers are `in_shuffle`, and so is
+/// everything below them.
+pub(super) fn child_edge(
+    parent: &PhysicalPlan,
+    child: &PhysicalPlan,
+    role: Role,
+    incoming: RouteEdge,
+    here: RouteSet,
+) -> RouteEdge {
+    if role == Role::ApplyWorkerInner {
+        return RouteEdge::detached(Open::Reopened, Pull::Thread);
+    }
+    let granted = |route: Route| here.contains(route);
+    let mut grants = RouteSet::EMPTY;
+    match (parent, role) {
+        (PhysicalPlan::Projection(projection), Role::Child) => {
+            let direct = projection
+                .exprs
+                .iter()
+                .all(|expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()));
+            let to_selection = matches!(child, PhysicalPlan::Selection(_));
+            let to_projection = matches!(child, PhysicalPlan::Projection(_));
+            let to_join = matches!(child, PhysicalPlan::HashJoin(_));
+            grants = grants
+                .with_if(Route::Selection, granted(Route::Selection) && direct && (to_selection || to_projection))
+                .with_if(Route::Projection, granted(Route::Projection) && direct && to_projection)
+                .with_if(Route::Push, granted(Route::Push) && direct && to_projection)
+                .with_if(Route::HashJoin, granted(Route::HashJoin) && direct && (to_projection || to_join))
+                .with_if(Route::Count, granted(Route::Count) && direct && to_join);
+        }
+        (PhysicalPlan::Projection(_), Role::ProjectionChild) => {
+            let pull = granted(Route::Projection) && granted(Route::Selection);
+            grants = grants.with_if(Route::Selection, pull && matches!(child, PhysicalPlan::Limit(_)));
+        }
+        (PhysicalPlan::Projection(_), Role::ComposedSelection) => {
+            let pull = granted(Route::Projection) && granted(Route::Selection);
+            grants = grants.with_if(Route::Selection, pull);
+        }
+        (PhysicalPlan::Limit(_), Role::Child) => {
+            grants = grants.with_if(
+                Route::Selection,
+                granted(Route::Selection) && matches!(child, PhysicalPlan::Selection(_)),
+            );
+        }
+        (PhysicalPlan::HashJoin(_), Role::HashJoin { v2: true, .. }) => {
+            grants = grants.with_if(Route::Count, granted(Route::Count));
+        }
+        _ => {}
+    }
+    let (open, pull) = drive(parent, role);
+    RouteEdge {
+        grants,
+        statement_wide: incoming.statement_wide,
+        in_shuffle: incoming.in_shuffle || matches!(role, Role::ShuffleSource | Role::ShuffleWorker),
+        open: if incoming.open == Open::Reopened { Open::Reopened } else { open },
+        pull,
+    }
+}
+
+/// How `parent` opens and pulls a child in `role`. This is a best-effort
+/// reading of the executors, from the #35 edge inventory.
+fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
+    match role {
+        Role::Child | Role::ProjectionChild | Role::ComposedSelection | Role::MergeJoin { .. } => {
+            (Open::Once, Pull::Caller)
+        }
+        Role::HashAggChild { parallel } => (Open::Once, if parallel { Pull::Thread } else { Pull::Caller }),
+        Role::RouteReader | Role::HashJoinRoute { .. } => (Open::Once, Pull::Lane),
+        Role::HashJoin { index, v2 } => {
+            let PhysicalPlan::HashJoin(join) = parent else {
+                return (Open::Once, Pull::Caller);
+            };
+            let build = if join.use_outer_to_build {
+                1usize.saturating_sub(join.inner_child_idx)
+            } else {
+                join.inner_child_idx
+            };
+            // V1 builds and probes on the caller. V2 builds on a lane and
+            // probes on the pool, apart from the first chunk.
+            let pull = match (v2, index == build) {
+                (false, _) => Pull::Caller,
+                (true, true) => Pull::Lane,
+                (true, false) => Pull::Pool,
+            };
+            (Open::Once, pull)
+        }
+        Role::IndexJoinOuter | Role::UnionChild | Role::ShuffleSource | Role::ShuffleWorker => {
+            (Open::Once, Pull::Thread)
+        }
+        Role::Apply { index } => {
+            let PhysicalPlan::Apply(apply) = parent else {
+                return (Open::Once, Pull::Caller);
+            };
+            let inner = index == apply.hash_join.inner_child_idx;
+            // A parallel Apply pulls its outer side on an outer worker. Its
+            // inner tree built here is the serial fallback's (the workers
+            // build their own).
+            let pull = if !inner && apply.concurrency > 1 { Pull::Thread } else { Pull::Caller };
+            (if inner { Open::Reopened } else { Open::Once }, pull)
+        }
+        Role::ApplyWorkerInner => (Open::Reopened, Pull::Thread),
+        // The thread of whichever CTE reader first pulls (the inventory
+        // leaves a shared producer's thread open).
+        Role::CteSeed => (Open::Once, Pull::Caller),
+        Role::CteRecursive => (Open::Reopened, Pull::Caller),
+    }
+}
+
+/// The statement's route policy: which routes its build may take at all.
+/// It is computed once and never changed during the build.
+#[cfg(feature = "tiforth")]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RoutePolicy {
+    routes: RouteSet,
+    /// The COUNT route's mode, `Some` exactly when `routes` has COUNT.
+    count_mode: Option<super::tiforth_sql_count::Mode>,
+    /// The partition window route may take a Shuffle (window concurrency
+    /// above 1). Off by default: at TiDB's default concurrency the route is
+    /// slower than the native Shuffle (refine #49 PR5 timing and profile:
+    /// the waiting writer runs bucket work on the consumer thread, and each
+    /// one-row partition is a page). This is an internal and test switch
+    /// only, `TIFORTH_EXPERIMENT_SQL_SHUFFLE_WINDOW=on`; a follow-up task
+    /// turns it on by default or removes the route. It is not a route.
+    shuffle_window: bool,
+}
+
+#[cfg(feature = "tiforth")]
+impl RoutePolicy {
+    /// The policy of `query`, a SELECT or set operation, from the switches
+    /// `switch` reads (the process environment outside tests). A set
+    /// operation statement takes no route.
+    pub(super) fn for_query(
+        query: &tidb_ast::QueryStmt,
+        ctx: &crate::StmtContext,
+        switch: &dyn Fn(&str) -> Option<String>,
+    ) -> RoutePolicy {
+        let on = |name: &str| switch(name).as_deref() == Some("on");
+        let select = matches!(query, tidb_ast::QueryStmt::Select(_));
+        let unlocked = matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_none())
+            && !ctx.is_prepared_execution();
+        let count_mode = select
+            .then(|| super::tiforth_sql_count::mode_from(switch("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref()))
+            .flatten();
+        RoutePolicy {
+            routes: RouteSet::EMPTY
+                .with_if(Route::Count, count_mode.is_some())
+                .with_if(Route::Projection, select && on("TIFORTH_EXPERIMENT_SQL_PROJECTION"))
+                .with_if(Route::Selection, select && on("TIFORTH_EXPERIMENT_SQL_SELECTION"))
+                .with_if(Route::Push, select && on("TIFORTH_EXPERIMENT_SQL_PUSH"))
+                .with_if(Route::HashJoin, unlocked && on("TIFORTH_EXPERIMENT_SQL_HASHJOIN"))
+                .with_if(Route::Window, unlocked && on("TIFORTH_EXPERIMENT_SQL_WINDOW"))
+                .with_if(Route::StreamAgg, select && on("TIFORTH_EXPERIMENT_SQL_STREAM_AGG")),
+            count_mode,
+            shuffle_window: on("TIFORTH_EXPERIMENT_SQL_SHUFFLE_WINDOW"),
+        }
+    }
+
+    /// The policy of an INSERT ... SELECT source: the Projection and
+    /// Selection routes, from the switches alone.
+    pub(super) fn for_dml_source(switch: &dyn Fn(&str) -> Option<String>) -> RoutePolicy {
+        let on = |name: &str| switch(name).as_deref() == Some("on");
+        RoutePolicy {
+            routes: RouteSet::EMPTY
+                .with_if(Route::Projection, on("TIFORTH_EXPERIMENT_SQL_PROJECTION"))
+                .with_if(Route::Selection, on("TIFORTH_EXPERIMENT_SQL_SELECTION")),
+            count_mode: None,
+            shuffle_window: false,
+        }
+    }
+
+    /// The policy of the native host-parity fixture session's control
+    /// statements. It keeps only the Window route and the Shuffle switch.
+    /// The StreamAgg route no longer declines under execution-info
+    /// collection (#17), so a native EXPLAIN ANALYZE control clears it.
+    #[must_use]
+    pub(super) fn native_fixture(self) -> RoutePolicy {
+        RoutePolicy {
+            routes: self.routes.intersection(RouteSet::of(&[Route::Window])),
+            count_mode: None,
+            shuffle_window: self.shuffle_window,
+        }
+    }
+
+    pub(super) const fn allows(&self, route: Route) -> bool {
+        self.routes.contains(route)
+    }
+
+    /// The routes a node built on `edge` may take: `allows && admits`.
+    pub(super) const fn routes_at(&self, edge: &RouteEdge) -> RouteSet {
+        self.routes.intersection(edge.admitted())
+    }
+
+    /// The COUNT route's mode, if a node with `here` may take it.
+    pub(super) fn count_mode_at(&self, here: RouteSet) -> Option<super::tiforth_sql_count::Mode> {
+        self.count_mode.filter(|_| here.contains(Route::Count))
+    }
+
+    #[cfg(test)]
+    pub(super) const fn routes(&self) -> RouteSet {
+        self.routes
+    }
+
+    pub(super) const fn shuffle_window(&self) -> bool {
+        self.shuffle_window
+    }
+}
+
+/// Test recording of each `build_with_state` entry's edge (#35).
+#[cfg(test)]
+pub(super) mod record {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// One `build_with_state` entry.
+    #[derive(Clone, Debug)]
+    pub(in super::super) struct Entry {
+        pub(in super::super) depth: usize,
+        pub(in super::super) plan: String,
+        pub(in super::super) edge: RouteEdge,
+        /// The statement's policy routes.
+        pub(in super::super) policy: RouteSet,
+        /// `policy.allows && edge.admits`.
+        pub(in super::super) allowed: RouteSet,
+    }
+
+    thread_local! {
+        static ENTRIES: RefCell<Option<Vec<Entry>>> = const { RefCell::new(None) };
+        static DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Leaves the entry when dropped.
+    pub(in super::super) struct Entered(bool);
+
+    impl Drop for Entered {
+        fn drop(&mut self) {
+            if self.0 {
+                DEPTH.set(DEPTH.get() - 1);
+            }
+        }
+    }
+
+    /// Records the entry into `plan` on `edge`, if this thread records.
+    pub(in super::super) fn enter(plan: &PhysicalPlan, edge: RouteEdge, policy: RouteSet, allowed: RouteSet) -> Entered {
+        let recording = ENTRIES.with_borrow_mut(|entries| {
+            let Some(entries) = entries else {
+                return false;
+            };
+            entries.push(Entry {
+                depth: DEPTH.get(),
+                plan: format!("{}_{}", plan.base().base.tp(), plan.id()),
+                edge,
+                policy,
+                allowed,
+            });
+            true
+        });
+        if recording {
+            DEPTH.set(DEPTH.get() + 1);
+        }
+        Entered(recording)
+    }
+
+    /// The entries `run` records on this thread.
+    pub(in super::super) fn entries<T>(run: impl FnOnce() -> T) -> (T, Vec<Entry>) {
+        ENTRIES.set(Some(Vec::new()));
+        DEPTH.set(0);
+        let result = run();
+        (result, ENTRIES.take().unwrap_or_default())
+    }
+}

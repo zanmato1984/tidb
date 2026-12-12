@@ -25,4 +25,4 @@ pub(crate) mod agg_hash_partial_worker;
 pub mod agg_stream_executor;
 pub(crate) mod agg_util;
 mod group_key;
-pub(crate) mod stats;
+pub mod stats;
