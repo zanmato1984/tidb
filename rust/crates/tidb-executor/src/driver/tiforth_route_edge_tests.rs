@@ -13,7 +13,8 @@
 //!   the policy;
 //! - `sw`: the statement-wide routes that reach the node through the
 //!   statement's switch (not an edge decision), within the policy;
-//! - `shuffle`: built below a Shuffle, where no route is taken;
+//! - `shuffle`: `1` built below a Shuffle, where no route is taken; `2` a
+//!   Shuffle worker's root, where only StreamAgg is (#34);
 //! - `allowed`: `policy.allows && edge.admits`;
 //! - `open` / `pull`: how the parent opens and pulls the node.
 use super::tiforth_route_edge::record;
@@ -58,6 +59,7 @@ struct Tune {
     parallel_apply: bool,
     executor_concurrency: usize,
     tmp_storage_on_oom: bool,
+    stream_agg_concurrency: usize,
 }
 
 struct Fixture {
@@ -85,6 +87,7 @@ impl Fixture {
         env.session.projection_concurrency = 1.0;
         env.session.use_hash_join_v2 = tune.v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
         env.session.shuffle_options.window_concurrency = tune.window_concurrency.max(1);
+        env.session.shuffle_options.stream_agg_concurrency = tune.stream_agg_concurrency.max(1);
         let blacklist: HashMap<String, u32> = [("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
         let memory = tidb_variable::mem_quota::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
         crate::StmtContext::for_query_with_memory(memory)
@@ -163,6 +166,12 @@ fn cases() -> Vec<(&'static str, &'static str, &'static [(&'static str, &'static
         ("recursive_cte_outer_window_once", "WITH RECURSIVE w AS (SELECT id, k, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk), c(n, r) AS (SELECT 1, 0 UNION ALL SELECT c.n + 1, w.rn FROM c JOIN w ON w.k = c.n WHERE c.n < 5) SELECT n, r FROM c ORDER BY n, r", ALL_ON, v1),
         ("lock", "SELECT v + w FROM t WHERE a > 5 FOR UPDATE", ALL_ON, v1),
         ("topn_expand", "SELECT a, b, COUNT(v) FROM t GROUP BY a, b WITH ROLLUP ORDER BY a LIMIT 3", ALL_ON, v1),
+        // A Shuffle's worker roots admit StreamAgg alone (#34); its data
+        // source and the nodes below a worker's root admit nothing.
+        ("shuffle_stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
+        // A Limit over a Selection in a data source: PR-B's grants stay off
+        // below a Shuffle.
+        ("shuffle_stream_agg_source_limit", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM (SELECT * FROM t WHERE a > 5 LIMIT 100) x GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
     ]
 }
 
@@ -174,7 +183,7 @@ fn row(entry: &record::Entry) -> String {
         entry.plan,
         edge.grants.intersection(entry.policy),
         edge.statement_wide.intersection(entry.policy),
-        u8::from(edge.in_shuffle),
+        u8::from(edge.in_shuffle) + u8::from(edge.shuffle_worker),
         entry.allowed,
         edge.open,
         edge.pull,
@@ -257,10 +266,10 @@ Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
   Sort_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
     Shuffle_15 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
       TableReader_13 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
-      Window_11 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+      Window_11 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
         Sort_14 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
           ShuffleReceiver_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
-      Window_11 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+      Window_11 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
         Sort_14 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
           ShuffleReceiver_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
 == partition_window_declined
@@ -396,6 +405,40 @@ Projection_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull
       Expand_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
         Projection_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
           TableReader_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== shuffle_stream_agg
+Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Shuffle_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_15 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+== shuffle_stream_agg_source_limit
+Projection_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Shuffle_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Limit_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+      Selection_21 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        TableReader_20 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
 ";
 
 fn all_on(name: &str) -> Option<String> {
