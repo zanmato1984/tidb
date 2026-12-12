@@ -96,6 +96,7 @@ function_class!(
     /// Go `lockFunctionClass`.
     LockFunctionClass, Int, [String, Int], Unspecified => crate::scalar_function::Kernel::Method(crate::scalar_function::class_kernels::get_lock), |bf, _ctx| {
         bf.tp.set_flen(1);
+        bf.sig = crate::builtin::SigFields::AdvisoryLock(crate::builtin::AdvisoryCall::Acquire);
     }
 );
 
@@ -103,6 +104,7 @@ function_class!(
     /// Go `releaseLockFunctionClass`.
     ReleaseLockFunctionClass, Int, [String], Unspecified => crate::scalar_function::Kernel::Method(crate::scalar_function::class_kernels::release_lock), |bf, _ctx| {
         bf.tp.set_flen(1);
+        bf.sig = crate::builtin::SigFields::AdvisoryLock(crate::builtin::AdvisoryCall::Access);
     }
 );
 
@@ -251,6 +253,7 @@ function_class!(
     /// Go `isUsedLockFunctionClass`.
     IsUsedLockFunctionClass, Int, [String], Unspecified => crate::scalar_function::Kernel::Method(crate::scalar_function::class_kernels::is_used_lock), |bf, _ctx| {
         bf.tp.set_flen(1);
+        bf.sig = crate::builtin::SigFields::AdvisoryLock(crate::builtin::AdvisoryCall::Access);
     }
 );
 
