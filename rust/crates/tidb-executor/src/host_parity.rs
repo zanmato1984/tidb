@@ -49,11 +49,14 @@ thread_local! {
 /// Events of one statement recorded on host workers, in the order they occur.
 pub(crate) type Forward = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A buffer for the current thread's recorder, if it records.
-pub(crate) fn forward() -> Option<Forward> {
-    FORWARD
-        .with_borrow(Clone::clone)
-        .or_else(|| recording().then(Forward::default))
+/// A nested step that discards events must clear only its own buffer.
+/// Steps that keep events share the parent buffer to preserve their order.
+pub(crate) fn forward(keep_events: bool) -> Option<Forward> {
+    FORWARD.with_borrow(|parent| match parent {
+        Some(buffer) if keep_events => Some(buffer.clone()),
+        Some(_) => Some(Forward::default()),
+        None => recording().then(Forward::default),
+    })
 }
 
 /// Runs `f` with this thread's events going to `forward`.

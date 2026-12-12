@@ -171,7 +171,7 @@ impl StepScope {
             labels: labels::goroutine_labels(),
             joins: subject.is_some_and(super::row_executor_trace::joins_subject),
             #[cfg(test)]
-            forward: crate::host_parity::forward(),
+            forward: crate::host_parity::forward(events),
             #[cfg(test)]
             drop_events: !events,
         }
@@ -1495,6 +1495,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const TIMEOUT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn nested_step_discards_only_its_own_events() {
+        let (_, events) = crate::host_parity::record_events(|| {
+            let outer = StepScope::capture(None, true);
+            outer.enter(|| {
+                crate::host_parity::observed("outer-before");
+                let hidden = StepScope::capture(None, false);
+                hidden.enter(|| crate::host_parity::observed("hidden"));
+                hidden.flush();
+
+                let visible = StepScope::capture(None, true);
+                visible.enter(|| crate::host_parity::observed("visible"));
+                visible.flush();
+                crate::host_parity::observed("outer-after");
+            });
+            outer.flush();
+        });
+        assert_eq!(events, ["open outer-before", "open visible", "open outer-after"]);
+    }
 
     /// A native child that counts what the read service's invariants forbid.
     struct FakeRead {
