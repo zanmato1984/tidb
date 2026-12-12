@@ -1,0 +1,488 @@
+//! The runtime stats of the plan ids a TiForth route covers (#17). Go
+//! builds one executor per plan id, and `exec.Open` / `exec.Next` /
+//! `exec.Close` record each one's `BasicRuntimeStats`
+//! (`RuntimeStatsColl.GetBasicRuntimeStats(id, true)`). A route runs
+//! several of those ids as one run, metered as its root: here the others
+//! get their basic stats too, and a routed Projection its `Concurrency`.
+//!
+//! - Rows: the rows each id's segment hands up, as natively.
+//! - Loops: the pages its segment hands up, its end counted as one more,
+//!   as a native `Next` that returns no row; a mirror (an id whose pages
+//!   are the root's, 1:1) counts the root's `Next`s.
+//! - Time: the route's total time. TiForth cannot split one run's time
+//!   between its fused segments; a native time includes its children's
+//!   too, so a parent's time is still not under its child's.
+//!
+//! Nothing is built while the statement collects no runtime stats: the
+//! handles are `None` and the route's executor is not wrapped.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tidb_chunk::chunk::Chunk;
+use tidb_datatype::FieldType;
+use tidb_execdetails::runtime_stats::{ExecutorRuntimeStats, ExecutorRuntimeStatsSource};
+use tidb_executor_internal_exec::Executor;
+use tidb_expr::schema::Schema;
+
+use super::BuildState;
+
+impl BuildState {
+    /// Go `RuntimeStatsColl.GetBasicRuntimeStats(id, true)` for a plan id a
+    /// TiForth route covers, as `meter` takes it for a built executor;
+    /// `None` when the statement collects no runtime stats.
+    pub(super) fn covered_stats(&self, plan_id: i32) -> Option<Arc<dyn ExecutorRuntimeStats>> {
+        if plan_id <= 0 || self.untraced {
+            return None;
+        }
+        self.executor_runtime_stats_source
+            .as_ref()
+            .and_then(|source| source.for_executor(i64::from(plan_id)))
+    }
+
+    /// [`Self::covered_stats`] of an id a route runs as a segment.
+    pub(super) fn segment_stats(&self, plan_id: i32) -> Option<Arc<SegmentStats>> {
+        self.covered_stats(plan_id).map(|stats| {
+            Arc::new(SegmentStats {
+                stats,
+                pending: Mutex::default(),
+            })
+        })
+    }
+}
+
+/// The basic stats of a plan id a route runs as a segment of one run, with
+/// no executor of its own: the pages it hands up are its loops and rows;
+/// its time is the time of the route's `Next` they were handed up in (or,
+/// handed up between two, the next one's).
+pub(super) struct SegmentStats {
+    stats: Arc<dyn ExecutorRuntimeStats>,
+    pending: Mutex<Pending>,
+}
+
+#[derive(Default)]
+struct Pending {
+    loops: usize,
+    rows: i64,
+    time: Duration,
+}
+
+impl SegmentStats {
+    /// `pages` pages of `rows` rows in all handed up (a segment's end is a
+    /// page of no row).
+    pub(super) fn handed_up(&self, pages: usize, rows: usize) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.loops += pages;
+        pending.rows += i64::try_from(rows).unwrap_or(i64::MAX);
+    }
+
+    /// The route's `Next` took `elapsed`: the pages handed up so far are
+    /// recorded with the time not recorded yet.
+    fn route_next(&self, elapsed: Duration) {
+        let pending = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.time += elapsed;
+            if pending.loops == 0 {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        self.stats.record_next(pending.time, pending.rows);
+        for _ in 1..pending.loops {
+            self.stats.record_next(Duration::ZERO, 0);
+        }
+    }
+}
+
+/// The ids a route covers besides its root, recorded as the route runs.
+#[derive(Default)]
+pub(super) struct RouteStats {
+    /// Ids whose pages are the route's own, one to one (the HashAgg below
+    /// a fused Projection, the partition window's inner Sort).
+    mirrors: Vec<Arc<dyn ExecutorRuntimeStats>>,
+    segments: Vec<Arc<SegmentStats>>,
+    /// Go `ProjectionExec.Close`'s `Concurrency` registration of a routed
+    /// Projection: the statement's stats, the plan id and the native
+    /// ProjectionExec's workers.
+    concurrency: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64, usize)>,
+    /// Go `HashAggExec.Close`'s `HashAggRuntimeStats` of the parallel
+    /// HashAgg a route replaces: the statement's stats, the plan id and the
+    /// native partial and final workers.
+    hash_agg: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64, (usize, usize))>,
+}
+
+impl RouteStats {
+    pub(super) fn mirror(mut self, stats: Option<Arc<dyn ExecutorRuntimeStats>>) -> Self {
+        self.mirrors.extend(stats);
+        self
+    }
+
+    pub(super) fn segment(mut self, stats: Option<Arc<SegmentStats>>) -> Self {
+        self.segments.extend(stats);
+        self
+    }
+
+    /// Go `ProjectionExec.Close` registers `Concurrency` (`OFF` for the
+    /// serial path) as the native Projection at `plan_id` with `workers`
+    /// workers would (`native_projection_from_child`).
+    pub(super) fn projection_concurrency(
+        mut self,
+        state: &BuildState,
+        plan_id: i32,
+        workers: usize,
+    ) -> Self {
+        if !state.untraced {
+            self.concurrency = state
+                .executor_runtime_stats_source
+                .clone()
+                .map(|source| (source, i64::from(plan_id), workers));
+        }
+        self
+    }
+
+    /// Go `HashAggExec.Close` registers its `HashAggRuntimeStats` as the
+    /// native HashAgg at `plan_id` would: only on its parallel path
+    /// (`workers`: its partial and final workers, `None` when serial).
+    ///
+    /// The route has no workers of its own to split its time by: each
+    /// side's `wall_time` is the route's total time (Open, Next and Close),
+    /// and its `concurrency` and worker entries (and so its `max`/`p95`
+    /// keys) are the native ones, each with no task and no time.
+    pub(super) fn hash_agg_workers(
+        mut self,
+        state: &BuildState,
+        plan_id: i32,
+        workers: Option<(usize, usize)>,
+    ) -> Self {
+        if !state.untraced {
+            self.hash_agg = workers.and_then(|workers| {
+                state
+                    .executor_runtime_stats_source
+                    .clone()
+                    .map(|source| (source, i64::from(plan_id), workers))
+            });
+        }
+        self
+    }
+
+    /// `executor` recording these stats, or `executor` itself when there
+    /// are none (no runtime stats collected).
+    pub(super) fn wrap(self, executor: Box<dyn Executor>) -> Box<dyn Executor> {
+        if self.mirrors.is_empty()
+            && self.segments.is_empty()
+            && self.concurrency.is_none()
+            && self.hash_agg.is_none()
+        {
+            return executor;
+        }
+        Box::new(RouteStatsExec {
+            child: executor,
+            timed: !(self.mirrors.is_empty()
+                && self.segments.is_empty()
+                && self.hash_agg.is_none()),
+            stats: self,
+            total: Duration::ZERO,
+        })
+    }
+
+    fn open(&self, elapsed: Duration) {
+        for stats in &self.mirrors {
+            stats.record_open(elapsed);
+        }
+        for segment in &self.segments {
+            segment.stats.record_open(elapsed);
+        }
+    }
+
+    fn next(&self, elapsed: Duration, rows: i64) {
+        for stats in &self.mirrors {
+            stats.record_next(elapsed, rows);
+        }
+        for segment in &self.segments {
+            segment.route_next(elapsed);
+        }
+    }
+
+    /// `total`: the route's Open, Next and Close time.
+    fn close(&self, elapsed: Duration, total: Duration) {
+        // Pages handed up after the route's last Next (its run joined at
+        // Close): recorded with no time of their own.
+        for segment in &self.segments {
+            segment.route_next(Duration::ZERO);
+            segment.stats.record_close(elapsed);
+        }
+        for stats in &self.mirrors {
+            stats.record_close(elapsed);
+        }
+        if let Some((source, plan_id, workers)) = &self.concurrency {
+            let stats = tidb_execdetails::RuntimeStatsWithConcurrencyInfo::default();
+            stats.set_concurrency_info(vec![tidb_execdetails::ConcurrencyInfo::new(
+                "Concurrency",
+                i64::try_from(*workers).unwrap_or(i64::MAX),
+            )]);
+            source.register_stats(*plan_id, Box::new(stats));
+        }
+        if let Some((source, plan_id, (partial, final_))) = &self.hash_agg {
+            use tidb_executor_aggregate::stats::HashAggRuntimeStats;
+            let stats = HashAggRuntimeStats::new(*partial, *final_);
+            for _ in 0..*partial {
+                drop(stats.partial_worker());
+            }
+            for _ in 0..*final_ {
+                drop(stats.final_worker());
+            }
+            // The wall times take an instant: the one `total` before now.
+            let since = Instant::now()
+                .checked_sub(total)
+                .unwrap_or_else(Instant::now);
+            stats.add_partial_wall_time(since);
+            stats.add_final_wall_time(since);
+            source.register_stats(*plan_id, Box::new(stats.snapshot()));
+        }
+    }
+}
+
+/// A route's executor recording [`RouteStats`]: its own Open, Next and
+/// Close times stand for the route's.
+struct RouteStatsExec {
+    child: Box<dyn Executor>,
+    stats: RouteStats,
+    // Whether any id takes the route's times.
+    timed: bool,
+    // The route's Open, Next and Close time so far, when timed.
+    total: Duration,
+}
+
+impl Executor for RouteStatsExec {
+    /// Not an executor of Go's: the trace names the route's.
+    fn host_parity_type(&self) -> &'static str {
+        self.child.host_parity_type()
+    }
+
+    fn detach(&mut self) -> bool {
+        self.child.detach()
+    }
+
+    fn open(&mut self) -> Result<(), crate::ExecError> {
+        let start = self.timed.then(Instant::now);
+        let result = self.child.open();
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            self.total += elapsed;
+            self.stats.open(elapsed);
+        }
+        result
+    }
+
+    fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
+        let start = self.timed.then(Instant::now);
+        let result = self.child.next(req);
+        if let Some(start) = start {
+            let elapsed = start.elapsed();
+            self.total += elapsed;
+            self.stats
+                .next(elapsed, i64::try_from(req.num_rows()).unwrap_or(i64::MAX));
+        }
+        result
+    }
+
+    /// Go's deferred `RegisterStats`, after the executor's own `Close`.
+    fn close(&mut self) -> Result<(), crate::ExecError> {
+        let start = Instant::now();
+        let result = self.child.close();
+        let elapsed = if self.timed {
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        self.total += elapsed;
+        self.stats.close(elapsed, std::mem::take(&mut self.total));
+        result
+    }
+
+    fn schema(&self) -> &Schema {
+        self.child.schema()
+    }
+
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.child.ret_field_types()
+    }
+
+    fn init_cap(&self) -> usize {
+        self.child.init_cap()
+    }
+
+    fn max_chunk_size(&self) -> usize {
+        self.child.max_chunk_size()
+    }
+
+    fn new_chunk(&self) -> Chunk {
+        self.child.new_chunk()
+    }
+
+    fn new_first_chunk(&self) -> Chunk {
+        self.child.new_first_chunk()
+    }
+
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+        self.child.table_access()
+    }
+
+    fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.child.union_scan_reader()
+    }
+
+    fn agg_tree_input_empty(&self) -> bool {
+        self.child.agg_tree_input_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_execdetails::runtime_stats::RuntimeStatsColl;
+    use tidb_executor_internal_exec::ExecutorMeta;
+
+    /// A route's output: these pages, of so many rows each, then its end.
+    struct Pages {
+        meta: ExecutorMeta,
+        pages: std::collections::VecDeque<usize>,
+        // Called before each Next returns: what the segments hand up then.
+        handed_up: Box<dyn FnMut(usize) + Send>,
+        calls: usize,
+    }
+
+    impl Executor for Pages {
+        fn open(&mut self) -> Result<(), crate::ExecError> {
+            Ok(())
+        }
+        fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {
+            req.reset();
+            (self.handed_up)(self.calls);
+            self.calls += 1;
+            if let Some(rows) = self.pages.pop_front() {
+                req.set_num_virtual_rows(rows);
+            }
+            Ok(())
+        }
+        fn close(&mut self) -> Result<(), crate::ExecError> {
+            Ok(())
+        }
+        fn schema(&self) -> &Schema {
+            self.meta.schema()
+        }
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.meta.ret_field_types()
+        }
+        fn init_cap(&self) -> usize {
+            self.meta.init_cap()
+        }
+        fn max_chunk_size(&self) -> usize {
+            self.meta.max_chunk_size()
+        }
+        fn new_chunk(&self) -> Chunk {
+            self.meta.new_chunk()
+        }
+    }
+
+    fn loops_and_rows(coll: &RuntimeStatsColl, plan_id: i64) -> (u64, i64) {
+        let info = coll
+            .root_runtime_info(plan_id)
+            .expect("the plan recorded stats");
+        let loops = info
+            .split(", ")
+            .find_map(|part| part.strip_prefix("loops:"))
+            .unwrap_or_else(|| panic!("no loops in {info}"))
+            .parse()
+            .unwrap();
+        (loops, coll.get_plan_act_rows(plan_id))
+    }
+
+    /// A segment records the pages it hands up as its loops and rows, its
+    /// end as one more loop, whichever route Next they were handed up in;
+    /// a mirror records the route's Nexts; the routed Projection registers
+    /// its `Concurrency`, the parallel HashAgg its native worker stats.
+    /// Collection off: nothing is recorded.
+    #[test]
+    fn covered_ids_record_their_pages() {
+        let coll = Arc::new(RuntimeStatsColl::new(None));
+        let source: Arc<dyn ExecutorRuntimeStatsSource> = coll.clone();
+        let state = BuildState {
+            executor_runtime_stats_source: Some(source),
+            ..BuildState::default()
+        };
+        let (selection, agg) = (state.segment_stats(5), state.covered_stats(6));
+        let segment = selection.clone().unwrap();
+        let route = RouteStats::default()
+            .segment(selection)
+            .mirror(agg)
+            .projection_concurrency(&state, 7, 3)
+            .hash_agg_workers(&state, 6, Some((2, 3)));
+        // The Selection hands up three pages in the route's first Next, none
+        // in its second and its end (with no row) in its last.
+        let pages = Pages {
+            meta: ExecutorMeta::new(Schema::new(vec![]), 7, 32, 32),
+            pages: [10, 4].into(),
+            handed_up: Box::new(move |call| match call {
+                0 => segment.handed_up(3, 11),
+                2 => segment.handed_up(1, 0),
+                _ => {}
+            }),
+            calls: 0,
+        };
+        let mut route = route.wrap(Box::new(pages));
+        assert!(route.host_parity_type().ends_with("::Pages"));
+        route.open().unwrap();
+        let mut req = route.new_chunk();
+        let mut rows = vec![];
+        loop {
+            route.next(&mut req).unwrap();
+            rows.push(req.num_rows());
+            if req.num_rows() == 0 {
+                break;
+            }
+        }
+        route.close().unwrap();
+        assert_eq!(rows, [10, 4, 0]);
+        assert_eq!(loops_and_rows(&coll, 5), (4, 11));
+        assert_eq!(loops_and_rows(&coll, 6), (3, 14));
+        assert!(
+            coll.root_runtime_info(7).unwrap().contains("Concurrency:3"),
+            "{}",
+            coll.root_runtime_info(7).unwrap()
+        );
+        // As the native parallel HashAgg: two partial and three final
+        // worker entries, so the max and p95 keys too.
+        let agg = coll.root_runtime_info(6).unwrap();
+        for part in [
+            "partial_worker:{wall_time:",
+            "concurrency:2, task_num:0, tot_wait:0s, tot_exec:0s, tot_time:0s, max:0s, p95:0s}",
+            "final_worker:{wall_time:",
+            "concurrency:3, task_num:0, tot_wait:0s, tot_exec:0s, tot_time:0s, max:0s, p95:0s}",
+        ] {
+            assert!(agg.contains(part), "{agg}");
+        }
+
+        // Collection off: no handle, and nothing to wrap the route with.
+        let state = BuildState::default();
+        let route = RouteStats::default()
+            .segment(state.segment_stats(5))
+            .mirror(state.covered_stats(6))
+            .projection_concurrency(&state, 7, 3)
+            .hash_agg_workers(&state, 6, Some((2, 3)));
+        assert!(
+            route.mirrors.is_empty()
+                && route.segments.is_empty()
+                && route.concurrency.is_none()
+                && route.hash_agg.is_none()
+        );
+    }
+}
