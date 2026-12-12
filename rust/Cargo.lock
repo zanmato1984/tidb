@@ -46,6 +46,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
 dependencies = [
  "cfg-if",
+ "const-random",
  "getrandom 0.3.4",
  "once_cell",
  "serde",
@@ -109,6 +110,55 @@ checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "arrow-array"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
+dependencies = [
+ "ahash",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "chrono",
+ "half",
+ "hashbrown 0.17.1",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-buffer"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c6bf2edf52662586214410c6030204215453eb86b8715037e8951326e173b19"
+dependencies = [
+ "bytes",
+ "half",
+ "num-bigint 0.5.1",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-data"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
+dependencies = [
+ "arrow-buffer",
+ "arrow-schema",
+ "half",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-schema"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
 
 [[package]]
 name = "asn1-rs"
@@ -871,6 +921,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
+name = "broken-pipeline"
+version = "0.2.0"
+source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=061e559f884692b659a2539853acefb4359b06b8#061e559f884692b659a2539853acefb4359b06b8"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+]
+
+[[package]]
+name = "broken-pipeline-schedule"
+version = "0.2.0"
+source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=061e559f884692b659a2539853acefb4359b06b8#061e559f884692b659a2539853acefb4359b06b8"
+dependencies = [
+ "arrow-schema",
+ "broken-pipeline",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -881,6 +949,12 @@ name = "bytecount"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
+
+[[package]]
+name = "bytemuck"
+version = "1.16.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "102087e286b4677862ea56cf8fc58bb2cdfa8725c40ffb80fe3a008eb7f2fc83"
 
 [[package]]
 name = "bytes"
@@ -1257,7 +1331,7 @@ dependencies = [
  "asn1-rs",
  "displaydoc",
  "nom",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "rusticata-macros",
 ]
@@ -1870,6 +1944,18 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "num-traits",
+ "zerocopy",
 ]
 
 [[package]]
@@ -2732,7 +2818,7 @@ version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-complex",
  "num-integer",
  "num-iter",
@@ -2745,6 +2831,16 @@ name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -2812,7 +2908,7 @@ version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
 ]
@@ -4406,7 +4502,7 @@ version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
 dependencies = [
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "thiserror 2.0.19",
  "time",
@@ -5700,6 +5796,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-expr",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-kv",
  "tidb-memory",
  "tidb-mysql",
@@ -6352,7 +6449,13 @@ dependencies = [
 name = "tidb-executor"
 version = "0.0.0"
 dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
  "base64 0.22.1",
+ "broken-pipeline",
+ "broken-pipeline-schedule",
  "chrono",
  "chrono-tz",
  "crc32fast",
@@ -6529,6 +6632,7 @@ dependencies = [
  "tidb-terror",
  "tidb-tiflash",
  "tidb-tiflashcompute",
+ "tidb-tiforth-statement",
  "tidb-tls",
  "tidb-topsql-stmtstats",
  "tidb-traceevent",
@@ -6541,6 +6645,12 @@ dependencies = [
  "tidb-util",
  "tidb-vardef",
  "tidb-variable",
+ "tiforth-collation",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-operator",
+ "tiforth-types",
  "tikv-client",
  "tikv-jemallocator",
  "tokio",
@@ -6831,6 +6941,10 @@ dependencies = [
  "tidb-vardef",
  "tidb-variable",
  "tidb-vitess",
+ "tiforth-collation",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-types",
  "tikv-client",
 ]
 
@@ -9166,6 +9280,7 @@ name = "tidb-sessionctx"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "futures",
  "tidb-ast",
  "tidb-autoid",
  "tidb-chunk",
@@ -9194,6 +9309,7 @@ dependencies = [
  "tidb-printer",
  "tidb-proto",
  "tidb-spill-storage",
+ "tidb-sqlkiller",
  "tidb-stats-handle-usage-indexusage",
  "tidb-stmtctx",
  "tidb-tblctx",
@@ -10253,6 +10369,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-tiforth-statement"
+version = "0.0.0"
+dependencies = [
+ "tidb-memory",
+ "tidb-vardef",
+ "tidb-variable",
+ "tiforth-memory",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
 name = "tidb-tikvutil"
 version = "0.0.0"
 
@@ -10669,8 +10796,12 @@ name = "tidb-unistore-tikv"
 version = "0.0.0"
 dependencies = [
  "tidb-codec",
+ "tidb-config-kerneltype",
+ "tidb-datatype",
+ "tidb-intest",
  "tidb-log",
  "tidb-proto",
+ "tidb-rowcodec",
  "tidb-txnkv",
  "tidb-unistore-cophandler",
  "tidb-unistore-dbreader",
@@ -10845,6 +10976,81 @@ dependencies = [
 [[package]]
 name = "tidb-zeropool"
 version = "0.0.0"
+
+[[package]]
+name = "tiforth-collation"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-expression"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "bytes",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-functions"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "ryu",
+ "tiforth-collation",
+ "tiforth-memory",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-memory"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+]
+
+[[package]]
+name = "tiforth-operator"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "broken-pipeline",
+ "bytemuck",
+ "crc32c",
+ "tiforth-collation",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-types"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+]
 
 [[package]]
 name = "tikv-client"
