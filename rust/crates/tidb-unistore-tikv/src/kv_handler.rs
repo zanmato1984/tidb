@@ -643,6 +643,23 @@ impl KvHandler {
         self.pessimistic_lock_attempt(req, req.wait_timeout)
     }
 
+    /// Removes an abandoned RPC's waiter without attempting to grant its lock.
+    pub fn kv_pessimistic_lock_cancel(&mut self, start_ts: u64, wait: PessimisticLockWait) {
+        wait.waiter.cancel();
+        self.clear_pessimistic_lock_wait(start_ts, &wait.waiter);
+    }
+
+    fn clear_pessimistic_lock_wait(
+        &self,
+        start_ts: u64,
+        waiter: &std::sync::Arc<tidb_unistore_lockwaiter::Waiter>,
+    ) {
+        self.store
+            .deadlock_detector
+            .clean_up_wait_for(start_ts, waiter.lock_ts, waiter.key_hash);
+        self.store.lock_waiter_manager.clean_up(waiter);
+    }
+
     /// Go `Server.KvPessimisticLock` after `waiter.Wait()` answered `result`:
     /// a timeout answers the lock error, a deadlock its error, a wake-up
     /// under `Force` / `WakeUpModeForceLock` one more no-wait attempt, and
@@ -655,12 +672,7 @@ impl KvHandler {
         result: tidb_unistore_lockwaiter::WaitResult,
     ) -> kvrpcpb::PessimisticLockResponse {
         let PessimisticLockWait { waiter, locked } = wait;
-        self.store.deadlock_detector.clean_up_wait_for(
-            req.start_version,
-            waiter.lock_ts,
-            waiter.key_hash,
-        );
-        self.store.lock_waiter_manager.clean_up(&waiter);
+        self.clear_pessimistic_lock_wait(req.start_version, &waiter);
         if result.wakeup_sleep_time == tidb_unistore_lockwaiter::WAIT_TIMEOUT {
             return response;
         }
@@ -1128,7 +1140,8 @@ impl KvHandler {
             regions: &self.regions,
             store_id: req_ctx.store_id,
         };
-        let mut resp = tidb_unistore_cophandler::handle_cop_request(&reader, req);
+        let mut resp = crate::row_cop_observer::response(req, &reader)
+            .unwrap_or_else(|| tidb_unistore_cophandler::handle_cop_request(&reader, req));
         resp.batch_responses = self.store_batch_coprocessor(req);
         resp
     }
@@ -2132,6 +2145,43 @@ mod tests {
                 .unwrap()
                 .kv_pessimistic_lock_finish(&req, response, wait, result)
         })
+    }
+
+    #[test]
+    fn abandoning_a_pessimistic_wait_removes_it_before_the_holder_releases() {
+        let mut handler = KvHandler::default();
+        let key = b"k";
+        let held = pessimistic_lock_request(&handler, key, 10, 0, true);
+        assert!(handler.kv_pessimistic_lock(&held).errors.is_empty());
+
+        let abandoned = pessimistic_lock_request(&handler, key, 20, 5000, true);
+        let (_, wait) = handler.kv_pessimistic_lock_begin(&abandoned);
+        let wait = wait.unwrap();
+        let waiter = Arc::clone(wait.waiter());
+        let (finished, result) = std::sync::mpsc::sync_channel(1);
+        let task = std::thread::spawn(move || finished.send(waiter.wait()).unwrap());
+        handler.kv_pessimistic_lock_cancel(abandoned.start_version, wait);
+        let result = result.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(result.wakeup_sleep_time, tidb_unistore_lockwaiter::WAIT_TIMEOUT);
+        task.join().unwrap();
+
+        let retry = pessimistic_lock_request(
+            &handler,
+            key,
+            30,
+            tidb_unistore_lockwaiter::LOCK_NO_WAIT,
+            true,
+        );
+        assert!(!handler.kv_pessimistic_lock(&retry).errors.is_empty());
+        let release = handler.kv_pessimistic_rollback(&kvrpcpb::PessimisticRollbackRequest {
+            context: held.context,
+            start_version: held.start_version,
+            for_update_ts: held.for_update_ts,
+            keys: vec![key.to_vec()],
+            ..kvrpcpb::PessimisticRollbackRequest::default()
+        });
+        assert!(release.errors.is_empty());
+        assert!(handler.kv_pessimistic_lock(&retry).errors.is_empty());
     }
 
     /// Go: the holder's commit wakes the oldest waiter, which answers a write

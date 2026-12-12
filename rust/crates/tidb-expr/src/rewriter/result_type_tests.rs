@@ -89,12 +89,14 @@ fn cast_target_types_follow_go_parser_y_cast_rules() {
     let signed = cast_target(&tidb_ast::CastType::Signed).unwrap();
     assert_eq!(signed.code(), FieldTypeCode::LongLong);
     assert!(!signed.is_unsigned());
+    assert_eq!((signed.flen(), signed.decimal()), (22, 0));
     assert_eq!(
         (signed.charset_name(), signed.collation_name()),
         ("binary", "binary")
     );
     let unsigned = cast_target(&tidb_ast::CastType::Unsigned).unwrap();
     assert!(unsigned.is_unsigned());
+    assert_eq!((unsigned.flen(), unsigned.decimal()), (22, 0));
     assert_eq!(
         (unsigned.charset_name(), unsigned.collation_name()),
         ("binary", "binary")
