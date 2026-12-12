@@ -568,6 +568,8 @@ pub struct Session {
     /// (Go activates them in `Auth`); `SET ROLE` replaces the set wholesale.
     /// This connection's lock references over the domain/server lock service.
     advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession,
+    /// The internal advisory-lock INSERT can be cancelled by its external caller.
+    advisory_lock_wait: Option<tidb_txnkv::rpc::UnaryCancellation>,
     /// Go `session.lockedTables`: the tables this session holds a
     /// `LOCK TABLES` lock on, by table ID ([`crate::table_lock`]).
     locked_tables: tidb_sessionctx::SessionTableLocks,
@@ -1053,6 +1055,7 @@ impl Session {
             pending_plan_cache_refusal: None,
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
+            advisory_lock_wait: None,
             locked_tables: tidb_sessionctx::SessionTableLocks::default(),
             selected_lock_keys: None,
             autocommit_pessimistic_statement: false,
@@ -1293,7 +1296,7 @@ impl Drop for Session {
         if let Some(collector) = &self.stats_collector {
             collector.delete();
         }
-        self.advisory_locks.release_all();
+        self.advisory_locks.close();
         // Go `session.Close`'s `WithdrawAllPreparedStmt`.
         self.vars.withdraw_all_prepared_stmt();
     }
@@ -3268,6 +3271,14 @@ impl Session {
     }
 
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
+        self.finish_statement_with_diagnostics(result, false);
+    }
+
+    fn finish_statement_with_diagnostics(
+        &mut self,
+        result: &Result<StatementCompletion, DriverError>,
+        returned_record_set: bool,
+    ) {
         self.append_restricted_sql_warnings();
         self.move_parse_warnings_behind_execution(result.is_ok());
         // Go `FinishExecuteStmt`: a statement that read a cached table's
@@ -3354,7 +3365,10 @@ impl Session {
                 self.warnings
                     .retain(|w| !(w.code() == reported.code && w.message() == reported.message));
             }
-            if reported.code != 1148 && reported.code != 3057 && !eval_fatal {
+            // Charset conversion and quota cancellation raised by Next
+            // already have a terminal response outside ExecuteStmt.
+            let terminal_in_next = returned_record_set && matches!(reported.code, 3854 | 8175);
+            if reported.code != 1148 && reported.code != 3057 && !eval_fatal && !terminal_in_next {
                 // The inner execution may have already filed this exact
                 // error row (the SET arm's `handleErr` append through the
                 // delegated-account route); go's SHOW WARNINGS carries it

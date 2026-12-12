@@ -1508,6 +1508,16 @@ impl SysVarDef {
                 "The valid value of tidb_tiflash_auto_spill_ratio is between 0 and 0.85".into(),
             ));
         }
+        // Go's query quota keeps -1 and 0, and rounds positive limits below
+        // 128 bytes up with the native truncation warning.
+        if self.name == tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY
+            && validated.value.parse::<i64>().is_ok_and(|bytes| (1..128).contains(&bytes))
+        {
+            return Ok(Validated {
+                value: "128".to_owned(),
+                truncated: true,
+            });
+        }
         // Go's `tidb_server_memory_limit` validation parses percentages and
         // binary-unit byte sizes, stores the parser's normalized spelling,
         // and clamps a positive limit below 512 MiB with a truncation warning.
@@ -3002,6 +3012,16 @@ mod tests {
                 "33554432"
             );
             assert_eq!(sv.validate_in_scope("-2", scope).unwrap().value, "-1");
+            for value in ["1", "63", "64", "127"] {
+                let result = sv.validate_in_scope(value, scope).unwrap();
+                assert_eq!(result.value, "128");
+                assert!(result.truncated);
+            }
+            for value in ["-1", "0", "128", "129"] {
+                let result = sv.validate_in_scope(value, scope).unwrap();
+                assert_eq!(result.value, value);
+                assert!(!result.truncated);
+            }
         }
     }
 

@@ -17,13 +17,16 @@
 //! the node's client-rust store. The coprocessor holds it as a trait object,
 //! so a transaction opener can hand its node's store to the reads it serves.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message as _;
+use tikv_client::PdClient as _;
 
 use tidb_txnkv::driver::tikv_store::TikvStore;
 use tidb_txnkv::lock::LockRecoveryResult;
+use tidb_txnkv::UnaryCancellation;
 
 /// One task's `Backoffer` (Go `bo`), shared with the store's sender and lock
 /// resolver.
@@ -42,6 +45,10 @@ pub enum NativeCopSend {
 /// The client-go store surface Go's coprocessor uses: the region cache, the
 /// region sender, the lock resolver and the backoffer.
 pub trait NativeCopStore: Send + Sync + 'static {
+    /// A view over the same node store for one bound coprocessor request.
+    /// All waits performed through it end when the request is cancelled.
+    fn for_request(&self, cancellation: UnaryCancellation) -> Arc<dyn NativeCopStore>;
+
     /// Go `KVStore.GetClusterID`.
     fn cluster_id(&self) -> u64;
 
@@ -151,9 +158,74 @@ where
     }
 }
 
-impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
+/// The node itself also serves callers such as MPP region lookup with their
+/// existing lifetime. Only a bound coprocessor read owns a cancellation scope.
+struct RequestStore<PdC: tikv_client::PdClient> {
+    node: TikvStore<PdC>,
+    cancellation: UnaryCancellation,
+}
+
+trait CopStoreAccess: Send + Sync + 'static {
+    type Pd: tikv_client::PdClient;
+
+    fn node(&self) -> &TikvStore<Self::Pd>;
+
+    fn cancellation(&self) -> Option<&UnaryCancellation> {
+        None
+    }
+
+    /// Poll the actual storage operation on its original runtime. On
+    /// cancellation select drops that future, including the in-flight unary
+    /// RPC or PD/lock wait, before returning to the iterator worker.
+    fn wait<T: Send>(
+        &self,
+        operation: impl Future<Output = Result<T, tikv_client::Error>> + Send,
+    ) -> Result<T, tikv_client::Error> {
+        let Some(cancellation) = self.cancellation() else {
+            return self.node().block_on(operation);
+        };
+        // Keep the client's potentially large future in place while selecting.
+        let operation = std::pin::pin!(operation);
+        self.node().block_on(async move {
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(tikv_client::Error::ContextCanceled),
+                result = operation => result,
+            }
+        })
+    }
+}
+
+impl<PdC: tikv_client::PdClient> CopStoreAccess for TikvStore<PdC> {
+    type Pd = PdC;
+
+    fn node(&self) -> &TikvStore<PdC> {
+        self
+    }
+}
+
+impl<PdC: tikv_client::PdClient> CopStoreAccess for RequestStore<PdC> {
+    type Pd = PdC;
+
+    fn node(&self) -> &TikvStore<PdC> {
+        &self.node
+    }
+
+    fn cancellation(&self) -> Option<&UnaryCancellation> {
+        Some(&self.cancellation)
+    }
+}
+
+impl<B: CopStoreAccess> NativeCopStore for B {
+    fn for_request(&self, cancellation: UnaryCancellation) -> Arc<dyn NativeCopStore> {
+        Arc::new(RequestStore {
+            node: self.node().clone(),
+            cancellation,
+        })
+    }
+
     fn cluster_id(&self) -> u64 {
-        self.block_on(self.store().pd_client().cluster_id())
+        self.node().cluster_id()
     }
 
     fn locate(
@@ -161,9 +233,9 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         ranges: &[(Vec<u8>, Vec<u8>)],
         kv_context: &tidb_txnkv::StatementKvContext,
     ) -> Result<Vec<tikv_client::RegionWithLeader>, tikv_client::Error> {
-        self.block_on(with_statement_kv_context(kv_context, async {
-            let pd = self.store().pd_client();
-            let codec=match self.store().keyspace() {
+        self.wait(with_statement_kv_context(kv_context, async {
+            let pd = self.node().store().pd_client();
+            let codec=match self.node().store().keyspace() {
                 tikv_client::request::Keyspace::Enable {keyspace_id}=>Some(tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn,keyspace_id)?),
                 _=>None,
             };
@@ -208,7 +280,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             .map_err(|error| tikv_client::Error::StringError(error.to_string()))?;
         // Go `codecV2.EncodeRequest(CmdCop)`: prefix every unary/batched
         // range before dispatch. The native plan decodes response key fields.
-        let request=match self.store().keyspace() {
+        let request=match self.node().store().keyspace() {
             tikv_client::request::Keyspace::Enable {keyspace_id}=>tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn,keyspace_id)?.encode_coprocessor_request(&request),
             _=>request,
         };
@@ -218,9 +290,10 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             ver: region.2,
         };
         let send = self
+            .node()
             .store()
             .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats);
-        let sent = self.block_on(with_statement_kv_context(kv_context, send));
+        let sent = self.wait(with_statement_kv_context(kv_context, send));
         match sent {
             Ok((response, address)) => {
                 Ok(NativeCopSend::Response(response.encode_to_vec(), address))
@@ -256,9 +329,10 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             ),
             ..Default::default()
         };
-        let result = self.block_on(with_statement_kv_context(
+        let result = self.wait(with_statement_kv_context(
             kv_context,
-            self.store()
+            self.node()
+                .store()
                 .resolve_locks_with_opts(&native_context, Arc::clone(backoffer), opts),
         ))?;
         Ok(LockRecoveryResult {
@@ -273,7 +347,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         backoffer: &CopBackoffer,
         reason: String,
     ) -> Result<(), tikv_client::Error> {
-        self.block_on(async {
+        self.wait(async {
             backoffer
                 .lock()
                 .await
@@ -284,16 +358,19 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     }
 
     fn check_visibility(&self, start_ts: u64) -> Result<(), tikv_client::Error> {
-        self.store().check_visibility(start_ts)
+        self.node().store().check_visibility(start_ts)
     }
 
     fn invalidate_region(&self, region: (u64, u64, u64)) {
-        let pd = self.store().pd_client();
-        self.block_on(async move {
+        let pd = self.node().store().pd_client();
+        // A cancelled invalidation ends this request; its following backoff
+        // observes the same scope before a retry can start.
+        let _ = self.wait(async move {
             pd.invalidate_region_cache(tikv_client::tikv::new_region_ver_id(
                 region.0, region.1, region.2,
             ))
             .await;
+            Ok(())
         });
     }
 
@@ -304,8 +381,8 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         latest_version: u64,
     ) {
         // The reload is spawned on the store's runtime.
-        let _guard = self.runtime().enter();
-        self.store().pd_client().update_buckets_if_needed(
+        let _guard = self.node().runtime().enter();
+        self.node().store().pd_client().update_buckets_if_needed(
             tikv_client::tikv::new_region_ver_id(region.0, region.1, region.2),
             request_version,
             latest_version,
@@ -318,7 +395,7 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         max_sleep_ms: u64,
         reason: String,
     ) -> Result<(), tikv_client::Error> {
-        self.block_on(async {
+        self.wait(async {
             backoffer
                 .lock()
                 .await
