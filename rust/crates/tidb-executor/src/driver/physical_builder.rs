@@ -95,6 +95,9 @@ mod tiforth_route_edge_tests;
 #[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_reopened_route_tests.rs"]
 mod tiforth_reopened_route_tests;
+#[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_hashjoin_child_spill_tests.rs"]
+mod tiforth_hashjoin_child_spill_tests;
 #[cfg(feature = "tiforth")]
 use tiforth_route_edge::{Route, RoutePolicy};
 use tiforth_route_edge::{Open, Pull, Role, RouteEdge, RouteSet, child_edge};
