@@ -17,11 +17,15 @@ use std::fmt;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use tidb_txnkv::rpc::UnaryCancellation;
+
 /// A backend failure while acquiring or inspecting an advisory lock.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AdvisoryLockError {
     /// The requested wait budget elapsed while another session held the lock.
     Timeout,
+    /// The statement abandoned the pending lock acquisition.
+    Cancelled,
     /// The storage lock manager detected a deadlock.
     Deadlock,
     /// The lock backend could not complete the operation.
@@ -32,6 +36,7 @@ impl fmt::Display for AdvisoryLockError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Timeout => formatter.write_str("advisory lock wait timed out"),
+            Self::Cancelled => formatter.write_str("Query execution was interrupted"),
             Self::Deadlock => formatter.write_str("advisory lock deadlock"),
             Self::Internal(message) => formatter.write_str(message),
         }
@@ -39,6 +44,23 @@ impl fmt::Display for AdvisoryLockError {
 }
 
 impl std::error::Error for AdvisoryLockError {}
+
+impl AdvisoryLockError {
+    /// The native SQL diagnostic. Timeout is a successful GET_LOCK value of 0.
+    pub fn into_eval_error(self) -> Option<tidb_exprctx::EvalError> {
+        let (code, message) = match self {
+            Self::Timeout => return None,
+            Self::Cancelled => (1317, "Query execution was interrupted".to_owned()),
+            Self::Deadlock => (
+                3058,
+                "Deadlock found when trying to get user-level lock; try rolling back transaction/releasing locks and restarting lock acquisition.".to_owned(),
+            ),
+            Self::Internal(message) => (1105, message),
+        };
+        Some(tidb_exprctx::EvalError::AdvisoryLock { code, message })
+    }
+}
+
 
 /// One acquired backend lock. Dropping it must release the physical lock.
 pub trait AdvisoryLockLease: Send {
@@ -54,6 +76,18 @@ pub trait AdvisoryLockService: Send + Sync {
         name: &str,
         timeout: Duration,
     ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError>;
+
+    /// Starts an acquisition whose wait is owned by the supplied caller.
+    fn acquire_cancellable(
+        &self,
+        _name: &str,
+        _timeout: Duration,
+        _cancellation: &UnaryCancellation,
+    ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError> {
+        Err(AdvisoryLockError::Internal(
+            "this advisory lock service cannot interrupt a pending acquisition".to_owned(),
+        ))
+    }
 
     /// Returns whether some session currently owns `name`. Backends report an
     /// inspection failure as used, matching Go's `IsUsedAdvisoryLock`.
@@ -146,12 +180,62 @@ struct HeldLock {
 struct AdvisoryLockSessionState {
     service: Arc<dyn AdvisoryLockService>,
     owner: u64,
+    closed: bool,
     held: HashMap<String, HeldLock>,
 }
 
 /// One SQL session's advisory-lock ownership and reference counts.
 #[derive(Clone)]
 pub struct AdvisoryLockSession(Arc<Mutex<AdvisoryLockSessionState>>);
+
+/// A successful operation awaiting delivery to its original SQL session.
+pub struct AdvisoryLockPermit {
+    session: AdvisoryLockSession,
+    name: String,
+    lease: Option<Box<dyn AdvisoryLockLease>>,
+}
+
+impl AdvisoryLockPermit {
+    /// Makes the acquired lock or reentrant reference visible to this session.
+    /// A failed acceptance leaves a physical lease with the permit for rollback.
+    pub fn accept(&mut self) -> Result<(), AdvisoryLockError> {
+        let mut state = self
+            .session
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(AdvisoryLockError::Cancelled);
+        }
+        let owner = state.owner;
+        let entry = state.held.entry(std::mem::take(&mut self.name));
+        match (entry, self.lease.is_some()) {
+            (std::collections::hash_map::Entry::Occupied(mut held), false) => {
+                let held = held.get_mut();
+                held.references = held.references.saturating_add(1);
+            }
+            (std::collections::hash_map::Entry::Vacant(slot), true) => {
+                slot.insert(HeldLock {
+                    references: 1,
+                    owner,
+                    lease: self.lease.take().unwrap(),
+                });
+            }
+            _ => return Err(AdvisoryLockError::Internal(
+                "advisory lock ownership changed before delivery".to_owned(),
+            )),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AdvisoryLockPermit {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            lease.release();
+        }
+    }
+}
 
 impl fmt::Debug for AdvisoryLockSession {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -186,6 +270,7 @@ impl AdvisoryLockSession {
         Self(Arc::new(Mutex::new(AdvisoryLockSessionState {
             service,
             owner: 0,
+            closed: false,
             held: HashMap::new(),
         })))
     }
@@ -205,6 +290,9 @@ impl AdvisoryLockSession {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(AdvisoryLockError::Cancelled);
+        }
         if let Some(held) = state.held.get_mut(name) {
             held.references = held.references.saturating_add(1);
             return Ok(());
@@ -220,6 +308,43 @@ impl AdvisoryLockSession {
             },
         );
         Ok(())
+    }
+
+    /// Starts an interruptible backend acquisition using the originating
+    /// statement's SQL killer. Ownership requires a later acknowledgement.
+    pub fn start_wait(
+        &self,
+        killer: Arc<tidb_sqlkiller::SqlKiller>,
+        name: String,
+        timeout: Duration,
+    ) -> Result<crate::AdvisoryLockFuture, AdvisoryLockError> {
+        crate::advisory_lock_wait::start_advisory_lock(self.clone(), killer, name, timeout)
+    }
+
+    /// Waits outside the session state mutex and leaves the grant unpublished.
+    pub fn acquire_pending(
+        &self,
+        name: String,
+        timeout: Duration,
+        cancellation: &UnaryCancellation,
+    ) -> Result<AdvisoryLockPermit, AdvisoryLockError> {
+        if cancellation.is_cancelled() {
+            return Err(AdvisoryLockError::Cancelled);
+        }
+        let service = {
+            let state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.closed {
+                return Err(AdvisoryLockError::Cancelled);
+            }
+            (!state.held.contains_key(&name)).then(|| Arc::clone(&state.service))
+        };
+        let lease = service
+            .map(|service| service.acquire_cancellable(&name, timeout, cancellation))
+            .transpose()?;
+        Ok(AdvisoryLockPermit { session: self.clone(), name, lease })
     }
 
     /// Returns the source-visible owner: this connection's id, `1` for a
@@ -260,13 +385,23 @@ impl AdvisoryLockSession {
 
     /// Releases every unique lock and returns the total reference count.
     pub fn release_all(&self) -> usize {
-        let held = std::mem::take(
-            &mut self
+        self.drain(false)
+    }
+
+    /// Retires the session's lock ownership and rejects any late grant.
+    pub fn close(&self) {
+        self.drain(true);
+    }
+
+    fn drain(&self, close: bool) -> usize {
+        let held = {
+            let mut state = self
                 .0
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .held,
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.closed |= close;
+            std::mem::take(&mut state.held)
+        };
         let count = held.values().map(|lock| lock.references).sum();
         for lock in held.into_values() {
             lock.lease.release();
