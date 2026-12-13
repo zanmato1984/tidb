@@ -8,7 +8,11 @@
 //! - a Window worker root and PR-B's grants inside a data source stay
 //!   native;
 //! - a LIMIT above the Shuffle that closes the workers early, and an error in
-//!   one worker, leave no memory charge and no spill file.
+//!   one worker, leave no memory charge and no spill file;
+//! - a Shuffle on an Apply's inner side (reopened per outer row) keeps its
+//!   worker roots native, serial and parallel Apply requested, while the same
+//!   shape opened once takes the route. The expected rows are computed from
+//!   the fixture data.
 use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
@@ -31,14 +35,18 @@ const CONCURRENCY: usize = 4;
 const KEYS: i64 = 400;
 
 /// `t` has `1 + a % 3` rows per key `a`, with `v` = `a` and `w` = the row's
-/// index. Key 7's last row has `v` = 2^62, which `v * 4` overflows.
+/// index. Key 7's last row has `v` = 2^62, which `v * 4` overflows. `o`
+/// holds the [`OUTER`] values, the outer side of the Apply cases.
 fn setup() -> Vec<String> {
     let t: Vec<_> = (1..=KEYS)
         .flat_map(|a| (0..=a % 3).map(move |k| format!("({a},{k},{},{k})", if a == 7 && k == 1 { 1i64 << 62 } else { a })))
         .collect();
+    let o: Vec<_> = OUTER.iter().map(|k| format!("({k})")).collect();
     vec![
         "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)".to_owned(),
         format!("INSERT INTO t VALUES {}", t.join(",")),
+        "CREATE TABLE o (k BIGINT)".to_owned(),
+        format!("INSERT INTO o VALUES {}", o.join(",")),
     ]
 }
 
@@ -53,6 +61,8 @@ struct Run {
     events: Vec<String>,
     /// The statement tracker after the executor's close.
     after_close: i64,
+    /// The concurrency of the plan's first Apply, if it has one.
+    apply_concurrency: Option<usize>,
 }
 
 impl Fixture {
@@ -70,8 +80,14 @@ impl Fixture {
     }
 
     fn ctx(&self) -> crate::StmtContext {
+        self.apply_ctx(false)
+    }
+
+    /// `parallel` asks for a parallel Apply at executor concurrency 3, as
+    /// `tiforth_reopened_route_tests` does.
+    fn apply_ctx(&self, parallel: bool) -> crate::StmtContext {
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
-        env.session.union_concurrency = 1.0;
+        env.session.union_concurrency = if parallel { 3.0 } else { 1.0 };
         env.session.projection_concurrency = 1.0;
         env.session.shuffle_options.window_concurrency = CONCURRENCY;
         env.session.shuffle_options.stream_agg_concurrency = CONCURRENCY;
@@ -82,17 +98,23 @@ impl Fixture {
             .with_executor_chunk_sizes(32, 32)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
+            .with_parallel_apply(parallel)
             .with_txn_store(Box::new(self.store.clone()))
     }
 
     fn run(&self, sql: &str, switches: &[(&str, &str)]) -> Run {
-        let ctx = self.ctx();
+        self.run_apply(sql, switches, false)
+    }
+
+    fn run_apply(&self, sql: &str, switches: &[(&str, &str)], parallel: bool) -> Run {
+        let ctx = self.apply_ctx(parallel);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
+        let apply_concurrency = apply_concurrency(&physical);
         let switch = |name: &str| {
             switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
         };
@@ -123,7 +145,7 @@ impl Fixture {
         });
         let after_close = ctx.statement_memory().stmt_tracker().bytes_consumed();
         ctx.statement_memory().finish_statement();
-        Run { rows, table, events, after_close }
+        Run { rows, table, events, after_close, apply_concurrency }
     }
 }
 
@@ -259,5 +281,152 @@ fn early_close_and_worker_error_release_everything() {
     assert_eq!(on.rows.as_ref().unwrap_err(), error);
     let ids = worker_roots(&on.table, "StreamAgg");
     assert!(route_opens(&on.events, ids[0]) > 0, "{:#?}", on.events);
+    assert_eq!(on.after_close, 0);
+}
+
+/// The `o.k` values: the outer rows of the Apply cases, all distinct, so
+/// each opens the inner side (no Apply cache hit). Key 1 selects no group
+/// (SUM is NULL); 405 selects them all.
+const OUTER: &[i64] = &[1, 100, 250, 405];
+
+/// A correlated scalar subquery over a grouped StreamAgg on the unindexed
+/// `t.a`, which stream-agg concurrency 4 puts under a Shuffle. The
+/// correlated filter reads the aggregate's output, so it stays above the
+/// Shuffle and the StreamAgg reads the whole of `t` at each open.
+const APPLY_SQL: &str = "SELECT o.k, (SELECT /*+ NO_DECORRELATE() */ SUM(x.c) FROM \
+                         (SELECT /*+ STREAM_AGG() */ a, COUNT(w) AS c FROM t GROUP BY a) x \
+                         WHERE x.a + x.c <= o.k) AS s FROM o";
+
+/// [`APPLY_SQL`]'s inner side for `o.k` = 250, opened once (no Apply).
+const ONCE_SQL: &str = "SELECT SUM(x.c) FROM \
+                        (SELECT /*+ STREAM_AGG() */ a, COUNT(w) AS c FROM t GROUP BY a) x \
+                        WHERE x.a + x.c <= 250";
+
+/// The inner side's value for `o.k` = `k`, from [`setup`]'s data: key `a`
+/// has `c` = `1 + a % 3` rows, and the groups with `a + c <= k` are summed.
+fn inner_sum(k: i64) -> String {
+    let counts: Vec<i64> = (1..=KEYS).map(|a| (a, 1 + a % 3)).filter(|(a, c)| a + c <= k).map(|(_, c)| c).collect();
+    if counts.is_empty() {
+        "<nil>".to_owned()
+    } else {
+        counts.iter().sum::<i64>().to_string()
+    }
+}
+
+/// The rows of [`APPLY_SQL`], sorted as [`Fixture::run_apply`] sorts them.
+fn apply_rows() -> Vec<String> {
+    let mut rows: Vec<_> = OUTER.iter().map(|k| format!("{k} {}", inner_sum(*k))).collect();
+    rows.sort();
+    rows
+}
+
+/// The concurrency of the first Apply in `plan`, if it has one.
+fn apply_concurrency(plan: &PhysicalPlan) -> Option<usize> {
+    if let PhysicalPlan::Apply(apply) = plan {
+        return Some(apply.concurrency);
+    }
+    plan.children().iter().find_map(apply_concurrency)
+}
+
+/// The built tree, for failure messages.
+fn plan_text(table: &[record::Entry]) -> String {
+    table
+        .iter()
+        .map(|entry| {
+            format!(
+                "{}{} allowed={:?} open={:?} pull={:?} shuffle={}{}\n",
+                "  ".repeat(entry.depth),
+                entry.plan,
+                entry.allowed,
+                entry.edge.open,
+                entry.edge.pull,
+                u8::from(entry.edge.in_shuffle),
+                u8::from(entry.edge.shuffle_worker),
+            )
+        })
+        .collect()
+}
+
+/// Every open of node `id`, native or routed.
+fn plan_opens(events: &[String], id: i32) -> usize {
+    let prefix = format!("open_plan {id} ");
+    events.iter().filter(|event| event.starts_with(&prefix)).count()
+}
+
+/// The `kind` entries built at the root of a Shuffle's worker inside a
+/// reopened subtree: below a Shuffle on a worker's edge, which is not
+/// `shuffle_worker` because it is reopened. Panics with the tree if a
+/// `kind` entry below a Shuffle is not reopened.
+fn reopened_in_shuffle<'a>(table: &'a [record::Entry], kind: &str) -> Vec<&'a record::Entry> {
+    use super::tiforth_route_edge::Open;
+    let prefix = format!("{kind}_");
+    let entries: Vec<_> = table.iter().filter(|entry| entry.edge.in_shuffle && entry.plan.starts_with(&prefix)).collect();
+    for entry in &entries {
+        assert_eq!(entry.edge.open, Open::Reopened, "{}:\n{}", entry.plan, plan_text(table));
+        assert!(!entry.edge.shuffle_worker, "{}:\n{}", entry.plan, plan_text(table));
+    }
+    entries
+}
+
+#[test]
+fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
+    use super::tiforth_route_edge::{Open, Route};
+    let fixture = Fixture::new();
+    let expected = apply_rows();
+    for parallel in [false, true] {
+        let name = if parallel { "parallel" } else { "serial" };
+        let off = fixture.run_apply(APPLY_SQL, OFF, parallel);
+        assert_eq!(off.rows.as_ref().unwrap(), &expected, "{name}: routes off");
+        // Plan shape: an Apply whose inner side has the StreamAgg under a
+        // Shuffle, both reopened. Go's `SafeClone` refuses a
+        // PhysicalShuffle, so a parallel Apply requested over this inner
+        // side runs serially (`enable_parallel_apply`, `build_apply`).
+        let concurrency = off.apply_concurrency.unwrap_or_else(|| panic!("{name}: no Apply:\n{}", plan_text(&off.table)));
+        assert!(concurrency <= 1, "{name}: Apply concurrency {concurrency}:\n{}", plan_text(&off.table));
+        let shuffles: Vec<_> = off.table.iter().filter(|entry| entry.plan.starts_with("Shuffle_")).collect();
+        assert!(!shuffles.is_empty(), "{name}: no Shuffle:\n{}", plan_text(&off.table));
+        assert!(shuffles.iter().all(|entry| entry.edge.open == Open::Reopened), "{name}:\n{}", plan_text(&off.table));
+        let workers = reopened_in_shuffle(&off.table, "StreamAgg");
+        assert!(!workers.is_empty(), "{name}: no StreamAgg below the Shuffle:\n{}", plan_text(&off.table));
+        let id: i32 = workers[0].plan["StreamAgg_".len()..].parse().unwrap();
+        assert!(workers.iter().all(|entry| entry.plan == workers[0].plan), "{name}:\n{}", plan_text(&off.table));
+        assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
+
+        let on = fixture.run_apply(APPLY_SQL, ALL_ON, parallel);
+        assert_eq!(on.rows.as_ref().unwrap(), &expected, "{name}: routes on");
+        // No worker root of the reopened Shuffle admits StreamAgg ...
+        assert_eq!(worker_roots(&on.table, "StreamAgg"), Vec::<i32>::new(), "{name}:\n{}", plan_text(&on.table));
+        let workers = reopened_in_shuffle(&on.table, "StreamAgg");
+        assert_eq!(workers.len(), reopened_in_shuffle(&off.table, "StreamAgg").len(), "{name}");
+        for entry in &workers {
+            assert!(!entry.allowed.contains(Route::StreamAgg), "{name}: {}:\n{}", entry.plan, plan_text(&on.table));
+        }
+        // ... and none opened a route, while the native worker roots were
+        // opened (on the caller's thread: the Apply is serial) for the
+        // outer rows.
+        assert_eq!(route_opens(&on.events, id), 0, "{name}: {:#?}", on.events);
+        let native = plan_opens(&on.events, id);
+        assert!(native >= OUTER.len(), "{name}: StreamAgg_{id} opened {native} times: {:#?}", on.events);
+        assert_eq!(on.after_close, 0, "{name}");
+    }
+}
+
+#[test]
+fn stream_agg_shuffle_opened_once_routes_at_worker_roots() {
+    // The control for the Apply case: the same StreamAgg under a Shuffle,
+    // built and opened once, takes the route at each worker root.
+    let fixture = Fixture::new();
+    let expected = vec![inner_sum(250)];
+    let off = fixture.run(ONCE_SQL, OFF);
+    assert_eq!(off.rows.as_ref().unwrap(), &expected);
+    assert_eq!(off.apply_concurrency, None);
+    let ids = worker_roots(&off.table, "StreamAgg");
+    assert_eq!(ids.len(), CONCURRENCY, "{}", plan_text(&off.table));
+    assert!(ids.iter().all(|id| *id == ids[0]));
+    assert_eq!(route_opens(&off.events, ids[0]), 0);
+    let on = fixture.run(ONCE_SQL, ALL_ON);
+    assert_eq!(on.rows.as_ref().unwrap(), &expected);
+    assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
+    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
     assert_eq!(on.after_close, 0);
 }
