@@ -22,6 +22,7 @@ tidb-tiflash = { path = "../tidb-tiflash" }
 tidb-trxevents = { path = "../tidb-trxevents" }
 tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-context = { path = "../tidb-context" }
+tidb-hack = { path = "../tidb-hack" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-paging = { path = "../tidb-paging" }

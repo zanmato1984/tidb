@@ -666,3 +666,5 @@ mod tests {
 
 }
 
+
+pub use tidb_distsql::select_response::{row_parity_replay_response, row_parity_replay_consumed};
