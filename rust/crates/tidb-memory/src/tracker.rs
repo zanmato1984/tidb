@@ -652,6 +652,13 @@ impl Tracker {
         self.limits.lock().unwrap().hard
     }
 
+    /// The soft byte limit, 80% of the hard one; `<= 0` means none. A
+    /// consume whose `consumed + released` reaches it runs the soft-limit
+    /// action.
+    pub fn get_bytes_soft_limit(&self) -> i64 {
+        self.limits.lock().unwrap().soft
+    }
+
     /// Whether consumption reached the hard limit (Go `CheckExceed`).
     pub fn check_exceed(&self) -> bool {
         let hard = self.limits.lock().unwrap().hard;
