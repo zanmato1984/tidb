@@ -613,16 +613,20 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             });
         }
         // Go `waitPartialWorkerAndCloseOutputChs`: the inputs left in
-        // `inputCh` release their chunks.
+        // `inputCh` release their chunks. Go does it before the final
+        // workers can end, so before `finalOutputCh` closes; holding an
+        // output sender until the release keeps that order for `Close`.
         {
             let wait_group = Arc::clone(&partial_wait_group);
             let mem_tracker = Arc::clone(&self.mem_tracker);
             let stats = self.stats.clone();
+            let final_output_sender = final_output_sender.clone();
             std::thread::spawn(move || {
                 wait_group.wait();
                 while let Ok(input) = input_ch.try_recv() {
                     mem_tracker.consume(-input.chk.memory_usage());
                 }
+                drop(final_output_sender);
                 if let Some(stats) = stats {
                     stats.add_partial_wall_time(partial_start);
                 }
@@ -938,10 +942,13 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
         }
         if self.parallel_exec_valid {
             if let Some(mut parallel) = self.parallel.take() {
-                // Go `close(e.finishCh)`, then the channels drain.
+                // Go `close(e.finishCh)`, then `channel.Clear(e.finalOutputCh)`:
+                // wait until every worker and the fetcher have ended, so none
+                // of them consumes after the tracker is cleared below or
+                // touches the child after its close (#45).
                 parallel.pending = None;
                 parallel.finish_ch = None;
-                while parallel.final_output_ch.try_recv().is_ok() {}
+                while parallel.final_output_ch.recv().is_ok() {}
             }
             self.executed = false;
             self.mem_tracker.replace_bytes_used(0);
@@ -976,3 +983,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
         self.meta.new_chunk()
     }
 }
+
+#[cfg(test)]
+#[path = "agg_hash_close_tests.rs"]
+mod close_tests;

@@ -6704,6 +6704,7 @@ dependencies = [
  "tidb-murmur3",
  "tidb-set",
  "tidb-spill-storage",
+ "tidb-sqlkiller",
  "tidb-tracing",
  "tidb-variable",
  "tracing",
