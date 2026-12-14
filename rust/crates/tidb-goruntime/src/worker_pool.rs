@@ -73,6 +73,9 @@ struct LaneActivity {
 struct LaneActivityState {
     in_flight: usize,
     closed: bool,
+    // Tasks `submit_or_queue` accepted while every slot was in use. A slot
+    // that frees takes the first of them (`LaneActivityGuard`).
+    pending: VecDeque<LaneTask>,
 }
 
 /// A per-executor view of a process-wide registry of reusable lanes for work
@@ -99,6 +102,7 @@ impl LanePool {
                 state: Mutex::new(LaneActivityState {
                     in_flight: 0,
                     closed: false,
+                    pending: VecDeque::new(),
                 }),
                 done: Condvar::new(),
             }),
@@ -130,21 +134,36 @@ impl LanePool {
             }
             state.in_flight += 1;
         }
-        let activity = Arc::clone(&self.activity);
-        let result = self.shared.sender.send(Box::new(move || {
-            let _guard = LaneActivityGuard { activity };
-            task();
-        }));
-        if result.is_err() {
+        start_on_slot(&self.shared.sender, &self.activity, Box::new(task))
+    }
+
+    /// [`Self::submit`] for a caller that must not wait for a slot, such as
+    /// a thread of the shared CPU pool ([`on_shared_pool`]): with every slot
+    /// in use the task is queued, and the next task of this view to finish
+    /// starts it on the slot it frees, whichever caller submitted either.
+    /// The queued task runs on a lane thread, never under this view's lock.
+    /// Returns whether the task was queued; fails only once the view is
+    /// closed.
+    pub fn submit_or_queue<F>(&self, task: F) -> Result<bool, ()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        {
             let mut state = self
                 .activity
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = state.in_flight.saturating_sub(1);
-            self.activity.done.notify_all();
+            if state.closed {
+                return Err(());
+            }
+            if state.in_flight >= self.width {
+                state.pending.push_back(Box::new(task));
+                return Ok(true);
+            }
+            state.in_flight += 1;
         }
-        result.map_err(|_| ())
+        start_on_slot(&self.shared.sender, &self.activity, Box::new(task)).map(|()| false)
     }
 
     /// Waits for every task currently admitted through this executor view.
@@ -166,19 +185,61 @@ impl LanePool {
     }
 }
 
+/// Sends `task` to the lane set on a slot already counted in `in_flight`.
+/// The slot is returned when the task ends, unwinding included, or here if
+/// the send fails.
+fn start_on_slot(
+    sender: &std::sync::mpsc::SyncSender<LaneTask>,
+    activity: &Arc<LaneActivity>,
+    task: LaneTask,
+) -> Result<(), ()> {
+    let guard = LaneActivityGuard {
+        activity: Arc::clone(activity),
+        sender: sender.clone(),
+    };
+    let result = sender.send(Box::new(move || {
+        let _guard = guard;
+        task();
+    }));
+    // A failed send drops the task with its guard, which returns the slot
+    // (and hands it on to a queued task, whose own send fails the same way).
+    result.map_err(|_| ())
+}
+
 struct LaneActivityGuard {
     activity: Arc<LaneActivity>,
+    sender: std::sync::mpsc::SyncSender<LaneTask>,
 }
 
 impl Drop for LaneActivityGuard {
+    /// Returns the slot, or hands it to the first queued task. Only the
+    /// hand-over happens under the lock: the queued task is sent after it is
+    /// released and runs on a lane thread, so a slow task never holds the
+    /// view's lock.
     fn drop(&mut self) {
-        let mut state = self
-            .activity
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.in_flight = state.in_flight.saturating_sub(1);
-        self.activity.done.notify_all();
+        let next = {
+            let mut state = self
+                .activity
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = if state.closed {
+                None
+            } else {
+                state.pending.pop_front()
+            };
+            if next.is_none() {
+                state.in_flight = state.in_flight.saturating_sub(1);
+                self.activity.done.notify_all();
+            }
+            next
+        };
+        if let Some(task) = next {
+            // The slot stays counted for `task`. The set has a lane per slot
+            // and this one is free once this task returns, so the send does
+            // not wait for long.
+            let _ = start_on_slot(&self.sender, &self.activity, task);
+        }
     }
 }
 impl Drop for LanePool {
@@ -189,7 +250,17 @@ impl Drop for LanePool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
+        // Queued tasks never started and own no slot: drop them unrun,
+        // outside the lock.
+        let pending = std::mem::take(&mut state.pending);
         self.activity.done.notify_all();
+        drop(state);
+        drop(pending);
+        let mut state = self
+            .activity
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while state.in_flight != 0 {
             state = self
                 .activity
@@ -307,6 +378,21 @@ struct Shared {
 
 static PUBLIC_POOL: OnceLock<Arc<Shared>> = OnceLock::new();
 
+thread_local! {
+    // Set on every worker thread of a pool that all statements share.
+    static SHARED_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is a worker of a CPU pool that all statements
+/// share ([`PUBLIC_POOL`]). Such a thread must not block on external I/O:
+/// work that may block goes to a lane instead (`LanePool::submit_or_queue`).
+/// Lane sets (`LanePool`), owned by one executor at a time, and
+/// [`spawn_lane`] threads are not shared pools.
+#[must_use]
+pub fn on_shared_pool() -> bool {
+    SHARED_POOL_WORKER.get()
+}
+
 fn shared() -> &'static Arc<Shared> {
     PUBLIC_POOL.get_or_init(|| {
         // Go's GOMAXPROCS: one worker per core. Every task on this pool is
@@ -348,6 +434,7 @@ fn start_public_pool(workers: usize) -> Arc<Shared> {
 }
 
 fn worker_loop(shared: Arc<Shared>) {
+    SHARED_POOL_WORKER.set(true);
     loop {
         let task = {
             let mut state = shared
@@ -774,5 +861,106 @@ mod tests {
         let out = map((0..8).map(|i| move || vec![i; 3]), 4);
         assert_eq!(out.len(), 8);
         assert_eq!(out[7], vec![7, 7, 7]);
+    }
+
+    fn lane_thread_name() -> String {
+        std::thread::current().name().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn submit_or_queue_queues_on_a_full_view_and_the_freed_slot_starts_it() {
+        let lanes = LanePool::new("test-queue-handover", 1);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started, starting) = std::sync::mpsc::channel();
+        let (ran, runs) = std::sync::mpsc::channel();
+        lanes
+            .submit(move || {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+            })
+            .unwrap();
+        starting.recv().unwrap();
+        // Every slot is in use: the task is queued, and the call returns
+        // without waiting for one.
+        let queued_ran = ran.clone();
+        assert!(lanes
+            .submit_or_queue(move || queued_ran.send(lane_thread_name()).unwrap())
+            .unwrap());
+        assert_eq!(lanes.activity.state.lock().unwrap().pending.len(), 1);
+        assert!(runs.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        // The slot that frees starts it, on a lane thread.
+        release.send(()).unwrap();
+        assert_eq!(runs.recv().unwrap(), "test-queue-handover");
+        lanes.wait();
+        let state = lanes.activity.state.lock().unwrap();
+        assert_eq!((state.in_flight, state.pending.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_queued_task_runs_outside_the_view_lock() {
+        // The queued task submits again: under the view's lock it would
+        // deadlock, and a slow queued task would hold every submitter.
+        let lanes = Arc::new(LanePool::new("test-queue-unlocked", 1));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel();
+        lanes.submit(move || released.recv().unwrap()).unwrap();
+        let inner = Arc::clone(&lanes);
+        lanes
+            .submit_or_queue(move || {
+                assert!(inner.activity.state.try_lock().is_ok(), "ran under the view lock");
+                let done = done.clone();
+                inner.submit_or_queue(move || done.send(()).unwrap()).unwrap();
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the task queued by a queued task ran");
+        lanes.wait();
+    }
+
+    #[test]
+    fn closing_a_view_drops_queued_tasks_unrun() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let lanes = LanePool::new("test-queue-close", 1);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        lanes.submit(move || released.recv().unwrap()).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = Dropped(Arc::clone(&dropped));
+        lanes
+            .submit_or_queue(move || {
+                let _capture = capture;
+                panic!("a queued task of a closed view must not run");
+            })
+            .unwrap();
+        let activity = Arc::clone(&lanes.activity);
+        let closer = std::thread::spawn(move || drop(lanes));
+        // Close drops the queued task while the running one still holds
+        // its slot.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dropped.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "queued capture kept after close");
+            std::thread::yield_now();
+        }
+        assert!(activity.state.lock().unwrap().closed);
+        release.send(()).unwrap();
+        closer.join().unwrap();
+        assert_eq!(activity.state.lock().unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn only_public_pool_workers_are_marked_shared() {
+        assert!(!on_shared_pool(), "a test thread is not a pool worker");
+        assert!(submit(on_shared_pool), "a public pool worker is marked");
+        let lanes = LanePool::new("test-not-shared", 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        lanes.submit(move || tx.send(on_shared_pool()).unwrap()).unwrap();
+        assert!(!rx.recv().unwrap(), "a lane is not a shared pool");
+        assert!(!spawn_lane("test-not-shared-lane", on_shared_pool).recv().unwrap());
     }
 }

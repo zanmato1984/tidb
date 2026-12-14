@@ -402,6 +402,11 @@ struct RunHelp {
     // running work: queued work up to this many needs no lane pull, and a
     // producer wake needs no pool poll.
     idle: usize,
+    // Those of `idle` that are threads of the shared CPU pool (the V2
+    // HashJoin's probe fetcher waits here from one): they take CPU steps and
+    // producer polls, never an I/O step, which may block on a native read
+    // (`worker_pool::on_shared_pool`).
+    idle_pool: usize,
     running: usize,
     // Lane pulls submitted and not yet run, [CPU, I/O].
     pulls: [usize; 2],
@@ -418,6 +423,21 @@ enum Help {
 }
 
 impl RunHelp {
+    /// Counts the calling thread as idle in this run's waiting loop.
+    fn add_idle(&mut self) {
+        self.idle += 1;
+        self.idle_pool += usize::from(worker_pool::on_shared_pool());
+    }
+
+    /// The calling thread, counted by `add_idle`, leaves the idle count.
+    fn remove_idle(&mut self) {
+        self.idle -= 1;
+        self.idle_pool -= usize::from(worker_pool::on_shared_pool());
+    }
+
+    /// The next piece of work for the calling waiting thread. A thread of
+    /// the shared CPU pool takes no I/O step: it would block a pool thread
+    /// on a native read, which goes to the run's I/O lane instead.
     fn take(&mut self) -> Option<Help> {
         if !self.assist {
             return None;
@@ -429,7 +449,11 @@ impl RunHelp {
             self.helped_polls += 1;
             return Some(Help::Poll(producer));
         }
-        let step = self.cpu.pop_front().or_else(|| self.io.pop_front())?;
+        let step = if worker_pool::on_shared_pool() {
+            self.cpu.pop_front()?
+        } else {
+            self.cpu.pop_front().or_else(|| self.io.pop_front())?
+        };
         self.helped_steps += 1;
         self.running += 1;
         Some(Help::Step(step))
@@ -487,16 +511,22 @@ impl OutletState {
         {
             return [0, 0];
         }
-        let capacity = if help.assist {
-            help.idle + usize::from(here && helping(outlet))
+        let this = usize::from(here && helping(outlet));
+        let (capacity, pool) = if help.assist {
+            let this_pool = if worker_pool::on_shared_pool() { this } else { 0 };
+            (help.idle + this, help.idle_pool + this_pool)
         } else {
-            0
+            (0, 0)
         };
         let cpu = help.cpu.len().saturating_sub(help.pulls[0]);
         let io = help.io.len().saturating_sub(help.pulls[1]);
-        // A waiting thread takes CPU steps first (`RunHelp::take`).
+        // A waiting thread takes CPU steps first (`RunHelp::take`), and a
+        // shared pool thread takes nothing else: count the CPU steps it
+        // takes against it first, so the I/O steps left to the others are
+        // those that other idle threads can take.
         let cpu_kept = capacity.min(cpu);
-        let io_kept = (capacity - cpu_kept).min(io);
+        let cpu_by_others = cpu_kept - pool.min(cpu_kept);
+        let io_kept = (capacity - pool - cpu_by_others).min(io);
         let missing = [cpu - cpu_kept, io - io_kept];
         help.pulls[0] += missing[0];
         help.pulls[1] += missing[1];
@@ -580,6 +610,37 @@ fn helping(outlet: &Outlet) -> bool {
     HELPING.get() == std::ptr::from_ref(outlet) as usize
 }
 
+/// The calling thread's `HELPING` and `POLLING` marks, for tests.
+#[cfg(test)]
+pub(super) fn help_marks() -> (usize, usize) {
+    (HELPING.get(), POLLING.get())
+}
+
+/// `HELPING`, and `POLLING` for a producer poll, set to one outlet while the
+/// calling waiting thread runs that run's help work; the outer values come
+/// back on drop, an unwind included.
+struct HelpMarks {
+    outer: usize,
+    outer_poll: usize,
+}
+
+impl HelpMarks {
+    fn enter(outlet: &Outlet, polling: bool) -> Self {
+        let here = std::ptr::from_ref(outlet) as usize;
+        Self {
+            outer: HELPING.replace(here),
+            outer_poll: POLLING.replace(if polling { here } else { 0 }),
+        }
+    }
+}
+
+impl Drop for HelpMarks {
+    fn drop(&mut self) {
+        POLLING.set(self.outer_poll);
+        HELPING.set(self.outer);
+    }
+}
+
 /// The waiting writer's demand on an outlet, from `take` or `prime` until
 /// it returns. It opens an on-demand run's gate while no page is there, and
 /// the writer counts as an idle waiting thread while it can take the run's
@@ -597,11 +658,20 @@ struct WriterDemand<'a> {
 
 impl<'a> WriterDemand<'a> {
     fn enter(outlet: &'a Outlet) -> Self {
+        // A writer waits here, and may run native reads when it is not a
+        // shared CPU pool thread: never from an async runtime's worker,
+        // which the coprocessor client's responses need.
+        debug_assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "a TiForth writer waits on an async runtime thread"
+        );
         let mut counted = false;
         if let Some(help) = lock(&outlet.state).help.as_mut() {
             help.waiting += 1;
             counted = help.assist;
-            help.idle += usize::from(counted);
+            if counted {
+                help.add_idle();
+            }
         }
         Self {
             outlet: Some(outlet),
@@ -617,7 +687,7 @@ impl<'a> WriterDemand<'a> {
         }
         let outlet = self.outlet?;
         self.counted = false;
-        state.help.as_mut()?.idle -= 1;
+        state.help.as_mut()?.remove_idle();
         Some(state.handoff(outlet))
     }
 
@@ -627,7 +697,7 @@ impl<'a> WriterDemand<'a> {
             return;
         }
         if let Some(help) = state.help.as_mut().filter(|help| help.assist) {
-            help.idle += 1;
+            help.add_idle();
             self.counted = true;
         }
     }
@@ -636,7 +706,9 @@ impl<'a> WriterDemand<'a> {
         let outlet = self.outlet.take()?;
         let help = state.help.as_mut()?;
         help.waiting -= 1;
-        help.idle -= usize::from(std::mem::take(&mut self.counted));
+        if std::mem::take(&mut self.counted) {
+            help.remove_idle();
+        }
         Some(state.handoff(outlet))
     }
 }
@@ -771,8 +843,15 @@ impl Outlet {
     /// calling thread is this run's waiting thread polling its producer and
     /// the gate is open. A wake of the producer meanwhile is kept as for any
     /// wake during a poll, so the producer is polled again after it.
-    fn runs_inline(&self) -> bool {
+    ///
+    /// `io`: an I/O step or a native read. Those never run on a shared CPU
+    /// pool thread (the V2 HashJoin's probe fetcher polls from one): they go
+    /// to the run's I/O lane.
+    fn runs_inline(&self, io: bool) -> bool {
         if POLLING.get() != std::ptr::from_ref(self) as usize {
+            return false;
+        }
+        if io && worker_pool::on_shared_pool() {
             return false;
         }
         #[cfg(test)]
@@ -860,27 +939,28 @@ impl Outlet {
         // loop right after, so it keeps what was left to it. A step may run
         // long: what was left to this thread goes to the lanes and the pool,
         // unless another waiting thread is idle.
-        state.help.as_mut().expect("a helped run").idle -= 1;
+        state.help.as_mut().expect("a helped run").remove_idle();
         let handoff = matches!(work, Help::Step(_)).then(|| state.handoff(self));
         drop(state);
         if let Some(handoff) = handoff {
             handoff.submit();
         }
-        let here = std::ptr::from_ref(self) as usize;
-        let outer = HELPING.replace(here);
         let polling = matches!(work, Help::Poll(_));
-        let outer_poll = POLLING.replace(if polling { here } else { 0 });
-        match work {
-            Help::Step(step) => {
-                step();
-                self.step_done();
+        {
+            // Restored on every exit, an unwind included: a caller up the
+            // stack (the V2 probe fetcher on a pool thread) may recover the
+            // panic and keep the thread for other runs.
+            let _marks = HelpMarks::enter(self, polling);
+            match work {
+                Help::Step(step) => {
+                    step();
+                    self.step_done();
+                }
+                Help::Poll(task) => HostTask::poll_once(&task),
             }
-            Help::Poll(task) => HostTask::poll_once(&task),
         }
-        POLLING.set(outer_poll);
-        HELPING.set(outer);
         let mut state = lock(&self.state);
-        state.help.as_mut().expect("a helped run").idle += 1;
+        state.help.as_mut().expect("a helped run").add_idle();
         (state, true)
     }
 
@@ -901,7 +981,9 @@ impl Outlet {
         let mut state = lock(&self.state);
         let help = state.help.as_mut().expect("a helped run");
         let counted = help.assist;
-        help.idle += usize::from(counted);
+        if counted {
+            help.add_idle();
+        }
         loop {
             if !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                 break;
@@ -921,7 +1003,9 @@ impl Outlet {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
-        state.help.as_mut().expect("a helped run").idle -= usize::from(counted);
+        if counted {
+            state.help.as_mut().expect("a helped run").remove_idle();
+        }
     }
 
     fn check_producer(&self) -> Result<(), ExecError> {
@@ -1958,13 +2042,18 @@ impl Drop for Carried {
     }
 }
 
-/// The pulled step on this thread has returned: a producer wake from here
-/// on is kept for this thread (`HostTask::carry`), such as the one its
-/// result sends.
-fn carry_from_here() {
+/// The pulled step of `outlet`'s run on this thread has returned: a
+/// producer wake from here on is kept for this thread (`HostTask::carry`),
+/// such as the one its result sends. Only for the run whose pool job this
+/// thread carries: a step of another run that this thread ran meanwhile
+/// (helping that run from a waiting loop inside the job) opens nothing.
+fn carry_from_here(outlet: &Outlet) {
+    let here = std::ptr::from_ref(outlet) as usize;
     CARRIED.with(|carried| {
-        if let Some((_, _, open)) = carried.borrow_mut().as_mut() {
-            *open = true;
+        if let Some((carried, _, open)) = carried.borrow_mut().as_mut() {
+            if *carried == here {
+                *open = true;
+            }
         }
     });
 }

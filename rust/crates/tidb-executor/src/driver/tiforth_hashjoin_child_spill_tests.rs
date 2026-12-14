@@ -187,7 +187,11 @@ impl Fixture {
     }
 
     fn run_sql(&self, sql: &str, v2: bool, quota: i64, parallel: bool, switches: &[(&str, &str)]) -> Run {
-        let ctx = self.apply_ctx(v2, quota, parallel);
+        self.run_with(sql, self.apply_ctx(v2, quota, parallel), switches)
+    }
+
+    /// [`Self::run_sql`] in `ctx`.
+    fn run_with(&self, sql: &str, ctx: crate::StmtContext, switches: &[(&str, &str)]) -> Run {
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -701,3 +705,57 @@ fn refund_after_each_round(arm: &str, switches: &[(&str, &str)]) -> Rounds {
     memory.finish_statement();
     rounds
 }
+
+/// The COUNT route the V2 join's probe edge already admits, resident (no
+/// spill action is registered). The probe fetcher waits for it from a
+/// shared pool thread, so its native reads now go to the run's I/O lane
+/// instead of running inline there (#tiforth-general:#34 item 3, PR 1).
+/// That must not change what the statement is charged or what EXPLAIN
+/// ANALYZE reports: RU, the coprocessor counters, and every plan node's
+/// rows and coprocessor tasks are the same with the routes off and on.
+#[test]
+fn v2_probe_count_route_keeps_ru_and_cop_stats() {
+    use super::tiforth_route_edge::Pull;
+    use tidb_execdetails::ruv2_metrics::{RUV2Metrics, total_ru};
+    use tidb_execdetails::runtime_stats::RuntimeStatsColl;
+    let fixture = Fixture::new();
+    let expected = rows();
+    let measure = |switches: &[(&str, &str)]| {
+        let metrics = Arc::new(RUV2Metrics::new());
+        let coll = Arc::new(RuntimeStatsColl::new(None));
+        let ctx = fixture
+            .ctx(true, 1 << 30)
+            .with_tmp_storage_on_oom(false)
+            .with_ruv2_metrics(Some(metrics.clone()))
+            .with_executor_runtime_stats_source(Some(coll.clone()));
+        let run = fixture.run_with(SQL, ctx, switches);
+        let nodes: Vec<_> = (0..512_i64)
+            .map(|id| (id, coll.get_plan_act_rows(id), coll.get_cop_count_and_rows(id)))
+            .filter(|(_, rows, (tasks, cop_rows))| *rows != 0 || *tasks != 0 || *cop_rows != 0)
+            .collect();
+        let ru = (
+            total_ru(Some(&metrics), tidb_variable::slow_log::ruv2_weights(), 0.0, 0.0),
+            metrics.resource_manager_read_cnt(),
+            metrics.tikv_coprocessor_response_bytes(),
+            metrics.result_chunk_cells(),
+        );
+        (run, nodes, ru)
+    };
+    let (off, off_nodes, off_ru) = measure(OFF);
+    let (on, on_nodes, on_ru) = measure(ALL_ON);
+    assert_eq!(off.rows, expected);
+    assert_eq!(on.rows, expected);
+    let probe: Vec<_> = join_aggs(&off.table)
+        .into_iter()
+        .filter(|(_, pull)| *pull == Pull::Pool)
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(probe.len(), 1, "{:#?}", off.table);
+    assert_eq!(route_opens(&off.events, probe[0]), 0);
+    assert_eq!(route_opens(&on.events, probe[0]), 1, "the probe-side COUNT route: {:#?}", on.events);
+    assert!(!off_nodes.is_empty());
+    assert_eq!(on_nodes, off_nodes, "plan rows and coprocessor tasks");
+    assert_eq!(on_ru, off_ru, "RU, read count, cop response bytes, result cells");
+    assert_eq!(on.after_close, (0, 0));
+}
+

@@ -313,9 +313,10 @@ impl HostDispatch {
     /// whose steps may run now, so no other step of it could run meanwhile
     /// or wait for this one, and the outlet's waiting
     /// thread is polling the producer with the gate open
-    /// (`Outlet::runs_inline`).
-    fn runs_inline(&self) -> bool {
-        let inline = self.tasks.load(Ordering::SeqCst) == 1 && self.outlet.runs_inline();
+    /// (`Outlet::runs_inline`). `io`: an I/O step or a native read, which
+    /// never runs inline on a shared CPU pool thread.
+    fn runs_inline(&self, io: bool) -> bool {
+        let inline = self.tasks.load(Ordering::SeqCst) == 1 && self.outlet.runs_inline(io);
         #[cfg(test)]
         if inline {
             self.outlet.jobs.inline_step();
@@ -406,7 +407,7 @@ impl HostDispatch {
     /// Runs a host step that is not a BP callback, such as a native read,
     /// under this run's admission: the run is not joined until it returns.
     fn spawn(&self, io: bool, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        if self.runs_inline() {
+        if self.runs_inline(io) {
             // Already in the step scope: the producer runs in it.
             step();
             return Ok(());
@@ -466,7 +467,8 @@ where
         lane: TaskHintType,
         step: impl FnOnce() -> TaskStatus + Send + 'static,
     ) -> Result<TaskStatus, T::Error> {
-        if self.runs_inline() {
+        let io = matches!(lane, TaskHintType::Io);
+        if self.runs_inline(io) {
             // Already in the step scope, and the producer cannot reach its
             // join while the step runs inside its poll.
             return Ok(step());
@@ -475,6 +477,7 @@ where
         let ticket = DispatchTicket::new(step, &self.drain);
         let queued = ticket.0.clone();
         let scope = self.scope.clone();
+        let outlet = self.outlet.clone();
         let worker = move || {
             let work = lock(&queued).take();
             if let Some(Work { step, _admission }) = work {
@@ -483,11 +486,11 @@ where
                     return;
                 }
                 let result = scope.enter(step);
-                super::carry_from_here();
+                super::carry_from_here(&outlet);
                 let _ = reply.send(result);
             }
         };
-        self.submit(matches!(lane, TaskHintType::Io), Box::new(worker))
+        self.submit(io, Box::new(worker))
             .map_err(|()| T::Error::host("TiDB BP I/O lanes closed"))?;
         let result = done
             .await
@@ -1204,20 +1207,42 @@ impl Drop for LaneTicket {
     }
 }
 
+/// Test count: I/O work a shared pool thread queued on a full lane.
+#[cfg(test)]
+pub(super) static QUEUED_FROM_POOL: AtomicUsize = AtomicUsize::new(0);
+
+/// Submits one pull or step to the run's I/O lanes. A thread of the shared
+/// CPU pool (the V2 HashJoin's probe fetcher waits for this run from one)
+/// does not wait for a free lane: the work is queued and the lane task that
+/// frees a slot starts it (`LanePool::submit_or_queue`). Any other thread
+/// waits for a slot, as before.
 fn submit_io(
     io: &LanePool,
     failure: &Option<LaneFailure>,
     step: impl FnOnce() + Send + 'static,
 ) -> Result<(), ()> {
-    let Some(failure) = failure else { return io.submit(step) };
+    let submit = |task: Box<dyn FnOnce() + Send + 'static>| {
+        if worker_pool::on_shared_pool() {
+            let queued = io.submit_or_queue(task)?;
+            #[cfg(test)]
+            if queued {
+                QUEUED_FROM_POOL.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = queued;
+            Ok(())
+        } else {
+            io.submit(task)
+        }
+    };
+    let Some(failure) = failure else { return submit(Box::new(step)) };
     if failure.failed.load(Ordering::Acquire) {
         return Err(());
     }
     let mut ticket = LaneTicket(Some(failure.clone()));
-    io.submit(move || {
+    submit(Box::new(move || {
         step();
         ticket.0.take();
-    })
+    }))
 }
 
 /// SQL writer's side of one producer. A one-shot executor opens this

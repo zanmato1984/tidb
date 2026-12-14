@@ -4883,6 +4883,356 @@ mod executor_thread_rules {
             },
         );
     }
+
+    // V2 HashJoin probe: the TiForth fragment under the probe fetcher is
+    // pulled from the shared CPU pool (`probe_stage.rs` `run_batch`). The
+    // pool thread may wait on the run's outlet, as a native probe child
+    // waits on the coprocessor, but never runs a native read itself and
+    // never waits for a lane slot (#tiforth-general:#34 item 3, PR 1).
+
+    /// The thread of every coprocessor response the fragment's native
+    /// reader takes, and the pages the test releases. `killed`: the
+    /// response fails once the statement is killed, as a real transport's
+    /// cancellation does.
+    #[derive(Clone)]
+    struct ThreadCop {
+        cop: ScriptedCop,
+        threads: Arc<Mutex<Vec<String>>>,
+        killed: Option<crate::StatementMemory>,
+    }
+
+    impl std::fmt::Debug for ThreadCop {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ThreadCop").field("killable", &self.killed.is_some()).finish()
+        }
+    }
+
+    impl Client for ThreadCop {
+        fn send(&self, _: &TransportRequest) -> Box<dyn Response + Send> {
+            Box::new(self.clone())
+        }
+
+        fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+            true
+        }
+    }
+
+    impl Response for ThreadCop {
+        fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+            let name = thread::current().name().unwrap_or("unnamed").to_owned();
+            lock(&self.threads).push(name);
+            let Some(statement) = &self.killed else {
+                return self.cop.next();
+            };
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                match lock(&self.cop.0).recv_timeout(Duration::from_millis(5)) {
+                    Ok(step) => return step.map(Some),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                if statement.sql_killer().get_kill_signal()
+                    != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
+                {
+                    return Err(QueryResponseError::Source("cancelled by KILL".into()));
+                }
+                if Instant::now() > deadline {
+                    return Err(QueryResponseError::Source("test cop response timed out".into()));
+                }
+            }
+        }
+
+        fn close(&mut self) -> Result<(), QueryResponseError> {
+            Ok(())
+        }
+    }
+
+    /// [`ordered_pull`] over a [`ThreadCop`].
+    fn recorded_pull(tasks: usize, killable: bool) -> (OrderedPull, Arc<Mutex<Vec<String>>>) {
+        let (steps, script) = mpsc::channel();
+        let parent = crate::StatementMemory::default()
+            .with_tmp_storage_on_oom(false)
+            .with_coprocessor_worker_scope();
+        parent.renew_coprocessor_worker_scope();
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let cop = ThreadCop {
+            cop: ScriptedCop(Arc::new(Mutex::new(script))),
+            threads: Arc::clone(&threads),
+            killed: killable.then(|| parent.clone()),
+        };
+        let store =
+            ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+                .with_client(Arc::new(cop));
+        let ctx = crate::StmtContext::for_query_with_memory(parent.clone())
+            .with_txn_store(Box::new(store));
+        let (binding, reader, _, meta) = native_projection(&ctx, false);
+        let pull = OrderedPull {
+            fragment: binding.fragment(reader, meta, ctx.statement_memory(), 1, 3, tasks),
+            parent,
+            steps,
+            outlet: Arc::default(),
+        };
+        (pull, threads)
+    }
+
+    /// Sends one page of rows from each of `starts`, `gap` apart, then the
+    /// input's end: reads wait for pages that are not there yet.
+    fn feed_late(pull: &mut OrderedPull, starts: Vec<i64>, gap: Duration) -> thread::JoinHandle<()> {
+        let steps = std::mem::replace(&mut pull.steps, mpsc::channel().0);
+        thread::spawn(move || {
+            for start in starts {
+                thread::sleep(gap);
+                if steps.send(Ok(rows_from(start, true))).is_err() {
+                    return;
+                }
+            }
+        })
+    }
+
+    /// A V2 HashJoin probing `probe`, built over `keys`, as in
+    /// `native_hash_join_probe_can_pull_tiforth_on_the_only_public_worker`.
+    fn v2_join(probe: Probe, keys: &[i64], parent: crate::StatementMemory) -> HashJoinV2Executor<crate::StmtContext> {
+        let ty = probe.ret_field_types()[0].clone();
+        let build_schema = Schema::new(vec![Column::new(101, ty.clone())]);
+        let output_schema = Schema::new(vec![
+            Column::new(102, ty.clone()),
+            Column::new(101, ty.clone()),
+        ]);
+        let build = crate::mem_table::MemTableSourceExec::new(
+            ExecutorMeta::new(build_schema, 102, 32, 32),
+            keys.iter().map(|&key| vec![Datum::Int(key)]).collect(),
+        );
+        let ctx = crate::StmtContext::for_query_with_memory(parent.clone());
+        HashJoinV2Executor::new(
+            ExecutorMeta::new(output_schema, 103, 32, 32),
+            HashJoinV2Plan {
+                concurrency: 1,
+                join_type: JoinType::Inner,
+                right_as_build_side: true,
+                build_key_indices: vec![0],
+                probe_key_indices: vec![0],
+                build_key_types: vec![ty.clone()],
+                probe_key_types: vec![ty],
+                l_used: vec![0],
+                r_used: vec![0],
+                l_used_in_other_condition: vec![],
+                r_used_in_other_condition: vec![],
+                build_filter: vec![],
+                probe_filter: vec![],
+                other_condition: vec![],
+                vectorized: true,
+            },
+            Box::new(probe),
+            Box::new(build),
+            ctx,
+            parent,
+        )
+    }
+
+    /// The join's rows to the end, sorted, or its first error.
+    fn join_rows(join: &mut HashJoinV2Executor<crate::StmtContext>) -> Result<Vec<(i64, i64)>, ExecError> {
+        join.open()?;
+        let mut chunk = join.new_chunk();
+        let mut rows = Vec::new();
+        loop {
+            join.next(&mut chunk)?;
+            if chunk.num_rows() == 0 {
+                break;
+            }
+            rows.extend(writer_rows(&chunk));
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    }
+
+    /// Rule 2 under the probe: a 1-task on-demand fragment (the COUNT
+    /// resident route's shape: its read ran inline on the waiting thread)
+    /// and a 2-task one. Every native read runs on the run's I/O lane or on
+    /// the join's caller (the probe's first chunk), never on the pool.
+    #[test]
+    fn probe_pool_thread_leaves_native_reads_to_the_lane() {
+        with_one_public_worker("probe_pool_thread_leaves_native_reads_to_the_lane", || {
+            for tasks in [1, 2] {
+                let (mut pull, threads) = recorded_pull(tasks, false);
+                let feeder = feed_late(&mut pull, vec![0, 32, 64], Duration::from_millis(20));
+                let pool_rows = Arc::new(AtomicUsize::new(0));
+                let parent = pull.parent.clone();
+                let probe = Probe {
+                    fragment: pull.fragment,
+                    pool_rows: Arc::clone(&pool_rows),
+                };
+                let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+                let rows = join_rows(&mut join).unwrap();
+                join.close().unwrap();
+                feeder.join().unwrap();
+                assert_eq!(rows, vec![(1, 1), (35, 35), (69, 69)], "tasks {tasks}");
+                assert!(
+                    pool_rows.load(Ordering::Relaxed) > 0,
+                    "tasks {tasks}: the probe fetcher pulled no rows on the pool"
+                );
+                let threads = lock(&threads);
+                assert!(!threads.is_empty(), "tasks {tasks}: no native read");
+                assert!(
+                    threads.iter().all(|name| name != "tidb-exec-pool"),
+                    "tasks {tasks}: a native read ran on the shared pool: {threads:?}"
+                );
+                assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
+            }
+        });
+    }
+
+    /// Rule 2 with the lane full: the reader lane (width 1) is held by a
+    /// read waiting for its page, and the pool thread's next read is queued
+    /// on it instead of waiting for the slot. The read that frees the slot
+    /// starts it on that lane, and the statement returns every row.
+    #[test]
+    fn probe_pool_thread_queues_reads_on_a_full_lane() {
+        with_one_public_worker("probe_pool_thread_queues_reads_on_a_full_lane", || {
+            let queued_before = host_run::QUEUED_FROM_POOL.load(Ordering::SeqCst);
+            let (mut pull, threads) = recorded_pull(2, false);
+            let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
+            let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(15));
+            let parent = pull.parent.clone();
+            let probe = Probe {
+                fragment: pull.fragment,
+                pool_rows: Arc::default(),
+            };
+            let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
+            let mut join = v2_join(probe, &keys, parent.clone());
+            let rows = join_rows(&mut join).unwrap();
+            join.close().unwrap();
+            feeder.join().unwrap();
+            assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>());
+            assert!(
+                host_run::QUEUED_FROM_POOL.load(Ordering::SeqCst) > queued_before,
+                "the pool thread never met a full lane"
+            );
+            let threads = lock(&threads);
+            assert!(threads.iter().all(|name| name != "tidb-exec-pool"), "{threads:?}");
+            assert_eq!(parent.bytes_consumed(), 0);
+        });
+    }
+
+    /// A step that panics while the pool thread helps it is caught where
+    /// it runs (`tiforth_pipeline_run.rs` `caught`): the statement fails and
+    /// the same pool thread then runs the next statement as if alone, its
+    /// help marks clear.
+    #[test]
+    fn probe_pool_thread_survives_a_panicking_step_with_clear_marks() {
+        with_one_public_worker("probe_pool_thread_survives_a_panicking_step_with_clear_marks", || {
+            let (mut first, _) = recorded_pull(1, false);
+            let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let once = Arc::clone(&panicked);
+            first.fragment.hooks.projection = Some(Arc::new(move |_page: &Page| {
+                let on_pool = thread::current().name() == Some("tidb-exec-pool");
+                if on_pool && !once.swap(true, Ordering::SeqCst) {
+                    panic!("injected step panic on the pool thread");
+                }
+            }));
+            let feeder = feed_late(&mut first, vec![0, 32, 64], Duration::from_millis(10));
+            let parent = first.parent.clone();
+            let probe = Probe {
+                fragment: first.fragment,
+                pool_rows: Arc::default(),
+            };
+            let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+            let error = join_rows(&mut join).expect_err("the panicking step fails the statement");
+            let _ = join.close();
+            feeder.join().unwrap();
+            assert!(panicked.load(Ordering::SeqCst), "no step ran on the pool thread");
+            assert!(format!("{error:?}").contains("panicked"), "{error:?}");
+
+            assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
+            let (mut second, threads) = recorded_pull(1, false);
+            let feeder = feed_late(&mut second, vec![0, 32, 64], Duration::from_millis(10));
+            let parent = second.parent.clone();
+            let pool_rows = Arc::new(AtomicUsize::new(0));
+            let probe = Probe {
+                fragment: second.fragment,
+                pool_rows: Arc::clone(&pool_rows),
+            };
+            let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+            assert_eq!(join_rows(&mut join).unwrap(), vec![(1, 1), (35, 35), (69, 69)]);
+            join.close().unwrap();
+            feeder.join().unwrap();
+            assert!(pool_rows.load(Ordering::Relaxed) > 0);
+            assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"));
+            assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
+            assert_eq!(parent.bytes_consumed(), 0);
+        });
+    }
+
+    /// KILL while the pool thread waits on the outlet for a lane read: the
+    /// statement returns the kill error at once, and its memory returns to 0.
+    #[test]
+    fn kill_wakes_the_probe_pool_thread_waiting_for_the_lane() {
+        with_one_public_worker("kill_wakes_the_probe_pool_thread_waiting_for_the_lane", || {
+            let (mut pull, threads) = recorded_pull(2, true);
+            // The first page answers the probe's first chunk on the caller;
+            // the rest never comes, so the pool thread waits for the lane.
+            pull.steps.send(Ok(rows_from(0, true))).unwrap();
+            let parent = pull.parent.clone();
+            let pool_waiting = Arc::new(AtomicUsize::new(0));
+            let probe = Probe {
+                fragment: pull.fragment,
+                pool_rows: Arc::clone(&pool_waiting),
+            };
+            let mut join = v2_join(probe, &[1, 35], parent.clone());
+            let killer = {
+                let parent = parent.clone();
+                let threads = Arc::clone(&threads);
+                thread::spawn(move || {
+                    // Kill once the lane is inside its second read.
+                    let deadline = Instant::now() + TIMEOUT;
+                    while lock(&threads).len() < 2 && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    let killed = Instant::now();
+                    parent
+                        .sql_killer()
+                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                    killed
+                })
+            };
+            let error = join_rows(&mut join).expect_err("KILL fails the statement");
+            let returned = Instant::now();
+            let killed = killer.join().unwrap();
+            assert!(
+                returned.duration_since(killed) < Duration::from_secs(2),
+                "the statement returned {:?} after KILL",
+                returned.duration_since(killed)
+            );
+            assert_eq!(crate::driver::DriverError::from(error.clone()).to_mysql_error().code, 1317, "{error:?}");
+            let _ = join.close();
+            drop(pull.steps);
+            assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"));
+            let deadline = Instant::now() + TIMEOUT;
+            while parent.bytes_consumed() != 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(parent.bytes_consumed(), 0, "memory after KILL and close");
+        });
+    }
+}
+
+/// A pool job carrying run X runs a step of run Y meanwhile (helping Y from
+/// a waiting loop inside the job, as nested runs under a V2 probe can):
+/// only X's own returned step opens X's carry, so X's producer wakes are not
+/// held on this thread behind Y's work (#tiforth-general:#34 item 3, PR 1).
+#[test]
+fn a_step_of_another_run_does_not_open_the_carried_runs_wakes() {
+    let x = Outlet::new(3, Proof::Off, Arc::default());
+    let y = Outlet::new(3, Proof::Off, Arc::default());
+    let open = || super::CARRIED.with(|carried| carried.borrow().as_ref().map(|(_, _, open)| *open));
+    super::carrying(&x, false, || {
+        assert_eq!(open(), Some(false));
+        super::carry_from_here(&y);
+        assert_eq!(open(), Some(false), "another run's step opened the carry");
+        super::carry_from_here(&x);
+        assert_eq!(open(), Some(true));
+    });
+    assert_eq!(open(), None);
 }
 
 #[path = "tiforth_sql_inner_tests.rs"]
