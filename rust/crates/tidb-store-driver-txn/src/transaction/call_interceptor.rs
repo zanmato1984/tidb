@@ -168,14 +168,28 @@ impl RpcInterceptor for CallInterceptor {
                     if remaining.is_zero() {
                         return Err(deadline_exceeded());
                     }
+                    let cancel_wait = (call.cancels_pessimistic_wait()
+                        && request.as_any().is::<kvrpcpb::PessimisticLockRequest>())
+                    .then(|| call.cancellation().clone());
                     let timed = move |next: RpcNext<'a>| -> BoxFuture<'a, RpcDispatchResult> {
+                        let cancel_wait = cancel_wait.clone();
                         Box::pin(async move {
-                            if remaining == Duration::MAX {
-                                next().await
-                            } else {
-                                tokio::time::timeout(remaining, next())
-                                    .await
-                                    .unwrap_or_else(|_| Err(deadline_exceeded()))
+                            let response = async move {
+                                if remaining == Duration::MAX {
+                                    next().await
+                                } else {
+                                    tokio::time::timeout(remaining, next())
+                                        .await
+                                        .unwrap_or_else(|_| Err(deadline_exceeded()))
+                                }
+                            };
+                            match cancel_wait {
+                                None => response.await,
+                                Some(cancel) => tokio::select! {
+                                    biased;
+                                    result = response => result,
+                                    _ = cancel.cancelled() => Err(tikv_client::Error::ContextCanceled),
+                                },
                             }
                         })
                     };

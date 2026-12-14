@@ -857,6 +857,7 @@ impl StatementLifecycle<'_> {
             presume_not_exists,
             duplicate_hints,
             wait,
+            self.session.advisory_lock_wait.as_ref(),
         );
         self.session.publish_transaction_lock_waiting(false);
         let outcome = match lock_result {
