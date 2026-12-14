@@ -5044,8 +5044,14 @@ mod tests {
             killer_tracker.consume(QUOTA);
             let _ = killer_done.send(());
         });
-        // Let the kill callback reach the close before the read charges.
-        std::thread::sleep(Duration::from_millis(50));
+        // Release the read only once the kill callback has closed the run:
+        // it then holds the action lock, so the read's charge waits for it
+        // whichever of the two comes first.
+        let deadline = Instant::now() + TIMEOUT;
+        while !lock(&outlet.state).closed {
+            assert!(Instant::now() < deadline, "the quota KILL never closed the run");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         rows_ready.send(()).unwrap();
 
         killed
