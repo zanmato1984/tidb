@@ -174,6 +174,11 @@ impl ActionSlot {
             *slot = action.get_fallback();
         }
         if let Some(action) = slot.as_ref() {
+            // The slot's lock is held while the action runs: mark the
+            // thread so a wait for a lane slot inside the action, which a
+            // lane charging memory would turn into a deadlock, fails in
+            // debug builds (`tidb_goruntime::worker_pool::LanePool::submit`).
+            let _in_action = tidb_goruntime::worker_pool::enter_memory_action();
             action.action(tracker);
         }
     }

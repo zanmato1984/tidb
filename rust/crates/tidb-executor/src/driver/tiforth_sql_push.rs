@@ -410,8 +410,8 @@ struct RunHelp {
     running: usize,
     // Lane pulls submitted and not yet run, [CPU, I/O].
     pulls: [usize; 2],
-    // Submits one more pull to a lane (true: I/O).
-    repost: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    // Submits one more pull to a lane (`Repost`).
+    repost: Option<Repost>,
     // Steps and producer polls the waiting thread ran itself.
     helped_steps: usize,
     helped_polls: usize,
@@ -560,6 +560,7 @@ impl OutletState {
             pulls,
             repost,
             producers,
+            queue_io: false,
         }
     }
 
@@ -572,23 +573,31 @@ impl OutletState {
     }
 }
 
+/// Submits one more pull of a helped run to a lane: `(io, queue)`. `io`: an
+/// I/O pull, which goes to the run's I/O lanes. `queue`: the caller must
+/// not wait for a lane slot, so on a full lane the pull is queued and the
+/// lane task that frees a slot starts it (`LanePool::submit_or_queue`).
+type Repost = Arc<dyn Fn(bool, bool) + Send + Sync>;
+
 /// Work handed to the lanes and the host pool, submitted after the outlet
 /// lock is released.
 #[must_use]
 struct Handoff {
     pulls: [usize; 2],
-    repost: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    repost: Option<Repost>,
     producers: Vec<Arc<HostTask>>,
+    // Never wait for a lane slot (`Outlet::close`).
+    queue_io: bool,
 }
 
 impl Handoff {
     fn submit(self) {
         if let Some(repost) = self.repost {
             for _ in 0..self.pulls[0] {
-                repost(false);
+                repost(false, self.queue_io);
             }
             for _ in 0..self.pulls[1] {
-                repost(true);
+                repost(true, self.queue_io);
             }
         }
         for task in &self.producers {
@@ -802,7 +811,7 @@ impl Outlet {
         self
     }
 
-    fn set_repost(&self, repost: Arc<dyn Fn(bool) + Send + Sync>) {
+    fn set_repost(&self, repost: Repost) {
         if let Some(help) = lock(&self.state).help.as_mut() {
             help.repost = Some(repost);
         }
@@ -911,6 +920,7 @@ impl Outlet {
             pulls,
             repost,
             producers: Vec::new(),
+            queue_io: false,
         })
     }
 
@@ -1451,7 +1461,14 @@ impl Outlet {
         let mut wake = std::mem::take(&mut state.blocked);
         wake.extend(state.order.as_mut().map(OrderState::take_waiting).unwrap_or_default());
         // The gate is open now: the run ends without another `take`.
-        let handoff = state.handoff(self);
+        let mut handoff = state.handoff(self);
+        // A memory-quota KILL closes the run from its kill callback, which
+        // runs under the statement tracker's action lock (`CancelOnExceed`
+        // in `ActionSlot::try_action`) on whichever thread crossed the
+        // quota. A lane read that charges the statement waits for that
+        // lock, so waiting here for its lane slot would deadlock: queue the
+        // close's lane pulls instead.
+        handoff.queue_io = true;
         drop(state);
         handoff.submit();
         for publisher in wake {

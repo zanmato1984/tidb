@@ -7642,6 +7642,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-errno",
  "tidb-fastrand",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-mysql",
  "tidb-sqlkiller",

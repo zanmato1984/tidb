@@ -112,10 +112,20 @@ impl LanePool {
 
     /// Queues one task for a reusable lane. Admission is bounded per
     /// executor, while idle lane sets are reused across executors.
+    ///
+    /// This may wait for a slot, so it must not be called from a memory
+    /// tracker action ([`enter_memory_action`]): a lane task that charges
+    /// memory waits for that action to return. Debug builds panic there;
+    /// use [`Self::submit_or_queue`].
     pub fn submit<F>(&self, task: F) -> Result<(), ()>
     where
         F: FnOnce() + Send + 'static,
     {
+        debug_assert!(
+            !IN_MEMORY_ACTION.get(),
+            "LanePool::submit may wait for a lane slot inside a memory tracker action; \
+             a lane task that charges memory waits for the action: use submit_or_queue"
+        );
         {
             let mut state = self
                 .activity
@@ -381,6 +391,32 @@ static PUBLIC_POOL: OnceLock<Arc<Shared>> = OnceLock::new();
 thread_local! {
     // Set on every worker thread of a pool that all statements share.
     static SHARED_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Set while this thread runs a memory tracker action
+    // (`enter_memory_action`).
+    static IN_MEMORY_ACTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as running a memory tracker action until the
+/// guard drops (`tidb-memory`'s `ActionSlot::try_action`, which holds the
+/// tracker's action lock meanwhile). Such a thread must not wait for a lane
+/// slot ([`LanePool::submit`]): the lane task holding the slot may charge
+/// memory and so wait for this action.
+#[must_use]
+pub fn enter_memory_action() -> MemoryActionGuard {
+    MemoryActionGuard {
+        outer: IN_MEMORY_ACTION.replace(true),
+    }
+}
+
+/// See [`enter_memory_action`].
+pub struct MemoryActionGuard {
+    outer: bool,
+}
+
+impl Drop for MemoryActionGuard {
+    fn drop(&mut self) {
+        IN_MEMORY_ACTION.set(self.outer);
+    }
 }
 
 /// Whether the calling thread is a worker of a CPU pool that all statements
@@ -916,6 +952,34 @@ mod tests {
         finished
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the task queued by a queued task ran");
+        lanes.wait();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "inside a memory tracker action")]
+    fn a_blocking_submit_inside_a_memory_action_panics_in_debug_builds() {
+        let lanes = LanePool::new("test-memory-action", 1);
+        let _action = enter_memory_action();
+        let _ = lanes.submit(|| {});
+    }
+
+    #[test]
+    fn submit_or_queue_is_allowed_inside_a_memory_action_and_the_mark_nests() {
+        let lanes = LanePool::new("test-memory-action-queue", 1);
+        {
+            let _outer = enter_memory_action();
+            {
+                let _inner = enter_memory_action();
+            }
+            // The inner guard restores the outer mark, not a cleared one.
+            assert!(IN_MEMORY_ACTION.get());
+            let (ran, runs) = std::sync::mpsc::channel();
+            assert!(!lanes.submit_or_queue(move || ran.send(()).unwrap()).unwrap());
+            runs.recv().unwrap();
+        }
+        assert!(!IN_MEMORY_ACTION.get());
+        lanes.submit(|| {}).unwrap();
         lanes.wait();
     }
 

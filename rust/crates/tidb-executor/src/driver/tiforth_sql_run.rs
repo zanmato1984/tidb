@@ -280,7 +280,7 @@ impl HostDispatch {
         let deferred_io = Arc::new(AtomicUsize::new(0));
         let deferred = deferred_io.clone();
         // A pull the gate turned away is submitted again once it opens.
-        outlet.set_repost(Arc::new(move |io| {
+        outlet.set_repost(Arc::new(move |io, queue| {
             let Some(outlet) = pulled.upgrade() else {
                 return;
             };
@@ -292,7 +292,8 @@ impl HostDispatch {
                     return;
                 }
                 if let Some(lanes) = lanes.upgrade() {
-                    let _ = submit_io(&lanes, &on_repost, Self::pull(outlet, io, deferred.clone()));
+                    let pull = Self::pull(outlet, io, deferred.clone());
+                    let _ = submit_io(&lanes, &on_repost, queue, pull);
                 }
             } else {
                 worker_pool::enqueue_public(Box::new(Self::pull(outlet, io, deferred.clone())));
@@ -390,14 +391,14 @@ impl HostDispatch {
                     }
                     let pull = Self::pull(self.outlet.clone(), lane, self.deferred_io.clone());
                     if lane {
-                        submit_io(&self.io, &self.failure, pull)?;
+                        submit_io(&self.io, &self.failure, false, pull)?;
                     } else {
                         worker_pool::enqueue_public(Box::new(pull));
                     }
                 }
             }
         } else if io {
-            submit_io(&self.io, &self.failure, work)?;
+            submit_io(&self.io, &self.failure, false, work)?;
         } else {
             worker_pool::enqueue_public(work);
         }
@@ -1213,19 +1214,23 @@ pub(super) static QUEUED_FROM_POOL: AtomicUsize = AtomicUsize::new(0);
 
 /// Submits one pull or step to the run's I/O lanes. A thread of the shared
 /// CPU pool (the V2 HashJoin's probe fetcher waits for this run from one)
-/// does not wait for a free lane: the work is queued and the lane task that
-/// frees a slot starts it (`LanePool::submit_or_queue`). Any other thread
-/// waits for a slot, as before.
+/// does not wait for a free lane, nor does a caller that asks to `queue`
+/// (a run's close, which a memory-quota KILL reaches under the tracker's
+/// action lock): the work is queued and the lane task that frees a slot
+/// starts it (`LanePool::submit_or_queue`). Any other thread waits for a
+/// slot, as before.
 fn submit_io(
     io: &LanePool,
     failure: &Option<LaneFailure>,
+    queue: bool,
     step: impl FnOnce() + Send + 'static,
 ) -> Result<(), ()> {
     let submit = |task: Box<dyn FnOnce() + Send + 'static>| {
-        if worker_pool::on_shared_pool() {
+        let on_pool = worker_pool::on_shared_pool();
+        if queue || on_pool {
             let queued = io.submit_or_queue(task)?;
             #[cfg(test)]
-            if queued {
+            if queued && on_pool {
                 QUEUED_FROM_POOL.fetch_add(1, Ordering::SeqCst);
             }
             let _ = queued;
@@ -4924,5 +4929,142 @@ mod tests {
                 pool.wait();
             }
         }
+    }
+
+    /// Rule 2 with the lane full: a shared pool thread submits a run's I/O
+    /// while the run's only lane is busy. It does not wait for the slot:
+    /// the work is queued, the call returns, and the lane task that frees
+    /// the slot starts it on that lane.
+    #[test]
+    fn a_shared_pool_thread_queues_io_on_a_full_lane() {
+        let lane = Arc::new(LanePool::new("tidb-tiforth-full-lane-test", 1));
+        let (release, held) = mpsc::channel::<()>();
+        let (busy, started) = mpsc::channel();
+        lane.submit(move || {
+            let _ = busy.send(());
+            let _ = held.recv();
+        })
+        .unwrap();
+        started.recv_timeout(TIMEOUT).expect("the lane's task did not start");
+        let queued_before = QUEUED_FROM_POOL.load(Ordering::SeqCst);
+        let (ran_on, ran) = mpsc::channel();
+        let pool_lane = Arc::clone(&lane);
+        // Returns while the lane is still busy: the pool thread did not wait.
+        let submitted = worker_pool::submit(move || {
+            assert!(worker_pool::on_shared_pool());
+            submit_io(&pool_lane, &None, false, move || {
+                let _ = ran_on.send(std::thread::current().name().map(str::to_owned));
+            })
+        });
+        assert_eq!(submitted, Ok(()));
+        assert!(QUEUED_FROM_POOL.load(Ordering::SeqCst) > queued_before);
+        assert!(
+            ran.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the queued work ran before the slot freed"
+        );
+        release.send(()).unwrap();
+        assert_eq!(
+            ran.recv_timeout(TIMEOUT).expect("the queued work never ran").as_deref(),
+            Some("tidb-tiforth-full-lane-test")
+        );
+        lane.wait();
+    }
+
+    /// A memory-quota KILL runs its kill callback while the statement's
+    /// tracker action lock is held (`CancelOnExceed` under
+    /// `ActionSlot::try_action`), on whatever thread crossed the quota. Here
+    /// that is a thread that is neither a shared pool thread nor one of the
+    /// run's lanes. The run's only lane is busy with a read that charges the
+    /// statement when it returns, and that charge waits for the action lock.
+    /// So the close in the callback must not wait for a lane slot for the
+    /// I/O step it hands off (`Outlet::close` -> `Handoff::submit` ->
+    /// repost): the step is queued, and the read's lane starts it once the
+    /// read returns. The statement then ends with the quota error, and its
+    /// memory returns to 0.
+    #[test]
+    fn a_quota_kill_does_not_wait_for_the_lane_a_charging_read_holds() {
+        // Before the fix this deadlocks, and the stuck threads also block
+        // the statement's teardown: run it on its own thread and judge it
+        // by a timeout, leaving the threads behind if it hangs.
+        let (finished, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            quota_kill_with_a_charging_read_on_the_only_lane();
+            let _ = finished.send(());
+        });
+        match done.recv_timeout(TIMEOUT + TIMEOUT) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("hung: the quota KILL waited for the lane under the action lock")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the scenario failed (see its panic above)"),
+        }
+    }
+
+    fn quota_kill_with_a_charging_read_on_the_only_lane() {
+        const QUOTA: i64 = 1 << 20;
+        let statement = crate::StatementMemory::new(QUOTA, tidb_vardef::OomAction::Cancel, 1);
+        let outlet = Arc::new(Outlet::new(3, Proof::Off, Arc::default()).on_demand());
+        let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
+        let _subscription = scope.subscribe();
+        let lane = Arc::new(LanePool::new("tidb-tiforth-quota-kill-test", 1));
+        let _dispatch =
+            HostDispatch::with_io(lane.clone(), StepScope::capture(None, false), outlet.clone(), None);
+        // Queued while no writer waits: the gate is closed, so no lane pull
+        // yet. The close opens the gate and hands this step to the lane.
+        let (queued_ran, queued) = mpsc::channel();
+        let missing = outlet.queue_step(
+            true,
+            Box::new(move || {
+                let _ = queued_ran.send(());
+            }),
+        );
+        assert_eq!(missing, [0, 0]);
+
+        // The lane's one slot: a read that charges the statement once it
+        // gets its rows.
+        let (rows_ready, rows) = mpsc::channel::<()>();
+        let (read_started, started) = mpsc::channel();
+        let (read_charged, charged) = mpsc::channel();
+        let tracker = Arc::clone(statement.stmt_tracker());
+        let read_tracker = Arc::clone(&tracker);
+        lane.submit(move || {
+            let _ = read_started.send(());
+            let _ = rows.recv();
+            read_tracker.consume(64 << 10);
+            let _ = read_charged.send(());
+        })
+        .unwrap();
+        started.recv_timeout(TIMEOUT).expect("the read did not start");
+
+        // Another statement thread crosses the quota: CancelOnExceed kills
+        // the statement from inside the action lock.
+        let (killer_done, killed) = mpsc::channel();
+        let killer_tracker = Arc::clone(&tracker);
+        let killer = std::thread::spawn(move || {
+            killer_tracker.consume(QUOTA);
+            let _ = killer_done.send(());
+        });
+        // Let the kill callback reach the close before the read charges.
+        std::thread::sleep(Duration::from_millis(50));
+        rows_ready.send(()).unwrap();
+
+        killed
+            .recv_timeout(TIMEOUT)
+            .expect("the quota KILL waited for the lane under the action lock");
+        charged.recv_timeout(TIMEOUT).expect("the read's charge never returned");
+        queued.recv_timeout(TIMEOUT).expect("the handed-off I/O step never ran");
+        killer.join().unwrap();
+        lane.wait();
+        let Err(error) = outlet.take(1, &mut Proof::Off) else {
+            panic!("the KILL did not fail the writer");
+        };
+        assert_eq!(
+            crate::driver::DriverError::from(error).to_mysql_error().code,
+            8175,
+            "the quota KILL is the writer's error"
+        );
+        tracker.consume(-(QUOTA + (64 << 10)));
+        assert_eq!(tracker.bytes_consumed(), 0);
+        assert_eq!(statement.session_tracker().bytes_consumed(), 0);
     }
 }

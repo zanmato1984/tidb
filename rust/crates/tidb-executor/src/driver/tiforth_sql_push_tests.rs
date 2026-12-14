@@ -2247,7 +2247,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         let lane = Arc::new(LanePool::new("tidb-tiforth-help-test", 2));
         let pulls = Arc::downgrade(&outlet);
         let pull_lane = Arc::downgrade(&lane);
-        outlet.set_repost(Arc::new(move |io| {
+        outlet.set_repost(Arc::new(move |io, _queue| {
             let (Some(outlet), Some(lane)) = (pulls.upgrade(), pull_lane.upgrade()) else {
                 return;
             };
@@ -2287,7 +2287,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         );
         let repost = lock(&outlet.state).help.as_ref().unwrap().repost.clone().unwrap();
         for _ in 0..missing[0] {
-            repost(false);
+            repost(false, false);
         }
         second
             .recv_timeout(TIMEOUT)
@@ -5081,14 +5081,14 @@ mod executor_thread_rules {
         });
     }
 
-    /// Rule 2 with the lane full: the reader lane (width 1) is held by a
-    /// read waiting for its page, and the pool thread's next read is queued
-    /// on it instead of waiting for the slot. The read that frees the slot
-    /// starts it on that lane, and the statement returns every row.
+    /// Rule 2 with a one-wide reader lane and two tasks whose pages come
+    /// late: no native read runs on the pool thread, and the statement
+    /// returns every row. Whether the pool thread meets the lane full here
+    /// depends on timing; `host_run`'s
+    /// `a_shared_pool_thread_queues_io_on_a_full_lane` forces it.
     #[test]
-    fn probe_pool_thread_queues_reads_on_a_full_lane() {
-        with_one_public_worker("probe_pool_thread_queues_reads_on_a_full_lane", || {
-            let queued_before = host_run::QUEUED_FROM_POOL.load(Ordering::SeqCst);
+    fn probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row() {
+        with_one_public_worker("probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row", || {
             let (mut pull, threads) = recorded_pull(2, false);
             let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
             let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(15));
@@ -5103,10 +5103,6 @@ mod executor_thread_rules {
             join.close().unwrap();
             feeder.join().unwrap();
             assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>());
-            assert!(
-                host_run::QUEUED_FROM_POOL.load(Ordering::SeqCst) > queued_before,
-                "the pool thread never met a full lane"
-            );
             let threads = lock(&threads);
             assert!(threads.iter().all(|name| name != "tidb-exec-pool"), "{threads:?}");
             assert_eq!(parent.bytes_consumed(), 0);
