@@ -2,11 +2,10 @@
 //!
 //! With spill storage configured and `tmp_storage_on_oom` on, the native
 //! HashAgg registers its soft-limit spill action, and the route would run
-//! the spill mode in its place. A HashJoin child takes it only when the join
-//! pulls it on the caller's thread: both children of the V1 join. The V2
-//! join pulls its build input on a lane and its probe input on the shared
-//! CPU pool, and both stay native there, so a blocking spill never runs on
-//! a pool thread. Each case runs the statement at a quota below the
+//! the spill mode in its place. V1 pulls both children on the caller's
+//! thread. V2 can route its build child on a dedicated lane, while its
+//! probe child stays native because the probe fetcher uses the shared CPU
+//! pool. Each case runs the statement at a quota below the
 //! resident peak with the routes off and on, asserts which HashAgg node the
 //! route opens (its `open_plan` event with a TiForth type) and that each
 //! routed one wrote spill pages, and compares the rows with the expected
@@ -16,7 +15,7 @@
 //! memory no spill releases: under CANCEL the native V1 statement fails
 //! (8175) at every quota below about 19/20 of its resident peak, where the
 //! route, which holds less, spills nothing. Under LOG both arms finish at
-//! the test quota and both spill.
+//! the test quota and the eligible children spill.
 //!
 //! The same V1 join on an Apply's inner side (reopened per outer row, serial
 //! and parallel Apply) takes no COUNT route: its child edges are reopened,
@@ -32,8 +31,11 @@
 //! computed from the fixture data.
 use super::tiforth_route_edge::record;
 use super::*;
+use std::time::Duration;
 use tidb_datatype::Datum;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+use tidb_sqlkiller::KillSignal;
+use tidb_vardef::OomAction;
 
 const OFF: &[(&str, &str)] = &[];
 
@@ -92,7 +94,15 @@ struct Fixture {
     hashagg: Option<(usize, usize)>,
 }
 
+#[derive(Clone, Copy)]
+enum Fetch {
+    All,
+    FirstChunk,
+    KillAtSpillSeal,
+}
+
 struct Run {
+    error: Option<(u16, [u8; 5])>,
     rows: Vec<String>,
     table: Vec<record::Entry>,
     events: Vec<String>,
@@ -147,24 +157,32 @@ impl Fixture {
     }
 
     fn ctx(&self, v2: bool, quota: i64) -> crate::StmtContext {
-        self.apply_ctx(v2, quota, false)
+        self.apply_ctx(v2, quota, false, OomAction::Log)
     }
 
     /// `parallel` asks for a parallel Apply at executor concurrency 3, as
     /// `tiforth_reopened_route_tests` does.
-    fn apply_ctx(&self, v2: bool, quota: i64, parallel: bool) -> crate::StmtContext {
+    fn apply_ctx(
+        &self,
+        v2: bool,
+        quota: i64,
+        parallel: bool,
+        action: OomAction,
+    ) -> crate::StmtContext {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = if parallel { 3.0 } else { 1.0 };
         env.session.projection_concurrency = 1.0;
         env.session.use_hash_join_v2 = v2;
+        env.session.shuffle_options.window_concurrency = 1;
+        env.session.shuffle_options.stream_agg_concurrency = 1;
         if let Some((_, final_)) = self.hashagg {
             env.session.hashagg_final_concurrency = final_ as f64;
         }
         // COUNT stays off the coprocessor, so each HashAgg counts in
         // complete mode at the root, where the route binds it.
         let blacklist: HashMap<String, u32> = [("count".to_owned(), 1)].into();
-        let memory = tidb_variable::mem_quota::StatementMemory::new(quota, tidb_vardef::OomAction::Log, 1);
+        let memory = tidb_variable::mem_quota::StatementMemory::new(quota, action, 1);
         let ctx = crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
             .with_projection_push_down(false)
@@ -186,49 +204,110 @@ impl Fixture {
         self.run_sql(SQL, v2, quota, false, switches)
     }
 
-    fn run_sql(&self, sql: &str, v2: bool, quota: i64, parallel: bool, switches: &[(&str, &str)]) -> Run {
-        let ctx = self.apply_ctx(v2, quota, parallel);
+    fn run_sql(
+        &self,
+        sql: &str,
+        v2: bool,
+        quota: i64,
+        parallel: bool,
+        switches: &[(&str, &str)],
+    ) -> Run {
+        let ctx = self.apply_ctx(v2, quota, parallel, OomAction::Log);
+        let result = self.run_in_context(sql, &ctx, switches, Fetch::All);
+        assert_eq!(result.error, None, "{sql}: {:#?}", result.events);
+        result
+    }
+
+    fn run_in_context(
+        &self,
+        sql: &str,
+        ctx: &crate::StmtContext,
+        switches: &[(&str, &str)],
+        fetch: Fetch,
+    ) -> Run {
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
-        let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
+        let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
+        prepare_execution_plan(&mut physical, &self.catalog, ctx).unwrap();
         let apply_concurrency = apply_concurrency(&physical);
         let join_child_aggs = join_child_aggs(&physical);
         let plan = physical_text(&physical, 0);
         let switch = |name: &str| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+            switches
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
         };
-        let ((mut rows, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, &switch);
-            let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
+        let ((mut rows, error, table), events) = crate::host_parity::record_events(|| {
+            let state = query_build_state_with(&query, ctx, &switch);
+            let (built, table) =
+                record::entries(|| build_root(&physical, &self.catalog, ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
+            let pause = matches!(fetch, Fetch::KillAtSpillSeal)
+                .then(crate::driver::physical_builder::pause_next_spill_seal);
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            loop {
-                let mut chunk = executor.new_chunk();
-                executor.next(&mut chunk).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-                if chunk.num_rows() == 0 {
-                    break;
+            let error = std::thread::scope(|scope| {
+                let kill = pause.map(|(sealing, resume)| {
+                    let killer = ctx.statement_memory().sql_killer().clone();
+                    scope.spawn(move || {
+                        sealing
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("spill reached seal");
+                        killer.send_kill_signal(KillSignal::QueryInterrupted);
+                        let _ = resume.send(());
+                    })
+                });
+                let error = loop {
+                    let mut chunk = executor.new_chunk();
+                    if let Err(error) = executor.next(&mut chunk) {
+                        let error = crate::driver::DriverError::from(error).to_mysql_error();
+                        break Some((error.code, error.state));
+                    }
+                    if chunk.num_rows() == 0 {
+                        break None;
+                    }
+                    for i in 0..chunk.num_rows() {
+                        let row = chunk.get_row(i).get_datum_row(&types);
+                        rows.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
+                    }
+                    if matches!(fetch, Fetch::FirstChunk) {
+                        break None;
+                    }
+                };
+                if let Some(kill) = kill {
+                    kill.join().unwrap();
                 }
-                for i in 0..chunk.num_rows() {
-                    let row = chunk.get_row(i).get_datum_row(&types);
-                    rows.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
-                }
-            }
+                error
+            });
             executor.close().unwrap();
             drop(executor);
-            (rows, table)
+            (rows, error, table)
         });
         let memory = ctx.statement_memory();
         let peak = memory.stmt_tracker().max_consumed();
         let disk_peak = memory.stmt_disk_tracker().max_consumed();
-        let after_close = (memory.stmt_tracker().bytes_consumed(), memory.stmt_disk_tracker().bytes_consumed());
+        let after_close = (
+            memory.stmt_tracker().bytes_consumed(),
+            memory.stmt_disk_tracker().bytes_consumed(),
+        );
         memory.finish_statement();
         rows.sort();
-        Run { rows, table, events, peak, disk_peak, after_close, apply_concurrency, join_child_aggs, plan }
+        Run {
+            rows,
+            error,
+            table,
+            events,
+            peak,
+            disk_peak,
+            after_close,
+            apply_concurrency,
+            join_child_aggs,
+            plan,
+        }
     }
 }
 
@@ -277,15 +356,15 @@ fn spill_writes(events: &[String], id: i32) -> Option<u64> {
 const SPILL_QUOTA: (i64, i64) = (1, 4);
 
 #[test]
-fn hashjoin_children_take_the_spill_route_only_on_caller_pulls() {
+fn hashjoin_children_take_the_spill_route_outside_the_shared_pool() {
     use super::tiforth_route_edge::Pull;
     let fixture = Fixture::new();
     let expected = rows();
-    for (v2, pulls, routed) in [
+    for (v2, pulls) in [
         // V1 builds and probes on the caller: both children are routed.
-        (false, [Pull::Caller, Pull::Caller], true),
-        // V2: probe on the pool, build on a lane. Both stay native.
-        (true, [Pull::Pool, Pull::Lane], false),
+        (false, [Pull::Caller, Pull::Caller]),
+        // V2 probes on the pool and builds on a dedicated lane.
+        (true, [Pull::Pool, Pull::Lane]),
     ] {
         let name = if v2 { "v2" } else { "v1" };
         let resident = fixture.run(v2, 1 << 30, ALL_ON);
@@ -307,7 +386,7 @@ fn hashjoin_children_take_the_spill_route_only_on_caller_pulls() {
         for &(id, pull) in &aggs {
             let opens = route_opens(&on.events, id);
             let writes = spill_writes(&on.events, id);
-            if routed {
+            if pull != Pull::Pool {
                 assert_eq!(opens, 1, "{name}: HashAgg_{id} on {pull:?}: {:#?}", on.events);
                 // The route ran its spill mode and wrote at this quota.
                 assert!(writes.is_some_and(|writes| writes > 0), "{name}: HashAgg_{id} quota {quota}: {:#?}", on.events);
@@ -700,4 +779,258 @@ fn refund_after_each_round(arm: &str, switches: &[(&str, &str)]) -> Rounds {
     }
     memory.finish_statement();
     rounds
+}
+
+const COUNT_SIDE: &str = "SELECT /*+ HASH_AGG() */ a, COUNT(w) AS c FROM u GROUP BY a";
+
+fn nested_build_lane_cases() -> [(&'static str, String); 4] {
+    [
+        (
+            "Sort",
+            format!("SELECT a, c, ROW_NUMBER() OVER (ORDER BY c, a) AS n FROM ({COUNT_SIDE}) g"),
+        ),
+        (
+            "TopN",
+            format!("{COUNT_SIDE} ORDER BY c DESC, a LIMIT 1000"),
+        ),
+        ("Limit", format!("{COUNT_SIDE} LIMIT 4000")),
+        (
+            "StreamAgg",
+            format!("SELECT /*+ STREAM_AGG() */ MIN(a) AS a, MAX(c) AS c FROM ({COUNT_SIDE}) g"),
+        ),
+    ]
+}
+
+fn nested_build_lane_sql(parent: &str, build: &str) -> String {
+    let columns = if parent == "Sort" {
+        "r.a, r.c, r.n"
+    } else {
+        "r.a, r.c"
+    };
+    format!("SELECT /*+ HASH_JOIN_BUILD(r) */ {columns} FROM t JOIN ({build}) r ON t.a = r.a")
+}
+
+fn build_lane_hashagg(table: &[record::Entry], parent: &str) -> Option<i32> {
+    use super::tiforth_route_edge::Pull;
+
+    for (index, join) in table
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.plan.starts_with("HashJoin_"))
+    {
+        let children = &table[index + 1..];
+        let lane = children
+            .iter()
+            .take_while(|entry| entry.depth > join.depth)
+            .position(|entry| entry.depth == join.depth + 1 && entry.edge.pull == Pull::Lane);
+        let Some(lane) = lane else { continue };
+        let subtree = &children[lane..];
+        let parent_prefix = format!("{parent}_");
+        for (position, entry) in subtree.iter().enumerate() {
+            if position > 0 && entry.depth <= join.depth + 1 {
+                break;
+            }
+            if !entry.plan.starts_with(&parent_prefix) {
+                continue;
+            }
+            if let Some(agg) = subtree[position + 1..]
+                .iter()
+                .take_while(|child| child.depth > entry.depth)
+                .find(|child| child.depth == entry.depth + 1 && child.plan.starts_with("HashAgg_"))
+            {
+                return agg.plan.strip_prefix("HashAgg_")?.parse().ok();
+            }
+        }
+    }
+    None
+}
+
+fn assert_clean(fixture: &Fixture, run: &Run, label: &str) {
+    assert_eq!(
+        run.after_close,
+        (0, 0),
+        "{label}: statement memory and disk"
+    );
+    assert_eq!(
+        fixture.storage.global_tracker().bytes_consumed(),
+        0,
+        "{label}: storage"
+    );
+    assert_eq!(
+        fixture.dir.path().read_dir().unwrap().count(),
+        0,
+        "{label}: spill files"
+    );
+}
+
+#[test]
+fn nested_v2_build_lane_hashaggs_spill_under_both_oom_actions() {
+    let fixture = Fixture::serial_hashagg();
+    for (parent, build) in nested_build_lane_cases() {
+        let sql = nested_build_lane_sql(parent, &build);
+        let resident = fixture.run_sql(&sql, true, 1 << 30, false, OFF);
+        let id = build_lane_hashagg(&resident.table, parent).unwrap_or_else(|| {
+            panic!(
+                "{parent}: no direct HashAgg child on the build lane:\n{}",
+                resident.plan
+            )
+        });
+        assert!(!resident.rows.is_empty(), "{parent}: empty control");
+        for (action, quota) in [
+            (OomAction::Log, resident.peak / 4),
+            (OomAction::Cancel, resident.peak * 7 / 8),
+        ] {
+            let ctx = fixture.apply_ctx(true, quota, false, action);
+            let run = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::All);
+            let label = format!("{parent} {action:?} {quota}");
+            assert_eq!(run.error, None, "{label}: {:#?}", run.events);
+            assert_eq!(run.rows, resident.rows, "{label}");
+            assert_eq!(
+                route_opens(&run.events, id),
+                1,
+                "{label}: {:#?}",
+                run.events
+            );
+            let writes = spill_writes(&run.events, id);
+            assert!(
+                writes.is_some_and(|count| count > 0),
+                "{label}: {:#?}",
+                run.events
+            );
+            assert_clean(&fixture, &run, &label);
+        }
+    }
+}
+
+#[test]
+fn nested_v2_build_lane_hashagg_refunds_before_eof_and_after_kill() {
+    let fixture = Fixture::serial_hashagg();
+    let sql = nested_build_lane_sql("Limit", &format!("{COUNT_SIDE} LIMIT 4000"));
+    let resident = fixture.run_sql(&sql, true, 1 << 30, false, OFF);
+    let id = build_lane_hashagg(&resident.table, "Limit")
+        .unwrap_or_else(|| panic!("no Limit → HashAgg on the build lane:\n{}", resident.plan));
+    let quota = resident.peak / 4;
+
+    let ctx = fixture.apply_ctx(true, quota, false, OomAction::Log);
+    let early = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::FirstChunk);
+    assert_eq!(early.error, None);
+    assert!(!early.rows.is_empty() && early.rows.len() < resident.rows.len());
+    assert!(spill_writes(&early.events, id).is_some_and(|writes| writes > 0));
+    assert_clean(&fixture, &early, "early close");
+
+    let ctx = fixture.apply_ctx(true, quota, false, OomAction::Log);
+    let killed = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::KillAtSpillSeal);
+    assert_eq!(killed.error, Some((1317, *b"70100")));
+    assert!(killed.rows.is_empty());
+    assert!(killed.disk_peak > 0);
+    assert_clean(&fixture, &killed, "kill during spill seal");
+}
+
+#[test]
+fn reopened_v2_hashjoin_build_spill_matches_native() {
+    use super::tiforth_route_edge::{Open, Pull, Route, RouteSet};
+
+    // Only the build side aggregates. A native serial HashAgg on the probe
+    // side can retain its output cursor after a partially drained Close.
+    let sql = nested_build_lane_sql("direct", COUNT_SIDE);
+    let fixture = Fixture::serial_hashagg();
+    let resident = fixture.run_sql(&sql, true, 1 << 30, false, OFF);
+    let build = join_children(&resident.table, "HashAgg");
+    let direct = build
+        .iter()
+        .find(|entry| entry.edge.pull == Pull::Lane)
+        .unwrap_or_else(|| panic!("no V2 build aggregate:\n{}", resident.plan));
+    let id = direct
+        .plan
+        .strip_prefix("HashAgg_")
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    let quota = resident.peak / 4;
+    let mut native = Vec::new();
+    for (arm, switches) in [("off", OFF), ("on", ALL_ON)] {
+        let ctx = fixture.ctx(true, quota);
+        let memory = ctx.statement_memory();
+        let tidb_ast::Stmt::Query(query) = ctx.parse(&sql).unwrap() else {
+            panic!("expected SELECT");
+        };
+        let mut plan =
+            crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+        let edge = RouteEdge {
+            open: Open::Reopened,
+            grants: RouteSet::of(&[
+                Route::Count,
+                Route::Projection,
+                Route::Selection,
+                Route::HashJoin,
+            ]),
+            ..RouteEdge::root()
+        };
+        let switch = |name: &str| {
+            switches
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        };
+        let mut state = query_build_state_with(&query, &ctx, &switch);
+        let mut executor =
+            build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true).unwrap();
+        let types = executor.ret_field_types().to_vec();
+        for round in 0..3 {
+            let (mut result, events) = crate::host_parity::record_events(|| {
+                executor.open().unwrap();
+                let mut rows = Vec::new();
+                loop {
+                    let mut chunk = executor.new_chunk();
+                    executor.next(&mut chunk).unwrap();
+                    if chunk.num_rows() == 0 {
+                        break;
+                    }
+                    for i in 0..chunk.num_rows() {
+                        let row = chunk.get_row(i).get_datum_row(&types);
+                        rows.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
+                    }
+                }
+                executor.close().unwrap();
+                rows
+            });
+            result.sort();
+            let writes = spill_writes(&events, id);
+            if arm == "off" {
+                assert_eq!(result, resident.rows, "native round {round}");
+                assert_eq!(route_opens(&events, id), 0, "native round {round}");
+                native.push(result);
+            } else {
+                assert_eq!(result, native[round], "routed round {round}");
+                assert_eq!(route_opens(&events, id), 1, "routed round {round}");
+                assert!(
+                    writes.is_some_and(|count| count > 0),
+                    "routed round {round}: {events:#?}"
+                );
+            }
+            assert_eq!(
+                memory.stmt_tracker().bytes_consumed(),
+                0,
+                "{arm} round {round}"
+            );
+            assert_eq!(
+                memory.stmt_disk_tracker().bytes_consumed(),
+                0,
+                "{arm} round {round}"
+            );
+            assert_eq!(
+                fixture.storage.global_tracker().bytes_consumed(),
+                0,
+                "{arm} round {round}"
+            );
+            assert_eq!(
+                fixture.dir.path().read_dir().unwrap().count(),
+                0,
+                "{arm} round {round}"
+            );
+        }
+        drop(executor);
+        memory.finish_statement();
+    }
 }
