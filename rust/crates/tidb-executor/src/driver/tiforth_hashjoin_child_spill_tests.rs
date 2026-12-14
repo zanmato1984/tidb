@@ -463,9 +463,9 @@ fn reopened_join_aggs(table: &[record::Entry], copies: usize, at: &str) -> Vec<i
     ids
 }
 
-/// The Apply cases with serial HashAggs: a parallel HashAgg on the Apply's
-/// inner side can hang natively (see the ignored test below). The outer
-/// Apply still runs in parallel when asked.
+/// The Apply cases with serial HashAggs. The outer Apply still runs in
+/// parallel when asked; [`reopened_v1_hashjoin_children_under_apply_parallel_hashagg`]
+/// runs them with parallel HashAggs.
 #[test]
 fn reopened_v1_hashjoin_children_spill_and_refund_under_apply() {
     let fixture = Fixture::serial_hashagg();
@@ -488,15 +488,15 @@ fn reopened_v1_hashjoin_children_spill_and_refund_under_apply() {
 }
 
 /// [`reopened_v1_hashjoin_children_spill_and_refund_under_apply`] with the
-/// default (parallel) HashAggs. It hangs natively in about one run in
-/// three, routes off included: a HashAgg on the Apply's inner side waits in
-/// `prepare_4_parallel_execs` on its `WaitGroup` for a worker that never
-/// finishes. Kept to reproduce that hang:
-/// `cargo test -p tidb-executor --features tiforth-jemalloc --lib
-/// tiforth_hashjoin_child_spill_tests::reopened_v1_hashjoin_children_under_apply_parallel_hashagg
-/// -- --ignored --test-threads=1`, repeated.
+/// default (parallel) HashAggs. It used to hang natively now and then,
+/// routes off included (#45): a parallel HashAgg final worker's restore
+/// crossed the quota and, holding the statement tracker's action lock,
+/// waited in a V1 HashJoin row container's spill action for a HashJoin
+/// build thread to finish its add. That add's next consume waited for the
+/// same lock, and the other HashAgg workers waited on their `WaitGroup`s.
+/// `tidb-chunk`'s `a_later_action_does_not_wait_for_another_threads_add`
+/// pins the fix.
 #[test]
-#[ignore = "native hang: a parallel HashAgg on an Apply's inner side waits forever in prepare_4_parallel_execs (about 1 run in 3)"]
 fn reopened_v1_hashjoin_children_under_apply_parallel_hashagg() {
     apply_inner_spill_and_refund(&Fixture::new());
 }
