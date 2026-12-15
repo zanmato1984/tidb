@@ -1745,6 +1745,18 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.condition_evals.get()
     }
 
+    /// The build table's memory and disk charge (Go
+    /// `hashRowContainer.GetMemTracker` / `GetDiskTracker` bytes).
+    #[cfg(test)]
+    fn build_charge(&self) -> Option<(i64, i64)> {
+        self.hash.as_ref().map(|hash| {
+            (
+                hash.table.mem_tracker().bytes_consumed(),
+                hash.table.disk_tracker().bytes_consumed(),
+            )
+        })
+    }
+
     /// How many bounded exact-integer probe windows used multiple workers.
     ///
     /// Wall-clock assertions are machine-dependent; the focused performance
@@ -3054,10 +3066,14 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let shared = Arc::clone(&pipeline.shared);
         let result_tx = pipeline.result_tx.clone();
         tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-            // A dropped receiver means the join is already closed or failed.
             let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
                 Self::probe_batch(&shared, inputs, output)
             });
+            // The run's hold on the build table ends before its result is
+            // sent: once Close has every run's result (or its sender), it
+            // holds the table alone and can close it (#tiforth-general:#51).
+            drop(shared);
+            // A dropped receiver means the join is already closed or failed.
             let _ = result_tx.send((seq, result));
         }));
         Ok(true)
@@ -5179,6 +5195,25 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
     /// spill file), then take the spill action back off the session tracker
     /// so the next statement is not left with a dangling one.
     fn close(&mut self) -> Result<(), ExecError> {
+        // Go `HashJoinV1Exec.Close` closes `closeCh` and waits for the join
+        // workers before it closes the row container. Here: drop the
+        // pipeline's own handles, then take every run still in flight until
+        // the last sender is gone. Each run drops its handle on the build
+        // table before it sends, so after this Close holds the table alone;
+        // it waits only for the runs already dispatched (at most
+        // `PARALLEL_PROBE_MAX_BATCH` probe chunks each), not for the rest of
+        // the probe side (#tiforth-general:#51).
+        if let Some(pipeline) = self.parallel_probe.take() {
+            let ParallelProbePipeline {
+                shared,
+                result_tx,
+                result_rx,
+                ..
+            } = pipeline;
+            drop(shared);
+            drop(result_tx);
+            while result_rx.recv().is_ok() {}
+        }
         // Go closes the hash row container here (deletes any spill file and
         // releases its tracker charge). The state itself stays in place: the
         // execution-path receipts it carries (probe-window counts) remain
