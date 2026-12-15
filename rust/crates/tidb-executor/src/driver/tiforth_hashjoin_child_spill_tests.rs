@@ -1221,7 +1221,9 @@ mod probe_pool_routes {
     /// [`PROJECTION`] with the projections above the join, for the native
     /// arm: a native Projection below the probe runs its workers on the
     /// shared pool and, with one pool worker, waits forever for the worker
-    /// the probe fetcher holds (a native issue, recorded separately).
+    /// the probe fetcher holds. That is a native issue, recorded as
+    /// #tiforth-general:#55; the native arm reads the same rows with the
+    /// Projection on the caller.
     const PROJECTION_ABOVE: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.v + l.w, r.b + 1 FROM (SELECT a, v, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
 
     fn run(fixture: &Fixture, sql: &str, switches: &[(&str, &str)]) -> Run {
