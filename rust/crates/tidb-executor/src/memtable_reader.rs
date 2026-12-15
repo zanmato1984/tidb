@@ -908,6 +908,94 @@ pub struct SqlDigestTextRetriever {
 /// query fetches every row instead of listing them.
 const FETCH_ALL_LIMIT: usize = 512;
 
+/// A restricted digest statement together with its owned escaped SQL arguments.
+pub struct SqlDigestQuery {
+    pub statement: String,
+    pub arguments: Vec<String>,
+}
+
+impl SqlDigestQuery {
+    fn new(cluster: bool, arguments: Vec<String>) -> Self {
+        let mut statement = if cluster {
+            "select digest, digest_text from information_schema.cluster_statements_summary union distinct \
+             select digest, digest_text from information_schema.cluster_statements_summary_history"
+                .to_owned()
+        } else {
+            "select digest, digest_text from information_schema.statements_summary union distinct \
+             select digest, digest_text from information_schema.statements_summary_history"
+                .to_owned()
+        };
+        if !arguments.is_empty() {
+            statement.push_str(" where digest in (");
+            statement.push_str(&vec!["%?"; arguments.len()].join(","));
+            statement.push(')');
+        }
+        Self { statement, arguments }
+    }
+}
+
+/// Go's ordered local lookup and optional cluster lookup for unresolved digests.
+/// The caller supplies the restricted SQL transport for each query.
+pub struct SqlDigestRead {
+    texts: std::collections::HashMap<String, String>,
+}
+
+impl SqlDigestRead {
+    pub fn new(digests: impl IntoIterator<Item = String>) -> Self {
+        let texts = digests
+            .into_iter()
+            .map(|digest| (digest, String::new()))
+            .collect();
+        Self { texts }
+    }
+
+    pub fn local_query(&self) -> Option<SqlDigestQuery> {
+        if self.texts.is_empty() {
+            return None;
+        }
+        let arguments = if self.texts.len() <= FETCH_ALL_LIMIT {
+            self.texts.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        Some(SqlDigestQuery::new(false, arguments))
+    }
+
+    pub fn set_local_rows(&mut self, result: std::collections::HashMap<String, String>) {
+        if self.texts.len() <= FETCH_ALL_LIMIT && result.len() == self.texts.len() {
+            self.texts = result;
+        } else {
+            update_digest_info(&mut self.texts, &result);
+        }
+    }
+
+    pub fn cluster_query(&self) -> Option<SqlDigestQuery> {
+        let unknown: Vec<String> = self
+            .texts
+            .iter()
+            .filter(|(_, text)| text.is_empty())
+            .map(|(digest, _)| digest.clone())
+            .collect();
+        if unknown.is_empty() {
+            return None;
+        }
+        let arguments = if self.texts.len() <= FETCH_ALL_LIMIT {
+            unknown
+        } else {
+            Vec::new()
+        };
+        Some(SqlDigestQuery::new(true, arguments))
+    }
+
+    pub fn set_cluster_rows(&mut self, result: std::collections::HashMap<String, String>) {
+        update_digest_info(&mut self.texts, &result);
+    }
+
+    pub fn into_texts(self) -> std::collections::HashMap<String, String> {
+        self.texts
+    }
+}
+
 impl SqlDigestTextRetriever {
     /// Go `RetrieveLocal`, then, with `global`, `RetrieveGlobal`. A digest the
     /// summaries do not know maps to the empty text.
@@ -917,77 +1005,30 @@ impl SqlDigestTextRetriever {
         digests: impl IntoIterator<Item = String>,
         global: bool,
     ) -> Result<std::collections::HashMap<String, String>, DriverError> {
-        let mut texts: std::collections::HashMap<String, String> = digests
-            .into_iter()
-            .map(|digest| (digest, String::new()))
-            .collect();
-        if texts.is_empty() {
-            return Ok(texts);
+        let mut read = SqlDigestRead::new(digests);
+        if let Some(query) = read.local_query() {
+            read.set_local_rows(self.run_fetch_digest_query(query)?);
         }
-        // Go `RetrieveLocal`.
-        if texts.len() <= FETCH_ALL_LIMIT {
-            let in_values: Vec<String> = texts.keys().cloned().collect();
-            let result = self.run_fetch_digest_query(false, &in_values)?;
-            if result.len() == texts.len() {
-                texts = result;
-            } else {
-                update_digest_info(&mut texts, &result);
-            }
-        } else {
-            let result = self.run_fetch_digest_query(false, &[])?;
-            update_digest_info(&mut texts, &result);
+        let cluster = if global { read.cluster_query() } else { None };
+        if let Some(query) = cluster {
+            read.set_cluster_rows(self.run_fetch_digest_query(query)?);
         }
-        if !global {
-            return Ok(texts);
-        }
-        // Go `RetrieveGlobal`'s pass over the whole cluster.
-        let unknown: Vec<String> = texts
-            .iter()
-            .filter(|(_, text)| text.is_empty())
-            .map(|(digest, _)| digest.clone())
-            .collect();
-        if unknown.is_empty() {
-            return Ok(texts);
-        }
-        let result = if texts.len() <= FETCH_ALL_LIMIT {
-            self.run_fetch_digest_query(true, &unknown)?
-        } else {
-            self.run_fetch_digest_query(true, &[])?
-        };
-        update_digest_info(&mut texts, &result);
-        Ok(texts)
+        Ok(read.into_texts())
     }
 
-    /// Go `runFetchDigestQuery`: `statements_summary` and its history (the
-    /// `cluster_` tables when `query_global`), unioned so a digest moved to
-    /// the history is still found, filtered to `in_values` when given.
     fn run_fetch_digest_query(
         &self,
-        query_global: bool,
-        in_values: &[String],
+        query: SqlDigestQuery,
     ) -> Result<std::collections::HashMap<String, String>, DriverError> {
-        let mut stmt = if query_global {
-            "select digest, digest_text from information_schema.cluster_statements_summary union distinct \
-             select digest, digest_text from information_schema.cluster_statements_summary_history"
-                .to_owned()
-        } else {
-            "select digest, digest_text from information_schema.statements_summary union distinct \
-             select digest, digest_text from information_schema.statements_summary_history"
-                .to_owned()
-        };
-        if !in_values.is_empty() {
-            stmt.push_str(" where digest in (");
-            stmt.push_str(&vec!["%?"; in_values.len()].join(","));
-            stmt.push(')');
-        }
-        let arguments: Vec<tidb_sqlescape::SqlArg<'_>> = in_values
+        let arguments: Vec<tidb_sqlescape::SqlArg<'_>> = query
+            .arguments
             .iter()
             .map(|value| tidb_sqlescape::SqlArg::String(value.as_bytes()))
             .collect();
         let rows = exec_restricted_sql_over(
             self.restricted_sql.as_deref(),
             tidb_txnkv::INTERNAL_TXN_OTHERS,
-            &stmt,
+            &query.statement,
             &arguments,
         )?;
         Ok(rows
