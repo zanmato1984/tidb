@@ -174,6 +174,11 @@ impl ActionSlot {
             *slot = action.get_fallback();
         }
         if let Some(action) = slot.as_ref() {
+            // The slot's lock is held while the action runs: mark the
+            // thread so a wait for a lane slot inside the action, which a
+            // lane charging memory would turn into a deadlock, fails in
+            // debug builds (`tidb_goruntime::worker_pool::LanePool::submit`).
+            let _in_action = tidb_goruntime::worker_pool::enter_memory_action();
             action.action(tracker);
         }
     }
@@ -650,6 +655,13 @@ impl Tracker {
     /// The hard byte limit; `<= 0` means no limit (Go `GetBytesLimit`).
     pub fn get_bytes_limit(&self) -> i64 {
         self.limits.lock().unwrap().hard
+    }
+
+    /// The soft byte limit, 80% of the hard one; `<= 0` means none. A
+    /// consume whose `consumed + released` reaches it runs the soft-limit
+    /// action.
+    pub fn get_bytes_soft_limit(&self) -> i64 {
+        self.limits.lock().unwrap().soft
     }
 
     /// Whether consumption reached the hard limit (Go `CheckExceed`).
