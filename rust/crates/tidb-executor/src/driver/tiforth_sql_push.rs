@@ -146,7 +146,7 @@ mod test_jobs {
 
 #[cfg(test)]
 #[path = "tiforth_sql_push_tests.rs"]
-mod tests;
+pub(in crate::driver::physical_builder) mod tests;
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex

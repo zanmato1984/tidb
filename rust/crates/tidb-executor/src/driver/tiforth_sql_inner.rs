@@ -336,9 +336,7 @@ impl IndexJoinShape {
                     chain.push(node);
                     node = only_child(node)?;
                 }
-                PhysicalPlan::IndexReader(_)
-                | PhysicalPlan::IndexLookUpReader(_)
-                | PhysicalPlan::TableReader(_) => break node,
+                node if is_leaf_reader(node) => break node,
                 _ => return Ok(None),
             }
         };

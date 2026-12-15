@@ -3,9 +3,9 @@
 //! With spill storage configured and `tmp_storage_on_oom` on, the native
 //! HashAgg registers its soft-limit spill action, and the route would run
 //! the spill mode in its place. V1 pulls both children on the caller's
-//! thread. V2 can route its build child on a dedicated lane, while its
-//! probe child stays native because the probe fetcher uses the shared CPU
-//! pool. Each case runs the statement at a quota below the
+//! thread. V2 routes its build child on a dedicated lane and its probe
+//! child on the shared CPU pool, whose threads hand the spill I/O to the
+//! lane (#34 PR 2). Each case runs the statement at a quota below the
 //! resident peak with the routes off and on, asserts which HashAgg node the
 //! route opens (its `open_plan` event with a TiForth type) and that each
 //! routed one wrote spill pages, and compares the rows with the expected
@@ -361,49 +361,106 @@ fn spill_writes(events: &[String], id: i32) -> Option<u64> {
 const SPILL_QUOTA: (i64, i64) = (1, 4);
 
 #[test]
-fn hashjoin_children_take_the_spill_route_outside_the_shared_pool() {
+fn hashjoin_children_take_the_spill_route() {
     use super::tiforth_route_edge::Pull;
+    // V1 builds and probes on the caller.
+    check_spill_route(false, [Pull::Caller, Pull::Caller]);
+    // V2 probes on the shared pool and builds on a dedicated lane.
+    check_spill_route(true, [Pull::Pool, Pull::Lane]);
+}
+
+/// R1-spill (#34 PR 2): the V2 probe child's spill route on a shared pool
+/// with one worker. The route hands its spill I/O to the lane and the only
+/// pool thread waits for it; nothing it waits for needs a second pool
+/// thread.
+#[test]
+fn v2_probe_child_spills_on_one_pool_worker() {
+    use super::tiforth_route_edge::Pull;
+    use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
+    with_public_workers(module_path!(), "v2_probe_child_spills_on_one_pool_worker", 1, || {
+        check_spill_route(true, [Pull::Pool, Pull::Lane]);
+    });
+}
+
+/// R1-spill under CANCEL (#34 PR 2): the quota KILL while the only shared
+/// pool thread runs, or waits for, the V2 probe child's spill route. PR 1
+/// fixed a deadlock between that KILL and a lane read; the route below the
+/// probe puts the pool thread on the same path. At each quota the statement
+/// either spills and finishes with the expected rows or fails with 8175,
+/// within `with_public_workers`' deadline, and leaves no memory, disk
+/// charge or spill file. The lowest quotas must reach the KILL.
+#[test]
+fn v2_probe_child_spill_under_cancel_on_one_pool_worker() {
+    use super::tiforth_route_edge::Pull;
+    use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
+    with_public_workers(module_path!(), "v2_probe_child_spill_under_cancel_on_one_pool_worker", 1, || {
+        let fixture = Fixture::new();
+        let expected = rows();
+        let resident = fixture.run(true, 1 << 30, ALL_ON);
+        assert_eq!(resident.rows, expected, "resident");
+        let native = fixture.run(true, 1 << 30, OFF);
+        let probe: Vec<_> = join_aggs(&native.table)
+            .into_iter()
+            .filter(|(_, pull)| *pull == Pull::Pool)
+            .map(|(id, _)| id)
+            .collect();
+        let [probe] = probe[..] else {
+            panic!("one HashAgg on the probe edge: {:#?}", native.table);
+        };
+        let mut killed = 0;
+        for (num, den) in [(7, 8), (1, 2), (1, 4), (1, 8), (1, 16)] {
+            let quota = resident.peak * num / den;
+            let label = format!("CANCEL at {num}/{den} of {} = {quota}", resident.peak);
+            let ctx = fixture.apply_ctx(true, quota, false, OomAction::Cancel);
+            let run = fixture.run_in_context(SQL, &ctx, ALL_ON, Fetch::All);
+            assert_eq!(route_opens(&run.events, probe), 1, "{label}: {:#?}", run.events);
+            match run.error {
+                None => assert_eq!(run.rows, expected, "{label}"),
+                Some(error) => {
+                    assert_eq!(error, (8175, *b"HY000"), "{label}: {:#?}", run.events);
+                    killed += 1;
+                }
+            }
+            assert_clean(&fixture, &run, &label);
+        }
+        assert!(killed > 0, "no quota reached the KILL");
+    });
+}
+
+/// Runs [`SQL`] at [`SPILL_QUOTA`] of its routes-on resident peak with
+/// the routes off and on. Each of the join's HashAgg children sits on an
+/// edge pulled as `pulls` says; with the routes on, each takes the route
+/// and its spill mode writes. Rows match the expected rows in every arm,
+/// and no spill file or disk charge outlives the statements.
+fn check_spill_route(v2: bool, pulls: [super::tiforth_route_edge::Pull; 2]) {
     let fixture = Fixture::new();
     let expected = rows();
-    for (v2, pulls) in [
-        // V1 builds and probes on the caller: both children are routed.
-        (false, [Pull::Caller, Pull::Caller]),
-        // V2 probes on the pool and builds on a dedicated lane.
-        (true, [Pull::Pool, Pull::Lane]),
-    ] {
-        let name = if v2 { "v2" } else { "v1" };
-        let resident = fixture.run(v2, 1 << 30, ALL_ON);
-        assert_eq!(resident.rows, expected, "{name}: resident");
-        let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-        let off = fixture.run(v2, quota, OFF);
-        assert_eq!(off.rows, expected, "{name}: routes off at quota {quota}");
-        let aggs = join_aggs(&off.table);
-        let mut actual_pulls: Vec<_> = aggs.iter().map(|(_, pull)| *pull as u8).collect();
-        let mut expected_pulls: Vec<_> = pulls.iter().map(|pull| *pull as u8).collect();
-        actual_pulls.sort();
-        expected_pulls.sort();
-        assert_eq!(actual_pulls, expected_pulls, "{name}: {aggs:?}");
-        for &(id, _) in &aggs {
-            assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
-        }
-        let on = fixture.run(v2, quota, ALL_ON);
-        assert_eq!(on.rows, expected, "{name}: routes on at quota {quota}");
-        for &(id, pull) in &aggs {
-            let opens = route_opens(&on.events, id);
-            let writes = spill_writes(&on.events, id);
-            if pull != Pull::Pool {
-                assert_eq!(opens, 1, "{name}: HashAgg_{id} on {pull:?}: {:#?}", on.events);
-                // The route ran its spill mode and wrote at this quota.
-                assert!(writes.is_some_and(|writes| writes > 0), "{name}: HashAgg_{id} quota {quota}: {:#?}", on.events);
-            } else {
-                assert_eq!(opens, 0, "{name}: HashAgg_{id} on {pull:?}: {:#?}", on.events);
-                assert_eq!(writes, None, "{name}: HashAgg_{id}");
-            }
-        }
+    let name = if v2 { "v2" } else { "v1" };
+    let resident = fixture.run(v2, 1 << 30, ALL_ON);
+    assert_eq!(resident.rows, expected, "{name}: resident");
+    let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
+    let off = fixture.run(v2, quota, OFF);
+    assert_eq!(off.rows, expected, "{name}: routes off at quota {quota}");
+    let aggs = join_aggs(&off.table);
+    let mut actual_pulls: Vec<_> = aggs.iter().map(|(_, pull)| *pull as u8).collect();
+    let mut expected_pulls: Vec<_> = pulls.iter().map(|pull| *pull as u8).collect();
+    actual_pulls.sort();
+    expected_pulls.sort();
+    assert_eq!(actual_pulls, expected_pulls, "{name}: {aggs:?}");
+    for &(id, _) in &aggs {
+        assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
     }
-    // No spill file or disk charge outlives the statements.
-    assert_eq!(fixture.dir.path().read_dir().unwrap().count(), 0);
-    assert_eq!(fixture.storage.global_tracker().bytes_consumed(), 0);
+    let on = fixture.run(v2, quota, ALL_ON);
+    assert_eq!(on.rows, expected, "{name}: routes on at quota {quota}");
+    for &(id, pull) in &aggs {
+        assert_eq!(route_opens(&on.events, id), 1, "{name}: HashAgg_{id} on {pull:?}: {:#?}", on.events);
+        // The route ran its spill mode and wrote at this quota.
+        let writes = spill_writes(&on.events, id);
+        assert!(writes.is_some_and(|writes| writes > 0), "{name}: HashAgg_{id} on {pull:?} quota {quota}: {:#?}", on.events);
+    }
+    assert_eq!(on.after_close, (0, 0), "{name}: memory and disk after close");
+    assert_eq!(fixture.dir.path().read_dir().unwrap().count(), 0, "{name}: spill files");
+    assert_eq!(fixture.storage.global_tracker().bytes_consumed(), 0, "{name}");
 }
 
 /// The `o.k` values: the outer rows of the Apply cases, all distinct, so
@@ -1141,5 +1198,76 @@ fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close:
         }
         drop(executor);
         memory.finish_statement();
+    }
+}
+
+/// Routes below the V2 HashJoin's probe (#34 item 3, PR 2). The probe child
+/// reads only leaf readers, so `child_edge` grants it the edge's routes:
+/// the Selection or Projection route runs there on the shared pool's only
+/// worker (R1-reader). Each statement runs with the routes off and on in a
+/// child process whose pool has one worker; the rows match, the route opens
+/// at the probe child with the routes on only, and the statement's memory
+/// and disk return to 0 after close. `gt` and `lt` stay off the
+/// coprocessor, so each side keeps its Selection at the root.
+mod probe_pool_routes {
+    use super::super::tiforth_route_edge::Pull;
+    use super::super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
+    use super::*;
+
+    /// Both sides filter at the root; whichever the join probes takes the
+    /// route on the pool.
+    const SELECTION: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.w, r.b FROM (SELECT a, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
+    const PROJECTION: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.s, r.c FROM (SELECT a, v + w AS s FROM t WHERE v > 1000) l JOIN (SELECT a, b + 1 AS c FROM u WHERE b < 2) r ON l.a = r.a";
+    /// [`PROJECTION`] with the projections above the join, for the native
+    /// arm: a native Projection below the probe runs its workers on the
+    /// shared pool and, with one pool worker, waits forever for the worker
+    /// the probe fetcher holds (a native issue, recorded separately).
+    const PROJECTION_ABOVE: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.v + l.w, r.b + 1 FROM (SELECT a, v, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
+
+    fn run(fixture: &Fixture, sql: &str, switches: &[(&str, &str)]) -> Run {
+        let blacklist: HashMap<String, u32> =
+            [("count".to_owned(), 1), ("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
+        let ctx = fixture
+            .ctx(true, 1 << 30)
+            .with_tmp_storage_on_oom(false)
+            .with_pushdown_blacklists((blacklist.into(), Default::default()));
+        fixture.run_with(sql, &ctx, switches)
+    }
+
+    /// The probe child: the node the join pulls on the pool.
+    fn probe_child(run: &Run) -> i32 {
+        let probe: Vec<_> = run.table.iter().filter(|entry| entry.edge.pull == Pull::Pool).collect();
+        assert_eq!(probe.len(), 1, "{}\n{:#?}", run.plan, run.table);
+        let (_, id) = probe[0].plan.rsplit_once('_').unwrap();
+        id.parse().unwrap()
+    }
+
+    /// `sql` with the routes on, against `native_sql` with the routes off.
+    fn check(sql: &str, native_sql: &str, kind: &str) {
+        let fixture = Fixture::new();
+        let off = run(&fixture, native_sql, OFF);
+        let on = run(&fixture, sql, ALL_ON);
+        assert!(!off.rows.is_empty(), "{sql}");
+        assert_eq!(on.rows, off.rows, "{sql}");
+        let id = probe_child(&on);
+        let plan = &on.table.iter().find(|entry| entry.edge.pull == Pull::Pool).unwrap().plan;
+        assert!(plan.starts_with(kind), "the probe child is {plan}, not a {kind}:\n{}", on.plan);
+        assert_eq!(route_opens(&off.events, probe_child(&off)), 0, "{sql}");
+        assert_eq!(route_opens(&on.events, id), 1, "the route below the probe: {:#?}", on.events);
+        assert_eq!(on.after_close, (0, 0), "{sql}");
+    }
+
+    #[test]
+    fn selection_route_below_the_probe_on_one_pool_worker() {
+        with_public_workers(module_path!(), "selection_route_below_the_probe_on_one_pool_worker", 1, || {
+            check(SELECTION, SELECTION, "Selection_");
+        });
+    }
+
+    #[test]
+    fn projection_route_below_the_probe_on_one_pool_worker() {
+        with_public_workers(module_path!(), "projection_route_below_the_probe_on_one_pool_worker", 1, || {
+            check(PROJECTION, PROJECTION_ABOVE, "Projection_");
+        });
     }
 }

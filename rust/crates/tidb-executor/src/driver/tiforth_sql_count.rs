@@ -206,15 +206,14 @@ fn build_count(
     });
     let spill = plan.spill;
     #[cfg(feature = "tiforth-product-hash-agg")]
-    if spill != SpillKind::None
-        && (statement.configured_spill_storage().is_none()
-            || edge.pull == Pull::Pool)
-    {
-        // V2 HashJoin's probe fetcher uses the shared CPU pool, where the
-        // spill route cannot wait for I/O. Its build coordinator has a
-        // dedicated lane and can wait, as can the V1 caller. Edge grants
-        // keep COUNT off TiForth's own I/O lanes (RouteReader and
-        // HashJoinRoute). See tiforth_route_edge_tests::io_lanes_do_not_admit_count.
+    if spill != SpillKind::None && statement.configured_spill_storage().is_none() {
+        // Below V2 HashJoin's probe fetcher the route runs on the shared CPU
+        // pool. A pool thread runs no TiForth I/O itself: it hands the spill
+        // reads and writes to the lane and waits on its own outlet (#34 PR 1),
+        // so the spill route may run there as on the build lane and the V1
+        // caller. Edge grants keep COUNT off TiForth's own I/O lanes
+        // (RouteReader and HashJoinRoute). See
+        // tiforth_route_edge_tests::io_lanes_do_not_admit_count.
         return Ok(None);
     }
     // The route takes its position under the statement's page budget when

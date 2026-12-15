@@ -4687,7 +4687,7 @@ fn the_selection_refuses_a_chunk_after_a_reject_above_a_lowered_floor() {
     });
 }
 
-mod executor_thread_rules {
+pub(in crate::driver::physical_builder) mod executor_thread_rules {
     use super::*;
     use std::process::{Command, Stdio};
     use std::thread::{self, ThreadId};
@@ -4700,11 +4700,22 @@ mod executor_thread_rules {
     // The process pool is global and cannot be resized after initialization.
     // Isolate these tests from other tests and bound a potential deadlock.
     fn with_one_public_worker(test: &str, run: impl FnOnce()) {
+        with_public_workers(module_path!(), test, 1, run);
+    }
+
+    /// Runs `module::test` alone in a child test process whose shared CPU
+    /// pool has `workers` workers, failing it if it stalls for 30 s.
+    pub(in crate::driver::physical_builder) fn with_public_workers(
+        module: &str,
+        test: &str,
+        workers: usize,
+        run: impl FnOnce(),
+    ) {
         const CHILD: &str = "TIDB_EXECUTOR_THREAD_RULES_TEST";
-        let (_, module) = module_path!().split_once("::").unwrap();
+        let (_, module) = module.split_once("::").unwrap();
         let name = format!("{module}::{test}");
         if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
-            worker_pool::start_single_public_worker_for_test();
+            worker_pool::start_public_workers_for_test(workers);
             run();
             return;
         }
@@ -4720,7 +4731,7 @@ mod executor_thread_rules {
             if Instant::now() >= deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("{name} stalled with one public worker");
+                panic!("{name} stalled with {workers} public worker(s)");
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -4991,7 +5002,11 @@ mod executor_thread_rules {
 
     /// A V2 HashJoin probing `probe`, built over `keys`, as in
     /// `native_hash_join_probe_can_pull_tiforth_on_the_only_public_worker`.
-    fn v2_join(probe: Probe, keys: &[i64], parent: crate::StatementMemory) -> HashJoinV2Executor<crate::StmtContext> {
+    fn v2_join(
+        probe: impl Executor + 'static,
+        keys: &[i64],
+        parent: crate::StatementMemory,
+    ) -> HashJoinV2Executor<crate::StmtContext> {
         let ty = probe.ret_field_types()[0].clone();
         let build_schema = Schema::new(vec![Column::new(101, ty.clone())]);
         let output_schema = Schema::new(vec![
@@ -5208,6 +5223,128 @@ mod executor_thread_rules {
                 thread::sleep(Duration::from_millis(1));
             }
             assert_eq!(parent.bytes_consumed(), 0, "memory after KILL and close");
+        });
+    }
+
+    /// A probe child that records the thread and the help marks left after
+    /// each `next` on a pool thread, and after its first pool call that
+    /// returns rows moves the following calls to the other of two pool
+    /// workers ([`move_next_call`]).
+    struct MovingProbe {
+        fragment: SqlFragment,
+        calls: Arc<Mutex<Vec<(ThreadId, (usize, usize))>>>,
+        /// The pool thread of the first pool call.
+        first: Option<ThreadId>,
+        triggered: bool,
+        /// A pool call has started on a thread other than `first`.
+        moved: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Executor for MovingProbe {
+        fn open(&mut self) -> Result<(), ExecError> {
+            self.fragment.open()
+        }
+
+        fn next(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
+            let on_pool = thread::current().name() == Some("tidb-exec-pool");
+            let here = thread::current().id();
+            if on_pool && *self.first.get_or_insert(here) != here {
+                self.moved.store(true, Ordering::SeqCst);
+            }
+            self.fragment.next(chunk)?;
+            if on_pool {
+                lock(&self.calls).push((here, super::help_marks()));
+                if !self.triggered && chunk.num_rows() > 0 {
+                    self.triggered = true;
+                    move_next_call(&self.moved);
+                }
+            }
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), ExecError> {
+            self.fragment.close()
+        }
+
+        fn schema(&self) -> &Schema {
+            self.fragment.schema()
+        }
+
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.fragment.ret_field_types()
+        }
+
+        fn init_cap(&self) -> usize {
+            self.fragment.init_cap()
+        }
+
+        fn max_chunk_size(&self) -> usize {
+            self.fragment.max_chunk_size()
+        }
+
+        fn new_chunk(&self) -> Chunk {
+            self.fragment.new_chunk()
+        }
+    }
+
+    /// Called on pool worker X inside a probe call, with two workers: parks
+    /// the other worker Y in a blocker job (X is busy, so only Y can take
+    /// it), then queues a holder job. X takes the holder when its fetch
+    /// batch ends, ahead of the probe's next batch, which the fetcher queues
+    /// behind it. The holder releases Y and waits until a probe call has
+    /// started on another thread, so only Y can run the next batch.
+    fn move_next_call(moved: &Arc<std::sync::atomic::AtomicBool>) {
+        let (parked_tx, parked) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        worker_pool::enqueue_public(Box::new(move || {
+            parked_tx.send(()).unwrap();
+            let _ = released.recv_timeout(TIMEOUT);
+        }));
+        parked.recv_timeout(TIMEOUT).expect("the other pool worker parks");
+        let moved = Arc::clone(moved);
+        worker_pool::enqueue_public(Box::new(move || {
+            drop(release);
+            let deadline = Instant::now() + TIMEOUT;
+            while !moved.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+
+    /// R1-threads (#34 item 3, PR 2): run state lives on the run, not on the
+    /// thread. The probe's calls of one fragment run on both pool workers
+    /// (later calls are moved to the other worker), every page arrives once,
+    /// and the thread's help marks are clear after each call. One and two
+    /// tasks, pages arriving late.
+    #[test]
+    fn probe_calls_on_two_pool_threads_keep_the_run() {
+        with_public_workers(module_path!(), "probe_calls_on_two_pool_threads_keep_the_run", 2, || {
+            for tasks in [1, 2] {
+                let (mut pull, threads) = recorded_pull(tasks, false);
+                let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
+                let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(5));
+                let parent = pull.parent.clone();
+                let calls = Arc::new(Mutex::new(Vec::new()));
+                let probe = MovingProbe {
+                    fragment: pull.fragment,
+                    calls: Arc::clone(&calls),
+                    first: None,
+                    triggered: false,
+                    moved: Arc::default(),
+                };
+                let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
+                let mut join = v2_join(probe, &keys, parent.clone());
+                let rows = join_rows(&mut join).unwrap();
+                join.close().unwrap();
+                feeder.join().unwrap();
+                assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>(), "tasks {tasks}");
+                let calls = lock(&calls);
+                let pool_threads: std::collections::HashSet<_> = calls.iter().map(|(thread, _)| *thread).collect();
+                assert!(pool_threads.len() >= 2, "tasks {tasks}: the probe ran on {} pool thread(s)", pool_threads.len());
+                assert!(calls.iter().all(|(_, marks)| *marks == (0, 0)), "tasks {tasks}: marks left after a call: {calls:?}");
+                assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"), "tasks {tasks}");
+                assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
+            }
         });
     }
 }

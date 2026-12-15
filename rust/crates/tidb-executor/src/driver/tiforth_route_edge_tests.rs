@@ -148,6 +148,13 @@ fn cases() -> Vec<(&'static str, &'static str, &'static [(&'static str, &'static
         ("hashjoin_v2", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v2),
         ("hashjoin_v1_projected", "SELECT /*+ HASH_JOIN(l, r) */ r.b, l.a FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
         ("hashjoin_v2_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v2),
+        // Below the V2 probe (#34 item 3, PR 2): a probe child that reads
+        // only leaf readers takes the edge's routes; one holding a V2
+        // HashJoin or a TopN, which submit to the shared pool, stays native.
+        ("hashjoin_v2_probe_selection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, r.s FROM t l JOIN (SELECT a, v + w AS s FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", ALL_ON, v2),
         ("hashjoin_v1_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v1),
         ("merge_join", "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
         ("index_join", "SELECT /*+ INL_JOIN(r) */ * FROM t l JOIN pk r ON l.a = r.id", ALL_ON, v1),
@@ -318,7 +325,7 @@ HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Ca
   TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
 == hashjoin_v2
 HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
-  TableReader_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+  TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
   TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
 == hashjoin_v1_projected
 Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
@@ -328,10 +335,39 @@ Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
 == hashjoin_v2_agg_children
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
   HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
-    HashAgg_22 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+    HashAgg_22 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
       TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
     HashAgg_32 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
       TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+== hashjoin_v2_probe_selection
+Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    Selection_18 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+      TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v2_probe_projection
+Projection_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_13 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    Projection_14 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+      TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v2_probe_join
+HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_25 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+  Selection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+    Limit_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+      HashJoin_31 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        Selection_41 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane
+          TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        TableReader_43 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+== hashjoin_v2_probe_topn
+Projection_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_17 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    Selection_18 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+      TopN_19 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        Selection_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+          TableReader_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_35 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
 == hashjoin_v1_agg_children
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
   HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller

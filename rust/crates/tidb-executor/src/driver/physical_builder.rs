@@ -144,7 +144,7 @@ mod tiforth_shuffle_stream_agg_tests;
 #[path = "tiforth_index_join_inner_tests.rs"]
 mod tiforth_index_join_inner_tests;
 #[cfg(feature = "tiforth")]
-use tiforth_route_edge::{Route, RoutePolicy};
+use tiforth_route_edge::{Route, RoutePolicy, is_leaf_reader};
 use tiforth_route_edge::{Open, Pull, Role, RouteEdge, RouteSet, child_edge};
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_projection::{native_reads_here, run_steps_off_writer, writer_takes_no_steps};

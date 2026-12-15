@@ -449,10 +449,17 @@ fn shared() -> &'static Arc<Shared> {
 /// process, before any code uses the pool.
 #[cfg(feature = "test-util")]
 pub fn start_single_public_worker_for_test() {
+    start_public_workers_for_test(1);
+}
+
+/// Starts the process pool with `workers` workers. Call only in an isolated
+/// test process, before any code uses the pool.
+#[cfg(feature = "test-util")]
+pub fn start_public_workers_for_test(workers: usize) {
     let mut initialized = false;
     PUBLIC_POOL.get_or_init(|| {
         initialized = true;
-        start_public_pool(1)
+        start_public_pool(workers)
     });
     assert!(initialized, "the public pool was already initialized");
 }

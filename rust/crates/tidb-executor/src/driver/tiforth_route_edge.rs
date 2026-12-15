@@ -183,7 +183,9 @@ pub(super) struct RouteEdge {
     /// take none.
     pub(super) shuffle_worker: bool,
     /// An ancestor pulls this subtree from the shared CPU pool. PR-B
-    /// leaves the existing grants in place and adds none below that edge.
+    /// leaves the existing grants in place and adds none below that edge,
+    /// apart from the pool edge itself when its child reads only leaf
+    /// readers (`child_edge`, #34 item 3).
     pub(super) under_pool: bool,
     /// The expression at a recursive entry, or its composed Selection.
     /// Does not propagate into ordinary children.
@@ -313,8 +315,10 @@ pub(super) enum Role {
 /// | Limit → Selection | SELECTION |
 /// | native V2 HashJoin → either child | COUNT (the join offers it through `select_aggregate`) |
 ///
-/// A one-time child outside Shuffle and shared-pool subtrees also receives
-/// all edge-granted routes under the statement policy on these edges:
+/// A one-time child outside Shuffle and shared-pool subtrees (or, on the
+/// V2 probe's pool edge, a child that reads only leaf readers) also
+/// receives all edge-granted routes under the statement policy on these
+/// edges:
 ///
 /// | parent → child | eligible pull |
 /// |---|---|
@@ -323,6 +327,7 @@ pub(super) enum Role {
 /// | IndexJoin / IndexHashJoin → outer | dedicated lane |
 /// | Native V1 HashJoin → either child | caller |
 /// | Native V2 HashJoin → build input | dedicated lane |
+/// | Native V2 HashJoin → probe input reading only leaf readers | shared pool |
 ///
 /// Apply's reopened inner can use Count, Projection, Selection and HashJoin, including
 /// through a native MaxOneRow or Limit that retains its child. Shared-pool
@@ -416,6 +421,14 @@ pub(super) fn child_edge(
     // opened once.
     let shuffle_worker = !incoming.in_shuffle && role == Role::ShuffleWorker && open == Open::Once;
     let under_pool = incoming.under_pool || pull == Pull::Pool;
+    // The V2 HashJoin's probe edge (#34 item 3, PR 2): the shared pool
+    // thread that pulls the child may wait for a TiForth run there, whose
+    // reads run on its lane (PR 1). The child takes the edge's routes only
+    // when every native operator the routes can leave below them is a
+    // leaf reader or pulls on its own thread: a lane thread then never
+    // waits for pool work while the pool thread waits for the lane.
+    // Everything below this edge stays `under_pool`.
+    let pool_leaf = !incoming.under_pool && pull == Pull::Pool && open == Open::Once && reads_only_leaf_readers(child);
     let eligible = matches!(
         (parent, role),
         (PhysicalPlan::Sort(_) | PhysicalPlan::TopN(_) | PhysicalPlan::Limit(_) | PhysicalPlan::StreamAgg(_), Role::Child)
@@ -423,7 +436,7 @@ pub(super) fn child_edge(
             | (_, Role::IndexJoinOuter)
             | (PhysicalPlan::HashJoin(_), Role::HashJoin { .. })
     );
-    if !in_shuffle && !under_pool {
+    if !in_shuffle && (!under_pool || pool_leaf) {
         if eligible && open == Open::Once {
             grants = RouteSet::EDGE_GRANTED;
         } else if matches!(
@@ -459,6 +472,43 @@ pub(super) fn child_edge(
         reopen_cte,
         open,
         pull,
+    }
+}
+
+/// A reader that pulls its pages from the coprocessor and its own workers,
+/// never from the shared CPU pool: TableReader, IndexReader or
+/// IndexLookUpReader. The set an index join's inner fragment (#36) and a
+/// route below the V2 probe (#34) may read.
+pub(super) fn is_leaf_reader(plan: &PhysicalPlan) -> bool {
+    matches!(
+        plan,
+        PhysicalPlan::TableReader(_) | PhysicalPlan::IndexReader(_) | PhysicalPlan::IndexLookUpReader(_)
+    )
+}
+
+/// `plan` is a chain of single-child operators over a leaf reader
+/// ([`is_leaf_reader`]) in which no operator submits to the shared CPU
+/// pool, whatever the routes take: Selection, Limit, HashAgg and StreamAgg
+/// (their native forms pull on the caller or on their own threads), and a
+/// Projection only at the top, where a route replaces it or it runs
+/// natively above every route (a native Projection runs its workers on the
+/// pool). Operators that submit to the pool (the V2 HashJoin, TopN, a
+/// Projection lower down) and every other operator end the chain.
+fn reads_only_leaf_readers(plan: &PhysicalPlan) -> bool {
+    let mut node = plan;
+    let mut top = true;
+    loop {
+        match node {
+            node if is_leaf_reader(node) => return true,
+            PhysicalPlan::Projection(_) if top => {}
+            PhysicalPlan::Selection(_) | PhysicalPlan::Limit(_) | PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) => {}
+            _ => return false,
+        }
+        let [child] = node.children() else {
+            return false;
+        };
+        node = child;
+        top = false;
     }
 }
 
