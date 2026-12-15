@@ -1698,6 +1698,8 @@ fn charset_string_literal() {
     // The default charset's explicit introducer restores identically while
     // retaining its introduced-string metadata in the AST.
     assert_eq!(r("select _utf8mb4'12345'"), "SELECT _UTF8MB4'12345'");
+    assert_eq!(r("select _utf8mb4 X'ff'"), "SELECT _UTF8MB4 x'ff'");
+    assert_eq!(r("select _utf8mb4 0xF48FBEBF"), "SELECT _UTF8MB4 x'f48fbebf'");
     // Non-default charsets get the dedicated CharsetString shape.
     assert_eq!(r("select _latin1'a'"), "SELECT _LATIN1'a'");
     assert_eq!(r("select _ascii'你'"), "SELECT _ASCII'你'");
