@@ -921,6 +921,16 @@ impl Tracker {
         hard_limit_reached
     }
 
+    /// Runs this tracker's hard-limit action, then its soft-limit action,
+    /// through the same entry ([`ActionSlot::try_action`]) a consume that
+    /// reaches this tracker's hard limit uses. For a test hook that refuses
+    /// one charge as a reached quota without changing a limit other
+    /// consumers read.
+    pub fn run_limit_actions(self: &Arc<Self>) {
+        self.action_for_hard_limit.try_action(self);
+        self.action_for_soft_limit.try_action(self);
+    }
+
     /// Go `HandleKillSignal`.
     pub fn handle_kill_signal(self: &Arc<Self>) {
         let mut session_root: Option<Arc<Tracker>> = None;

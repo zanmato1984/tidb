@@ -144,8 +144,8 @@ impl ChargeFloor {
             self.adjust(delta);
             return;
         }
-        // As a grant's charge: no other charge of the statement may see
-        // the lowered limit.
+        // As a grant's charge, alone: the statement's other gated charges
+        // come before or after an armed refusal, not during it.
         statement.tiforth_account().with_tracker_alone(|_| {
             if take_limit_next_grant(statement, NATIVE_CHARGE_SITE) {
                 consume_limited(statement, &self.tracker, delta);
@@ -328,16 +328,15 @@ fn record_grant(statement: &StatementMemory, site: SiteId, class: i64, grow: i64
 /// native executor's up-front charge, made at no TiForth allocation site.
 pub const NATIVE_CHARGE_SITE: SiteId = SiteId::host(0);
 
-/// Charges `grow` to `tracker` with the session limit lowered just below
-/// it: the armed host-parity limit refuses this charge.
+/// Charges `grow` to `tracker` as a charge that reaches the session's
+/// quota: the armed host-parity limit refuses this charge. Unless the
+/// charge itself reaches a limit, the session's limit actions then run
+/// through the entry a reached limit runs them by. The session's limit is
+/// never changed, so no other charge of the statement, on any thread, can
+/// reach it in this one's place (#tiforth-general:#50).
 fn consume_limited(statement: &StatementMemory, tracker: &Arc<Tracker>, grow: i64) {
-    let session = statement.session_tracker();
-    let previous = session.get_bytes_limit();
-    session.set_bytes_limit(session.bytes_consumed() + grow - 1);
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| tracker.consume(grow)));
-    session.set_bytes_limit(previous);
-    if let Err(payload) = result {
-        std::panic::resume_unwind(payload);
+    if !tracker.consume_and_check_exceed(grow) {
+        statement.session_tracker().run_limit_actions();
     }
 }
 macro_rules! row_budget_event {
@@ -614,8 +613,10 @@ impl HostAllocator for StatementAllocator {
             }
             Ok(())
         };
-        // An armed host-parity limit lowers the session limit around one
-        // charge: no other charge of the statement may see it.
+        // While a host-parity limit is armed, each charge runs alone: the
+        // statement's other gated charges come before or after the refused
+        // one, not during it. The refusal itself changes no limit
+        // (`consume_limited`).
         if LIMITS_ARMED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             account.with_tracker(charge_here)
         } else {
@@ -989,6 +990,92 @@ mod tests {
         assert!(stmt.check().is_err(), "the raised floor was not refused");
         assert_eq!(host_parity_take_refusal(&stmt), Some((NATIVE_CHARGE_SITE, 3950)));
         assert_eq!(stmt.session_tracker().get_bytes_limit(), 1 << 20);
+        floor.set_floor(0);
+        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
+    }
+
+    /// A soft-limit action that records the session's hard limit each time
+    /// it runs: the limit any other charge of the session sees while the
+    /// limit actions of a refused charge run.
+    struct LimitProbe {
+        session: Arc<Tracker>,
+        seen: std::sync::Mutex<Vec<i64>>,
+    }
+
+    impl tidb_memory::ActionOnExceed for LimitProbe {
+        fn action(&self, _: &Arc<Tracker>) {
+            self.seen
+                .lock()
+                .unwrap()
+                .push(self.session.get_bytes_limit());
+        }
+        fn set_fallback(&self, _: Option<tidb_memory::ArcAction>) {}
+        fn get_fallback(&self) -> Option<tidb_memory::ArcAction> {
+            None
+        }
+        fn get_priority(&self) -> i64 {
+            0
+        }
+        fn set_finished(&self) {}
+        fn is_finished(&self) -> bool {
+            false
+        }
+    }
+
+    fn probe_limit(stmt: &StatementMemory) -> Arc<LimitProbe> {
+        let probe = Arc::new(LimitProbe {
+            session: Arc::clone(stmt.session_tracker()),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        stmt.session_tracker()
+            .fallback_old_and_set_new_action_for_soft_limit(probe.clone());
+        probe
+    }
+
+    // #tiforth-general:#50: an armed limit refuses its charge by running
+    // the session's limit actions, as a charge that reaches the quota does,
+    // without lowering the session's limit. A charge made on another thread
+    // meanwhile (as the soft-limit action here) sees the quota unchanged:
+    // with the limit lowered, such a charge could stop the statement while
+    // the refused one, after a release elsewhere, was granted unrecorded.
+    #[test]
+    fn a_refused_charge_lowers_no_limit_other_charges_see() {
+        let stmt =
+            StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
+        let probe = probe_limit(&stmt);
+        let host = bind_page(&stmt).unwrap();
+        let request = RetainedLayout::new(1024, 8, 0).unwrap();
+        let class = charge_bytes(request.layout()).unwrap();
+        host_parity_limit_next_grant(&stmt);
+        assert!(matches!(
+            host.try_allocate(request, SITE),
+            Err(MemoryError::Denied)
+        ));
+        assert_eq!(host_parity_take_refusal(&stmt), Some((SITE, class)));
+        assert_eq!(
+            *probe.seen.lock().unwrap(),
+            [1 << 20],
+            "a grant's limit actions saw a lowered limit"
+        );
+        drop(host);
+        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
+
+        let stmt =
+            StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
+        let probe = probe_limit(&stmt);
+        let floor = ChargeFloor::new(stmt.operator_tracker(9));
+        host_parity_limit_next_grant(&stmt);
+        floor.charge_floor(&stmt, 4000);
+        assert!(stmt.check().is_err(), "the floor charge was not refused");
+        assert_eq!(
+            host_parity_take_refusal(&stmt),
+            Some((NATIVE_CHARGE_SITE, 4000))
+        );
+        assert_eq!(
+            *probe.seen.lock().unwrap(),
+            [1 << 20],
+            "a floor's limit actions saw a lowered limit"
+        );
         floor.set_floor(0);
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
     }
