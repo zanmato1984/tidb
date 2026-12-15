@@ -15,7 +15,7 @@
 //! The evaluation of the signatures Go gives no `pbCode`: only their
 //! function class builds them, and the class hands the evaluation over.
 
-use super::{advisory_lock_name, uservar_as_kind, ScalarFunction, MAX_ADVISORY_LOCK_TIMEOUT_SECS};
+use super::{advisory_lock_name, advisory_lock_timeout, uservar_as_kind, ScalarFunction};
 use crate::builtin::SigFields;
 use crate::expression::ConstLevel;
 use tidb_ast::BinaryOp;
@@ -296,19 +296,27 @@ fn lock_name(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> 
 }
 
 /// Go `builtinLockSig.evalInt`.
-pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn get_lock_arguments(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<(String, std::time::Duration), EvalError> {
     let lock_name = lock_name(function, values, ctx)?;
     let timeout = crate::cast::cast_arg_as_int(&values[1], function.args[1].static_type(), ctx)?;
-    let mut timeout = crate::arg_eval_type::eval_int(&timeout)?.unwrap_or(0);
-    if !(0..=MAX_ADVISORY_LOCK_TIMEOUT_SECS).contains(&timeout) {
+    let seconds = crate::arg_eval_type::eval_int(&timeout)?.unwrap_or(0);
+    let timeout = advisory_lock_timeout(seconds);
+    if timeout.as_secs() as i64 != seconds {
         ctx.append_go_warning(
             &crate::expression_errors::ERR_TRUNCATED_WRONG_VALUE,
-            &format!("Truncated incorrect get_lock value: '{timeout}'"),
+            &format!("Truncated incorrect get_lock value: '{seconds}'"),
         );
-        timeout = MAX_ADVISORY_LOCK_TIMEOUT_SECS;
     }
-    let acquired =
-        ctx.acquire_advisory_lock(&lock_name, std::time::Duration::from_secs(timeout as u64))?;
+    Ok((lock_name, timeout))
+}
+
+pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    let (lock_name, timeout) = get_lock_arguments(function, values, ctx)?;
+    let acquired = ctx.acquire_advisory_lock(&lock_name, timeout)?;
     Ok(Datum::Int(i64::from(acquired)))
 }
 
