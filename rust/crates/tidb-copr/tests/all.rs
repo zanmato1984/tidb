@@ -15,3 +15,4 @@
 mod key_ranges_source;
 mod cop_scan_string_selection_source;
 mod dag_zone_contract;
+mod native_read_cancel;
