@@ -265,7 +265,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
 }
 
 impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
-    type Response = super::CopIterator<NativeCopResponse<S>>;
+    type Response = super::CopIterator<NativeCopResponse<dyn NativeCopStore>>;
 
     fn set_event_callback(&mut self, callback: Option<tidb_trxevents::EventCallback>) {
         self.event_callback = callback;
@@ -317,8 +317,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let kv_context = request.kv_context().with_txn_start_ts(metadata.start_ts);
         let build_cop_tasks = tidb_tracing::start_thread_region("copr.buildCopTasks");
         let build_started = std::time::Instant::now();
+        let store = self.store.for_request(cancellation.unary_cancellation());
         let topology =
-            locate(self.store.as_ref(), &ranges, &kv_context).map_err(|error| error.to_string())?;
+            locate(store.as_ref(), &ranges, &kv_context).map_err(|error| error.to_string())?;
         let cache = match self.config.shared_cache.clone() {
             Some(cache) => Some(cache),
             None => CoprCache::from_optional_config(self.config.cache.as_ref())
@@ -361,8 +362,8 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         // Go's copr workers inherit `distsql.Select`'s ctx and its span.
         let trace_parent = tidb_tracing::current_span();
         let source = NativeCopResponse {
-            store: Arc::clone(&self.store),
-            cluster_id: self.store.cluster_id(),
+            cluster_id: store.cluster_id(),
+            store,
             trace: self.config.trace.clone(),
             trace_parent,
             event_callback: self.event_callback.clone(),
@@ -387,7 +388,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         tidb_txnkv::rpc::query_worker_runtime()?;
         Ok(Some(super::CopIterator::new(
             source,
-            Some(super::cop_iterator::start_concurrent::<NativeCopResponse<S>>),
+            Some(super::cop_iterator::start_concurrent::<NativeCopResponse<dyn NativeCopStore>>),
             request.cop_lite_worker(),
             request.session_mem_tracker(),
         )))
