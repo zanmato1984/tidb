@@ -174,6 +174,11 @@ impl ActionSlot {
             *slot = action.get_fallback();
         }
         if let Some(action) = slot.as_ref() {
+            // The slot's lock is held while the action runs: mark the
+            // thread so a wait for a lane slot inside the action, which a
+            // lane charging memory would turn into a deadlock, fails in
+            // debug builds (`tidb_goruntime::worker_pool::LanePool::submit`).
+            let _in_action = tidb_goruntime::worker_pool::enter_memory_action();
             action.action(tracker);
         }
     }
@@ -652,6 +657,13 @@ impl Tracker {
         self.limits.lock().unwrap().hard
     }
 
+    /// The soft byte limit, 80% of the hard one; `<= 0` means none. A
+    /// consume whose `consumed + released` reaches it runs the soft-limit
+    /// action.
+    pub fn get_bytes_soft_limit(&self) -> i64 {
+        self.limits.lock().unwrap().soft
+    }
+
     /// Whether consumption reached the hard limit (Go `CheckExceed`).
     pub fn check_exceed(&self) -> bool {
         let hard = self.limits.lock().unwrap().hard;
@@ -912,6 +924,16 @@ impl Tracker {
             }
         }
         hard_limit_reached
+    }
+
+    /// Runs this tracker's hard-limit action, then its soft-limit action,
+    /// through the same entry ([`ActionSlot::try_action`]) a consume that
+    /// reaches this tracker's hard limit uses. For a test hook that refuses
+    /// one charge as a reached quota without changing a limit other
+    /// consumers read.
+    pub fn run_limit_actions(self: &Arc<Self>) {
+        self.action_for_hard_limit.try_action(self);
+        self.action_for_soft_limit.try_action(self);
     }
 
     /// Go `HandleKillSignal`.

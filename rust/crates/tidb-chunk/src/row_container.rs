@@ -131,6 +131,20 @@ struct Coordinator {
 }
 
 impl Coordinator {
+    /// Whether a thread is adding to or resetting the in-memory records. Such
+    /// a mutation consumes memory, and so can call back into the statement
+    /// tracker's actions. An action runs under the tracker's action lock, so
+    /// one that waits here for another thread's mutation can deadlock with
+    /// that thread's next consume (#45): an action does not wait for it.
+    fn mutating(&self) -> bool {
+        matches!(
+            self.phase,
+            CoordinatorPhase::AddingMemory
+                | CoordinatorPhase::AddingDisk
+                | CoordinatorPhase::ResettingMemory
+        )
+    }
+
     fn new() -> Self {
         Coordinator {
             phase: CoordinatorPhase::MemoryIdle,
@@ -292,14 +306,15 @@ impl SpillDiskAction {
             let mut coordinator = lock_unpoisoned(&shared.coordinator);
             loop {
                 let reentrant = coordinator.active_mutator == Some(thread_id);
+                if !reentrant && coordinator.mutating() {
+                    // Another thread's add or reset: see `Coordinator::mutating`.
+                    return;
+                }
                 if coordinator.fallback_active
                     || (!reentrant
                         && matches!(
                             coordinator.phase,
-                            CoordinatorPhase::AddingMemory
-                                | CoordinatorPhase::AddingDisk
-                                | CoordinatorPhase::Spilling
-                                | CoordinatorPhase::ResettingMemory
+                            CoordinatorPhase::Spilling
                                 | CoordinatorPhase::ResettingDisk
                                 | CoordinatorPhase::Closing
                         ))
@@ -338,13 +353,15 @@ impl SpillDiskAction {
             if coordinator.phase == CoordinatorPhase::MemoryIdle && coordinator.pending_spill {
                 return false;
             }
+            if coordinator.mutating() {
+                // A thread's add or reset: no fallback for this request (see
+                // `Coordinator::mutating`). A later trigger falls back.
+                return true;
+            }
             if coordinator.fallback_active
                 || matches!(
                     coordinator.phase,
-                    CoordinatorPhase::AddingMemory
-                        | CoordinatorPhase::AddingDisk
-                        | CoordinatorPhase::Spilling
-                        | CoordinatorPhase::ResettingMemory
+                    CoordinatorPhase::Spilling
                         | CoordinatorPhase::ResettingDisk
                         | CoordinatorPhase::Closing
                 )
@@ -371,12 +388,14 @@ impl SpillDiskAction {
             if coordinator.generation != generation {
                 return false;
             }
+            if coordinator.mutating() {
+                // A thread's add or reset began after the spill this call
+                // waited for: see `Coordinator::mutating`.
+                return true;
+            }
             if !matches!(
                 coordinator.phase,
-                CoordinatorPhase::AddingMemory
-                    | CoordinatorPhase::AddingDisk
-                    | CoordinatorPhase::Spilling
-                    | CoordinatorPhase::ResettingMemory
+                CoordinatorPhase::Spilling
                     | CoordinatorPhase::ResettingDisk
                     | CoordinatorPhase::Closing
             ) {
@@ -447,12 +466,15 @@ impl ActionOnExceed for SpillDiskAction {
                         if owns_mutation {
                             return;
                         }
+                        // Another thread's add or reset holds the spill this
+                        // request asked for, and performs it when it
+                        // finishes. Go returns here too: its `once` has run
+                        // and the status is still `notSpilled` until the
+                        // spill takes the write lock. Waiting could deadlock
+                        // (see `Coordinator::mutating`).
                         #[cfg(test)]
                         shared.run_later_action_hook();
-                        if self.wait_for_generation(&shared, t, generation) {
-                            return;
-                        }
-                        continue 'generation;
+                        return;
                     }
                     CoordinatorPhase::MemoryIdle if coordinator.armed => {
                         coordinator.armed = false;
@@ -491,7 +513,20 @@ impl ActionOnExceed for SpillDiskAction {
                         }
                         continue 'generation;
                     }
-                    CoordinatorPhase::AddingDisk | CoordinatorPhase::Spilling => {
+                    CoordinatorPhase::AddingDisk => {
+                        // A thread adds to the spilled container. Go
+                        // (`spilledYet`) would fall back now; the coordinator
+                        // runs a fallback only between mutations, and waiting
+                        // for this one could deadlock (see
+                        // `Coordinator::mutating`). A later trigger falls back.
+                        drop(coordinator);
+                        #[cfg(test)]
+                        shared.run_later_action_hook();
+                        return;
+                    }
+                    CoordinatorPhase::Spilling => {
+                        // Go `TestActionBlocked`: wait for the spill in flight,
+                        // which only releases memory.
                         drop(coordinator);
                         #[cfg(test)]
                         shared.run_later_action_hook();
