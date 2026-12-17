@@ -149,7 +149,7 @@ tidb-ddl-serverstate = { path = "../tidb-ddl-serverstate" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-planner = { path = "../tidb-planner" }
 tidb-unistore = { path = "../tidb-unistore" }
-tidb-executor = { path = "../tidb-executor" }
+tidb-executor = { path = "../tidb-executor", features = ["tiforth"] }
 tidb-meta = { path = "../tidb-meta" }
 tidb-stmtsummary = { path = "../tidb-stmtsummary" }
 tidb-log = { path = "../tidb-log" }
@@ -242,6 +242,7 @@ failpoints = [
     "tidb-build-tags/failpoints",
 ]
 jemalloc = [
+    "tidb-executor/tiforth-jemalloc",
     "dep:tikv-jemallocator",
     "dep:tikv-jemalloc-sys",
     "tidb-build-tags/jemalloc",

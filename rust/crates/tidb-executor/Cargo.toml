@@ -10,6 +10,15 @@ description = "TiDB executor: the wired execution engine spine (Executor trait +
 autotests = false
 
 [features]
+tiforth-product-hash-agg = ["dep:arrow-data"]
+tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
+tiforth = [
+    "tiforth-product-hash-agg",
+    "dep:arrow-array", "dep:arrow-schema", "dep:broken-pipeline",
+    "dep:tiforth-memory", "dep:tiforth-collation",
+    "dep:tidb-tiforth-statement", "dep:broken-pipeline-schedule",
+    "dep:tiforth-functions", "dep:arrow-buffer", "dep:tiforth-operator", "dep:tiforth-expression", "dep:tiforth-types", "tidb-expr/tiforth-binding",
+]
 # Test hooks other crates' tests read (the digest-call counter).
 test-util = [
     "tidb-sessmgr/test-util",
@@ -19,6 +28,19 @@ test-util = [
 ]
 
 [dependencies]
+arrow-buffer = { version = "=60.2.0", optional = true }
+arrow-data = { version = "=60.2.0", optional = true }
+arrow-array = { version = "=60.2.0", optional = true }
+arrow-schema = { version = "=60.2.0", optional = true }
+broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "061e559f884692b659a2539853acefb4359b06b8", optional = true }
+broken-pipeline-schedule = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "061e559f884692b659a2539853acefb4359b06b8", optional = true }
+tiforth-operator = { path = "../../../../tiforth/crates/tiforth-operator", optional = true }
+tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
+tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
+tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }
+tiforth-memory = { path = "../../../../tiforth/crates/tiforth-memory", optional = true }
+tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
+tidb-tiforth-statement = { path = "../tidb-tiforth-statement", optional = true }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
@@ -210,6 +232,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-goruntime = { path = "../tidb-goruntime", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-session = { path = "../tidb-session" }
