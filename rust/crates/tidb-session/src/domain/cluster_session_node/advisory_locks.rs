@@ -23,6 +23,7 @@ use tidb_domain_core::domain::Domain;
 use tidb_sessionctx::advisory_lock_state::{
     AdvisoryLockError, AdvisoryLockLease, AdvisoryLockService,
 };
+use tidb_txnkv::rpc::UnaryCancellation;
 
 use super::DomainSessions as _;
 use crate::Session;
@@ -102,17 +103,25 @@ impl SessionAdvisoryLockService {
         session.set_internal_request_source(tidb_txnkv::INTERNAL_TXN_OTHERS);
         Ok(AdvisoryLock { session })
     }
-}
 
-impl AdvisoryLockService for SessionAdvisoryLockService {
-    /// Go `advisoryLock.GetLock`.
-    fn acquire(
+    fn acquire_with(
         &self,
         name: &str,
         timeout: Duration,
+        cancellation: Option<&UnaryCancellation>,
     ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError> {
+        if cancellation.is_some_and(UnaryCancellation::is_cancelled) {
+            return Err(AdvisoryLockError::Cancelled);
+        }
         let mut lock = self.new_lock()?;
-        if let Err(error) = lock.lock(name, timeout.as_secs()) {
+        lock.session.advisory_lock_wait = cancellation.cloned();
+        let result = lock.lock(name, timeout.as_secs());
+        lock.session.advisory_lock_wait = None;
+        if cancellation.is_some_and(UnaryCancellation::is_cancelled) {
+            lock.close();
+            return Err(AdvisoryLockError::Cancelled);
+        }
+        if let Err(error) = result {
             // The lock was not acquired: the session closes cleanly and the
             // caller reads a lock wait timeout or a deadlock.
             lock.close();
@@ -123,6 +132,26 @@ impl AdvisoryLockService for SessionAdvisoryLockService {
             });
         }
         Ok(Box::new(lock))
+    }
+}
+
+impl AdvisoryLockService for SessionAdvisoryLockService {
+    /// Go `advisoryLock.GetLock`.
+    fn acquire(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError> {
+        self.acquire_with(name, timeout, None)
+    }
+
+    fn acquire_cancellable(
+        &self,
+        name: &str,
+        timeout: Duration,
+        cancellation: &UnaryCancellation,
+    ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError> {
+        self.acquire_with(name, timeout, Some(cancellation))
     }
 
     /// Go `IsUsedAdvisoryLock`'s second half (`advisoryLock.IsUsedLock`):

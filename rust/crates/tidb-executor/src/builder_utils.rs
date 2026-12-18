@@ -502,6 +502,7 @@ pub(crate) fn construct_dag_req(
             .collect::<Result<_, _>>()?;
     }
     set_encode_type(&mut dag_req);
+    crate::driver::physical_builder::storage_plan(ctx, plans, &dag_req.executors);
     Ok(dag_req)
 }
 
