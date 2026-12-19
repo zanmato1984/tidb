@@ -1048,3 +1048,22 @@ mod tests {
         }
     }
 }
+
+#[cfg(feature = "tiforth-binding")]
+pub fn row_bound_locate(pb: &tipb::Expr, types: &[FieldType]) -> Result<Expression, String> {
+    if pb.tp() != tipb::ExprType::ScalarFunc || pb.sig() != tipb::ScalarFuncSig::Locate2Args
+        || pb.children.len() != 2 {
+        return Err("expected the bound Locate2Args program".into());
+    }
+    let args = pb.children.iter().map(|arg| {
+        let mut decoded = pb_to_expr(arg, types)?;
+        if let Expression::Column(column) = &mut decoded {
+            column.unique_id = column.index + 1;
+        }
+        Ok(decoded)
+    }).collect::<Result<_, String>>()?;
+    ScalarFunction::from_pb(PbBuiltin::of_builtin_func(pb.sig(), None),
+        typed_or(pb, FieldTypeCode::LongLong), args)
+        .map(Expression::ScalarFunction)
+        .map_err(|error| format!("bound LOCATE function construction failed: {error:?}"))
+}
