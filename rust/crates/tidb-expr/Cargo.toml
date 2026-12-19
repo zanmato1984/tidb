@@ -12,7 +12,15 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+tiforth-binding = ["dep:iana-time-zone", "dep:tiforth-expression", "dep:tiforth-functions", "dep:tiforth-types", "dep:tiforth-collation", "dep:tiforth-host-binding"]
+
 [dependencies]
+tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
+tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
+tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }
+tiforth-host-binding = { path = "../../../../tiforth/crates/tiforth-host-binding", optional = true }
+tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
 tikv-client.workspace = true
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-kv = { path = "../tidb-kv" }
@@ -60,6 +68,7 @@ flate2 = { workspace = true }
 getrandom = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+iana-time-zone = { version = "0.1", optional = true }
 regex = { workspace = true }
 md-5 = { workspace = true }
 sha1 = { workspace = true }
