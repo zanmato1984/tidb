@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 
 use serde_json::{Map, Number, Value};
 
@@ -514,14 +515,19 @@ impl fmt::Display for BinaryJSON {
         if let Some(value) = self.as_f64() {
             return formatter.write_str(&format_float64(value).ok_or(fmt::Error)?);
         }
-        if matches!(self.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
-            return match self.to_node() {
-                Ok(node) => formatter.write_str(&format_node(&node)),
-                Err(_) => Ok(()),
+        if matches!(
+            self.type_code,
+            JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_STRING
+        ) {
+            let mut text = String::new();
+            return if append_json_text(self.type_code, &self.value, 0, &mut text).is_ok() {
+                formatter.write_str(&text)
+            } else {
+                Ok(())
             };
         }
         match self.to_value() {
-            Ok(value) => formatter.write_str(&format_value(&value)),
+            Ok(value) => write!(formatter, "{value}"),
             Err(_) => Ok(()),
         }
     }
@@ -589,6 +595,25 @@ pub fn json_marshal_string_to(text: &str) -> String {
         }
     }
     escaped
+}
+
+fn json_marshal_bytes(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return json_marshal_string_to(text);
+    }
+    let mut quoted = String::from("\"");
+    for chunk in bytes.utf8_chunks() {
+        if !chunk.valid().is_empty() {
+            let valid = json_marshal_string_to(chunk.valid());
+            quoted.push_str(&valid[1..valid.len() - 1]);
+        }
+        // Go's utf8.DecodeRune advances a single byte on an invalid rune.
+        for _ in chunk.invalid() {
+            quoted.push_str("\\ufffd");
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Go `unquoteJSONString`: MySQL's JSON_UNQUOTE escapes over the string's
@@ -1090,23 +1115,9 @@ fn decode_node(value: &BinaryJSON, depth: usize) -> Result<JSONNode, BinaryJSONE
             }
             let mut values = Vec::with_capacity(count);
             for index in 0..count {
-                let key_entry = HEADER_SIZE + index * KEY_ENTRY_SIZE;
-                let key_offset =
-                    u32::from_le_bytes(value.value[key_entry..key_entry + 4].try_into().unwrap())
-                        as usize;
-                let key_length = u16::from_le_bytes(
-                    value.value[key_entry + 4..key_entry + 6]
-                        .try_into()
-                        .unwrap(),
-                ) as usize;
-                let key = std::str::from_utf8(
-                    value
-                        .value
-                        .get(key_offset..key_offset + key_length)
-                        .ok_or(BinaryJSONError::InvalidBinary)?,
-                )
-                .map_err(|_| BinaryJSONError::InvalidBinary)?
-                .to_owned();
+                let key = std::str::from_utf8(binary_object_key(&value.value, index)?)
+                    .map_err(|_| BinaryJSONError::InvalidBinary)?
+                    .to_owned();
                 let entry = value_entries + index * VALUE_ENTRY_SIZE;
                 let child = decode_binary_entry(
                     value.value[entry],
@@ -1141,21 +1152,24 @@ fn validate_scalar(value: &BinaryJSON) -> Result<(), BinaryJSONError> {
     }
 }
 
-/// Go `valEntryGet`: slices one element out of its container without
-/// validating it. Its only caller, [`decode_node`], validates the element by
-/// decoding it next; validating here too (through [`BinaryJSON::from_raw`])
-/// decoded every subtree twice per level, doubling the cost with each level
-/// of nesting.
 fn decode_binary_entry(
     type_code: u8,
     entry: &[u8],
     container: &[u8],
 ) -> Result<BinaryJSON, BinaryJSONError> {
+    let value = binary_entry_payload(type_code, entry, container)?;
+    Ok(BinaryJSON::from_encoded_parts(type_code, value))
+}
+
+/// Go `valEntryGet`: slices an element out of its container. Callers decode
+/// or render each subtree once after locating its payload.
+fn binary_entry_payload<'a>(
+    type_code: u8,
+    entry: &'a [u8],
+    container: &'a [u8],
+) -> Result<&'a [u8], BinaryJSONError> {
     if type_code == JSON_TYPE_CODE_LITERAL {
-        return Ok(BinaryJSON {
-            type_code,
-            value: vec![entry[0]],
-        });
+        return Ok(&entry[..1]);
     }
     let offset = u32::from_le_bytes(
         entry
@@ -1166,13 +1180,25 @@ fn decode_binary_entry(
         .get(offset..)
         .ok_or(BinaryJSONError::InvalidBinary)?;
     let length = value_length(type_code, value)?;
-    Ok(BinaryJSON {
-        type_code,
-        value: value
-            .get(..length)
-            .ok_or(BinaryJSONError::InvalidBinary)?
-            .to_vec(),
-    })
+    value.get(..length).ok_or(BinaryJSONError::InvalidBinary)
+}
+
+fn binary_object_key(bytes: &[u8], index: usize) -> Result<&[u8], BinaryJSONError> {
+    let entry = HEADER_SIZE + index * KEY_ENTRY_SIZE;
+    let offset = u32::from_le_bytes(bytes[entry..entry + 4].try_into().unwrap()) as usize;
+    let length = u16::from_le_bytes(bytes[entry + 4..entry + 6].try_into().unwrap()) as usize;
+    bytes
+        .get(offset..offset + length)
+        .ok_or(BinaryJSONError::InvalidBinary)
+}
+
+fn binary_string_payload(bytes: &[u8]) -> Result<&[u8], BinaryJSONError> {
+    let (length, prefix) = decode_uvarint(bytes)?;
+    let payload = &bytes[prefix..];
+    if payload.len() != length {
+        return Err(BinaryJSONError::InvalidBinary);
+    }
+    Ok(payload)
 }
 
 fn encode_binary_array(values: &[BinaryJSON]) -> Result<BinaryJSON, BinaryJSONError> {
@@ -1403,19 +1429,9 @@ fn decode_value(type_code: u8, bytes: &[u8], depth: usize) -> Result<Value, Bina
                 .map(Value::Number)
                 .ok_or(BinaryJSONError::InvalidBinary)
         }
-        JSON_TYPE_CODE_STRING => {
-            let (length, prefix) = decode_uvarint(bytes)?;
-            let text = std::str::from_utf8(
-                bytes
-                    .get(prefix..prefix + length)
-                    .ok_or(BinaryJSONError::InvalidBinary)?,
-            )
-            .map_err(|_| BinaryJSONError::InvalidBinary)?;
-            if prefix + length != bytes.len() {
-                return Err(BinaryJSONError::InvalidBinary);
-            }
-            Ok(Value::String(text.to_owned()))
-        }
+        JSON_TYPE_CODE_STRING => std::str::from_utf8(binary_string_payload(bytes)?)
+            .map(|text| Value::String(text.to_owned()))
+            .map_err(|_| BinaryJSONError::InvalidBinary),
         JSON_TYPE_CODE_ARRAY => decode_array(bytes, depth + 1),
         JSON_TYPE_CODE_OBJECT => decode_object(bytes, depth + 1),
         _ => Err(BinaryJSONError::InvalidBinary),
@@ -1448,17 +1464,8 @@ fn decode_object(bytes: &[u8], depth: usize) -> Result<Value, BinaryJSONError> {
     }
     let mut values = Map::new();
     for index in 0..count {
-        let key_entry = HEADER_SIZE + index * KEY_ENTRY_SIZE;
-        let key_offset =
-            u32::from_le_bytes(bytes[key_entry..key_entry + 4].try_into().unwrap()) as usize;
-        let key_length =
-            u16::from_le_bytes(bytes[key_entry + 4..key_entry + 6].try_into().unwrap()) as usize;
-        let key = std::str::from_utf8(
-            bytes
-                .get(key_offset..key_offset + key_length)
-                .ok_or(BinaryJSONError::InvalidBinary)?,
-        )
-        .map_err(|_| BinaryJSONError::InvalidBinary)?;
+        let key = std::str::from_utf8(binary_object_key(bytes, index)?)
+            .map_err(|_| BinaryJSONError::InvalidBinary)?;
         let entry = value_entries + index * VALUE_ENTRY_SIZE;
         values.insert(
             key.to_owned(),
@@ -1474,15 +1481,11 @@ fn decode_entry(
     container: &[u8],
     depth: usize,
 ) -> Result<Value, BinaryJSONError> {
-    if type_code == JSON_TYPE_CODE_LITERAL {
-        return decode_value(type_code, &entry[..1], depth);
-    }
-    let offset = u32::from_le_bytes(entry.try_into().unwrap()) as usize;
-    let value = container
-        .get(offset..)
-        .ok_or(BinaryJSONError::InvalidBinary)?;
-    let length = value_length(type_code, value)?;
-    decode_value(type_code, &value[..length], depth)
+    decode_value(
+        type_code,
+        binary_entry_payload(type_code, entry, container)?,
+        depth,
+    )
 }
 
 fn value_length(type_code: u8, bytes: &[u8]) -> Result<usize, BinaryJSONError> {
@@ -1501,7 +1504,9 @@ fn value_length(type_code: u8, bytes: &[u8]) -> Result<usize, BinaryJSONError> {
         }
         JSON_TYPE_CODE_STRING => {
             let (length, prefix) = decode_uvarint(bytes)?;
-            Ok(prefix + length)
+            prefix
+                .checked_add(length)
+                .ok_or(BinaryJSONError::InvalidBinary)
         }
         _ => Err(BinaryJSONError::InvalidBinary),
     }
@@ -1535,59 +1540,55 @@ fn decode_uvarint(bytes: &[u8]) -> Result<(usize, usize), BinaryJSONError> {
     Err(BinaryJSONError::InvalidBinary)
 }
 
-fn format_value(value: &Value) -> String {
-    match value {
-        Value::Null => "null".to_owned(),
-        Value::Bool(value) => value.to_string(),
-        Value::Number(value) => value.to_string(),
-        Value::String(value) => json_marshal_string_to(value),
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(format_value)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Object(values) => {
-            let mut entries: Vec<_> = values.iter().collect();
-            entries.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-            format!(
-                "{{{}}}",
-                entries
-                    .into_iter()
-                    .map(|(key, value)| format!(
-                        "{}: {}",
-                        json_marshal_string_to(key),
-                        format_value(value)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+/// Render directly from the encoded bytes so raw strings and object keys are
+/// quoted without passing through a UTF-8-only tree.
+fn append_json_text(
+    type_code: u8,
+    bytes: &[u8],
+    depth: usize,
+    text: &mut String,
+) -> Result<(), BinaryJSONError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(BinaryJSONError::TooDeep);
+    }
+    let (open, close, key_entry_size) = match type_code {
+        JSON_TYPE_CODE_STRING => {
+            text.push_str(&json_marshal_bytes(binary_string_payload(bytes)?));
+            return Ok(());
         }
+        JSON_TYPE_CODE_ARRAY => ('[', ']', 0),
+        JSON_TYPE_CODE_OBJECT => ('{', '}', KEY_ENTRY_SIZE),
+        _ => {
+            let value = BinaryJSON::from_encoded_parts(type_code, bytes);
+            validate_scalar(&value)?;
+            return write!(text, "{value}").map_err(|_| BinaryJSONError::InvalidBinary);
+        }
+    };
+    let (count, size) = read_header(bytes)?;
+    let value_entries = HEADER_SIZE + count * key_entry_size;
+    if size != bytes.len() || value_entries + count * VALUE_ENTRY_SIZE > size {
+        return Err(BinaryJSONError::InvalidBinary);
     }
-}
-
-fn format_node(value: &JSONNode) -> String {
-    match value {
-        JSONNode::Scalar(value) => value.to_string(),
-        JSONNode::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(format_node)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        JSONNode::Object(values) => format!(
-            "{{{}}}",
-            values
-                .iter()
-                .map(|(key, value)| format!("{}: {}", json_marshal_string_to(key), format_node(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    text.push(open);
+    for index in 0..count {
+        if index != 0 {
+            text.push_str(", ");
+        }
+        if type_code == JSON_TYPE_CODE_OBJECT {
+            text.push_str(&json_marshal_bytes(binary_object_key(bytes, index)?));
+            text.push_str(": ");
+        }
+        let entry = value_entries + index * VALUE_ENTRY_SIZE;
+        let child_type = bytes[entry];
+        let child = binary_entry_payload(
+            child_type,
+            &bytes[entry + 1..entry + VALUE_ENTRY_SIZE],
+            bytes,
+        )?;
+        append_json_text(child_type, child, depth + 1, text)?;
     }
+    text.push(close);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1861,6 +1862,38 @@ mod tests {
 
         let object = BinaryJSON::parse(r#"{"\u2028":"\u2029"}"#).unwrap();
         assert_eq!(object.to_string(), r#"{"\u2028": "\u2029"}"#);
+    }
+
+    #[test]
+    fn json_text_escapes_each_invalid_utf8_byte_like_go() {
+        for (bytes, text) in [
+            (b"\xe9".as_slice(), r#""\ufffd""#),
+            (b"\xe1\x80A\xf0\x9f", r#""\ufffd\ufffdA\ufffd\ufffd""#),
+            (
+                b"\xef\xbf\xbd\xe1\x80\"\xf0\x9f\x98\x80\xe2\x80\xa8",
+                r#""�\ufffd\ufffd\"😀\u2028""#,
+            ),
+        ] {
+            let mut payload = vec![bytes.len() as u8];
+            payload.extend_from_slice(bytes);
+            let value = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, payload.clone());
+            assert_eq!(value.to_string(), text);
+            assert_eq!(value.value(), payload);
+            assert_eq!(value.to_value(), Err(BinaryJSONError::InvalidBinary));
+        }
+    }
+
+    #[test]
+    fn json_text_escapes_invalid_utf8_in_nested_values_and_keys() {
+        let string = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, vec![1, 0xe9]);
+        let array = encode_binary_array(&[string, literal(JSON_LITERAL_TRUE)]).unwrap();
+        let mut object = encode_binary_object(&[("x", array)]).unwrap();
+        let key_offset = HEADER_SIZE + KEY_ENTRY_SIZE + VALUE_ENTRY_SIZE;
+        object.value[key_offset] = 0xff;
+        let nested = encode_binary_array(&[object]).unwrap();
+        let encoded = nested.encoded();
+        assert_eq!(nested.to_string(), r#"[{"\ufffd": ["\ufffd", true]}]"#);
+        assert_eq!(nested.encoded(), encoded);
     }
 
     /// Complete translation of
