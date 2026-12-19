@@ -448,6 +448,32 @@ pub(crate) fn plan_call(call: &crate::scalar_function::ScalarFunction) -> Planne
             result.collate = collate(call.collation.charset_and_collation().1);
         }
     }
+    // A fitted division has a result scale below Go's scale cap. Its planned
+    // types determine the precision increment, including a session value of
+    // zero. Do not bind it against the generic planning snapshot's default.
+    let division_statement = if code == Sig::DivideDecimal {
+        let [left, _] = &arguments[..] else {
+            return Err(PlanRule::Arity.into());
+        };
+        let SqlKind::Decimal { scale: left_scale, .. } = left.bound.sql_type.kind else {
+            return Err(Operand.into());
+        };
+        let SqlKind::Decimal { scale: result_scale, .. } =
+            result.result_type().map_err(|decline| declined(code, decline))?.kind
+        else {
+            return Err(Declaration.into());
+        };
+        if result_scale == 30 {
+            return Err(PlanRule::Layout.into());
+        }
+        let increment = result_scale.checked_sub(left_scale).ok_or(PlanRule::Result)?;
+        Some(StatementSettings {
+            div_precision_increment: increment,
+            ..PLANNING.clone()
+        })
+    } else {
+        None
+    };
     let bound = binding
         .bind_node(
             &WireCall {
@@ -461,7 +487,7 @@ pub(crate) fn plan_call(call: &crate::scalar_function::ScalarFunction) -> Planne
                 parent: None,
             },
             SessionCapabilities::default(),
-            &PLANNING,
+            division_statement.as_ref().unwrap_or(&PLANNING),
             // Go's overflow text names each operand's `StringWithCtx`. The
             // planner renders every operand, so a failure refuses the call.
             |index| {
@@ -1550,6 +1576,36 @@ mod tests {
                 working.tiforth_call,
                 Some(Err(PlanRefusal::Host(PlanRule::WorkingDecimalMultiply)))
             ));
+        }
+    }
+
+    #[test]
+    fn decimal_division_uses_the_planned_scale() {
+        use crate::scalar_function::{PbBuiltin, ScalarFunction};
+
+        for (increment, dividend_scale) in [(0, 9), (4, 5), (8, 1)] {
+            let mut result = FieldType::new(FieldTypeCode::NewDecimal);
+            result.set_flen(14 + increment);
+            result.set_decimal(9);
+            let args = vec![
+                Expression::Constant(decimal_constant("1", 14, dividend_scale)),
+                Expression::Constant(decimal_constant("6", 10, 0)),
+            ];
+            let function = ScalarFunction::from_pb(
+                PbBuiltin::new(ScalarFuncSig::DivideDecimal).unwrap(),
+                result,
+                args,
+            ).unwrap();
+            let input = LogicalSchema::new(&[]).unwrap();
+            let roots = attach(
+                &mut [Expression::ScalarFunction(function)], input, &mut false,
+            ).unwrap();
+            let program = CompiledExpressions::from_bound(&roots, input).unwrap();
+            assert_eq!(
+                program.execute_row(&[]).unwrap(),
+                [Scalar::Decimal { coefficient: "166666666".parse().unwrap(), scale: 9 }],
+                "planned increment {increment}",
+            );
         }
     }
 
