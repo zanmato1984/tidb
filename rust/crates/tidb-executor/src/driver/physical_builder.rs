@@ -2857,17 +2857,6 @@ impl DataReaderBuilder {
             };
             decisions.native(plan, "R14", cause);
         }
-        #[cfg(not(feature = "tiforth"))]
-        if matches!(
-            plan,
-            PhysicalPlan::Projection(_)
-                | PhysicalPlan::Selection(_)
-                | PhysicalPlan::HashAgg(_)
-                | PhysicalPlan::StreamAgg(_)
-                | PhysicalPlan::HashJoin(_)
-        ) {
-            decisions.native(plan, "R14", "index_join.no_tiforth");
-        }
         let memory = self.ctx.statement_memory();
         if let Err(error) = decisions.take(plan, &memory, self.route_enabled).record() {
             let mut executor = executor;

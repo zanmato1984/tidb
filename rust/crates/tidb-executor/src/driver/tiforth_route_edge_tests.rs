@@ -382,9 +382,53 @@ fn route_table() {
             actual.push('\n');
         }
     }
+    // Every native node names the check that decided it (#refine:#153).
+    assert!(!actual.contains(":unrecorded"), "{actual}");
     let actual: Vec<_> = actual.lines().collect();
     let expected: Vec<_> = EXPECTED.lines().collect();
     assert_eq!(actual, expected);
+}
+
+/// The receipt cause each declining check records (#refine:#153), for the
+/// checks a statement reaches that `route_table` does not show.
+#[test]
+fn route_causes() {
+    let v1 = Tune::default();
+    let hash_join = "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a";
+    let locked = format!("{hash_join} FOR UPDATE");
+    let cases: &[(&str, &[Route], Tune, &[(&str, &str)])] = &[
+        (
+            "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l LEFT JOIN u r ON l.a = r.a",
+            ALL_ON, v1, &[("HashJoin_", "native:R41:hashjoin.join_type")],
+        ),
+        (
+            "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a AND l.v > r.v",
+            ALL_ON, v1, &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
+        ),
+        (hash_join, ALL_ON, v1, &[("HashJoin_", "native:R42:hashjoin.input.column_count")]),
+        (
+            &locked,
+            ALL_ON, v1, &[("HashJoin_", "native:R09:policy.select_lock")],
+        ),
+        ("SELECT v + w FROM t WHERE a > 5", SELECTION_ONLY, v1, &[("Projection_", "native:R55:policy.test_restriction")]),
+        ("SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk", ALL_ON, v1, &[("Window_", "native:R46:window.function_signature")]),
+        ("SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1, &[("MergeJoin_", "native:R52:merge_join.no_route")]),
+        ("SELECT * FROM t ORDER BY v LIMIT 3", ALL_ON, v1, &[("TopN_", "native:R44:top_n.no_route")]),
+        ("SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v", ALL_ON, v1, &[("Window_", "native:R45:window.source")]),
+        ("SELECT a FROM t UNION ALL SELECT b FROM u", ALL_ON, v1, &[("Union", "native:R52:union_all.no_route")]),
+    ];
+    let fixture = Fixture::new();
+    for (sql, grants, tune, expected) in cases {
+        let table = fixture.table(sql, grants, *tune);
+        for (plan, route) in *expected {
+            let found = table.iter().any(|line| {
+                line.trim_start().trim_start_matches("+ ").starts_with(plan)
+                    && line.contains(&format!(" route={route}"))
+            });
+            assert!(found, "{sql}: no {plan} with route={route} in\n{}", table.join("\n"));
+        }
+        assert!(!table.iter().any(|line| line.contains(":unrecorded")), "{sql}:\n{}", table.join("\n"));
+    }
 }
 
 const EXPECTED: &str = "\

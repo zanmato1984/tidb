@@ -5,6 +5,7 @@ use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::borrow::Cow;
+#[cfg(feature = "tiforth")]
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -13,6 +14,7 @@ use std::sync::OnceLock;
 /// for a call the TiForth catalog refused.
 pub(super) type Cause = Cow<'static, str>;
 
+#[cfg(feature = "tiforth")]
 thread_local! {
     // The check that last declined on this thread (`decline`): its cause,
     // and its inventory reason when that differs from the operator's. A route
@@ -21,6 +23,7 @@ thread_local! {
     static DECLINED: RefCell<Option<(Option<&'static str>, Cause)>> = const { RefCell::new(None) };
 }
 
+#[cfg(feature = "tiforth")]
 /// Notes why a route binding declines; nothing when no receipt is recorded.
 pub(super) fn note(cause: impl Into<Cause>) {
     if recording() {
@@ -28,6 +31,7 @@ pub(super) fn note(cause: impl Into<Cause>) {
     }
 }
 
+#[cfg(feature = "tiforth")]
 /// [`note`], for a check whose inventory reason is `reason`, not the
 /// declining operator's own.
 pub(super) fn note_as(reason: &'static str, cause: impl Into<Cause>) {
@@ -36,12 +40,14 @@ pub(super) fn note_as(reason: &'static str, cause: impl Into<Cause>) {
     }
 }
 
+#[cfg(feature = "tiforth")]
 /// Notes `cause` and declines.
 pub(super) fn decline<T>(cause: &'static str) -> Option<T> {
     note(cause);
     None
 }
 
+#[cfg(feature = "tiforth")]
 /// Notes `cause` under `reason` ([`note_as`]) and declines.
 pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option<T> {
     note_as(reason, cause);
@@ -92,11 +98,13 @@ fn snake(name: &str) -> String {
     out
 }
 
+#[cfg(feature = "tiforth")]
 /// Clears the noted cause before a route attempt.
 pub(super) fn forget() {
     DECLINED.take();
 }
 
+#[cfg(feature = "tiforth")]
 /// Runs `build` (a child's build, with route attempts of its own) and keeps
 /// the cause this operator noted before it.
 pub(super) fn keep<R>(build: impl FnOnce() -> R) -> R {
@@ -106,16 +114,19 @@ pub(super) fn keep<R>(build: impl FnOnce() -> R) -> R {
     built
 }
 
+#[cfg(feature = "tiforth")]
 fn declined() -> Option<(Option<&'static str>, Cause)> {
     DECLINED.take()
 }
 
+#[cfg(feature = "tiforth")]
 /// Takes the noted cause, for a decision recorded later (on another
 /// thread): `default` when none was noted.
 pub(super) fn take_cause(default: &'static str) -> Cause {
     declined().map_or(Cow::Borrowed(default), |(_, cause)| cause)
 }
 
+#[cfg(feature = "tiforth")]
 /// Notes `cause` where a binding step declines (`None`, or an error it
 /// turns into a decline).
 pub(super) trait OrDecline<T>: Sized {
@@ -125,6 +136,7 @@ pub(super) trait OrDecline<T>: Sized {
     fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T>;
 }
 
+#[cfg(feature = "tiforth")]
 impl<T> OrDecline<T> for Option<T> {
     fn or_decline(self, cause: &'static str) -> Option<T> {
         if self.is_none() {
@@ -141,6 +153,7 @@ impl<T> OrDecline<T> for Option<T> {
     }
 }
 
+#[cfg(feature = "tiforth")]
 impl<T, E> OrDecline<T> for Result<T, E> {
     fn or_decline(self, cause: &'static str) -> Option<T> {
         self.ok().or_decline(cause)
@@ -239,6 +252,7 @@ impl Decisions {
     }
 
     pub(super) fn delegated(&mut self, owner: &PhysicalPlan, folded: &[&PhysicalPlan]) {
+        #[cfg(feature = "tiforth")]
         forget();
         if recording() {
             self.plans.insert(
@@ -270,6 +284,7 @@ impl Decisions {
         }
     }
 
+    #[cfg(feature = "tiforth")]
     /// `plan` runs natively for `reason` after its route attempt declined,
     /// at the check the attempt noted (`decline`). An attempt that noted
     /// none is `unrecorded`, a gap in this receipt.
