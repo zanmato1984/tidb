@@ -1911,7 +1911,10 @@ mod tests {
                 );
                 assert_eq!(
                     tiforth_functions::cast::double_arithmetic_operands(reported),
-                    Some((tiforth_functions::cast::DoubleOperator::Multiply, [1e308, 2.0]))
+                    Some((
+                        tiforth_functions::cast::DoubleOperator::Multiply,
+                        [1e308, 2.0]
+                    ))
                 );
                 reports += 1;
                 Ok(())
