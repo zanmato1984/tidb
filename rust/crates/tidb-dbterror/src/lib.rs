@@ -144,10 +144,6 @@ const CLASS_TIKV_CODES: &[u16] = {
         ErrDataOutOfRange,
         ErrTruncatedWrongValue,
         ErrDivisionByZero,
-        // The shared operators return these SQL diagnostics through SelectResponse.
-        ErrNotSupportedYet,
-        ErrCannotConvertString,
-        ErrCastAsSignedOverflow,
     ]
 };
 
