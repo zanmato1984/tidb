@@ -1905,7 +1905,14 @@ mod tests {
                 assert_eq!(level, ConditionLevel::Error);
                 assert_eq!(reported.template.mysql_code, 1690);
                 assert_eq!(&reported.template.sqlstate, b"22003");
-                assert_eq!(reported.byte_args, &[&b"DOUBLE"[..], &b"(1e+308 * 2)"[..]]);
+                assert_eq!(
+                    reported.byte_args,
+                    &[&b"DOUBLE"[..], &b"(1e+308 * 2)"[..], &b"*"[..]]
+                );
+                assert_eq!(
+                    tiforth_functions::cast::double_arithmetic_operands(reported),
+                    Some((tiforth_functions::cast::DoubleOperator::Multiply, [1e308, 2.0]))
+                );
                 reports += 1;
                 Ok(())
             },
