@@ -20,7 +20,10 @@ mod call_context;
 mod execution;
 pub mod trace;
 
-pub use call_context::{CancelHandle, UnaryCallContext, UnaryCancellation};
+pub use call_context::{
+    cancellable_pessimistic_wait, in_cancellable_pessimistic_wait, CancelHandle, UnaryCallContext,
+    UnaryCancellation,
+};
 pub use execution::{
     execution_runtime, go_max_procs, query_worker_runtime, wait_with_call, CompletionError,
 };
