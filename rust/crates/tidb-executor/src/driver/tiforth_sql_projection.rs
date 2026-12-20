@@ -1491,6 +1491,28 @@ fn admitted<T: ArrowNativeType>(
 
 // The caller relaxes a NOT NULL field that holds a physical NULL, so every
 // NULL keeps its validity bit. See input_selection_page.
+/// The page's cells of fixed column `slot`, `width` bytes each, lent to
+/// Arrow without a copy: a page with no selection whose column holds no
+/// NULL and whose cells are frozen (`Column::frozen_data`, a reader that
+/// decoded its response into this chunk). The bytes are the child chunk's
+/// own, already charged as its live bytes (`ChunkCharge`), so lending them
+/// admits nothing. The Projection releases its input page once its output
+/// is computed, before the child is read again (#refine:#141).
+fn frozen_cells(chunk: &Chunk, slot: usize, width: usize) -> Option<arrow_buffer::Buffer> {
+    let column = chunk.column(slot);
+    if chunk.sel().is_some()
+        || !column.is_fixed()
+        || column.type_size() != width as i64
+        || column.null_count() != 0
+    {
+        return None;
+    }
+    let cells = column.frozen_data()?;
+    let len = chunk.num_rows().checked_mul(width)?;
+    (cells.len() >= len && cells.as_ptr().addr().is_multiple_of(width))
+        .then(|| arrow_buffer::Buffer::from(cells.slice(..len)))
+}
+
 fn validity(
     chunk: &Chunk,
     slot: usize,
@@ -1888,9 +1910,30 @@ fn stamped_input_page(
         let slot = at(index);
         let relax = !field.is_nullable() && source_has_null(slot);
         relaxed |= relax;
-        let valid = validity(chunk, slot, field.is_nullable() || relax, memory)?;
+        // A fixed column of this width whose page cells are frozen and hold
+        // no NULL is lent to Arrow as it is (`frozen_cells`).
+        let borrowed = match field.data_type() {
+            DataType::Int64 if ty.code() == FieldTypeCode::LongLong && ty.is_unsigned() => None,
+            DataType::Int64
+            | DataType::UInt64
+            | DataType::Float64
+            | DataType::Duration(TimeUnit::Nanosecond) => frozen_cells(chunk, slot, 8),
+            DataType::Float32 => frozen_cells(chunk, slot, 4),
+            _ => None,
+        };
+        let valid = match borrowed {
+            Some(_) => None,
+            None => validity(chunk, slot, field.is_nullable() || relax, memory)?,
+        };
         macro_rules! primitive {
             ($t:ty,$array:ty) => {{
+                if let Some(cells) = borrowed {
+                    let array: ArrayRef = Arc::new(<$array>::new(
+                        arrow_buffer::ScalarBuffer::new(cells, 0, rows),
+                        None,
+                    ));
+                    array
+                } else {
                 let mut values = admitted::<$t>(rows, memory, 0x4904)?;
                 // All admitted numeric Chunk columns use native-endian fixed cells.
                 // Borrow the backing storage once, including for a frozen reader page.
@@ -1931,6 +1974,7 @@ fn stamped_input_page(
                     }
                 }
                 Arc::new(<$array>::new(values.freeze(), valid))
+                }
             }};
         }
         // A declared integer narrower than BIGINT is stored at its declared
