@@ -34,7 +34,7 @@ use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskC
 use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::ChargeFloor;
 use tiforth_collation::charset::CharsetCondition;
-use tiforth_expression::{BoundExpression, OutputEffectOrder};
+use tiforth_expression::{BoundExpression, EvaluationMode, OutputEffectOrder};
 use tiforth_functions::{
     cast::{IntegerCondition, NumericCondition},
     scalar::{ConditionLevel, FunctionRequirements, KernelError, SessionEffect, UnsupportedCall},
@@ -431,12 +431,15 @@ fn bind_projection_traced(
     .map_err(|refusal| log.record("Projection", refusal, plan)) else {
         return Ok(None);
     };
+    let vectorizable = output_effect_order == OutputEffectOrder::OutputMajor;
     let Ok(outputs) = outputs
         .into_iter()
         .zip(expressions.iter().zip(bound))
         .enumerate()
         .map(|(index, ((name, native), (expr, bound)))| {
-            tiforth_binding::compatible_output(index, expr, &bound, &native).map(|()| (name, bound))
+            let mode = projection_mode(ctx, vectorizable, expr);
+            tiforth_binding::compatible_output(index, expr, &bound, &native)
+                .map(|()| (name, bound.with_evaluation_mode(mode)))
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|refusal| log.record("Projection", refusal, plan))
@@ -530,6 +533,7 @@ pub(super) fn bind_selection(
         .with_layouts(&input_layouts)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     let batched = tidb_expr::evaluator::vectorizable(filters);
+    let mode = selection_mode(ctx, filters);
     let mut correlated = reopen.then(tiforth_binding::CorrelatedBindings::default);
     let Some(predicate) = bind_predicate(
         child,
@@ -540,6 +544,7 @@ pub(super) fn bind_selection(
         FallbackLog::Final,
         plan_expressions(plan),
         correlated.as_mut(),
+        mode,
     ) else {
         return Ok(None);
     };
@@ -557,6 +562,34 @@ pub(super) fn bind_selection(
     }))
 }
 
+/// Go 455ad14a `defaultEvaluator.run`: an output of a vectorizable list runs
+/// in vector form when the session enables it and the whole tree has one.
+/// Every output of a list that is not vectorizable runs by row.
+fn projection_mode(ctx: &crate::StmtContext, vectorizable: bool, expr: &Expression) -> EvaluationMode {
+    if vectorizable
+        && ctx.enable_vectorized_expression()
+        && tidb_expr::evaluator::vectorized(expr)
+    {
+        EvaluationMode::Vector
+    } else {
+        EvaluationMode::Row
+    }
+}
+
+/// Go 455ad14a `SelectionExec`: a list that is not vectorizable runs
+/// `EvalBool` by row. `VectorizedFilterConsiderNull` evaluates the others in
+/// vector form only when the session enables it and every filter has one.
+fn selection_mode(ctx: &crate::StmtContext, filters: &[Expression]) -> EvaluationMode {
+    if ctx.enable_vectorized_expression()
+        && tidb_expr::evaluator::vectorizable(filters)
+        && filters.iter().all(tidb_expr::evaluator::vectorized)
+    {
+        EvaluationMode::Vector
+    } else {
+        EvaluationMode::Row
+    }
+}
+
 fn bind_predicate(
     child: &dyn Executor,
     filters: &mut [Expression],
@@ -566,6 +599,7 @@ fn bind_predicate(
     log: FallbackLog,
     plan: Option<&[Expression]>,
     correlated: Option<&mut tiforth_binding::CorrelatedBindings>,
+    mode: EvaluationMode,
 ) -> Option<Vec<BoundExpression>> {
     if output.columns.iter().map(|c| c.unique_id).ne(child
         .schema()
@@ -596,7 +630,7 @@ fn bind_predicate(
     };
     predicates
         .into_iter()
-        .map(predicate_truth)
+        .map(|predicate| predicate_truth(predicate).map(|truth| truth.with_evaluation_mode(mode)))
         .collect::<Result<Vec<_>, _>>()
         .ok()
 }
@@ -635,6 +669,7 @@ fn bind_composed(
     } else {
         FallbackLog::Final
     };
+    let mode = selection_mode(ctx, filters);
     let mut correlated = reopen.then(tiforth_binding::CorrelatedBindings::default);
     let Some(predicate) = bind_predicate(
         reader,
@@ -645,6 +680,7 @@ fn bind_composed(
         predicate_log,
         plan_expressions(selection),
         correlated.as_mut(),
+        mode,
     ) else {
         return Ok(None);
     };
