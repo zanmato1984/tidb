@@ -21,3 +21,7 @@ tidb-codec = { path = "../tidb-codec" }
 tidb-log = { path = "../tidb-log" }
 tidb-proto = { path = "../tidb-proto" }
 tidb-txnkv = { path = "../tidb-txnkv" }
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
+tidb-datatype = { path = "../tidb-datatype" }
+tidb-intest = { path = "../tidb-intest" }
+tidb-rowcodec = { path = "../tidb-rowcodec" }
