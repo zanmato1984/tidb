@@ -773,3 +773,43 @@ pub(super) mod record {
         (result, ENTRIES.take().unwrap_or_default())
     }
 }
+
+#[cfg(all(test, feature = "tiforth"))]
+mod missing_tests {
+    use super::*;
+
+    fn narrowed(n: Narrowed) -> RoutePolicy {
+        RoutePolicy { enabled: true, narrowed: n, ..RoutePolicy::default() }
+    }
+
+    /// Each statement restriction names its own reason and cause; the first
+    /// restriction that removed a route wins.
+    #[test]
+    fn each_restriction_reports_its_reason_and_cause() {
+        let all = Narrowed::default();
+        let cases = [
+            (Narrowed { restricted: RouteSet::of(&[Route::Projection]), dml_source: true, ..all }, Route::Projection, ("R55", "policy.test_restriction")),
+            (Narrowed { dml_source: true, set_operation: true, ..all }, Route::Count, ("R10", "policy.dml_source")),
+            (Narrowed { set_operation: true, select_lock: true, ..all }, Route::HashJoin, ("R09", "policy.set_operation")),
+            (Narrowed { select_lock: true, prepared: true, ..all }, Route::Window, ("R09", "policy.select_lock")),
+            (Narrowed { select_lock: true, apply_worker: true, ..all }, Route::Count, ("R13", "policy.apply_worker")),
+            (Narrowed { prepared: true, ..all }, Route::HashJoin, ("R09", "policy.prepared_execution")),
+            (Narrowed { prepared: true, ..all }, Route::Projection, ("R09", "policy.unlisted")),
+            (Narrowed { apply_worker: true, ..all }, Route::HashJoin, ("R13", "policy.apply_worker")),
+            (all, Route::Push, ("R09", "policy.unlisted")),
+        ];
+        for (n, route, expected) in cases {
+            assert_eq!(narrowed(n).missing(route), expected, "{route:?}");
+        }
+    }
+
+    #[test]
+    fn the_constructors_record_their_restriction() {
+        assert_eq!(RoutePolicy::for_dml_source(true).missing(Route::Count), ("R10", "policy.dml_source"));
+        let worker = narrowed(Narrowed::default()).for_apply_worker();
+        assert_eq!(worker.missing(Route::HashJoin), ("R13", "policy.apply_worker"));
+        let restricted = RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
+        assert_eq!(restricted.missing(Route::Projection), ("R55", "policy.test_restriction"));
+        assert_eq!(restricted.missing(Route::Count), ("R10", "policy.dml_source"));
+    }
+}

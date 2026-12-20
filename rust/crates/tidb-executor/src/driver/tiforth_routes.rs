@@ -652,6 +652,46 @@ mod tests {
         assert_eq!(root.policy_reason(true), None);
     }
 
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn a_noted_decline_survives_child_builds_and_is_taken_once() {
+        let ((), rows) = capture::rows(|| {
+            assert_eq!(None::<()>.or_decline("a.first"), None);
+            assert_eq!(Ok::<_, ()>(1).or_decline("a.unused"), Some(1));
+            let child = keep(|| {
+                note_as("R24", "child.own");
+                take_cause("child.default")
+            });
+            assert_eq!(child, "child.own");
+            assert_eq!(declined(), Some((None, Cow::Borrowed("a.first"))));
+            assert_eq!(declined(), None);
+            assert_eq!(take_cause("a.default"), "a.default");
+            assert_eq!(Err::<(), _>(()).or_decline_as("R16", "budget.x"), None);
+            forget();
+            assert_eq!(declined(), None);
+            assert_eq!(decline_as::<()>("R27", "b.second"), None);
+            assert_eq!(declined(), Some((Some("R27"), Cow::Borrowed("b.second"))));
+        });
+        assert!(rows.is_empty());
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn nothing_is_noted_without_a_receipt() {
+        if recording() {
+            return;
+        }
+        note("x.y");
+        assert_eq!(declined(), None);
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn causes_name_the_refusal_in_snake_case() {
+        assert_eq!(snake("ExpressionVariant"), "expression_variant");
+        assert_eq!(snake("x"), "x");
+    }
+
     #[test]
     fn a_failed_write_is_reported_and_reopen_does_not_duplicate_a_success() {
         let opens = Opens::new("route\n".into());
