@@ -1,0 +1,4509 @@
+//! Opt-in streaming fragment over the native child's resolved SQL output.
+//! Only this adapter knows about TiDB Chunk layout, plan IDs or SQL metadata.
+
+use super::*;
+use crate::ExecError;
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, Float32Array,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, ListArray, RecordBatch,
+    RecordBatchOptions, StructArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+};
+use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Weak};
+use tidb_expr::tiforth_binding::{self, field_type, nullable};
+use tidb_exprctx::Columns;
+use tidb_proto::tipb::ScalarFuncSig;
+#[path = "tiforth_sql_inner.rs"]
+pub(super) mod inner;
+use inner::Template;
+#[path = "statement_selection.rs"]
+mod statement_selection;
+#[path = "tiforth_sql_functions.rs"]
+mod tiforth_sql_functions;
+#[path = "tiforth_sql_push.rs"]
+pub(super) mod tiforth_sql_push;
+#[path = "tiforth_window_values.rs"]
+mod tiforth_window_values;
+use arrow_schema::ArrowError;
+use broken_pipeline::traits::arrow::{ArrowTypes, Batch};
+use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
+use tidb_executor_internal_exec::ruv2;
+use tidb_tiforth_statement::ChargeFloor;
+use tiforth_collation::charset::CharsetCondition;
+use tiforth_expression::{BoundExpression, OutputEffectOrder};
+use tiforth_functions::{
+    cast::{IntegerCondition, NumericCondition},
+    scalar::{ConditionLevel, FunctionRequirements, KernelError, SessionEffect, UnsupportedCall},
+    statement::StatementContext,
+};
+use tiforth_host_binding::{
+    predicate_truth, settings_from_session, WireSessionSettings, WireTimeZone,
+};
+use tiforth_memory::{
+    AdmittedScalars, BitmapLayout, HostMemory, MemoryError, ScalarLayout, SiteId,
+};
+use tiforth_operator::{
+    expression_program::{ExpressionConfig, ProgramError},
+    projection::Projection,
+    selection as selection_pipe,
+    spill::{poll_spill, SpillFuture, SpillPoll},
+};
+use tiforth_sql_push::host_run::{self, NativeInput, NativeRead, StatementRound};
+use tiforth_types::{statement::ReportedCondition, LogicalField, LogicalSchema};
+
+fn input_fields(reader: &dyn Executor) -> Option<Vec<LogicalField<'_>>> {
+    input_fields_for(reader, field_type)
+}
+
+pub(super) fn input_fields_for(
+    reader: &dyn Executor,
+    resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
+) -> Option<Vec<LogicalField<'_>>> {
+    input_fields_from(reader.schema(), reader.ret_field_types(), resolve)
+}
+
+fn input_fields_from<'a>(
+    schema: &'a Schema,
+    types: &[FieldType],
+    resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
+) -> Option<Vec<LogicalField<'a>>> {
+    let columns = &schema.columns;
+    if columns.len() != types.len() {
+        return None;
+    }
+    columns
+        .iter()
+        .zip(types)
+        .map(|(col, ty)| {
+            Some(LogicalField {
+                id: u64::try_from(col.unique_id).ok()?,
+                name: &col.orig_name,
+                nullable: nullable(ty),
+                sql_type: resolve(ty)?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn input_schema(fields: &[LogicalField<'_>]) -> ArrowSchema {
+    ArrowSchema::new(
+        fields
+            .iter()
+            .map(|f| {
+                f.sql_type
+                    .arrow_field(f.name, f.nullable)
+                    .expect("validated host field")
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub(super) struct Binding {
+    requirements: FunctionRequirements,
+    operator: BoundOperator,
+    // Built once per statement; every written page shares it.
+    output_schema: SchemaRef,
+    statement_policy: (Arc<StatementContext>, crate::StmtContext),
+    signatures: Vec<ScalarFuncSig>,
+    output_effect_order: OutputEffectOrder,
+    correlated: Option<Arc<tiforth_binding::CorrelatedBindings>>,
+}
+
+enum BoundOperator {
+    Projection {
+        outputs: Vec<(String, BoundExpression)>,
+        selection: Option<SelectedInput>,
+    },
+    Selection {
+        predicate: Vec<BoundExpression>,
+        batched: bool,
+    },
+}
+
+struct SelectedInput {
+    id: i32,
+    predicate: Vec<BoundExpression>,
+    batched: bool,
+    signature_count: usize,
+    meter: Option<ruv2::Ruv2NextCache>,
+    // Its basic stats, when collected: the pages it hands up (#17).
+    stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
+}
+
+/// Use the same resolved expressions, child and result metadata that the
+/// native projection would receive. Names and SQL text do not select a route.
+pub(super) fn bind(
+    plan: &PhysicalPlan,
+    child: &mut dyn Executor,
+    expressions: &mut [Expression],
+    output: &ExecutorMeta,
+    ctx: &crate::StmtContext,
+    moved_bytes: &mut bool,
+    reopen: bool,
+) -> Option<Binding> {
+    if !page_context(ctx) {
+        return None;
+    }
+    let fields = input_fields(child)?;
+    let input = LogicalSchema::new(&fields).ok()?;
+    bind_outputs(
+        plan,
+        expressions,
+        output,
+        input,
+        None,
+        ctx,
+        moved_bytes,
+        FallbackLog::Final,
+        reopen.then(tiforth_binding::CorrelatedBindings::default),
+    )
+}
+
+fn check_projection_catalog_calls(expressions: &[Expression]) -> Result<(), DriverError> {
+    let rejection = tiforth_binding::first_projection_rejection(expressions);
+    if let Some(error) = rejection {
+        sql_proof_trace!("TiForth experimental SQL Projection rejected {error}");
+        let state = UnsupportedCall::SQLSTATE
+            .as_bytes()
+            .try_into()
+            .expect("the shared SQLSTATE has five bytes");
+        return Err(tidb_terror::MysqlError::from_parts(
+            UnsupportedCall::ERROR_CODE,
+            state,
+            error.to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Who records a binder refusal for a delegation that stays native.
+#[derive(Clone, Copy)]
+enum FallbackLog {
+    /// A later standalone attempt decides, and records, the same refusal.
+    Deferred,
+    /// This attempt makes the final decision.
+    Final,
+}
+
+impl FallbackLog {
+    /// Binding can move a literal's bytes out of the resolved expressions,
+    /// so the node text comes from the untouched `plan` expressions.
+    fn record(
+        self,
+        stage: &str,
+        mut refusal: tiforth_binding::Refusal,
+        plan: Option<&[Expression]>,
+    ) {
+        if let Self::Final = self {
+            if let Some(plan) = plan {
+                refusal.describe_from(plan);
+            }
+            trace_fallback(stage, &refusal);
+        }
+    }
+}
+
+/// The untouched expressions a Projection or Selection plan node holds.
+fn plan_expressions(plan: &PhysicalPlan) -> Option<&[Expression]> {
+    match plan {
+        PhysicalPlan::Projection(projection) => Some(projection.exprs.as_slice()),
+        PhysicalPlan::Selection(selection) => Some(selection.conditions.as_slice()),
+        _ => None,
+    }
+}
+
+/// The one record of a delegation that stays native because the binder
+/// refused an expression. Only an enabled TIFORTH_EXPERIMENT_SQL_* stage binds.
+fn trace_fallback(stage: &str, refusal: &tiforth_binding::Refusal) {
+    sql_proof_trace!("TiForth experimental SQL {stage} fallback {refusal}");
+    let site = refusal.site();
+    let catalog = refusal.catalog_error();
+    tracing::info!(
+        stage,
+        reason = refusal.reason(),
+        rule = refusal.rule().map(tracing::field::debug),
+        path = %site.path,
+        node = site.node.as_deref(),
+        signature = catalog.map(UnsupportedCall::signature),
+        cause = catalog.and_then(UnsupportedCall::cause).map(tracing::field::debug),
+        error = catalog.map(tracing::field::display),
+        "TiForth SQL delegation fell back to the native executor"
+    );
+}
+
+fn trace_signatures(expressions: &[Expression]) -> Vec<ScalarFuncSig> {
+    fn collect(expr: &Expression, signatures: &mut Vec<ScalarFuncSig>) {
+        if let Expression::ScalarFunction(f) = expr {
+            signatures.push(f.pb_code());
+            for (slot, child) in f.args.iter().enumerate() {
+                let typed_operand = child.static_type().and_then(field_type).filter(|ty| {
+                    matches!(
+                        ty.kind,
+                        tiforth_types::SqlKind::Bit { .. }
+                            | tiforth_types::SqlKind::Enum(_)
+                            | tiforth_types::SqlKind::Set(_)
+                    )
+                });
+                if let Some(ty) = typed_operand {
+                    sql_proof_trace!(
+                        "TiForth experimental SQL bound typed operand {} slot={} kind={:?}",
+                        f.pb_code().as_str_name(),
+                        slot,
+                        ty.kind
+                    );
+                }
+                collect(child, signatures);
+            }
+        }
+    }
+    let mut signatures = Vec::new();
+    if std::env::var("TIFORTH_EXPERIMENT_TRACE_BINDINGS").as_deref() == Ok("on") {
+        for expr in expressions {
+            collect(expr, &mut signatures);
+        }
+    }
+    signatures
+}
+
+fn bind_outputs(
+    plan: &PhysicalPlan,
+    expressions: &mut [Expression],
+    output: &ExecutorMeta,
+    input: LogicalSchema<'_>,
+    selection: Option<SelectedInput>,
+    ctx: &crate::StmtContext,
+    moved_bytes: &mut bool,
+    log: FallbackLog,
+    correlated: Option<tiforth_binding::CorrelatedBindings>,
+) -> Option<Binding> {
+    bind_projection_traced(
+        expressions,
+        physical_result_columns(plan, output.schema()),
+        input,
+        selection,
+        ctx,
+        moved_bytes,
+        log,
+        plan_expressions(plan),
+        correlated,
+    )
+}
+
+fn bind_projection(
+    expressions: &mut [Expression],
+    outputs: Vec<(String, FieldType)>,
+    input: LogicalSchema<'_>,
+    selection: Option<SelectedInput>,
+    ctx: &crate::StmtContext,
+    moved_bytes: &mut bool,
+) -> Option<Binding> {
+    bind_projection_traced(
+        expressions,
+        outputs,
+        input,
+        selection,
+        ctx,
+        moved_bytes,
+        FallbackLog::Final,
+        None,
+        None,
+    )
+}
+
+fn bind_projection_traced(
+    expressions: &mut [Expression],
+    outputs: Vec<(String, FieldType)>,
+    input: LogicalSchema<'_>,
+    selection: Option<SelectedInput>,
+    ctx: &crate::StmtContext,
+    moved_bytes: &mut bool,
+    log: FallbackLog,
+    plan: Option<&[Expression]>,
+    mut correlated: Option<tiforth_binding::CorrelatedBindings>,
+) -> Option<Binding> {
+    // The host planner also represents column reordering and duplication as
+    // a physical Projection. Bind those expressions against the same input.
+    if expressions.is_empty() || expressions.len() != outputs.len() {
+        return None;
+    }
+    // Native EvaluatorSuite chooses the order of whole output columns
+    // independently of the setting that chooses each expression's kernel.
+    let output_effect_order = if tidb_expr::evaluator::vectorizable(expressions) {
+        OutputEffectOrder::OutputMajor
+    } else {
+        OutputEffectOrder::RowMajor
+    };
+    tiforth_sql_functions::install();
+    let capabilities = tiforth_sql_functions::NativeFunctionContext::capabilities(ctx);
+    let (bound, requirements) = match correlated.as_mut() {
+        Some(bindings) => tiforth_binding::attach_projection_reopened(
+            expressions,
+            input,
+            moved_bytes,
+            capabilities,
+            bindings,
+        ),
+        None => tiforth_binding::attach_projection(expressions, input, moved_bytes, capabilities),
+    }
+    .map_err(|refusal| log.record("Projection", refusal, plan))
+    .ok()?;
+    let outputs = outputs
+        .into_iter()
+        .zip(expressions.iter().zip(bound))
+        .enumerate()
+        .map(|(index, ((name, native), (expr, bound)))| {
+            tiforth_binding::compatible_output(index, expr, &bound, &native).map(|()| (name, bound))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|refusal| log.record("Projection", refusal, plan))
+        .ok()?;
+    let output_schema = Projection::<ArrowTypes>::bound_output_schema(&outputs).ok()?;
+    Some(Binding {
+        requirements,
+        operator: BoundOperator::Projection { outputs, selection },
+        output_schema: Arc::new(output_schema),
+        statement_policy: (statement_context(ctx).ok()?, ctx.clone()),
+        signatures: trace_signatures(expressions),
+        output_effect_order,
+        correlated: correlated.map(Arc::new),
+    })
+}
+
+fn push_reader<'a>(
+    plan: &PhysicalPlan,
+    child: &'a mut dyn Executor,
+) -> Option<&'a mut crate::table_reader::TableReaderExecutor> {
+    let PhysicalPlan::TableReader(reader) = only_child(plan).ok()? else {
+        return None;
+    };
+    let mut storage_plan = reader.table_plan.as_deref()?;
+    if matches!(storage_plan, PhysicalPlan::Selection(_)) {
+        // The host reader still executes its pushed predicate. The local
+        // fragment sees exactly the reader's filtered output layout.
+        storage_plan = only_child(storage_plan).ok()?;
+    }
+    let PhysicalPlan::TableScan(scan) = storage_plan else {
+        return None;
+    };
+    if reader.store_type != tidb_kv::store_type::StoreType::TiKv
+        || scan.is_partition
+        || scan.dynamic_partition_access.is_some()
+        || !scan.group_by_col_idxs.is_empty()
+        || {
+            let table = scan.table.as_ref()?.read();
+            table.pk_is_handle || table.is_common_handle
+        }
+    {
+        return None;
+    }
+    let native = child
+        .union_scan_reader()?
+        .downcast_mut::<crate::table_reader::TableReaderExecutor>()?;
+    native.supports_tiforth_input().then_some(native)
+}
+
+/// The routes run as many tasks as the native executor they replace has
+/// workers (#refine:#49 B2 PR3), so they are taken at any executor and
+/// projection concurrency. A pull fragment does not detach: the server
+/// uses its ordinary materialized cursor while the prepared statement
+/// account is live. The native reader keeps its own workers beneath it.
+/// They are also taken while the statement collects runtime stats: each
+/// plan id a route covers records them (`tiforth_route_stats`, #17).
+fn page_context(ctx: &crate::StmtContext) -> bool {
+    ctx.statement_memory().allows_tiforth_page_budget()
+        && tidb_config::tikvcfg::get_global_config()
+            .tikv_client
+            .enable_chunk_rpc
+}
+
+pub(super) fn bind_selection(
+    plan: &PhysicalPlan,
+    child: &mut dyn Executor,
+    filters: &mut [Expression],
+    output: &Schema,
+    ctx: &crate::StmtContext,
+    moved_bytes: &mut bool,
+    reopen: bool,
+) -> Result<Option<Binding>, DriverError> {
+    if !page_context(ctx) || matches!(only_child(plan)?, PhysicalPlan::TableDual(_)) {
+        return Ok(None);
+    }
+    let Some(fields) = input_fields(child) else {
+        return Ok(None);
+    };
+    let Ok(input) = LogicalSchema::new(&fields) else {
+        return Ok(None);
+    };
+    let batched = tidb_expr::evaluator::vectorizable(filters);
+    let mut correlated = reopen.then(tiforth_binding::CorrelatedBindings::default);
+    let Some(predicate) = bind_predicate(
+        child,
+        filters,
+        output,
+        input,
+        moved_bytes,
+        FallbackLog::Final,
+        plan_expressions(plan),
+        correlated.as_mut(),
+    ) else {
+        return Ok(None);
+    };
+    let Ok(statement) = statement_context(ctx) else {
+        return Ok(None);
+    };
+    Ok(Some(Binding {
+        requirements: FunctionRequirements::default(),
+        operator: BoundOperator::Selection { predicate, batched },
+        output_schema: Arc::new(input_schema(&fields)),
+        statement_policy: (statement, ctx.clone()),
+        signatures: trace_signatures(filters),
+        output_effect_order: OutputEffectOrder::RowMajor,
+        correlated: correlated.map(Arc::new),
+    }))
+}
+
+fn bind_predicate(
+    child: &dyn Executor,
+    filters: &mut [Expression],
+    output: &Schema,
+    input: LogicalSchema<'_>,
+    moved_bytes: &mut bool,
+    log: FallbackLog,
+    plan: Option<&[Expression]>,
+    correlated: Option<&mut tiforth_binding::CorrelatedBindings>,
+) -> Option<Vec<BoundExpression>> {
+    if output.columns.iter().map(|c| c.unique_id).ne(child
+        .schema()
+        .columns
+        .iter()
+        .map(|c| c.unique_id))
+        || output
+            .columns
+            .iter()
+            .map(|c| c.ret_type.as_ref())
+            .ne(child.ret_field_types().iter().map(Some))
+    {
+        return None;
+    }
+    if filters.is_empty() {
+        return None;
+    }
+    let attached = match correlated {
+        Some(bindings) => tiforth_binding::attach_reopened(filters, input, moved_bytes, bindings),
+        None => tiforth_binding::attach(filters, input, moved_bytes),
+    };
+    let predicates = match attached {
+        Ok(predicates) => predicates,
+        Err(refusal) => {
+            log.record("Selection", refusal, plan);
+            return None;
+        }
+    };
+    predicates
+        .into_iter()
+        .map(predicate_truth)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()
+}
+
+fn bind_composed(
+    root: &PhysicalPlan,
+    selection: &PhysicalPlan,
+    reader: &mut dyn Executor,
+    filters: &mut [Expression],
+    selected_schema: &Schema,
+    ctx: &crate::StmtContext,
+    moved_bytes: &mut bool,
+    retry_selection: bool,
+    retry_projection: bool,
+    reopen: bool,
+) -> Result<Option<(Binding, ExecutorMeta)>, DriverError> {
+    let PhysicalPlan::Projection(projection) = root else {
+        return Ok(None);
+    };
+    if !page_context(ctx) {
+        return Ok(None);
+    }
+    let Some(fields) = input_fields(reader) else {
+        return Ok(None);
+    };
+    let Ok(input) = LogicalSchema::new(&fields) else {
+        return Ok(None);
+    };
+    let batched = tidb_expr::evaluator::vectorizable(filters);
+    // A standalone Selection retries these filters and records the refusal.
+    let predicate_log = if retry_selection {
+        FallbackLog::Deferred
+    } else {
+        FallbackLog::Final
+    };
+    let mut correlated = reopen.then(tiforth_binding::CorrelatedBindings::default);
+    let Some(predicate) = bind_predicate(
+        reader,
+        filters,
+        selected_schema,
+        input,
+        moved_bytes,
+        predicate_log,
+        plan_expressions(selection),
+        correlated.as_mut(),
+    ) else {
+        return Ok(None);
+    };
+    let mut expressions = resolve_expressions(&projection.exprs, selected_schema)?;
+    let output = meta(ctx, root, plan_schema(root)?);
+    let signatures = trace_signatures(filters);
+    let selected = SelectedInput {
+        id: selection.id(),
+        predicate,
+        batched,
+        signature_count: signatures.len(),
+        meter: ruv2::Ruv2NextCache::new("*executor.SelectionExec", ctx.ruv2_metrics()),
+        stats: None,
+    };
+    // This Projection's locally resolved vector can be dropped on refusal;
+    // only the surviving Selection vector needs restoration for its native caller.
+    Ok(bind_outputs(
+        root,
+        &mut expressions,
+        &output,
+        input,
+        Some(selected),
+        ctx,
+        &mut false,
+        // The standalone Projection retries these outputs and records the refusal.
+        if retry_projection {
+            FallbackLog::Deferred
+        } else {
+            FallbackLog::Final
+        },
+        correlated,
+    )
+    .map(|mut b| {
+        b.signatures.splice(..0, signatures);
+        (b, output)
+    }))
+}
+
+/// Only the actual root projection can offer its local selection to a fragment.
+/// Native selection construction still decides whether the filter goes to TiKV.
+pub(super) struct ComposedRoot<'a> {
+    projection: &'a PhysicalPlan,
+    limit: Option<(&'a PhysicalPlan, NonZeroUsize)>,
+    catalog: &'a SessionExtendedInfoSchema,
+    push: bool,
+    pull: bool,
+    /// The native Selection retries the standalone adapter after a refusal.
+    retry_selection: bool,
+    /// The root Projection retries the standalone adapter after a refusal.
+    retry_projection: bool,
+}
+
+/// The child of `projection`, a Projection built on `edge` that may take the
+/// routes `here`. The child composes with the Projection when it is a
+/// Selection, or a Selection under a pushed LIMIT.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_projection_child(
+    projection: &PhysicalPlan,
+    child: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    state: &mut BuildState,
+    push: bool,
+    retry_projection: bool,
+    edge: RouteEdge,
+    here: RouteSet,
+) -> Result<BuiltSelection, DriverError> {
+    let pull = here.contains(Route::Projection) && here.contains(Route::Selection);
+    let rows = match child {
+        PhysicalPlan::Limit(limit)
+            if push
+                && limit.offset == 0
+                && limit.partition_by.is_empty()
+                && limit.prefix_col.is_none()
+                && limit.prefix_len == 0 =>
+        {
+            usize::try_from(limit.count)
+                .ok()
+                .and_then(NonZeroUsize::new)
+        }
+        _ => None,
+    };
+    let selection_plan = if rows.is_some() {
+        only_child(child)?
+    } else {
+        child
+    };
+    let PhysicalPlan::Selection(selection) = selection_plan else {
+        // Let the native Limit apply its own OFFSET and demand. Its Selection
+        // still uses the shared filter if the retained child can bind: the
+        // edge to a Limit grants SELECTION when `pull` (`child_edge`).
+        let child_edge = child_edge(projection, child, Role::ProjectionChild, edge, here);
+        return build_with_state(child, catalog, ctx, state, child_edge).map(BuiltSelection::Child);
+    };
+    let root = ComposedRoot {
+        projection,
+        limit: rows.map(|n| (child, n)),
+        catalog,
+        push,
+        pull: pull && rows.is_none(),
+        retry_selection: pull && !edge.reopen_cte,
+        retry_projection,
+    };
+    let result = build_selection(
+        selection_plan,
+        &selection.conditions,
+        catalog,
+        ctx,
+        state,
+        // A native LIMIT can keep its demand boundary while its Selection
+        // independently uses the enabled pull adapter: the composed
+        // Selection's edge grants SELECTION when `pull`.
+        child_edge(
+            projection,
+            selection_plan,
+            Role::ComposedSelection,
+            edge,
+            here,
+        ),
+        Some(root),
+    )?;
+    Ok(match (result, child) {
+        (BuiltSelection::Child(selected), PhysicalPlan::Limit(limit)) => {
+            // Keep the existing Selection and reader beneath the native LIMIT.
+            let native = build_limit(child, limit, selected, ctx);
+            BuiltSelection::Child(state.meter(child, native, ctx.statement_memory()))
+        }
+        (other, _) => other,
+    })
+}
+
+impl ComposedRoot<'_> {
+    pub(super) fn try_project(
+        self,
+        selection: &PhysicalPlan,
+        mut reader: Box<dyn Executor>,
+        filters: &mut [Expression],
+        selected_schema: &Schema,
+        ctx: &crate::StmtContext,
+        state: &mut BuildState,
+        moved_bytes: &mut bool,
+        selection_root: &mut bool,
+        edge: RouteEdge,
+    ) -> Result<BuiltSelection, DriverError> {
+        // A native Limit can narrow or reorder the schema inherited by Projection.
+        // The BP Limit only truncates rows and preserves all input slots.
+        if let Some(limit_schema) = self.limit.and_then(|(plan, _)| plan.base().base.schema()) {
+            let same_slots = limit_schema
+                .columns
+                .iter()
+                .map(|c| (c.unique_id, &c.ret_type))
+                .eq(selected_schema
+                    .columns
+                    .iter()
+                    .map(|c| (c.unique_id, &c.ret_type)));
+            if !same_slots {
+                return Ok(BuiltSelection::Child(reader));
+            }
+        }
+        let Some((mut binding, output)) = bind_composed(
+            self.projection,
+            selection,
+            reader.as_mut(),
+            filters,
+            selected_schema,
+            ctx,
+            moved_bytes,
+            self.retry_selection,
+            self.retry_projection,
+            state.reopen_apply_inner,
+        )?
+        else {
+            return Ok(BuiltSelection::Child(reader));
+        };
+        if !binding.can_reopen() {
+            // The single-operator Selection adapter can return its first
+            // surviving run before the native page's required follow-up read.
+            // Keep the host's SelectionExec here so its Next must complete
+            // before the parent Projection can enter a session function.
+            *selection_root = false;
+            sql_proof_trace!(
+                "TiForth SQL Projection preserved native Selection {}",
+                selection.id()
+            );
+            return Ok(BuiltSelection::Child(reader));
+        }
+        let reader_plan = only_child(selection)?;
+        let reader_id = reader_plan.id();
+        let projection_id = self.projection.id();
+        // At any executor concurrency: the run takes the native
+        // ProjectionExec's workers as its tasks (#refine:#49 B2 PR3).
+        let push = self.push
+            && binding.correlated.is_none()
+            && !ctx.is_prepared_execution()
+            && binding.can_push();
+        if let Some(first) = push
+            .then(|| push_reader(selection, reader.as_mut()))
+            .flatten()
+        {
+            let unordered_full_scan = self.limit.is_none() && first.tiforth_full_handle_scan();
+            // As many tasks as the native ProjectionExec here has workers,
+            // releasing in input order as its workers do. The COMPUTE_DOP
+            // experiment keeps its two unordered tasks over a full scan.
+            let native_workers = super::native_projection_workers(
+                self.projection,
+                output.max_chunk_size(),
+                ctx,
+                state,
+            );
+            let native = super::tiforth_tasks::tiforth_tasks(
+                super::tiforth_tasks::NativeWorkers::Projection(native_workers),
+            );
+            let (dop, ordered) = if unordered_full_scan
+                && std::env::var("TIFORTH_EXPERIMENT_SQL_COMPUTE_DOP").as_deref() == Ok("2")
+            {
+                (2, false)
+            } else {
+                (native.tasks.get(), native.ordered)
+            };
+            // Interleaving two ranges changes the encounter order even with
+            // one BP worker: only an experiment that explicitly selects its
+            // range topology reads two ranges, at any executor concurrency.
+            let split_range = matches!(
+                std::env::var("TIFORTH_EXPERIMENT_SQL_SINGLE_RANGE").as_deref(),
+                Ok("off")
+            );
+            let second = if unordered_full_scan && split_range {
+                // Build the second unopened reader through the same native
+                // plan, statement snapshot, catalog and per-reader metering.
+                let reader_edge = child_edge(
+                    selection,
+                    reader_plan,
+                    Role::RouteReader,
+                    edge,
+                    RouteSet::EMPTY,
+                );
+                let mut other =
+                    build_with_state(reader_plan, self.catalog, ctx, state, reader_edge)?;
+                let same_scan = other
+                    .union_scan_reader()
+                    .and_then(|r| r.downcast_ref())
+                    .is_some_and(|r| first.same_tiforth_full_scan(r));
+                same_scan.then_some(other)
+            } else {
+                None
+            };
+            let mut executor = tiforth_sql_push::executor(
+                binding,
+                reader,
+                second,
+                dop,
+                ordered,
+                native_workers,
+                output,
+                ctx,
+                reader_id,
+                projection_id,
+                self.limit.map(|(plan, rows)| (plan.id(), rows)),
+            );
+            // The Selection's and the LIMIT's basic stats: the pages each
+            // stage hands up, counted with its RU (#17).
+            let selection_stats = state.segment_stats(selection.id());
+            let limit_stats = self
+                .limit
+                .and_then(|(plan, _)| state.segment_stats(plan.id()));
+            executor.cover(selection_stats.clone(), limit_stats.clone());
+            let executor = super::tiforth_route_stats::RouteStats::default()
+                .segment(selection_stats)
+                .segment(limit_stats)
+                .projection_concurrency(state, projection_id, native_workers)
+                .wrap(executor);
+            // The producer records stage RU during execution. Preserve the
+            // host's panic/killer boundary around the result handoff, with
+            // the Projection's basic stats (no `exec.Next` RU of its own).
+            return Ok(BuiltSelection::Projected(checked_executor_with_stats(
+                executor,
+                ctx.statement_memory(),
+                state.covered_stats(projection_id),
+            )));
+        }
+        if self.pull {
+            let Some((tasks, native_workers)) = binding.pull_tasks(
+                self.projection,
+                reader.as_ref(),
+                output.max_chunk_size(),
+                ctx,
+                state,
+            ) else {
+                return Ok(BuiltSelection::Child(reader));
+            };
+            if edge.reopen_cte {
+                // CTE grants exclude parallel Projections. The fused reader
+                // cannot use the parallel path's deferred input and floor.
+                debug_assert_eq!((tasks, native_workers), (1, 0));
+                // A reporting expression must see a complete native
+                // Selection Next. Let the parent bind just the Projection
+                // above it, with one worker for the whole recursive entry.
+                if binding.take_selection_boundary(reader.as_ref()).is_some() {
+                    return Ok(BuiltSelection::Child(reader));
+                }
+                binding.cover_selection(state.segment_stats(selection.id()));
+                let stats = super::tiforth_route_stats::RouteStats::default()
+                    .segment(binding.selection_stats())
+                    .projection_concurrency(state, projection_id, native_workers);
+                let executor = binding.retained_executor(
+                    reader,
+                    output,
+                    ctx.statement_memory(),
+                    reader_id,
+                    projection_id,
+                );
+                return Ok(BuiltSelection::Projected(state.meter(
+                    self.projection,
+                    stats.wrap(executor),
+                    ctx.statement_memory(),
+                )));
+            }
+            // An observable stage receives the result of one native Selection
+            // Next, which may span reader chunks or fail before publishing.
+            let (reader, child_id, link) =
+                if let Some(boundary) = binding.take_selection_boundary(reader.as_ref()) {
+                    // The native Selection is serial: one task.
+                    let link = Arc::new(SelectionCharge::default());
+                    let selected = boundary.executor_at(
+                        reader,
+                        meta(ctx, selection, selected_schema.clone()),
+                        ctx.statement_memory(),
+                        reader_id,
+                        selection.id(),
+                        1,
+                        0,
+                        Some(link.clone()),
+                    );
+                    (
+                        state.meter(selection, selected, ctx.statement_memory()),
+                        selection.id(),
+                        Some(link),
+                    )
+                } else {
+                    // The fused Selection's basic stats: its pages handed
+                    // up to the Projection (#17).
+                    binding.cover_selection(state.segment_stats(selection.id()));
+                    (reader, reader_id, None)
+                };
+            let covered = binding.selection_stats();
+            let executor = binding.executor_at(
+                reader,
+                output,
+                ctx.statement_memory(),
+                child_id,
+                projection_id,
+                tasks,
+                native_workers,
+                link,
+            );
+            let executor = super::tiforth_route_stats::RouteStats::default()
+                .segment(covered)
+                .projection_concurrency(state, projection_id, native_workers)
+                .wrap(executor);
+            return Ok(BuiltSelection::Projected(state.meter(
+                self.projection,
+                executor,
+                ctx.statement_memory(),
+            )));
+        }
+        Ok(BuiltSelection::Child(reader))
+    }
+}
+
+impl Binding {
+    // Use the native input owner's plan id both for a single open
+    // and when retaining the tracker between inner rounds.
+    fn chunk_tracker_id(&self, operator_id: i32) -> i64 {
+        match &self.operator {
+            BoundOperator::Projection {
+                selection: Some(selected),
+                ..
+            } => i64::from(selected.id),
+            _ => i64::from(operator_id),
+        }
+    }
+
+    /// Records the fused Selection's basic stats into `stats` (#17).
+    fn cover_selection(&mut self, stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>) {
+        if let BoundOperator::Projection {
+            selection: Some(selected),
+            ..
+        } = &mut self.operator
+        {
+            selected.stats = stats;
+        }
+    }
+
+    fn selection_stats(&self) -> Option<Arc<super::tiforth_route_stats::SegmentStats>> {
+        match &self.operator {
+            BoundOperator::Projection {
+                selection: Some(selected),
+                ..
+            } => selected.stats.clone(),
+            _ => None,
+        }
+    }
+
+    fn take_selection_boundary(&mut self, reader: &dyn Executor) -> Option<Self> {
+        let BoundOperator::Projection {
+            outputs,
+            selection: Some(selected),
+        } = &self.operator
+        else {
+            return None;
+        };
+        let selection_reports = selected.predicate.iter().any(BoundExpression::may_report);
+        let projection_reports = outputs
+            .iter()
+            .any(|(_, expression)| expression.may_report());
+        if !selection_reports && !projection_reports {
+            return None;
+        }
+        let schema = input_schema(&input_fields(reader)?);
+        let BoundOperator::Projection { selection, .. } = &mut self.operator else {
+            unreachable!()
+        };
+        let selected = selection
+            .take()
+            .expect("the composed fragment has a Selection");
+        Some(Self {
+            requirements: FunctionRequirements::default(),
+            operator: BoundOperator::Selection {
+                predicate: selected.predicate,
+                batched: selected.batched,
+            },
+            output_schema: Arc::new(schema),
+            statement_policy: self.statement_policy.clone(),
+            signatures: self.signatures.drain(..selected.signature_count).collect(),
+            output_effect_order: OutputEffectOrder::RowMajor,
+            correlated: self.correlated.clone(),
+        })
+    }
+
+    pub(super) fn can_reopen(&self) -> bool {
+        self.requirements.session_effect() == SessionEffect::Independent
+            && !self.requirements.may_suspend()
+    }
+
+    fn can_push(&self) -> bool {
+        if !self.requirements.services().is_empty() || self.requirements.may_suspend() {
+            return false;
+        }
+        matches!(&self.operator,
+            BoundOperator::Projection { outputs, selection: Some(selected) }
+                if !selected.predicate.iter().any(BoundExpression::may_report)
+                    && outputs.iter().all(|(_, expr)| expr.references_column() && !expr.may_report()))
+    }
+
+    /// The pull route's tasks for this Projection binding: as many as the
+    /// native ProjectionExec at `projection` has workers (`tiforth_tasks`).
+    /// None refuses the route: the native ProjectionExec runs instead.
+    /// Also returns the native workers, whose charge the route takes
+    /// (`NativeCharge`).
+    pub(super) fn pull_tasks(
+        &self,
+        projection: &PhysicalPlan,
+        child: &dyn Executor,
+        max_chunk_size: usize,
+        ctx: &crate::StmtContext,
+        state: &BuildState,
+    ) -> Option<(usize, usize)> {
+        let workers = super::native_projection_workers(projection, max_chunk_size, ctx, state);
+        let native = super::tiforth_tasks::tiforth_tasks(
+            super::tiforth_tasks::NativeWorkers::Projection(workers),
+        );
+        let tasks = native.tasks.get();
+        if self.correlated.is_some() && tasks != 1 {
+            return None;
+        }
+        // TiForth evaluates a projection that needs an ordered lane on its
+        // first task only; any other task fails with
+        // `SessionRequiresOrderedLane`. TiForth's own rule decides
+        // (`Projection::requires_ordered_lane`, on the Projection the open
+        // builds): with several native workers such a projection stays
+        // native (#refine:#49 B2 PR3 ruling 1); with one it is routed as
+        // before.
+        if tasks > 1 && self.requires_ordered_lane(child, ctx) {
+            sql_proof_trace!(
+                "TiForth SQL Projection {} stays native: session services at {tasks} workers",
+                projection.id()
+            );
+            return None;
+        }
+        Some((tasks, workers))
+    }
+
+    fn compile_projection(
+        &self,
+        outputs: &[(String, BoundExpression)],
+        input: LogicalSchema<'_>,
+        memory: HostMemory,
+    ) -> Result<Projection<ArrowTypes>, ProgramError> {
+        Ok(Projection::build_bound(outputs, input, memory, 0)?
+            .with_output_effect_order(self.output_effect_order))
+    }
+
+    fn projection_config(
+        &self,
+        config: ExpressionConfig,
+        error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
+    ) -> ExpressionConfig {
+        if self.requirements.services().is_empty() {
+            return config;
+        }
+        config.host(Arc::new(Mutex::new(
+            tiforth_sql_functions::NativeFunctionContext {
+                ctx: self.statement_policy.1.clone(),
+                error,
+            },
+        )))
+    }
+
+    /// Whether TiForth runs this binding's Projection on its first task
+    /// only (`Projection::requires_ordered_lane`), asked of the Projection
+    /// a run over `child` builds. One TiForth refuses to build is not
+    /// refused here: its run's open reports that refusal, as at one task.
+    fn requires_ordered_lane(&self, child: &dyn Executor, ctx: &crate::StmtContext) -> bool {
+        let BoundOperator::Projection { outputs, .. } = &self.operator else {
+            return false;
+        };
+        let Some(fields) = input_fields(child) else {
+            return false;
+        };
+        let Ok(input) = LogicalSchema::new(&fields) else {
+            return false;
+        };
+        let Ok(memory) = tidb_tiforth_statement::bind_page(&ctx.statement_memory()) else {
+            return false;
+        };
+        self.compile_projection(outputs, input, memory)
+            .and_then(|p| {
+                let config =
+                    self.projection_config(ExpressionConfig::default(), Default::default());
+                p.with_config(config)
+            })
+            .is_ok_and(|projection| projection.requires_ordered_lane())
+    }
+
+    /// The pull route at `tasks` BP tasks: 1 for a Selection, whose native
+    /// executor is serial.
+    pub(super) fn executor(
+        self,
+        reader: Box<dyn Executor>,
+        meta: ExecutorMeta,
+        statement: crate::StatementMemory,
+        reader_id: i32,
+        operator_id: i32,
+        tasks: usize,
+    ) -> Box<dyn Executor> {
+        Box::new(self.fragment(reader, meta, statement, reader_id, operator_id, tasks))
+    }
+
+    /// As [`Self::executor`], a Projection standing for a native
+    /// ProjectionExec of `native_workers` workers (`NativeCharge`); `link`:
+    /// between a TiForth Selection and the TiForth Projection directly
+    /// above it (`SelectionCharge`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn executor_at(
+        mut self,
+        reader: Box<dyn Executor>,
+        meta: ExecutorMeta,
+        statement: crate::StatementMemory,
+        reader_id: i32,
+        operator_id: i32,
+        tasks: usize,
+        native_workers: usize,
+        link: Option<Arc<SelectionCharge>>,
+    ) -> Box<dyn Executor> {
+        let correlated = self.correlated.take();
+        let mut fragment = self.fragment(reader, meta, statement, reader_id, operator_id, tasks);
+        if let Some(correlated) = correlated {
+            let statement = fragment.statement.clone();
+            let provide = Box::new(move || {
+                let values = correlated
+                    .snapshot()
+                    .map_err(|e| diagnostic(&statement, e))?;
+                Ok((
+                    inner::Child::Retained,
+                    inner::Bindings {
+                        parameters: Vec::new(),
+                        correlated: values,
+                    },
+                ))
+            });
+            fragment.inner = Some(Box::new(inner::Worker::new_scoped(provide)));
+        }
+        fragment.native_workers = native_workers;
+        fragment.link = link;
+        Box::new(fragment)
+    }
+
+    fn fragment(
+        self,
+        reader: Box<dyn Executor>,
+        meta: ExecutorMeta,
+        statement: crate::StatementMemory,
+        reader_id: i32,
+        operator_id: i32,
+        tasks: usize,
+    ) -> SqlFragment {
+        self.with_child(Some(reader), meta, statement, reader_id, operator_id, tasks)
+    }
+
+    fn with_child(
+        self,
+        reader: Option<Box<dyn Executor>>,
+        meta: ExecutorMeta,
+        statement: crate::StatementMemory,
+        reader_id: i32,
+        operator_id: i32,
+        tasks: usize,
+    ) -> SqlFragment {
+        debug_assert!(
+            tasks == 1 || matches!(self.operator, BoundOperator::Projection { .. }),
+            "a Selection fragment runs one task"
+        );
+        let (label, ids) = match &self.operator {
+            BoundOperator::Projection {
+                selection: Some(s), ..
+            } => (
+                "FilterProjection",
+                format!(
+                    "reader={reader_id} selection={} projection={operator_id}",
+                    s.id
+                ),
+            ),
+            BoundOperator::Projection { .. } => (
+                "Projection",
+                format!("reader={reader_id} projection={operator_id}"),
+            ),
+            BoundOperator::Selection { .. } => (
+                "Selection",
+                format!("reader={reader_id} selection={operator_id}"),
+            ),
+        };
+        let ids: Arc<str> = ids.into();
+        SqlFragment {
+            inner: None,
+            cte_delta: false,
+            binding: self,
+            reader: Arc::new(Mutex::new(FragmentRead {
+                reader,
+                statement: statement.clone(),
+                label,
+                ids: ids.clone(),
+                input: None,
+            })),
+            meta,
+            statement,
+            label,
+            ids,
+            operator_id,
+            sql_error: Default::default(),
+            run: None,
+            output_check: OutputCheck::default(),
+            tasks: tasks.max(1),
+            native_workers: NativeCharge::workers_of(tasks),
+            link: None,
+            #[cfg(test)]
+            hooks: Default::default(),
+        }
+    }
+}
+
+/// How the native ProjectionExec a TiForth Projection route stands for
+/// charges its own chunks (`projection.rs`). The route charges that as the
+/// floor of its one charge (`ChargeFloor`): `max(floor, live)`, live being
+/// what the route itself holds (the Projection's own child chunk, its
+/// pages and their retained objects), so it never adds the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeCharge {
+    /// The serial path (Go `isUnparallelExec`: no worker, or no output
+    /// column): Open charges its child chunk (`child.new_chunk()`), which
+    /// then holds the child's rows (each Next charges its growth). A fused
+    /// CTETable read starts empty and sets the floor from the returned copy.
+    /// A route of one task takes it (#refine:#49 B2 PR4 ruling 2), also where the
+    /// native ProjectionExec has one worker, whose parallel path charges
+    /// its two chunks at the first Next instead.
+    Serial,
+    /// The parallel path at this many workers: Open charges nothing; the
+    /// first Next (`parallel_next`'s `prepare`) charges one input chunk
+    /// (its child's `new_first_chunk`) and one output chunk (its own
+    /// `new_first_chunk`) per worker.
+    Parallel(usize),
+}
+
+impl NativeCharge {
+    /// The native workers of a route of `tasks` tasks built without them:
+    /// several tasks stand for as many workers, one for the serial path.
+    pub(super) fn workers_of(tasks: usize) -> usize {
+        if tasks > 1 {
+            tasks
+        } else {
+            0
+        }
+    }
+
+    /// Go `isUnparallelExec` for `workers` (`native_projection_workers`),
+    /// a route of one task taking the serial path.
+    pub(super) fn of(workers: usize, meta: &ExecutorMeta) -> Self {
+        if workers <= 1 || meta.ret_field_types().is_empty() {
+            Self::Serial
+        } else {
+            Self::Parallel(workers)
+        }
+    }
+
+    /// The floor at Open, and the floor the first Next sets. `child`: the
+    /// executor below the route. `child_chunk`: on the serial path, the
+    /// bytes of the native child chunk as opened, when the route does not
+    /// hold that chunk itself; 0 when it does, its chunk being live bytes
+    /// that change as the native one's do.
+    pub(super) fn floors(
+        self,
+        child: &dyn Executor,
+        child_chunk: i64,
+        meta: &ExecutorMeta,
+    ) -> (i64, Option<i64>) {
+        match self {
+            Self::Serial => (child_chunk, None),
+            Self::Parallel(workers) => {
+                let input = tidb_executor_internal_exec::new_first_chunk(child).memory_usage();
+                let output = meta.new_first_chunk().memory_usage();
+                let workers = i64::try_from(workers).expect("native projection workers fit i64");
+                (0, Some(workers * (input + output)))
+            }
+        }
+    }
+}
+
+/// A TiForth Selection below a TiForth Projection (built together, or the
+/// Selection the builder built for the Projection's child): the
+/// Projection, while it opens its child, lends its charge here, and the
+/// Selection charges its pages to it, as live input of the Projection. The
+/// native SelectionExec fills the native ProjectionExec's input chunks in
+/// place, which the Projection's charge stands for; its own child chunk
+/// the Selection still charges as the native one.
+#[derive(Default)]
+pub(super) struct SelectionCharge(Mutex<Option<Arc<ChargeFloor>>>);
+
+impl SelectionCharge {
+    fn lend(&self, floor: Option<Arc<ChargeFloor>>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = floor;
+    }
+
+    fn borrowed(&self) -> Option<Arc<ChargeFloor>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Where the fragment's native child chunk is charged.
+enum ChunkCharge {
+    /// A native Selection's child chunk, as `SelectionExec` charges it.
+    Tracker(Arc<tidb_memory::Tracker>),
+    /// The Projection's own child chunk: live bytes of its charge, `bytes`
+    /// of them so far.
+    Floor { floor: Arc<ChargeFloor>, bytes: i64 },
+}
+
+impl ChunkCharge {
+    fn consume(&mut self, delta: i64) {
+        match self {
+            Self::Tracker(tracker) => tracker.consume(delta),
+            Self::Floor { floor, bytes } => {
+                // Counted before the charge, whose quota action may unwind.
+                *bytes += delta;
+                floor.consume_live(delta);
+            }
+        }
+    }
+}
+
+impl Drop for ChunkCharge {
+    fn drop(&mut self) {
+        match self {
+            Self::Tracker(tracker) => tracker.replace_bytes_used(0),
+            Self::Floor { floor, bytes } => floor.consume_live(-std::mem::take(bytes)),
+        }
+    }
+}
+
+fn diagnostic(statement: &crate::StatementMemory, error: impl std::fmt::Display) -> ExecError {
+    match statement.check() {
+        Err(stop) => ExecError::Mysql(stop.to_mysql_error()),
+        Ok(()) => ExecError::internal(format!("TiForth SQL fragment: {error}")),
+    }
+}
+
+// Transitional native Chunk -> Arrow terminal. Every data/validity buffer is
+// admitted by this statement; the pipe receives immutable owned Arrow arrays.
+/// Integers narrowed from 8-byte Chunk cells to their declared width.
+pub(crate) const NARROWED_INTEGERS: u16 = 0x4913;
+
+fn admitted<T: ArrowNativeType>(
+    count: usize,
+    memory: &HostMemory,
+    site: u16,
+) -> Result<AdmittedScalars<T>, ArrowError> {
+    ScalarLayout::<T>::try_new(count, 0)
+        .and_then(|layout| layout.try_allocate(memory, SiteId::host(site)))
+        .map_err(|error| ArrowError::MemoryError(format!("{error:?}")))
+}
+
+// The caller relaxes a NOT NULL field that holds a physical NULL, so every
+// NULL keeps its validity bit. See input_selection_page.
+fn validity(
+    chunk: &Chunk,
+    slot: usize,
+    nullable: bool,
+    memory: &HostMemory,
+) -> Result<Option<NullBuffer>, ArrowError> {
+    let rows = chunk.num_rows();
+    let column = chunk.column(slot);
+    if !nullable && chunk.sel().is_none() && column.null_count() == 0 {
+        return Ok(None);
+    }
+    let mut bits = if nullable {
+        Some(
+            BitmapLayout::try_new(chunk.num_rows(), 0)
+                .and_then(|l| l.try_allocate(memory, SiteId::host(0x4905)))
+                .map_err(|e| ArrowError::MemoryError(format!("{e:?}")))?,
+        )
+    } else {
+        None
+    };
+    if let Some(b) = &mut bits {
+        // The Chunk null bitmap has Arrow's layout (LSB first, 1 = not NULL):
+        // a page without a selection copies its bytes, the bits past its
+        // rows cleared as the row loop leaves them.
+        let copied = chunk.sel().is_none()
+            && column.with_buffers(|_, nulls, _| {
+                let target = b.as_mut_bytes();
+                let Some(source) = nulls.get(..target.len()) else {
+                    return false;
+                };
+                target.copy_from_slice(source);
+                if let (Some(last), tail @ 1..) = (target.last_mut(), rows % 8) {
+                    *last &= (1u8 << tail) - 1;
+                }
+                true
+            });
+        if !copied {
+            for row in 0..rows {
+                let physical = chunk.sel().map_or(row, |sel| sel[row]);
+                if !column.is_null(physical) {
+                    b.as_mut_bytes()[row / 8] |= 1 << (row % 8);
+                }
+            }
+        }
+    }
+    Ok(bits.map(|b| b.freeze().into()))
+}
+
+/// The NULL rows of a Chunk null bitmap's first `rows` rows, in order; a
+/// byte of eight valid rows is skipped whole.
+fn chunk_null_rows(nulls: &[u8], rows: usize) -> impl Iterator<Item = usize> + '_ {
+    nulls
+        .iter()
+        .take(rows.div_ceil(8))
+        .enumerate()
+        .filter(|(_, byte)| **byte != 0xff)
+        .flat_map(move |(index, byte)| {
+            (0..8)
+                .filter(move |bit| byte & (1 << bit) == 0)
+                .map(move |bit| index * 8 + bit)
+        })
+        .take_while(move |row| *row < rows)
+}
+
+/// The validity of an Arrow array from row `start` for a batch append
+/// ([`Chunk::append_fixed_cells`], [`Chunk::append_var_cells`]): its bitmap
+/// and the bit of that row, or `None` when the array holds no NULL.
+fn batch_validity(array: &dyn Array, start: usize) -> Option<(&[u8], usize)> {
+    let nulls = array.nulls().filter(|nulls| nulls.null_count() > 0)?;
+    Some((nulls.inner().values(), nulls.inner().offset() + start))
+}
+
+/// Whether column `slot` of `chunk` stores fixed cells of `width` bytes,
+/// the cells a batch append of that width writes.
+fn fixed_width(chunk: &Chunk, slot: usize, width: usize) -> bool {
+    let column = chunk.column(slot);
+    column.is_fixed() && usize::try_from(column.type_size()) == Ok(width)
+}
+
+/// Appends `rows` of a primitive array whose native-endian values are the
+/// cells of column `slot` at once; false, appending nothing, when the
+/// column stores cells of another width.
+fn append_cells<T: arrow_array::ArrowPrimitiveType>(
+    req: &mut Chunk,
+    slot: usize,
+    array: &arrow_array::PrimitiveArray<T>,
+    rows: &std::ops::Range<usize>,
+) -> bool {
+    use arrow_buffer::ToByteSlice;
+    if !fixed_width(req, slot, size_of::<T::Native>()) {
+        return false;
+    }
+    let values = array.values()[rows.clone()].to_byte_slice();
+    req.append_fixed_cells(
+        slot,
+        rows.len(),
+        batch_validity(array, rows.start),
+        |cells| {
+            cells.copy_from_slice(values);
+        },
+    );
+    true
+}
+
+fn byte_column(
+    chunk: &Chunk,
+    slot: usize,
+    packed_enum_set: bool,
+    valid: Option<NullBuffer>,
+    memory: &HostMemory,
+) -> Result<ArrayRef, ArrowError> {
+    let rows = chunk.num_rows();
+    let mut offsets = admitted::<i32>(
+        rows.checked_add(1).ok_or(ArrowError::ArithmeticOverflow(
+            "native Arrow input exceeds layout".into(),
+        ))?,
+        memory,
+        0x4906,
+    )?;
+    // A page without a selection has the Chunk's offsets and bytes in
+    // Arrow's layout, but for the offsets' width: one copy of the bytes and
+    // the offsets narrowed from where its first row starts. Every NULL row
+    // of the Chunk is an empty cell; a page with any other NULL, or ENUM/SET
+    // cells to reorder, takes the row loop.
+    if chunk.sel().is_none() && !(cfg!(target_endian = "big") && packed_enum_set) {
+        let column = chunk.column(slot);
+        let bulk = column.with_buffers(|data, nulls, ends| {
+            let ends = ends.get(..rows + 1)?;
+            if chunk_null_rows(nulls, rows).any(|row| ends[row] != ends[row + 1]) {
+                return None;
+            }
+            let first = ends[0];
+            Some((|| {
+                let overflow =
+                    || ArrowError::ArithmeticOverflow("native Arrow input exceeds layout".into());
+                for (target, end) in offsets.as_mut_bytes().chunks_exact_mut(4).zip(ends) {
+                    let end = i32::try_from(end - first).map_err(|_| overflow())?;
+                    target.copy_from_slice(&end.to_ne_bytes());
+                }
+                let (start, end) = (usize::try_from(first), usize::try_from(ends[rows]));
+                let source = match (start, end) {
+                    (Ok(start), Ok(end)) => data.get(start..end).ok_or_else(overflow)?,
+                    _ => return Err(overflow()),
+                };
+                let mut bytes = admitted::<u8>(source.len(), memory, 0x4907)?;
+                bytes.as_mut_bytes().copy_from_slice(source);
+                Ok(bytes)
+            })())
+        });
+        if let Some(bytes) = bulk {
+            let bytes = bytes?;
+            return Ok(Arc::new(BinaryArray::try_new(
+                OffsetBuffer::new(offsets.freeze()),
+                bytes.freeze().into_inner(),
+                valid,
+            )?));
+        }
+    }
+    let mut end = 0i32;
+    for (i, dst) in offsets
+        .as_mut_bytes()
+        .chunks_exact_mut(4)
+        .skip(1)
+        .enumerate()
+    {
+        let row = chunk.get_row(i);
+        if !row.is_null(slot) {
+            let size = i32::try_from(row.get_raw_len(slot)).map_err(|_| {
+                ArrowError::ArithmeticOverflow("native Arrow input exceeds layout".into())
+            })?;
+            end = end.checked_add(size).ok_or(ArrowError::ArithmeticOverflow(
+                "native Arrow input exceeds layout".into(),
+            ))?;
+        }
+        dst.copy_from_slice(&end.to_ne_bytes());
+    }
+    let mut bytes = admitted::<u8>(end as usize, memory, 0x4907)?;
+    let mut dest = bytes.as_mut_bytes();
+    for i in 0..rows {
+        let row = chunk.get_row(i);
+        if !row.is_null(slot) {
+            let value = row.get_bytes(slot);
+            let (head, tail) = dest.split_at_mut(value.len());
+            head.copy_from_slice(&value);
+            // Name/value numbers are native-endian in Chunk and little-endian
+            // in the Arrow extension. Keep the original label bytes.
+            if cfg!(target_endian = "big") && packed_enum_set && !head.is_empty() {
+                head.get_mut(..8)
+                    .ok_or_else(|| ArrowError::SchemaError("invalid ENUM/SET Chunk cell".into()))?
+                    .reverse();
+            }
+            dest = tail;
+        }
+    }
+    Ok(Arc::new(BinaryArray::try_new(
+        OffsetBuffer::new(offsets.freeze()),
+        bytes.freeze().into_inner(),
+        valid,
+    )?))
+}
+
+// Convert the legacy reader's physical values only. Preserve original bytes;
+// packed DATETIME carries no UTC conversion. Every Arrow data buffer, including
+// offsets and both DATETIME children, uses the same statement allocator.
+pub(super) fn input_page(
+    chunk: &Chunk,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    memory: &HostMemory,
+) -> Result<Arc<RecordBatch>, ArrowError> {
+    input_selection_page(chunk, schema, native, memory)
+}
+
+fn checked_average_subtotal_count(count: u64) -> Result<i64, ArrowError> {
+    i64::try_from(count).map_err(|_| {
+        ArrowError::ArithmeticOverflow("native AVG subtotal count exceeds signed BIGINT".into())
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn unsigned_average_subtotal_count_is_narrowed_without_wrapping() {
+    assert_eq!(checked_average_subtotal_count(0).unwrap(), 0);
+    assert_eq!(
+        checked_average_subtotal_count(i64::MAX as u64).unwrap(),
+        i64::MAX
+    );
+    assert!(matches!(
+        checked_average_subtotal_count(i64::MAX as u64 + 1),
+        Err(ArrowError::ArithmeticOverflow(_))
+    ));
+}
+
+fn vector_payload(cell: &[u8]) -> Result<&[u8], ArrowError> {
+    let invalid = || ArrowError::ComputeError("invalid VectorFloat32 Chunk cell".into());
+    let (count, values) = cell.split_first_chunk::<4>().ok_or_else(invalid)?;
+    let count = u32::from_le_bytes(*count) as usize;
+    if count > usize::from(tiforth_types::MAX_VECTOR_FLOAT32_DIMENSION) {
+        return Err(invalid());
+    }
+    values.get(..count * 4).ok_or_else(invalid)
+}
+
+fn vector_column(
+    chunk: &Chunk,
+    slot: usize,
+    item: &Arc<Field>,
+    valid: Option<NullBuffer>,
+    memory: &HostMemory,
+) -> Result<ArrayRef, ArrowError> {
+    let rows = chunk.num_rows();
+    let column = chunk.column(slot);
+    let cells = column.raw_cells();
+    let payload = |index| {
+        let physical = chunk.sel().map_or(index, |sel| sel[index]);
+        if cells.is_null(physical) {
+            Ok(&[][..])
+        } else {
+            vector_payload(cells.get(physical))
+        }
+    };
+    let mut offsets = admitted::<i32>(rows + 1, memory, 0x490b)?;
+    let mut count = 0i32;
+    for (index, target) in offsets.as_mut_bytes().chunks_exact_mut(4).enumerate() {
+        if index > 0 {
+            let lanes = (payload(index - 1)?.len() / 4) as i32;
+            count = count.checked_add(lanes).ok_or_else(|| {
+                ArrowError::ArithmeticOverflow("VectorFloat32 Arrow offsets overflow".into())
+            })?;
+        }
+        target.copy_from_slice(&count.to_ne_bytes());
+    }
+    let mut values = admitted::<f32>(count as usize, memory, 0x4904)?;
+    let mut output = values.as_mut_bytes().chunks_exact_mut(4);
+    for row in 0..rows {
+        for lane in payload(row)?.chunks_exact(4) {
+            let value = f32::from_le_bytes(lane.try_into().expect("f32 width"));
+            output
+                .next()
+                .expect("sized vector output")
+                .copy_from_slice(&value.to_ne_bytes());
+        }
+    }
+    ListArray::try_new(
+        item.clone(),
+        OffsetBuffer::new(offsets.freeze()),
+        Arc::new(Float32Array::new(values.freeze(), None)),
+        valid,
+    )
+    .map(|array| Arc::new(array) as ArrayRef)
+}
+
+/// A native page converted for a bound input `carrier`
+/// ([`input_page_under`]).
+pub(super) enum CarriedPage {
+    /// The page under the carrier itself.
+    Fits(Arc<RecordBatch>),
+    /// A NULL in a field the carrier keeps NOT NULL; the page was not
+    /// converted.
+    Widened,
+}
+
+/// [`input_page`] under the bound `carrier`, a schema built once at bind
+/// time that differs from `schema` only by nullable fields. A page whose
+/// NULLs the carrier admits takes `carrier` itself, so the per-page cost
+/// is one reference count and no `Schema` or `Field` is built.
+pub(super) fn input_page_under(
+    chunk: &Chunk,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    memory: &HostMemory,
+    carrier: &SchemaRef,
+) -> Result<CarriedPage, ArrowError> {
+    stamped_input_page(chunk, schema, native, memory, Some(carrier), None)
+}
+
+/// [`input_page`] of the Chunk columns `slots` only: field `i` of `schema`
+/// (and of `native`) is column `slots[i]` (the window route's sent
+/// columns, `WindowBinding::sent`).
+pub(super) fn input_page_of(
+    chunk: &Chunk,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    slots: &[usize],
+    memory: &HostMemory,
+) -> Result<Arc<RecordBatch>, ArrowError> {
+    match stamped_input_page(chunk, schema, native, memory, None, Some(slots))? {
+        CarriedPage::Fits(page) => Ok(page),
+        CarriedPage::Widened => Err(ArrowError::SchemaError(
+            "native input page widened without a carrier".into(),
+        )),
+    }
+}
+
+fn input_selection_page(
+    chunk: &Chunk,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    memory: &HostMemory,
+) -> Result<Arc<RecordBatch>, ArrowError> {
+    match stamped_input_page(chunk, schema, native, memory, None, None)? {
+        CarriedPage::Fits(page) => Ok(page),
+        // Without a carrier every NULL relaxes its field.
+        CarriedPage::Widened => Err(ArrowError::SchemaError(
+            "native input page widened without a carrier".into(),
+        )),
+    }
+}
+
+fn stamped_input_page(
+    chunk: &Chunk,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    memory: &HostMemory,
+    carrier: Option<&SchemaRef>,
+    // The Chunk column of each field (`input_page_of`); None: field `i`
+    // is column `i`.
+    slots: Option<&[usize]>,
+) -> Result<CarriedPage, ArrowError> {
+    let rows = chunk.num_rows();
+    let at = |index: usize| slots.map_or(index, |slots| slots[index]);
+    let columns = slots.map_or(chunk.num_cols(), <[usize]>::len);
+    if columns != schema.fields().len()
+        || native.len() != columns
+        || slots.is_some_and(|slots| slots.iter().any(|&slot| slot >= chunk.num_cols()))
+    {
+        return Err(ArrowError::SchemaError(
+            "native input schema mismatch".into(),
+        ));
+    }
+    let source_has_null = |slot| {
+        let column = chunk.column(slot);
+        column.null_count() != 0
+            && chunk
+                .sel()
+                .is_none_or(|sel| sel.iter().any(|&i| column.is_null(i)))
+    };
+    // Storage can hold a NULL under a NOT NULL declaration. Relax only those
+    // fields of this page instead of failing the conversion. TiForth binds
+    // the page's physical validity, and the host applies the declaration to
+    // the rows it receives (docs/requirements.md#declared-not-null-at-host-receipt).
+    // With a bound carrier the page is refused before conversion when a
+    // field the carrier keeps NOT NULL stores a NULL; otherwise it takes the
+    // carrier and no relaxed `Schema` is built.
+    if let Some(carrier) = carrier {
+        if (0..schema.fields().len())
+            .any(|index| !carrier.field(index).is_nullable() && source_has_null(at(index)))
+        {
+            return Ok(CarriedPage::Widened);
+        }
+    }
+    let mut relaxed = false;
+    let mut columns = Vec::with_capacity(native.len());
+    for (index, (field, ty)) in schema.fields().iter().zip(native).enumerate() {
+        let slot = at(index);
+        let relax = !field.is_nullable() && source_has_null(slot);
+        relaxed |= relax;
+        let valid = validity(chunk, slot, field.is_nullable() || relax, memory)?;
+        macro_rules! primitive {
+            ($t:ty,$array:ty) => {{
+                let mut values = admitted::<$t>(rows, memory, 0x4904)?;
+                // All admitted numeric Chunk columns use native-endian fixed cells.
+                // Borrow the backing storage once, including for a frozen reader page.
+                let column = chunk.column(slot);
+                // A page without a selection copies the cells at once, then
+                // zeroes each NULL's, as the row loop leaves it.
+                let copied = chunk.sel().is_none()
+                    && column.is_fixed()
+                    && column.type_size() == size_of::<$t>() as i64
+                    && column.with_buffers(|data, nulls, _| {
+                        let target = values.as_mut_bytes();
+                        let Some(source) = data.get(..target.len()) else {
+                            return false;
+                        };
+                        target.copy_from_slice(source);
+                        for row in chunk_null_rows(nulls, rows) {
+                            target[row * size_of::<$t>()..(row + 1) * size_of::<$t>()].fill(0);
+                        }
+                        true
+                    });
+                if !copied {
+                    let cells = column.raw_cells();
+                    for (i, dst) in values
+                        .as_mut_bytes()
+                        .chunks_exact_mut(size_of::<$t>())
+                        .enumerate()
+                    {
+                        let physical = chunk.sel().map_or(i, |sel| sel[i]);
+                        if !cells.is_null(physical) {
+                            let cell = cells.get(physical);
+                            if cell.len() != dst.len() {
+                                return Err(ArrowError::SchemaError(
+                                    "unexpected fixed Chunk cell width".into(),
+                                ));
+                            }
+                            dst.copy_from_slice(cell);
+                        }
+                    }
+                }
+                Arc::new(<$array>::new(values.freeze(), valid))
+            }};
+        }
+        // A declared integer narrower than BIGINT is stored at its declared
+        // width (#bootstrap:#130); the Chunk keeps every integer in an 8-byte
+        // cell, so this handoff narrows each value under its own site.
+        macro_rules! narrowed {
+            ($t:ty,$array:ty) => {{
+                let mut values = admitted::<$t>(rows, memory, NARROWED_INTEGERS)?;
+                let column = chunk.column(slot);
+                let narrow = |cell: [u8; 8]| {
+                    <$t>::try_from(i64::from_ne_bytes(cell)).map_err(|_| {
+                        ArrowError::SchemaError("integer cell exceeds its declared width".into())
+                    })
+                };
+                let width =
+                    || ArrowError::SchemaError("unexpected integer Chunk cell width".into());
+                if chunk.sel().is_none() && column.is_fixed() && column.type_size() == 8 {
+                    // A page without a selection reads its 8-byte cells in
+                    // one pass over the backing bytes, skipping each NULL.
+                    column.with_buffers(|data, nulls, _| {
+                        let cells = data.get(..rows * 8).ok_or_else(width)?;
+                        for (row, (dst, cell)) in values
+                            .as_mut_bytes()
+                            .chunks_exact_mut(size_of::<$t>())
+                            .zip(cells.chunks_exact(8))
+                            .enumerate()
+                        {
+                            if nulls[row / 8] & (1 << (row % 8)) != 0 {
+                                let cell = cell.try_into().expect("an 8-byte cell");
+                                dst.copy_from_slice(&narrow(cell)?.to_ne_bytes());
+                            }
+                        }
+                        Ok::<_, ArrowError>(())
+                    })?;
+                } else {
+                    let cells = column.raw_cells();
+                    for (i, dst) in values
+                        .as_mut_bytes()
+                        .chunks_exact_mut(size_of::<$t>())
+                        .enumerate()
+                    {
+                        let physical = chunk.sel().map_or(i, |sel| sel[i]);
+                        if !cells.is_null(physical) {
+                            let cell: [u8; 8] =
+                                cells.get(physical).try_into().map_err(|_| width())?;
+                            dst.copy_from_slice(&narrow(cell)?.to_ne_bytes());
+                        }
+                    }
+                }
+                Arc::new(<$array>::new(values.freeze(), valid))
+            }};
+        }
+        let column: ArrayRef = match field.data_type() {
+            DataType::Int8 => narrowed!(i8, Int8Array),
+            DataType::Int16 => narrowed!(i16, Int16Array),
+            DataType::Int32 => narrowed!(i32, Int32Array),
+            DataType::UInt8 => narrowed!(u8, UInt8Array),
+            DataType::UInt16 => narrowed!(u16, UInt16Array),
+            DataType::UInt32 => narrowed!(u32, UInt32Array),
+            // Only a bound aggregate subtotal requests an Int64 Arrow
+            // carrier for a native unsigned LongLong declaration.
+            DataType::Int64 if ty.code() == FieldTypeCode::LongLong && ty.is_unsigned() => {
+                let mut values = admitted::<i64>(rows, memory, 0x4904)?;
+                for (row, dst) in values.as_mut_bytes().chunks_exact_mut(8).enumerate() {
+                    let row = chunk.get_row(row);
+                    if !row.is_null(slot) {
+                        let count = checked_average_subtotal_count(row.get_uint64(slot))?;
+                        dst.copy_from_slice(&count.to_ne_bytes());
+                    }
+                }
+                Arc::new(Int64Array::new(values.freeze(), valid))
+            }
+            DataType::Int64 => primitive!(i64, Int64Array),
+            DataType::UInt64 => primitive!(u64, UInt64Array),
+            DataType::Float32 => primitive!(f32, Float32Array),
+            DataType::Float64 => primitive!(f64, Float64Array),
+            DataType::Duration(TimeUnit::Nanosecond) => primitive!(i64, DurationNanosecondArray),
+            data_type @ (DataType::Decimal128(_, _) | DataType::Decimal256(_, _)) => {
+                tiforth_window_values::read_decimal(chunk, slot, data_type, valid, memory)?
+            }
+            DataType::Binary => byte_column(
+                chunk,
+                slot,
+                matches!(ty.code(), FieldTypeCode::Enum | FieldTypeCode::Set),
+                valid,
+                memory,
+            )?,
+            DataType::List(item) => vector_column(chunk, slot, item, valid, memory)?,
+            DataType::Struct(fields) => {
+                tiforth_window_values::read_civil(chunk, slot, ty, fields, valid, memory)?
+            }
+            other => {
+                return Err(ArrowError::SchemaError(format!(
+                    "unsupported native input {other}"
+                )));
+            }
+        };
+        if matches!(ty.code(), FieldTypeCode::Enum | FieldTypeCode::Set) {
+            sql_proof_trace!(
+                "TiForth experimental SQL Projection Arrow input slot={} native={:?} array={:?} packed={:?} rows={} nulls={}",
+                slot,
+                ty.code(),
+                column.data_type(),
+                tiforth_types::TiDbEnumSet::is_arrow_field(field),
+                column.len(),
+                column.null_count(),
+            );
+        }
+        columns.push(column);
+    }
+    let stamp = match carrier {
+        Some(carrier) => carrier.clone(),
+        None if relaxed => Arc::new(ArrowSchema::new(
+            schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    if !field.is_nullable() && source_has_null(at(i)) {
+                        Arc::new(field.as_ref().clone().with_nullable(true))
+                    } else {
+                        field.clone()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )),
+        _ => schema.clone(),
+    };
+    RecordBatch::try_new_with_options(
+        stamp,
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
+    )
+    .map(|page| CarriedPage::Fits(Arc::new(page)))
+}
+
+fn append_ints(req: &mut Chunk, slot: usize, values: impl IntoIterator<Item = Option<i64>>) {
+    for value in values {
+        match value {
+            Some(v) => req.append_int64(slot, v),
+            None => req.append_null(slot),
+        }
+    }
+}
+
+/// Whether a statement's declared output schema has been checked against its
+/// native field types. Both are fixed for the statement, so its first page
+/// checks them and later pages do not.
+#[derive(Default)]
+pub(super) struct OutputCheck(std::sync::atomic::AtomicBool);
+
+pub(super) fn write_page(
+    page: &RecordBatch,
+    rows: std::ops::Range<usize>,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    req: &mut Chunk,
+    checked: &OutputCheck,
+) -> Result<(), ExecError> {
+    write_selection_page(page, rows, schema, native, req, checked, None)
+}
+
+/// [`write_page`] into the Chunk columns `slots`: page column `i` (field `i`
+/// of `schema`) is `req` column `slots[i]`, of native type
+/// `native[slots[i]]`; the other columns of `req` are not written (the
+/// window route's passthrough columns, `tiforth_sql_push::Passthrough`).
+pub(super) fn write_page_into(
+    page: &RecordBatch,
+    rows: std::ops::Range<usize>,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    req: &mut Chunk,
+    checked: &OutputCheck,
+    slots: &[usize],
+) -> Result<(), ExecError> {
+    write_selection_page(page, rows, schema, native, req, checked, Some(slots))
+}
+
+struct RetainedSqlPage {
+    // Drop the owned page before refunding its object capacity.
+    batch: Arc<RecordBatch>,
+    // None for a delivery whose route does not charge its Arrow objects.
+    metadata: Option<tidb_tiforth_statement::RetainedBytes>,
+}
+
+type RetainedBytes = tidb_tiforth_statement::RetainedBytes;
+
+const PROJECTION_INPUT_OBJECTS: SiteId = SiteId::host(0x4910);
+const PROJECTION_OUTPUT_OBJECTS: SiteId = SiteId::host(0x4911);
+const DELIVERY_OBJECTS: SiteId = SiteId::host(0x4912);
+
+#[derive(Default)]
+struct ProjectionOutputMemory {
+    // BP passes the Arrow batch between stages. A weak reference lets the
+    // terminal pick up its charge without keeping a discarded page alive.
+    pending: Mutex<HashMap<usize, (Weak<RecordBatch>, RetainedBytes)>>,
+    // A Projection run's charge (`ProjectionCharge`): the retained bytes of
+    // its pages count toward it.
+    floor: Option<Arc<ChargeFloor>>,
+}
+
+impl ProjectionOutputMemory {
+    fn with_floor(floor: Option<Arc<ChargeFloor>>) -> Self {
+        Self {
+            pending: Mutex::default(),
+            floor,
+        }
+    }
+
+    fn retain(
+        &self,
+        statement: &crate::StatementMemory,
+        bytes: usize,
+        site: SiteId,
+    ) -> Result<RetainedBytes, MemoryError> {
+        tidb_tiforth_statement::retain_bytes_on(statement, bytes, site, self.floor.as_ref())
+    }
+
+    fn prune(&self) {
+        self.pending
+            .lock()
+            .unwrap()
+            .retain(|_, (batch, _)| batch.strong_count() != 0);
+    }
+
+    fn remember(&self, batch: &Arc<RecordBatch>, metadata: RetainedBytes) {
+        let key = Arc::as_ptr(batch) as usize;
+        let previous = self
+            .pending
+            .lock()
+            .unwrap()
+            .insert(key, (Arc::downgrade(batch), metadata));
+        assert!(previous.is_none());
+    }
+
+    fn take(&self, batch: &Arc<RecordBatch>) -> Option<RetainedBytes> {
+        self.prune();
+        self.pending
+            .lock()
+            .unwrap()
+            .remove(&(Arc::as_ptr(batch) as usize))
+            .map(|(_, metadata)| metadata)
+    }
+}
+
+fn metadata_bytes(batch: &RecordBatch) -> (usize, HashMap<*const (), usize>) {
+    // HostMemory already charges the backing buffers. Repeated columns may
+    // reference the same Array object.
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|array| {
+            (
+                Arc::as_ptr(array) as *const (),
+                std::mem::size_of_val(array.as_ref()),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let bytes = std::mem::size_of_val(batch)
+        + std::mem::size_of_val(batch.columns())
+        + columns.values().sum::<usize>();
+    (bytes, columns)
+}
+
+impl RetainedSqlPage {
+    fn new(
+        batch: Arc<RecordBatch>,
+        statement: &crate::StatementMemory,
+        allocated: &ProjectionOutputMemory,
+    ) -> Result<Self, ExecError> {
+        let metadata = match allocated.take(&batch) {
+            Some(metadata) => metadata,
+            None => allocated
+                .retain(statement, metadata_bytes(&batch).0, DELIVERY_OBJECTS)
+                .map_err(|error| diagnostic(statement, error))?,
+        };
+        Ok(Self {
+            batch,
+            metadata: Some(metadata),
+        })
+    }
+
+    fn uncharged(batch: Arc<RecordBatch>) -> Self {
+        Self {
+            batch,
+            metadata: None,
+        }
+    }
+}
+
+struct SqlProjectionPipe {
+    push: bool,
+    projection: Projection<ArrowTypes>,
+    statement: crate::StatementMemory,
+    outputs: Arc<ProjectionOutputMemory>,
+    // Per BP task: the input its Projection returned Blocked on.
+    pending_input: Vec<Mutex<Option<RetainedSqlPage>>>,
+    session_id: Option<u64>,
+}
+
+// The push receipt distinguishes Projection's exit from the host's later
+// write_page check. Retain the original text only for a push program error.
+fn projection_diagnostic(push: bool, error: ArrowError) -> ArrowError {
+    let (true, ArrowError::ExternalError(cause)) = (push, &error) else {
+        return error;
+    };
+    match cause.downcast_ref::<ProgramError>() {
+        Some(ProgramError::MissingInput) => {
+            ArrowError::ComputeError("projection needs input".into())
+        }
+        Some(program) => ArrowError::ComputeError(format!("expression projection: {program:?}")),
+        None => error,
+    }
+}
+
+impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
+    fn name(&self) -> &str {
+        self.projection.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<ArrowTypes>,
+        thread: ThreadId,
+        input: Option<Arc<RecordBatch>>,
+    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        self.outputs.prune();
+        let pending_input = self
+            .pending_input
+            .get(thread)
+            .ok_or_else(|| ArrowError::ComputeError(format!("no projection task {thread}")))?;
+        let retain = |bytes, site| {
+            self.outputs
+                .retain(&self.statement, bytes, site)
+                .map_err(|error| ArrowError::MemoryError(error.to_string()))
+        };
+        let (mut input, first_call, (input_bytes, input_columns)) = match input {
+            Some(batch) => {
+                if pending_input.lock().unwrap().is_some() {
+                    return Err(projection_diagnostic(
+                        self.push,
+                        ProgramError::PendingBatch.into(),
+                    ));
+                }
+                let objects = metadata_bytes(&batch);
+                let metadata = retain(objects.0, PROJECTION_INPUT_OBJECTS)?;
+                (
+                    RetainedSqlPage {
+                        batch,
+                        metadata: Some(metadata),
+                    },
+                    true,
+                    objects,
+                )
+            }
+            None => {
+                let input = pending_input.lock().unwrap().take().ok_or_else(|| {
+                    projection_diagnostic(self.push, ProgramError::MissingInput.into())
+                })?;
+                let objects = metadata_bytes(&input.batch);
+                (input, false, objects)
+            }
+        };
+        let progress = self
+            .projection
+            .pipe(ctx, thread, first_call.then(|| input.batch.clone()))
+            .map_err(|error| projection_diagnostic(self.push, error))?;
+        let output = match progress {
+            OpOutput::PipeEven(output) => output,
+            OpOutput::Blocked(resumer) => {
+                sql_proof_trace!(
+                    "TiForth SQL Projection external blocked first_call={} input_rows={} session={:?}",
+                    first_call,
+                    input.batch.num_rows(),
+                    self.session_id,
+                );
+                let previous = pending_input.lock().unwrap().replace(input);
+                debug_assert!(previous.is_none());
+                return Ok(OpOutput::Blocked(resumer));
+            }
+            _ => unreachable!("projection emits one batch for each input"),
+        };
+        let (output_bytes, output_columns) = metadata_bytes(&output);
+        let transferred = output_columns
+            .iter()
+            .filter(|(column, _)| input_columns.contains_key(column))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        sql_proof_trace!(
+            "TiForth SQL Projection live objects input_bytes={input_bytes} output_bytes={output_bytes} shared_bytes={transferred} statement_before={}",
+            self.statement.bytes_consumed(),
+        );
+        let mut metadata = retain(output_bytes - transferred, PROJECTION_OUTPUT_OBJECTS)?;
+        input
+            .metadata
+            .as_mut()
+            .expect("a projection input charges its objects")
+            .transfer_to(&mut metadata, transferred);
+        self.outputs.remember(&output, metadata);
+        Ok(OpOutput::PipeEven(output))
+    }
+}
+
+/// A pipe of a run of several tasks (the pull or the push route) whose
+/// failure fails the run in the order of the inputs (`host_run::InputOrderedFailure`): the native
+/// ProjectionExec takes its workers' outputs in input order, so it returns
+/// the error of the earliest input that failed, whichever failed first. The
+/// error is the one its own task reported (`host_run::with_task_errors`):
+/// the tasks report at once.
+struct InputOrderedPipe {
+    inner: SharedPipeOp<ArrowTypes>,
+    failure: host_run::InputOrderedFailure,
+    statement: crate::StatementMemory,
+    // The route's slot for a reported error no task kept (the push route,
+    // whose calls report no condition, has none).
+    sql_error: Option<Arc<Mutex<Option<tidb_terror::MysqlError>>>>,
+    // What the route makes of a pipe's own error.
+    error: fn(&crate::StatementMemory, ArrowError) -> ExecError,
+    // Per BP task: its failure, waiting for its input's turn.
+    failing: Vec<Mutex<Option<SpillFuture<()>>>>,
+}
+
+impl InputOrderedPipe {
+    /// `pipes`, each failing its run of `tasks` tasks in input order.
+    ///
+    /// A pipe's drain and implicit source are forwarded. Their outputs come
+    /// from a task holding no input number, and the ordered release places
+    /// them in its unsequenced tail, after every ordered input ended
+    /// (#refine:#49 B2 PR4, `OrderState`). BP calls `drain` on a lane only
+    /// once its source returned its end (`PipelineExec`), and a task asks
+    /// for that end only after its sink accepted every output of its last
+    /// input, which finishes that input's number (`Outlet::order_next`): the
+    /// draining task holds no number. A drain's failure, like its outputs,
+    /// waits for the inputs' end (`Outlet::fail_in_order`). An implicit
+    /// source is a later stage's: every input has ended by then. It is the
+    /// inner pipe's own and fails as it does.
+    fn wrap(
+        pipes: Vec<SharedPipeOp<ArrowTypes>>,
+        tasks: usize,
+        failure: &host_run::InputOrderedFailure,
+        statement: &crate::StatementMemory,
+        sql_error: Option<&Arc<Mutex<Option<tidb_terror::MysqlError>>>>,
+        error: fn(&crate::StatementMemory, ArrowError) -> ExecError,
+    ) -> Result<Vec<SharedPipeOp<ArrowTypes>>, ExecError> {
+        Ok(pipes
+            .into_iter()
+            .map(|inner| -> SharedPipeOp<ArrowTypes> {
+                Arc::new(Self {
+                    inner,
+                    failure: failure.clone(),
+                    statement: statement.clone(),
+                    sql_error: sql_error.cloned(),
+                    error,
+                    failing: (0..tasks).map(|_| Mutex::default()).collect(),
+                })
+            })
+            .collect())
+    }
+}
+
+impl PipeOperator<ArrowTypes> for InputOrderedPipe {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<ArrowTypes>,
+        thread: ThreadId,
+        input: Option<Arc<RecordBatch>>,
+    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        self.ordered(ctx, thread, |ctx| self.inner.pipe(ctx, thread, input))
+    }
+
+    fn has_drain(&self) -> bool {
+        self.inner.has_drain()
+    }
+
+    /// The task holds no input number here: its outputs and its failure go
+    /// after every ordered input (`InputOrderedPipe::wrap`).
+    fn drain(
+        &self,
+        ctx: &TaskContext<ArrowTypes>,
+        thread: ThreadId,
+    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        self.ordered(ctx, thread, |ctx| self.inner.drain(ctx, thread))
+    }
+
+    fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<ArrowTypes>> {
+        self.inner.implicit_source()
+    }
+}
+
+impl InputOrderedPipe {
+    /// Runs one call of the inner pipe on task `thread`; a failure fails
+    /// the run in input order, and the task waits until it does.
+    fn ordered(
+        &self,
+        ctx: &TaskContext<ArrowTypes>,
+        thread: ThreadId,
+        call: impl FnOnce(&TaskContext<ArrowTypes>) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError>,
+    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        let mut failing = self
+            .failing
+            .get(thread)
+            .ok_or_else(|| ArrowError::ComputeError(format!("no task {thread}")))?
+            .lock()
+            .unwrap();
+        if failing.is_none() {
+            let (piped, reported) = host_run::with_task_errors(|| call(ctx));
+            let error = match piped {
+                Ok(output) => {
+                    if let (Some(error), Some(slot)) = (reported, &self.sql_error) {
+                        *slot.lock().unwrap() = Some(error);
+                    }
+                    return Ok(output);
+                }
+                Err(error) => error,
+            };
+            let error = reported
+                .or_else(|| {
+                    self.sql_error
+                        .as_ref()
+                        .and_then(|slot| slot.lock().unwrap().take())
+                })
+                .map(ExecError::Mysql)
+                .unwrap_or_else(|| (self.error)(&self.statement, error));
+            *failing = Some(self.failure.fail(thread, error));
+        }
+        let future = failing.as_mut().expect("a failed task");
+        match poll_spill(ctx, future)? {
+            SpillPoll::Blocked(resume) => Ok(OpOutput::Blocked(resume)),
+            SpillPoll::Ready(failed) => {
+                *failing = None;
+                Err(failed
+                    .err()
+                    .unwrap_or_else(|| ArrowError::ComputeError("TiDB SQL input failed".into())))
+            }
+        }
+    }
+}
+
+fn write_selection_page(
+    page: &RecordBatch,
+    rows: std::ops::Range<usize>,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    req: &mut Chunk,
+    checked: &OutputCheck,
+    slots: Option<&[usize]>,
+) -> Result<(), ExecError> {
+    let at = |index: usize| slots.map_or(index, |slots| slots[index]);
+    // The rows this host receives must honour every declared NOT NULL field.
+    // A NULL outside `rows`, such as one a Selection filtered out, is allowed
+    // (docs/requirements.md#declared-not-null-at-host-receipt).
+    let page = tiforth_types::slice_as_declared(schema, page, rows)
+        .map_err(|code| ExecError::internal(format!("TiForth SQL fragment output: {code:?}")))?;
+    let page = &page;
+    let rows = 0..page.num_rows();
+    if page.num_columns() != slots.map_or(req.num_cols(), <[usize]>::len)
+        || slots.is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|&slot| slot >= req.num_cols() || slot >= native.len())
+        })
+    {
+        return Err(ExecError::internal(
+            "TiForth SQL fragment output schema mismatch",
+        ));
+    }
+    if !checked.0.load(std::sync::atomic::Ordering::Relaxed) {
+        // Chunk stores BinaryJSON as the same type-code byte and payload, so
+        // a binary field is JSON exactly when its native type is. The page
+        // carries the declared fields (`slice_as_declared`).
+        for (index, field) in schema.fields().iter().enumerate() {
+            if *field.data_type() == DataType::Binary
+                && (native[at(index)].code() == FieldTypeCode::Json)
+                    != tiforth_sql_push::window::is_json_field(field)
+            {
+                return Err(ExecError::internal("TiForth SQL JSON encoding mismatch"));
+            }
+        }
+        checked.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    // A fixed-width column whose Arrow values are its Chunk cells (BIGINT,
+    // BIGINT UNSIGNED, FLOAT, DOUBLE, TIME's nanoseconds), and the byte
+    // columns, append each page's rows at once (`Chunk::append_fixed_cells`,
+    // `Chunk::append_var_cells`), leaving the Chunk as the row appends do; a
+    // declared-width integer or BOOLEAN widens into the cells it writes.
+    for (index, column) in page.columns().iter().enumerate() {
+        let slot = at(index);
+        if let Some(ints) = column.as_any().downcast_ref::<Int64Array>() {
+            if !append_cells(req, slot, ints, &rows) {
+                append_ints(req, slot, ints.iter().skip(rows.start).take(rows.len()));
+            }
+        } else if let Some(storage) =
+            tiforth_types::IntegerStorage::from_data_type(column.data_type())
+                .filter(|storage| !storage.is_wide())
+        {
+            // A declared-width integer (#bootstrap:#130) widens into its
+            // 8-byte Chunk cell; the word keeps an unsigned value's bits.
+            tiforth_types::with_integer_storage!(storage, T => {
+                let values = tiforth_types::integer_array::<T>(column.as_ref())
+                    .map_err(|_| ExecError::internal("invalid TiForth SQL integer output"))?;
+                if fixed_width(req, slot, 8) {
+                    let natives = &values.values()[rows.clone()];
+                    req.append_fixed_cells(slot, rows.len(), batch_validity(values, rows.start), |cells| {
+                        for (cell, value) in cells.chunks_exact_mut(8).zip(natives) {
+                            cell.copy_from_slice(&T::word(*value).to_ne_bytes());
+                        }
+                    });
+                } else {
+                    append_ints(
+                        req,
+                        slot,
+                        values.iter().skip(rows.start).take(rows.len()).map(|v| v.map(T::word)),
+                    );
+                }
+            })
+        } else if let Some(bools) = column.as_any().downcast_ref::<BooleanArray>() {
+            if fixed_width(req, slot, 8) {
+                req.append_fixed_cells(
+                    slot,
+                    rows.len(),
+                    batch_validity(bools, rows.start),
+                    |cells| {
+                        for (row, cell) in rows.clone().zip(cells.chunks_exact_mut(8)) {
+                            cell.copy_from_slice(&i64::from(bools.value(row)).to_ne_bytes());
+                        }
+                    },
+                );
+            } else {
+                append_ints(
+                    req,
+                    slot,
+                    bools
+                        .iter()
+                        .skip(rows.start)
+                        .take(rows.len())
+                        .map(|v| v.map(i64::from)),
+                );
+            }
+        } else if let Some(values) = column.as_any().downcast_ref::<BinaryArray>() {
+            // Preserve the SQL NULL bitmap and copy valid codec bytes as cells.
+            let code = native[slot].code();
+            let reordered = cfg!(target_endian = "big")
+                && matches!(code, FieldTypeCode::Enum | FieldTypeCode::Set);
+            if !reordered && !req.column(slot).is_fixed() {
+                // A NULL is an empty cell whatever its Arrow slot holds.
+                let offsets = &values.value_offsets()[rows.start..rows.end + 1];
+                req.append_var_cells(
+                    slot,
+                    values.value_data(),
+                    offsets,
+                    batch_validity(values, rows.start),
+                );
+                continue;
+            }
+            for v in values.iter().skip(rows.start).take(rows.len()) {
+                match v {
+                    Some(v) if reordered => {
+                        let (number, label) = tiforth_types::TiDbEnumSet::value_and_label(v)
+                            .map_err(|e| ExecError::internal(e.to_string()))?;
+                        if code == FieldTypeCode::Enum {
+                            req.append_enum(slot, &tidb_datatype::MysqlEnum::new(label, number));
+                        } else {
+                            req.append_set(slot, &tidb_datatype::MysqlSet::new(label, number));
+                        }
+                    }
+                    Some(v) => req.append_bytes(slot, v),
+                    None => req.append_null(slot),
+                }
+            }
+        } else if let Some(values) = column.as_any().downcast_ref::<UInt64Array>() {
+            if append_cells(req, slot, values, &rows) {
+                continue;
+            }
+            for v in values.iter().skip(rows.start).take(rows.len()) {
+                match v {
+                    Some(v) => req.append_uint64(slot, v),
+                    None => req.append_null(slot),
+                }
+            }
+        } else if let Some(values) = column.as_any().downcast_ref::<Float32Array>() {
+            if append_cells(req, slot, values, &rows) {
+                continue;
+            }
+            for value in values.iter().skip(rows.start).take(rows.len()) {
+                match value {
+                    Some(value) => req.append_float32(slot, value),
+                    None => req.append_null(slot),
+                }
+            }
+        } else if let Some(values) = column.as_any().downcast_ref::<Float64Array>() {
+            if append_cells(req, slot, values, &rows) {
+                continue;
+            }
+            for v in values.iter().skip(rows.start).take(rows.len()) {
+                match v {
+                    Some(v) => req.append_float64(slot, v),
+                    None => req.append_null(slot),
+                }
+            }
+        } else if let Some(values) = column.as_any().downcast_ref::<DurationNanosecondArray>() {
+            // A TIME cell is its nanosecond count (`append_duration`).
+            if append_cells(req, slot, values, &rows) {
+                continue;
+            }
+            for value in values.iter().skip(rows.start).take(rows.len()) {
+                match value {
+                    Some(value) => req.append_duration(
+                        slot,
+                        tidb_datatype::MySqlDuration::from_raw_parts(value, native[slot].decimal()),
+                    ),
+                    None => req.append_null(slot),
+                }
+            }
+        } else if matches!(
+            column.data_type(),
+            DataType::Decimal128(_, _) | DataType::Decimal256(_, _)
+        ) || (matches!(column.data_type(), DataType::FixedSizeBinary(_))
+            && native[slot].code() == FieldTypeCode::NewDecimal)
+        {
+            tiforth_window_values::write_decimal(
+                schema.field(index),
+                column.as_ref(),
+                rows.clone(),
+                slot,
+                req,
+            )?;
+        } else if let Some(values) = column.as_any().downcast_ref::<ListArray>() {
+            if native[slot].code() != FieldTypeCode::VectorFloat32 || native[slot].is_array() {
+                return Err(ExecError::internal(
+                    "invalid TiForth SQL VectorFloat32 field",
+                ));
+            }
+            let mut encoded = Vec::new();
+            for row in rows.clone() {
+                match tiforth_types::vector_float32_at(values, row)
+                    .map_err(|e| ExecError::internal(e.to_string()))?
+                {
+                    Some(values) => {
+                        encoded.clear();
+                        tiforth_types::append_tidb_vector_float32::<std::convert::Infallible>(
+                            values,
+                            |bytes| {
+                                encoded.extend_from_slice(bytes);
+                                Ok(())
+                            },
+                        )
+                        .expect("append to native vector cell");
+                        req.append_bytes(slot, &encoded);
+                    }
+                    None => req.append_null(slot),
+                }
+            }
+        } else if let Some(values) = column.as_any().downcast_ref::<StructArray>() {
+            let kind = tiforth_window_values::civil_kind(&native[slot])
+                .ok_or_else(|| ExecError::internal("invalid TiForth SQL civil field"))?;
+            let packed = values
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .ok_or_else(|| ExecError::internal("invalid packed DATETIME"))?;
+            // DATE, DATETIME and TIMESTAMP cells from the packed values in
+            // one batch (`write_civil`).
+            tiforth_window_values::write_civil(
+                values,
+                packed,
+                rows.clone(),
+                kind,
+                native[slot].decimal().max(0),
+                slot,
+                req,
+            )?;
+        } else {
+            return Err(ExecError::internal(
+                "invalid TiForth SQL fragment output type",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a fused Selection hands up its survivors in row order, one per
+/// handoff: its predicate or the Projection's outputs may report a
+/// condition.
+fn fused_row_ordered(predicate: &[BoundExpression], outputs: &[(String, BoundExpression)]) -> bool {
+    predicate.iter().any(BoundExpression::may_report) || outputs.iter().any(|(_, e)| e.may_report())
+}
+
+struct NativeBatchSelection {
+    pipe: selection_pipe::SelectionPipe,
+    at_input_end: Arc<AtomicBool>,
+    // A fused Projection above it: the single task's extra read stops here.
+    hold: Option<Arc<PrimeHold>>,
+}
+
+/// The extra read a full parent makes at the end of a child chunk, for a
+/// fused FilterProjection with one task (#17). The native SelectionExec
+/// reads its child's next chunk and evaluates its filter there; the
+/// ProjectionExec above it evaluates the survivors in its next Next. While
+/// the writer primes that read, the Selection holds its output and parks,
+/// so the run stops before the Projection; the next Next resumes it first.
+#[derive(Default)]
+struct PrimeHold(Mutex<HoldState>);
+
+#[derive(Default)]
+struct HoldState {
+    priming: bool,
+    held: Option<OpOutput<Batch>>,
+    resumer: Option<SharedResumer>,
+}
+
+impl PrimeHold {
+    fn priming(&self, priming: bool) {
+        self.0.lock().unwrap().priming = priming;
+    }
+
+    /// The Selection holds the primed read's output.
+    fn parked(&self) -> bool {
+        self.0.lock().unwrap().resumer.is_some()
+    }
+
+    /// Resume a parked Selection: BP re-enters it and its output goes on.
+    fn release(&self) {
+        let resumer = self.0.lock().unwrap().resumer.take();
+        if let Some(resumer) = resumer {
+            resumer.resume();
+        }
+    }
+
+    /// The run is closing: drop the held page and resume nothing.
+    fn clear(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.held = None;
+        state.resumer = None;
+    }
+}
+
+impl PipeOperator<ArrowTypes> for NativeBatchSelection {
+    fn name(&self) -> &str {
+        self.pipe.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<ArrowTypes>,
+        task: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        if let Some(held) = self
+            .hold
+            .as_ref()
+            .and_then(|hold| hold.0.lock().unwrap().held.take())
+        {
+            // Resumed by the next Next: BP re-enters a parked pipe with no input.
+            debug_assert!(input.is_none());
+            return Ok(held);
+        }
+        let output = self.pipe.pipe(ctx, task, input)?;
+        // A run ending before a rejected row still leaves a physical row
+        // for SelectionExec's full-parent check.
+        self.at_input_end
+            .store(matches!(output, OpOutput::PipeEven(_)), Ordering::Relaxed);
+        if let Some(hold) = &self.hold {
+            let mut state = hold.0.lock().unwrap();
+            if state.priming
+                && matches!(
+                    output,
+                    OpOutput::PipeEven(_) | OpOutput::SourcePipeHasMore(_)
+                )
+            {
+                let resumer = ctx.make_resumer()?;
+                state.held = Some(output);
+                state.resumer = Some(resumer.clone());
+                return Ok(OpOutput::Blocked(resumer));
+            }
+        }
+        Ok(output)
+    }
+}
+
+struct Run {
+    // Joined before the child's input is released.
+    run: Option<StatementRound>,
+    input: Arc<NativeInput<ArrowTypes>>,
+    reader: Arc<Mutex<FragmentRead>>,
+    projection_output: Arc<ProjectionOutputMemory>,
+    selection: Option<Arc<SelectionMeter>>,
+    width: usize,
+    pages: usize,
+    reported_eof: bool,
+    native_batch_end: Option<Arc<AtomicBool>>,
+    // A fused Projection's Selection, where that end's read stops.
+    prime_hold: Option<Arc<PrimeHold>>,
+    // The writer fills its chunk across pages (a batched native Selection).
+    fill: bool,
+    row_selection: bool,
+    // Several tasks: the writer's Next their work counts toward.
+    charge: Option<Arc<NextCharge>>,
+    // Several tasks: their reads are held until the first Next.
+    reads_held_until_next: bool,
+    // A Projection: its one charge (`NativeCharge`), and the floor its
+    // first Next sets (the native parallel path's chunks).
+    floor: Option<Arc<ChargeFloor>>,
+    first_next_floor: Option<i64>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        if let Some(hold) = &self.prime_hold {
+            hold.clear();
+        }
+        // No step of the run, and so no read, runs after the producer joins.
+        drop(self.run.take());
+        lock_read(&self.reader).input = None;
+        // The native Close releases its chunks: what stays charged is the
+        // pages still alive, until they are dropped.
+        if let Some(floor) = &self.floor {
+            floor.set_floor(0);
+        }
+    }
+}
+
+fn lock_read(reader: &Mutex<FragmentRead>) -> std::sync::MutexGuard<'_, FragmentRead> {
+    reader
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The fragment's native child as the run's read service calls it, on
+/// whichever thread runs the read step: in a strictly on-demand run of one
+/// task, usually the SQL session thread waiting for the page.
+struct FragmentRead {
+    reader: Option<Box<dyn Executor>>,
+    statement: crate::StatementMemory,
+    label: &'static str,
+    ids: Arc<str>,
+    // Set while a run is open.
+    input: Option<FragmentInput>,
+}
+
+struct FragmentInput {
+    // None until the first read for a Projection on the native parallel
+    // path, whose workers' chunks exist only from the first Next.
+    chunk: Option<Chunk>,
+    chunk_charge: ChunkCharge,
+    // On a fused recursive entry both operators follow the copy supplied
+    // by CTETable, which replaces the input on every nonempty read.
+    cte_projection_floor: Option<Arc<ChargeFloor>>,
+    schema: SchemaRef,
+    memory: HostMemory,
+    selection: Option<Arc<SelectionMeter>>,
+    standalone_selection: bool,
+    max_chunk_size: usize,
+    // Set by the writer for each Next: the child's row demand, and the RU
+    // input meter of the Next waiting for these rows.
+    read_limit: usize,
+    next_io: Option<Arc<ruv2::NextIoAcc>>,
+    // Several tasks: where the child's rows count instead of `next_io`.
+    charge: Option<Arc<NextCharge>>,
+    // The BP task the current read is for.
+    task: usize,
+    reads: usize,
+    input_eof: bool,
+}
+
+impl FragmentRead {
+    fn child(&self) -> &dyn Executor {
+        self.reader.as_deref().expect("a supplied fragment child")
+    }
+}
+
+impl NativeRead for FragmentRead {
+    fn read_for(&mut self, task: usize) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+        self.input.as_mut().expect("an open fragment input").task = task;
+        self.read()
+    }
+
+    fn read(&mut self) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+        let input = self.input.as_mut().expect("an open fragment input");
+        // Only the TCP proof installs this gate. Pause a later native
+        // input outside BP, without changing when the writer flushes.
+        if input.selection.is_some() && input.reads == 64 {
+            if let Some(gate) = std::env::var_os("TIFORTH_TEST_CLIENT_BATCH_GATE") {
+                std::fs::File::open(gate)
+                    .and_then(|file| file.lock_shared())
+                    .map_err(|e| ExecError::internal(format!("client batch gate: {e}")))?;
+                sql_proof_trace!(
+                    "TiForth SQL FilterProjection client_batch_gate {} before_read={}",
+                    self.ids,
+                    input.reads + 1
+                );
+            }
+        }
+        if input.chunk.is_none() {
+            let chunk = self.reader.as_deref().expect("an open child").new_chunk();
+            let usage = chunk.memory_usage();
+            input.chunk = Some(chunk);
+            input.chunk_charge.consume(usage);
+        }
+        let chunk = input.chunk.as_mut().expect("the fragment's child chunk");
+        if !input.standalone_selection {
+            chunk.set_required_rows(
+                isize::try_from(input.read_limit).unwrap_or(isize::MAX),
+                input.max_chunk_size,
+            );
+        }
+        let previous_bytes = chunk.memory_usage();
+        // Several tasks: the child's rows count toward the Next running when
+        // the read returns (`NextCharge`).
+        let charged = (input.selection.is_none() && input.charge.is_some())
+            .then(|| Arc::new(ruv2::NextIoAcc::default()));
+        let fetched = {
+            // The Selection's child input stays pending until its handoff;
+            // otherwise the child's rows count toward the waiting Next.
+            let _scope = match (&input.selection, &charged) {
+                (Some(meter), _) => meter.reader_scope(input.task),
+                (None, Some(read)) => ruv2::with_next_io_acc(Some(read.clone())),
+                (None, None) => ruv2::with_next_io_acc(input.next_io.clone()),
+            };
+            self.reader
+                .as_deref_mut()
+                .expect("an open child")
+                .next(chunk)
+        };
+        if let (Some(read), Some(charge)) = (&charged, &input.charge) {
+            charge.absorb(read);
+        }
+        let bytes = chunk.memory_usage();
+        input.chunk_charge.consume(bytes - previous_bytes);
+        fetched?;
+        if let Some(floor) = &input.cte_projection_floor {
+            if bytes != previous_bytes {
+                floor.charge_floor(&self.statement, bytes);
+            }
+        }
+        input.reads += 1;
+        if self.label != "FilterProjection" {
+            sql_proof_trace!(
+                "TiForth SQL {} input {} read={} rows={}",
+                self.label,
+                self.ids,
+                input.reads,
+                chunk.num_rows()
+            );
+        }
+        if chunk.num_rows() == 0 {
+            input.input_eof = true;
+            if input.selection.is_some() {
+                sql_proof_trace!(
+                    "TiForth SQL FilterProjection reader_eof {} reads={}",
+                    self.ids,
+                    input.reads
+                );
+            }
+            Ok(None)
+        } else {
+            input_selection_page(
+                chunk,
+                &input.schema,
+                self.reader
+                    .as_deref()
+                    .expect("an open child")
+                    .ret_field_types(),
+                &input.memory,
+            )
+            .map(Some)
+            .map_err(|e| diagnostic(&self.statement, e))
+        }
+    }
+}
+
+struct SqlFragment {
+    cte_delta: bool,
+    inner: Option<Box<inner::Worker<inner::Expressions>>>,
+    binding: Binding,
+    reader: Arc<Mutex<FragmentRead>>,
+    meta: ExecutorMeta,
+    statement: crate::StatementMemory,
+    label: &'static str,
+    ids: Arc<str>,
+    operator_id: i32,
+    sql_error: Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
+    run: Option<Run>,
+    output_check: OutputCheck,
+    // BP tasks (`Binding::pull_tasks`).
+    tasks: usize,
+    // The native ProjectionExec's workers, whose charge a Projection takes
+    // (`NativeCharge`).
+    native_workers: usize,
+    // A Projection lends its charge to the TiForth Selection below it, a
+    // Selection takes it (`SelectionCharge`).
+    link: Option<Arc<SelectionCharge>>,
+    // Tests: called on each input of the Selection and of the Projection.
+    #[cfg(test)]
+    hooks: tiforth_sql_push::TestHooks,
+}
+
+/// The statement snapshot every TiForth task of this statement evaluates
+/// under, from the statement context's values (`settings_from_session`).
+///
+/// TEMPORARY: the time zone is always UTC. Before the shared binding no
+/// statement zone reached a TiForth Projection or Selection, and every
+/// TiForth aggregate binds with `CivilTimeZone::UTC`; no call the planner
+/// binds reads it (CastTimeAsInt with fractional seconds stays native). The
+/// time-zone task after #refine:#69 passes `ctx.time_zone()` instead.
+///
+/// The statement clock is absent: the planner binds no call that reads it,
+/// and taking it here would fix Go's lazy statement clock early.
+fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, ExecError> {
+    use tidb_exprctx::{BlockEncryptionMode as Mode, Columns, ErrorLevel};
+    use tiforth_types::statement::SourceErrorLevel as Level;
+    let level = |l| match l {
+        ErrorLevel::Warn => Level::Warn,
+        ErrorLevel::Ignore => Level::Ignore,
+        ErrorLevel::Error => Level::Error,
+    };
+    let invalid = |e: &dyn std::fmt::Debug| {
+        ExecError::internal(format!("invalid TiForth statement settings: {e:?}"))
+    };
+    let settings = settings_from_session(&WireSessionSettings {
+        sql_mode: ctx.session_sql_mode().0 as u64,
+        type_flags: ctx.type_flags().bits(),
+        pushdown_flags: ctx.push_down_flags(),
+        // The pinned native expression Columns context exposes these three
+        // groups. Only Truncate is consulted by the attached conversion; the
+        // other four groups belong to native DML/table handling, not this
+        // evaluator, and keep errctx's strict zero-value default.
+        truncate_level: level(ctx.truncate_level()),
+        bad_null_level: level(ctx.bad_null_level()),
+        divided_by_zero_level: level(ctx.division_by_zero_level()),
+        time_zone: WireTimeZone::OffsetSeconds(0),
+        now: None,
+        div_precision_increment: u64::from(ctx.div_precision_increment()),
+        // A negative value is out of range: the conversion declines it.
+        default_week_format: u64::try_from(ctx.default_week_format()).unwrap_or(u64::MAX),
+        max_allowed_packet: ctx.max_allowed_packet(),
+        block_encryption_mode: match ctx.block_encryption_mode() {
+            Mode::Aes128Ecb => "aes-128-ecb",
+            Mode::Aes192Ecb => "aes-192-ecb",
+            Mode::Aes256Ecb => "aes-256-ecb",
+            Mode::Aes128Cbc => "aes-128-cbc",
+            Mode::Aes192Cbc => "aes-192-cbc",
+            Mode::Aes256Cbc => "aes-256-cbc",
+            Mode::Aes128Ofb => "aes-128-ofb",
+            Mode::Aes192Ofb => "aes-192-ofb",
+            Mode::Aes256Ofb => "aes-256-ofb",
+            Mode::Aes128Cfb => "aes-128-cfb",
+            Mode::Aes192Cfb => "aes-192-cfb",
+            Mode::Aes256Cfb => "aes-256-cfb",
+        },
+    })
+    .map_err(|e| invalid(&e))?;
+    StatementContext::try_from(settings)
+        .map(Arc::new)
+        .map_err(|e| invalid(&e))
+}
+
+fn integer_warning_operand(value: &[u8]) -> &[u8] {
+    const MAX_RUNES: usize = 128;
+    // Go fmt's string precision counts valid UTF-8 runes and counts each
+    // invalid byte as one rune. At most four bytes are needed per rune.
+    let length = value[..value.len().min(4 * MAX_RUNES)]
+        .utf8_chunks()
+        .flat_map(|chunk| {
+            chunk
+                .valid()
+                .chars()
+                .map(char::len_utf8)
+                .chain(chunk.invalid().iter().map(|_| 1))
+        })
+        .take(MAX_RUNES)
+        .sum::<usize>();
+    &value[..length]
+}
+
+struct OperandHex<'a>(&'a [u8]);
+
+impl std::fmt::Display for OperandHex<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+fn mysql_condition(report: ReportedCondition<'_>) -> Option<tidb_terror::MysqlError> {
+    use tidb_datatype::types_errors::{
+        ERR_CAST_AS_SIGNED_OVERFLOW, ERR_INVALID_JSON_TEXT, ERR_OVERFLOW, ERR_TRUNCATED,
+        ERR_TRUNCATED_WRONG_VAL,
+    };
+    use tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO;
+    if report.template.template_id == tiforth_functions::scalar::SCALAR_RENDERED_DIAGNOSTIC {
+        let [message] = report.byte_args else {
+            return None;
+        };
+        if report.template.signed_args != [0; 2] {
+            return None;
+        }
+        let message = tidb_hack::raw_bytes::bytes_to_str(message).into_owned();
+        let error = tidb_terror::MysqlError::from_parts(
+            report.template.mysql_code,
+            report.template.sqlstate,
+            message,
+        );
+        return Some(error.from_evaluation());
+    }
+    let error = if let Some(condition) = IntegerCondition::from_report(report) {
+        match condition {
+            IntegerCondition::Truncated(value) => {
+                if std::str::from_utf8(value).is_err() {
+                    sql_proof_trace!(
+                        "TiForth SQL condition 1292 operand_hex={}",
+                        OperandHex(value)
+                    );
+                }
+                // Apply the catalog's operand precision before the wire
+                // carrier can expand a valid escape-range rune. Keep the
+                // prototype's redaction and omit its already-applied precision.
+                let rendered = tidb_hack::raw_bytes::bytes_to_str(integer_warning_operand(value));
+                ERR_TRUNCATED_WRONG_VAL.fast_gen(
+                    "Truncated incorrect %-.64s value: '%s'",
+                    &["INTEGER".into(), rendered.as_ref().into()],
+                )
+            }
+            IntegerCondition::OutOfRange { unsigned, prefix } => ERR_OVERFLOW.fast_gen_by_args(&[
+                (if unsigned {
+                    "BIGINT UNSIGNED"
+                } else {
+                    "BIGINT"
+                })
+                .into(),
+                tidb_hack::raw_bytes::bytes_to_str(prefix).as_ref().into(),
+            ]),
+            IntegerCondition::SignedComplement => ERR_CAST_AS_SIGNED_OVERFLOW.fast_gen_by_args(&[]),
+        }
+    } else if let Some(condition) = NumericCondition::from_report(report) {
+        match condition {
+            NumericCondition::TruncatedReal { kind, value } => {
+                if std::str::from_utf8(value).is_err() {
+                    sql_proof_trace!(
+                        "TiForth SQL condition 1292 operand_hex={}",
+                        OperandHex(value)
+                    );
+                }
+                let kind = std::str::from_utf8(kind).ok()?;
+                let value = tidb_hack::raw_bytes::bytes_to_str(value);
+                ERR_TRUNCATED_WRONG_VAL.fast_gen(
+                    "Truncated incorrect %-.64s value: '%s'",
+                    &[kind.into(), value.as_ref().into()],
+                )
+            }
+            NumericCondition::InvalidCivilTime(input) => {
+                let value = tidb_hack::raw_bytes::bytes_to_str(input);
+                ERR_TRUNCATED_WRONG_VAL
+                    .fast_gen("Incorrect time value: '%s'", &[value.as_ref().into()])
+            }
+            NumericCondition::UnsignedOverflow(_) | NumericCondition::BareOverflow => {
+                ERR_OVERFLOW.generate(String::from_utf8(condition.message()).ok()?)
+            }
+            NumericCondition::DoubleArithmeticOverflow(_)
+            | NumericCondition::DecimalArithmeticOverflow(_) => {
+                let message = condition.message();
+                ERR_OVERFLOW.generate(tidb_hack::raw_bytes::bytes_to_str(&message).into_owned())
+            }
+            NumericCondition::DividedByZero => ERR_DIVISION_BY_ZERO.clone(),
+            NumericCondition::DecimalRoundTruncated => ERR_TRUNCATED.clone(),
+            NumericCondition::DoubleOverflow(rounded) => {
+                let value = tidb_datatype::format_float_g_shortest(rounded);
+                ERR_OVERFLOW.generate(format!("constant {value} overflows bigint"))
+            }
+        }
+    } else if report.template.mysql_code == 3140
+        && report.template.sqlstate == *b"22032"
+        && report.template.template_id == 3140
+        && report.template.signed_args == [0; 2]
+    {
+        let [message] = report.byte_args else {
+            return None;
+        };
+        ERR_INVALID_JSON_TEXT.fast_gen_by_args(&[std::str::from_utf8(message).ok()?.into()])
+    } else {
+        use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
+        match CharsetCondition::from_report(report)? {
+            CharsetCondition::CannotConvert { value, from, to } => {
+                tidb_dbterror::ErrClass(TerrorClass::Expression)
+                    .new_std(3854)
+                    .fast_gen_by_args(&[
+                        std::str::from_utf8(value).ok()?.into(),
+                        std::str::from_utf8(from).ok()?.into(),
+                        std::str::from_utf8(to).ok()?.into(),
+                    ])
+            }
+            CharsetCondition::InvalidCharacter { charset, hex } => {
+                TerrorError::registered_from_catalog(TerrorClass::Parser, TerrorCode::new(1300))
+                    .fast_gen_by_args(&[
+                        std::str::from_utf8(charset).ok()?.into(),
+                        std::str::from_utf8(hex).ok()?.into(),
+                    ])
+            }
+        }
+    };
+    Some(tidb_terror::MysqlError::from_terror(&error).from_evaluation())
+}
+
+// A native Selection Next can read several rejected batches before it
+// returns. Keep those child receipts pending until the equivalent successful
+// handoff (or EOF); a failed read/predicate must not commit them.
+struct SelectionMeter {
+    cache: Option<ruv2::Ruv2NextCache>,
+    // Per BP task: the rows its reads returned since its last handoff. A
+    // task hands off only after its own read returned, so no read counts
+    // toward a handoff it missed (#refine:#49 B2 PR3).
+    inputs: Vec<std::sync::Mutex<Arc<ruv2::NextIoAcc>>>,
+    // The RU input meter of the Next the handoff is for, set by the writer
+    // for each Next: a step may run on another thread. One task only.
+    parent: std::sync::Mutex<Option<Arc<ruv2::NextIoAcc>>>,
+    // Several tasks: where their handoffs count instead of `parent`.
+    charge: Option<Arc<NextCharge>>,
+    // Its basic stats, when collected (#17): each handoff is a loop, or,
+    // when the writer fills its chunk across handoffs (`per_next`), each
+    // Next is, as the native SelectionExec's Next under its parent's.
+    stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
+    per_next: bool,
+}
+
+impl SelectionMeter {
+    fn reader_scope(&self, task: usize) -> ruv2::NextIoAccGuard {
+        ruv2::with_next_io_acc(Some(self.inputs[task].lock().unwrap().clone()))
+    }
+
+    // BP calls the next pipe in the same task before returning to the host.
+    // Commit here, not when Projection succeeds or the host takes its page.
+    fn handoff(&self, task: usize, rows: usize, width: usize) {
+        let inputs = std::mem::take(&mut *self.inputs[task].lock().unwrap());
+        self.record(&inputs, rows, width, !self.per_next);
+    }
+
+    /// A Next that filled its chunk across handoffs delivered rows: one
+    /// native Selection Next.
+    fn delivered_next(&self) {
+        if let (true, Some(stats)) = (self.per_next, &self.stats) {
+            stats.handed_up(1, 0);
+        }
+    }
+
+    /// The handoff of the fragment's end, once every task has finished:
+    /// the reads no handoff took yet, with no row.
+    fn handoff_end(&self, width: usize) {
+        if self.inputs.len() == 1 {
+            let inputs = std::mem::take(&mut *self.inputs[0].lock().unwrap());
+            return self.record(&inputs, 0, width, true);
+        }
+        let inputs = ruv2::NextIoAcc::default();
+        for task in &self.inputs {
+            let read: Arc<ruv2::NextIoAcc> = std::mem::take(&mut *task.lock().unwrap());
+            inputs.absorb(&read);
+        }
+        self.record(&inputs, 0, width, true);
+    }
+
+    fn record(&self, inputs: &ruv2::NextIoAcc, rows: usize, width: usize, is_loop: bool) {
+        if let Some(stats) = &self.stats {
+            stats.handed_up(usize::from(is_loop), rows);
+        }
+        match &self.charge {
+            Some(charge) => charge.add_input(rows, width),
+            None => {
+                if let Some(parent) = self.parent.lock().unwrap().clone() {
+                    parent.add_input(rows, width);
+                }
+            }
+        }
+        if let Some(cache) = &self.cache {
+            ruv2::add_ruv2_executor_metric_cached(
+                &cache.metrics,
+                cache.info,
+                &cache.recorder,
+                inputs.in_rows(),
+                rows as i64,
+                inputs.in_cells(),
+                ruv2::calc_cell_count(rows, width),
+            );
+        }
+    }
+}
+
+/// Where a pull run of several tasks counts its child's rows and its
+/// Selection's handoffs (#refine:#49 B2 PR3): toward the writer's Next
+/// running at the time, as the native ProjectionExec's fetcher reads inside
+/// its parent's Next and forwards that Next's required rows. The tasks also
+/// read between two Nexts; that work counts toward the next Next, so the
+/// statement's totals are the native ones. (One task reads only while the
+/// writer waits inside a Next, and counts there directly.)
+#[derive(Default)]
+struct NextCharge(std::sync::Mutex<NextChargeState>);
+
+#[derive(Default)]
+struct NextChargeState {
+    // While a Next runs: its meter, if it has one.
+    current: Option<Option<Arc<ruv2::NextIoAcc>>>,
+    // The work since the last Next returned.
+    between: ruv2::NextIoAcc,
+}
+
+impl NextCharge {
+    /// A Next with `meter` runs until the returned guard drops.
+    fn begin(self: Arc<Self>, meter: Option<Arc<ruv2::NextIoAcc>>) -> ChargedNext {
+        {
+            let mut state = self.0.lock().unwrap();
+            let between = std::mem::take(&mut state.between);
+            if let Some(meter) = &meter {
+                meter.absorb(&between);
+            }
+            state.current = Some(meter);
+        }
+        ChargedNext(self)
+    }
+
+    fn charge(&self, add: impl FnOnce(&ruv2::NextIoAcc)) {
+        let state = self.0.lock().unwrap();
+        match &state.current {
+            Some(Some(meter)) => add(meter),
+            Some(None) => {}
+            None => add(&state.between),
+        }
+    }
+
+    fn absorb(&self, work: &ruv2::NextIoAcc) {
+        self.charge(|meter| meter.absorb(work));
+    }
+
+    fn add_input(&self, rows: usize, width: usize) {
+        self.charge(|meter| meter.add_input(rows, width));
+    }
+}
+
+struct ChargedNext(Arc<NextCharge>);
+
+impl Drop for ChargedNext {
+    fn drop(&mut self) {
+        self.0 .0.lock().unwrap().current = None;
+    }
+}
+
+enum Stage {
+    Selection(Arc<SelectionMeter>),
+    Projection,
+}
+
+// Observe the real callbacks, including Selection's re-entry with None.
+// This evidence belongs to the host experiment, not the computation pipes.
+fn observe(
+    pipe: SharedPipeOp<ArrowTypes>,
+    stage: Stage,
+    ids: Arc<str>,
+) -> SharedPipeOp<ArrowTypes> {
+    struct Observed {
+        pipe: SharedPipeOp<ArrowTypes>,
+        stage: Stage,
+        ids: Arc<str>,
+    }
+    impl PipeOperator<ArrowTypes> for Observed {
+        fn name(&self) -> &str {
+            self.pipe.name()
+        }
+        fn pipe(
+            &self,
+            ctx: &TaskContext<ArrowTypes>,
+            thread: ThreadId,
+            input: Option<Batch>,
+        ) -> Result<OpOutput<Batch>, ArrowError> {
+            let rows = input.as_ref().map_or(0, |batch| batch.num_rows());
+            let output = self.pipe.pipe(ctx, thread, input)?;
+            let page = match &output {
+                OpOutput::PipeEven(b) | OpOutput::SourcePipeHasMore(b) => Some(b),
+                _ => None,
+            };
+            let stage = match &self.stage {
+                Stage::Selection(meter) => {
+                    if let Some(batch) = page {
+                        meter.handoff(thread, batch.num_rows(), batch.num_columns());
+                    }
+                    "selection"
+                }
+                Stage::Projection => "projection",
+            };
+            sql_proof_trace!(
+                "TiForth SQL FilterProjection stage {} pipe={} input_rows={} result={} output_rows={}",
+                self.ids,
+                stage,
+                rows,
+                output.label(),
+                page.map_or(0, |batch| batch.num_rows())
+            );
+            Ok(output)
+        }
+        fn has_drain(&self) -> bool {
+            self.pipe.has_drain()
+        }
+        fn drain(
+            &self,
+            ctx: &TaskContext<ArrowTypes>,
+            thread: ThreadId,
+        ) -> Result<OpOutput<Batch>, ArrowError> {
+            let output = self.pipe.drain(ctx, thread)?;
+            if let (Stage::Selection(meter), OpOutput::Finished(Some(batch))) =
+                (&self.stage, &output)
+            {
+                meter.handoff(thread, batch.num_rows(), batch.num_columns());
+            }
+            Ok(output)
+        }
+        fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<ArrowTypes>> {
+            self.pipe.implicit_source()
+        }
+    }
+    Arc::new(Observed { pipe, stage, ids })
+}
+
+impl SqlFragment {
+    fn start(&mut self, values: inner::Bindings) -> Result<(), ExecError> {
+        // A reopen without a close first joins the previous run and releases
+        // its input. The run's drop takes the reader lock, and so may a read
+        // step it waits for: join it before this thread takes that lock.
+        drop(self.run.take());
+        // A Projection charges one amount, `max(floor, live)`, on its own
+        // tracker: its pages, their retained objects and (with no Selection
+        // in the fragment) its child chunk are live bytes of it.
+        let bound = self.inner.as_ref().and_then(|worker| worker.bound());
+        let floor = matches!(self.binding.operator, BoundOperator::Projection { .. }).then(|| {
+            bound
+                .and_then(|template| template.floor.clone())
+                .unwrap_or_else(|| {
+                    ChargeFloor::new(self.statement.operator_tracker(i64::from(self.operator_id)))
+                })
+        });
+        // A Selection below a TiForth Projection charges its pages to the
+        // Projection's charge (`SelectionCharge`).
+        let page_floor = match &self.binding.operator {
+            BoundOperator::Selection { .. } => self.link.as_ref().and_then(|link| link.borrowed()),
+            BoundOperator::Projection { .. } => floor.clone(),
+        };
+        let memory = match (bound, &page_floor) {
+            (Some(template), _) => Ok(template.memory.clone()),
+            (_, Some(floor)) => {
+                tidb_tiforth_statement::bind_page_floor(&self.statement, floor.clone())
+            }
+            (_, None) => tidb_tiforth_statement::bind_page(&self.statement),
+        }
+        .map_err(|e| diagnostic(&self.statement, e))?;
+        let reader = self.reader.clone();
+        let mut child = lock_read(&reader);
+        let fields = input_fields(child.child())
+            .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
+        let input = LogicalSchema::new(&fields)
+            .map_err(|e| diagnostic(&self.statement, format!("{e:?}")))?;
+        let schema = Arc::new(input_schema(&fields));
+        let mut pipes = if let Some(inner) = &mut self.inner {
+            let template = inner.compile(|| {
+                inner::Expressions::compile(
+                    &self.binding,
+                    input,
+                    &memory,
+                    floor.clone(),
+                    &self.statement,
+                    self.operator_id,
+                )
+            })?;
+            template.check_input(input)?;
+            template.instance(values)
+        } else {
+            inner::Pipes::default()
+        };
+        let (statement, stmt) = self.binding.statement_policy.clone();
+        let sql_error = self.sql_error.clone();
+        let report = move |_: usize, level, condition: ReportedCondition<'_>| {
+            let error = mysql_condition(condition).ok_or(KernelError::TypeMismatch)?;
+            match level {
+                ConditionLevel::Warning => {
+                    stmt.append_mysql_error(tidb_context::WarningLevel::Warning, &error)
+                }
+                ConditionLevel::Error => {
+                    // Several tasks: kept for the reporting task's input
+                    // (`InputOrderedPipe`).
+                    if let Some(error) = host_run::keep_task_error(error) {
+                        *sql_error.lock().unwrap() = Some(error);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let config = pipes.config.context(statement).diagnostics(report);
+        let mut row_selection = false;
+        // A batched native SelectionExec fills its parent's chunk across its
+        // child's chunks, standalone or under the ProjectionExec a fused
+        // Projection replaces (whose Next hands that chunk up as it is), so
+        // the writer fills its chunk across pages. A row-ordered Selection
+        // hands up one row per Next instead.
+        let fill = match &self.binding.operator {
+            BoundOperator::Selection { batched, .. } => *batched,
+            BoundOperator::Projection {
+                outputs,
+                selection: Some(selected),
+            } => selected.batched && !fused_row_ordered(&selected.predicate, outputs),
+            BoundOperator::Projection {
+                selection: None, ..
+            } => false,
+        };
+        // With one task, also the read a full parent makes at the end of a
+        // child chunk. Several tasks read ahead of the writer, as the native
+        // ProjectionExec's fetcher does.
+        let native_batch_end = (fill && self.tasks == 1).then(|| Arc::new(AtomicBool::new(false)));
+        // Under a fused Projection that read stops after the Selection.
+        let prime_hold = (native_batch_end.is_some()
+            && matches!(
+                &self.binding.operator,
+                BoundOperator::Projection {
+                    selection: Some(_),
+                    ..
+                }
+            ))
+        .then(|| Arc::new(PrimeHold::default()));
+        let projection_output = Arc::new(ProjectionOutputMemory::with_floor(page_floor));
+        let tasks = self.tasks;
+        // Several tasks: the writer's Next their work counts toward.
+        let charge = (tasks > 1).then(|| Arc::new(NextCharge::default()));
+        let mut select = |predicate: &[BoundExpression],
+                          row_ordered: bool|
+         -> Result<SharedPipeOp<ArrowTypes>, ExecError> {
+            let pipe = match pipes.selection.take() {
+                Some(instance) => instance,
+                None => {
+                    let plan = selection_pipe::SelectionPlan::compile(predicate, input)
+                        .map_err(|e| diagnostic(&self.statement, e))?;
+                    selection_pipe::SelectionPipe::from_bound(plan, memory.clone(), tasks)
+                }
+            };
+            let pipe = pipe
+                .with_compacted_survivors()
+                .with_config(config.clone())
+                .map_err(|e| diagnostic(&self.statement, e))?;
+            if let (false, Some(at_input_end)) = (row_ordered, &native_batch_end) {
+                return Ok(Arc::new(NativeBatchSelection {
+                    pipe: pipe.with_predicate_major_batch(),
+                    at_input_end: at_input_end.clone(),
+                    hold: prime_hold.clone(),
+                }));
+            }
+            if !row_ordered {
+                return Ok(Arc::new(pipe));
+            }
+            row_selection = true;
+            Ok(Arc::new(statement_selection::StatementSelection::new(pipe)))
+        };
+        let mut selection_meter = None;
+        let pipes: Vec<SharedPipeOp<ArrowTypes>> = match &self.binding.operator {
+            BoundOperator::Projection { outputs, selection } => {
+                let projection = match pipes.projection.take() {
+                    Some(instance) => instance,
+                    None => self
+                        .binding
+                        .compile_projection(outputs, input, memory.clone())
+                        .map_err(|e| diagnostic(&self.statement, e))?,
+                };
+                let projection_config = self
+                    .binding
+                    .projection_config(config.clone(), self.sql_error.clone());
+                #[cfg(test)]
+                let projection_config = match self.hooks.projection_rows {
+                    Some(rows) => projection_config.slice(
+                        tiforth_operator::expression_step::ExpressionSlice::Rows(rows),
+                    ),
+                    None => projection_config,
+                };
+                let projection = projection
+                    .with_config(projection_config)
+                    .map_err(|e| diagnostic(&self.statement, e))?;
+                let projection = Arc::new(SqlProjectionPipe {
+                    projection,
+                    push: false,
+                    statement: self.statement.clone(),
+                    outputs: projection_output.clone(),
+                    pending_input: (0..tasks).map(|_| Mutex::default()).collect(),
+                    session_id: tidb_exprctx::Columns::connection_id(
+                        &self.binding.statement_policy.1,
+                    ),
+                });
+                #[cfg(test)]
+                let projection =
+                    tiforth_sql_push::hooked(projection, self.hooks.projection.as_ref());
+                match selection {
+                    Some(s) => {
+                        let meter = Arc::new(SelectionMeter {
+                            cache: s.meter.clone(),
+                            inputs: (0..tasks).map(|_| Default::default()).collect(),
+                            parent: Default::default(),
+                            charge: charge.clone(),
+                            stats: s.stats.clone(),
+                            per_next: fill,
+                        });
+                        selection_meter = Some(meter.clone());
+                        let selected =
+                            select(&s.predicate, fused_row_ordered(&s.predicate, outputs))?;
+                        #[cfg(test)]
+                        let selected =
+                            tiforth_sql_push::hooked(selected, self.hooks.selection.as_ref());
+                        vec![
+                            observe(selected, Stage::Selection(meter), self.ids.clone()),
+                            observe(projection, Stage::Projection, self.ids.clone()),
+                        ]
+                    }
+                    None => vec![projection],
+                }
+            }
+            BoundOperator::Selection { predicate, batched } => {
+                let selected = select(predicate, !batched)?;
+                #[cfg(test)]
+                let selected = tiforth_sql_push::hooked(selected, self.hooks.selection.as_ref());
+                vec![selected]
+            }
+        };
+        let options = || host_run::RunOptions {
+            on_demand: tasks == 1,
+            quiet: true,
+            report_help: false,
+            step_events: true,
+            fill: 0,
+        };
+        // Renew the native reader's private scope before a reopen can send
+        // a request. The round is still unspawned while the reader opens.
+        let prepared = self
+            .inner
+            .as_mut()
+            .map(|inner| inner.begin(&self.statement, self.operator_id, options()))
+            .transpose()?;
+        if let Some(link) = &self.link {
+            if floor.is_some() {
+                link.lend(floor.clone());
+            }
+        }
+        // A supplied child arrives opened (`inner::Child::Fresh`).
+        let fresh = self.inner.as_mut().is_some_and(|inner| {
+            inner.opened = true;
+            inner.fresh
+        });
+        let opened = if fresh {
+            Ok(())
+        } else {
+            child
+                .reader
+                .as_deref_mut()
+                .expect("a supplied child")
+                .open()
+        };
+        if let (Some(link), Some(_)) = (&self.link, &floor) {
+            // The Selection has bound its pages, if it opened.
+            link.lend(None);
+        }
+        opened?;
+        // The Projection's own child chunk counts toward its charge; a
+        // fused Selection's is the native SelectionExec's, charged at Open.
+        let chunk_charge = match (&floor, &self.binding.operator) {
+            (
+                Some(floor),
+                BoundOperator::Projection {
+                    selection: None, ..
+                },
+            ) => ChunkCharge::Floor {
+                floor: floor.clone(),
+                bytes: 0,
+            },
+            _ => ChunkCharge::Tracker(
+                self.inner
+                    .as_ref()
+                    .and_then(|worker| worker.bound()?.chunk.clone())
+                    .unwrap_or_else(|| {
+                        self.statement
+                            .operator_tracker(self.binding.chunk_tracker_id(self.operator_id))
+                    }),
+            ),
+        };
+        let native = NativeCharge::of(self.native_workers, &self.meta);
+        // A Projection on the native parallel path creates its own child
+        // chunk at its first read, as the native workers theirs at the
+        // first Next; on the serial path, here, as the native Open.
+        let deferred = matches!(chunk_charge, ChunkCharge::Floor { .. })
+            && matches!(native, NativeCharge::Parallel(_));
+        // Only a fused recursive Selection + Projection is guaranteed to
+        // read CTETable directly here. Its Next replaces the entire request
+        // with a delta copy, or just resets it at EOF. Borrowing a pooled
+        // chunk would hold unused columns and size both charges from an
+        // unrelated statement. Start empty and charge the copy at read time.
+        let cte_projection_floor = floor
+            .as_ref()
+            .filter(|_| self.cte_delta && selection_meter.is_some())
+            .cloned();
+        let input = FragmentInput {
+            chunk: if cte_projection_floor.is_some() {
+                Some(Chunk::default())
+            } else {
+                (!deferred).then(|| child.child().new_chunk())
+            },
+            chunk_charge,
+            cte_projection_floor,
+            schema: schema.clone(),
+            memory,
+            selection: selection_meter.clone(),
+            standalone_selection: matches!(&self.binding.operator, BoundOperator::Selection { .. }),
+            max_chunk_size: self.meta.max_chunk_size(),
+            read_limit: 0,
+            next_io: None,
+            charge: charge.clone(),
+            task: 0,
+            reads: 0,
+            input_eof: false,
+        };
+        // Keep native Chunk accounting distinct from admitted Arrow buffers.
+        // Arm Drop before Consume, whose quota action may unwind.
+        let usage = input.chunk.as_ref().map_or(0, Chunk::memory_usage);
+        // The native ProjectionExec's charge (`NativeCharge`): its serial
+        // path charges its child chunk here, its parallel path nothing
+        // before the first Next. A bare Projection's chunk is its own,
+        // live; a fused Selection's stands for the native one. A CTETable
+        // request starts at zero until the reader supplies its copy.
+        let stands_for_native = match &input.chunk_charge {
+            ChunkCharge::Floor { .. } => 0,
+            ChunkCharge::Tracker(_) => usage,
+        };
+        let (open_floor, first_next_floor) = match &floor {
+            Some(_) => native.floors(child.child(), stands_for_native, &self.meta),
+            None => (0, None),
+        };
+        child.input.insert(input).chunk_charge.consume(usage);
+        if let Some(floor) = &floor {
+            floor.charge_floor(&self.statement, open_floor);
+        }
+        drop(child);
+        // One task reads only while the writer waits for its page. Several
+        // read ahead of it, as the native ProjectionExec's workers do, and
+        // hand it their pages in read order, one page per writer Next from
+        // the one-page outlet: its chunks are the native child's, as from
+        // the native ProjectionExec. Like the native workers, they read
+        // nothing before the first Next: their reads are held from here
+        // until then (`limit_reads(0)`). Each task holds at most one page
+        // read and not yet taken by the writer, the one in the outlet
+        // included (`hold_pages_until_taken`): at most `tasks` child chunks
+        // are in flight, each of at most the required rows of the Next
+        // current at its read. The native ProjectionExec (projection.rs
+        // `take_parallel_chunks`) holds at most one output chunk per worker
+        // fetched and not yet returned to its parent, so at most `workers`
+        // child chunks. It fetches only inside its parent's Next, at most
+        // `workers - 1` ahead once a Next returned; the tasks also read
+        // between two Nexts, up to `tasks` ahead: at most one chunk more
+        // than native while the writer is outside Next.
+        let (statement_run, host) = prepared.unwrap_or_else(|| {
+            let run_statement = self.statement.clone().with_coprocessor_worker_scope();
+            let round = StatementRound::open(&run_statement, self.operator_id, options());
+            let host = round.host("tidb-tiforth-reader", 1);
+            (round, host)
+        });
+        let native: Arc<Mutex<dyn NativeRead>> = reader.clone();
+        let source = host.input::<ArrowTypes>("fragment reader", native);
+        let input = source.clone();
+        let sink = host.outlet::<ArrowTypes>(tasks, None);
+        let pipes = if tasks > 1 {
+            // Set before the run starts, so no task's request starts a read.
+            input.limit_reads(0);
+            host.release_in_order(tasks);
+            source.in_order();
+            host.hold_pages_until_taken();
+            // A failed input fails the run in input order, with its own
+            // task's error, as the native ProjectionExec's earliest one.
+            InputOrderedPipe::wrap(
+                pipes,
+                tasks,
+                &host.input_ordered_failure(),
+                &self.statement,
+                Some(&self.sql_error),
+                |statement, error| diagnostic(statement, error),
+            )?
+        } else {
+            pipes
+        };
+        let statement = self.statement.clone();
+        let sql_error = self.sql_error.clone();
+        statement_run.spawn(async move {
+            let pipeline = broken_pipeline::Pipeline::new(
+                "streaming expression fragment",
+                vec![broken_pipeline::PipelineChannel::new(source, pipes)],
+                sink,
+            );
+            let result = host
+                .run(&pipeline, tasks, &host_run::context::<ArrowTypes>())
+                .await;
+            drop(pipeline);
+            host.join().await;
+            result.map(drop).map_err(|error| {
+                sql_error
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .map(ExecError::Mysql)
+                    .unwrap_or_else(|| diagnostic(&statement, error))
+            })
+        });
+        self.run = Some(Run {
+            run: Some(statement_run),
+            input,
+            reader,
+            projection_output,
+            selection: selection_meter,
+            width: schema.fields().len(),
+            pages: 0,
+            reported_eof: false,
+            native_batch_end,
+            prime_hold,
+            fill,
+            row_selection,
+            charge,
+            reads_held_until_next: tasks > 1,
+            floor,
+            first_next_floor,
+        });
+        if !self.binding.signatures.is_empty() {
+            sql_proof_trace!(
+                "TiForth SQL bound {} calls={}",
+                self.ids,
+                self.binding
+                    .signatures
+                    .iter()
+                    .map(ScalarFuncSig::as_str_name)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+        }
+        let outputs = self.binding.output_schema.fields().len();
+        sql_proof_trace!(
+            "TiForth experimental SQL {} opened {} outputs={}",
+            self.label,
+            self.ids,
+            outputs
+        );
+        if tasks > 1 {
+            sql_proof_trace!(
+                "TiForth experimental SQL {} tasks {} tasks={tasks}",
+                self.label,
+                self.ids
+            );
+        }
+        // The external-UDF session fixtures (TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on)
+        // also need the owning session and the output visitation order of this
+        // operator; they match this line to the one above by its ids and outputs.
+        if std::env::var("TIFORTH_EXPERIMENT_SQL_SESSION_TRACE").as_deref() == Ok("on") {
+            sql_proof_trace!(
+                "TiForth experimental SQL {} session {} outputs={} session={:?} order={:?}",
+                self.label,
+                self.ids,
+                outputs,
+                tidb_exprctx::Columns::connection_id(&self.binding.statement_policy.1),
+                self.binding.output_effect_order,
+            );
+        }
+        Ok(())
+    }
+
+    fn read_next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        let max_chunk_size = self.meta.max_chunk_size();
+        req.grow_and_reset(max_chunk_size);
+        let limit = NonZeroUsize::new(req.required_rows().max(1)).unwrap();
+        let run = self
+            .run
+            .as_mut()
+            .ok_or_else(|| ExecError::internal("TiForth SQL fragment is not open"))?;
+        if run.reported_eof {
+            return Ok(());
+        }
+        // The native parallel path's first Next charges its chunks before
+        // it fetches (`parallel_next`).
+        if let (Some(floor), Some(first)) = (&run.floor, run.first_next_floor.take()) {
+            floor.charge_floor(&self.statement, first);
+        }
+        let statement = &self.statement;
+        statement
+            .check()
+            .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
+        // The child's rows and the Selection's handoffs count toward this
+        // Next, on whichever thread its read and steps run.
+        let next_io = ruv2::current_next_io_acc();
+        let previous_eof = {
+            let mut reader = lock_read(&run.reader);
+            let input = reader.input.as_mut().expect("an open fragment input");
+            // A standalone Selection gives its child an independent native
+            // Chunk. The parent's row limit only controls delivery of the
+            // selected rows.
+            input.read_limit = if run.row_selection {
+                max_chunk_size
+            } else {
+                limit.get()
+            };
+            input.next_io = next_io.clone();
+            input.input_eof
+        };
+        // Several tasks: their work counts toward this Next until it returns.
+        let _charged = run
+            .charge
+            .clone()
+            .map(|charge| charge.begin(next_io.clone()));
+        if let Some(meter) = &run.selection {
+            *meter.parent.lock().unwrap() = next_io;
+        }
+        if std::mem::take(&mut run.reads_held_until_next) {
+            // The first Next: the tasks start reading, with its read limit.
+            run.input.unlimit_reads();
+        }
+        if let Some(hold) = &run.prime_hold {
+            // The last Next's read stopped after the Selection: its output
+            // goes on to the Projection in this Next, as native's does.
+            hold.release();
+        }
+        let statement_run = run.run.as_mut().expect("an open run");
+        let mut remaining = limit;
+        while let Some((page, rows)) = statement_run.take(remaining.get())? {
+            let page = if rows.start == 0 && rows.end == page.num_rows() {
+                page
+            } else {
+                Arc::new(page.slice(rows.start, rows.len()))
+            };
+            let page = RetainedSqlPage::new(page, statement, &run.projection_output)?;
+            #[cfg(test)]
+            crate::host_parity::trace(format_args!(
+                "TiForth SQL {} handoff rows={} relaxed={}",
+                self.label,
+                page.batch.num_rows(),
+                page.batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .zip(self.binding.output_schema.fields().iter())
+                    .enumerate()
+                    .filter(|(_, (observed, declared))| {
+                        observed.is_nullable() && !declared.is_nullable()
+                    })
+                    .map(|(slot, _)| slot.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
+            write_selection_page(
+                &page.batch,
+                0..page.batch.num_rows(),
+                &self.binding.output_schema,
+                self.meta.ret_field_types(),
+                req,
+                &self.output_check,
+                None,
+            )?;
+            // The rows are in the parent's chunk: release the page before
+            // reading on, as native holds no other copy of them.
+            drop(page);
+            if !run.fill {
+                break;
+            }
+            let Some(demand) = NonZeroUsize::new(limit.get().saturating_sub(req.num_rows())) else {
+                // Native Selection checks a full parent before the next
+                // physical row. At the end of a child chunk it reads and
+                // evaluates one new mask before that check can run again:
+                // the run goes on with one read at most, and its output
+                // waits for the next Next.
+                if run
+                    .native_batch_end
+                    .as_ref()
+                    .is_some_and(|end| end.load(Ordering::Relaxed))
+                {
+                    run.input.limit_reads(1);
+                    let (input, hold) = (&run.input, run.prime_hold.as_deref());
+                    if let Some(hold) = hold {
+                        hold.priming(true);
+                    }
+                    let primed = statement_run
+                        .prime(&|| input.reads_held() || hold.is_some_and(PrimeHold::parked));
+                    if let Some(hold) = hold {
+                        hold.priming(false);
+                    }
+                    run.input.unlimit_reads();
+                    primed?;
+                }
+                break;
+            };
+            remaining = demand;
+        }
+        let (reads, input_eof) = {
+            let mut reader = lock_read(&run.reader);
+            // Go SelectionExec.Next fills a batch by reading through the
+            // first empty child chunk. When that batch contained survivors,
+            // the parent's next demand reaches CTETable once more. BP has
+            // already finished, but the host reader is still open on this
+            // immutable delta. Preserve its real Next and any error. Never
+            // read on Close, on an empty first batch or across iterations.
+            if self.cte_delta && run.fill && previous_eof && req.num_rows() == 0 {
+                if reader.read()?.is_some() {
+                    return Err(ExecError::internal("CTE delta changed after EOF"));
+                }
+            }
+            let input = reader.input.as_ref().expect("an open fragment input");
+            (input.reads, input.input_eof)
+        };
+        if req.num_rows() != 0 {
+            run.pages += 1;
+            if let Some(meter) = &run.selection {
+                meter.delivered_next();
+            }
+            sql_proof_trace!(
+                "TiForth SQL {} output {} page={} rows={} reads={} input_eof={}",
+                self.label,
+                self.ids,
+                run.pages,
+                req.num_rows(),
+                reads,
+                input_eof
+            );
+        } else {
+            run.reported_eof = true;
+            // Fragment completion is BP's Finished, not merely reader EOF.
+            if let Some(meter) = &run.selection {
+                meter.handoff_end(run.width);
+            }
+            sql_proof_trace!(
+                "TiForth SQL {} EOF {} reads={} pages={}",
+                self.label,
+                self.ids,
+                reads,
+                run.pages
+            );
+        }
+        Ok(())
+    }
+
+    // Stop before joining. A child already inside next may finish that
+    // batch; the stopped read service admits no further native calls.
+    // Never hold the child lock while joining its producer.
+    fn finish_inner(&mut self) -> Result<(), ExecError> {
+        self.run = None;
+        let inner = self.inner.as_mut().expect("a reopenable executor");
+        let joined = inner.wait();
+        let mut child = lock_read(&self.reader);
+        child.input = None;
+        let closed = if std::mem::take(&mut inner.opened) {
+            child.reader.as_deref_mut().expect("an open child").close()
+        } else {
+            Ok(())
+        };
+        if std::mem::take(&mut inner.fresh) {
+            child.reader = None;
+        }
+        joined.and(closed)
+    }
+}
+
+impl Drop for SqlFragment {
+    fn drop(&mut self) {
+        if self.inner.is_some() {
+            let _ = self.finish_inner();
+        }
+    }
+}
+
+impl Executor for SqlFragment {
+    fn open(&mut self) -> Result<(), ExecError> {
+        if self.inner.is_none() {
+            return self.start(inner::Bindings::default());
+        }
+        self.finish_inner()?;
+        let inner = self.inner.as_mut().unwrap();
+        let (child, values) = inner.input()?;
+        {
+            let mut reader = lock_read(&self.reader);
+            match child {
+                inner::Child::Fresh(child) if reader.reader.is_none() => {
+                    reader.reader = Some(child);
+                    inner.fresh = true;
+                    // Closed by `finish_inner` even if this round fails
+                    // before it starts.
+                    inner.opened = true;
+                }
+                inner::Child::Retained if reader.reader.is_some() => (),
+                _ => {
+                    return Err(ExecError::internal(
+                        "TiForth inner child ownership mismatch",
+                    ))
+                }
+            }
+        }
+        self.output_check = OutputCheck::default();
+        self.sql_error = Default::default();
+        let result = self.start(values);
+        if result.is_err() {
+            let _ = self.finish_inner();
+        }
+        result
+    }
+
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        let result = self.read_next(req);
+        if result.is_err() && self.inner.is_some() {
+            req.reset();
+            let _ = self.finish_inner();
+        }
+        result
+    }
+
+    fn close(&mut self) -> Result<(), ExecError> {
+        if self.inner.is_some() {
+            return self.finish_inner();
+        }
+        self.run = None;
+        lock_read(&self.reader)
+            .reader
+            .as_deref_mut()
+            .expect("a fixed child")
+            .close()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.meta.schema()
+    }
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.meta.ret_field_types()
+    }
+    fn init_cap(&self) -> usize {
+        self.meta.init_cap()
+    }
+    fn max_chunk_size(&self) -> usize {
+        self.meta.max_chunk_size()
+    }
+    fn new_chunk(&self) -> Chunk {
+        self.meta.new_chunk()
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn only_push_restores_projection_program_diagnostics() {
+        assert_eq!(
+            projection_diagnostic(true, ProgramError::MissingInput.into()).to_string(),
+            "Compute error: projection needs input",
+        );
+        assert_eq!(
+            projection_diagnostic(true, ProgramError::PendingBatch.into()).to_string(),
+            "Compute error: expression projection: PendingBatch",
+        );
+        let ArrowError::ExternalError(cause) =
+            projection_diagnostic(false, ProgramError::MissingInput.into())
+        else {
+            panic!("pull must retain the typed cause");
+        };
+        assert!(matches!(
+            cause.downcast_ref::<ProgramError>(),
+            Some(ProgramError::MissingInput)
+        ));
+        let native = ArrowError::ExternalError(Box::new(std::io::Error::other("native")));
+        let ArrowError::ExternalError(cause) = projection_diagnostic(true, native) else {
+            panic!("push must retain a non-program cause");
+        };
+        assert!(cause.is::<std::io::Error>());
+    }
+
+    #[test]
+    fn integer_warning_precision_counts_original_runes_and_keeps_bytes() {
+        let mut mixed = b"1\0\xe2\x82'\\%".to_vec();
+        mixed.extend_from_slice("é😊".as_bytes());
+        mixed.extend_from_slice(&[b'x'; 117]);
+        // The carrier expands this 127th rune into four escape scalars.
+        mixed.extend_from_slice("\u{10ff80}y".as_bytes());
+        let full_width = "😊".repeat(128).into_bytes();
+        let invalid_boundary = [b"1".as_slice(), &[b'x'; 126], b"\xe2"].concat();
+        for (prefix, tail) in [
+            (mixed, b"\xff after precision".as_slice()),
+            (full_width, "😊".as_bytes()),
+            (invalid_boundary, b"\x82 after precision"),
+        ] {
+            let operand = [prefix.as_slice(), tail].concat();
+            let error = IntegerCondition::Truncated(&operand)
+                .report_with(mysql_condition)
+                .unwrap();
+            assert_eq!(error.code, 1292);
+            assert_eq!(error.state, *b"22007");
+            assert!(error.equal(&tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL));
+            assert!(error.is_from_evaluation());
+            let expected = [
+                b"Truncated incorrect INTEGER value: '".as_slice(),
+                &prefix,
+                b"'",
+            ];
+            assert_eq!(
+                tidb_hack::raw_bytes::str_to_bytes(&error.message).as_ref(),
+                expected.concat()
+            );
+        }
+    }
+}
+
+#[path = "host_parity_row_bound_projection.rs"]
+mod row_bound;
+pub use row_bound::row_bound_projection;
+#[cfg(test)]
+pub(crate) use tiforth_sql_push::host_run::{
+    native_reads_here, run_steps_off_writer, writer_takes_no_steps,
+};
+
+pub(super) use tiforth_sql_push::hashjoin;
+
+#[cfg(test)]
+mod carried_page_tests {
+    use super::*;
+    use tidb_datatype::FieldTypeCode;
+
+    #[test]
+    fn decimal_division_conditions_keep_go_errors() {
+        use tidb_datatype::types_errors::{ERR_OVERFLOW, ERR_TRUNCATED};
+        use tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO;
+        use tiforth_types::statement::SqlCondition;
+
+        let overflow_args: &[&[u8]] = &[b"DECIMAL", b"(Column#0 / Column#0)"];
+        let cases = [
+            (
+                1690,
+                *b"22003",
+                0x1690_0006,
+                overflow_args,
+                "DECIMAL value is out of range in '(Column#0 / Column#0)'",
+                &*ERR_OVERFLOW,
+            ),
+            (
+                1365,
+                *b"22012",
+                1365,
+                &[],
+                "Division by 0",
+                &*ERR_DIVISION_BY_ZERO,
+            ),
+            (
+                1265,
+                *b"01000",
+                1265,
+                &[],
+                "Data truncated for column '%s' at row %d",
+                &*ERR_TRUNCATED,
+            ),
+        ];
+        for (code, sqlstate, template_id, byte_args, message, definition) in cases {
+            let error = mysql_condition(ReportedCondition {
+                template: SqlCondition {
+                    mysql_code: code,
+                    sqlstate,
+                    template_id,
+                    signed_args: [0; 2],
+                },
+                byte_args,
+            })
+            .unwrap();
+            assert_eq!(
+                (error.code, error.state, error.message.as_str()),
+                (code, sqlstate, message)
+            );
+            assert!(error.equal(definition));
+        }
+    }
+
+    fn bigints(nullable: [bool; 2]) -> SchemaRef {
+        Arc::new(ArrowSchema::new(vec![
+            Field::new("k", DataType::Int64, nullable[0]),
+            Field::new("v", DataType::Int64, nullable[1]),
+        ]))
+    }
+
+    /// Declared `k, v` BIGINT NOT NULL; storage holds a NULL `k` in row 1.
+    /// The binding keeps `k` NOT NULL in the carrier when it is output and
+    /// marks it nullable when it is not (`TypedAggregate::carrier`).
+    #[test]
+    fn carrier_refuses_a_null_output_key_and_takes_the_page_otherwise() {
+        let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let native = vec![FieldType::new(FieldTypeCode::LongLong); 2];
+        let mut chunk = Chunk::new(&native, 4, 4);
+        for (k, v) in [(Some(1), 10), (None, 20), (Some(3), 30)] {
+            match k {
+                Some(k) => chunk.append_int64(0, k),
+                None => chunk.append_null(0),
+            }
+            chunk.append_int64(1, v);
+        }
+        let declared = bigints([false, false]);
+
+        // Key output: the carrier is the declaration and refuses the page.
+        let output = input_page_under(&chunk, &declared, &native, &memory, &declared).unwrap();
+        assert!(matches!(output, CarriedPage::Widened));
+
+        // Key not output: the same page takes the bound carrier itself.
+        let carrier = bigints([true, false]);
+        let CarriedPage::Fits(page) =
+            input_page_under(&chunk, &declared, &native, &memory, &carrier).unwrap()
+        else {
+            panic!("a carrier that admits the NULL key refused the page");
+        };
+        assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
+        assert_eq!(page.num_rows(), 3);
+        assert_eq!(page.column(0).null_count(), 1);
+        assert!(page.column(0).is_null(1));
+        assert_eq!(page.column(1).null_count(), 0);
+
+        // Without a carrier (Projection and Selection input) the page
+        // relaxes only `k`.
+        let relaxed = input_selection_page(&chunk, &declared, &native, &memory).unwrap();
+        assert!(relaxed.schema().field(0).is_nullable());
+        assert!(!relaxed.schema().field(1).is_nullable());
+        assert!(relaxed.column(0).is_null(1));
+    }
+}
+
+/// The page conversions copy whole buffers: a page without a selection
+/// converts into Arrow as the row loop (a selection) does, and pages written
+/// back into a Chunk leave every column -- values, NULL bits, the bytes of a
+/// NULL cell, offsets and capacities -- as appending each row does.
+#[cfg(test)]
+mod batch_page_tests {
+    use super::*;
+    use tidb_datatype::{FieldTypeCode, FieldTypeFlags, MyDecimal, MySqlDuration, MysqlEnum};
+    use tidb_goruntime::GoString;
+
+    /// Rows per page: over a page of 32, so the write grows the Chunk.
+    const ROWS: usize = 300;
+
+    fn declared(
+        code: FieldTypeCode,
+        flen: i64,
+        decimal: i64,
+        collation: &str,
+        unsigned: bool,
+    ) -> FieldType {
+        let mut ty = FieldType::new(code);
+        ty.set_flen(flen);
+        ty.set_decimal(decimal);
+        if !collation.is_empty() {
+            ty.set_charset_name(if collation == "binary" {
+                "binary"
+            } else {
+                "utf8mb4"
+            });
+            ty.set_collation_name(collation);
+        }
+        if unsigned {
+            ty.add_flags(FieldTypeFlags::UNSIGNED);
+        }
+        ty
+    }
+
+    fn decimal(text: &str) -> MyDecimal {
+        let (value, error) = MyDecimal::from_string(text.as_bytes());
+        assert!(error.is_none(), "{text}");
+        value
+    }
+
+    type Append = fn(&mut Chunk, usize, usize);
+
+    /// Each kind with a value for row `i`; NULLs come from [`null`].
+    fn kinds() -> Vec<(&'static str, FieldType, Append)> {
+        use FieldTypeCode::*;
+        let mut enumeration = declared(Enum, 1, 0, "utf8mb4_bin", false);
+        enumeration.set_elems(vec![
+            GoString::from("x"),
+            GoString::from("y"),
+            GoString::from("z"),
+        ]);
+        let kinds: [(&'static str, FieldType, Append); 18] = [
+            ("bigint", declared(LongLong, 20, 0, "", false), |c, s, i| {
+                c.append_int64(s, i as i64 * 1_000_003 - 7)
+            }),
+            (
+                "bigint_unsigned",
+                declared(LongLong, 20, 0, "", true),
+                |c, s, i| c.append_uint64(s, u64::MAX - i as u64),
+            ),
+            ("tinyint", declared(Tiny, 4, 0, "", false), |c, s, i| {
+                c.append_int64(s, (i % 256) as i64 - 128)
+            }),
+            ("smallint", declared(Short, 6, 0, "", false), |c, s, i| {
+                c.append_int64(s, i as i64 * 200 - 30_000)
+            }),
+            ("mediumint", declared(Int24, 9, 0, "", false), |c, s, i| {
+                c.append_int64(s, i as i64 * 50_000 - 8_000_000)
+            }),
+            ("int", declared(Long, 11, 0, "", false), |c, s, i| {
+                c.append_int64(s, i as i64 * 7_000_000 - 2_000_000_000)
+            }),
+            (
+                "int_unsigned",
+                declared(Long, 10, 0, "", true),
+                |c, s, i| c.append_uint64(s, u64::from(u32::MAX) - i as u64),
+            ),
+            (
+                "tinyint_unsigned",
+                declared(Tiny, 3, 0, "", true),
+                |c, s, i| c.append_uint64(s, 255 - (i % 256) as u64),
+            ),
+            ("year", declared(Year, 4, 0, "", false), |c, s, i| {
+                c.append_int64(s, 1990 + (i % 40) as i64)
+            }),
+            ("float", declared(Float, 12, -1, "", false), |c, s, i| {
+                c.append_float32(s, i as f32 * 0.5 - 3.0)
+            }),
+            ("double", declared(Double, 22, -1, "", false), |c, s, i| {
+                c.append_float64(s, i as f64 * 0.25 - 7.0)
+            }),
+            ("time", declared(Duration, 12, 1, "", false), |c, s, i| {
+                c.append_duration(
+                    s,
+                    MySqlDuration::from_raw_parts(i as i64 * 1_000_000_007 - 5_000_000_000, 1),
+                )
+            }),
+            (
+                "decimal",
+                declared(NewDecimal, 12, 3, "", false),
+                |c, s, i| {
+                    let sign = if i < 150 { "-" } else { "" };
+                    c.append_my_decimal(
+                        s,
+                        &decimal(&format!("{sign}{}.{:03}", i.abs_diff(150), i * 37 % 1000)),
+                    )
+                },
+            ),
+            (
+                "wide_decimal",
+                declared(NewDecimal, 65, 4, "", false),
+                |c, s, i| {
+                    // Canonical text (no leading zero), as the conversion back writes it.
+                    let text = if i % 2 == 0 {
+                        format!(
+                            "{}1234567890123456789012345678901234567890123456789012345.{:04}",
+                            i + 1,
+                            i % 10_000
+                        )
+                    } else {
+                        format!("-{i}.{:04}", i * 7 % 10_000)
+                    };
+                    c.append_my_decimal(s, &decimal(&text))
+                },
+            ),
+            (
+                "varchar_bin",
+                declared(Varchar, 16, 0, "utf8mb4_bin", false),
+                |c, s, i| {
+                    c.append_bytes(
+                        s,
+                        if i % 9 == 0 {
+                            "".as_bytes()
+                        } else {
+                            ["a", "bb", "ccc ", "dddddddd"][i % 4].as_bytes()
+                        },
+                    )
+                },
+            ),
+            (
+                "varchar_ci",
+                declared(Varchar, 16, 0, "utf8mb4_general_ci", false),
+                |c, s, i| c.append_bytes(s, format!("W{}", "x".repeat(i % 13)).as_bytes()),
+            ),
+            (
+                "blob",
+                declared(Blob, 65535, 0, "binary", false),
+                |c, s, i| c.append_bytes(s, &[i as u8, 0, 255 - i as u8]),
+            ),
+            ("enum", enumeration, |c, s, i| {
+                let (name, value) = [("x", 1), ("y", 2), ("z", 3)][i % 3];
+                c.append_enum(s, &MysqlEnum::new(name, value))
+            }),
+        ];
+        kinds.into()
+    }
+
+    /// NULL rows: scattered, an all-NULL run across a byte boundary, and an
+    /// all-valid stretch.
+    fn null(slot: usize, row: usize) -> bool {
+        (60..69).contains(&row) || (row < 200 && (row * 7 + slot) % 5 == 0)
+    }
+
+    fn native_chunk(types: &[FieldType], appends: &[Append]) -> Chunk {
+        let mut chunk = Chunk::new(types, 32, 1024);
+        for row in 0..ROWS {
+            for (slot, append) in appends.iter().enumerate() {
+                if null(slot, row) {
+                    chunk.append_null(slot);
+                } else {
+                    append(&mut chunk, slot, row);
+                }
+            }
+        }
+        chunk
+    }
+
+    #[test]
+    fn whole_buffer_pages_match_the_row_loops() {
+        let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let kinds = kinds();
+        let types: Vec<_> = kinds.iter().map(|(_, ty, _)| ty.clone()).collect();
+        let appends: Vec<_> = kinds.iter().map(|(_, _, append)| *append).collect();
+        let schema: SchemaRef = Arc::new(ArrowSchema::new(
+            kinds
+                .iter()
+                .map(|(name, ty, _)| {
+                    field_type(ty)
+                        .unwrap_or_else(|| panic!("{name} maps"))
+                        .arrow_field(*name, true)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let native = native_chunk(&types, &appends);
+
+        // Into Arrow: the page without a selection (whole buffers) against
+        // the same rows under an identity selection (the row loops).
+        let page = input_selection_page(&native, &schema, &types, &memory).unwrap();
+        let mut selected = native_chunk(&types, &appends);
+        selected.set_sel(Some((0..ROWS).collect()));
+        let by_row = input_selection_page(&selected, &schema, &types, &memory).unwrap();
+        for (slot, (name, _, _)) in kinds.iter().enumerate() {
+            let (bulk, rows) = (page.column(slot).to_data(), by_row.column(slot).to_data());
+            assert_eq!(bulk, rows, "{name}");
+            // The same buffers, a NULL's zeroed slot included.
+            assert_eq!(bulk.buffers(), rows.buffers(), "{name}");
+            assert_eq!(bulk.nulls(), rows.nulls(), "{name}");
+            assert!(bulk.null_count() > 0, "{name}");
+        }
+
+        // Back into a Chunk in three pages, the first two ending mid-byte.
+        let mut written = Chunk::new(&types, 32, 1024);
+        let checked = OutputCheck::default();
+        for rows in [0..37, 37..203, 203..ROWS] {
+            write_selection_page(&page, rows, &schema, &types, &mut written, &checked, None)
+                .unwrap();
+        }
+        for (slot, (name, _, _)) in kinds.iter().enumerate() {
+            assert_eq!(*written.column(slot), *native.column(slot), "{name}");
+            assert_eq!(
+                written.column(slot).memory_usage(),
+                native.column(slot).memory_usage(),
+                "{name}"
+            );
+        }
+        drop((page, by_row));
+        drop(memory);
+        statement.finish_statement();
+        assert_eq!(statement.bytes_consumed(), 0);
+    }
+
+    /// A BOOLEAN result widens into BIGINT cells, as `append_int64` does.
+    #[test]
+    fn boolean_pages_match_the_row_appends() {
+        let types = [FieldType::new(FieldTypeCode::LongLong)];
+        let schema: SchemaRef = Arc::new(ArrowSchema::new(vec![Field::new(
+            "b",
+            DataType::Boolean,
+            true,
+        )]));
+        let values: Vec<_> = (0..ROWS)
+            .map(|i| (!null(0, i)).then_some(i % 3 == 0))
+            .collect();
+        let page = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(BooleanArray::from(values.clone()))],
+        )
+        .unwrap();
+        let mut written = Chunk::new(&types, 32, 1024);
+        let checked = OutputCheck::default();
+        for rows in [0..5, 5..203, 203..ROWS] {
+            write_selection_page(&page, rows, &schema, &types, &mut written, &checked, None)
+                .unwrap();
+        }
+        let mut native = Chunk::new(&types, 32, 1024);
+        for value in values {
+            match value {
+                Some(value) => native.append_int64(0, i64::from(value)),
+                None => native.append_null(0),
+            }
+        }
+        assert_eq!(*written.column(0), *native.column(0));
+        assert_eq!(
+            written.column(0).memory_usage(),
+            native.column(0).memory_usage()
+        );
+    }
+}
