@@ -84,6 +84,38 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
     }
 }
 
+/// A locking read above a TiForth Window (#refine:#154): the pessimistic
+/// lock retry re-runs the statement, which returns its rows once and locks
+/// them, as the native plan does.
+#[test]
+fn a_locking_window_read_retries_and_returns_its_rows_once() {
+    if crate::domain::isolate_process_globals() {
+        return;
+    }
+    let (mut session, cluster) = open_session();
+    session
+        .node_conn()
+        .execute_write("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+    rows(&mut session, "SET tidb_window_concurrency = 1");
+    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    cluster.lock_waits.lock().unwrap().clear();
+    cluster.retry_pessimistic_locks.store(1, Ordering::Release);
+    let (read, routes) = tidb_executor::driver::capture_routes(|| {
+        rows(&mut session, "SELECT id, v, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t FOR UPDATE")
+    });
+    assert_eq!(
+        read,
+        (1..=3)
+            .map(|i| vec![Datum::Int(i), Datum::Int(i * 10), Datum::Int(i)])
+            .collect::<Vec<_>>()
+    );
+    // The first lock was told to retry; the re-run locked.
+    assert_eq!(cluster.lock_waits.lock().unwrap().len(), 2);
+    crate::tests_support::assert_tiforth_route(&routes, "Window");
+    session.node_conn().control_transaction("COMMIT").unwrap();
+}
+
 #[test]
 fn restricted_pessimistic_statement_retries_obey_live_config() {
     if crate::domain::isolate_process_globals() {

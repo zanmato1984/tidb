@@ -505,3 +505,18 @@ pub(crate) fn process_switch_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// With the TiForth switch on, every `operator` node of the captured builds
+/// takes the TiForth route (#refine:#154); with it off, or without TiForth,
+/// each runs natively. At least one such node must have been built.
+pub(crate) fn assert_tiforth_route(routes: &[tidb_executor::driver::CapturedRoute], operator: &str) {
+    let switched_on = routes
+        .iter()
+        .any(|route| route.engine == "tiforth" || route.reason.is_some_and(|reason| reason != "switch_off"));
+    let nodes: Vec<_> = routes.iter().filter(|route| route.operator == operator).collect();
+    assert!(!nodes.is_empty(), "no {operator} in {routes:?}");
+    let expected = if switched_on { "tiforth" } else { "native" };
+    for node in nodes {
+        assert_eq!(node.engine, expected, "{operator} in {routes:?}");
+    }
+}

@@ -1333,8 +1333,8 @@ fn assert_window_input(name: &str, input: u64, delivered: u64, reads: u64) {
 // The plain window under a LIMIT charges the rows it read, as the native
 // WindowExec charges every child chunk it fetched (window.rs `fetch_child`):
 // never more than native, since it reads no more, and as much on a run
-// that reads every row. The native run: the same statement as a prepared
-// execution, which no window route takes.
+// that reads every row. The native run: the same statement with the
+// statement switch off (`begin_native_fixture`).
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the window route switch set"]
@@ -1381,10 +1381,8 @@ fn window_route_reads_against_native() {
             let mut env = ctx.optimizer_cost_env().clone();
             // A window takes one worker: no Shuffle above the reader.
             env.session.shuffle_options.window_concurrency = 1;
-            let mut ctx = ctx.with_optimizer_cost_env(env).with_ruv2_metrics(Some(metrics.clone()));
-            if native {
-                ctx = ctx.with_prepared_params(Arc::from([]));
-            }
+            let ctx = ctx.with_optimizer_cost_env(env).with_ruv2_metrics(Some(metrics.clone()));
+            let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             collect_query(&sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks)
@@ -1492,9 +1490,7 @@ fn json_arrayagg_range_frames_compare_natively() {
                 let mode = ctx.session_sql_mode() | tidb_mysql::consts::ModeNoUnsignedSubtraction;
                 ctx = ctx.with_ddl_sql_mode(mode.0);
             }
-            if native {
-                ctx = ctx.with_prepared_params(Arc::from([]));
-            }
+            let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             let outcome = collect_query(&sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);

@@ -619,7 +619,7 @@ pub(super) mod capture {
     }
 
     pub(in super::super) fn on() -> bool {
-        cfg!(test) && ROWS.with_borrow(Option::is_some)
+        cfg!(any(test, feature = "test-util")) && ROWS.with_borrow(Option::is_some)
     }
 
     pub(super) fn push(rows: Vec<Row>) {
@@ -627,7 +627,7 @@ pub(super) mod capture {
     }
 
     /// The rows the builds in `run` record on this thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(in super::super) fn rows<T>(run: impl FnOnce() -> T) -> (T, Vec<Row>) {
         let previous = ROWS.replace(Some(Vec::new()));
         let result = run();

@@ -54,7 +54,8 @@ fn prepared_unsigned_range_subtraction_follows_each_execute_sql_mode() {
             (modes[0], "1"),
         ] {
             session.run(&format!("SET sql_mode='{mode}'")).unwrap();
-            let result = session.run("EXECUTE rp");
+            let (result, routes) = tidb_executor::driver::capture_routes(|| session.run("EXECUTE rp"));
+            crate::tests_support::assert_tiforth_route(&routes, "Window");
             if mode.is_empty() {
                 let error = result.unwrap_err().to_mysql_error();
                 assert_eq!(error.code, 1690);
@@ -3043,4 +3044,55 @@ fn test_table_mode_resolve_context() {
         .to_mysql_error();
     assert_eq!(error.code, 8258);
     assert_eq!(error.message, "Table t is in mode Restore");
+}
+
+/// A prepared execution's TiForth Window read through a cursor, a few rows
+/// per pull (#refine:#154): every row once, in order, as the plain query
+/// returns them.
+#[test]
+fn a_prepared_window_cursor_returns_each_row_once() {
+    use crate::domain::session_api::GeneralExecuteOutcome;
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE wc (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
+        "INSERT INTO wc VALUES (1,1,10),(1,2,NULL),(1,3,30),(2,4,40),(2,5,50),(3,6,60),(3,7,NULL),(3,8,80)",
+        "SET tidb_window_concurrency=1",
+        "SET tidb_init_chunk_size=2",
+        "SET tidb_max_chunk_size=2",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let sql = "SELECT g, id, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS r FROM wc";
+    let expected = row_text(session.run(sql));
+    assert_eq!(expected.len(), 8);
+    let prepared = crate::tests_support::prepare_binary(&mut session, sql);
+    let (fetched, routes) = tidb_executor::driver::capture_routes(|| {
+        let GeneralExecuteOutcome::Rows(mut result) = session.node_conn().execute_general(&prepared, &[]).unwrap() else {
+            panic!("SELECT must retain its executor");
+        };
+        let source = result.source();
+        let mut chunk = source.new_chunk().expect("an executor's chunk");
+        let mut rows = Vec::new();
+        let mut pulls = 0;
+        loop {
+            source.next_chunk(&mut chunk).unwrap();
+            if chunk.num_rows() == 0 {
+                break;
+            }
+            pulls += 1;
+            for i in 0..chunk.num_rows() {
+                let row = chunk.get_row(i);
+                rows.push(
+                    (0..4)
+                        .map(|c| if row.is_null(c) { "NULL".to_owned() } else { row.get_int64(c).to_string() })
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        source.close().unwrap();
+        assert!(pulls > 1, "one pull returned every row");
+        rows
+    });
+    assert_eq!(fetched, expected);
+    crate::tests_support::assert_tiforth_route(&routes, "Window");
 }

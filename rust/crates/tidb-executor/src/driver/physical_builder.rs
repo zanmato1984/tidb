@@ -10215,5 +10215,36 @@ mod tiforth_routes;
 pub use row_executor_trace::{begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture};
 pub(crate) use row_executor_trace::storage_plan;
 
+/// One executor route receipt record a test captured ([`capture_routes`]).
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedRoute {
+    /// The plan node (`<plan id>` or `<plan id>/<part>`).
+    pub node: String,
+    pub operator: String,
+    /// `tiforth`, `native` or `host`.
+    pub engine: &'static str,
+    /// The inventory reason of a native record (`switch_off` with the switch off).
+    pub reason: Option<&'static str>,
+}
+
+/// Test hook (#refine:#154): runs `run` and returns the executor route
+/// receipt of the builds it makes on this thread, as a route receipt sink
+/// would record them (none without the `tiforth` feature).
+#[cfg(any(test, feature = "test-util"))]
+pub fn capture_routes<T>(run: impl FnOnce() -> T) -> (T, Vec<CapturedRoute>) {
+    let (result, rows) = tiforth_routes::capture::rows(run);
+    let rows = rows
+        .into_iter()
+        .map(|row| CapturedRoute {
+            node: row.node,
+            operator: row.operator,
+            engine: row.engine,
+            reason: row.reason.map(|(reason, _)| reason),
+        })
+        .collect();
+    (result, rows)
+}
+
 #[cfg(feature = "tiforth")]
 pub use tiforth_sql_projection::row_bound_projection;
