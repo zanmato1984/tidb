@@ -489,6 +489,146 @@ impl Column {
         }
     }
 
+    /// Appends `rows` fixed-width cells as one batch, leaving the column as
+    /// appending them one at a time does: a valid row as its typed append
+    /// (`append_int64`, `append_float64`, ...: the cell's bytes into the
+    /// scratch element, then the element), a NULL as [`Self::append_null`]
+    /// (the scratch element again, so the last value appended before it),
+    /// with every buffer grown as those appends grow it.
+    ///
+    /// `fill` writes the native-endian cells of the rows, `rows` times the
+    /// column's element width; what it writes for a NULL is replaced.
+    /// `valid` is an LSB-first validity bitmap (1 = not NULL) and the bit of
+    /// the first row in it, Arrow's layout; `None` is every row valid.
+    ///
+    /// # Panics
+    /// On a variable-length column.
+    pub fn append_fixed_cells(
+        &mut self,
+        rows: usize,
+        valid: Option<(&[u8], usize)>,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        let width = self.elem_buffer_len();
+        assert!(self.is_fixed() && width > 0, "append_fixed_cells on a variable-length column");
+        if rows == 0 {
+            return;
+        }
+        let bytes = rows * width;
+        let Self {
+            data,
+            null_bitmap,
+            length,
+            elem_buf,
+            ..
+        } = self;
+        let element = elem_buf.as_mut().expect("a fixed column has an element buffer");
+        let mut fill = Some(fill);
+        let mut last = Vec::new();
+        let appended = data.append_owned(|data| {
+            crate::go_append::go_reserve_fixed_extends(data, width, rows);
+            let start = data.len();
+            data.resize(start + bytes, 0);
+            let cells = &mut data[start..];
+            (fill.take().expect("one fill"))(cells);
+            repeat_elements_at_nulls(cells, width, element, valid);
+            last.extend_from_slice(&cells[bytes - width..]);
+        });
+        if !appended {
+            // A shared or frozen backing: the scalar appends keep its
+            // copy-on-write behavior.
+            let mut cells = vec![0; bytes];
+            (fill.take().expect("one fill"))(&mut cells);
+            repeat_elements_at_nulls(&mut cells, width, element, valid);
+            for cell in cells.chunks_exact(width) {
+                data.go_extend_from_slice(cell);
+            }
+            last.extend_from_slice(&cells[bytes - width..]);
+        }
+        element.copy_from_slice(&last);
+        or_validity(null_bitmap, *length, rows, valid);
+        *length += rows;
+    }
+
+    /// Appends `rows` variable-length cells as one batch, leaving the column
+    /// as appending them one at a time does: a valid row as
+    /// [`Self::append_bytes`], a NULL as [`Self::append_null`] (an empty
+    /// cell, whatever bytes the source holds for it), with every buffer grown
+    /// as those appends grow it.
+    ///
+    /// Row `i` is `values[offsets[i]..offsets[i + 1]]` (Arrow's binary
+    /// layout: `offsets` holds `rows + 1` nondecreasing offsets). `valid` is
+    /// as for [`Self::append_fixed_cells`].
+    ///
+    /// # Panics
+    /// On a fixed-length column, or offsets that are not nondecreasing
+    /// indexes into `values`.
+    pub fn append_var_cells(
+        &mut self,
+        values: &[u8],
+        offsets: &[i32],
+        valid: Option<(&[u8], usize)>,
+    ) {
+        assert!(!self.is_fixed(), "append_var_cells on a fixed-length column");
+        let rows = offsets.len().saturating_sub(1);
+        if rows == 0 {
+            return;
+        }
+        let is_valid = |row: usize| valid.is_none_or(|(bits, at)| bit(bits, at + row));
+        let cell = |row: usize| {
+            let (start, end) = (offsets[row], offsets[row + 1]);
+            usize::try_from(start).expect("a nonnegative offset")
+                ..usize::try_from(end).expect("a nonnegative offset")
+        };
+        // A NULL's source bytes are not part of the column.
+        let contiguous = valid.is_none() || (0..rows).all(|row| is_valid(row) || cell(row).is_empty());
+        let Self {
+            data,
+            null_bitmap,
+            offsets: ends,
+            length,
+            ..
+        } = self;
+        let appended = data.append_owned(|data| {
+            let sizes = (0..rows).map(|row| if is_valid(row) { cell(row).len() } else { 0 });
+            crate::go_append::go_reserve_extends(data, sizes);
+            crate::go_append::go_reserve_pushes(ends, rows);
+            let base = i64::try_from(data.len()).expect("column offset overflow");
+            // A valid row ends at the data's length, a NULL repeats the last
+            // offset (`append_bytes`, `append_null`): with the last offset
+            // at the data's end, as appends keep it, the shifted source
+            // offsets are both.
+            if contiguous && ends.last() == Some(&base) {
+                let first = cell(0).start;
+                data.extend_from_slice(&values[first..cell(rows - 1).end]);
+                let shift = base - i64::from(offsets[0]);
+                ends.extend(offsets[1..].iter().map(|&end| i64::from(end) + shift));
+            } else {
+                for row in 0..rows {
+                    let end = if is_valid(row) {
+                        data.extend_from_slice(&values[cell(row)]);
+                        i64::try_from(data.len()).expect("column offset overflow")
+                    } else {
+                        *ends.last().expect("a variable-length column keeps offset 0")
+                    };
+                    ends.push(end);
+                }
+            }
+        });
+        if appended {
+            or_validity(null_bitmap, *length, rows, valid);
+            *length += rows;
+            return;
+        }
+        for row in 0..rows {
+            if is_valid(row) {
+                self.append_bytes(&values[cell(row)]);
+            } else {
+                self.append_null();
+            }
+        }
+    }
+
     /// Go `reset` (lowercase): drop all rows but keep the element type. A
     /// var-length column keeps its leading `0` offset.
     pub fn reset(&mut self) {
@@ -611,6 +751,15 @@ impl Column {
     /// scan the complete chunk.
     pub fn with_my_decimal_data<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         f(self.data.read().as_ref())
+    }
+
+    /// Borrows the column's buffers once for a whole-column pass: the
+    /// visible element bytes, the null bitmap (bit `i` of byte `i / 8`, LSB
+    /// first, set for a row that is not NULL: Arrow's validity layout) and,
+    /// for a variable-length column, the row offsets into those bytes (row
+    /// `i` is `offsets[i]..offsets[i + 1]`; empty for a fixed column).
+    pub fn with_buffers<R>(&self, f: impl FnOnce(&[u8], &[u8], &[i64]) -> R) -> R {
+        f(self.data.read().as_ref(), &self.null_bitmap, &self.offsets)
     }
 
     /// Go `GetTime`: the `types.Time` in the specific row.
@@ -1743,6 +1892,79 @@ fn append_null_bit(bitmap: &mut Vec<u8>, length: usize, not_null: bool) {
     }
     if not_null {
         bitmap[index] |= 1 << (length & 7);
+    }
+}
+
+/// Bit `index` of an LSB-first bitmap.
+#[inline]
+fn bit(bits: &[u8], index: usize) -> bool {
+    bits[index >> 3] & (1 << (index & 7)) != 0
+}
+
+/// The null bits of `rows` rows appended at row `length`, as
+/// [`append_null_bit`] for each: the bitmap grows a byte at a time as Go's
+/// appends grow it, and each valid row sets its bit. `valid` is an LSB-first
+/// bitmap and the bit of the first row; `None` is every row valid.
+fn or_validity(bitmap: &mut Vec<u8>, length: usize, rows: usize, valid: Option<(&[u8], usize)>) {
+    let needed = (length + rows + 7) >> 3;
+    if needed > bitmap.len() {
+        crate::go_append::go_reserve_pushes(bitmap, needed - bitmap.len());
+        bitmap.resize(needed, 0);
+    }
+    let mut row = 0;
+    // Bit by bit up to a byte boundary of the destination; then whole bytes
+    // when the source is byte-aligned there too, or all valid.
+    while row < rows && (length + row) & 7 != 0 {
+        if valid.is_none_or(|(bits, at)| bit(bits, at + row)) {
+            bitmap[(length + row) >> 3] |= 1 << ((length + row) & 7);
+        }
+        row += 1;
+    }
+    match valid {
+        None => {
+            while rows - row >= 8 {
+                bitmap[(length + row) >> 3] = 0xff;
+                row += 8;
+            }
+        }
+        Some((bits, at)) if (at + row) & 7 == 0 => {
+            let full = (rows - row) / 8;
+            let (source, target) = ((at + row) >> 3, (length + row) >> 3);
+            for (target, source) in bitmap[target..target + full].iter_mut().zip(&bits[source..source + full]) {
+                *target |= source;
+            }
+            row += full * 8;
+        }
+        Some(_) => {}
+    }
+    while row < rows {
+        if valid.is_none_or(|(bits, at)| bit(bits, at + row)) {
+            bitmap[(length + row) >> 3] |= 1 << ((length + row) & 7);
+        }
+        row += 1;
+    }
+}
+
+/// Gives each NULL of `cells` (fixed cells of `width` bytes) the bytes
+/// [`Column::append_null`] appends for it: the scratch element, which holds
+/// the last cell appended before it, or `element` before the first.
+fn repeat_elements_at_nulls(
+    cells: &mut [u8],
+    width: usize,
+    element: &[u8],
+    valid: Option<(&[u8], usize)>,
+) {
+    let Some((bits, at)) = valid else {
+        return;
+    };
+    for row in 0..cells.len() / width {
+        if !bit(bits, at + row) {
+            if row == 0 {
+                cells[..width].copy_from_slice(element);
+            } else {
+                cells.copy_within((row - 1) * width..row * width, row * width);
+            }
+        }
     }
 }
 
