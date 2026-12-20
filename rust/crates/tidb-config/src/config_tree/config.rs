@@ -125,6 +125,9 @@ fn default_temp_storage_dir_name() -> &'static std::path::Path {
 #[serde(default)]
 #[allow(missing_docs)] // field docs live on the Go source; tags are the contract
 pub struct Config {
+    /// One routing policy for SQL operators. Each statement captures its own value.
+    #[serde(rename = "tiforth-enabled")]
+    pub tiforth_enabled: bool,
     #[serde(rename = "host")]
     pub host: String,
     #[serde(rename = "advertise-address")]
@@ -320,6 +323,22 @@ pub struct Config {
     pub cse: Cse,
 }
 
+fn tiforth_switch(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(value) if value == "on" => Ok(true),
+        Some(value) if value == "off" => Ok(false),
+        Some(value) => Err(format!(
+            "TIDB_TIFORTH_ENABLED must be on or off, got {value:?}"
+        )),
+    }
+}
+
+/// Validate the process default before the node loads TOML overrides.
+pub fn tiforth_process_default() -> Result<bool, String> {
+    tiforth_switch(std::env::var_os("TIDB_TIFORTH_ENABLED").as_deref())
+}
+
 impl Default for Config {
     // Go `DefaultConfig` / `defaultConf`.
     fn default() -> Self {
@@ -328,6 +347,8 @@ impl Default for Config {
             .to_string_lossy()
             .into_owned();
         Config {
+            // The harness can supply a process default. An explicit TOML value wins.
+            tiforth_enabled: tiforth_process_default().unwrap_or_else(|error| panic!("{error}")),
             host: DEF_HOST.into(),
             advertise_address: String::new(),
             port: DEF_PORT,
@@ -934,6 +955,30 @@ mod tests {
     use super::*;
 
     static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn tiforth_enabled_is_a_boolean_override() {
+        assert_eq!(tiforth_switch(None), Ok(true));
+        assert_eq!(tiforth_switch(Some("on".as_ref())), Ok(true));
+        assert_eq!(tiforth_switch(Some("off".as_ref())), Ok(false));
+        for invalid in ["", "0", "1", "false", "true", "OFF", "ON", "off "] {
+            assert_eq!(
+                tiforth_switch(Some(invalid.as_ref())).unwrap_err(),
+                format!("TIDB_TIFORTH_ENABLED must be on or off, got {invalid:?}")
+            );
+        }
+        let default_on = Config::default().tiforth_enabled;
+        assert_eq!(tiforth_process_default(), Ok(default_on));
+        assert_eq!(
+            toml::from_str::<Config>("").unwrap().tiforth_enabled,
+            default_on
+        );
+        for enabled in [true, false] {
+            let config: Config = toml::from_str(&format!("tiforth-enabled = {enabled}")).unwrap();
+            assert_eq!(config.tiforth_enabled, enabled);
+        }
+        assert!(toml::from_str::<Config>("tiforth-enabled = 2").is_err());
+    }
 
     #[test]
     fn skip_grant_table_validation_has_both_effective_uid_outcomes() {

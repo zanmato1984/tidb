@@ -1094,6 +1094,39 @@ fn a_coprocessor_warning_reaches_both_the_show_warnings_buffer_and_the_wire_coun
     );
 }
 
+/// A serialized response delivers its original message bytes to SHOW WARNINGS.
+#[test]
+fn coprocessor_mysql_message_preserves_raw_bytes_and_presence() {
+    use prost::Message;
+    use tidb_copr::response_channel::ResponseChannel;
+    use tidb_distsql::select_response::SelectResult;
+    let mut session = Session::new();
+    let ctx = tidb_sessionctx::StmtContext::for_query();
+    let response = tidb_proto::tipb::SelectResponse {
+        warnings: vec![
+            tidb_proto::tipb::Error { code: Some(1292), msg: Some("old display".into()),
+                mysql_message: Some(b"Truncated incorrect INTEGER value: '\xff'".to_vec()) },
+            tidb_proto::tipb::Error { code: Some(1292), msg: Some("old empty".into()),
+                mysql_message: Some(vec![]) },
+            tidb_proto::tipb::Error { code: Some(1292), msg: Some("legacy UTF-8".into()),
+                mysql_message: None },
+        ],
+        ..Default::default()
+    };
+    let mut source = ResponseChannel::new();
+    source.push_result(response.encode_to_vec().into()).unwrap();
+    source.finish().unwrap();
+    let mut select = source.into_select_iter(Vec::new(), Vec::new(), ctx.cop_warning_sink());
+    assert_eq!(select.next_row().unwrap(), None);
+    select.close().unwrap();
+    session.drain_eval_warnings(&ctx);
+    let StmtOutput::Rows { rows, .. } = session.run_with_columns("SHOW WARNINGS").unwrap() else {
+        panic!("expected SHOW WARNINGS rows");
+    };
+    let messages: Vec<_> = rows.iter().map(|row| row[2].as_raw_bytes().unwrap()).collect();
+    assert_eq!(messages, [b"Truncated incorrect INTEGER value: '\xff'".as_slice(), b"", b"legacy UTF-8"]);
+}
+
 /// Whether a statement inherits the previous statement's warning buffer is a
 /// decision Go makes on the PARSED node: `ResetContextOfStmt` switches on
 /// `*ast.ShowStmt` and copies the outgoing context's entries forward only for
