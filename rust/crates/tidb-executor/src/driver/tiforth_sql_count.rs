@@ -6,6 +6,7 @@ use super::tiforth_sql_projection::{
     tiforth_sql_push::host_run::{NativeRead, RunOptions, StatementRound},
 };
 use super::tiforth_tasks::SpillKind;
+use super::tiforth_routes;
 use super::*;
 use crate::ExecError;
 use arrow_array::{Int64Array, RecordBatch};
@@ -200,6 +201,7 @@ pub(super) fn build_stream(
     // workers stay behind that cursor and its existing ordered merge.
     // The resident scalar state and the one open ordered group both use
     // the statement page account, regardless of the host spill setting.
+    tiforth_routes::forget();
     let binding = if statement.allows_tiforth_page_budget() {
         let settings = AggregateSettings::for_groups(ctx, groups)?;
         typed::bind_stream(
@@ -211,6 +213,7 @@ pub(super) fn build_stream(
             STREAM_TASKS,
         )?
     } else {
+        tiforth_routes::note_as("R16", "budget.no_page_budget");
         None
     };
     if let Some(typed) = binding {
@@ -237,7 +240,19 @@ pub(super) fn build_stream(
             declared: None,
         }));
     }
+    state.decisions.native_declined(plan, "R37");
     build_agg_from_child_exec(plan, descriptors, groups, true, child, ctx, register)
+}
+
+/// `agg_plan` stays native for `reason`, at the check `cause`.
+fn declined<T>(
+    state: &mut BuildState,
+    agg_plan: &PhysicalPlan,
+    reason: &'static str,
+    cause: &'static str,
+) -> Result<Option<T>, DriverError> {
+    state.decisions.native(agg_plan, reason, cause);
+    Ok(None)
 }
 
 /// The COUNT/aggregate route over `agg_plan` for the node built on `edge`
@@ -259,7 +274,7 @@ fn build_count(
     };
     let reopen = state.reopen_apply_inner;
     if reopen && mode != Mode::Run {
-        return Ok(None);
+        return declined(state, agg_plan, "R31", "hash_agg.reopened_test_mode");
     }
     let scoped = reopen.then(|| ctx.clone().with_coprocessor_worker_scope());
     let ctx = scoped.as_ref().unwrap_or(ctx);
@@ -281,17 +296,20 @@ fn build_count(
     // route runs resident and the hard limit applies as natively (CANCEL
     // 8175, LOG runs on). It is also taken while the statement collects
     // runtime stats (#17).
-    if !statement.allows_tiforth_page_budget()
-        || !(plan.hash_agg_routes(!agg.group_by_items.is_empty())
-            && (spill == SpillKind::None || mode == Mode::Run))
-    {
-        return Ok(None);
+    if !statement.allows_tiforth_page_budget() {
+        return declined(state, agg_plan, "R16", "budget.no_page_budget");
+    }
+    if !plan.hash_agg_routes(!agg.group_by_items.is_empty()) {
+        return declined(state, agg_plan, "R31", "hash_agg.scalar_spill_action");
+    }
+    if spill != SpillKind::None && mode != Mode::Run {
+        return declined(state, agg_plan, "R31", "hash_agg.spill_test_mode");
     }
     // The grouped COUNT probe runs one task and spills only in place of
     // the native serial loop.
     #[cfg(not(feature = "tiforth-product-hash-agg"))]
     if plan.tasks.get() > 1 || spill == SpillKind::Spilling {
-        return Ok(None);
+        return declined(state, agg_plan, "R31", "hash_agg.probe_parallel_or_spill");
     }
     #[cfg(feature = "tiforth-product-hash-agg")]
     let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
@@ -310,7 +328,6 @@ fn build_count(
             return Ok(Some(selected));
         }
     }
-    state.decisions.native(agg_plan, "R32");
     let reader_plan = match input_plan {
         PhysicalPlan::TableReader(_) => input_plan,
         #[cfg(feature = "tiforth-product-hash-agg")]
@@ -319,30 +336,39 @@ fn build_count(
         {
             only_child(input_plan)?
         }
-        _ => return Ok(None),
+        PhysicalPlan::Projection(_) => {
+            return declined(state, agg_plan, "R32", "hash_agg.source_projection");
+        }
+        _ => return declined(state, agg_plan, "R32", "hash_agg.source"),
     };
     let PhysicalPlan::TableReader(reader) = reader_plan else {
-        return Ok(None);
+        return declined(state, agg_plan, "R32", "hash_agg.source");
     };
     let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref() else {
-        return Ok(None);
+        return declined(state, agg_plan, "R32", "hash_agg.source_scan");
     };
-    if !tidb_config::tikvcfg::get_global_config()
+    let source = if !tidb_config::tikvcfg::get_global_config()
         .tikv_client
         .enable_chunk_rpc
-        || reader.store_type != tidb_kv::store_type::StoreType::TiKv
-        || scan.is_partition
-        || scan.dynamic_partition_access.is_some()
-        || !scan.group_by_col_idxs.is_empty()
     {
-        return Ok(None);
-    }
-    if scan
+        Some(("R16", "budget.chunk_rpc_off"))
+    } else if reader.store_type != tidb_kv::store_type::StoreType::TiKv {
+        Some(("R32", "hash_agg.source_store"))
+    } else if scan.is_partition || scan.dynamic_partition_access.is_some() {
+        Some(("R32", "hash_agg.source_partition"))
+    } else if !scan.group_by_col_idxs.is_empty() {
+        Some(("R32", "hash_agg.source_group_by"))
+    } else if scan
         .table
         .as_ref()
         .is_none_or(|table| table.read().is_common_handle)
     {
-        return Ok(None);
+        Some(("R32", "hash_agg.source_common_handle"))
+    } else {
+        None
+    };
+    if let Some((reason, cause)) = source {
+        return declined(state, agg_plan, reason, cause);
     }
     // Construction can shape the reader schema. Bind against that same
     // unopened reader; a rejection must not rebuild it or acquire its cursor.
@@ -373,11 +399,12 @@ fn build_count(
         child = if state.untraced {
             executor
         } else {
-            state.decisions.native(input_plan, "R33");
+            state.decisions.native(input_plan, "R33", "hash_agg.cast_projection");
             state.meter(input_plan, executor, ctx.statement_memory())
         };
     }
     let fragment = if ordinary_reader {
+        tiforth_routes::forget();
         // Reopened Apply retains the typed binding. The older key-only path
         // constructs its binding from the round's input and memory.
         let keyed = if !reopen && matches!(input_plan, PhysicalPlan::TableReader(_)) {
@@ -395,8 +422,12 @@ fn build_count(
         match keyed {
             KeyedMatch::Bound(binding) => Some(binding),
             other => {
+                // The key-only COUNT's own decline, unless the typed
+                // binding below is tried and notes its own.
+                tiforth_routes::note_as("R34", "count.keyed_shape");
                 #[cfg(feature = "tiforth-product-hash-agg")]
                 let typed_binding = if mode == Mode::Run {
+                    tiforth_routes::forget();
                     typed::bind(agg_plan, agg, child.as_ref(), None, settings, plan.tasks)?.map(
                         |bound| CountBinding {
                             product: ProductBinding::Typed(bound),
@@ -545,7 +576,9 @@ fn build_count(
         }));
     }
     if ordinary_reader {
-        state.decisions.native(agg_plan, "R38");
+        state.decisions.native_declined(agg_plan, "R38");
+    } else {
+        state.decisions.native(agg_plan, "R32", "hash_agg.reader_capability");
     }
     let native = build_agg_from_child_exec(
         agg_plan,
@@ -579,6 +612,7 @@ fn build_group_concat(
         return Ok(None);
     };
     let Some(proof) = typed::group_concat_proof(agg, reader_plan, ctx)? else {
+        // Not a bounded GROUP_CONCAT: the general route decides.
         return Ok(None);
     };
     let plan = tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::HashAgg {
@@ -594,6 +628,7 @@ fn build_group_concat(
         RouteSet::EMPTY,
     );
     let child = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
+    tiforth_routes::forget();
     let executor: Box<dyn Executor> = if let Some(binding) = typed::bind(
         agg_plan,
         agg,
@@ -647,7 +682,7 @@ fn build_group_concat(
             .hash_agg_workers(state, agg_plan.id(), native.workers)
             .wrap(executor)
     } else {
-        state.decisions.native(agg_plan, "R39");
+        state.decisions.native_declined(agg_plan, "R39");
         // Reuse the same unopened native projection and its physical child.
         build_agg_from_child_exec(
             agg_plan,

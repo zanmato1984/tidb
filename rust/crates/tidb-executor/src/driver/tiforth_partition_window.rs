@@ -19,6 +19,8 @@ use tiforth_operator::{
 
 const QUEUE_PAGES: usize = 1;
 
+use crate::driver::physical_builder::tiforth_routes::{decline_as, OrDecline};
+
 type BpContext = TaskContext<ArrowTypes>;
 type OpResult = Result<OpOutput<Page>, ArrowError>;
 
@@ -66,16 +68,16 @@ impl PartitionWindowBinding {
         buckets: NonZeroUsize,
     ) -> Option<Self> {
         let PhysicalPlan::Sort(sort) = sort_plan else {
-            return None;
+            return decline_as("R50", "window.partition.sort_source");
         };
         let [Expression::Column(partition)] = native.partition_by.as_slice() else {
-            return None;
+            return decline_as("R51", "window.partition.partition_keys");
         };
         let [(order, false)] = native.order_by.as_slice() else {
-            return None;
+            return decline_as("R51", "window.partition.order_keys");
         };
         let [group_item, order_item] = sort.by_items.as_slice() else {
-            return None;
+            return decline_as("R51", "window.partition.sort_keys");
         };
         let is_key = |item: &Expression, column: &tidb_expr::column::Column| matches!(item, Expression::Column(key) if key.unique_id == column.unique_id);
         if group_item.desc
@@ -83,17 +85,17 @@ impl PartitionWindowBinding {
             || !is_key(&group_item.expr, partition)
             || !is_key(&order_item.expr, order)
         {
-            return None;
+            return decline_as("R51", "window.partition.sort_keys");
         }
         let fields = reader.ret_field_types();
         if fields
             .iter()
             .any(|ty| ty.code() != FieldTypeCode::LongLong || ty.is_unsigned())
         {
-            return None;
+            return decline_as("R51", "window.partition.column_types");
         }
         // The Sort's pages: the reader's chunks.
-        let page_rows = NonZeroUsize::new(reader.max_chunk_size())?;
+        let page_rows = NonZeroUsize::new(reader.max_chunk_size()).or_decline_as("R45", "window.page_rows")?;
         let window = window::WindowBinding::bind_input(
             native,
             reader.schema(),
@@ -102,22 +104,22 @@ impl PartitionWindowBinding {
             ctx,
             page_rows,
         )?;
-        let json = window.json_binding()?;
+        let json = window.json_binding().or_decline_as("R51", "window.partition.function")?;
         let WindowFrame::Rows {
             start: FrameBound::Bounded(RowsBound::Following(start)),
             end: FrameBound::Bounded(RowsBound::Following(end)),
         } = json.frame
         else {
-            return None;
+            return decline_as("R51", "window.partition.frame");
         };
         if start == 0 || end < start {
-            return None;
+            return decline_as("R51", "window.partition.frame");
         }
         let keys = [
-            partition.index.try_into().ok()?,
-            order.index.try_into().ok()?,
+            partition.index.try_into().or_decline_as("R51", "window.partition.key_slot")?,
+            order.index.try_into().or_decline_as("R51", "window.partition.key_slot")?,
         ];
-        let partition_key = json.partition_keys.first()?;
+        let partition_key = json.partition_keys.first().or_decline_as("R51", "window.partition.partition_keys")?;
         let order_keys = keys.map(|slot| SortKey {
             slot,
             value_type: SortKeyType::Sql(partition_key.sql_type),
@@ -136,7 +138,7 @@ impl PartitionWindowBinding {
             page_rows,
             buckets,
         )
-        .ok()?;
+        .or_decline_as("R51", "window.partition.sort_bind")?;
         Some(Self {
             window,
             sort,

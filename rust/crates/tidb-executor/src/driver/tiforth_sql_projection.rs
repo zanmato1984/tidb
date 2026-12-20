@@ -17,6 +17,7 @@ use std::sync::{Mutex, Weak};
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
 use tidb_proto::tipb::ScalarFuncSig;
+use super::tiforth_routes::{self, OrDecline};
 #[path = "tiforth_sql_inner.rs"]
 pub(super) mod inner;
 use inner::Template;
@@ -76,7 +77,7 @@ fn input_fields_from<'a>(
 ) -> Option<Vec<LogicalField<'a>>> {
     let columns = &schema.columns;
     if columns.len() != types.len() {
-        return None;
+        return tiforth_routes::decline_as("R24", "input.column_count");
     }
     // The planner can carry one aggregate twice, once as the displayed
     // output and once for ORDER BY. Both slots retain the column identity.
@@ -88,10 +89,11 @@ fn input_fields_from<'a>(
         .map(|(index, (col, ty))| {
             let original = *first.entry(col.unique_id).or_insert(index);
             Some(LogicalField {
-                id: tiforth_binding::input_field_id(col.unique_id, original, index)?,
+                id: tiforth_binding::input_field_id(col.unique_id, original, index)
+                    .or_decline_as("R24", "input.field_id")?,
                 name: &col.orig_name,
                 nullable: nullable(ty),
-                sql_type: resolve(ty)?,
+                sql_type: resolve(ty).or_decline_as("R24", "input.field_type")?,
             })
         })
         .collect()
@@ -219,6 +221,7 @@ pub(super) fn bind(
     if !page_context(ctx) {
         return Ok(None);
     }
+    // `input_fields` notes its own declining check.
     let Some(fields) = input_fields(child) else {
         return Ok(None);
     };
@@ -402,7 +405,12 @@ fn bind_projection_traced(
 ) -> Result<Option<Binding>, DriverError> {
     // The host planner also represents column reordering and duplication as
     // a physical Projection. Bind those expressions against the same input.
-    if expressions.is_empty() || expressions.len() != outputs.len() {
+    if expressions.is_empty() {
+        tiforth_routes::note("projection.no_expressions");
+        return Ok(None);
+    }
+    if expressions.len() != outputs.len() {
+        tiforth_routes::note("projection.output_count");
         return Ok(None);
     }
     // Native EvaluatorSuite chooses the order of whole output columns
@@ -428,7 +436,10 @@ fn bind_projection_traced(
         ),
         None => tiforth_binding::attach_projection(expressions, input, moved_bytes, capabilities),
     })
-    .map_err(|refusal| log.record("Projection", refusal, plan)) else {
+    .map_err(|refusal| {
+        tiforth_routes::note_refusal("projection", &refusal);
+        log.record("Projection", refusal, plan)
+    }) else {
         return Ok(None);
     };
     let Ok(outputs) = outputs
@@ -439,7 +450,10 @@ fn bind_projection_traced(
             tiforth_binding::compatible_output(index, expr, &bound, &native).map(|()| (name, bound))
         })
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|refusal| log.record("Projection", refusal, plan))
+        .map_err(|refusal| {
+            tiforth_routes::note_refusal("projection.output", &refusal);
+            log.record("Projection", refusal, plan)
+        })
     else {
         return Ok(None);
     };
@@ -502,10 +516,18 @@ fn push_reader<'a>(
 /// They are also taken while the statement collects runtime stats: each
 /// plan id a route covers records them (`tiforth_route_stats`, #17).
 fn page_context(ctx: &crate::StmtContext) -> bool {
-    ctx.statement_memory().allows_tiforth_page_budget()
-        && tidb_config::tikvcfg::get_global_config()
-            .tikv_client
-            .enable_chunk_rpc
+    if !ctx.statement_memory().allows_tiforth_page_budget() {
+        tiforth_routes::note_as("R16", "budget.no_page_budget");
+        return false;
+    }
+    if !tidb_config::tikvcfg::get_global_config()
+        .tikv_client
+        .enable_chunk_rpc
+    {
+        tiforth_routes::note_as("R16", "budget.chunk_rpc_off");
+        return false;
+    }
+    true
 }
 
 pub(super) fn bind_selection(
@@ -517,7 +539,11 @@ pub(super) fn bind_selection(
     moved_bytes: &mut bool,
     reopen: bool,
 ) -> Result<Option<Binding>, DriverError> {
-    if !page_context(ctx) || matches!(only_child(plan)?, PhysicalPlan::TableDual(_)) {
+    if !page_context(ctx) {
+        return Ok(None);
+    }
+    if matches!(only_child(plan)?, PhysicalPlan::TableDual(_)) {
+        tiforth_routes::note("selection.table_dual_child");
         return Ok(None);
     }
     let Some(fields) = input_fields(child) else {
@@ -578,10 +604,10 @@ fn bind_predicate(
             .map(|c| c.ret_type.as_ref())
             .ne(child.ret_field_types().iter().map(Some))
     {
-        return None;
+        return tiforth_routes::decline("selection.output_not_input");
     }
     if filters.is_empty() {
-        return None;
+        return tiforth_routes::decline("selection.no_conditions");
     }
     let attached = match correlated {
         Some(bindings) => tiforth_binding::attach_reopened(filters, input, moved_bytes, bindings),
@@ -590,6 +616,7 @@ fn bind_predicate(
     let predicates = match attached {
         Ok(predicates) => predicates,
         Err(refusal) => {
+            tiforth_routes::note_refusal("selection", &refusal);
             log.record("Selection", refusal, plan);
             return None;
         }
@@ -598,7 +625,7 @@ fn bind_predicate(
         .into_iter()
         .map(predicate_truth)
         .collect::<Result<Vec<_>, _>>()
-        .ok()
+        .or_decline("selection.predicate_truth")
 }
 
 fn bind_composed(
@@ -825,6 +852,7 @@ impl ComposedRoot<'_> {
             // Keep the host's SelectionExec here so its Next must complete
             // before the parent Projection can enter a session function.
             *selection_root = false;
+            tiforth_routes::note_as("R20", "selection.kept_under_session_projection");
             sql_proof_trace!(
                 "TiForth SQL Projection preserved native Selection {}",
                 selection.id()
@@ -1142,6 +1170,7 @@ impl Binding {
         );
         let tasks = native.tasks.get();
         if self.correlated.is_some() && tasks != 1 {
+            tiforth_routes::note_as("R23", "projection.correlated_tasks");
             return Ok(None);
         }
         // TiForth evaluates a projection that needs an ordered lane on its
@@ -1156,6 +1185,7 @@ impl Binding {
                 "TiForth SQL Projection {} stays native: session services at {tasks} workers",
                 projection.id()
             );
+            tiforth_routes::note_as("R23", "projection.ordered_lane_tasks");
             return Ok(None);
         }
         Ok(Some((tasks, workers)))

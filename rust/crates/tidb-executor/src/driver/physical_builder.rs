@@ -2078,9 +2078,15 @@ fn build_window(
     #[cfg(feature = "tiforth")]
     let tasks = tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::Serial).tasks;
     #[cfg(feature = "tiforth")]
+    tiforth_routes::forget();
+    #[cfg(feature = "tiforth")]
     if partition {
         use tiforth_sql_projection::tiforth_sql_push::partition_window;
-        if let Some(reader_plan) = partition_window::reader_plan(child_plan) {
+        let reader_plan = partition_window::reader_plan(child_plan);
+        if reader_plan.is_none() {
+            tiforth_routes::note_as("R50", "window.partition.sort_source");
+        }
+        if let Some(reader_plan) = reader_plan {
             // A reader built for a route that then declined is dropped:
             // the native Sort builds its own.
             if let Some(route) = partition_window_route(
@@ -2091,7 +2097,11 @@ fn build_window(
             }
         }
     }
-    let child = build_with_state(child_plan, catalog, ctx, state, child_edge(plan, child_plan, Role::Child, edge, here))?;
+    let to_child = child_edge(plan, child_plan, Role::Child, edge, here);
+    #[cfg(feature = "tiforth")]
+    let child = tiforth_routes::keep(|| build_with_state(child_plan, catalog, ctx, state, to_child))?;
+    #[cfg(not(feature = "tiforth"))]
+    let child = build_with_state(child_plan, catalog, ctx, state, to_child)?;
     let window_plan = resolve_window_plan(window, child.schema())?;
     #[cfg(feature = "tiforth")]
     let child = {
@@ -2099,20 +2109,23 @@ fn build_window(
             is_window_reader, window, window_executor,
         };
         let mut child = child;
-        if can_build_tiforth_window(ctx, here)
-            && window::supports_source(child_plan, &window_plan)
-            && is_window_reader(&mut child)
-        {
-            if let Some(binding) = window::WindowBinding::bind(&window_plan, child.as_ref(), &meta, ctx) {
-                state.decisions.delegated(plan, &[]);
-                return Ok(window_executor(binding, child, meta, ctx, child_plan.id(), plan.id(), tasks));
+        if can_build_tiforth_window(ctx, here) {
+            if !window::supports_source(child_plan, &window_plan) {
+                // Under a declined partition route the child is its Sort:
+                // the partition route's cause stands.
+                if !partition {
+                    tiforth_routes::note("window.source");
+                }
+            } else if !is_window_reader(&mut child) {
+                tiforth_routes::note("window.reader");
+            } else {
+                tiforth_routes::forget();
+                if let Some(binding) = window::WindowBinding::bind(&window_plan, child.as_ref(), &meta, ctx) {
+                    state.decisions.delegated(plan, &[]);
+                    return Ok(window_executor(binding, child, meta, ctx, child_plan.id(), plan.id(), tasks));
+                }
             }
-            if tiforth_routes::recording() {
-                state.decisions.native(
-                    plan,
-                    window::decline_reason(&window_plan, child.ret_field_types()),
-                );
-            }
+            state.decisions.native_declined(plan, "R45");
         }
         child
     };
@@ -2153,10 +2166,15 @@ fn partition_window_route(
         is_window_reader, partition_window, partition_window_executor,
     };
     let here = state.routes_at(&edge);
-    if !can_build_tiforth_window(ctx, here)
-        || state.dummy_reader
-        || !ctx.statement_memory().allows_tiforth_serial_budget()
-    {
+    if !can_build_tiforth_window(ctx, here) {
+        return Ok(None);
+    }
+    if state.dummy_reader {
+        tiforth_routes::note_as("R50", "window.partition.dummy_reader");
+        return Ok(None);
+    }
+    if !ctx.statement_memory().allows_tiforth_serial_budget() {
+        tiforth_routes::note_as("R16", "budget.no_serial_budget");
         return Ok(None);
     }
     let reader_schema = plan_schema(reader_plan)?;
@@ -2169,6 +2187,7 @@ fn partition_window_route(
             })
     });
     if !same_columns {
+        tiforth_routes::note_as("R50", "window.partition.sort_columns");
         return Ok(None);
     }
     let reader_meta = ExecutorMeta::new(
@@ -2188,8 +2207,9 @@ fn partition_window_route(
         return Ok(None);
     };
     let reader_edge = child_edge(window_plan, reader_plan, Role::RouteReader, edge, here);
-    let mut reader = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
+    let mut reader = tiforth_routes::keep(|| build_with_state(reader_plan, catalog, ctx, state, reader_edge))?;
     if !is_window_reader(&mut reader) {
+        tiforth_routes::note_as("R50", "window.partition.reader");
         return Ok(None);
     }
     // The inner Sort's RU v2 recording (SortExec), which the route makes
@@ -2675,6 +2695,9 @@ struct DataReaderBuilder {
     /// TiForth fragment over its tasks' readers (#36), decided at build.
     #[cfg(feature = "tiforth")]
     fragment: Option<tiforth_sql_projection::inner::IndexJoinShape>,
+    /// Why the inner chain has no fragment, for its receipt (R14).
+    #[cfg(feature = "tiforth")]
+    fragment_cause: tiforth_routes::Cause,
     /// The building statement's host-parity recorder, when it records: the
     /// inner workers' events reach it as the builder drops.
     events: index_join_events::Events,
@@ -2765,6 +2788,10 @@ impl DataReaderBuilder {
         // Go `tbInfo.GetPartitionInfo() != nil && UseDynamicPartitionPrune()`.
         let partitioned =
             (table_info.get_partition_info().is_some() && !ctx.static_partition_prune()).then(|| Arc::clone(&table));
+        #[cfg(feature = "tiforth")]
+        let fragment = tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, ctx)?;
+        #[cfg(feature = "tiforth")]
+        let fragment_cause = tiforth_routes::take_cause("index_join.bind");
         Ok(Some(Self {
             route_subject: state.decisions.worker(),
             route_enabled: state.effective_switch(&ctx.statement_memory()),
@@ -2785,7 +2812,9 @@ impl DataReaderBuilder {
             runtime_stats: (!state.untraced).then(|| ctx.executor_runtime_stats_source().cloned()).flatten(),
             ruv2_metrics: ctx.ruv2_metrics().cloned(),
             #[cfg(feature = "tiforth")]
-            fragment: tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, ctx)?,
+            fragment,
+            #[cfg(feature = "tiforth")]
+            fragment_cause,
             events: index_join_events::current(),
         }))
     }
@@ -2821,7 +2850,23 @@ impl DataReaderBuilder {
                 | PhysicalPlan::StreamAgg(_)
                 | PhysicalPlan::HashJoin(_)
         ) {
-            decisions.native(plan, "R14");
+            let cause = if self.fragment.is_some() {
+                tiforth_routes::Cause::Borrowed("index_join.above_fragment")
+            } else {
+                self.fragment_cause.clone()
+            };
+            decisions.native(plan, "R14", cause);
+        }
+        #[cfg(not(feature = "tiforth"))]
+        if matches!(
+            plan,
+            PhysicalPlan::Projection(_)
+                | PhysicalPlan::Selection(_)
+                | PhysicalPlan::HashAgg(_)
+                | PhysicalPlan::StreamAgg(_)
+                | PhysicalPlan::HashJoin(_)
+        ) {
+            decisions.native(plan, "R14", "index_join.no_tiforth");
         }
         let memory = self.ctx.statement_memory();
         if let Err(error) = decisions.take(plan, &memory, self.route_enabled).record() {
@@ -6855,9 +6900,11 @@ fn build_selection(
 ) -> Result<BuiltSelection, DriverError> {
     let here = state.routes_at(&edge);
     #[cfg(feature = "tiforth")]
+    let outer_projection_offered = outer_projection.is_some();
     // A refused composition must not leave a second, one-shot fragment
     // under a recursive Projection. The retained child stays native.
-    let mut selection_root = here.contains(Route::Selection) && !(edge.reopen_cte && outer_projection.is_some());
+    #[cfg(feature = "tiforth")]
+    let mut selection_root = here.contains(Route::Selection) && !(edge.reopen_cte && outer_projection_offered);
     #[cfg(feature = "tiforth")]
     let scoped = (state.reopen_apply_inner && (selection_root || outer_projection.is_some()))
         .then(|| ctx.clone().with_coprocessor_worker_scope());
@@ -6884,7 +6931,7 @@ fn build_selection(
                 .table_access()
                 .is_some_and(|access| access.accept_scan_filter(&pushed, ctx))
         {
-            state.decisions.native(plan, "R17");
+            state.decisions.native(plan, "R17", "selection.pushed_to_scan");
             let output = unary_schema(plan, child.as_ref());
             if output.len() != child.schema().len() {
                 let expressions = output
@@ -6945,6 +6992,7 @@ fn build_selection(
             #[cfg(feature = "tiforth")]
             if selection_root {
                 let mut moved_bytes = false;
+                tiforth_routes::forget();
                 if let Some(binding) = tiforth_sql_projection::bind_selection(
                     plan,
                     child.as_mut(),
@@ -6994,6 +7042,17 @@ fn build_selection(
                 if moved_bytes {
                     filters = resolve_expressions(conditions, child.schema())?;
                 }
+            }
+            // The Selection route was open here and every attempt declined:
+            // a recursive composition (`selection_root` false from the
+            // start), the composed root (`try_project` noted why it kept
+            // this Selection native) or the standalone binding.
+            #[cfg(feature = "tiforth")]
+            if here.contains(Route::Selection) {
+                if edge.reopen_cte && outer_projection_offered {
+                    tiforth_routes::note_as("R15", "selection.recursive_composition");
+                }
+                state.decisions.native_declined(plan, "R19");
             }
             Box::new(SelectionExec::new(
                 meta(ctx, plan, schema),
@@ -7279,6 +7338,7 @@ fn build_with_state(
             if projection_root {
                 let reader_plan = only_child(plan)?;
                 let mut moved_bytes = false;
+                tiforth_routes::forget();
                 if let Some(binding) = tiforth_sql_projection::bind(
                     plan, child.as_mut(), &mut expressions, &meta, ctx, &mut moved_bytes,
                     state.reopen_apply_inner,
@@ -7287,7 +7347,13 @@ fn build_with_state(
                     // instance. A refusal leaves the original native plan.
                     if let Some((tasks, workers)) = binding
                         .pull_tasks(plan, child.as_ref(), meta.max_chunk_size(), ctx, state)?
-                        .filter(|_| !edge.reopen_cte || binding.can_reopen())
+                        .filter(|_| {
+                            let reopens = !edge.reopen_cte || binding.can_reopen();
+                            if !reopens {
+                                tiforth_routes::note_as("R15", "projection.recursive_cannot_reopen");
+                            }
+                            reopens
+                        })
                     {
                         let executor = if edge.reopen_cte {
                             binding.retained_executor(
@@ -7304,6 +7370,7 @@ fn build_with_state(
                         return Ok(state.meter(plan, executor, ctx.statement_memory()));
                     }
                 }
+                state.decisions.native_declined(plan, "R18");
                 // The native physical template was never mutated. Re-resolve
                 // only if a refused fragment had taken an owned literal.
                 if moved_bytes {
@@ -7477,10 +7544,16 @@ fn build_with_state(
             }
             let use_v2 = native_hash_join_uses_v2(join, ctx);
             #[cfg(feature = "tiforth")]
-            if let Some(binding) = hashjoin_root
-                .then(|| tiforth_sql_projection::hashjoin::bind(plan, join, ctx, use_v2))
-                .flatten()
-            {
+            let binding = hashjoin_root.then(|| {
+                tiforth_routes::forget();
+                let binding = tiforth_sql_projection::hashjoin::bind(plan, join, ctx, use_v2);
+                if binding.is_none() {
+                    state.decisions.native_declined(plan, "R41");
+                }
+                binding
+            }).flatten();
+            #[cfg(feature = "tiforth")]
+            if let Some(binding) = binding {
                 use tiforth_sql_projection::hashjoin::{BuiltJoin, executor};
                 let [left_plan, right_plan] = plan.children() else {
                     unreachable!("the bound join has two children");
@@ -7501,7 +7574,7 @@ fn build_with_state(
                         return Ok(state.meter_as(plan, executor, ctx.statement_memory(), region));
                     }
                     BuiltJoin::Native(readers) => {
-                        state.decisions.native(plan, "R42");
+                        state.decisions.native_declined(plan, "R42");
                         readers
                     }
                 };

@@ -16,8 +16,13 @@
 //! - `shuffle`: `1` built below a Shuffle, where no route is taken; `2` a
 //!   Shuffle worker's root, where only StreamAgg is (#34);
 //! - `allowed`: `policy.allows && edge.admits`;
-//! - `open` / `pull`: how the parent opens and pulls the node.
+//! - `open` / `pull`: how the parent opens and pulls the node;
+//! - `route`: the node's receipt as built with the switch on (#refine:#153):
+//!   `tiforth`, `folded`, `host`, or `native` with its inventory reason and
+//!   cause; `/<part>` records follow for a host driver's matching. Nodes a
+//!   route built without `build_with_state` follow the case as `+` lines.
 use super::tiforth_route_edge::record;
+use super::tiforth_routes::{capture, Row};
 use super::*;
 
 const ALL_ON: &[Route] = &[
@@ -93,7 +98,8 @@ impl Fixture {
     }
 
     /// The per-node route table of `sql`'s executor tree, built (not
-    /// opened) with `grants` on, as `query_build_state` reads them.
+    /// opened) with `grants` on, as `query_build_state` reads them, with
+    /// each node's receipt.
     fn table(&self, sql: &str, grants: &[Route], tune: Tune) -> Vec<String> {
         let ctx = self.ctx(tune);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
@@ -103,9 +109,25 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let state = query_build_state_with(&query, &ctx, grants);
-        let (built, entries) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
+        let ((built, entries), mut routes) =
+            capture::rows(|| record::entries(|| build_root(&physical, &self.catalog, &ctx, state)));
         drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
-        entries.iter().map(row).collect()
+        let mut table: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                let id = entry.plan.rsplit('_').next().unwrap();
+                let mut line = row(entry);
+                line.push_str(" route=");
+                line.push_str(&take_route(&mut routes, id));
+                line
+            })
+            .collect();
+        while let Some(first) = routes.first() {
+            let id = first.node.split('/').next().unwrap().to_owned();
+            let operator = first.operator.clone();
+            table.push(format!("+ {operator}_{id} route={}", take_route(&mut routes, &id)));
+        }
+        table
     }
 }
 
@@ -176,6 +198,29 @@ fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
         // below a Shuffle.
         ("shuffle_stream_agg_source_limit", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM (SELECT * FROM t WHERE a > 5 LIMIT 100) x GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
     ]
+}
+
+/// The receipt of node `id` (the first one recorded, as nodes reopen in
+/// order), followed by its `/<part>` records; `-` when it recorded none.
+fn take_route(routes: &mut Vec<Row>, id: &str) -> String {
+    let Some(at) = routes.iter().position(|r| r.node == id) else {
+        return "-".to_owned();
+    };
+    let mut text = receipt(&routes.remove(at));
+    let prefix = format!("{id}/");
+    while let Some(at) = routes.iter().position(|r| r.node.starts_with(&prefix)) {
+        let part = routes.remove(at);
+        text.push_str(&format!(" {}={}", &part.node[id.len()..], receipt(&part)));
+    }
+    text
+}
+
+fn receipt(row: &Row) -> String {
+    match (&row.reason, &row.folded_into) {
+        (Some((reason, cause)), _) => format!("native:{reason}:{cause}"),
+        (None, Some(owner)) => format!("folded:{owner}"),
+        (None, None) => row.engine.to_owned(),
+    }
 }
 
 fn row(entry: &record::Entry) -> String {

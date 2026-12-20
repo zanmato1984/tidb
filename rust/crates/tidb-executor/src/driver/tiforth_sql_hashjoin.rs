@@ -17,6 +17,7 @@ use tiforth_operator::hash_join::{
 };
 use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use tiforth_types::RecordBatchLayout;
+use crate::driver::physical_builder::tiforth_routes::{self, decline_as, OrDecline};
 
 #[derive(Debug)]
 enum JoinError {
@@ -72,26 +73,28 @@ struct InputBinding {
     key: usize,
 }
 
+/// The inputs are R42 in the inventory; the join's own checks are R41.
 fn bind_input(plan: &PhysicalPlan, key: &Column) -> Option<InputBinding> {
     if !matches!(plan, PhysicalPlan::TableReader(_)) {
-        return None;
+        return decline_as("R42", "hashjoin.input.not_table_reader");
     }
-    let native = plan_schema(plan).ok()?;
+    let native = plan_schema(plan).or_decline_as("R42", "hashjoin.input.schema")?;
     let [_, _] = native.columns.as_slice() else {
-        return None;
+        return decline_as("R42", "hashjoin.input.column_count");
     };
     let key = native
         .columns
         .iter()
-        .position(|col| col.unique_id == key.unique_id)?;
+        .position(|col| col.unique_id == key.unique_id)
+        .or_decline_as("R42", "hashjoin.input.key_not_column")?;
     let id = 1 - key;
-    let key_ty = native.columns[key].ret_type.as_ref()?;
-    let id_ty = native.columns[id].ret_type.as_ref()?;
+    let key_ty = native.columns[key].ret_type.as_ref().or_decline_as("R42", "hashjoin.input.field_type")?;
+    let id_ty = native.columns[id].ret_type.as_ref().or_decline_as("R42", "hashjoin.input.field_type")?;
     let signed_bigint = |ty: &FieldType| {
         ty.code() == tidb_datatype::FieldTypeCode::LongLong && !ty.is_unsigned() && !ty.is_array()
     };
     if !signed_bigint(key_ty) || !signed_bigint(id_ty) || !nullable(key_ty) || nullable(id_ty) {
-        return None;
+        return decline_as("R42", "hashjoin.input.column_types");
     }
     let fields: Vec<_> = native
         .columns
@@ -174,38 +177,48 @@ pub(in crate::driver::physical_builder) fn bind(
     ctx: &crate::StmtContext,
     use_v2: bool,
 ) -> Option<JoinBinding> {
-    if !ctx.statement_memory().allows_tiforth_page_budget()
-        || join.join_type != LogicalJoinType::Inner
-        || join.is_null_eq.iter().any(|&value| value)
-        || !join.na_equal_conditions.is_empty()
-        || !join.left_conditions.is_empty()
-        || !join.right_conditions.is_empty()
-        || !join.other_conditions.is_empty()
-        || !join.default_values.is_empty()
-        || join.inner_child_idx > 1
-    {
-        return None;
+    let declined = if !ctx.statement_memory().allows_tiforth_page_budget() {
+        Some(("R16", "budget.no_page_budget"))
+    } else if join.join_type != LogicalJoinType::Inner {
+        Some(("R41", "hashjoin.join_type"))
+    } else if join.is_null_eq.iter().any(|&value| value) {
+        Some(("R41", "hashjoin.null_safe_key"))
+    } else if !join.na_equal_conditions.is_empty() {
+        Some(("R41", "hashjoin.null_aware"))
+    } else if !join.left_conditions.is_empty() || !join.right_conditions.is_empty() {
+        Some(("R41", "hashjoin.side_conditions"))
+    } else if !join.other_conditions.is_empty() {
+        Some(("R41", "hashjoin.other_conditions"))
+    } else if !join.default_values.is_empty() {
+        Some(("R41", "hashjoin.default_values"))
+    } else if join.inner_child_idx > 1 {
+        Some(("R41", "hashjoin.inner_child"))
+    } else {
+        None
+    };
+    if let Some((reason, cause)) = declined {
+        return decline_as(reason, cause);
     }
     let [equal] = join.equal_conditions.as_slice() else {
-        return None;
+        return decline_as("R41", "hashjoin.key_count");
     };
     if equal.pb_code() != ScalarFuncSig::EqInt {
-        return None;
+        return decline_as("R41", "hashjoin.key_signature");
     }
     let [left_key] = join.left_join_keys.as_slice() else {
-        return None;
+        return decline_as("R41", "hashjoin.key_count");
     };
     let [right_key] = join.right_join_keys.as_slice() else {
-        return None;
+        return decline_as("R41", "hashjoin.key_count");
     };
     let [left, right] = plan.children() else {
-        return None;
+        return decline_as("R41", "hashjoin.child_count");
     };
     let inputs = [bind_input(left, left_key)?, bind_input(right, right_key)?];
-    let left_schema = plan_schema(left).ok()?;
-    let right_schema = plan_schema(right).ok()?;
-    let offsets =
-        physical_join_output_offsets(plan, join.join_type, &left_schema, &right_schema).ok()?;
+    let left_schema = plan_schema(left).or_decline_as("R42", "hashjoin.input.schema")?;
+    let right_schema = plan_schema(right).or_decline_as("R42", "hashjoin.input.schema")?;
+    let offsets = physical_join_output_offsets(plan, join.join_type, &left_schema, &right_schema)
+        .or_decline_as("R42", "hashjoin.output.offsets")?;
     let [left_key, right_key] = inputs.each_ref().map(|binding| binding.key);
     let left_id = 1 - left_key;
     let right_id = 1 - right_key;
@@ -223,7 +236,7 @@ pub(in crate::driver::physical_builder) fn bind(
             Field::new("rk", DataType::Int64, true),
         ])
         .project(&output_offsets)
-        .ok()?,
+        .or_decline_as("R42", "hashjoin.output.schema")?,
     );
     let output = offsets
         .into_iter()
@@ -568,12 +581,14 @@ pub(in crate::driver::physical_builder) fn executor(
             .and_then(|reader| reader.downcast_mut::<crate::table_reader::TableReaderExecutor>())
             .is_some_and(|reader| reader.supports_tiforth_input())
     }) {
+        tiforth_routes::note_as("R42", "hashjoin.input.reader_capability");
         return Ok(BuiltJoin::Native(readers));
     }
     let [Some(left_fields), Some(right_fields)] = readers
         .each_ref()
         .map(|reader| input_fields(reader.as_ref()))
     else {
+        tiforth_routes::note_as("R42", "hashjoin.input.fields");
         return Ok(BuiltJoin::Native(readers));
     };
     let left_declared = RecordBatchLayout::new(
@@ -604,6 +619,7 @@ pub(in crate::driver::physical_builder) fn executor(
         output_rows: NonZeroUsize::new(meta.max_chunk_size()).expect("nonempty host chunks"),
     };
     let Ok(template) = HashJoinTemplate::bind(plan, execution, spillable) else {
+        tiforth_routes::note_as("R42", "hashjoin.template");
         return Ok(BuiltJoin::Native(readers));
     };
     for reader in &mut readers {

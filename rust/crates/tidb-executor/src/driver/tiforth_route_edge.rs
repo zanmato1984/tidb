@@ -119,6 +119,13 @@ impl RouteSet {
     pub(super) const fn intersection(self, other: RouteSet) -> RouteSet {
         RouteSet(self.0 & other.0)
     }
+
+    /// The routes of `self` not in `other`.
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn difference(self, other: RouteSet) -> RouteSet {
+        RouteSet(self.0 & !other.0)
+    }
 }
 
 impl std::fmt::Debug for RouteSet {
@@ -571,6 +578,27 @@ pub(super) struct RoutePolicy {
     routes: RouteSet,
     /// The COUNT route's mode, `Some` exactly when `routes` has COUNT.
     count_mode: Option<super::tiforth_sql_count::Mode>,
+    /// Why a route is missing from `routes` (`missing`).
+    narrowed: Narrowed,
+}
+
+/// The statement-level restrictions behind a [`RoutePolicy`], for the
+/// executor route receipt (`missing`).
+#[cfg(feature = "tiforth")]
+#[derive(Clone, Copy, Default)]
+struct Narrowed {
+    /// A set operation (`QueryStmt::SetOpr`): no route.
+    set_operation: bool,
+    /// SELECT ... FOR UPDATE / LOCK IN SHARE MODE: no HashJoin, no Window.
+    select_lock: bool,
+    /// A prepared execution: no HashJoin, no Window.
+    prepared: bool,
+    /// A DML statement's source: Projection and Selection only.
+    dml_source: bool,
+    /// A detached parallel Apply worker (`for_apply_worker`).
+    apply_worker: bool,
+    /// Routes a test removed (`restrict_to`).
+    restricted: RouteSet,
 }
 
 #[cfg(feature = "tiforth")]
@@ -581,10 +609,16 @@ impl RoutePolicy {
         enabled: bool,
     ) -> Self {
         let select = enabled && matches!(query, tidb_ast::QueryStmt::Select(_));
-        let unlocked = select
-            && matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_none())
-            && !ctx.is_prepared_execution();
+        let select_lock = matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_some());
+        let prepared = ctx.is_prepared_execution();
+        let unlocked = select && !select_lock && !prepared;
         RoutePolicy {
+            narrowed: Narrowed {
+                set_operation: !matches!(query, tidb_ast::QueryStmt::Select(_)),
+                select_lock,
+                prepared,
+                ..Narrowed::default()
+            },
             enabled,
             routes: RouteSet::EMPTY
                 .with_if(Route::Count, select)
@@ -605,6 +639,10 @@ impl RoutePolicy {
                 .with_if(Route::Projection, enabled)
                 .with_if(Route::Selection, enabled),
             count_mode: None,
+            narrowed: Narrowed {
+                dml_source: true,
+                ..Narrowed::default()
+            },
         }
     }
 
@@ -612,6 +650,7 @@ impl RoutePolicy {
     /// routing controls to host applications.
     #[cfg(test)]
     pub(super) fn restrict_to(mut self, eligible: RouteSet) -> Self {
+        self.narrowed.restricted = self.routes.difference(eligible);
         self.routes = self.routes.intersection(eligible);
         self.count_mode = self.count_mode.filter(|_| eligible.contains(Route::Count));
         self
@@ -623,6 +662,31 @@ impl RoutePolicy {
             enabled: self.enabled,
             routes: self.routes.intersection(RouteSet::APPLY_INNER.union(RouteSet::APPLY_WORKER_WIDE)),
             count_mode: self.count_mode,
+            narrowed: Narrowed {
+                apply_worker: true,
+                ..self.narrowed
+            },
+        }
+    }
+
+    /// The inventory reason and receipt cause for `route` missing from this
+    /// policy, the first restriction that removed it.
+    pub(super) fn missing(&self, route: Route) -> (&'static str, &'static str) {
+        let n = &self.narrowed;
+        if n.restricted.contains(route) {
+            ("R55", "policy.test_restriction")
+        } else if n.dml_source {
+            ("R10", "policy.dml_source")
+        } else if n.set_operation {
+            ("R09", "policy.set_operation")
+        } else if n.select_lock && matches!(route, Route::HashJoin | Route::Window) {
+            ("R09", "policy.select_lock")
+        } else if n.prepared && matches!(route, Route::HashJoin | Route::Window) {
+            ("R09", "policy.prepared_execution")
+        } else if n.apply_worker {
+            ("R13", "policy.apply_worker")
+        } else {
+            ("R09", "policy.unlisted")
         }
     }
 
