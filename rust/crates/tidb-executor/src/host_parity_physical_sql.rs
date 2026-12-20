@@ -16,6 +16,43 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Go unistore `buildPrewriteLock` stores an old-format row value as v2
+/// (`encodeFromOldRow`). Upstream Rust unistore stores it as written, so the
+/// archived Go records are converted before they reach the native store.
+fn go_unistore_row_value(key: &[u8], value: Vec<u8>) -> Vec<u8> {
+    let key = tidb_rowcodec::remove_keyspace_prefix(
+        key,
+        tidb_config_kerneltype::is_classic(),
+        tidb_intest::IN_TEST,
+        tidb_txnkv::standalone_tidb(),
+    );
+    if !tidb_rowcodec::is_row_key(key) {
+        return value;
+    }
+    assert!(!value.is_empty(), "empty encoded table row");
+    if tidb_rowcodec::is_new_format(&value) {
+        return value;
+    }
+    let (mut ids, mut datums) = (Vec::new(), Vec::new());
+    let mut input = value.as_slice();
+    while input.len() > 1 {
+        let (rest, id) = tidb_codec::decode_one(input).unwrap();
+        let (rest, datum) = tidb_codec::decode_one(rest).unwrap();
+        ids.push(id.get_int64());
+        datums.push(datum);
+        input = rest;
+    }
+    let mut encoded = Vec::new();
+    tidb_rowcodec::encode_row(
+        Some(&tidb_datatype::SessionTimeZone::utc()),
+        &ids,
+        &datums,
+        &mut encoded,
+    )
+    .unwrap();
+    encoded
+}
+
 // Observe the actual physical reader of this SQL statement before Selection.
 static READER_PAGES: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
 
@@ -105,10 +142,8 @@ fn archived_selection() {
         for rec in input["records"].as_array().unwrap() {
             let key_hex = rec["key_hex"].as_str().unwrap();
             let key = Key::from_bytes(bytes(key_hex));
-            fixture
-                .store
-                .set(key.clone(), bytes(rec["value_hex"].as_str().unwrap()))
-                .unwrap();
+            let value = go_unistore_row_value(key.as_bytes(), bytes(rec["value_hex"].as_str().unwrap()));
+            fixture.store.set(key.clone(), value).unwrap();
             let actual = fixture.store.get(&key).unwrap();
             readback.push(json!({"key_hex":hex(key.as_bytes()), "value_hex":hex(&actual)}));
         }

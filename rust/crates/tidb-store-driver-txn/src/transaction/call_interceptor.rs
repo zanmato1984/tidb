@@ -187,7 +187,7 @@ impl RpcInterceptor for CallInterceptor {
                                 None => response.await,
                                 Some(cancel) => tokio::select! {
                                     biased;
-                                    result = response => result,
+                                    result = tidb_txnkv::rpc::cancellable_pessimistic_wait(response) => result,
                                     _ = cancel.cancelled() => Err(tikv_client::Error::ContextCanceled),
                                 },
                             }

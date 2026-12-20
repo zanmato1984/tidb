@@ -108,14 +108,20 @@ pub struct RpcClient {
     send_hook: Arc<Mutex<Option<UnistoreRPCClientSendHook>>>,
 }
 
+/// Withdraws an abandoned cancellable wait's waiter. Other abandoned waits
+/// keep upstream behavior: the waiter stays until its own timeout or wake-up.
 struct PessimisticWaitGuard<'a> {
     client: &'a RpcClient,
     start_ts: u64,
+    cancel_on_drop: bool,
     pending: Option<PessimisticLockWait>,
 }
 
 impl Drop for PessimisticWaitGuard<'_> {
     fn drop(&mut self) {
+        if !self.cancel_on_drop {
+            return;
+        }
         if let Some(wait) = self.pending.take() {
             self.client
                 .lock()
@@ -455,6 +461,7 @@ impl tikv_client::tikv::Client for RpcClient {
             let mut waiting = PessimisticWaitGuard {
                 client: self,
                 start_ts: request.start_version,
+                cancel_on_drop: tidb_txnkv::rpc::in_cancellable_pessimistic_wait(),
                 pending: Some(wait),
             };
             let result = tokio::task::spawn_blocking(move || waiter.wait())

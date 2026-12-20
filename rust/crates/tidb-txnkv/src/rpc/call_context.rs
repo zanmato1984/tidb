@@ -20,6 +20,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+tokio::task_local! {
+    static CANCELLABLE_PESSIMISTIC_WAIT: ();
+}
+
+/// Runs `future` as a pessimistic lock dispatch whose caller may abandon the
+/// wait. Only calls built with
+/// [`UnaryCallContext::with_cancellable_pessimistic_wait`] enter this scope.
+pub async fn cancellable_pessimistic_wait<F: std::future::Future>(future: F) -> F::Output {
+    CANCELLABLE_PESSIMISTIC_WAIT.scope((), future).await
+}
+
+/// Whether the current dispatch runs inside [`cancellable_pessimistic_wait`].
+#[must_use]
+pub fn in_cancellable_pessimistic_wait() -> bool {
+    CANCELLABLE_PESSIMISTIC_WAIT.try_with(|_| ()).is_ok()
+}
+
 /// Cloneable caller-owned cancellation state for one or more storage calls
 /// (Go's `ctx.Done()`). Cancellation is monotonic and can be triggered from
 /// any thread while the synchronous caller waits.
@@ -309,5 +326,17 @@ impl CancelHandle {
     #[must_use]
     pub fn unary_cancellation(&self) -> UnaryCancellation {
         self.cancellation.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn only_the_scoped_dispatch_is_a_cancellable_pessimistic_wait() {
+        assert!(!in_cancellable_pessimistic_wait());
+        assert!(cancellable_pessimistic_wait(async { in_cancellable_pessimistic_wait() }).await);
+        assert!(!in_cancellable_pessimistic_wait());
     }
 }
