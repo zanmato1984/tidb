@@ -24,9 +24,8 @@ use tiforth_operator::spill::{
     SpillFuture, SpillPosition, SpillRead, SpillReader, SpillRun, SpillService, SpillWriter,
 };
 
-// TiForth's spill page codec, from the linked TiForth checkout.
-#[path = "../../../../../../tiforth/test-support/fixtures/benches/spill_page.rs"]
-mod page;
+// TiForth's spill page codec (tiforth_operator::spill::page, #refine:#119).
+use tiforth_operator::spill::page;
 
 #[path = "tiforth_spill_buffered.rs"]
 mod buffered;

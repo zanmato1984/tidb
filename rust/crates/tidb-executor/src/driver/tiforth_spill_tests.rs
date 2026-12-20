@@ -580,6 +580,34 @@ fn native_spill_failed_append_discards_the_healthy_tail_on_the_work_lane() {
 }
 
 #[test]
+fn buffered_spill_refuses_a_page_with_other_schema_metadata_and_refunds() {
+    for method in [
+        SpillEncryptionMethod::Plaintext,
+        SpillEncryptionMethod::Aes128Ctr,
+    ] {
+        let (dir, statement, spill, storage) = setup(method, -1);
+        let input = batch(&statement);
+        let before = statement.stmt_tracker().bytes_consumed();
+        let writer = block_on(spill.open_buffered_run(input.schema())).unwrap();
+        let writer = block_on(writer.append(input.clone())).unwrap();
+        assert!(statement.stmt_tracker().bytes_consumed() > before);
+        let mut metadata = input.schema().metadata().clone();
+        metadata.insert("tiforth", "group-run/v2");
+        let other = Arc::new(Schema::new_with_metadata(
+            input.schema().fields().clone(),
+            metadata,
+        ));
+        let wrong_schema = RecordBatch::try_new(other, input.columns().to_vec()).unwrap();
+        drop(input);
+        assert!(matches!(
+            block_on(writer.append(wrong_schema)),
+            Err(ArrowError::SchemaError(_))
+        ));
+        assert_clean(&dir, &statement, &spill, &storage);
+    }
+}
+
+#[test]
 fn native_spill_admits_the_actual_aes_read_scratch_separately_from_write_scratch() {
     let method = SpillEncryptionMethod::Aes128Ctr;
     let (dir, statement, spill, storage) = setup(method, -1);
