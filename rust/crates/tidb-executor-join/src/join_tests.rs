@@ -1155,3 +1155,50 @@ fn an_outer_task_charges_its_outer_match() {
     assert_eq!(outer.settle_bytes(), chunk_bytes + 3);
     assert!(!outer.outer_matched(1));
 }
+
+/// #tiforth-general:#51: a parallel probe cut off by an error (here the probe
+/// child failing partway, with probe runs dispatched before it) still ends
+/// at Close: Close returns, and the build side's charge is back to zero, as
+/// in Go once Close has waited for its join workers.
+#[test]
+fn close_after_a_failed_parallel_probe_returns_the_build_charge() {
+    let rows = 10_000i64;
+    let side: Vec<Vec<Datum>> = (0..rows)
+        .map(|i| vec![Datum::Int(i % 1000), Datum::Int(i)])
+        .collect();
+    let mut probe = RowSource::new(side.clone(), 2);
+    probe.fail_after = Some(6 * CHUNK);
+    let mut join = JoinExec::new(
+        ExecutorMeta::new(schema_of(4), 1, CHUNK, CHUNK),
+        JoinKind::Inner,
+        vec![eq_on(0, 0, 2)],
+        Box::new(probe),
+        Box::new(RowSource::new(side, 2)),
+        NoColumns,
+        StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
+    );
+    join.set_parallelism(5);
+    join.open().unwrap();
+    let mut req = join.new_chunk();
+    let error = loop {
+        match join.next(&mut req) {
+            Ok(()) => assert!(req.num_rows() > 0, "the probe ended before its child failed"),
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        format!("{error:?}").contains("inner reader failed"),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        join.parallel_probe_windows() > 0,
+        "the probe did not run on the workers"
+    );
+    assert!(join.build_charge().expect("the build side was read").0 > 0);
+    join.close().unwrap();
+    assert_eq!(
+        join.build_charge(),
+        Some((0, 0)),
+        "Close kept the build side's charge after a failed probe"
+    );
+}

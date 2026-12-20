@@ -14,11 +14,11 @@
 
 use super::*;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering::SeqCst},
     Condvar,
+    atomic::{AtomicUsize, Ordering::SeqCst},
 };
 use tidb_datatype::{Datum, FieldTypeCode};
-use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes};
+use tidb_executor_join::joiner::{JoinType, JoinerChunkSizes, new_joiner};
 use tidb_expr::column::{Column, CorrelatedColumn};
 
 // One-chunk outer fixture; production no longer composes serial lanes.
@@ -162,6 +162,21 @@ fn fixture(
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
 ) {
+    fixture_with_workers(4, ordered, cache, inner_rows, failure, gate)
+}
+
+fn fixture_with_workers(
+    worker_count: usize,
+    ordered: bool,
+    cache: bool,
+    inner_rows: usize,
+    failure: u8,
+    gate: Option<Arc<Gate>>,
+) -> (
+    ParallelNestedLoopApplyExec,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
     let ty = FieldType::new(FieldTypeCode::LongLong);
     let column = Column::new(1, ty.clone());
     let schema = Schema::new(vec![column.clone()]);
@@ -186,7 +201,7 @@ fn fixture(
     let opens = Arc::new(AtomicUsize::new(0));
     let closes = Arc::new(AtomicUsize::new(0));
     let mut workers = Vec::new();
-    for id in 0..4 {
+    for id in 0..worker_count {
         let correlation = CorrelatedColumn::new(column.clone());
         let inner = Inner {
             meta: ExecutorMeta::new(schema.clone(), 3, 1, 1),
@@ -279,6 +294,71 @@ fn native_parallel_apply_overlaps_isolated_inner_bindings_and_preserves_order() 
     assert_eq!(opens.load(SeqCst), closes.load(SeqCst));
     assert_eq!(executor.memory.bytes_consumed(), 0);
 }
+
+#[test]
+fn ordered_apply_workers_progress_with_other_lane_sets_occupied() {
+    use std::time::Duration;
+
+    const INNER_WORKERS: usize = 3;
+    const DEADLINE: Duration = Duration::from_secs(15);
+
+    // Keep an undersized set and an exactly sized set occupied. Apply must
+    // reserve a separate set for its outer producer and all three inner
+    // consumers. Its notifier and reorderer also need lanes of their own.
+    for width in [2, INNER_WORKERS + 1] {
+        let occupied_workers = LanePool::new("parallel-apply-worker", width);
+        let occupied_notifications = LanePool::new("parallel-apply-notify", 2);
+        let (release, parked) = bounded::<()>(0);
+        let (started, running) = bounded(width + 2);
+        for (pool, lanes) in [(&occupied_workers, width), (&occupied_notifications, 2)] {
+            for _ in 0..lanes {
+                let parked = parked.clone();
+                let started = started.clone();
+                pool.submit(move || {
+                    started.send(()).unwrap();
+                    let _ = parked.recv();
+                })
+                .unwrap();
+            }
+        }
+        for _ in 0..width + 2 {
+            running
+                .recv_timeout(DEADLINE)
+                .expect("occupied lane started");
+        }
+
+        let (finished, result) = bounded(1);
+        let apply = std::thread::spawn(move || {
+            let gate = Arc::new(Gate {
+                entered: Mutex::new(0),
+                ready: Condvar::new(),
+                maximum: AtomicUsize::new(0),
+                width: INNER_WORKERS,
+            });
+            let (mut executor, opens, closes) =
+                fixture_with_workers(INNER_WORKERS, true, false, 2, 0, Some(gate.clone()));
+            executor.open().unwrap();
+            let rows = drain(&mut executor).unwrap();
+            assert_eq!(
+                rows,
+                (1..=4)
+                    .flat_map(|n| vec![vec![Datum::Int(n), Datum::Int(n)]; 2])
+                    .collect::<Vec<_>>()
+            );
+            assert!(gate.maximum.load(SeqCst) >= INNER_WORKERS);
+            executor.close().unwrap();
+            assert_eq!(opens.load(SeqCst), 4);
+            assert_eq!(closes.load(SeqCst), 4);
+            assert_eq!(executor.memory.bytes_consumed(), 0);
+            finished.send(()).unwrap();
+        });
+        let finished_while_occupied = result.recv_timeout(DEADLINE);
+        drop(release);
+        finished_while_occupied.expect("Apply completes while the other sets are occupied");
+        apply.join().unwrap();
+    }
+}
+
 #[test]
 fn native_parallel_apply_unordered_results_and_shared_cache_retire() {
     let (mut executor, opens, closes) = fixture(false, true, 2, 0, None);
@@ -441,7 +521,10 @@ fn serial_apply_fallback_keeps_the_live_parent_context() {
         let request = fallback.coprocessor_request_cancellation();
         assert!(!request.is_cancelled());
         parent.cancel_coprocessor_workers();
-        assert!(request.is_cancelled(), "serial fallback retains the current parent");
+        assert!(
+            request.is_cancelled(),
+            "serial fallback retains the current parent"
+        );
         assert!(parent.check().is_ok());
     }
 }
