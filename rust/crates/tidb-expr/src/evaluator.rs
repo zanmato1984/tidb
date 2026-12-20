@@ -38,18 +38,19 @@ pub fn has_get_set_var_func(expression: &Expression) -> bool {
     name == "setvar" || name == "getvar" || function.get_args().iter().any(has_get_set_var_func)
 }
 
+/// Go `Expression.Vectorized`: the expression and every signature under it
+/// have a vector form.
+#[must_use]
+pub fn vectorized(expression: &Expression) -> bool {
+    crate::chunk_executor::vectorized(expression)
+}
+
 /// Go `Vectorizable`: whether expressions may be evaluated column by column.
 ///
 /// User-variable functions require select-list order for every row. Sequence
 /// functions also require row-major order when a top-level `nextval` is mixed
 /// with `lastval`/`setval`, or when more than one top-level `nextval` appears.
 #[must_use]
-/// Go `Expression.Vectorized`: the expression and every signature under it
-/// have a vector form.
-pub fn vectorized(expression: &Expression) -> bool {
-    crate::chunk_executor::vectorized(expression)
-}
-
 pub fn vectorizable(expressions: &[Expression]) -> bool {
     if expressions.iter().any(has_get_set_var_func) {
         return false;
