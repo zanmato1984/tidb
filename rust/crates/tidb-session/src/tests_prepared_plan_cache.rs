@@ -3096,3 +3096,31 @@ fn a_prepared_window_cursor_returns_each_row_once() {
     assert_eq!(fetched, expected);
     crate::tests_support::assert_tiforth_route(&routes, "Window");
 }
+
+/// A cached prepared Window whose RANGE offset is a parameter (#refine:#154):
+/// each EXECUTE takes its own offset, on TiForth with the switch on, and
+/// returns what the same frame written as a literal returns.
+#[test]
+fn a_cached_window_range_offset_follows_each_executes_parameter() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE wp (g BIGINT NOT NULL, k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        "INSERT INTO wp VALUES (1,0,1,1),(1,2,2,2),(1,3,3,3),(1,7,4,4),(2,1,5,5),(2,4,6,6),(2,9,7,NULL)",
+        "SET tidb_window_concurrency=1",
+        "SET tidb_enable_prepared_plan_cache=ON",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let frame = |offset: &str| {
+        format!("SELECT id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY k RANGE BETWEEN {offset} PRECEDING AND CURRENT ROW) AS j FROM wp ORDER BY id")
+    };
+    session.run(&format!("PREPARE wq FROM '{}'", frame("?"))).unwrap();
+    for (offset, cached) in [(1, "0"), (1, "1"), (4, "1"), (0, "1")] {
+        let expected = row_text(session.run(&frame(&offset.to_string())));
+        session.run(&format!("SET @o = {offset}")).unwrap();
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run("EXECUTE wq USING @o"));
+        assert_eq!(row_text(result), expected, "offset {offset}");
+        assert_eq!(cache_flag(&mut session), cached, "offset {offset}");
+        crate::tests_support::assert_tiforth_route(&routes, "Window");
+    }
+}
