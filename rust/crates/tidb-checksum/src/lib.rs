@@ -23,7 +23,8 @@ use tidb_zeropool::Pool;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 
-const CHECKSUM_BLOCK_SIZE: usize = 1024;
+/// Native writer or reader buffer capacity.
+pub const CHECKSUM_BLOCK_SIZE: usize = 1024;
 const CHECKSUM_SIZE: usize = 4;
 const CHECKSUM_PAYLOAD_SIZE: usize = CHECKSUM_BLOCK_SIZE - CHECKSUM_SIZE;
 
@@ -118,9 +119,9 @@ where
         let checksum = crc32fast::hash(&self.buffer[CHECKSUM_SIZE..payload_end]);
         self.buffer[..CHECKSUM_SIZE].copy_from_slice(&checksum.to_le_bytes());
         let result = match self.underlying.write(&self.buffer[..payload_end]) {
-            // Preserve the source check, which compares the physical byte
-            // count against payload bytes rather than payload plus checksum.
-            Ok(n) if n < self.payload_used => {
+            // The sealed reader requires the complete physical frame,
+            // including the CRC prefix.
+            Ok(n) if n != payload_end => {
                 Err(io::Error::new(io::ErrorKind::WriteZero, "short write"))
             }
             Ok(_) => Ok(()),
@@ -237,14 +238,17 @@ where
 
         while total < destination.len() {
             let result = self.underlying.read_at(buffer, cursor);
-            if let Some(error) = result.error {
+            let eof = if let Some(error) = result.error {
                 if result.n == 0 || !error.is_eof() {
                     return ReadAtResult {
                         n: total,
                         error: Some(error),
                     };
                 }
-            }
+                true
+            } else {
+                false
+            };
             if result.n < CHECKSUM_SIZE {
                 return checksum_failure(total);
             }
@@ -256,10 +260,17 @@ where
                 return checksum_failure(total);
             }
             let start = CHECKSUM_SIZE + offset_in_payload as usize;
-            let available = &buffer[start..result.n];
+            let Some(available) = buffer.get(start..result.n) else {
+                return if eof { ReadAtResult::eof(total) } else { checksum_failure(total) };
+            };
             let copied = available.len().min(destination.len() - total);
             destination[total..total + copied].copy_from_slice(&available[..copied]);
             total += copied;
+            // A valid short final frame ends the stream. Re-reading after
+            // it would address an unaligned physical offset at EOF.
+            if eof && total < destination.len() {
+                return ReadAtResult::eof(total);
+            }
             offset_in_payload = 0;
         }
         ReadAtResult::ok(total)
@@ -359,6 +370,53 @@ mod tests {
     {
         fn close(self) -> io::Result<()> {
             self.underlying.close()
+        }
+    }
+
+    struct FaultyFrame {
+        interrupt: bool,
+        attempts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Write for FaultyFrame {
+        fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.interrupt {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted final frame"))
+            } else {
+                Ok(frame.len() - CHECKSUM_SIZE)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CloseWrite for FaultyFrame {
+        fn close(self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn native_spill_rejects_incomplete_or_interrupted_final_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        for (interrupt, kind, message) in [
+            (false, io::ErrorKind::WriteZero, "short write"),
+            (true, io::ErrorKind::Interrupted, "interrupted final frame"),
+        ] {
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let mut writer = Writer::new(FaultyFrame { interrupt, attempts: attempts.clone() });
+            writer.write_all(b"final").unwrap();
+            let flush = writer.flush().unwrap_err();
+            assert_eq!(flush.kind(), kind);
+            assert_eq!(flush.to_string(), message);
+            let close = writer.close().unwrap_err();
+            assert_eq!(close.kind(), kind);
+            assert_eq!(close.to_string(), message);
+            assert_eq!(attempts.load(Relaxed), 1);
         }
     }
 
