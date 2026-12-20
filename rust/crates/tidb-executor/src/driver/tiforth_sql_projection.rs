@@ -565,10 +565,12 @@ pub(super) fn bind_selection(
 /// Go 455ad14a `defaultEvaluator.run`: an output of a vectorizable list runs
 /// in vector form when the session enables it and the whole tree has one.
 /// Every output of a list that is not vectorizable runs by row.
-fn projection_mode(ctx: &crate::StmtContext, vectorizable: bool, expr: &Expression) -> EvaluationMode {
-    if vectorizable
-        && ctx.enable_vectorized_expression()
-        && tidb_expr::evaluator::vectorized(expr)
+fn projection_mode(
+    ctx: &crate::StmtContext,
+    vectorizable: bool,
+    expr: &Expression,
+) -> EvaluationMode {
+    if vectorizable && ctx.enable_vectorized_expression() && tidb_expr::evaluator::vectorized(expr)
     {
         EvaluationMode::Vector
     } else {
