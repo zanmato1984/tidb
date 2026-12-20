@@ -2273,7 +2273,7 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
                 .retain(&self.statement, bytes, site)
                 .map_err(|error| ArrowError::MemoryError(error.to_string()))
         };
-        let (mut input, first_call, (input_bytes, input_columns)) = match input {
+        let (input, first_call, (input_bytes, input_columns)) = match input {
             Some(batch) => {
                 if pending_input.lock().unwrap().is_some() {
                     return Err(projection_diagnostic(
@@ -2329,12 +2329,22 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
             "TiForth SQL Projection live objects input_bytes={input_bytes} output_bytes={output_bytes} shared_bytes={transferred} statement_before={}",
             self.statement.bytes_consumed(),
         );
+        // The output holds no more of the input than the columns it shares:
+        // release the input page (its buffers and its other objects) before
+        // charging the output's own objects, so the two pages' objects are
+        // never charged together. The shared columns' charge moves to the
+        // output first.
+        let mut shared = retain(0, PROJECTION_OUTPUT_OBJECTS)?;
+        let RetainedSqlPage {
+            batch: input_batch,
+            metadata: input_metadata,
+        } = input;
+        let mut input_metadata = input_metadata.expect("a projection input charges its objects");
+        input_metadata.transfer_to(&mut shared, transferred);
+        drop(input_batch);
+        drop(input_metadata);
         let mut metadata = retain(output_bytes - transferred, PROJECTION_OUTPUT_OBJECTS)?;
-        input
-            .metadata
-            .as_mut()
-            .expect("a projection input charges its objects")
-            .transfer_to(&mut metadata, transferred);
+        shared.transfer_to(&mut metadata, transferred);
         self.outputs.remember(&output, metadata);
         Ok(OpOutput::PipeEven(output))
     }

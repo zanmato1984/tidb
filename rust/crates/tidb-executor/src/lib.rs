@@ -45,6 +45,11 @@
 
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+/// Whether this build carries the TiForth routes (`tiforth` feature): with
+/// them, `TIDB_TIFORTH_ENABLED` decides the route; without them every plan
+/// is native.
+pub const TIFORTH_COMPILED: bool = cfg!(feature = "tiforth");
+
 pub mod executor_errors;
 pub mod inspection_profile;
 pub mod consistency_errors;
