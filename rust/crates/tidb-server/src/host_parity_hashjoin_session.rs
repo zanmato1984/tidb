@@ -125,6 +125,9 @@ fn hashjoin_session() {
         if (cancel || fail) && query.id != "signed_inner" {
             continue;
         }
+        session
+            .session_memory_ref()
+            .set_route_statement(Some(format!("{}:1", query.id).into()));
         let subject = tidb_executor::driver::begin_subject(session.session_memory_ref());
         eprintln!("TIFORTH_HASHJOIN_BEGIN {}", query.id);
         let (fields, rows, pages, failure) = run(&mut session, query, cancel);
@@ -138,6 +141,7 @@ fn hashjoin_session() {
             .session_tracker()
             .bytes_consumed();
         drop(subject);
+        session.session_memory_ref().set_route_statement(None);
         eprintln!("TIFORTH_HASHJOIN_END {}", query.id);
 
         let reuse = (cancel || fail).then(|| {

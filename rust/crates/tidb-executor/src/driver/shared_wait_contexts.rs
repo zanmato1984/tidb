@@ -119,7 +119,7 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
         &mut [call],
         schema,
         &mut false,
-        NativeFunctionContext::capabilities(&host_a.ctx),
+        super::capabilities(&host_a.ctx),
     )
     .unwrap();
     assert!(required.may_suspend());

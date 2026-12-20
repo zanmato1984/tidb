@@ -8,6 +8,15 @@ use tiforth_types::SqlKind;
 
 use crate::{builtin::AdvisoryCall, scalar_function::ScalarFunction};
 
+/// State downcast by a registered resolver. Both the ordinary executor
+/// and its unit-test build must supply the very same concrete type.
+pub struct NativeFunctionContext<C> {
+    /// Statement state used to evaluate the native call.
+    pub ctx: C,
+    /// Original MySQL error for the executor to return after kernel failure.
+    pub error: std::sync::Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
+}
+
 #[derive(Clone, Copy)]
 pub enum NativeScalar {
     AdvisoryAcquire,

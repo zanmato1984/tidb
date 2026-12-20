@@ -129,6 +129,9 @@ fn window_session() {
         for sql in &query.before {
             session.run(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
         }
+        session
+            .session_memory_ref()
+            .set_route_statement(Some(format!("{}:1", query.id).into()));
         let subject = tidb_executor::driver::begin_subject(session.session_memory_ref());
         let probe = tiforth_window_probe::begin(session.session_memory_ref(), cancel);
         eprintln!("TIFORTH_WINDOW_BEGIN {}", query.id);
@@ -146,6 +149,7 @@ fn window_session() {
         let observation = probe.snapshot();
         drop(probe);
         drop(subject);
+        session.session_memory_ref().set_route_statement(None);
         eprintln!("TIFORTH_WINDOW_END {}", query.id);
 
         let warnings = query.capture_warnings.then(|| {

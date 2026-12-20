@@ -559,7 +559,7 @@ pub(in crate::driver::physical_builder) fn executor(
     ctx: &crate::StmtContext,
     id: i32,
     reopen: bool,
-) -> BuiltJoin {
+) -> Result<BuiltJoin, DriverError> {
     // A physical TableReader can still be wrapped by a host that buffers or
     // rebuilds its ranges. Preserve the already-built native children on fallback.
     if !readers.iter_mut().all(|reader| {
@@ -568,19 +568,25 @@ pub(in crate::driver::physical_builder) fn executor(
             .and_then(|reader| reader.downcast_mut::<crate::table_reader::TableReaderExecutor>())
             .is_some_and(|reader| reader.supports_tiforth_input())
     }) {
-        return BuiltJoin::Native(readers);
+        return Ok(BuiltJoin::Native(readers));
     }
-    let [left_declared, right_declared] = readers.each_ref().map(|reader| {
-        let fields = input_fields(reader.as_ref())?;
-        let schema = LogicalSchema::new(&fields).ok()?;
-        Some(RecordBatchLayout::new(schema))
-    });
-    let (Some(left_declared), Some(right_declared)) = (left_declared, right_declared) else {
-        return BuiltJoin::Native(readers);
+    let [Some(left_fields), Some(right_fields)] = readers
+        .each_ref()
+        .map(|reader| input_fields(reader.as_ref()))
+    else {
+        return Ok(BuiltJoin::Native(readers));
     };
+    let left_declared = RecordBatchLayout::new(
+        LogicalSchema::new(&left_fields)
+            .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?,
+    );
+    let right_declared = RecordBatchLayout::new(
+        LogicalSchema::new(&right_fields)
+            .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?,
+    );
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     let statement = scoped.statement_memory();
-    let spillable = statement.tmp_storage_on_oom() && statement.configured_spill_storage().is_some();
+    let spillable = statement.tmp_storage_on_oom();
     let [left, right] = &binding.inputs;
     let plan = HashJoinPlan {
         mode: JoinMode::Inner,
@@ -598,7 +604,7 @@ pub(in crate::driver::physical_builder) fn executor(
         output_rows: NonZeroUsize::new(meta.max_chunk_size()).expect("nonempty host chunks"),
     };
     let Ok(template) = HashJoinTemplate::bind(plan, execution, spillable) else {
-        return BuiltJoin::Native(readers);
+        return Ok(BuiltJoin::Native(readers));
     };
     for reader in &mut readers {
         native_reader(reader)
@@ -651,7 +657,7 @@ pub(in crate::driver::physical_builder) fn executor(
             .unwrap_or_default();
         sql_proof_trace!("TiForth experimental SQL HashJoin tasks id={id}{probe}{build}");
     }
-    BuiltJoin::Delegated(Box::new(SqlHashJoin {
+    Ok(BuiltJoin::Delegated(Box::new(SqlHashJoin {
         readers: [
             make_reader(left, left_id, left_binding),
             make_reader(right, right_id, right_binding),
@@ -670,7 +676,7 @@ pub(in crate::driver::physical_builder) fn executor(
         v2,
         join_type,
         read_charge: Arc::default(),
-    }))
+    })))
 }
 
 struct SqlHashJoin {
@@ -721,7 +727,6 @@ impl Executor for SqlHashJoin {
             .statement
             .tmp_storage_on_oom()
             .then(|| NativeSpill::new(&self.statement, i64::from(self.id)))
-            .flatten()
             .map(Arc::new);
         let fail_build = (std::env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref() == Ok("on"))
             .then(|| self.statement.clone());

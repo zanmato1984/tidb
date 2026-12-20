@@ -22,7 +22,7 @@ fn spill_statement(dir: &tempfile::TempDir) -> crate::StatementMemory {
 fn native_spill_serial_action_preserves_sticky_requests_and_native_limits() {
     let dir = tempfile::tempdir().unwrap();
     let statement = spill_statement(&dir);
-    let spill = Spill::serial(&statement, 4).unwrap();
+    let spill = Spill::serial(&statement, 4);
     assert_eq!(spill.kind(), "serial");
     let SpillBinding::Serial(binding) = spill.binding() else {
         panic!("the serial action binds serial_spill");
@@ -433,7 +433,7 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
         statement.sql_killer().get_kill_signal()
             != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
     };
-    let spill = Spill::spilling(&statement, 4, NonZeroUsize::new(TASKS).unwrap()).unwrap();
+    let spill = Spill::spilling(&statement, 4, NonZeroUsize::new(TASKS).unwrap());
     let SpillBinding::Spilling(_, generations) = spill.binding() else {
         panic!("the parallel action binds spilling");
     };
@@ -569,7 +569,7 @@ fn spilling_registers_the_native_flag_action() {
     let dir = tempfile::tempdir().unwrap();
     let statement = spill_statement(&dir);
     let tasks = NonZeroUsize::new(2).unwrap();
-    let spill = Spill::spilling(&statement, 4, tasks).unwrap();
+    let spill = Spill::spilling(&statement, 4, tasks);
     assert_eq!(spill.kind(), "spilling");
     let SpillBinding::Spilling(binding, generations) = spill.binding() else {
         panic!("the parallel action binds spilling");
@@ -655,7 +655,7 @@ impl Growth {
             statement.session_tracker().get_bytes_soft_limit(),
             Self::SOFT
         );
-        let spill = Spill::spilling(&statement, 4, NonZeroUsize::new(4).unwrap()).unwrap();
+        let spill = Spill::spilling(&statement, 4, NonZeroUsize::new(4).unwrap());
         let memory =
             tidb_tiforth_statement::bind_spill_groups(&statement, spill.tracker.clone()).unwrap();
         Self {

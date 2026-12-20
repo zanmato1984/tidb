@@ -14,14 +14,11 @@ use tidb_datatype::Datum;
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_sessionctx::explain_format::ExplainFormat;
 
-const OFF: &[(&str, &str)] = &[];
+const OFF: &[Route] = &[];
 
-const ON: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_SELECTION", "on"),
-];
+const ON: &[Route] = &[Route::Projection, Route::Selection];
 
-const SELECTION_ONLY: &[(&str, &str)] = &[("TIFORTH_EXPERIMENT_SQL_SELECTION", "on")];
+const SELECTION_ONLY: &[Route] = &[Route::Selection];
 
 const SETUP: &[&str] = &[
     "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
@@ -136,26 +133,23 @@ impl Fixture {
     fn build(
         &self,
         sql: &str,
-        switches: &[(&str, &str)],
+        grants: &[Route],
         ctx: &crate::StmtContext,
     ) -> (Box<dyn Executor>, Vec<record::Entry>) {
         let (query, physical) = self.physical(sql, ctx);
-        let switch = |name: &str| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        };
-        let state = query_build_state_with(&query, ctx, &switch);
+        let state = query_build_state_with(&query, ctx, grants);
         let (built, table) = record::entries(|| build_root(&physical, &self.catalog, ctx, state));
         (built.unwrap_or_else(|e| panic!("{sql}: {e:?}")), table)
     }
 
-    fn run(&self, sql: &str, switches: &[(&str, &str)]) -> Run {
+    fn run(&self, sql: &str, grants: &[Route]) -> Run {
         let ctx = self.ctx(SMALL, crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1));
-        self.run_in(sql, switches, &ctx)
+        self.run_in(sql, grants, &ctx)
     }
 
-    fn run_in(&self, sql: &str, switches: &[(&str, &str)], ctx: &crate::StmtContext) -> Run {
+    fn run_in(&self, sql: &str, grants: &[Route], ctx: &crate::StmtContext) -> Run {
         let ((rows, table), events) = crate::host_parity::record_events(|| {
-            let (mut executor, table) = self.build(sql, switches, ctx);
+            let (mut executor, table) = self.build(sql, grants, ctx);
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -444,12 +438,12 @@ fn inner_runtime_stats_match_native() {
         if routed.is_none() || name == "left_join" {
             continue;
         }
-        let stats = |switches: &[(&str, &str)]| {
+        let stats = |grants: &[Route]| {
             let coll = Arc::new(RuntimeStatsColl::new(None));
             let ctx = fixture
                 .ctx(Tune { batch: 2.0, concurrency: 1.0 }, crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1))
                 .with_executor_runtime_stats_source(Some(coll.clone()));
-            fixture.run_in(sql, switches, &ctx);
+            fixture.run_in(sql, grants, &ctx);
             let (_, physical) = fixture.physical(sql, &ctx);
             let inner = index_join_inner(&physical).unwrap();
             let reader = inner_reader(inner).unwrap_or_else(|| panic!("{name}: no reader"));
@@ -518,12 +512,17 @@ struct Left {
 
 /// Runs `sql` to `end`, with Close on another thread so a hang fails the
 /// test instead of the run.
-fn memory_run(fixture: &Fixture, sql: &'static str, switches: &'static [(&'static str, &'static str)], end: End) -> (Left, Run) {
+fn memory_run(
+    fixture: &Fixture,
+    sql: &'static str,
+    grants: &'static [Route],
+    end: End,
+) -> (Left, Run) {
     let memory = crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
     let ctx = fixture.ctx(Tune { batch: 1.0, concurrency: 2.0 }, memory.clone()).with_executor_chunk_sizes(1, 1);
     let waits = tidb_executor_join::join::join_chunk_waits::Watch::new(memory.stmt_tracker());
     let ((), events) = crate::host_parity::record_events(|| {
-        let (mut executor, _) = fixture.build(sql, switches, &ctx);
+        let (mut executor, _) = fixture.build(sql, grants, &ctx);
         executor.open().unwrap();
         let mut chunk = executor.new_chunk();
         executor.next(&mut chunk).unwrap();
@@ -665,8 +664,10 @@ fn index_join_inner_probe() {
                 }
             }
         }
-        for (arm, switches) in [("off", OFF), ("on", ON)] {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fixture.run(&sql, switches)));
+        for (arm, grants) in [("off", OFF), ("on", ON)] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fixture.run(&sql, grants)
+            }));
             let Ok(run) = result else {
                 println!("[{arm}] panicked");
                 continue;

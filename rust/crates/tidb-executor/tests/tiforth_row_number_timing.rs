@@ -15,7 +15,7 @@
 #![allow(missing_docs)]
 
 //! Paired Release timing of ROW_NUMBER over the ordered TiKV reader
-//! (#refine:#36): the SQL window route (TiForth, `TIFORTH_EXPERIMENT_SQL_WINDOW`
+//! (#refine:#36): the SQL window route (TiForth, host switch
 //! on) against the native window (the switch off), same process, same
 //! in-memory data, same chunk size.
 //!
@@ -122,15 +122,7 @@ const PARTITION: usize = 257;
 const CHUNK: usize = 512;
 /// Rows per INSERT statement of the setup.
 const INSERT_BATCH: usize = 2048;
-const WINDOW_SWITCH: &str = "TIFORTH_EXPERIMENT_SQL_WINDOW";
-/// The other route switches, off in both arms.
-const OTHER_SWITCHES: [&str; 8] = [
-    "TIFORTH_EXPERIMENT_SQL_COUNT",
-    "TIFORTH_EXPERIMENT_SQL_PROJECTION",
-    "TIFORTH_EXPERIMENT_SQL_SELECTION",
-    "TIFORTH_EXPERIMENT_SQL_PUSH",
-    "TIFORTH_EXPERIMENT_SQL_HASHJOIN",
-    "TIFORTH_EXPERIMENT_SQL_STREAM_AGG",
+const TRACE_CONTROLS: [&str; 2] = [
     "TIFORTH_EXPERIMENT_SQL_UDF",
     "TIFORTH_EXPERIMENT_SQL_SESSION_TRACE",
 ];
@@ -433,11 +425,7 @@ impl Fixture {
     /// Runs `shape` with the window route on or off. `record` keeps every
     /// (id, ROW_NUMBER), for a failure report only (never in a timed sample).
     fn run(&self, shape: &Shape, routed: bool, record: bool) -> Outcome {
-        if routed {
-            std::env::set_var(WINDOW_SWITCH, "on");
-        } else {
-            std::env::set_var(WINDOW_SWITCH, "off");
-        }
+        self.session.set_tiforth_enabled(routed);
         let ctx = self.ctx();
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
             panic!("not a query: {}", shape.sql)
@@ -545,7 +533,7 @@ fn row_number_route_timing() {
         Err(_) => SHAPES.to_vec(),
     };
     assert!(rows > 0 && rounds > 0 && samples > 0);
-    for switch in OTHER_SWITCHES {
+    for switch in TRACE_CONTROLS {
         std::env::remove_var(switch);
     }
     println!(

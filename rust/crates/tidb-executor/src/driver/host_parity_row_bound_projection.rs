@@ -32,7 +32,9 @@ pub fn row_bound_projection(
     let expr = std::slice::from_mut(&mut expression);
     check_projection_catalog_calls(expr).map_err(|error| error.to_mysql_error())?;
     let fields = input_fields(&reader).expect("known typed input");
-    let input = LogicalSchema::new(&fields).expect("ordered input schema");
+    let input = LogicalSchema::new(&fields).map_err(|e| {
+        DriverError::from(diagnostic(&ctx.statement_memory(), format!("{e:?}"))).to_mysql_error()
+    })?;
     let binding = bind_projection(
         expr,
         vec![(String::new(), output.clone())],
@@ -41,6 +43,7 @@ pub fn row_bound_projection(
         ctx,
         &mut false,
     )
+    .map_err(|error| error.to_mysql_error())?
     .ok_or_else(|| MysqlError::from("the native adapter declined the decoded projection"))?;
     let output = ExecutorMeta::new(
         Schema::new(vec![tidb_expr::column::Column::new(4, output)]),
@@ -48,10 +51,22 @@ pub fn row_bound_projection(
         chunk_size,
         chunk_size,
     );
-    let mut executor = binding.executor(Box::new(reader), output, ctx.statement_memory(), 1, 2, 1);
+    let memory = ctx.statement_memory();
+    let mut checked = checked_executor_with_stats(
+        Box::new(reader),
+        memory.clone(),
+        None,
+        tiforth_routes::Opens::decoded(&memory, false),
+    );
+    checked.host_parity_plan_id = -1;
+    let mut executor = binding.executor(checked, output, memory.clone(), 1, 2, 1);
     executor
         .open()
         .map_err(|error| DriverError::from(error).to_mysql_error())?;
+    if let Err(error) = tiforth_routes::Opens::decoded(&memory, true).record() {
+        let _ = executor.close();
+        return Err(DriverError::from(error).to_mysql_error());
+    }
     let mut chunk = executor.new_chunk();
     let terminal = loop {
         if let Err(error) = executor.next(&mut chunk) {

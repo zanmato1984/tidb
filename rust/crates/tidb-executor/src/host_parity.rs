@@ -414,7 +414,7 @@ fn statement(
     if spec["truncate_error"] == true {
         ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Error);
     }
-    if !spec["fetch"].is_null() {
+    if !spec["fetch"].is_null() || spec["prepared"] == true {
         ctx = ctx.with_prepared_params(vec![].into());
     }
     ctx
@@ -861,8 +861,7 @@ fn dense_projection_resources(spec: &Value, fixture: &Fixture, full_fields: &[Va
 fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     let id = spec["id"].as_str().unwrap();
     let sql = spec["sql"].as_str().unwrap();
-    let enabled =
-        !matches!(mode, "off" | "default_off" | "default_on") && cfg!(feature = "tiforth");
+    let enabled = !matches!(mode, "off" | "default_off") && cfg!(feature = "tiforth");
     fixture.setup(spec);
     let mut result = json!({"id":id, "sql":sql});
     let stored_input = spec
@@ -1085,7 +1084,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         let selected_error = spec.get("stock_go_error").unwrap_or(expected_error);
         // The disabled arm records the native outcome for the same Go reference.
         // The hard quota control uses Go's explicit CANCEL observation in both arms.
-        if enabled && route_checks() || (mode == "default_on" && cfg!(feature = "tiforth")) || id == "count/refusal" {
+        if enabled && (route_checks() || mode == "default_on") || id == "count/refusal" {
             assert_eq!(observed, expected, "{id}/{mode} Go rows");
             assert_eq!(names, go["field_names"], "{id}/{mode} Go field names");
             assert_eq!(actual_error, selected_error, "{id}/{mode} Go terminal");
@@ -1104,12 +1103,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         } else if let Some(stage) = spec["stage"].as_str() {
             expected_stages.push(stage);
         }
-        if let Some(extra) = spec["extra_stages"].as_array().filter(|_| mode == "on") {
+        if let Some(extra) = spec["extra_stages"].as_array() {
             expected_stages.extend(extra.iter().map(|stage| stage.as_str().unwrap()));
         }
-    }
-    if mode == "default_on" && cfg!(feature = "tiforth") {
-        expected_stages.push("Projection");
     }
     let bp_opens = check_shared_opens(&events, &expected_stages, &format!("{id}/{mode}"));
     let native_calls = events
@@ -1247,7 +1243,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     }
     let route = if core_message.is_some() {
         "tiforth_unsupported"
-    } else if joined_count && bp_opens != 0 || bp_opens != 0 && matches!(id, "count/default_switch" | "count/spill") {
+    } else if joined_count && bp_opens != 0 {
         "tiforth_partial"
     } else if bp_opens > 0 {
         "tiforth"
@@ -1306,17 +1302,24 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         result["result"]["tmp_storage_on_oom"] = json!(spill_enabled);
     }
     if id == "count/default_switch" {
-        let setting = env::var_os("TIFORTH_EXPERIMENT_SQL_COUNT");
-        assert!(
-            setting.is_none(),
-            "the compiled default requires an unset COUNT switch"
-        );
+        // Exercise the process default against an explicit native control.
+        let setting = env::var("TIDB_TIFORTH_ENABLED").ok();
+        assert_eq!(setting.as_deref(), (mode == "default_off").then_some("off"));
         assert_eq!(
-            events.iter().filter(|event| event.starts_with("open_plan ") && event.contains("::HashAggExec<")).count(),
-            1,
-            "{id}/{mode}: COUNT retains the native executor when its switch is unset"
+            ctx.statement_memory().tiforth_enabled(),
+            mode == "default_on"
         );
-        result["result"]["count_switch"] = json!(setting.and_then(|s| s.into_string().ok()));
+        let native_count = events
+            .iter()
+            .filter(|event| event.starts_with("open_plan ") && event.contains("::HashAggExec<"))
+            .count();
+        assert_eq!(
+            native_count,
+            usize::from(!enabled),
+            "{id}/{mode}: {events:?}"
+        );
+        assert_eq!(bp_opens > 0, enabled, "{id}/{mode}: {events:?}");
+        result["result"]["count_switch"] = json!(setting);
     }
     result
 }
@@ -1330,8 +1333,7 @@ fn selection_with_two_tasks_requested() {
     assert_eq!(requested, "2");
     let single_range = env::var("TIFORTH_EXPERIMENT_SQL_SINGLE_RANGE").unwrap();
     assert_eq!(single_range, "off");
-    let enabled = env::var("TIFORTH_EXPERIMENT_SQL_PUSH").unwrap() == "on"
-        && cfg!(feature = "tiforth");
+    let enabled = env::var("TIDB_TIFORTH_ENABLED").unwrap() == "on" && cfg!(feature = "tiforth");
     let specs = read_fixture("TIFORTH_UNIT_FIXTURES");
     let mut results = json!({});
     for spec in specs.as_array().unwrap() {
@@ -1389,8 +1391,7 @@ fn selection_with_two_tasks_requested() {
 #[test]
 #[ignore = "run by the SQL host harness with isolated projection switches"]
 fn projection_first_error_order() {
-    let enabled =
-        env::var("TIFORTH_EXPERIMENT_SQL_PROJECTION").unwrap() == "on" && cfg!(feature = "tiforth");
+    let enabled = env::var("TIDB_TIFORTH_ENABLED").unwrap() == "on" && cfg!(feature = "tiforth");
     let spec = json!({"setup": [
         "CREATE TABLE mixed_ordered (id BIGINT PRIMARY KEY, n VARCHAR(8), raw_a VARBINARY(8), err_n BIGINT NOT NULL)",
         "INSERT INTO mixed_ordered VALUES (1,'x',0x78,1),(2,'x',0xff,-1)"
@@ -1429,7 +1430,7 @@ fn projection_first_error_order() {
 #[test]
 #[ignore = "run by the SQL host harness with isolated Selection switches"]
 fn selection_child_chunk_boundaries() {
-    let mode = env::var("TIFORTH_EXPERIMENT_SQL_SELECTION").unwrap();
+    let mode = env::var("TIDB_TIFORTH_ENABLED").unwrap();
     let enabled = mode == "on" && cfg!(feature = "tiforth");
     assert!(matches!(mode.as_str(), "off" | "on"));
     let numeric = (0..=32)
@@ -1546,7 +1547,7 @@ fn selection_page_validity_switches_between_parked_pages() {
     const PAGE: i64 = 32;
     // Row 42 survives `w > 0` and is filtered by `v > 0`; row 100 by `w > 0`.
     const NULLS: [i64; 2] = [42, 100];
-    let mode = env::var("TIFORTH_EXPERIMENT_SQL_SELECTION").unwrap();
+    let mode = env::var("TIDB_TIFORTH_ENABLED").unwrap();
     assert!(matches!(mode.as_str(), "off" | "on"));
     let enabled = mode == "on" && cfg!(feature = "tiforth");
     let w = |id: i64| if id % 5 == 0 { -1 } else { id };
@@ -1756,7 +1757,7 @@ fn native_hash_agg_spill_pending_kill() {
     let [spec] = specs.as_array().unwrap().as_slice() else {
         panic!("one pressure fixture is required");
     };
-    let enabled = env::var("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref() == Ok("on");
+    let enabled = env::var("TIDB_TIFORTH_ENABLED").as_deref() == Ok("on");
     let outcome = std::thread::scope(|scope| {
         let (opened, active) = sync_channel(1);
         let (begin, proceed) = sync_channel(1);

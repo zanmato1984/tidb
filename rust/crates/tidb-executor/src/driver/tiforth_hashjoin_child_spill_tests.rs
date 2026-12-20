@@ -37,16 +37,16 @@ use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_sqlkiller::KillSignal;
 use tidb_vardef::OomAction;
 
-const OFF: &[(&str, &str)] = &[];
+const OFF: &[Route] = &[];
 
-const ALL_ON: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_COUNT", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_SELECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PUSH", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_HASHJOIN", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_WINDOW", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_STREAM_AGG", "on"),
+const ALL_ON: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::Push,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
 ];
 
 /// Groups per side. Enough that a quota below the resident peak makes both
@@ -201,25 +201,18 @@ impl Fixture {
         }
     }
 
-    fn run(&self, v2: bool, quota: i64, switches: &[(&str, &str)]) -> Run {
-        self.run_sql(SQL, v2, quota, false, switches)
+    fn run(&self, v2: bool, quota: i64, grants: &[Route]) -> Run {
+        self.run_sql(SQL, v2, quota, false, grants)
     }
 
-    fn run_sql(
-        &self,
-        sql: &str,
-        v2: bool,
-        quota: i64,
-        parallel: bool,
-        switches: &[(&str, &str)],
-    ) -> Run {
+    fn run_sql(&self, sql: &str, v2: bool, quota: i64, parallel: bool, grants: &[Route]) -> Run {
         let ctx = self.apply_ctx(v2, quota, parallel, OomAction::Log);
-        self.run_with(sql, &ctx, switches)
+        self.run_with(sql, &ctx, grants)
     }
 
     /// Run the full query in an already configured context.
-    fn run_with(&self, sql: &str, ctx: &crate::StmtContext, switches: &[(&str, &str)]) -> Run {
-        let result = self.run_in_context(sql, ctx, switches, Fetch::All);
+    fn run_with(&self, sql: &str, ctx: &crate::StmtContext, grants: &[Route]) -> Run {
+        let result = self.run_in_context(sql, ctx, grants, Fetch::All);
         assert_eq!(result.error, None, "{sql}: {:#?}", result.events);
         result
     }
@@ -228,7 +221,7 @@ impl Fixture {
         &self,
         sql: &str,
         ctx: &crate::StmtContext,
-        switches: &[(&str, &str)],
+        grants: &[Route],
         fetch: Fetch,
     ) -> Run {
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
@@ -240,14 +233,8 @@ impl Fixture {
         let apply_concurrency = apply_concurrency(&physical);
         let join_child_aggs = join_child_aggs(&physical);
         let plan = physical_text(&physical, 0);
-        let switch = |name: &str| {
-            switches
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_owned())
-        };
         let ((mut rows, error, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, ctx, &switch);
+            let state = query_build_state_with(&query, ctx, grants);
             let (built, table) =
                 record::entries(|| build_root(&physical, &self.catalog, ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -707,7 +694,7 @@ fn serial_hashagg_reopen_after_partial_read() {
     prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let plan_text = physical_text(&plan, 0);
     assert!(plan_text.contains("HashAgg"), "{plan_text}");
-    let state = query_build_state_with(&query, &ctx, &|_| None);
+    let state = query_build_state_with(&query, &ctx, &[]);
     let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
 
     for (round, expected_rows) in [(1, 64), (2, 32), (3, 64)] {
@@ -788,10 +775,10 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
             assert!(concurrency <= 1, "{name}: {concurrency}:\n{}", plan_text(&resident.table));
         }
         let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-        for (arm, switches) in [("off", OFF), ("on", ALL_ON)] {
+        for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
             let at = format!("{name} routes {arm} at quota {quota}");
             eprintln!("apply case: {at}");
-            let run = fixture.run_sql(APPLY_SQL, false, quota, parallel, switches);
+            let run = fixture.run_sql(APPLY_SQL, false, quota, parallel, grants);
             assert_eq!(run.rows, expected, "{at}");
             // The Apply builds its inner side when it opens, so the recorded
             // build holds only the Apply's root edge: the trace events are
@@ -891,9 +878,9 @@ struct Rounds {
     after_drop: i64,
 }
 
-/// Runs the [`ROUNDS`] with `switches`. Disk, spill storage and spill files
+/// Runs the [`ROUNDS`] with `grants`. Disk, spill storage and spill files
 /// are empty after the drop.
-fn refund_after_each_round(arm: &str, switches: &[(&str, &str)]) -> Rounds {
+fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
     use super::tiforth_route_edge::{Open, Route, RouteSet};
     let fixture = Fixture::new();
     let resident = fixture.run(false, 1 << 30, OFF);
@@ -906,11 +893,10 @@ fn refund_after_each_round(arm: &str, switches: &[(&str, &str)]) -> Rounds {
     let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
         .unwrap_or_else(|e| panic!("{SQL}: {e:?}"));
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
-    let switch = |name: &str| switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned());
     let files = || fixture.dir.path().read_dir().unwrap().count();
     let expected = rows();
     let ((ids, rounds), events) = crate::host_parity::record_events(|| {
-        let mut state = query_build_state_with(&query, &ctx, &switch);
+        let mut state = query_build_state_with(&query, &ctx, grants);
         // The Apply's inner edge (`child_edge` grants APPLY_INNER there).
         let edge = RouteEdge {
             open: Open::Reopened,
@@ -984,7 +970,7 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
     use tidb_execdetails::runtime_stats::RuntimeStatsColl;
     let fixture = Fixture::new();
     let expected = rows();
-    let measure = |switches: &[(&str, &str)]| {
+    let measure = |grants: &[Route]| {
         let metrics = Arc::new(RUV2Metrics::new());
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = fixture
@@ -992,7 +978,7 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
             .with_tmp_storage_on_oom(false)
             .with_ruv2_metrics(Some(metrics.clone()))
             .with_executor_runtime_stats_source(Some(coll.clone()));
-        let run = fixture.run_with(SQL, &ctx, switches);
+        let run = fixture.run_with(SQL, &ctx, grants);
         let nodes: Vec<_> = (0..512_i64)
             .map(|id| (id, coll.get_plan_act_rows(id), coll.get_cop_count_and_rows(id)))
             .filter(|(_, rows, (tasks, cop_rows))| *rows != 0 || *tasks != 0 || *cop_rows != 0)
@@ -1199,7 +1185,7 @@ fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close:
     let close_early = expected_after_early_close.is_some();
     let expected = expected_after_early_close.as_ref().unwrap_or(&resident.rows);
     assert_eq!(&resident.rows, expected, "fully drained resident result");
-    for (arm, switches) in [("off", OFF), ("on", ALL_ON)] {
+    for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
         let ctx = crate::explain::explain_analyze_context(&fixture.ctx(true, quota));
         let memory = ctx.statement_memory();
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
@@ -1218,13 +1204,7 @@ fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close:
             ]),
             ..RouteEdge::root()
         };
-        let switch = |name: &str| {
-            switches
-                .iter()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| (*value).to_owned())
-        };
-        let mut state = query_build_state_with(&query, &ctx, &switch);
+        let mut state = query_build_state_with(&query, &ctx, grants);
         let mut executor =
             build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true).unwrap();
         let types = executor.ret_field_types().to_vec();
@@ -1341,14 +1321,14 @@ mod probe_pool_routes {
     /// Projection on the caller.
     const PROJECTION_ABOVE: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.v + l.w, r.b + 1 FROM (SELECT a, v, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
 
-    fn run(fixture: &Fixture, sql: &str, switches: &[(&str, &str)]) -> Run {
+    fn run(fixture: &Fixture, sql: &str, grants: &[Route]) -> Run {
         let blacklist: HashMap<String, u32> =
             [("count".to_owned(), 1), ("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
         let ctx = fixture
             .ctx(true, 1 << 30)
             .with_tmp_storage_on_oom(false)
             .with_pushdown_blacklists((blacklist.into(), Default::default()));
-        fixture.run_with(sql, &ctx, switches)
+        fixture.run_with(sql, &ctx, grants)
     }
 
     /// The probe child: the node the join pulls on the pool.

@@ -163,15 +163,9 @@ fn push_w(id: i64) -> i64 {
 /// The push route: Selection, then Projection, over a table whose handle
 /// is not a column (push refuses a PK handle). `gt` stays in TiDB.
 #[test]
-#[ignore = "run with TIFORTH_EXPERIMENT_SQL_PUSH=off and =on, the pull switches off"]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn push_selection_checks_declared_not_null_at_receipt() {
-    let enabled = switch("TIFORTH_EXPERIMENT_SQL_PUSH");
-    for pull in [
-        "TIFORTH_EXPERIMENT_SQL_PROJECTION",
-        "TIFORTH_EXPERIMENT_SQL_SELECTION",
-    ] {
-        assert_ne!(env::var(pull).as_deref(), Ok("on"), "{pull} must be off");
-    }
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
     let values = (1..=PUSH_ROWS)
         .map(|id| {
             let v = push_v(id).map_or("NULL".to_owned(), |v| v.to_string());
@@ -426,9 +420,9 @@ fn check_grouped(label: &str, case: &GroupedCase, observed: &Observed, enabled: 
 
 /// The COUNT key and typed HashAgg routes, resident.
 #[test]
-#[ignore = "run with TIFORTH_EXPERIMENT_SQL_COUNT=off and =on"]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn grouped_null_key_checks_declared_not_null_at_receipt() {
-    let enabled = switch("TIFORTH_EXPERIMENT_SQL_COUNT");
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
     let (fixture, spec) = count_fixture("count_receipt", COUNT_ROWS, count_k, "k");
     let groups = count_groups(COUNT_ROWS, count_k);
     assert!(groups.contains_key(&None));
@@ -478,9 +472,9 @@ fn spill_k(i: i64) -> Option<i64> {
 /// delegated run that is not refused at input writes spill runs, and the
 /// key-dropping ones restore them.
 #[test]
-#[ignore = "run with TIFORTH_EXPERIMENT_SQL_COUNT=off and =on and TIFORTH_UNIT_SPILL_PATH"]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on and TIFORTH_UNIT_SPILL_PATH"]
 fn grouped_null_key_checks_declared_not_null_after_spill() {
-    let enabled = switch("TIFORTH_EXPERIMENT_SQL_COUNT");
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
     assert!(env::var_os("TIFORTH_UNIT_SPILL_PATH").is_some());
     let (fixture, mut spec) = count_fixture("count_spill_receipt", SPILL_ROWS, spill_k, "k");
     spec["spill"] = json!(true);
@@ -518,9 +512,9 @@ fn argument_k(i: i64) -> Option<i64> {
 /// only its non-NULL rows, as Go TiDB 455ad14a does (`[9, 0]` and
 /// `[NULL, 0]`), both natively and on the COUNT key route.
 #[test]
-#[ignore = "run with TIFORTH_EXPERIMENT_SQL_COUNT=off and =on"]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn count_argument_counts_its_non_null_rows() {
-    let enabled = switch("TIFORTH_EXPERIMENT_SQL_COUNT");
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
     let (fixture, spec) = count_fixture("count_argument", COUNT_ROWS, argument_k, "v");
     let groups = count_groups(COUNT_ROWS, argument_k);
     assert_eq!(groups[&Some(9)].values, 0);
@@ -665,9 +659,9 @@ fn check_argument_cases(cases: Vec<(&(Fixture, Value), GroupedCase)>, enabled: b
 /// receipt. Rows equal native's, which follow Go's semantics: COUNT and
 /// MAX skip the NULL.
 #[test]
-#[ignore = "run with TIFORTH_EXPERIMENT_SQL_COUNT=off and =on"]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn hash_aggregates_check_declared_not_null_arguments_at_receipt() {
-    let enabled = switch("TIFORTH_EXPERIMENT_SQL_COUNT");
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
     let fixtures = argument_fixtures();
     check_argument_cases(
         argument_cases(&fixtures, "HASH_AGG", "HashAgg", "HashAgg"),
@@ -679,9 +673,9 @@ fn hash_aggregates_check_declared_not_null_arguments_at_receipt() {
 /// same argument cases, and a NOT NULL key that stores a NULL, with and
 /// without the key in the result.
 #[test]
-#[ignore = "run with TIFORTH_EXPERIMENT_SQL_STREAM_AGG=off and =on"]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn stream_aggregates_check_declared_not_null_at_receipt() {
-    let enabled = switch("TIFORTH_EXPERIMENT_SQL_STREAM_AGG");
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
     let fixtures = argument_fixtures();
     let mut cases = argument_cases(&fixtures, "STREAM_AGG", "OrderedAgg", "ScalarAgg");
     let keyed = count_groups(COUNT_ROWS, count_k);

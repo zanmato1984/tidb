@@ -359,11 +359,14 @@ impl WindowBinding {
                     // it declines the binding, the host's comparison.
                     let native = compares.native.and_then(|([start, end], texts)| {
                         let native = FramedAggregateBinding {
-                            compare: Some(RangeCompareKind::Native(NativeRangeCompare {
-                                order_keys: compares.order_keys.clone(),
-                                start,
-                                end,
-                            })),
+                            compare: Some(RangeCompareKind::Native(
+                                NativeRangeCompare {
+                                    order_keys: compares.order_keys.clone(),
+                                    start,
+                                    end,
+                                }
+                                .with_statement_sql_mode(ctx.session_sql_mode().0 as u64),
+                            )),
                             ..binding.clone()
                         };
                         native
@@ -723,6 +726,12 @@ mod tests {
             ("varchar_ci", declared(Varchar, 16, 0, "utf8mb4_general_ci")),
             ("varchar_bin", declared(Varchar, 16, 0, "utf8mb4_bin")),
             ("blob", declared(Blob, 65535, 0, "")),
+            ("json", declared(Json, 4_294_967_295, 0, "")),
+            ("longblob", declared(LongBlob, 4_294_967_295, 0, "")),
+            (
+                "longtext",
+                declared(LongBlob, 4_294_967_295, 0, "utf8mb4_bin"),
+            ),
             ("binary", declared(String, 4, 0, "")),
             ("decimal", declared(NewDecimal, 12, 3, "")),
             ("wide_decimal", declared(NewDecimal, 65, 4, "")),
@@ -748,21 +757,6 @@ mod tests {
             binds_row_number(
                 bind_row_number(&[bigint(), bigint(), ty], keys(&[0]), &[(1, false)]),
                 name,
-            );
-        }
-        // JSON, LONGBLOB and LONGTEXT store the width 4294967295, which
-        // `tidb_expr::tiforth_binding::wire_field` treats as malformed (a
-        // width outside `i32`), so such a column keeps the native window
-        // (#bootstrap:#131).
-        let declined = [
-            ("json", declared(Json, 4_294_967_295, 0, "")),
-            ("longblob", declared(LongBlob, 4_294_967_295, 0, "")),
-            ("longtext", declared(LongBlob, 4_294_967_295, 0, "utf8mb4_bin")),
-        ];
-        for (name, ty) in declined {
-            assert!(
-                bind_row_number(&[bigint(), bigint(), ty], keys(&[0]), &[(1, false)]).is_none(),
-                "{name} stays native"
             );
         }
     }
@@ -925,10 +919,10 @@ struct RangeCompares {
 /// column compared uncast. The operation comes from that function, the
 /// constant from its argument, typed as the function evaluates it:
 /// a nonnegative signed constant for a signed integer key, an unsigned one
-/// for an unsigned key (whose minus stays with the host under
-/// NO_UNSIGNED_SUBTRACTION, where Go computes it as signed), a DOUBLE for a
-/// FLOAT or DOUBLE key and a DECIMAL for a DECIMAL key. None leaves the frame
-/// with the host's comparison.
+/// for an unsigned key, a DOUBLE for a FLOAT or DOUBLE key and a DECIMAL
+/// for a DECIMAL key. TiForth chooses the result domain of unsigned
+/// subtraction from the executing statement's SQL mode. None leaves the
+/// frame with the host's comparison.
 fn native_edge(
     edge: &tidb_planner_core_operator_logicalop::window::FrameBound,
     keys: &[FieldType],
@@ -979,9 +973,7 @@ fn native_edge(
         (_, EvalType::Int, value)
             if integer
                 && key.is_unsigned()
-                && result.is_unsigned()
-                && (op == RangeOffsetOp::Add
-                    || !ctx.session_sql_mode().has_no_unsigned_subtraction_mode()) =>
+                && (result.is_unsigned() || op == RangeOffsetOp::Sub) =>
         {
             RangeOffsetValue::Unsigned(match value {
                 Datum::Int(value) => u64::try_from(*value).ok()?,
@@ -1329,4 +1321,30 @@ pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowE
 
 pub(in crate::driver::physical_builder) fn is_json_field(field: &Field) -> bool {
     *field == JsonEncoding::TiDbBinaryV1.arrow_field(field.name(), field.is_nullable())
+}
+
+pub(in crate::driver::physical_builder) fn decline_reason(
+    plan: &tidb_executor_windows::WindowPlan,
+    fields: &[FieldType],
+) -> &'static str {
+    let [descriptor] = plan.window_func_descs.as_slice() else {
+        return "R46";
+    };
+    match descriptor.base.name.as_str() {
+        "json_arrayagg" => "R48",
+        "row_number"
+            if plan.partition_by.iter().any(|expr| {
+                let Expression::Column(column) = expr else {
+                    return false;
+                };
+                usize::try_from(column.index)
+                    .ok()
+                    .and_then(|i| fields.get(i))
+                    .is_some_and(|ty| !binary_collation(ty))
+            }) =>
+        {
+            "R47"
+        }
+        _ => "R46",
+    }
 }

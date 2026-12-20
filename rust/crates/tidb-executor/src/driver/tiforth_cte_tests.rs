@@ -4,8 +4,8 @@ use super::*;
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tiforth_sql_projection::inner::lifecycle_counts;
 
-const P: &[(&str, &str)] = &[("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on")];
-const S: &[(&str, &str)] = &[("TIFORTH_EXPERIMENT_SQL_SELECTION", "on")];
+const P: &[Route] = &[Route::Projection];
+const S: &[Route] = &[Route::Selection];
 const DELTA: &str =
     "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION ALL SELECT n+1 FROM r WHERE n<5) SELECT n FROM r";
 
@@ -64,7 +64,7 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
     let f = fixture();
     let mut reference = None;
     let mut native_opens = None;
-    for switches in [OFF, S, P, ALL_ON] {
+    for grants in [OFF, S, P, ALL_ON] {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = serial(&f).with_executor_runtime_stats_source(Some(coll.clone()));
         let tidb_ast::Stmt::Query(query) = ctx.parse(DELTA).unwrap() else {
@@ -77,16 +77,10 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         let filter = only_child(projection).unwrap();
         let delta = only_child(filter).unwrap();
         assert!(matches!(delta, PhysicalPlan::CTETable(_)));
-        let switch = |key: &str| {
-            switches
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| (*v).to_owned())
-        };
-        let enabled = switch(P[0].0).is_some();
+        let enabled = grants.contains(&Route::Projection);
         let (c, r, i) = lifecycle_counts();
         let (rows, trace) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, &switch);
+            let state = query_build_state_with(&query, &ctx, grants);
             let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
             root.open().unwrap();
             assert_eq!(
@@ -118,7 +112,7 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         assert_eq!(total, rounds);
         let opens = if enabled { rounds } else { 0 };
         assert_eq!(route_opens(&trace, projection.id()), opens);
-        // Addition can throw, so even with both switches the original
+        // Addition can throw, so even with both grants the original
         // Selection must complete a native Next below each Projection.
         let prefix = format!("open_plan {} ", filter.id());
         assert_eq!(
@@ -148,13 +142,13 @@ fn compare(f: &Fixture, sql: &str, expected: &[&str], routed: bool) -> Run {
 }
 
 fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capacity: i64) -> Run {
-    let observe = |switches: &[(&str, &str)]| {
+    let observe = |grants: &[Route]| {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = serial(f)
             .with_apply_cache_capacity(capacity)
             .with_executor_runtime_stats_source(Some(coll.clone()));
         let memory = ctx.statement_memory();
-        let run = f.run_in(sql, switches, ctx);
+        let run = f.run_in(sql, grants, ctx);
         assert_eq!(
             memory.bytes_consumed(),
             0,
@@ -323,7 +317,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
     let f = fixture();
     for (predicate, depth, code) in [("<", 3, 0), ("<=", 2, 3636), ("<=", 3, 1690)] {
         let mut reference = None;
-        for switches in [OFF, P, ALL_ON] {
+        for grants in [OFF, P, ALL_ON] {
             let sql = format!(
                 "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=2 UNION ALL
                 SELECT n+1 FROM r WHERE n{predicate}9223372036854775807) SELECT n FROM r"
@@ -336,12 +330,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
                 crate::driver::optimize_query_stmt(&query, &f.catalog, "test", &ctx).unwrap();
             prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
             let operator = recursive(&plan).unwrap().id();
-            let state = query_build_state_with(&query, &ctx, &|key| {
-                switches
-                    .iter()
-                    .find(|(k, _)| *k == key)
-                    .map(|(_, v)| (*v).to_owned())
-            });
+            let state = query_build_state_with(&query, &ctx, grants);
             let ((rows, error), trace) = crate::host_parity::record_events(|| {
                 let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
                 root.open().unwrap();
@@ -382,7 +371,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
             assert_eq!(rounds, depth as usize);
             assert_eq!(
                 route_opens(&trace, operator),
-                if switches.is_empty() { 0 } else { rounds }
+                if grants.is_empty() { 0 } else { rounds }
             );
             ctx.statement_memory().finish_statement();
             assert_eq!(ctx.statement_memory().bytes_consumed(), 0);

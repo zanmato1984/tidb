@@ -64,7 +64,7 @@ fn setup(
     let statement = crate::StatementMemory::new(1 << 20, OomAction::Cancel, 1)
         .with_spill_storage(storage.clone())
         .with_tmp_storage_on_oom(true);
-    let spill = NativeSpill::new(&statement, 13).unwrap();
+    let spill = NativeSpill::new(&statement, 13);
     (dir, statement, spill, storage)
 }
 
@@ -457,7 +457,7 @@ fn spill_position_resumes_from_the_next_logical_page_after_a_refusal() {
 fn buffered_spill_shares_its_allowance_across_bindings_and_refunds_abandoned_writers() {
     let (dir, statement, spill, storage) = setup(SpillEncryptionMethod::Plaintext, -1);
     let input = batch(&statement);
-    let sibling = NativeSpill::new(&statement, 19).unwrap();
+    let sibling = NativeSpill::new(&statement, 19);
     let bytes = statement.stmt_tracker().bytes_consumed();
     let mut writers = Vec::new();
     for _ in 0..(SPILL_BUFFER_BUDGET_BYTES / (4 * 1024)) {
@@ -576,6 +576,34 @@ fn native_spill_failed_append_discards_the_healthy_tail_on_the_work_lane() {
         ));
         assert_clean(&dir, &statement, &spill, &storage);
         assert_eq!(observer.metadata().unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn buffered_spill_refuses_a_page_with_other_schema_metadata_and_refunds() {
+    for method in [
+        SpillEncryptionMethod::Plaintext,
+        SpillEncryptionMethod::Aes128Ctr,
+    ] {
+        let (dir, statement, spill, storage) = setup(method, -1);
+        let input = batch(&statement);
+        let before = statement.stmt_tracker().bytes_consumed();
+        let writer = block_on(spill.open_buffered_run(input.schema())).unwrap();
+        let writer = block_on(writer.append(input.clone())).unwrap();
+        assert!(statement.stmt_tracker().bytes_consumed() > before);
+        let mut metadata = input.schema().metadata().clone();
+        metadata.insert("tiforth", "group-run/v2");
+        let other = Arc::new(Schema::new_with_metadata(
+            input.schema().fields().clone(),
+            metadata,
+        ));
+        let wrong_schema = RecordBatch::try_new(other, input.columns().to_vec()).unwrap();
+        drop(input);
+        assert!(matches!(
+            block_on(writer.append(wrong_schema)),
+            Err(ArrowError::SchemaError(_))
+        ));
+        assert_clean(&dir, &statement, &spill, &storage);
     }
 }
 
@@ -756,4 +784,23 @@ fn native_spill_rejects_a_malformed_binary_page_before_the_next_page() {
         );
         assert_clean(&dir, &statement, &spill, &storage);
     }
+}
+
+#[test]
+fn aggregate_and_join_use_the_native_statement_storage_with_or_without_a_server() {
+    let standalone =
+        crate::StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(true);
+    assert!(standalone.configured_spill_storage().is_none());
+    let (_dir, installed, _spill, server) = setup(SpillEncryptionMethod::Plaintext, -1);
+    for (statement, expected) in [
+        (&standalone, standalone.spill_storage()),
+        (&installed, server),
+    ] {
+        let agg = NativeSpill::for_hash_agg(statement, 42);
+        let join = NativeSpill::new(statement, 43);
+        assert!(Arc::ptr_eq(&agg.0.storage, &expected));
+        assert!(Arc::ptr_eq(&join.0.storage, &expected));
+        assert!(Arc::ptr_eq(&statement.spill_storage(), &expected));
+    }
+    assert!(standalone.configured_spill_storage().is_none());
 }

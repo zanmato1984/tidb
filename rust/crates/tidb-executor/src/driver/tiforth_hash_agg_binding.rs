@@ -406,7 +406,7 @@ pub(super) fn bind(
     if output.len() != descriptors.len() {
         return Ok(None);
     }
-    Ok(bind_resolved(
+    bind_resolved(
         &descriptors,
         &group_items,
         &output,
@@ -415,7 +415,7 @@ pub(super) fn bind(
         false,
         settings,
         tasks,
-    ))
+    )
 }
 
 pub(super) fn bind_stream(
@@ -438,7 +438,7 @@ pub(super) fn bind_stream(
     {
         return Ok(None);
     }
-    Ok(bind_resolved(
+    bind_resolved(
         &descriptors,
         &groups,
         &output,
@@ -447,7 +447,7 @@ pub(super) fn bind_stream(
         true,
         settings,
         tasks,
-    ))
+    )
 }
 
 fn bind_resolved(
@@ -461,7 +461,7 @@ fn bind_resolved(
     // The input tasks of a HashAgg or ScalarAgg; GlobalGroupConcat and
     // OrderedAgg run one.
     tasks: NonZeroUsize,
-) -> Option<TypedAggregate> {
+) -> Result<Option<TypedAggregate>, DriverError> {
     let bind = |relax| {
         bind_with_input_nullability(
             descriptors,
@@ -475,14 +475,18 @@ fn bind_resolved(
             relax,
         )
     };
-    let (binding, check_declared) = bind(true)?;
+    let Some((binding, check_declared)) = bind(true).transpose()? else {
+        return Ok(None);
+    };
     if check_declared {
         // FIRST_ROW with EmitDefault, for instance, can return NULL even
         // with a NOT NULL argument. Keep the native fallback if the same
         // plan bound against the declared inputs still disagrees.
-        bind(false)?;
+        if bind(false).transpose()?.is_none() {
+            return Ok(None);
+        }
     }
-    Some(binding)
+    Ok(Some(binding))
 }
 
 // The returned flag means at least one nullable result needs a second
@@ -497,7 +501,7 @@ fn bind_with_input_nullability(
     settings: AggregateSettings,
     tasks: NonZeroUsize,
     relax: bool,
-) -> Option<(TypedAggregate, bool)> {
+) -> Option<Result<(TypedAggregate, bool), DriverError>> {
     let groups = group_items.iter().map(slot).collect::<Option<Vec<_>>>()?;
     let mut fields = columns::input_fields_for(child, field_type)?;
     if stream || groups.is_empty() {
@@ -542,7 +546,15 @@ fn bind_with_input_nullability(
             .ok()?;
         }
     }
-    let logical = LogicalSchema::new(&fields).ok()?;
+    let logical = match LogicalSchema::new(&fields) {
+        Ok(schema) => schema,
+        Err(error) => {
+            return Some(Err(crate::ExecError::internal(format!(
+                "TiForth aggregate input schema: {error:?}"
+            ))
+            .into()))
+        }
+    };
     let schema = Arc::new(columns::input_schema(&fields));
     if let Some(
         proof @ GroupConcatProof {
@@ -584,7 +596,7 @@ fn bind_with_input_nullability(
             native: child.ret_field_types().into(),
             carrier: None,
         };
-        return Some((binding, false));
+        return Some(Ok((binding, false)));
     }
     // A column declared NOT NULL may store a NULL. The aggregate reads an
     // argument, and OrderedAgg and ScalarAgg also a grouping column, as
@@ -604,7 +616,15 @@ fn bind_with_input_nullability(
     for &slot in &relaxed {
         nullable_fields[slot].nullable = true;
     }
-    let logical = LogicalSchema::new(&nullable_fields).ok()?;
+    let logical = match LogicalSchema::new(&nullable_fields) {
+        Ok(schema) => schema,
+        Err(error) => {
+            return Some(Err(crate::ExecError::internal(format!(
+                "TiForth aggregate input schema: {error:?}"
+            ))
+            .into()))
+        }
+    };
     let mut calls = Vec::new();
     let outputs = descriptors
         .iter()
@@ -766,7 +786,7 @@ fn bind_with_input_nullability(
         schema,
         native: child.ret_field_types().into(),
     };
-    Some((binding, check_declared))
+    Some(Ok((binding, check_declared)))
 }
 
 /// `schema` with the `nullable` slots' fields nullable.
@@ -816,6 +836,7 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
             NonZeroUsize::MIN,
         )
+        .unwrap()
     };
 
     // FIRST_ROW alone skips empty input. Only the physical carrier makes

@@ -85,13 +85,19 @@ pub fn wire(ty: &FieldType) -> WireField<'_> {
 }
 
 /// TiDB's field declaration in the form every host passes to the shared
-/// mapping. A width or scale outside `i32` is malformed and stays native.
+/// mapping. Unrepresentable metadata is invalid after wire conversion.
 pub fn wire_field(ty: &FieldType) -> WireFieldType {
     let narrow = |value: i64| i32::try_from(value).unwrap_or(i32::MIN);
     WireFieldType {
         code: i32::from(ty.code().mysql_type()),
         flags: ty.flags(),
-        flen: narrow(ty.flen()),
+        // The default JSON and LONGBLOB width is u32::MAX. Go's
+        // ToPBFieldType (pkg/expression/expr_to_pb.go) sends it as -1.
+        // Other out-of-range metadata remains invalid.
+        flen: match ty.code() {
+            FieldTypeCode::Json | FieldTypeCode::LongBlob if ty.flen() == i64::from(u32::MAX) => -1,
+            _ => narrow(ty.flen()),
+        },
         decimal: narrow(ty.decimal()),
         elems: ty.elems().len(),
         array: ty.is_array(),
@@ -638,14 +644,20 @@ static PLANNING: LazyLock<StatementSettings> = LazyLock::new(|| StatementSetting
 
 /// Install the native overloads into the SQL planner's registry.
 pub fn install_functions(install: impl FnOnce(&mut FunctionRegistry)) {
-    let mut binding = BINDING.write().unwrap();
-    let current = std::mem::replace(&mut *binding, host_binding());
-    *binding = current
-        .with_host_functions(|registry| {
-            install(registry);
-            Ok(())
-        })
-        .unwrap_or_else(|_| unreachable!("the installer reports no registry error"));
+    // The executor test binary also links the normal executor through
+    // tidb-session. Both callers share this binding, so the guard must
+    // have the same lifetime and linkage as the registry itself.
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let mut binding = BINDING.write().unwrap();
+        let current = std::mem::replace(&mut *binding, host_binding());
+        *binding = current
+            .with_host_functions(|registry| {
+                install(registry);
+                Ok(())
+            })
+            .unwrap_or_else(|_| unreachable!("the installer reports no registry error"));
+    });
 }
 
 /// Find the first catalog refusal in a row-bound Projection. Native scalars
@@ -1194,6 +1206,28 @@ mod tests {
         fn get(&self, _: &[String]) -> Option<Datum> {
             None
         }
+    }
+
+    #[test]
+    fn json_and_long_blob_use_the_planners_wire_width() {
+        // Go ToPBFieldType converts the default uint32 maximum to -1.
+        for code in [FieldTypeCode::Json, FieldTypeCode::LongBlob] {
+            let mut ty = FieldType::new(code);
+            let (width, scale) = code.default_length_and_decimal();
+            assert_eq!(width, i64::from(u32::MAX));
+            ty.set_flen(width);
+            ty.set_decimal(scale);
+            assert_eq!(wire_field(&ty).flen, -1);
+            if code == FieldTypeCode::Json {
+                assert!(matches!(field_type(&ty).unwrap().kind, SqlKind::Json(_)));
+            }
+            ty.set_flen(width - 1);
+            assert_eq!(wire_field(&ty).flen, i32::MIN);
+            assert!(field_type(&ty).is_none());
+        }
+        let mut vector = FieldType::new(FieldTypeCode::VectorFloat32);
+        vector.set_flen(i64::from(u32::MAX));
+        assert_eq!(wire_field(&vector).flen, i32::MIN);
     }
 
     fn planned_lt(left_nullable: bool, right_nullable: bool) -> Expression {

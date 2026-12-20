@@ -21,16 +21,16 @@ use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
 
-const OFF: &[(&str, &str)] = &[];
+const OFF: &[Route] = &[];
 
-const ALL_ON: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_COUNT", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_SELECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PUSH", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_HASHJOIN", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_WINDOW", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_STREAM_AGG", "on"),
+const ALL_ON: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::Push,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
 ];
 
 const CONCURRENCY: usize = 4;
@@ -112,11 +112,11 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn run(&self, sql: &str, switches: &[(&str, &str)]) -> Run {
-        self.run_apply(sql, switches, false)
+    fn run(&self, sql: &str, grants: &[Route]) -> Run {
+        self.run_apply(sql, grants, false)
     }
 
-    fn run_apply(&self, sql: &str, switches: &[(&str, &str)], parallel: bool) -> Run {
+    fn run_apply(&self, sql: &str, grants: &[Route], parallel: bool) -> Run {
         let ctx = self.apply_ctx(parallel);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
@@ -125,11 +125,8 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let apply_concurrency = apply_concurrency(&physical);
-        let switch = |name: &str| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        };
         let ((rows, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, &switch);
+            let state = query_build_state_with(&query, &ctx, grants);
             let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();

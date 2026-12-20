@@ -73,7 +73,7 @@ impl Capture {
             "the subject must have a native SQL connection ID"
         );
         let binary = std::env::var_os("TIFORTH_TIKV_PUSHDOWN_TEST").map(std::path::PathBuf::from);
-        let mode = if std::env::var("TIFORTH_EXPERIMENT_SQL_SELECTION").as_deref() == Ok("on") {
+        let mode = if std::env::var("TIDB_TIFORTH_ENABLED").as_deref() == Ok("on") {
             "on"
         } else {
             "off"

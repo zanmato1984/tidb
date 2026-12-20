@@ -183,8 +183,7 @@ fn five_live_binary_literals() {
         .iter()
         .find(|s| s["id"] == "locate/binary_literal")
         .unwrap();
-    let enabled = env::var("TIFORTH_EXPERIMENT_SQL_PROJECTION").unwrap() == "on"
-        && cfg!(feature = "tiforth");
+    let enabled = env::var("TIDB_TIFORTH_ENABLED").unwrap() == "on" && cfg!(feature = "tiforth");
     let mut table = Fixture::new();
     table.setup(spec);
     let scan = scan_table(&table, spec);

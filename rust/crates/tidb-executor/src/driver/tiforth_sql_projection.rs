@@ -144,12 +144,15 @@ pub(super) fn bind(
     ctx: &crate::StmtContext,
     moved_bytes: &mut bool,
     reopen: bool,
-) -> Option<Binding> {
+) -> Result<Option<Binding>, DriverError> {
     if !page_context(ctx) {
-        return None;
+        return Ok(None);
     }
-    let fields = input_fields(child)?;
-    let input = LogicalSchema::new(&fields).ok()?;
+    let Some(fields) = input_fields(child) else {
+        return Ok(None);
+    };
+    let input = LogicalSchema::new(&fields)
+        .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     bind_outputs(
         plan,
         expressions,
@@ -218,7 +221,7 @@ fn plan_expressions(plan: &PhysicalPlan) -> Option<&[Expression]> {
 }
 
 /// The one record of a delegation that stays native because the binder
-/// refused an expression. Only an enabled TIFORTH_EXPERIMENT_SQL_* stage binds.
+/// refused an expression. Binding follows the statement switch and the effective edge grants.
 fn trace_fallback(stage: &str, refusal: &tiforth_binding::Refusal) {
     sql_proof_trace!("TiForth experimental SQL {stage} fallback {refusal}");
     let site = refusal.site();
@@ -280,7 +283,7 @@ fn bind_outputs(
     moved_bytes: &mut bool,
     log: FallbackLog,
     correlated: Option<tiforth_binding::CorrelatedBindings>,
-) -> Option<Binding> {
+) -> Result<Option<Binding>, DriverError> {
     bind_projection_traced(
         expressions,
         physical_result_columns(plan, output.schema()),
@@ -301,7 +304,7 @@ fn bind_projection(
     selection: Option<SelectedInput>,
     ctx: &crate::StmtContext,
     moved_bytes: &mut bool,
-) -> Option<Binding> {
+) -> Result<Option<Binding>, DriverError> {
     bind_projection_traced(
         expressions,
         outputs,
@@ -325,11 +328,11 @@ fn bind_projection_traced(
     log: FallbackLog,
     plan: Option<&[Expression]>,
     mut correlated: Option<tiforth_binding::CorrelatedBindings>,
-) -> Option<Binding> {
+) -> Result<Option<Binding>, DriverError> {
     // The host planner also represents column reordering and duplication as
     // a physical Projection. Bind those expressions against the same input.
     if expressions.is_empty() || expressions.len() != outputs.len() {
-        return None;
+        return Ok(None);
     }
     // Native EvaluatorSuite chooses the order of whole output columns
     // independently of the setting that chooses each expression's kernel.
@@ -339,8 +342,8 @@ fn bind_projection_traced(
         OutputEffectOrder::RowMajor
     };
     tiforth_sql_functions::install();
-    let capabilities = tiforth_sql_functions::NativeFunctionContext::capabilities(ctx);
-    let (bound, requirements) = match correlated.as_mut() {
+    let capabilities = tiforth_sql_functions::capabilities(ctx);
+    let Ok((bound, requirements)) = (match correlated.as_mut() {
         Some(bindings) => tiforth_binding::attach_projection_reopened(
             expressions,
             input,
@@ -349,10 +352,11 @@ fn bind_projection_traced(
             bindings,
         ),
         None => tiforth_binding::attach_projection(expressions, input, moved_bytes, capabilities),
-    }
-    .map_err(|refusal| log.record("Projection", refusal, plan))
-    .ok()?;
-    let outputs = outputs
+    })
+    .map_err(|refusal| log.record("Projection", refusal, plan)) else {
+        return Ok(None);
+    };
+    let Ok(outputs) = outputs
         .into_iter()
         .zip(expressions.iter().zip(bound))
         .enumerate()
@@ -361,17 +365,20 @@ fn bind_projection_traced(
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|refusal| log.record("Projection", refusal, plan))
-        .ok()?;
-    let output_schema = Projection::<ArrowTypes>::bound_output_schema(&outputs).ok()?;
-    Some(Binding {
+    else {
+        return Ok(None);
+    };
+    let output_schema = Projection::<ArrowTypes>::bound_output_schema(&outputs)
+        .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
+    Ok(Some(Binding {
         requirements,
         operator: BoundOperator::Projection { outputs, selection },
         output_schema: Arc::new(output_schema),
-        statement_policy: (statement_context(ctx).ok()?, ctx.clone()),
+        statement_policy: (statement_context(ctx)?, ctx.clone()),
         signatures: trace_signatures(expressions),
         output_effect_order,
         correlated: correlated.map(Arc::new),
-    })
+    }))
 }
 
 fn push_reader<'a>(
@@ -436,9 +443,8 @@ pub(super) fn bind_selection(
     let Some(fields) = input_fields(child) else {
         return Ok(None);
     };
-    let Ok(input) = LogicalSchema::new(&fields) else {
-        return Ok(None);
-    };
+    let input = LogicalSchema::new(&fields)
+        .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     let batched = tidb_expr::evaluator::vectorizable(filters);
     let mut correlated = reopen.then(tiforth_binding::CorrelatedBindings::default);
     let Some(predicate) = bind_predicate(
@@ -453,9 +459,7 @@ pub(super) fn bind_selection(
     ) else {
         return Ok(None);
     };
-    let Ok(statement) = statement_context(ctx) else {
-        return Ok(None);
-    };
+    let statement = statement_context(ctx)?;
     Ok(Some(Binding {
         requirements: FunctionRequirements::default(),
         operator: BoundOperator::Selection { predicate, batched },
@@ -532,9 +536,8 @@ fn bind_composed(
     let Some(fields) = input_fields(reader) else {
         return Ok(None);
     };
-    let Ok(input) = LogicalSchema::new(&fields) else {
-        return Ok(None);
-    };
+    let input = LogicalSchema::new(&fields)
+        .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     let batched = tidb_expr::evaluator::vectorizable(filters);
     // A standalone Selection retries these filters and records the refusal.
     let predicate_log = if retry_selection {
@@ -583,7 +586,7 @@ fn bind_composed(
             FallbackLog::Final
         },
         correlated,
-    )
+    )?
     .map(|mut b| {
         b.signatures.splice(..0, signatures);
         (b, output)
@@ -826,11 +829,25 @@ impl ComposedRoot<'_> {
             // The producer records stage RU during execution. Preserve the
             // host's panic/killer boundary around the result handoff, with
             // the Projection's basic stats (no `exec.Next` RU of its own).
-            return Ok(BuiltSelection::Projected(checked_executor_with_stats(
+            if let Some((limit, _)) = self.limit {
+                state
+                    .decisions
+                    .delegated(self.projection, &[limit, selection]);
+            } else {
+                state.decisions.delegated(self.projection, &[selection]);
+            }
+            let mut checked = checked_executor_with_stats(
                 executor,
                 ctx.statement_memory(),
                 state.covered_stats(projection_id),
-            )));
+                state.decisions.take(
+                    self.projection,
+                    &ctx.statement_memory(),
+                    state.route_policy.enabled,
+                ),
+            );
+            checked.host_parity_plan_id = i64::from(projection_id);
+            return Ok(BuiltSelection::Projected(checked));
         }
         if self.pull {
             let Some((tasks, native_workers)) = binding.pull_tasks(
@@ -839,7 +856,8 @@ impl ComposedRoot<'_> {
                 output.max_chunk_size(),
                 ctx,
                 state,
-            ) else {
+            )?
+            else {
                 return Ok(BuiltSelection::Child(reader));
             };
             if edge.reopen_cte {
@@ -863,6 +881,7 @@ impl ComposedRoot<'_> {
                     reader_id,
                     projection_id,
                 );
+                state.decisions.delegated(self.projection, &[selection]);
                 return Ok(BuiltSelection::Projected(state.meter(
                     self.projection,
                     stats.wrap(executor),
@@ -885,6 +904,8 @@ impl ComposedRoot<'_> {
                         0,
                         Some(link.clone()),
                     );
+                    state.decisions.delegated(selection, &[]);
+                    state.decisions.delegated(self.projection, &[]);
                     (
                         state.meter(selection, selected, ctx.statement_memory()),
                         selection.id(),
@@ -894,6 +915,7 @@ impl ComposedRoot<'_> {
                     // The fused Selection's basic stats: its pages handed
                     // up to the Projection (#17).
                     binding.cover_selection(state.segment_stats(selection.id()));
+                    state.decisions.delegated(self.projection, &[selection]);
                     (reader, reader_id, None)
                 };
             let covered = binding.selection_stats();
@@ -1018,14 +1040,14 @@ impl Binding {
         max_chunk_size: usize,
         ctx: &crate::StmtContext,
         state: &BuildState,
-    ) -> Option<(usize, usize)> {
+    ) -> Result<Option<(usize, usize)>, ExecError> {
         let workers = super::native_projection_workers(projection, max_chunk_size, ctx, state);
         let native = super::tiforth_tasks::tiforth_tasks(
             super::tiforth_tasks::NativeWorkers::Projection(workers),
         );
         let tasks = native.tasks.get();
         if self.correlated.is_some() && tasks != 1 {
-            return None;
+            return Ok(None);
         }
         // TiForth evaluates a projection that needs an ordered lane on its
         // first task only; any other task fails with
@@ -1034,14 +1056,14 @@ impl Binding {
         // builds): with several native workers such a projection stays
         // native (#refine:#49 B2 PR3 ruling 1); with one it is routed as
         // before.
-        if tasks > 1 && self.requires_ordered_lane(child, ctx) {
+        if tasks > 1 && self.requires_ordered_lane(child, ctx)? {
             sql_proof_trace!(
                 "TiForth SQL Projection {} stays native: session services at {tasks} workers",
                 projection.id()
             );
-            return None;
+            return Ok(None);
         }
-        Some((tasks, workers))
+        Ok(Some((tasks, workers)))
     }
 
     fn compile_projection(
@@ -1074,26 +1096,30 @@ impl Binding {
     /// only (`Projection::requires_ordered_lane`), asked of the Projection
     /// a run over `child` builds. One TiForth refuses to build is not
     /// refused here: its run's open reports that refusal, as at one task.
-    fn requires_ordered_lane(&self, child: &dyn Executor, ctx: &crate::StmtContext) -> bool {
+    fn requires_ordered_lane(
+        &self,
+        child: &dyn Executor,
+        ctx: &crate::StmtContext,
+    ) -> Result<bool, ExecError> {
         let BoundOperator::Projection { outputs, .. } = &self.operator else {
-            return false;
+            return Ok(false);
         };
         let Some(fields) = input_fields(child) else {
-            return false;
+            return Ok(false);
         };
-        let Ok(input) = LogicalSchema::new(&fields) else {
-            return false;
-        };
+        let input = LogicalSchema::new(&fields)
+            .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
         let Ok(memory) = tidb_tiforth_statement::bind_page(&ctx.statement_memory()) else {
-            return false;
+            return Ok(false);
         };
-        self.compile_projection(outputs, input, memory)
+        Ok(self
+            .compile_projection(outputs, input, memory)
             .and_then(|p| {
                 let config =
                     self.projection_config(ExpressionConfig::default(), Default::default());
                 p.with_config(config)
             })
-            .is_ok_and(|projection| projection.requires_ordered_lane())
+            .is_ok_and(|projection| projection.requires_ordered_lane()))
     }
 
     /// The pull route at `tasks` BP tasks: 1 for a Selection, whose native

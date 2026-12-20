@@ -28,8 +28,8 @@ pub(super) fn configure_fixture(ctx: &crate::StmtContext, state: &mut BuildState
     if fixture != 0
         && std::sync::Arc::as_ptr(ctx.statement_memory().session_tracker()) as usize == fixture
     {
-        // Every route but the Window's (see `RoutePolicy::native_fixture`).
-        state.route_policy = state.route_policy.native_fixture();
+        state.route_policy = RoutePolicy::default();
+        state.switch_override = Some(false);
     }
 }
 thread_local! { static IN_SUBJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }

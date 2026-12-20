@@ -25,12 +25,7 @@ pub(super) fn go_case(id: &str) -> &'static Value {
 #[test]
 #[ignore = "run from host-tests/tidb/run.sh to select the native or TiForth route"]
 fn sql_shapes() {
-    // This recipe isolates the Push switch. Prepared, ordered and OFFSET
-    // cases probe its eligibility with the separate pull switches disabled.
-    for switch in ["PROJECTION", "SELECTION", "COUNT"] {
-        assert_eq!(env::var(format!("TIFORTH_EXPERIMENT_SQL_{switch}")).as_deref(), Ok("off"));
-    }
-    let enabled = env::var("TIFORTH_EXPERIMENT_SQL_PUSH").unwrap() == "on";
+    let enabled = env::var("TIDB_TIFORTH_ENABLED").unwrap() == "on";
     let parallel = env::var("TIFORTH_UNIT_BOUNDED_PARALLEL").as_deref() == Ok("on");
     let mut fixture = Fixture::new();
     let spec = json!({"blacklist": ["lt", "gt"], "concurrency": 1});
@@ -180,29 +175,32 @@ fn sql_shapes() {
             .map(|w| json!([w.level, w.code(), w.message()]))
             .collect();
         eprintln!("bounded statement end {id}");
+        let routed = enabled && cfg!(feature = "tiforth");
         if id == "prepared_cursor" && error.is_none() {
-            assert_eq!(chunks, [7, 7, 7, 7, 7, 4], "native cursor fetches");
+            if routed {
+                // The pull fragment materializes its executor pages before
+                // the server splits them into client FETCH packets.
+                assert_eq!(chunks, [32, 7], "materialized cursor pages");
+            } else {
+                assert_eq!(chunks, [7, 7, 7, 7, 7, 4], "native cursor fetches");
+            }
         }
-        let push = events
-            .iter()
-            .any(|e| e.ends_with("::tiforth_sql_push::SqlPush"));
+        let stages: &[&str] = match id {
+            _ if !routed => &[],
+            "offset" => &["Selection", "Projection"],
+            "ordered" => &["FilterProjection", "Projection"],
+            "prepared" if !parallel => &["Selection", "Projection"],
+            "prepared" | "prepared_cursor" => &["FilterProjection"],
+            _ => &["Push"],
+        };
+        let opens = super::check_shared_opens(&events, stages, id);
+        assert_eq!(opens, stages.len(), "{id} opens: {events:?}");
         let native = events
             .iter()
             .any(|e| e.contains("::projection::ProjectionExec<"));
-        assert_eq!(
-            push,
-            enabled
-                && cfg!(feature = "tiforth")
-                && !prepared
-                && !matches!(id, "offset" | "ordered"),
-            "{id} route: {events:?}"
-        );
-        assert!(
-            push || native,
-            "{id} no executed result operator: {events:?}"
-        );
+        assert_eq!(native, !routed, "{id} result operator: {events:?}");
         observations.push(json!({
-            "id":format!("bounded/{id}"), "sql":sql, "route":if push {"tiforth"} else {"native"},
+            "id":format!("bounded/{id}"), "sql":sql, "route":if opens > 0 {"tiforth"} else {"native"},
             "rows":rows, "fields":fields, "chunks":chunks, "events":events, "ruv2":ru(&metrics),
             "warnings":warnings, "prepared":prepared, "error":error,
         }));

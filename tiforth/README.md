@@ -17,13 +17,10 @@ product HashAgg path is the only COUNT binding.
 
 ## Linking TiForth
 
-The adapter's manifests and a `#[path]` module name TiForth as the sibling
-directory `../tiforth` of this checkout:
-
-- `rust/crates/{tidb-executor,tidb-expr,tidb-tiforth-statement}/Cargo.toml`
-  depend on `tiforth-*` crates by path;
-- `tidb-executor/src/driver/tiforth_spill.rs` compiles TiForth's spill page
-  codec `test-support/fixtures/benches/spill_page.rs`.
+The adapter resolves TiForth as a sibling checkout at `../tiforth`.
+The manifests in `rust/crates/{tidb-executor,tidb-expr,tidb-tiforth-statement}`
+depend on TiForth crates by path. The executor uses the Arrow page codec
+from `tiforth_operator::spill::page` for native spill storage.
 
 Run the entry script once per checkout:
 
@@ -35,7 +32,7 @@ that one tree. `rust/Cargo.lock` covers TiForth's dependencies; a TiForth
 change to its dependency graph needs a new commit here and a pin bump.
 
 TiForth's host tests pass an instrumented copy of the caller's TiForth tree
-(TiForth `experiments/host-parity/host-tests/tidb/fork.py`), which adds
+(TiForth `tests/host-parity/host-tests/tidb/fork.py`), which adds
 the `tiforth_expression::host_parity_binding` observations that this
 adapter's `#[cfg(test)]` fixtures read, and the window TCP fixture's yield
 hook in the push driver. Plain builds (for example benchmarks) pass a plain
@@ -45,10 +42,23 @@ The toolchain is `rust/rust-toolchain.toml` (`nightly-2026-08-22`).
 
 ## Switches
 
-Product routes are selected per process by the existing
-`TIFORTH_EXPERIMENT_SQL_*` variables (`PROJECTION`, `SELECTION`, `COUNT`,
-`PUSH`, `WINDOW`, `HASHJOIN`, `UDF`, ...). The fixture observers only act when
-their harness enables them:
+The top-level TOML boolean `tiforth-enabled` selects all TiForth routes
+together. An explicit configuration takes precedence over the process
+default `TIDB_TIFORTH_ENABLED=on|off`. With neither set, TiForth is enabled.
+Any process value other than `on` or `off` fails startup.
+Use `tiforth-enabled = false` or the process default `off` for native comparisons.
+Statements snapshot the session setting. Concurrency and memory limits
+remain independent.
+
+Set `TIDB_TIFORTH_ROUTES` to a fresh JSONL file for executor-open receipts.
+The replay labels each subject and statement. To observe unlabeled builds
+in a standalone test process too, set `TIDB_TIFORTH_TRACE_ALL=on`.
+Each executor instance emits its route after its first successful open.
+Reopening it adds no record. A new worker or inner instance records its
+own open under the same plan ID. A failed receipt write returns an error.
+The shared validator is in TiForth's `tests/host-parity/routes.py`.
+
+The fixture observers only act when their harness enables them.
 
 | Observer | Enabled by |
 | --- | --- |
@@ -56,7 +66,7 @@ their harness enables them:
 | its partition-window additions: `charged_at_partition_stop`, the sort-input stop, the pipe and reader traces | `TIFORTH_PARTITION_WINDOW_TRACE=on` |
 | `tidb-executor/src/tiforth_window_tcp_probe.rs` | `TIFORTH_WINDOW_TCP_TRACE` (cancel arm: `TIFORTH_WINDOW_TCP_CANCEL`) |
 | `tidb-executor/src/tiforth_hashjoin_tcp_probe.rs` | `TIFORTH_HASHJOIN_TCP_TRACE` (cancel arm: `TIFORTH_HASHJOIN_TCP_CANCEL`) |
-| `TIFORTH_HASHJOIN_PHYSICAL` trace line | `TIFORTH_EXPERIMENT_SQL_HASHJOIN` set, inside a traced row-corpus subject |
+| `TIFORTH_HASHJOIN_PHYSICAL` trace line | inside a traced row-corpus subject |
 | the session line after each `... opened ...` route line (`TiForth experimental SQL <label> session <ids> outputs=<n> session=... order=...`) | `TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on` (external-UDF session fixtures) |
 | row executor, budget and wire traces | `TIFORTH_ROW_*`, `TIFORTH_WIRE_*` of TiForth's host-test runners |
 
@@ -65,4 +75,4 @@ their harness enables them:
 - [Planned projection, selection and push binding](docs/sql-binding.md)
 - [Statement memory and grouped COUNT](docs/statement-count.md)
 - The host-test runners, fixtures and comparators stay in TiForth under
-  `experiments/host-parity/host-tests/tidb*` (moving to `tests/host-parity/tidb/`).
+  `tests/host-parity/host-tests/tidb*`.

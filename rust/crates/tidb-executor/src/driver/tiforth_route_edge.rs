@@ -2,7 +2,7 @@
 //!
 //! Two inputs decide it:
 //! - A [`RoutePolicy`], computed once per statement: the statement kind, its
-//!   lock, prepared execution and the `TIFORTH_EXPERIMENT_SQL_*` switches. It
+//!   lock, prepared execution and the host switch snapshot. It
 //!   is read-only while the tree is built.
 //! - A [`RouteEdge`], which each parent hands to each child it builds
 //!   ([`child_edge`]). It carries the routes the child may take on that edge.
@@ -20,7 +20,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 /// A TiForth route a node may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
-    /// The COUNT/aggregate route (`TIFORTH_EXPERIMENT_SQL_COUNT`) in its mode.
+    /// The COUNT/aggregate route in its mode.
     Count,
     Projection,
     Selection,
@@ -567,6 +567,7 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
 #[cfg(feature = "tiforth")]
 #[derive(Clone, Copy, Default)]
 pub(super) struct RoutePolicy {
+    pub(super) enabled: bool,
     routes: RouteSet,
     /// The COUNT route's mode, `Some` exactly when `routes` has COUNT.
     count_mode: Option<super::tiforth_sql_count::Mode>,
@@ -574,61 +575,52 @@ pub(super) struct RoutePolicy {
 
 #[cfg(feature = "tiforth")]
 impl RoutePolicy {
-    /// The policy of `query`, a SELECT or set operation, from the switches
-    /// `switch` reads (the process environment outside tests). A set
-    /// operation statement takes no route.
     pub(super) fn for_query(
         query: &tidb_ast::QueryStmt,
         ctx: &crate::StmtContext,
-        switch: &dyn Fn(&str) -> Option<String>,
-    ) -> RoutePolicy {
-        let on = |name: &str| switch(name).as_deref() == Some("on");
-        let select = matches!(query, tidb_ast::QueryStmt::Select(_));
-        let unlocked = matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_none())
+        enabled: bool,
+    ) -> Self {
+        let select = enabled && matches!(query, tidb_ast::QueryStmt::Select(_));
+        let unlocked = select
+            && matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_none())
             && !ctx.is_prepared_execution();
-        let count_mode = select
-            .then(|| super::tiforth_sql_count::mode_from(switch("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref()))
-            .flatten();
         RoutePolicy {
+            enabled,
             routes: RouteSet::EMPTY
-                .with_if(Route::Count, count_mode.is_some())
-                .with_if(Route::Projection, select && on("TIFORTH_EXPERIMENT_SQL_PROJECTION"))
-                .with_if(Route::Selection, select && on("TIFORTH_EXPERIMENT_SQL_SELECTION"))
-                .with_if(Route::Push, select && on("TIFORTH_EXPERIMENT_SQL_PUSH"))
-                .with_if(Route::HashJoin, unlocked && on("TIFORTH_EXPERIMENT_SQL_HASHJOIN"))
-                .with_if(Route::Window, unlocked && on("TIFORTH_EXPERIMENT_SQL_WINDOW"))
-                .with_if(Route::StreamAgg, select && on("TIFORTH_EXPERIMENT_SQL_STREAM_AGG")),
-            count_mode,
+                .with_if(Route::Count, select)
+                .with_if(Route::Projection, select)
+                .with_if(Route::Selection, select)
+                .with_if(Route::Push, select)
+                .with_if(Route::HashJoin, unlocked)
+                .with_if(Route::Window, unlocked)
+                .with_if(Route::StreamAgg, select),
+            count_mode: select.then(super::tiforth_sql_count::mode),
         }
     }
 
-    /// The policy of an INSERT ... SELECT source: the Projection and
-    /// Selection routes, from the switches alone.
-    pub(super) fn for_dml_source(switch: &dyn Fn(&str) -> Option<String>) -> RoutePolicy {
-        let on = |name: &str| switch(name).as_deref() == Some("on");
+    pub(super) fn for_dml_source(enabled: bool) -> Self {
         RoutePolicy {
+            enabled,
             routes: RouteSet::EMPTY
-                .with_if(Route::Projection, on("TIFORTH_EXPERIMENT_SQL_PROJECTION"))
-                .with_if(Route::Selection, on("TIFORTH_EXPERIMENT_SQL_SELECTION")),
+                .with_if(Route::Projection, enabled)
+                .with_if(Route::Selection, enabled),
             count_mode: None,
         }
     }
 
-    /// The policy of the native host-parity fixture session's control
-    /// statements. It keeps only the Window route.
-    /// The StreamAgg route no longer declines under execution-info
-    /// collection (#17), so a native EXPLAIN ANALYZE control clears it.
-    #[must_use]
-    pub(super) fn native_fixture(self) -> RoutePolicy {
-        RoutePolicy {
-            routes: self.routes.intersection(RouteSet::of(&[Route::Window])),
-            count_mode: None,
-        }
+    /// Exercise individual grants in the edge matrix without exposing additional
+    /// routing controls to host applications.
+    #[cfg(test)]
+    pub(super) fn restrict_to(mut self, eligible: RouteSet) -> Self {
+        self.routes = self.routes.intersection(eligible);
+        self.count_mode = self.count_mode.filter(|_| eligible.contains(Route::Count));
+        self
     }
 
     /// Detached parallel Apply workers only inherit routes with per-open binding support.
     pub(super) fn for_apply_worker(self) -> Self {
         Self {
+            enabled: self.enabled,
             routes: self.routes.intersection(RouteSet::APPLY_INNER.union(RouteSet::APPLY_WORKER_WIDE)),
             count_mode: self.count_mode,
         }

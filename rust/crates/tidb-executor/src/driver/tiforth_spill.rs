@@ -24,9 +24,8 @@ use tiforth_operator::spill::{
     SpillFuture, SpillPosition, SpillRead, SpillReader, SpillRun, SpillService, SpillWriter,
 };
 
-// TiForth's spill page codec, from the linked TiForth checkout.
-#[path = "../../../../../../tiforth/test-support/fixtures/benches/spill_page.rs"]
-mod page;
+// TiForth's spill page codec (tiforth_operator::spill::page, #refine:#119).
+use tiforth_operator::spill::page;
 
 #[path = "tiforth_spill_buffered.rs"]
 mod buffered;
@@ -205,23 +204,17 @@ impl Drop for Origin {
 pub(in crate::driver) struct NativeSpill(Arc<Origin>);
 
 impl NativeSpill {
-    pub(in crate::driver) fn new(statement: &crate::StatementMemory, id: i64) -> Option<Self> {
+    pub(in crate::driver) fn new(statement: &crate::StatementMemory, id: i64) -> Self {
         Self::with_disk_peak(statement, id, false)
     }
 
-    pub(in crate::driver) fn for_hash_agg(
-        statement: &crate::StatementMemory,
-        id: i64,
-    ) -> Option<Self> {
+    pub(in crate::driver) fn for_hash_agg(statement: &crate::StatementMemory, id: i64) -> Self {
         Self::with_disk_peak(statement, id, true)
     }
 
-    fn with_disk_peak(
-        statement: &crate::StatementMemory,
-        id: i64,
-        keep_disk_peak: bool,
-    ) -> Option<Self> {
-        let storage = statement.configured_spill_storage()?;
+    fn with_disk_peak(statement: &crate::StatementMemory, id: i64, keep_disk_peak: bool) -> Self {
+        // Use the same server-owned or lazy standalone storage as the native executor.
+        let storage = statement.spill_storage();
         let disk = if keep_disk_peak {
             // Native HashAgg keeps its plan-ID tracker attached through
             // Close so EXPLAIN can read it. Reopens share that peak.
@@ -234,7 +227,7 @@ impl NativeSpill {
         } else {
             statement.operator_disk_tracker(id)
         };
-        Some(Self(Arc::new(Origin {
+        Self(Arc::new(Origin {
             statement: statement.clone(),
             storage,
             disk,
@@ -245,7 +238,7 @@ impl NativeSpill {
             reads: AtomicUsize::new(0),
             #[cfg(test)]
             pause: Mutex::new(tests::take_pause()),
-        })))
+        }))
     }
 
     /// Native executor Close, after dropping the pull graph, can wait for

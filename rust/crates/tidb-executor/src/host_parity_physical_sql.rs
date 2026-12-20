@@ -50,11 +50,7 @@ fn archived_selection() {
         serde_json::from_slice(&fs::read(env::var_os("TIFORTH_WIRE_SQL_INPUT").unwrap()).unwrap())
             .unwrap();
     let mut subjects = json!({});
-    let mut switches = serde_json::Map::new();
-    for kind in ["PROJECTION", "SELECTION", "COUNT", "PUSH"] {
-        let name = format!("TIFORTH_EXPERIMENT_SQL_{kind}");
-        switches.insert(name.clone(), json!(env::var(name).unwrap()));
-    }
+    let switches = json!({"TIDB_TIFORTH_ENABLED": env::var("TIDB_TIFORTH_ENABLED").unwrap()});
     for input in inputs {
         let id = input["id"].as_str().unwrap();
         let table_id = input["table_id"].as_i64().unwrap();

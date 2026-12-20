@@ -10,8 +10,8 @@
 use super::*;
 use tidb_datatype::Datum;
 
-const OFF: &[(&str, &str)] = &[];
-const WINDOW: &[(&str, &str)] = &[("TIFORTH_EXPERIMENT_SQL_WINDOW", "on")];
+const OFF: &[Route] = &[];
+const WINDOW: &[Route] = &[Route::Window];
 
 /// Rows per table: three reader chunks of 32 and a short one, so pages
 /// cross partition boundaries.
@@ -192,7 +192,7 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn run(&self, sql: &str, switches: &[(&str, &str)]) -> Run {
+    fn run(&self, sql: &str, grants: &[Route]) -> Run {
         let ctx = self.ctx();
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
@@ -201,11 +201,8 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let window = window_id(&physical).unwrap_or_else(|| panic!("{sql}: no Window"));
-        let switch = |name: &str| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        };
         let (rows, events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, &switch);
+            let state = query_build_state_with(&query, &ctx, grants);
             let mut executor = build_root(&physical, &self.catalog, &ctx, state)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
@@ -364,18 +361,16 @@ fn row_number_declined_shapes_stay_native() {
     }
 }
 
-/// JSON, LONGBLOB and LONGTEXT columns store the width 4294967295, which
-/// `tidb_expr::tiforth_binding::wire_field` treats as malformed (a width
-/// outside `i32`), so a ROW_NUMBER passing one through keeps the native
-/// window (#bootstrap:#131). The same table without them routes.
+/// The default JSON, LONGBLOB and LONGTEXT width maps to the same
+/// unspecified wire length as in Go. Each column passes through the window.
 #[test]
-fn row_number_long_columns_stay_native() {
+fn row_number_long_columns_route_and_match_native() {
     let fixture = Fixture::new();
     for name in ["js", "lb", "lt"] {
         let sql = format!(
             "SELECT g, id, {name}, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rl ORDER BY g, id"
         );
-        let rows = fixture.compare(name, &sql, false);
+        let rows = fixture.compare(name, &sql, true);
         assert!(rows.iter().any(|row| row[2] == Datum::Null), "{name}: no NULL");
         assert!(rows.iter().any(|row| row[2] != Datum::Null), "{name}: no value");
     }

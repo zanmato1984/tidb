@@ -1,7 +1,7 @@
 //! Install Rust TiDB's SQL resolvers and the state supplied at Projection open.
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, Once, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use tidb_expr::{
@@ -23,22 +23,22 @@ const LOCKS: SessionCapabilities = SessionCapabilities::service(2);
 const DIGEST_LOOKUP: SessionCapabilities = SessionCapabilities::service(3);
 const VALUE_CASTS: SessionCapabilities = SessionCapabilities::service(4);
 
-pub(super) struct NativeFunctionContext {
-    pub(super) ctx: crate::StmtContext,
-    pub(super) error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
-}
+pub(super) type NativeFunctionContext = tiforth_scalar::NativeFunctionContext<crate::StmtContext>;
 
 pub(super) fn install() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        tidb_expr::tiforth_binding::install_functions(|registry| {
-            for kind in NativeScalar::ALL {
-                registry
-                    .register_resolver(kind.name(), move |request| bind(kind, request))
-                    .expect("each native resolved signature is registered once");
-            }
-        });
+    tidb_expr::tiforth_binding::install_functions(|registry| {
+        for kind in NativeScalar::ALL {
+            registry
+                .register_resolver(kind.name(), move |request| bind(kind, request))
+                .expect("each native resolved signature is registered once");
+        }
     });
+}
+
+#[test]
+fn the_planner_registry_is_installed_once_across_executor_callers() {
+    install();
+    tidb_expr::tiforth_binding::install_functions(|_| panic!("duplicate resolver installation"));
 }
 
 fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, RegistryError> {
@@ -82,7 +82,7 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 move |args, _, context| {
                     let host = state(context)?;
                     tiforth_scalar::invoke_native(kind, &function, result, args, &host.ctx, trace)
-                        .map_err(|error| host.map_error(error))
+                        .map_err(|error| map_error(host, error))
                 },
             )
         }
@@ -105,7 +105,7 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                             result.sql_type,
                             &host.ctx,
                         )
-                        .map_err(|error| host.map_error(error));
+                        .map_err(|error| map_error(host, error));
                     }
                     let value = args.next().ok_or(KernelError::Arity)?;
                     match &value {
@@ -135,8 +135,7 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 result,
                 requirements,
                 move |args, active, context| {
-                    state(context)?
-                        .start_lock(&function, args, active)
+                    start_lock(state(context)?, &function, args, active)
                         .map(RowCallProgress::Pending)
                 },
             )
@@ -149,8 +148,7 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 let second = args.next();
                 let len = 1 + usize::from(second.is_some());
                 let arguments = [first, second.unwrap_or(Scalar::I64(None))];
-                state(context)?
-                    .start_digest(&arguments[..len], result, resources)
+                start_digest(state(context)?, &arguments[..len], result, resources)
                     .map(RowCallProgress::Pending)
             })
         }
@@ -211,99 +209,97 @@ fn lock_failure(
     ScalarCallCompletion::new(value, Vec::new())
 }
 
-impl NativeFunctionContext {
-    pub(super) fn capabilities(ctx: &crate::StmtContext) -> SessionCapabilities {
-        let mut capabilities = LAST_ID.union(LOCKS).union(VALUE_CASTS);
-        if ctx.user_vars().is_some() {
-            capabilities = capabilities.union(VARIABLES);
-        }
-        if digest_address().is_some() {
-            capabilities = capabilities.union(DIGEST_LOOKUP);
-        }
-        capabilities
+pub(super) fn capabilities(ctx: &crate::StmtContext) -> SessionCapabilities {
+    let mut capabilities = LAST_ID.union(LOCKS).union(VALUE_CASTS);
+    if ctx.user_vars().is_some() {
+        capabilities = capabilities.union(VARIABLES);
     }
-
-    fn map_error(&self, error: NativeScalarError) -> KernelError {
-        match error {
-            NativeScalarError::Kernel(error) => error,
-            NativeScalarError::Native(error) => native_error(error, &self.error),
-        }
+    if digest_address().is_some() {
+        capabilities = capabilities.union(DIGEST_LOOKUP);
     }
+    capabilities
+}
 
-    fn start_lock<'a>(
-        &mut self,
-        function: &ScalarFunction,
-        arguments: &mut dyn Iterator<Item = Scalar<'a>>,
-        active: usize,
-    ) -> Result<ScalarCallFuture, KernelError> {
-        let (name, timeout) = tiforth_scalar::advisory_arguments(function, arguments, &self.ctx)
-            .map_err(|error| self.map_error(error))?;
-        let session_id = self.ctx.connection_id();
-        sql_proof_trace!("TiForth SQL GET_LOCK started session={session_id:?} row={active}");
-        let wait = self.ctx.start_advisory_lock(name, timeout);
-        let error = self.error.clone();
-        Ok(Box::pin(async move {
-            let permit = match wait {
-                Ok(wait) => wait.await,
-                Err(failure) => Err(failure),
-            };
-            match permit {
-                Ok(native) => {
-                    sql_proof_trace!("TiForth SQL GET_LOCK permit ready session={session_id:?}");
-                    ScalarCallCompletion::new(Ok(Scalar::I64(Some(1))), Vec::new())
-                        .with_acknowledgement(Box::new(LockLease {
-                            native,
-                            session_id,
-                            error,
-                        }))
-                }
-                Err(failure) => lock_failure(failure, &error),
+fn map_error(host: &NativeFunctionContext, error: NativeScalarError) -> KernelError {
+    match error {
+        NativeScalarError::Kernel(error) => error,
+        NativeScalarError::Native(error) => native_error(error, &host.error),
+    }
+}
+
+fn start_lock<'a>(
+    host: &mut NativeFunctionContext,
+    function: &ScalarFunction,
+    arguments: &mut dyn Iterator<Item = Scalar<'a>>,
+    active: usize,
+) -> Result<ScalarCallFuture, KernelError> {
+    let (name, timeout) = tiforth_scalar::advisory_arguments(function, arguments, &host.ctx)
+        .map_err(|error| map_error(host, error))?;
+    let session_id = host.ctx.connection_id();
+    sql_proof_trace!("TiForth SQL GET_LOCK started session={session_id:?} row={active}");
+    let wait = host.ctx.start_advisory_lock(name, timeout);
+    let error = host.error.clone();
+    Ok(Box::pin(async move {
+        let permit = match wait {
+            Ok(wait) => wait.await,
+            Err(failure) => Err(failure),
+        };
+        match permit {
+            Ok(native) => {
+                sql_proof_trace!("TiForth SQL GET_LOCK permit ready session={session_id:?}");
+                ScalarCallCompletion::new(Ok(Scalar::I64(Some(1))), Vec::new())
+                    .with_acknowledgement(Box::new(LockLease {
+                        native,
+                        session_id,
+                        error,
+                    }))
             }
-        }))
-    }
+            Err(failure) => lock_failure(failure, &error),
+        }
+    }))
+}
 
-    fn start_digest(
-        &mut self,
-        arguments: &[Scalar<'_>],
-        result: ResultType,
-        resources: &RowResources,
-    ) -> Result<ScalarCallFuture, KernelError> {
-        use crate::tiforth_digest_socket::DigestSocket;
-        use std::{future::poll_fn, time::Duration};
-        use tokio::runtime::{Builder, Runtime};
+fn start_digest(
+    host: &mut NativeFunctionContext,
+    arguments: &[Scalar<'_>],
+    result: ResultType,
+    resources: &RowResources,
+) -> Result<ScalarCallFuture, KernelError> {
+    use crate::tiforth_digest_socket::DigestSocket;
+    use std::{future::poll_fn, time::Duration};
+    use tokio::runtime::{Builder, Runtime};
 
-        let address = digest_address().ok_or(KernelError::MissingStatementContext)?;
-        let socket = DigestSocket::new(address, Duration::from_secs(30))
-            .map_err(|_| KernelError::MissingStatementContext)?;
-        let mut job = crate::tiforth_digest_call::start_digest_read(
-            socket, arguments, result, &self.ctx, resources,
-        )
-        .map_err(|error| match error {
-            NativeScalarError::Kernel(error) => error,
-            NativeScalarError::Native(error) => {
-                *self.error.lock().unwrap() = Some(error.to_mysql_error());
-                KernelError::DiagnosticSink
-            }
-        })?;
-        // The synchronous SQL session may execute on a regular OS thread.
-        // A shared reactor supplies readiness while BP retains and polls the
-        // actual job. Dropping that job also drops the in-flight socket.
-        static REACTOR: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
-        let reactor = REACTOR
-            .get_or_init(|| {
-                Builder::new_multi_thread()
-                    .worker_threads(1)
-                    .enable_io()
-                    .enable_time()
-                    .build()
-            })
-            .as_ref()
-            .map_err(|_| KernelError::MissingStatementContext)?;
-        Ok(Box::pin(poll_fn(move |cx| {
-            let _scope = reactor.enter();
-            job.as_mut().poll(cx)
-        })))
-    }
+    let address = digest_address().ok_or(KernelError::MissingStatementContext)?;
+    let socket = DigestSocket::new(address, Duration::from_secs(30))
+        .map_err(|_| KernelError::MissingStatementContext)?;
+    let mut job = crate::tiforth_digest_call::start_digest_read(
+        socket, arguments, result, &host.ctx, resources,
+    )
+    .map_err(|error| match error {
+        NativeScalarError::Kernel(error) => error,
+        NativeScalarError::Native(error) => {
+            *host.error.lock().unwrap() = Some(error.to_mysql_error());
+            KernelError::DiagnosticSink
+        }
+    })?;
+    // The synchronous SQL session may execute on a regular OS thread.
+    // A shared reactor supplies readiness while BP retains and polls the
+    // actual job. Dropping that job also drops the in-flight socket.
+    static REACTOR: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+    let reactor = REACTOR
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_io()
+                .enable_time()
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| KernelError::MissingStatementContext)?;
+    Ok(Box::pin(poll_fn(move |cx| {
+        let _scope = reactor.enter();
+        job.as_mut().poll(cx)
+    })))
 }
 
 fn digest_address() -> Option<SocketAddr> {

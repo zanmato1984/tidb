@@ -2,7 +2,7 @@
 
 _Moved from TiForth `experiments/catalog-host/README.md` at 7a45c7b4, where this adapter was applied by `prepare.sh` at prepare time. The code now lives in this branch's commit; see [the adapter README](../README.md)._
 
-This opt-in experiment binds computed projections in the Rust TiDB physical planner. It handles a root Projection over an
+The TiForth adapter binds computed projections in the Rust TiDB physical planner. It handles a root Projection over an
 ordinary serial TableReader. Each projected term must be a bound column
 or an eligible expression built from supported signatures; at least one
 term must be computed. The shared catalog binds integer `<` and `>`
@@ -38,7 +38,7 @@ the SQL query shapes live in the verification fixture, not the library.
 An eligible SELECT can use the enabled Projection, Selection, push,
 COUNT, grouped HashAgg and StreamAgg routes while the session collects
 execution information. EXPLAIN ANALYZE of the query applies the same route
-selection. Plain EXPLAIN still builds an unopened plan. These switches do
+selection. Plain EXPLAIN still builds an unopened plan. The host switch does
 not change the other eligibility checks, including the storage requirements
 of window plans.
 
@@ -83,7 +83,7 @@ The external-UDF function registry adds only `Registry`.
 | `ExpressionVariant` | | The expression kind has no bound form. |
 | `ResultIncompatible` | | The bound result type or nullability differs from the host field. |
 
-When an enabled `TIFORTH_EXPERIMENT_SQL_*` stage falls back for one of these
+When an enabled stage falls back for one of these
 reasons, the adapter logs one line. The `sql_proof_trace!` form, which the
 host unit suite records as an event, is (from `declared/catalog_refusal_detail`):
 
@@ -136,7 +136,7 @@ For how these typed fixtures were derived, see the
 
 ## WHERE consumer of the same planned expression
 
-A separate opt-in (`TIFORTH_EXPERIMENT_SQL_SELECTION=on`) supports a
+The host switch also enables a
 planned Boolean predicate in a SELECT's local Selection over the same eligible
 reader. The Selection may be the root or the immediate child of a root
 direct-column Projection. For `SELECT id FROM t WHERE a < b`, Rust TiDB still
@@ -158,7 +158,7 @@ the ordinary optimizer before forcing a local Selection.
 The adapter does not change pushdown. In the normal TiKV-pushed plan there
 is no local Selection to replace. A reader with another pushed operator,
 an unsupported parent expression, unsupported predicate or operand type,
-and a disabled opt-in all retain native execution. The INSERT test above
+and a disabled host switch all retain native execution. The INSERT test above
 concerns its query source, not replacement of a write operator.
 
 [The Selection pipe](https://github.com/zanmato1984/tiforth/blob/157df6a70bd247e95709b90ea15a33013e7975e6/crates/tiforth-operator/src/selection.rs) compiles
@@ -197,12 +197,11 @@ The Rust TiDB adapter owns physical plan matching and tracing.
 
 ## Local Selection followed by computed Projection
 
-With **both** opt-ins on, a root computed Projection above an eligible local
+With TiForth enabled, a root computed Projection above an eligible local
 Selection can replace the pair. The native builder decides pushdown first;
 it builds one unopened reader and keeps that reader on any fallback. Both
 operators must bind, and Selection must forward the reader's field identities,
-types and order unchanged. Neither switch alone enables a partial fragment
-for a computed parent. A direct-column parent still follows the separate
+types and order unchanged. A direct-column parent still follows the separate
 Selection-only route described above.
 
 At DOP 1, the reader, Selection, Projection and pull sink share one BP
@@ -225,7 +224,7 @@ The native SQL push and window bindings run their BP pipelines on the
 adapter's statement runner (`tidb-executor/src/driver/tiforth_sql_run.rs`),
 as the pull route does.
 
-Enable `TIFORTH_EXPERIMENT_SQL_PUSH=on` for an ordinary SELECT at BP compute DOP 1 with a
+The push route handles an ordinary SELECT at BP compute DOP 1 with a
 local Selection, optional positive zero-offset Limit, and a computed Projection.
 The host attaches its already-bound expressions. Reporting expressions keep
 their existing execution paths. The result outlet belongs to the host. It

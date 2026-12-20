@@ -20,26 +20,26 @@
 use super::tiforth_route_edge::record;
 use super::*;
 
-const ALL_ON: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_COUNT", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_SELECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PUSH", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_HASHJOIN", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_WINDOW", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_STREAM_AGG", "on"),
+const ALL_ON: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::Push,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
 ];
 
-const NO_PUSH: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_COUNT", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_SELECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_HASHJOIN", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_WINDOW", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_STREAM_AGG", "on"),
+const NO_PUSH: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
 ];
 
-const SELECTION_ONLY: &[(&str, &str)] = &[("TIFORTH_EXPERIMENT_SQL_SELECTION", "on")];
+const SELECTION_ONLY: &[Route] = &[Route::Selection];
 
 #[derive(Clone, Copy, Default)]
 struct Tune {
@@ -93,8 +93,8 @@ impl Fixture {
     }
 
     /// The per-node route table of `sql`'s executor tree, built (not
-    /// opened) with `switches` on, as `query_build_state` reads them.
-    fn table(&self, sql: &str, switches: &[(&str, &str)], tune: Tune) -> Vec<String> {
+    /// opened) with `grants` on, as `query_build_state` reads them.
+    fn table(&self, sql: &str, grants: &[Route], tune: Tune) -> Vec<String> {
         let ctx = self.ctx(tune);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
@@ -102,10 +102,7 @@ impl Fixture {
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-        let switch = |name: &str| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        };
-        let state = query_build_state_with(&query, &ctx, &switch);
+        let state = query_build_state_with(&query, &ctx, grants);
         let (built, entries) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
         drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
         entries.iter().map(row).collect()
@@ -116,7 +113,7 @@ const SHUFFLE_WINDOW: &str = "SELECT a, v, JSON_ARRAYAGG(w) OVER (PARTITION BY a
 
 const HASHJOIN_AGG_CHILDREN: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.c, r.c FROM (SELECT a, COUNT(v) AS c FROM t GROUP BY a) l JOIN (SELECT a, COUNT(w) AS c FROM u GROUP BY a) r ON l.a = r.a";
 
-fn cases() -> Vec<(&'static str, &'static str, &'static [(&'static str, &'static str)], Tune)> {
+fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
     let v1 = Tune::default();
     let v2 = Tune { v2: true, ..Tune::default() };
     vec![
@@ -231,8 +228,8 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         .collect::<Vec<_>>()
         .join(",");
     crate::run_insert_on(&format!("INSERT INTO t VALUES {values}"), &mut fixture.catalog, &ctx).unwrap();
-    let window_only: &[(&str, &str)] = &[("TIFORTH_EXPERIMENT_SQL_WINDOW", "on")];
-    let run = |switches: &[(&str, &str)], fail_read: bool| {
+    let window_only: &[Route] = &[Route::Window];
+    let run = |grants: &[Route], fail_read: bool| {
         let mut ctx = fixture.ctx(Tune { window_concurrency: 4, ..Tune::default() });
         if fail_read {
             ctx = ctx.with_txn_store(Box::new(fixture.store.clone().with_client(Arc::new(ReadError))));
@@ -242,9 +239,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         };
         let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&query, &ctx, &|name| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        });
+        let state = query_build_state_with(&query, &ctx, grants);
         let (built, entries) = record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state));
         let mut executor = built.unwrap();
         let readers: Vec<_> = entries.iter().filter(|e| e.plan.starts_with("TableReader_")).collect();
@@ -276,7 +271,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         // The root Projection above the outer Sort has its own grant. Only
         // the all-routes control may use it. Nothing inside Shuffle may route.
         let routes: Vec<_> = events.iter().filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_")).collect();
-        if switches == ALL_ON {
+        if grants == ALL_ON {
             assert_eq!(routes.len(), 1, "{events:#?}");
             assert!(routes[0].starts_with(&format!("open_plan {} ", plan.id())), "{events:#?}");
             assert!(routes[0].ends_with("::tiforth_sql_projection::SqlFragment"), "{events:#?}");
@@ -292,9 +287,9 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
     let error = run(&[], true);
     assert!(error.0.is_empty());
     assert_eq!(error.1.as_ref().unwrap().code, 1205);
-    for switches in [window_only, ALL_ON] {
-        assert_eq!(run(switches, false), native);
-        assert_eq!(run(switches, true), error);
+    for grants in [window_only, ALL_ON] {
+        assert_eq!(run(grants, false), native);
+        assert_eq!(run(grants, true), error);
     }
     assert_eq!(run(&[], false), native);
 }
@@ -335,9 +330,9 @@ fn io_lanes_do_not_admit_count() {
 fn route_table() {
     let fixture = Fixture::new();
     let mut actual = String::new();
-    for (name, sql, switches, tune) in cases() {
+    for (name, sql, grants, tune) in cases() {
         actual.push_str(&format!("== {name}\n"));
-        for row in fixture.table(sql, switches, tune) {
+        for row in fixture.table(sql, grants, tune) {
             actual.push_str(&row);
             actual.push('\n');
         }
@@ -620,29 +615,107 @@ Projection_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
         ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
 ";
 
-fn all_on(name: &str) -> Option<String> {
-    ALL_ON.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-}
-
-/// The native fixture keeps only the Window route.
 #[test]
-fn native_fixture_policy_keeps_only_the_window_route() {
+fn query_policy_uses_one_statement_snapshot() {
     let fixture = Fixture::new();
     let ctx = fixture.ctx(Tune::default());
     let tidb_ast::Stmt::Query(query) = ctx.parse("SELECT a FROM t").unwrap() else {
         unreachable!()
     };
-    let policy = RoutePolicy::for_query(&query, &ctx, &all_on);
+    let policy = RoutePolicy::for_query(&query, &ctx, true);
     assert_eq!(format!("{:?}", policy.routes()), "CPSUJWA");
-    let native = policy.native_fixture();
-    assert_eq!(format!("{:?}", native.routes()), ".....W.");
+    let native = RoutePolicy::for_query(&query, &ctx, false);
+    assert_eq!(native.routes(), RouteSet::EMPTY);
     assert!(native.count_mode_at(RouteSet::EDGE_GRANTED).is_none());
 }
 
-/// An INSERT ... SELECT source takes the Projection and Selection switches
-/// alone, whatever its statement.
 #[test]
 fn dml_source_policy_takes_only_projection_and_selection() {
-    let policy = RoutePolicy::for_dml_source(&all_on);
+    let policy = RoutePolicy::for_dml_source(true);
     assert_eq!(format!("{:?}", policy.routes()), ".PS....");
+    assert_eq!(RoutePolicy::for_dml_source(false).routes(), RouteSet::EMPTY);
+}
+
+#[test]
+fn invalid_statement_settings_fail_the_build_instead_of_selecting_native() {
+    let fixture = Fixture::new();
+    for sql in [
+        "SELECT a + 1 FROM t",
+        "SELECT * FROM t WHERE a > 5",
+        "SELECT v + w FROM t WHERE a > 5",
+    ] {
+        let ctx = fixture
+            .ctx(Tune::default())
+            .with_week_and_division_scale(-1, 4);
+        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        let mut plan =
+            crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+        let state = query_build_state_with(&query, &ctx, ALL_ON);
+        let Err(error) = build_root(&plan, &fixture.catalog, &ctx, state) else {
+            panic!("lost invalid settings for {sql}");
+        };
+        assert!(
+            format!("{error:?}").contains("invalid TiForth statement settings"),
+            "{sql}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn the_host_switch_is_independent_across_sessions_and_stable_within_a_statement() {
+    let a = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 42);
+    let b = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 43);
+    a.set_tiforth_enabled(true);
+    b.set_tiforth_enabled(false);
+    let on = crate::StmtContext::for_query_with_memory(a.statement());
+    let off = crate::StmtContext::for_query_with_memory(b.statement());
+    a.set_tiforth_enabled(false);
+    b.set_tiforth_enabled(true);
+    let tidb_ast::Stmt::Query(query) = on.parse("SELECT 1").unwrap() else {
+        unreachable!()
+    };
+    assert!(query_build_state(&query, &on).route_policy.enabled);
+    assert!(!query_build_state(&query, &off).route_policy.enabled);
+    assert!(!a.statement().tiforth_enabled());
+    assert!(b.statement().tiforth_enabled());
+    assert!(on
+        .with_mem_quota(4096, tidb_vardef::OomAction::Cancel)
+        .statement_memory()
+        .tiforth_enabled());
+}
+
+#[test]
+fn concurrent_projection_builds_share_the_native_registry() {
+    const WORKERS: usize = 5;
+    let start = std::sync::Barrier::new(WORKERS);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                start.wait();
+                let fixture = Fixture::new();
+                let ctx = fixture.ctx(Tune::default());
+                let tidb_ast::Stmt::Query(query) = ctx.parse("SELECT a + 1 FROM t").unwrap() else {
+                    unreachable!()
+                };
+                let mut plan =
+                    crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
+                        .unwrap();
+                prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+                let state = query_build_state_with(&query, &ctx, ALL_ON);
+                let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+                let ((), events) = crate::host_parity::record_events(|| {
+                    executor.open().unwrap();
+                    executor.close().unwrap();
+                });
+                assert!(
+                    events.iter().any(|line| line.starts_with("open_plan ")
+                        && line.contains("::tiforth_sql_projection::")),
+                    "{events:?}"
+                );
+            });
+        }
+    });
 }

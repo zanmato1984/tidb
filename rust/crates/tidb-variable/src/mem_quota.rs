@@ -216,6 +216,8 @@ pub struct SessionMemory {
 
 #[derive(Clone)]
 struct SessionMemoryConfig {
+    route_statement: Option<Arc<str>>,
+    tiforth_enabled: Option<bool>,
     spill_storage: Option<Arc<SpillStorage>>,
     arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     tmp_storage_on_oom: bool,
@@ -294,6 +296,7 @@ impl Drop for SpillBufferPermit {
 }
 
 pub struct StatementLifetime {
+    route_statement: Option<Arc<str>>,
     stmt: Arc<Tracker>,
     pub disk_stmt: Arc<Tracker>,
     finished: AtomicBool,
@@ -301,6 +304,11 @@ pub struct StatementLifetime {
 }
 
 impl StatementLifetime {
+    /// The subject supplied by a replay, shared across all of its workers.
+    pub fn route_statement(&self) -> Option<&str> {
+        self.route_statement.as_deref()
+    }
+
     /// Whether the originating statement has entered its native teardown.
     pub fn is_finished(&self) -> bool {
         self.finished.load(SeqCst)
@@ -343,6 +351,8 @@ impl SessionMemory {
             session,
             disk_session,
             config: Arc::new(Mutex::new(SessionMemoryConfig {
+                route_statement: None,
+                tiforth_enabled: None,
                 spill_storage: None,
                 arbitrator: None,
                 tmp_storage_on_oom: true,
@@ -363,6 +373,17 @@ impl SessionMemory {
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
         self.query_cancellation.begin(Arc::clone(&self.session.killer))
+    }
+
+    /// Label only the subject of a replay, excluding setup and cleanup.
+    pub fn set_route_statement(&self, statement: Option<Arc<str>>) {
+        self.config.lock().unwrap().route_statement = statement;
+    }
+
+    /// Override the server routing setting on this session only. Statements already
+    /// started, including their worker threads, keep their own snapshot.
+    pub fn set_tiforth_enabled(&self, enabled: bool) {
+        self.config.lock().unwrap().tiforth_enabled = Some(enabled);
     }
 
     /// Sets `@@tidb_enable_tmp_storage_on_oom` for subsequently created
@@ -508,6 +529,7 @@ impl SessionMemory {
 
         StatementMemory {
             lifetime: Arc::new(StatementLifetime {
+                route_statement: config.route_statement,
                 stmt,
                 disk_stmt,
                 finished: AtomicBool::new(false),
@@ -515,6 +537,9 @@ impl SessionMemory {
             }),
             session: Arc::clone(&self.session),
             disk_session: Arc::clone(&self.disk_session),
+            tiforth_enabled: config.tiforth_enabled.unwrap_or_else(|| {
+                tidb_config::config_tree::config::get_global_config().tiforth_enabled
+            }),
             spill_storage: config.spill_storage,
             tmp_storage_on_oom: config.tmp_storage_on_oom,
             private_budget: !registered_with_arbitrator,
@@ -554,6 +579,7 @@ impl SessionMemory {
 /// [`tidb_kv::StmtContext`]'s single constructor.
 #[derive(Clone)]
 pub struct StatementMemory {
+    tiforth_enabled: bool,
     private_budget: bool,
     query_oom_action: OomAction,
     query_quota: i64,
@@ -635,6 +661,29 @@ impl Default for StatementMemory {
 }
 
 impl StatementMemory {
+    /// Name one unlabeled fixture build. The executor unit binary links the
+    /// executor twice, but both builders share this statement implementation.
+    /// Keeping the counter here prevents two plans from claiming the same ID.
+    pub fn next_route_subject() -> Arc<str> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Arc::from(format!("host-{}:{id}", std::process::id()))
+    }
+
+    /// The host switch, including when no operator is eligible on this plan.
+    #[must_use]
+    pub fn tiforth_enabled(&self) -> bool {
+        self.tiforth_enabled
+    }
+
+    /// Use the fixture's own configuration for a standalone statement.
+    #[must_use]
+    pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
+        self.tiforth_enabled = enabled;
+        self
+    }
+
     /// Capture this specific statement. A block holds the account, not a
     /// StatementMemory clone: its lifetime cannot delay native query teardown.
     pub fn tiforth_account(&self) -> Arc<TiForthStatementAccount> {

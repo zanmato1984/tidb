@@ -3853,6 +3853,7 @@ impl StmtContext {
         let tmp_storage_on_oom = self.memory.tmp_storage_on_oom();
         let spill_storage = self.memory.configured_spill_storage();
         let mut memory = StatementMemory::new(quota, oom_action, self.connection_id.unwrap_or(0))
+            .with_tiforth_enabled(self.memory.tiforth_enabled())
             .with_tmp_storage_on_oom(tmp_storage_on_oom);
         if let Some(storage) = spill_storage {
             memory = memory.with_spill_storage(storage);

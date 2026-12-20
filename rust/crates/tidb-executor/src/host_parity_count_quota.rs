@@ -107,7 +107,7 @@ fn execute(fixture: &Fixture, spec: &Value, cap: i64, selected: bool) -> Value {
 fn original_count_quotas() {
     let input = env::var_os("TIFORTH_COUNT_QUOTA_INPUT").unwrap();
     let fixtures: Vec<Value> = serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
-    let mode = env::var("TIFORTH_EXPERIMENT_SQL_COUNT").unwrap();
+    let mode = env::var("TIDB_TIFORTH_ENABLED").unwrap();
     let selected = mode == "on" && cfg!(feature = "tiforth");
     let mut observations = Vec::new();
     for spec in fixtures {
@@ -289,12 +289,12 @@ const TASKED_DISTINCT: &str = "SELECT /*+ HASH_AGG() */ k AS k, COUNT(DISTINCT v
 /// #refine:#49 B2 PR4: the COUNT/HashAgg route at the native HashAgg's
 /// partial workers, resident and with the native parallel spill
 /// (`spilling`), returns the native rows. Run with
-/// `TIFORTH_EXPERIMENT_SQL_COUNT=on`, one test thread.
+/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the COUNT route switch set"]
 fn count_route_at_native_partial_workers() {
-    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref(), Ok("on"));
+    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, dir) = tasked_fixture("count_tasks/route");
     let normal = 1 << 30;
     let native = tasked(&fixture, TASKED_COUNT, (4, 3), normal, OomAction::Cancel, true);
@@ -371,12 +371,12 @@ fn count_route_at_native_partial_workers() {
 /// so the route takes it under temporary storage too and runs resident at
 /// the partial workers: over the quota CANCEL fails with 8175 as natively,
 /// and LOG runs on to the native rows. Run with
-/// `TIFORTH_EXPERIMENT_SQL_COUNT=on`, one test thread.
+/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the COUNT route switch set"]
 fn count_route_parallel_distinct_over_quota() {
-    assert_eq!(env::var("TIFORTH_EXPERIMENT_SQL_COUNT").as_deref(), Ok("on"));
+    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, _dir) = tasked_fixture("count_tasks/distinct");
     let normal = 1 << 30;
     let native = tasked(&fixture, TASKED_DISTINCT, (4, 3), normal, OomAction::Cancel, true);

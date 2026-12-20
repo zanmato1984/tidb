@@ -10,6 +10,8 @@ description = "TiDB executor: the wired execution engine spine (Executor trait +
 autotests = false
 
 [features]
+# Only the server test harness supplies a fault injector across the crate boundary.
+tiforth-count-test = ["tiforth"]
 tiforth-product-hash-agg = ["dep:arrow-data"]
 tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
 tiforth = [

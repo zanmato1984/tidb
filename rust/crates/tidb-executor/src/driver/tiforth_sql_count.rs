@@ -56,14 +56,35 @@ pub(super) enum Mode {
     RetainFirst,
 }
 
-/// The mode a `TIFORTH_EXPERIMENT_SQL_COUNT` value selects.
-pub(super) fn mode_from(switch: Option<&str>) -> Option<Mode> {
-    match switch {
-        Some("on") => Some(Mode::Run),
-        Some("retain-first") => Some(Mode::RetainFirst),
-        Some("fail-before-write") => Some(Mode::FailBeforeWrite),
-        _ => None,
+#[cfg(feature = "tiforth-count-test")]
+static COUNT_FAILURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The server test executable links this crate as a dependency.
+#[cfg(feature = "tiforth-count-test")]
+pub fn inject_count_write_failure() -> impl Drop {
+    use std::sync::atomic::Ordering;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COUNT_FAILURE.store(false, Ordering::Release);
+        }
     }
+    COUNT_FAILURE.store(true, Ordering::Release);
+    Reset
+}
+
+pub(super) fn mode() -> Mode {
+    #[cfg(test)]
+    match std::env::var("TIFORTH_COUNT_TEST_MODE").as_deref() {
+        Ok("retain-first") => return Mode::RetainFirst,
+        Ok("fail-before-write") => return Mode::FailBeforeWrite,
+        _ => {}
+    }
+    #[cfg(feature = "tiforth-count-test")]
+    if row_executor_trace::enabled() && COUNT_FAILURE.load(std::sync::atomic::Ordering::Acquire) {
+        return Mode::FailBeforeWrite;
+    }
+    Mode::Run
 }
 
 pub(super) struct SelectedCount {
@@ -172,6 +193,7 @@ pub(super) fn build_stream(
     ctx: &crate::StmtContext,
     register: bool,
     reopen: bool,
+    state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let statement = ctx.statement_memory();
     // StreamAgg consumes one native child cursor. Any parallel upstream
@@ -192,6 +214,7 @@ pub(super) fn build_stream(
         None
     };
     if let Some(typed) = binding {
+        state.decisions.delegated(plan, &[]);
         return Ok(Box::new(SqlCountExec {
             meta: meta(ctx, plan, plan_schema(plan)?),
             reader: AggRead::shared(child, &statement),
@@ -251,17 +274,6 @@ fn build_count(
         global_group_concat: false,
     });
     let spill = plan.spill;
-    #[cfg(feature = "tiforth-product-hash-agg")]
-    if spill != SpillKind::None && statement.configured_spill_storage().is_none() {
-        // Below V2 HashJoin's probe fetcher the route runs on the shared CPU
-        // pool. A pool thread runs no TiForth I/O itself: it hands the spill
-        // reads and writes to the lane and waits on its own outlet (#34 PR 1),
-        // so the spill route may run there as on the build lane and the V1
-        // caller. Edge grants keep COUNT off TiForth's own I/O lanes
-        // (RouteReader and HashJoinRoute). See
-        // tiforth_route_edge_tests::io_lanes_do_not_admit_count.
-        return Ok(None);
-    }
     // The route takes its position under the statement's page budget when
     // the native aggregate registers no spill action there, or when the
     // TiForth spill route for that action is wired: grouped, and the
@@ -298,6 +310,7 @@ fn build_count(
             return Ok(Some(selected));
         }
     }
+    state.decisions.native(agg_plan, "R32");
     let reader_plan = match input_plan {
         PhysicalPlan::TableReader(_) => input_plan,
         #[cfg(feature = "tiforth-product-hash-agg")]
@@ -360,6 +373,7 @@ fn build_count(
         child = if state.untraced {
             executor
         } else {
+            state.decisions.native(input_plan, "R33");
             state.meter(input_plan, executor, ctx.statement_memory())
         };
     }
@@ -422,6 +436,7 @@ fn build_count(
             .ok_or_else(|| {
                 DriverError::unsupported("an aggregate function has no Go aggfuncs implementation")
             })?;
+            state.decisions.delegated(agg_plan, &[]);
             return Ok(Some(SelectedCount {
                 executor: state.meter(agg_plan, Box::new(build(child)), statement),
                 projected: false,
@@ -519,10 +534,18 @@ fn build_count(
                 .projection_concurrency(state, owner.id(), workers);
         }
         executor = route.wrap(executor);
+        if projected {
+            state.decisions.delegated(owner, &[agg_plan]);
+        } else {
+            state.decisions.delegated(owner, &[]);
+        }
         return Ok(Some(SelectedCount {
             executor: state.meter(owner, executor, ctx.statement_memory()),
             projected,
         }));
+    }
+    if ordinary_reader {
+        state.decisions.native(agg_plan, "R38");
     }
     let native = build_agg_from_child_exec(
         agg_plan,
@@ -617,12 +640,14 @@ fn build_group_concat(
             #[cfg(feature = "tiforth-product-hash-agg")]
             declared: None,
         });
+        state.decisions.delegated(agg_plan, &[]);
         // The native HashAgg's worker stats, when it would run parallel
         // (#17).
         tiforth_route_stats::RouteStats::default()
             .hash_agg_workers(state, agg_plan.id(), native.workers)
             .wrap(executor)
     } else {
+        state.decisions.native(agg_plan, "R39");
         // Reuse the same unopened native projection and its physical child.
         build_agg_from_child_exec(
             agg_plan,
@@ -1325,8 +1350,7 @@ impl Executor for SqlCountExec {
             SpillKind::SerialSpill => Some(product::Spill::serial(&self.statement, id)),
             SpillKind::Spilling => Some(product::Spill::spilling(&self.statement, id, self.tasks)),
             SpillKind::None => None,
-        }
-        .map(|spill| spill.expect("spill route was offered configured native storage"));
+        };
         let memory = if let Some(spill) = &spill {
             tidb_tiforth_statement::bind_spill_groups(&self.statement, spill.tracker.clone())
         } else {

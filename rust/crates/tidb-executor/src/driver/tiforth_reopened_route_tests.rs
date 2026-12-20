@@ -25,21 +25,18 @@ use tidb_sessionctx::explain_format::ExplainFormat;
 #[path = "tiforth_cte_tests.rs"]
 mod tiforth_cte_tests;
 
-const OFF: &[(&str, &str)] = &[];
+const OFF: &[Route] = &[];
 
-const WINDOW_STREAM_AGG: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_WINDOW", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_STREAM_AGG", "on"),
-];
+const WINDOW_STREAM_AGG: &[Route] = &[Route::Window, Route::StreamAgg];
 
-const ALL_ON: &[(&str, &str)] = &[
-    ("TIFORTH_EXPERIMENT_SQL_COUNT", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PROJECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_SELECTION", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_PUSH", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_HASHJOIN", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_WINDOW", "on"),
-    ("TIFORTH_EXPERIMENT_SQL_STREAM_AGG", "on"),
+const ALL_ON: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::Push,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
 ];
 
 const SETUP: &[&str] = &[
@@ -110,26 +107,23 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn run(&self, sql: &str, switches: &[(&str, &str)]) -> Run {
-        self.run_apply(sql, switches, false)
+    fn run(&self, sql: &str, grants: &[Route]) -> Run {
+        self.run_apply(sql, grants, false)
     }
 
-    fn run_apply(&self, sql: &str, switches: &[(&str, &str)], parallel: bool) -> Run {
-        self.run_in(sql, switches, self.apply_ctx(parallel))
+    fn run_apply(&self, sql: &str, grants: &[Route], parallel: bool) -> Run {
+        self.run_in(sql, grants, self.apply_ctx(parallel))
     }
 
-    fn run_in(&self, sql: &str, switches: &[(&str, &str)], ctx: crate::StmtContext) -> Run {
+    fn run_in(&self, sql: &str, grants: &[Route], ctx: crate::StmtContext) -> Run {
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-        let switch = |name: &str| {
-            switches.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
-        };
         let ((rows, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, &switch);
+            let state = query_build_state_with(&query, &ctx, grants);
             let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
@@ -233,14 +227,14 @@ fn reopened_routes_match_go() {
         let id = reopened(&off.table, kind);
         assert_eq!(off.rows, go_rows, "{name}: route off");
         assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
-        for switches in [WINDOW_STREAM_AGG, ALL_ON] {
+        for grants in [WINDOW_STREAM_AGG, ALL_ON] {
             let before = tiforth_sql_projection::inner::build_counts();
-            let on = fixture.run(sql, switches);
+            let on = fixture.run(sql, grants);
             assert_eq!(reopened(&on.table, kind), id, "{name}");
             // The route is taken at each open of the node.
             assert_eq!(route_opens(&on.events, id), opens, "{name}: {:#?}", on.events);
             assert_eq!(on.rows, go_rows, "{name}: route on");
-            if name == "apply_stream_agg_sum" && switches == WINDOW_STREAM_AGG {
+            if name == "apply_stream_agg_sum" && grants == WINDOW_STREAM_AGG {
                 let after = tiforth_sql_projection::inner::build_counts();
                 assert_eq!(after.1 - before.1, 1, "one lane for all {opens} opens");
             }
@@ -298,9 +292,7 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     };
     let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
-    let mut state = query_build_state_with(&query, &ctx, &|name| {
-        (name == "TIFORTH_EXPERIMENT_SQL_HASHJOIN").then(|| "on".to_owned())
-    });
+    let mut state = query_build_state_with(&query, &ctx, &[Route::HashJoin]);
     let mut executor = build_with_apply_reopen(
         &physical,
         &fixture.catalog,
@@ -375,9 +367,9 @@ fn reopened_routes_probe() {
                 }
             }
         }
-        for (arm, switches) in [("off", OFF), ("wa", WINDOW_STREAM_AGG), ("all", ALL_ON)] {
+        for (arm, grants) in [("off", OFF), ("wa", WINDOW_STREAM_AGG), ("all", ALL_ON)] {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fixture.run_apply(&sql, switches, parallel)
+                fixture.run_apply(&sql, grants, parallel)
             }));
             let Ok(run) = result else {
                 println!("[{arm}] panicked");

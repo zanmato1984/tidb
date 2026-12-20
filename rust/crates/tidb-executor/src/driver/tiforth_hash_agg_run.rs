@@ -81,8 +81,8 @@ pub(super) enum SpillBinding {
 
 impl Spill {
     /// For the native serial position (`SpillKind::SerialSpill`).
-    pub(super) fn serial(statement: &crate::StatementMemory, id: i64) -> Option<Self> {
-        let service = Arc::new(spill_io::NativeSpill::for_hash_agg(statement, id)?);
+    pub(super) fn serial(statement: &crate::StatementMemory, id: i64) -> Self {
+        let service = Arc::new(spill_io::NativeSpill::for_hash_agg(statement, id));
         let tracker = statement.operator_tracker(id);
         // The native serial action owns the soft-limit request and its
         // spill-round cap. The existing Session hard-limit action still
@@ -91,11 +91,11 @@ impl Spill {
         statement
             .session_tracker()
             .fallback_old_and_set_new_action_for_soft_limit(action.clone() as ArcAction);
-        Some(Self {
+        Self {
             service,
             action: SpillAction::Serial { action, requested },
             tracker,
-        })
+        }
     }
 
     /// For the native parallel position with parallel spill
@@ -107,21 +107,21 @@ impl Spill {
         statement: &crate::StatementMemory,
         id: i64,
         tasks: NonZeroUsize,
-    ) -> Option<Self> {
-        let service = Arc::new(spill_io::NativeSpill::for_hash_agg(statement, id)?);
+    ) -> Self {
+        let service = Arc::new(spill_io::NativeSpill::for_hash_agg(statement, id));
         let tracker = statement.operator_tracker(id);
         let (action, flag) = ParallelAggSpillDiskAction::new(&tracker);
         statement
             .session_tracker()
             .fallback_old_and_set_new_action_for_soft_limit(action.clone() as ArcAction);
-        Some(Self {
+        Self {
             service,
             action: SpillAction::Spilling {
                 action,
                 generations: Arc::new(SpillGenerations::new(flag, tasks)),
             },
             tracker,
-        })
+        }
     }
 
     /// `serial` or `spilling`, for the trace.

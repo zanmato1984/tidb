@@ -247,8 +247,11 @@ fn bound_rows(session: &mut Session, spec: &Input, chunk: usize) -> Result<Value
     }
     source.finish()?;
     source.close()?;
-    let enabled = env::var("TIFORTH_EXPERIMENT_SQL_PROJECTION").as_deref() == Ok("on");
-    let ctx = tidb_sessionctx::StmtContext::for_query();
+    drop(scan);
+    let ctx = tidb_sessionctx::StmtContext::for_query_with_memory(
+        session.session_memory_ref().statement(),
+    );
+    let enabled = ctx.statement_memory().tiforth_enabled();
     let mut rows = Vec::new();
     let mut bytes_hex = Vec::new();
     let mut emit = |row: Vec<Datum>| {
@@ -510,6 +513,9 @@ fn run_session_subject(
         } else {
             None
         };
+        session
+            .session_memory_ref()
+            .set_route_statement(Some(format!("{}:1", spec.id).into()));
         let subject = tidb_executor::driver::begin_subject(session.session_memory_ref());
         eprintln!("TIFORTH_ROW_BEGIN {}\tsession", spec.id);
         tidb_executor::driver::set_edge_capture(spec.edge_trace);
@@ -527,6 +533,7 @@ fn run_session_subject(
         tidb_executor::driver::set_edge_capture(false);
         eprintln!("TIFORTH_ROW_END {}", spec.id);
         drop(subject);
+        session.session_memory_ref().set_route_statement(None);
         if spec.show_warnings {
             observed["show_warnings"] = observe(&mut session, "SHOW WARNINGS", false, chunk);
         }
@@ -613,6 +620,8 @@ fn run_session_subject(
 #[test]
 #[ignore = "run by the jemalloc SQL host harness"]
 fn go_row_corpus() {
+    let _fault = (env::var("TIFORTH_COUNT_TEST_MODE").as_deref() == Ok("fail-before-write"))
+        .then(tidb_executor::driver::inject_count_write_failure);
     let inputs: Vec<Input> =
         serde_json::from_slice(&fs::read(env::var_os("TIFORTH_ROW_INPUT").unwrap()).unwrap())
             .unwrap();

@@ -372,6 +372,10 @@ impl IndexJoinShape {
         Ok(None)
     }
 
+    pub(in crate::driver::physical_builder) fn folded_selection(&self) -> Option<&PhysicalPlan> {
+        self.selection.as_ref()
+    }
+
     pub(in crate::driver::physical_builder) fn root_id(&self) -> i32 {
         self.root.id()
     }
@@ -410,8 +414,16 @@ impl IndexJoinShape {
             (PhysicalPlan::Projection(projection), None) => {
                 let output = meta(ctx, &self.root, plan_schema(&self.root)?);
                 let mut expressions = resolve_expressions(&projection.exprs, reader.schema())?;
-                bind(&self.root, &mut reader, &mut expressions, &output, ctx, &mut false, false)
-                    .map(|binding| (binding, output))
+                bind(
+                    &self.root,
+                    &mut reader,
+                    &mut expressions,
+                    &output,
+                    ctx,
+                    &mut false,
+                    false,
+                )?
+                .map(|binding| (binding, output))
             }
             _ => None,
         };
