@@ -1,0 +1,721 @@
+//! The routes each node of a SQL statement's executor tree may take (#35):
+//! the [`RouteEdge`] its parent built it on and `policy.allows &&
+//! edge.admits`, per `build_with_state` entry.
+//!
+//! PR-A recorded the behavior of the one-shot root tokens. PR-B updates
+//! the grants for the one-time edges listed in `child_edge`. The
+//! statement-wide, Shuffle, reopened and shared-pool observations also
+//! cover the edges where PR-B keeps the existing decisions.
+//!
+//! Columns, each route set printed `CPSUJWA` (COUNT, PROJECTION,
+//! SELECTION, PUSH, HASHJOIN, WINDOW, STREAM_AGG; `.` when absent):
+//! - `grants`: the edge-granted routes the parent granted this edge, within
+//!   the policy;
+//! - `sw`: the statement-wide routes that reach the node through the
+//!   statement's switch (not an edge decision), within the policy;
+//! - `shuffle`: `1` built below a Shuffle, where no route is taken; `2` a
+//!   Shuffle worker's root, where only StreamAgg is (#34);
+//! - `allowed`: `policy.allows && edge.admits`;
+//! - `open` / `pull`: how the parent opens and pulls the node.
+use super::tiforth_route_edge::record;
+use super::*;
+
+const ALL_ON: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::Push,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
+];
+
+const NO_PUSH: &[Route] = &[
+    Route::Count,
+    Route::Projection,
+    Route::Selection,
+    Route::HashJoin,
+    Route::Window,
+    Route::StreamAgg,
+];
+
+const SELECTION_ONLY: &[Route] = &[Route::Selection];
+
+#[derive(Clone, Copy, Default)]
+struct Tune {
+    v2: bool,
+    window_concurrency: usize,
+    parallel_apply: bool,
+    executor_concurrency: usize,
+    tmp_storage_on_oom: bool,
+    stream_agg_concurrency: usize,
+}
+
+struct Fixture {
+    catalog: SessionExtendedInfoSchema,
+    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut catalog = tidb_infoschema_perfschema::mock_catalog();
+        for ddl in [
+            "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
+            "CREATE TABLE u (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
+            "CREATE TABLE pk (id BIGINT NOT NULL PRIMARY KEY CLUSTERED, k BIGINT, v BIGINT)",
+            "CREATE TABLE ix (a BIGINT, k BIGINT, v BIGINT, KEY ik (k))",
+        ] {
+            crate::run_create_table_on(ddl, &mut catalog).unwrap();
+        }
+        Self { catalog, store: Default::default() }
+    }
+
+    fn ctx(&self, tune: Tune) -> crate::StmtContext {
+        use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+        let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
+        env.session.union_concurrency = tune.executor_concurrency.max(1) as f64;
+        env.session.projection_concurrency = 1.0;
+        env.session.use_hash_join_v2 = tune.v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
+        env.session.shuffle_options.window_concurrency = tune.window_concurrency.max(1);
+        env.session.shuffle_options.stream_agg_concurrency = tune.stream_agg_concurrency.max(1);
+        let blacklist: HashMap<String, u32> = [("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
+        let memory = tidb_variable::mem_quota::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+        crate::StmtContext::for_query_with_memory(memory)
+            .with_optimizer_cost_env(env)
+            .with_projection_push_down(false)
+            .with_executor_chunk_sizes(32, 32)
+            .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
+            .with_new_collation_enabled(true)
+            .with_pushdown_blacklists((blacklist.into(), Default::default()))
+            .with_tmp_storage_on_oom(tune.tmp_storage_on_oom)
+            .with_parallel_apply(tune.parallel_apply)
+            .with_txn_store(Box::new(self.store.clone()))
+    }
+
+    /// The per-node route table of `sql`'s executor tree, built (not
+    /// opened) with `grants` on, as `query_build_state` reads them.
+    fn table(&self, sql: &str, grants: &[Route], tune: Tune) -> Vec<String> {
+        let ctx = self.ctx(tune);
+        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
+        let state = query_build_state_with(&query, &ctx, grants);
+        let (built, entries) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
+        drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
+        entries.iter().map(row).collect()
+    }
+}
+
+const SHUFFLE_WINDOW: &str = "SELECT a, v, JSON_ARRAYAGG(w) OVER (PARTITION BY a ORDER BY v ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM t ORDER BY v, a";
+
+const HASHJOIN_AGG_CHILDREN: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.c, r.c FROM (SELECT a, COUNT(v) AS c FROM t GROUP BY a) l JOIN (SELECT a, COUNT(w) AS c FROM u GROUP BY a) r ON l.a = r.a";
+
+fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
+    let v1 = Tune::default();
+    let v2 = Tune { v2: true, ..Tune::default() };
+    vec![
+        ("scalar_projection_selection", "SELECT v + w FROM t WHERE a > 5", ALL_ON, v1),
+        ("scalar_projection_selection_pull", "SELECT v + w FROM t WHERE a > 5", NO_PUSH, v1),
+        ("direct_projection_selection", "SELECT w, v FROM t WHERE a > 5", ALL_ON, v1),
+        ("selection_only", "SELECT * FROM t WHERE a > 5", SELECTION_ONLY, v1),
+        ("limit_selection", "SELECT * FROM t WHERE a > 5 LIMIT 10", ALL_ON, v1),
+        ("projection_limit_selection_push", "SELECT v + w FROM t WHERE a > 5 LIMIT 10", ALL_ON, v1),
+        ("projection_limit_selection_pull", "SELECT v + w FROM t WHERE a > 5 LIMIT 10", NO_PUSH, v1),
+        ("projection_offset_limit_selection", "SELECT v + w FROM t WHERE a > 5 LIMIT 3, 10", ALL_ON, v1),
+        ("mapped_projection", "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s", ALL_ON, v1),
+        ("count_projection", "SELECT COUNT(v) FROM t GROUP BY a", ALL_ON, v1),
+        ("hash_agg", "SELECT a, COUNT(v) FROM t GROUP BY a", ALL_ON, v1),
+        ("stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", ALL_ON, v1),
+        ("sort_window", "SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v", ALL_ON, v1),
+        ("shuffle_window", SHUFFLE_WINDOW, ALL_ON, Tune { window_concurrency: 2, ..v1 }),
+        ("partition_window_declined", SHUFFLE_WINDOW, ALL_ON, Tune { tmp_storage_on_oom: true, ..v1 }),
+        ("hashjoin_v1", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
+        ("hashjoin_v2", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v1_projected", "SELECT /*+ HASH_JOIN(l, r) */ r.b, l.a FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
+        ("hashjoin_v2_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v2),
+        // Below the V2 probe (#34 item 3, PR 2): a probe child that reads
+        // only leaf readers takes the edge's routes; one holding a V2
+        // HashJoin or a TopN, which submit to the shared pool, stays native.
+        ("hashjoin_v2_probe_selection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, r.s FROM t l JOIN (SELECT a, v + w AS s FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", ALL_ON, v2),
+        // The Projection is not at the top of the probe child (RAND keeps it
+        // below the HashAgg), so the child stays native.
+        ("hashjoin_v2_probe_lower_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT s AS a, COUNT(*) AS c FROM (SELECT v + RAND() AS s FROM u) p GROUP BY s) r ON l.a = r.a", ALL_ON, v2),
+        // An IndexLookUp reads on its own workers, so the probe child over it
+        // takes the edge's routes.
+        ("hashjoin_v2_probe_index_lookup", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM ix USE INDEX (ik) WHERE k > 5) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v1_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v1),
+        ("merge_join", "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
+        ("index_join", "SELECT /*+ INL_JOIN(r) */ * FROM t l JOIN pk r ON l.a = r.id", ALL_ON, v1),
+        ("apply_serial", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ COUNT(v) FROM u WHERE u.b = t.a) AS c FROM t", ALL_ON, v1),
+        // Native: the Window is allowed here, but it sits over a Sort, not an
+        // order-keeping TableReader, so the window route's binder declines it.
+        ("apply_serial_window_native_over_sort", "SELECT a FROM t WHERE EXISTS (SELECT /*+ NO_DECORRELATE() */ 1 FROM (SELECT b, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM u WHERE u.a = t.a) x WHERE x.rn > 1)", ALL_ON, v1),
+        // The Window route is taken on each reopen (tiforth_reopened_route_tests).
+        ("apply_serial_window_routed", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk) x WHERE x.rn = t.a) AS r FROM t ORDER BY a", ALL_ON, v1),
+        ("apply_parallel", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ COUNT(v) FROM u WHERE u.b = t.a) AS c FROM t", ALL_ON, Tune { parallel_apply: true, executor_concurrency: 2, ..v1 }),
+        ("partition_window", SHUFFLE_WINDOW, ALL_ON, v1),
+        ("union_all", "SELECT * FROM (SELECT a FROM t UNION ALL SELECT b FROM u) x", ALL_ON, v1),
+        ("set_operation", "SELECT a FROM t UNION ALL SELECT b FROM u", ALL_ON, v1),
+        ("recursive_cte", "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c", ALL_ON, v1),
+        ("recursive_cte_over_table", "WITH RECURSIVE c(n, m) AS (SELECT a, v FROM t UNION ALL SELECT c.n + 1, u.v FROM c JOIN u ON c.n = u.a WHERE c.n < 5) SELECT n, COUNT(m) FROM c GROUP BY n", ALL_ON, v1),
+        // An uncorrelated CTE read from a recursive part is produced once into
+        // shared storage: its subtree opens once.
+        ("recursive_cte_outer_window_once", "WITH RECURSIVE w AS (SELECT id, k, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk), c(n, r) AS (SELECT 1, 0 UNION ALL SELECT c.n + 1, w.rn FROM c JOIN w ON w.k = c.n WHERE c.n < 5) SELECT n, r FROM c ORDER BY n, r", ALL_ON, v1),
+        ("lock", "SELECT v + w FROM t WHERE a > 5 FOR UPDATE", ALL_ON, v1),
+        ("topn_expand", "SELECT a, b, COUNT(v) FROM t GROUP BY a, b WITH ROLLUP ORDER BY a LIMIT 3", ALL_ON, v1),
+        // A Shuffle's worker roots admit StreamAgg alone (#34); its data
+        // source and the nodes below a worker's root admit nothing.
+        ("shuffle_stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
+        // A Limit over a Selection in a data source: PR-B's grants stay off
+        // below a Shuffle.
+        ("shuffle_stream_agg_source_limit", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM (SELECT * FROM t WHERE a > 5 LIMIT 100) x GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
+    ]
+}
+
+fn row(entry: &record::Entry) -> String {
+    let edge = entry.edge;
+    format!(
+        "{}{} grants={:?} sw={:?} shuffle={} allowed={:?} open={:?} pull={:?}",
+        "  ".repeat(entry.depth),
+        entry.plan,
+        edge.grants.intersection(entry.policy),
+        edge.statement_wide.intersection(entry.policy),
+        u8::from(edge.in_shuffle) + u8::from(edge.shuffle_worker),
+        entry.allowed,
+        edge.open,
+        edge.pull,
+    )
+}
+
+/// The window switch cannot replace a native Shuffle. Its source stays
+/// on the splitter thread for both successful reads and storage errors.
+#[test]
+fn shuffle_window_keeps_native_reader_rows_and_errors() {
+    use tidb_txnkv::{Client, QueryResponseError, QueryResultSubset, Response, TransportRequest};
+
+    #[derive(Debug)]
+    struct ReadError;
+    impl Client for ReadError {
+        fn send(&self, _: &TransportRequest) -> Box<dyn Response + Send> {
+            Box::new(ReadError)
+        }
+
+        fn is_request_type_supported(&self, _: i64, _: i64) -> bool {
+            true
+        }
+    }
+
+    impl Response for ReadError {
+        fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+            Err(QueryResponseError::Sql { code: 1205, message: "shuffle reader timeout".into() })
+        }
+
+        fn close(&mut self) -> Result<(), QueryResponseError> {
+            Ok(())
+        }
+    }
+
+    let mut fixture = Fixture::new();
+    let ctx = fixture.ctx(Tune::default());
+    let values = (0..97)
+        .map(|i| format!("({},0,{i},{})", i % 5, i * 3))
+        .collect::<Vec<_>>()
+        .join(",");
+    crate::run_insert_on(&format!("INSERT INTO t VALUES {values}"), &mut fixture.catalog, &ctx).unwrap();
+    let window_only: &[Route] = &[Route::Window];
+    let run = |grants: &[Route], fail_read: bool| {
+        let mut ctx = fixture.ctx(Tune { window_concurrency: 4, ..Tune::default() });
+        if fail_read {
+            ctx = ctx.with_txn_store(Box::new(fixture.store.clone().with_client(Arc::new(ReadError))));
+        }
+        let tidb_ast::Stmt::Query(query) = ctx.parse(SHUFFLE_WINDOW).unwrap() else {
+            panic!("expected SELECT")
+        };
+        let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+        let state = query_build_state_with(&query, &ctx, grants);
+        let (built, entries) = record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state));
+        let mut executor = built.unwrap();
+        let readers: Vec<_> = entries.iter().filter(|e| e.plan.starts_with("TableReader_")).collect();
+        assert_eq!(readers.len(), 1, "{entries:#?}");
+        assert!(readers[0].edge.in_shuffle);
+        assert_eq!(readers[0].edge.pull, Pull::Thread);
+        assert_eq!(entries.iter().filter(|e| e.edge.shuffle_worker && e.plan.starts_with("Window_")).count(), 4);
+        let (result, events) = crate::host_parity::record_events(|| {
+            executor.open().unwrap();
+            let mut rows = Vec::new();
+            let mut chunk = executor.new_chunk();
+            let error = loop {
+                if let Err(e) = executor.next(&mut chunk) {
+                    break Some(DriverError::from(e).to_mysql_error());
+                }
+                if chunk.num_rows() == 0 {
+                    break None;
+                }
+                rows.extend((0..chunk.num_rows()).map(|i| chunk.get_row(i).get_datum_row(executor.ret_field_types())));
+            };
+            executor.close().unwrap();
+            (rows, error)
+        });
+        drop(executor);
+        let memory = ctx.statement_memory();
+        memory.finish_statement();
+        assert_eq!(memory.bytes_consumed(), 0);
+        assert_eq!(events.iter().filter(|e| e.starts_with("open ") && e.contains("::ShuffleExec")).count(), 1);
+        // The root Projection above the outer Sort has its own grant. Only
+        // the all-routes control may use it. Nothing inside Shuffle may route.
+        let routes: Vec<_> = events.iter().filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_")).collect();
+        if grants == ALL_ON {
+            assert_eq!(routes.len(), 1, "{events:#?}");
+            assert!(routes[0].starts_with(&format!("open_plan {} ", plan.id())), "{events:#?}");
+            assert!(routes[0].ends_with("::tiforth_sql_projection::SqlFragment"), "{events:#?}");
+        } else {
+            assert!(routes.is_empty(), "{events:#?}");
+        }
+        assert!(!events.iter().any(|e| e.starts_with("TiForth SQL Push group")), "{events:#?}");
+        result
+    };
+    let native = run(&[], false);
+    assert_eq!(native.0.len(), 97);
+    assert_eq!(native.1, None);
+    let error = run(&[], true);
+    assert!(error.0.is_empty());
+    assert_eq!(error.1.as_ref().unwrap().code, 1205);
+    for grants in [window_only, ALL_ON] {
+        assert_eq!(run(grants, false), native);
+        assert_eq!(run(grants, true), error);
+    }
+    assert_eq!(run(&[], false), native);
+}
+
+#[test]
+fn io_lanes_do_not_admit_count() {
+    let fixture = Fixture::new();
+    let ctx = fixture.ctx(Tune::default());
+    let tidb_ast::Stmt::Query(query) = ctx.parse(HASHJOIN_AGG_CHILDREN).unwrap() else {
+        panic!("expected a query");
+    };
+    let plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let join = only_child(&plan).unwrap();
+    assert!(matches!(join, PhysicalPlan::HashJoin(_)));
+    let [left, right] = join.children() else {
+        panic!("expected two HashJoin children");
+    };
+    let incoming = RouteEdge::root();
+    let here = incoming.admitted();
+    assert!(here.contains(Route::Count));
+
+    for (index, agg) in [left, right].into_iter().enumerate() {
+        assert!(matches!(agg, PhysicalPlan::HashAgg(_)));
+        let reader = only_child(agg).unwrap();
+        assert!(matches!(reader, PhysicalPlan::TableReader(_)));
+        for (parent, child, role) in [
+            (agg, reader, Role::RouteReader),
+            (join, agg, Role::HashJoinRoute { index }),
+        ] {
+            let edge = child_edge(parent, child, role, incoming, here);
+            assert_eq!(edge.pull, Pull::Lane, "{role:?}");
+            assert!(!edge.admitted().contains(Route::Count), "{role:?} admits COUNT");
+        }
+    }
+}
+
+#[test]
+fn route_table() {
+    let fixture = Fixture::new();
+    let mut actual = String::new();
+    for (name, sql, grants, tune) in cases() {
+        actual.push_str(&format!("== {name}\n"));
+        for row in fixture.table(sql, grants, tune) {
+            actual.push_str(&row);
+            actual.push('\n');
+        }
+    }
+    let actual: Vec<_> = actual.lines().collect();
+    let expected: Vec<_> = EXPECTED.lines().collect();
+    assert_eq!(actual, expected);
+}
+
+const EXPECTED: &str = "\
+== scalar_projection_selection
+Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== scalar_projection_selection_pull
+Projection_4 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller
+  TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== direct_projection_selection
+Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Selection_7 grants=..S.... sw=.....WA shuffle=0 allowed=..S..WA open=Once pull=Caller
+    TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== selection_only
+Selection_7 grants=..S.... sw=....... shuffle=0 allowed=..S.... open=Once pull=Caller
+  TableReader_6 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Caller
+== limit_selection
+Limit_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Selection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+    TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== projection_limit_selection_push
+Projection_7 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== projection_limit_selection_pull
+Projection_7 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller
+  Limit_8 grants=..S.... sw=.....WA shuffle=0 allowed=..S..WA open=Once pull=Caller
+    Selection_13 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller
+      TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== projection_offset_limit_selection
+Projection_7 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Limit_8 grants=..S.... sw=.....WA shuffle=0 allowed=..S..WA open=Once pull=Caller
+    Selection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== mapped_projection
+Projection_5 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_7 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== count_projection
+HashAgg_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_10 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+== hash_agg
+Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashAgg_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_10 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+== stream_agg
+Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  StreamAgg_10 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Sort_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      TableReader_15 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+== sort_window
+Window_15 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Sort_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+== shuffle_window
+Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Sort_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Shuffle_15 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      TableReader_13 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+      Window_11 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+        Sort_14 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+          ShuffleReceiver_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+      Window_11 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+        Sort_14 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+          ShuffleReceiver_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+== partition_window_declined
+Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Sort_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Window_11 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      Sort_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+== hashjoin_v1
+HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
+  TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
+== hashjoin_v2
+HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+  TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v1_projected
+Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_10 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
+    TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
+== hashjoin_v2_agg_children
+Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    HashAgg_22 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+      TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+    HashAgg_32 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+      TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+== hashjoin_v2_probe_selection
+Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    Selection_18 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+      TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v2_probe_projection
+Projection_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_13 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    Projection_14 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+      TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v2_probe_join
+HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_25 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+  Selection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+    Limit_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+      HashJoin_31 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        Selection_41 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane
+          TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        TableReader_43 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+== hashjoin_v2_probe_topn
+Projection_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_17 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    Selection_18 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+      TopN_19 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+        Selection_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+          TableReader_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_35 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v2_probe_lower_projection
+Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    HashAgg_16 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool
+      Projection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+        TableReader_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Projection_23 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+      TableReader_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== hashjoin_v2_probe_index_lookup
+Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    IndexLookUp_18 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool
+    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane
+== hashjoin_v1_agg_children
+Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller
+    HashAgg_22 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
+      TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+    HashAgg_32 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller
+      TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+== merge_join
+MergeJoin_11 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Sort_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Sort_19 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+== index_join
+IndexJoin_11 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_25 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane
+  TableReader_27 grants=.PS.... sw=.....WA shuffle=0 allowed=.PS..WA open=Reopened pull=Lane
+== apply_serial
+Apply_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  MaxOneRow_15 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+    StreamAgg_30 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+      TableReader_31 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+== apply_serial_window_native_over_sort
+Apply_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_19 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Limit_22 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+    Selection_23 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+      Window_24 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+        Sort_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+          TableReader_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+== apply_serial_window_routed
+Sort_19 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Projection_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+    Apply_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+      TableReader_25 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      MaxOneRow_26 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+        Selection_27 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+          Window_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+            TableReader_30 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+== apply_parallel
+Apply_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Thread
+  MaxOneRow_15 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+    StreamAgg_30 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller
+      TableReader_31 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+  MaxOneRow_15 grants=CPS.J.. sw=......A shuffle=0 allowed=CPS.J.A open=Reopened pull=Thread
+    StreamAgg_30 grants=CPS.J.. sw=......A shuffle=0 allowed=CPS.J.A open=Reopened pull=Caller
+      TableReader_31 grants=....... sw=......A shuffle=0 allowed=......A open=Reopened pull=Caller
+  MaxOneRow_15 grants=CPS.J.. sw=......A shuffle=0 allowed=CPS.J.A open=Reopened pull=Thread
+    StreamAgg_30 grants=CPS.J.. sw=......A shuffle=0 allowed=CPS.J.A open=Reopened pull=Caller
+      TableReader_31 grants=....... sw=......A shuffle=0 allowed=......A open=Reopened pull=Caller
+== partition_window
+Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Sort_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Window_11 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      TableReader_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane
+== union_all
+Union_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TableReader_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+  TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+== set_operation
+Union_8 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Caller
+  TableReader_12 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Thread
+  TableReader_15 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Thread
+== recursive_cte
+CTEFullScan_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Projection_11 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableDual_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+  Projection_13 grants=.PS.... sw=.....WA shuffle=0 allowed=.PS..WA open=Reopened pull=Caller
+    CTETable_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+== recursive_cte_over_table
+Projection_46 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  HashAgg_49 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    CTEFullScan_50 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+      TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+      Projection_22 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+        Projection_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+          HashJoin_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+            Selection_41 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+              TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+            Selection_44 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+              CTETable_45 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+== recursive_cte_outer_window_once
+Sort_58 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  CTEFullScan_61 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+    Projection_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+      TableDual_21 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Projection_34 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+      HashJoin_37 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+        Selection_50 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+          CTETable_51 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+        Selection_56 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+          CTEFullScan_57 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller
+            Window_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+              TableReader_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== lock
+Projection_5 grants=CPSU... sw=......A shuffle=0 allowed=CPSU..A open=Once pull=Caller
+  SelectLock_6 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller
+    Selection_9 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller
+      TableReader_8 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller
+== topn_expand
+Projection_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  TopN_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    HashAgg_20 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+      Expand_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread
+        Projection_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+          TableReader_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+== shuffle_stream_agg
+Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Shuffle_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    TableReader_15 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_10 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_18 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+== shuffle_stream_agg_source_limit
+Projection_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller
+  Shuffle_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller
+    Limit_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread
+      Selection_21 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        TableReader_20 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+    StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread
+      Sort_22 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+        ShuffleReceiver_28 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller
+";
+
+#[test]
+fn query_policy_uses_one_statement_snapshot() {
+    let fixture = Fixture::new();
+    let ctx = fixture.ctx(Tune::default());
+    let tidb_ast::Stmt::Query(query) = ctx.parse("SELECT a FROM t").unwrap() else {
+        unreachable!()
+    };
+    let policy = RoutePolicy::for_query(&query, &ctx, true);
+    assert_eq!(format!("{:?}", policy.routes()), "CPSUJWA");
+    let native = RoutePolicy::for_query(&query, &ctx, false);
+    assert_eq!(native.routes(), RouteSet::EMPTY);
+    assert!(native.count_mode_at(RouteSet::EDGE_GRANTED).is_none());
+}
+
+#[test]
+fn dml_source_policy_takes_only_projection_and_selection() {
+    let policy = RoutePolicy::for_dml_source(true);
+    assert_eq!(format!("{:?}", policy.routes()), ".PS....");
+    assert_eq!(RoutePolicy::for_dml_source(false).routes(), RouteSet::EMPTY);
+}
+
+#[test]
+fn invalid_statement_settings_fail_the_build_instead_of_selecting_native() {
+    let fixture = Fixture::new();
+    for sql in [
+        "SELECT a + 1 FROM t",
+        "SELECT * FROM t WHERE a > 5",
+        "SELECT v + w FROM t WHERE a > 5",
+    ] {
+        let ctx = fixture
+            .ctx(Tune::default())
+            .with_week_and_division_scale(-1, 4);
+        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        let mut plan =
+            crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+        let state = query_build_state_with(&query, &ctx, ALL_ON);
+        let Err(error) = build_root(&plan, &fixture.catalog, &ctx, state) else {
+            panic!("lost invalid settings for {sql}");
+        };
+        assert!(
+            format!("{error:?}").contains("invalid TiForth statement settings"),
+            "{sql}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn the_host_switch_is_independent_across_sessions_and_stable_within_a_statement() {
+    let a = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 42);
+    let b = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 43);
+    a.set_tiforth_enabled(true);
+    b.set_tiforth_enabled(false);
+    let on = crate::StmtContext::for_query_with_memory(a.statement());
+    let off = crate::StmtContext::for_query_with_memory(b.statement());
+    a.set_tiforth_enabled(false);
+    b.set_tiforth_enabled(true);
+    let tidb_ast::Stmt::Query(query) = on.parse("SELECT 1").unwrap() else {
+        unreachable!()
+    };
+    assert!(query_build_state(&query, &on).route_policy.enabled);
+    assert!(!query_build_state(&query, &off).route_policy.enabled);
+    assert!(!a.statement().tiforth_enabled());
+    assert!(b.statement().tiforth_enabled());
+    assert!(on
+        .with_mem_quota(4096, tidb_vardef::OomAction::Cancel)
+        .statement_memory()
+        .tiforth_enabled());
+}
+
+#[test]
+fn concurrent_projection_builds_share_the_native_registry() {
+    const WORKERS: usize = 5;
+    let start = std::sync::Barrier::new(WORKERS);
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS {
+            scope.spawn(|| {
+                start.wait();
+                let fixture = Fixture::new();
+                let ctx = fixture.ctx(Tune::default());
+                let tidb_ast::Stmt::Query(query) = ctx.parse("SELECT a + 1 FROM t").unwrap() else {
+                    unreachable!()
+                };
+                let mut plan =
+                    crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
+                        .unwrap();
+                prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+                let state = query_build_state_with(&query, &ctx, ALL_ON);
+                let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+                let ((), events) = crate::host_parity::record_events(|| {
+                    executor.open().unwrap();
+                    executor.close().unwrap();
+                });
+                assert!(
+                    events.iter().any(|line| line.starts_with("open_plan ")
+                        && line.contains("::tiforth_sql_projection::")),
+                    "{events:?}"
+                );
+            });
+        }
+    });
+}

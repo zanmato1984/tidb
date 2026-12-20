@@ -68,8 +68,16 @@ pub trait IndexJoinReaderBuilder: Send + Sync {
     /// Go `innerCtx.rowTypes`.
     fn ret_field_types(&self) -> &[tidb_datatype::FieldType];
 
+    /// The state one inner worker keeps across its tasks. Each inner worker
+    /// takes one when it starts and drops it when it ends, before the join's
+    /// `Close` returns.
+    fn worker(self: Arc<Self>) -> Box<dyn IndexJoinInnerWorker>;
+}
+
+/// One inner worker's side of an [`IndexJoinReaderBuilder`].
+pub trait IndexJoinInnerWorker: Send {
     /// Go `BuildExecutorForIndexJoin`: the inner executor over one task's
     /// lookup contents, already opened; the inner worker reads it to the end
     /// and closes it.
-    fn build_executor_for_index_join(&self, probes: IndexJoinProbes) -> Result<Box<dyn Executor>, ExecError>;
+    fn build_executor_for_index_join(&mut self, probes: IndexJoinProbes) -> Result<Box<dyn Executor>, ExecError>;
 }
