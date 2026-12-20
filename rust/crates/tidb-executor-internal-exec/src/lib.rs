@@ -43,6 +43,7 @@ use tidb_driver_error::ExecError;
 /// construction applies Go's before/after SQL-killer behavior at each built
 /// operator boundary and converts Open/Next/Close panics to executor errors.
 pub trait Executor: Send {
+    fn host_parity_type(&self) -> &'static str { std::any::type_name::<Self>() }
     /// Go `Open`: prepare the operator (and, by convention, its children).
     fn open(&mut self) -> Result<(), ExecError>;
 

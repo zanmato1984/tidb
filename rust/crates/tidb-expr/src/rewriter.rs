@@ -1506,8 +1506,12 @@ fn rewrite_leaf_literal(
         Expr::CharsetBinary { charset, value } => {
             let mut rewritten = rewrite_leaf(value, resolver)?;
             let lower = charset.to_ascii_lowercase();
-            let collation = tidb_charset::get_default_collation(&lower)
-                .map_err(|_| EvalError::Unsupported("unknown character introducer"))?;
+            let collation = if lower == "utf8mb4" {
+                resolver.default_collation_for_utf8mb4()
+            } else {
+                tidb_charset::get_default_collation(&lower)
+                    .map_err(|_| EvalError::Unsupported("unknown character introducer"))?
+            };
             let Expression::Constant(constant) = &mut rewritten else {
                 return Err(EvalError::Unsupported(
                     "character introducer requires a literal",
