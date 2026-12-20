@@ -5972,22 +5972,21 @@ pub(crate) fn prepare_plan_for_explain(
 /// Go `buildExplain`'s `b.build(v.TargetPlan)` for a plain EXPLAIN: the
 /// executor tree is built (its checks and side effects happen) and dropped
 /// unopened. A DML root's own executor is the write the session drives; its
-/// source plan is what is built here. `query`: the explained query, whose
-/// TiForth routes it builds as ordinary execution does.
+/// source plan is what is built here, with the routes its ordinary
+/// execution takes.
 pub(crate) fn build_for_explain(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    query: Option<&tidb_ast::QueryStmt>,
 ) -> Result<(), DriverError> {
-    let target = match plan {
+    let (target, dml_source) = match plan {
         PhysicalPlan::Dml(root) => match root.select_plan.as_deref() {
-            Some(select) => select,
+            Some(select) => (select, true),
             None => return Ok(()),
         },
-        _ => plan,
+        _ => (plan, false),
     };
-    let mut state = explain_build_state(query, ctx);
+    let mut state = explain_build_state(ctx, dml_source);
     build_query_tree(target, catalog, ctx, &mut state).map(drop)
 }
 
@@ -8823,7 +8822,7 @@ pub(super) fn open_query(
     prepare_execution_plan(physical, catalog, ctx)?;
     crate::isolation_advise::advise_optimize_with_plan(ctx, physical, false);
     crate::explain::publish_physical_process_info(ctx, physical, catalog)?;
-    let state = query_build_state(query, ctx);
+    let state = query_build_state(ctx);
     let root = build_root(physical, catalog, ctx, state)?;
     let columns = match query {
         tidb_ast::QueryStmt::Select(select) => {
@@ -8842,41 +8841,33 @@ pub(super) fn open_query(
         .map(|record_set| record_set.with_output_names(output_names, current_db))
 }
 
-/// The build state of `query`'s executor tree: the TiForth routes its
-/// SELECT root may take. An EXPLAIN [ANALYZE] of `query` builds with the
-/// same (#17 R3).
-fn query_build_state(query: &tidb_ast::QueryStmt, ctx: &crate::StmtContext) -> BuildState {
+/// The build state of a query's executor tree: the TiForth routes the
+/// statement switch gives it (#refine:#154). An EXPLAIN [ANALYZE] of the
+/// query builds with the same (#17 R3).
+fn query_build_state(ctx: &crate::StmtContext) -> BuildState {
     #[cfg(not(feature = "tiforth"))]
-    let _ = (query, ctx);
+    let _ = ctx;
     BuildState {
         #[cfg(feature = "tiforth")]
-        route_policy: RoutePolicy::for_query(query, ctx, ctx.statement_memory().tiforth_enabled()),
+        route_policy: RoutePolicy::for_statement(ctx.statement_memory().tiforth_enabled()),
         ..BuildState::default()
     }
 }
 
 #[cfg(all(test, feature = "tiforth"))]
-fn query_build_state_with(
-    query: &tidb_ast::QueryStmt,
-    ctx: &crate::StmtContext,
-    eligible: &[Route],
-) -> BuildState {
+fn query_build_state_with(ctx: &crate::StmtContext, eligible: &[Route]) -> BuildState {
     BuildState {
         switch_override: Some(!eligible.is_empty()),
-        route_policy: RoutePolicy::for_query(query, ctx, !eligible.is_empty())
-            .restrict_to(RouteSet::of(eligible)),
+        route_policy: RoutePolicy::for_statement(!eligible.is_empty()).restrict_to(RouteSet::of(eligible)),
         ..BuildState::default()
     }
 }
 
-/// The build state of an EXPLAIN [ANALYZE] target: with the TiForth routes
-/// ordinary execution of `query` takes (#17 R3), none for a target with no
-/// query (a DML's source, a plan from the plan cache).
-fn explain_build_state(
-    query: Option<&tidb_ast::QueryStmt>,
-    ctx: &crate::StmtContext,
-) -> BuildState {
-    let mut state = query.map_or_else(BuildState::default, |query| query_build_state(query, ctx));
+/// The build state of an EXPLAIN [ANALYZE] target: the TiForth routes its
+/// ordinary execution takes (#17 R3, #refine:#154), a DML source's when the
+/// target is one (`build_dml_source`).
+fn explain_build_state(ctx: &crate::StmtContext, dml_source: bool) -> BuildState {
+    let mut state = if dml_source { dml_source_build_state(ctx) } else { query_build_state(ctx) };
     state.projection_workers_allowed = true;
     #[cfg(feature = "tiforth")]
     row_executor_trace::configure_fixture(ctx, &mut state);
@@ -8906,17 +8897,16 @@ pub(super) fn open_show(
 
 /// Builds and drains the target of `EXPLAIN ANALYZE` through the same
 /// physical executor switch used by ordinary and cached execution; its
-/// executors record into the statement's `RuntimeStatsColl`. `query`: the
-/// analyzed query, whose TiForth routes it takes as ordinary execution does.
+/// executors record into the statement's `RuntimeStatsColl`, with the
+/// TiForth routes its ordinary execution takes.
 pub(crate) fn execute_for_explain(
     physical: &mut PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     explain_fields: &[tidb_datatype::FieldType],
-    query: Option<&tidb_ast::QueryStmt>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = explain_build_state(query, ctx);
+    let mut state = explain_build_state(ctx, false);
     let mut root = build_query_tree(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx);
     let result = (|| {
@@ -9027,6 +9017,18 @@ pub(crate) fn execute_dml_source_writing(
     )
 }
 
+/// The build state of a write statement's source: Projection and Selection
+/// routes only (R10).
+fn dml_source_build_state(ctx: &crate::StmtContext) -> BuildState {
+    #[cfg(not(feature = "tiforth"))]
+    let _ = ctx;
+    BuildState {
+        #[cfg(feature = "tiforth")]
+        route_policy: RoutePolicy::for_dml_source(ctx.statement_memory().tiforth_enabled()),
+        ..BuildState::default()
+    }
+}
+
 /// Builds a write statement's source executor for its driver to read
 /// chunk by chunk (Go `insertRowsFromSelect`'s `selectExec`).
 pub(crate) fn build_dml_source(
@@ -9039,11 +9041,7 @@ pub(crate) fn build_dml_source(
     if row_executor_trace::enabled() {
         eprintln!("TIFORTH_ROW_WRITE_SOURCE {}", physical.id());
     }
-    let mut state = BuildState {
-        #[cfg(feature = "tiforth")]
-        route_policy: RoutePolicy::for_dml_source(ctx.statement_memory().tiforth_enabled()),
-        ..BuildState::default()
-    };
+    let mut state = dml_source_build_state(ctx);
     #[cfg(feature = "tiforth")]
     row_executor_trace::configure_fixture(ctx, &mut state);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;

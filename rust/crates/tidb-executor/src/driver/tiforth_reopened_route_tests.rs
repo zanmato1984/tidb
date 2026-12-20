@@ -123,7 +123,7 @@ impl Fixture {
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let ((rows, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, grants);
+            let state = query_build_state_with(&ctx, grants);
             let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
@@ -292,7 +292,7 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     };
     let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
-    let mut state = query_build_state_with(&query, &ctx, &[Route::HashJoin]);
+    let mut state = query_build_state_with(&ctx, &[Route::HashJoin]);
     let mut executor = build_with_apply_reopen(
         &physical,
         &fixture.catalog,

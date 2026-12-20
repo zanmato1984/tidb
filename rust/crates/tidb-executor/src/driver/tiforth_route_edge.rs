@@ -1,9 +1,9 @@
 //! Which TiForth routes a node of the executor tree may take (#35).
 //!
 //! Two inputs decide it:
-//! - A [`RoutePolicy`], computed once per statement: the statement kind, its
-//!   lock, prepared execution and the host switch snapshot. It
-//!   is read-only while the tree is built.
+//! - A [`RoutePolicy`], computed once per statement from the host switch
+//!   snapshot alone (a DML source keeps Projection and Selection). It is
+//!   read-only while the tree is built.
 //! - A [`RouteEdge`], which each parent hands to each child it builds
 //!   ([`child_edge`]). It carries the routes the child may take on that edge.
 //!
@@ -65,6 +65,8 @@ pub(super) struct RouteSet(u8);
 
 impl RouteSet {
     pub(super) const EMPTY: RouteSet = RouteSet(0);
+    /// Every route: a statement's policy with the switch on.
+    pub(super) const ALL: RouteSet = RouteSet::of(&Route::ALL);
     /// The routes a parent grants a child edge by edge (see [`child_edge`]).
     pub(super) const EDGE_GRANTED: RouteSet = RouteSet::of(&[
         Route::Count,
@@ -587,12 +589,6 @@ pub(super) struct RoutePolicy {
 #[cfg(feature = "tiforth")]
 #[derive(Clone, Copy, Default)]
 struct Narrowed {
-    /// A set operation (`QueryStmt::SetOpr`): no route.
-    set_operation: bool,
-    /// SELECT ... FOR UPDATE / LOCK IN SHARE MODE: no HashJoin, no Window.
-    select_lock: bool,
-    /// A prepared execution: no HashJoin, no Window.
-    prepared: bool,
     /// A DML statement's source: Projection and Selection only.
     dml_source: bool,
     /// A detached parallel Apply worker (`for_apply_worker`).
@@ -603,32 +599,15 @@ struct Narrowed {
 
 #[cfg(feature = "tiforth")]
 impl RoutePolicy {
-    pub(super) fn for_query(
-        query: &tidb_ast::QueryStmt,
-        ctx: &crate::StmtContext,
-        enabled: bool,
-    ) -> Self {
-        let select = enabled && matches!(query, tidb_ast::QueryStmt::Select(_));
-        let select_lock = matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_some());
-        let prepared = ctx.is_prepared_execution();
-        let unlocked = select && !select_lock && !prepared;
+    /// A statement's policy (#refine:#154): every route when the statement
+    /// switch is on, whatever the statement kind, its lock or a prepared
+    /// execution; none when off.
+    pub(super) fn for_statement(enabled: bool) -> Self {
         RoutePolicy {
-            narrowed: Narrowed {
-                set_operation: !matches!(query, tidb_ast::QueryStmt::Select(_)),
-                select_lock,
-                prepared,
-                ..Narrowed::default()
-            },
+            narrowed: Narrowed::default(),
             enabled,
-            routes: RouteSet::EMPTY
-                .with_if(Route::Count, select)
-                .with_if(Route::Projection, select)
-                .with_if(Route::Selection, select)
-                .with_if(Route::Push, select)
-                .with_if(Route::HashJoin, unlocked)
-                .with_if(Route::Window, unlocked)
-                .with_if(Route::StreamAgg, select),
-            count_mode: select.then(super::tiforth_sql_count::mode),
+            routes: if enabled { RouteSet::ALL } else { RouteSet::EMPTY },
+            count_mode: enabled.then(super::tiforth_sql_count::mode),
         }
     }
 
@@ -677,15 +656,11 @@ impl RoutePolicy {
             ("R55", "policy.test_restriction")
         } else if n.dml_source {
             ("R10", "policy.dml_source")
-        } else if n.set_operation {
-            ("R09", "policy.set_operation")
-        } else if n.select_lock && matches!(route, Route::HashJoin | Route::Window) {
-            ("R09", "policy.select_lock")
-        } else if n.prepared && matches!(route, Route::HashJoin | Route::Window) {
-            ("R09", "policy.prepared_execution")
         } else if n.apply_worker {
             ("R13", "policy.apply_worker")
         } else {
+            // Unreachable with the switch on: the statement policy has
+            // every route (`for_statement`).
             ("R09", "policy.unlisted")
         }
     }
@@ -789,12 +764,7 @@ mod missing_tests {
         let all = Narrowed::default();
         let cases = [
             (Narrowed { restricted: RouteSet::of(&[Route::Projection]), dml_source: true, ..all }, Route::Projection, ("R55", "policy.test_restriction")),
-            (Narrowed { dml_source: true, set_operation: true, ..all }, Route::Count, ("R10", "policy.dml_source")),
-            (Narrowed { set_operation: true, select_lock: true, ..all }, Route::HashJoin, ("R09", "policy.set_operation")),
-            (Narrowed { select_lock: true, prepared: true, ..all }, Route::Window, ("R09", "policy.select_lock")),
-            (Narrowed { select_lock: true, apply_worker: true, ..all }, Route::Count, ("R13", "policy.apply_worker")),
-            (Narrowed { prepared: true, ..all }, Route::HashJoin, ("R09", "policy.prepared_execution")),
-            (Narrowed { prepared: true, ..all }, Route::Projection, ("R09", "policy.unlisted")),
+            (Narrowed { dml_source: true, apply_worker: true, ..all }, Route::Count, ("R10", "policy.dml_source")),
             (Narrowed { apply_worker: true, ..all }, Route::HashJoin, ("R13", "policy.apply_worker")),
             (all, Route::Push, ("R09", "policy.unlisted")),
         ];

@@ -80,7 +80,7 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         let enabled = grants.contains(&Route::Projection);
         let (c, r, i) = lifecycle_counts();
         let (rows, trace) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, grants);
+            let state = query_build_state_with(&ctx, grants);
             let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
             root.open().unwrap();
             assert_eq!(
@@ -330,7 +330,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
                 crate::driver::optimize_query_stmt(&query, &f.catalog, "test", &ctx).unwrap();
             prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
             let operator = recursive(&plan).unwrap().id();
-            let state = query_build_state_with(&query, &ctx, grants);
+            let state = query_build_state_with(&ctx, grants);
             let ((rows, error), trace) = crate::host_parity::record_events(|| {
                 let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
                 root.open().unwrap();

@@ -137,7 +137,7 @@ impl Fixture {
         ctx: &crate::StmtContext,
     ) -> (Box<dyn Executor>, Vec<record::Entry>) {
         let (query, physical) = self.physical(sql, ctx);
-        let state = query_build_state_with(&query, ctx, grants);
+        let state = query_build_state_with(ctx, grants);
         let (built, table) = record::entries(|| build_root(&physical, &self.catalog, ctx, state));
         (built.unwrap_or_else(|e| panic!("{sql}: {e:?}")), table)
     }
