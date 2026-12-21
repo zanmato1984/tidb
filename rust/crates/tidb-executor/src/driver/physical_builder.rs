@@ -6558,6 +6558,27 @@ fn build_reader_node(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
+    #[cfg(feature = "test-util")]
+    if let PhysicalPlan::TableReader(reader) = plan {
+        // The paired-timing hook (#refine:#155): record or replay the reader.
+        let table_id = reader.table_plan.as_deref().and_then(embedded_table_scan).map(|scan| scan.physical_table_id);
+        if let Some(table_id) = table_id {
+            let built = build_reader_node_as_planned(plan, catalog, ctx, state)?;
+            return match reader_replay::replay(table_id, built.as_ref()) {
+                Some(replayed) => replayed.map_err(DriverError::unsupported),
+                None => Ok(reader_replay::record(table_id, built)),
+            };
+        }
+    }
+    build_reader_node_as_planned(plan, catalog, ctx, state)
+}
+
+fn build_reader_node_as_planned(
+    plan: &PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+    state: &mut BuildState,
+) -> Result<Box<dyn Executor>, DriverError> {
     match plan {
         PhysicalPlan::TableReader(reader) => {
             if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/checkUseMPP").map(|val| val.bool()) {
@@ -10224,6 +10245,9 @@ pub(crate) use tiforth_sql_count::pause_next_spill_seal;
 mod row_executor_trace;
 #[path = "tiforth_routes.rs"]
 mod tiforth_routes;
+#[cfg(feature = "test-util")]
+#[path = "reader_replay.rs"]
+pub mod reader_replay;
 pub use row_executor_trace::{begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture};
 pub(crate) use row_executor_trace::storage_plan;
 

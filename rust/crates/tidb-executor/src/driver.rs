@@ -1279,6 +1279,8 @@ pub(crate) use physical_builder::{native_reads_here, record_next_rows, route_joi
 pub use physical_builder::{begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture};
 #[cfg(any(test, feature = "test-util"))]
 pub use physical_builder::{capture_routes, CapturedRoute};
+#[cfg(feature = "test-util")]
+pub use physical_builder::reader_replay;
 
 #[cfg(feature = "tiforth-count-test")]
 pub use physical_builder::inject_count_write_failure;

@@ -63,6 +63,12 @@
 //! arm's of the same round, else the test prints `HASH_AGG_TIMING_FAILURE`
 //! and panics.
 //!
+//! `TIFORTH_HA_TIMING_SOURCE=memory` takes the store's scan out of both
+//! arms: before a shape's rounds, one native run records every table
+//! reader's chunks ([`tidb_executor::driver::reader_replay`]); every later
+//! run, the route checks included, gets the same chunks from memory in place
+//! of the reader, so the timing measures the operators above it.
+//!
 //! Output: `HASH_AGG_TIMING_CONFIG {json}`, then one `HASH_AGG_TIMING {json}`
 //! line per run sample, warmups included.
 
@@ -72,6 +78,7 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 use serde_json::json;
 use std::hint::black_box;
 use std::time::Instant;
+use tidb_executor::driver::reader_replay;
 use tidb_executor::SessionMemory;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::StmtContext;
@@ -163,6 +170,9 @@ struct Fixture {
     catalog: SessionExtendedInfoSchema,
     store: SharedMemStorage,
     session: SessionMemory,
+    /// With `TIFORTH_HA_TIMING_SOURCE=memory`: the readers' chunks, recorded
+    /// once per shape from a native run and handed back from memory.
+    replay: Option<reader_replay::ReaderChunks>,
 }
 
 struct Outcome {
@@ -203,6 +213,13 @@ impl Fixture {
     }
 
     fn run(&self, shape: &Shape, routed: bool) -> Outcome {
+        match &self.replay {
+            Some(chunks) => reader_replay::replay_readers(chunks, || self.run_once(shape, routed)),
+            None => self.run_once(shape, routed),
+        }
+    }
+
+    fn run_once(&self, shape: &Shape, routed: bool) -> Outcome {
         self.session.set_tiforth_enabled(routed);
         let ctx = self.ctx();
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
@@ -286,6 +303,11 @@ fn hash_agg_child_route_timing() {
             .collect(),
         Err(_) => SHAPES.to_vec(),
     };
+    let memory_source = match std::env::var("TIFORTH_HA_TIMING_SOURCE").as_deref() {
+        Ok("memory") => true,
+        Ok("store") | Err(_) => false,
+        Ok(other) => panic!("TIFORTH_HA_TIMING_SOURCE={other}: store or memory"),
+    };
     for switch in TRACE_CONTROLS {
         std::env::remove_var(switch);
     }
@@ -294,16 +316,26 @@ fn hash_agg_child_route_timing() {
         json!({"rows": rows, "chunk_rows": CHUNK, "rounds": rounds, "warmups": warmups, "samples": samples,
                "shapes": selected.iter().map(|shape| json!({"name": shape.name, "sql": shape.sql})).collect::<Vec<_>>(),
                "base": "native", "cand": "routed",
+               "source": if memory_source { "memory: each table reader's chunks recorded once from a native run, replayed from memory" } else { "store: the in-memory TiKV store" },
                "timed": "open_ns: build and open; next_ns: first Next through EOF Next; close_ns: finish and drop; total_ns: the three summed"})
     );
     let mut fixture = Fixture {
         catalog: tidb_infoschema_perfschema::mock_catalog(),
         store: SharedMemStorage::default(),
         session: SessionMemory::new(1 << 32, tidb_vardef::OomAction::Cancel, 1),
+        replay: None,
     };
     fixture.setup(&setup_statements(rows));
 
     for shape in &selected {
+        if memory_source {
+            fixture.replay = None;
+            let (_, chunks) = reader_replay::record_readers(|| fixture.run(shape, false));
+            let (readers, rows) = chunks.summary();
+            println!("HASH_AGG_TIMING_SOURCE {}", json!({"shape": shape.name, "readers": readers, "rows": rows}));
+            assert!(readers > 0, "{}: no table reader recorded", shape.name);
+            fixture.replay = Some(chunks);
+        }
         for round in 0..rounds {
             let routed_nodes = fixture.engine(shape, true);
             let native_nodes = fixture.engine(shape, false);
