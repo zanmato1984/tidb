@@ -3630,6 +3630,8 @@ mod tests_decorrelate_count_having;
 #[cfg(test)]
 mod tests_derived_agg_pruning;
 #[cfg(test)]
+mod tests_hash_agg_child;
+#[cfg(test)]
 mod tests_dml_lock_keys;
 #[cfg(test)]
 mod tests_domain_plan_replayer_source;

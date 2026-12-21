@@ -48,60 +48,6 @@ fn slot(expression: &Expression) -> Option<usize> {
     }
 }
 
-pub(super) fn accepts_native_projection(agg: &PhysicalHashAgg, expressions: &[Expression]) -> bool {
-    let decimal = agg
-        .agg_funcs
-        .iter()
-        .any(|agg| matches!(agg.base.name.as_str(), "sum" | "avg"));
-    let double = agg
-        .agg_funcs
-        .iter()
-        .any(|agg| VarianceAggregate::from_name(agg.base.name.as_str()).is_some());
-    if !decimal && !double {
-        return false;
-    }
-    let mut has_cast = false;
-    for expr in expressions {
-        if matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()) {
-            continue;
-        }
-        let Expression::ScalarFunction(cast) = expr else {
-            return false;
-        };
-        let [Expression::Column(column)] = cast.args.as_slice() else {
-            return false;
-        };
-        if cast.func_name.lowercase() != "cast"
-            || column.virtual_expr.is_some()
-            || !matches!(
-                column
-                    .ret_type
-                    .as_ref()
-                    .and_then(field_type)
-                    .map(|ty| ty.kind),
-                Some(SqlKind::Signed { .. } | SqlKind::Unsigned { .. })
-            )
-        {
-            return false;
-        }
-        let target = cast
-            .ret_type
-            .as_ref()
-            .and_then(result_type)
-            .map(|ty| ty.kind);
-        let eligible = match target {
-            Some(SqlKind::Decimal { .. }) => decimal,
-            Some(SqlKind::Float64) => double && cast.pb_code() == ScalarFuncSig::CastIntAsReal,
-            _ => false,
-        };
-        if !eligible {
-            return false;
-        }
-        has_cast = true;
-    }
-    has_cast
-}
-
 /// tipb `AggFunctionMode` as the shared aggregate binding names it.
 fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
     match mode {
@@ -398,6 +344,12 @@ fn resolve_column(
     Some(HashAggColumn::Aggregate(index))
 }
 
+/// `declared`: how far the child's declared NOT NULL can be trusted. A
+/// table reader's columns carry the table's declaration. Any other child
+/// (#refine:#155) can carry a NULL its plan schema declares NOT NULL, for
+/// instance a UNION column whose arms disagree; the native HashAgg passes
+/// that NULL through, so the route reads every input and declares every
+/// output nullable.
 pub(super) fn bind(
     plan: &PhysicalPlan,
     agg: &PhysicalHashAgg,
@@ -405,6 +357,7 @@ pub(super) fn bind(
     group_concat: Option<&GroupConcatProof>,
     settings: AggregateSettings,
     tasks: NonZeroUsize,
+    declared: Declared,
 ) -> Result<Option<TypedAggregate>, DriverError> {
     let Some(descriptors) = resolved_descriptors(&agg.agg_funcs, child.schema())? else {
         return Ok(decline("aggregate.descriptors"));
@@ -423,7 +376,15 @@ pub(super) fn bind(
         false,
         settings,
         tasks,
+        declared,
     )
+}
+
+/// Whether a child's declared NOT NULL holds for the rows it returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Declared {
+    Trusted,
+    Untrusted,
 }
 
 pub(super) fn bind_stream(
@@ -457,6 +418,7 @@ pub(super) fn bind_stream(
         true,
         settings,
         tasks,
+        Declared::Trusted,
     )
 }
 
@@ -471,6 +433,7 @@ fn bind_resolved(
     // The input tasks of a HashAgg or ScalarAgg; GlobalGroupConcat and
     // OrderedAgg run one.
     tasks: NonZeroUsize,
+    declared: Declared,
 ) -> Result<Option<TypedAggregate>, DriverError> {
     let bind = |relax| {
         bind_with_input_nullability(
@@ -483,6 +446,7 @@ fn bind_resolved(
             settings,
             tasks,
             relax,
+            declared,
         )
     };
     let Some((binding, check_declared)) = bind(true).transpose()? else {
@@ -512,9 +476,15 @@ fn bind_with_input_nullability(
     settings: AggregateSettings,
     tasks: NonZeroUsize,
     relax: bool,
+    trust: Declared,
 ) -> Option<Result<(TypedAggregate, bool), DriverError>> {
     let groups = group_items.iter().map(slot).collect::<Option<Vec<_>>>().or_decline("aggregate.group_not_column")?;
     let mut fields = columns::input_fields_for(child, field_type)?;
+    if trust == Declared::Untrusted {
+        for field in &mut fields {
+            field.nullable = true;
+        }
+    }
     if stream || groups.is_empty() {
         let mut unsigned_counts = Vec::new();
         for descriptor in descriptors.iter().filter(|call| {
@@ -786,7 +756,7 @@ fn bind_with_input_nullability(
         if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
             return decline("aggregate.output_type");
         }
-        let nullable = nullable(ty);
+        let nullable = nullable(ty) || trust == Declared::Untrusted;
         if result.nullable && !nullable {
             if relaxed.is_empty() {
                 return decline("aggregate.output_nullability");
@@ -865,6 +835,7 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
             false,
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
             NonZeroUsize::MIN,
+            Declared::Trusted,
         )
         .unwrap()
     };
