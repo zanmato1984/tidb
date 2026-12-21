@@ -406,7 +406,9 @@ fn route_causes() {
             ALL_ON, v1, &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
         ),
         (hash_join, ALL_ON, v1, &[("HashJoin_", "native:R42:hashjoin.input.column_count")]),
-        (&locked, ALL_ON, v1, &[("HashJoin_", "native:R42:hashjoin.input.column_count")]),
+        // The lock no longer narrows the policy (#refine:#154); the
+        // SelectLock parent grants no edge yet (R11, #refine:#156).
+        (&locked, ALL_ON, v1, &[("HashJoin_", "native:R11:edge.not_granted")]),
         ("SELECT v + w FROM t WHERE a > 5", SELECTION_ONLY, v1, &[("Projection_", "native:R55:policy.test_restriction")]),
         ("SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk", ALL_ON, v1, &[("Window_", "native:R46:window.function_signature")]),
         ("SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1, &[("MergeJoin_", "native:R52:merge_join.no_route")]),
@@ -626,9 +628,9 @@ Union_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Call
   TableReader_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
   TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
 == set_operation
-Union_8 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Caller route=native:R52:union.no_route
-  TableReader_12 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Thread route=host
-  TableReader_15 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Thread route=host
+Union_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R52:union.no_route
+  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
+  TableReader_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
 == recursive_cte
 CTEFullScan_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
   Projection_11 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
@@ -662,10 +664,10 @@ Sort_58 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Calle
             Window_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
               TableReader_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == lock
-Projection_5 grants=CPSU... sw=......A shuffle=0 allowed=CPSU..A open=Once pull=Caller route=tiforth
-  SelectLock_6 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller route=host
-    Selection_9 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller route=native:R11:edge.not_granted
-      TableReader_8 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller route=host
+Projection_5 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  SelectLock_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+    Selection_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
+      TableReader_8 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == topn_expand
 Projection_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TopN_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:top_n.no_route
