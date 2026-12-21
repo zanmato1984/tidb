@@ -23,6 +23,58 @@ use crate::tests_support::row_text;
 use crate::Session;
 
 #[test]
+fn prepared_unsigned_range_subtraction_follows_each_execute_sql_mode() {
+    for modes in [
+        ["", "NO_UNSIGNED_SUBTRACTION"],
+        ["NO_UNSIGNED_SUBTRACTION", ""],
+    ] {
+        let mut session = Session::new();
+        for sql in [
+            "USE test",
+            "CREATE TABLE rup (g BIGINT NOT NULL, k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g,k,id) CLUSTERED)",
+            "INSERT INTO rup VALUES (1,0,1,1),(1,3,2,2),(1,7,3,3)",
+            "SET tidb_window_concurrency=1",
+            "SET tidb_enable_prepared_plan_cache=ON",
+        ] {
+            session.run(sql).unwrap();
+        }
+        session
+            .run(&format!("SET sql_mode='{}'", modes[0]))
+            .unwrap();
+        session
+            .run("PREPARE rp FROM 'SELECT id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY k RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS j FROM rup ORDER BY id'")
+            .unwrap();
+        // Execute in both modes, then revisit the first mode, with the
+        // same prepared statement and plan cache throughout.
+        for (mode, cached) in [
+            (modes[0], "0"),
+            (modes[0], "1"),
+            (modes[1], "0"),
+            (modes[1], "1"),
+            (modes[0], "1"),
+        ] {
+            session.run(&format!("SET sql_mode='{mode}'")).unwrap();
+            let result = session.run("EXECUTE rp");
+            if mode.is_empty() {
+                let error = result.unwrap_err().to_mysql_error();
+                assert_eq!(error.code, 1690);
+                assert_eq!(&error.state, b"22003");
+                assert_eq!(
+                    error.message,
+                    "BIGINT UNSIGNED value is out of range in '(test.rup.k - 5)'"
+                );
+            } else {
+                assert_eq!(
+                    row_text(result),
+                    [["1", "[1]"], ["2", "[1, 2]"], ["3", "[2, 3]"]]
+                );
+            }
+            assert_eq!(cache_flag(&mut session), cached, "EXECUTE under {mode:?}");
+        }
+    }
+}
+
+#[test]
 fn binary_prepared_execution_reuses_select_plan() {
     let mut session = Session::new();
     session
