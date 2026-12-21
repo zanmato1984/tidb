@@ -338,8 +338,16 @@ impl Decisions {
         if let Some((reason, cause)) = self.policy_reason(policy.enabled) {
             self.native(plan, reason, cause);
         } else if !policy.allows(route) {
-            let (reason, cause) = policy.missing(route);
-            self.native(plan, reason, cause);
+            match policy.missing(route) {
+                Some((reason, cause)) => self.native(plan, reason, cause),
+                // A gap, under the operator's own reason (every routed
+                // operator above has one).
+                None => {
+                    if let Some(reason) = native_reason(plan) {
+                        self.native(plan, reason, "unrecorded");
+                    }
+                }
+            }
         } else if !edge.admitted().contains(route) {
             let (reason, cause) = if edge.in_shuffle {
                 ("R12", "edge.shuffle")
@@ -619,7 +627,7 @@ pub(super) mod capture {
     }
 
     pub(in super::super) fn on() -> bool {
-        cfg!(test) && ROWS.with_borrow(Option::is_some)
+        cfg!(any(test, feature = "test-util")) && ROWS.with_borrow(Option::is_some)
     }
 
     pub(super) fn push(rows: Vec<Row>) {
@@ -627,7 +635,7 @@ pub(super) mod capture {
     }
 
     /// The rows the builds in `run` record on this thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     pub(in super::super) fn rows<T>(run: impl FnOnce() -> T) -> (T, Vec<Row>) {
         let previous = ROWS.replace(Some(Vec::new()));
         let result = run();

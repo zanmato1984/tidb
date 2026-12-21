@@ -958,9 +958,10 @@ fn native_edge(
     let [Expression::Column(_), Expression::Constant(constant)] = call.args.as_slice() else {
         return None;
     };
-    if constant.deferred_expr.is_some() || constant.param_marker.is_some() {
-        return None;
-    }
+    // A prepared parameter or a deferred constant takes this execution's
+    // value, read at each build as the host's frame evaluates it
+    // (`Constant::eval_in`), never the plan's saved one (#refine:#154).
+    let current = constant.eval_in(ctx).ok()?;
     let result = call.ret_type.as_ref()?;
     let integer = matches!(
         key.code(),
@@ -971,7 +972,7 @@ fn native_edge(
             | FieldTypeCode::LongLong
     );
     use tidb_datatype::{Datum, EvalType};
-    let value = match (key.code(), result.eval_type(), &constant.value) {
+    let value = match (key.code(), result.eval_type(), &current) {
         (_, EvalType::Int, value) if integer && !key.is_unsigned() && !result.is_unsigned() => {
             match value {
                 Datum::Int(value) if *value >= 0 => RangeOffsetValue::Signed(*value),

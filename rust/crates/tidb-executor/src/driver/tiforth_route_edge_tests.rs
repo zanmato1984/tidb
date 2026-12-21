@@ -113,7 +113,7 @@ impl Fixture {
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&query, &ctx, grants);
+        let state = query_build_state_with(&ctx, grants);
         let ((built, entries), mut routes) =
             capture::rows(|| record::entries(|| build_root(&physical, &self.catalog, &ctx, state)));
         drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
@@ -289,7 +289,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         };
         let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&query, &ctx, grants);
+        let state = query_build_state_with(&ctx, grants);
         let (built, entries) = record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state));
         let mut executor = built.unwrap();
         let readers: Vec<_> = entries.iter().filter(|e| e.plan.starts_with("TableReader_")).collect();
@@ -411,10 +411,9 @@ fn route_causes() {
             ALL_ON, v1, &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
         ),
         (hash_join, ALL_ON, v1, &[("HashJoin_", "native:R42:hashjoin.input.column_count")]),
-        (
-            &locked,
-            ALL_ON, v1, &[("HashJoin_", "native:R09:policy.select_lock")],
-        ),
+        // The lock no longer narrows the policy (#refine:#154); the
+        // SelectLock parent grants no edge yet (R11, #refine:#156).
+        (&locked, ALL_ON, v1, &[("HashJoin_", "native:R11:edge.not_granted")]),
         ("SELECT v + w FROM t WHERE a > 5", SELECTION_ONLY, v1, &[("Projection_", "native:R55:policy.test_restriction")]),
         ("SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk", ALL_ON, v1, &[("Window_", "native:R46:window.function_signature")]),
         ("SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1, &[("MergeJoin_", "native:R52:merge_join.no_route")]),
@@ -634,9 +633,9 @@ Union_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Call
   TableReader_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
   TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
 == set_operation
-Union_8 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Caller route=native:R52:union.no_route
-  TableReader_12 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Thread route=host
-  TableReader_15 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Thread route=host
+Union_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R52:union.no_route
+  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
+  TableReader_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
 == recursive_cte
 CTEFullScan_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
   Projection_11 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
@@ -670,10 +669,10 @@ Sort_58 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Calle
             Window_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
               TableReader_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == lock
-Projection_5 grants=CPSU... sw=......A shuffle=0 allowed=CPSU..A open=Once pull=Caller route=tiforth
-  SelectLock_6 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller route=host
-    Selection_9 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller route=native:R11:edge.not_granted
-      TableReader_8 grants=....... sw=......A shuffle=0 allowed=......A open=Once pull=Caller route=host
+Projection_5 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  SelectLock_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+    Selection_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
+      TableReader_8 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == topn_expand
 Projection_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TopN_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:top_n.no_route
@@ -718,17 +717,42 @@ Projection_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
 ";
 
 #[test]
-fn query_policy_uses_one_statement_snapshot() {
-    let fixture = Fixture::new();
-    let ctx = fixture.ctx(Tune::default());
-    let tidb_ast::Stmt::Query(query) = ctx.parse("SELECT a FROM t").unwrap() else {
-        unreachable!()
-    };
-    let policy = RoutePolicy::for_query(&query, &ctx, true);
+fn query_policy_reads_only_the_statement_switch() {
+    let policy = RoutePolicy::for_statement(true);
     assert_eq!(format!("{:?}", policy.routes()), "CPSUJWA");
-    let native = RoutePolicy::for_query(&query, &ctx, false);
+    let native = RoutePolicy::for_statement(false);
     assert_eq!(native.routes(), RouteSet::EMPTY);
     assert!(native.count_mode_at(RouteSet::EDGE_GRANTED).is_none());
+}
+
+/// A set operation, a locking read and a prepared execution take the
+/// routes any query does (#refine:#154): their nodes record no statement
+/// policy reason.
+#[test]
+fn statement_kind_lock_and_prepared_execution_do_not_narrow_routes() {
+    let fixture = Fixture::new();
+    let v1 = Tune::default();
+    for sql in [
+        "SELECT a FROM t UNION ALL SELECT b FROM u",
+        "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a FOR UPDATE",
+        "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a LOCK IN SHARE MODE",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM pk FOR UPDATE",
+    ] {
+        let table = fixture.table(sql, ALL_ON, v1);
+        assert!(
+            !table.iter().any(|line| line.contains(":policy.")),
+            "{sql}:\n{}",
+            table.join("\n")
+        );
+    }
+    // The switch is set here, not read from TIDB_TIFORTH_ENABLED, so the
+    // assertion holds with either setting of the process.
+    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 44);
+    session.set_tiforth_enabled(true);
+    let ctx = crate::StmtContext::for_query_with_memory(session.statement())
+        .with_prepared_params(vec![].into());
+    assert!(ctx.is_prepared_execution());
+    assert_eq!(format!("{:?}", query_build_state(&ctx).route_policy.routes()), "CPSUJWA");
 }
 
 #[test]
@@ -755,7 +779,7 @@ fn invalid_statement_settings_fail_the_build_instead_of_selecting_native() {
         let mut plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&query, &ctx, ALL_ON);
+        let state = query_build_state_with(&ctx, ALL_ON);
         let Err(error) = build_root(&plan, &fixture.catalog, &ctx, state) else {
             panic!("lost invalid settings for {sql}");
         };
@@ -776,11 +800,8 @@ fn the_host_switch_is_independent_across_sessions_and_stable_within_a_statement(
     let off = crate::StmtContext::for_query_with_memory(b.statement());
     a.set_tiforth_enabled(false);
     b.set_tiforth_enabled(true);
-    let tidb_ast::Stmt::Query(query) = on.parse("SELECT 1").unwrap() else {
-        unreachable!()
-    };
-    assert!(query_build_state(&query, &on).route_policy.enabled);
-    assert!(!query_build_state(&query, &off).route_policy.enabled);
+    assert!(query_build_state(&on).route_policy.enabled);
+    assert!(!query_build_state(&off).route_policy.enabled);
     assert!(!a.statement().tiforth_enabled());
     assert!(b.statement().tiforth_enabled());
     assert!(on
@@ -806,7 +827,7 @@ fn concurrent_projection_builds_share_the_native_registry() {
                     crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
                         .unwrap();
                 prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-                let state = query_build_state_with(&query, &ctx, ALL_ON);
+                let state = query_build_state_with(&ctx, ALL_ON);
                 let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
                 let ((), events) = crate::host_parity::record_events(|| {
                     executor.open().unwrap();

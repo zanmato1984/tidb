@@ -202,7 +202,7 @@ impl Fixture {
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let window = window_id(&physical).unwrap_or_else(|| panic!("{sql}: no Window"));
         let (rows, events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, &ctx, grants);
+            let state = query_build_state_with(&ctx, grants);
             let mut executor = build_root(&physical, &self.catalog, &ctx, state)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();

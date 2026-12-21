@@ -84,6 +84,59 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
     }
 }
 
+/// Locking reads under the switch-only statement policy (#refine:#154): the
+/// lock no longer narrows the routes, and the pessimistic lock retry re-runs
+/// the statement, which returns its rows once and locks them, as the native
+/// plan does.
+/// - A Projection above the lock takes the TiForth route.
+/// - A Window above the lock stays native for its own source rule (`R45`,
+///   `window.source`: the Window reads only a table reader or Sort), not for
+///   the lock.
+#[test]
+fn a_locking_read_retries_and_returns_its_rows_once() {
+    if crate::domain::isolate_process_globals() {
+        return;
+    }
+    let (mut session, cluster) = open_session();
+    session
+        .node_conn()
+        .execute_write("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+    rows(&mut session, "SET tidb_window_concurrency = 1");
+    let cases: [(&str, &str, fn(i64) -> Vec<Datum>); 2] = [
+        ("SELECT id, v + 1 FROM t FOR UPDATE", "Projection", |i| {
+            vec![Datum::Int(i), Datum::Int(i * 10 + 1)]
+        }),
+        (
+            "SELECT id, v, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t FOR UPDATE",
+            "Window",
+            |i| vec![Datum::Int(i), Datum::Int(i * 10), Datum::Int(i)],
+        ),
+    ];
+    for (sql, operator, row) in cases {
+        session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+        cluster.lock_waits.lock().unwrap().clear();
+        cluster.retry_pessimistic_locks.store(1, Ordering::Release);
+        let (read, routes) = tidb_executor::driver::capture_routes(|| rows(&mut session, sql));
+        assert_eq!(read, (1..=3).map(row).collect::<Vec<_>>(), "{sql}");
+        // The first lock was told to retry; the re-run locked.
+        assert_eq!(cluster.lock_waits.lock().unwrap().len(), 2, "{sql}");
+        if operator == "Projection" {
+            crate::tests_support::assert_tiforth_route(&routes, operator);
+        } else {
+            let switched_on = routes.iter().any(|route| route.reason == Some("R45"));
+            let windows: Vec<_> = routes.iter().filter(|route| route.operator == operator).collect();
+            assert!(!windows.is_empty(), "{sql}: {routes:?}");
+            for window in windows {
+                assert_eq!(window.engine, "native", "{sql}: {routes:?}");
+                let expected = if switched_on { "R45" } else { "switch_off" };
+                assert_eq!(window.reason, Some(expected), "{sql}: {routes:?}");
+            }
+        }
+        session.node_conn().control_transaction("COMMIT").unwrap();
+    }
+}
+
 #[test]
 fn restricted_pessimistic_statement_retries_obey_live_config() {
     if crate::domain::isolate_process_globals() {

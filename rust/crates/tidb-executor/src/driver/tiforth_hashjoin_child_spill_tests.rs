@@ -234,7 +234,7 @@ impl Fixture {
         let join_child_aggs = join_child_aggs(&physical);
         let plan = physical_text(&physical, 0);
         let ((mut rows, error, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&query, ctx, grants);
+            let state = query_build_state_with(ctx, grants);
             let (built, table) =
                 record::entries(|| build_root(&physical, &self.catalog, ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -694,7 +694,7 @@ fn serial_hashagg_reopen_after_partial_read() {
     prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let plan_text = physical_text(&plan, 0);
     assert!(plan_text.contains("HashAgg"), "{plan_text}");
-    let state = query_build_state_with(&query, &ctx, &[]);
+    let state = query_build_state_with(&ctx, &[]);
     let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
 
     for (round, expected_rows) in [(1, 64), (2, 32), (3, 64)] {
@@ -896,7 +896,7 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
     let files = || fixture.dir.path().read_dir().unwrap().count();
     let expected = rows();
     let ((ids, rounds), events) = crate::host_parity::record_events(|| {
-        let mut state = query_build_state_with(&query, &ctx, grants);
+        let mut state = query_build_state_with(&ctx, grants);
         // The Apply's inner edge (`child_edge` grants APPLY_INNER there).
         let edge = RouteEdge {
             open: Open::Reopened,
@@ -1204,7 +1204,7 @@ fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close:
             ]),
             ..RouteEdge::root()
         };
-        let mut state = query_build_state_with(&query, &ctx, grants);
+        let mut state = query_build_state_with(&ctx, grants);
         let mut executor =
             build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true).unwrap();
         let types = executor.ret_field_types().to_vec();
