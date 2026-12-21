@@ -1,9 +1,105 @@
 use crate::{Session, StmtResult};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tidb_datatype::Datum;
-use tidb_sessionctx::advisory_lock_state::{AdvisoryLockService, LocalAdvisoryLockService};
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
+use tidb_sessionctx::advisory_lock_state::{
+    AdvisoryLockError, AdvisoryLockLease, AdvisoryLockService, LocalAdvisoryLockService,
+};
+use tidb_sqlkiller::KillSignal;
+use tidb_txnkv::rpc::UnaryCancellation;
 
 fn row(values: impl IntoIterator<Item = Datum>) -> StmtResult {
     StmtResult::Rows(vec![values.into_iter().collect()])
+}
+
+#[derive(Default)]
+struct ImmediateGrant(LocalAdvisoryLockService);
+
+impl AdvisoryLockService for ImmediateGrant {
+    fn acquire(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError> {
+        self.0.acquire(name, timeout)
+    }
+
+    fn acquire_cancellable(
+        &self,
+        name: &str,
+        _: Duration,
+        cancellation: &UnaryCancellation,
+    ) -> Result<Box<dyn AdvisoryLockLease>, AdvisoryLockError> {
+        if cancellation.is_cancelled() {
+            return Err(AdvisoryLockError::Cancelled);
+        }
+        self.acquire(name, Duration::ZERO)
+    }
+
+    fn is_used(&self, name: &str) -> bool {
+        self.0.is_used(name)
+    }
+}
+
+#[test]
+fn advisory_lock_acknowledgement_orders_adoption_against_kill() {
+    let service = Arc::new(ImmediateGrant::default());
+    let mut session = Session::new();
+    session.set_connection_id(42);
+    session.set_advisory_lock_service(service.clone());
+    let receive = |name: &str| {
+        futures::executor::block_on(
+            session
+                .statement_context(false)
+                .start_advisory_lock(name.into(), Duration::ZERO)
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let wait_for_release = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while service.is_used(name) {
+            assert!(
+                Instant::now() < deadline,
+                "provisional lock {name} was not released"
+            );
+            std::thread::yield_now();
+        }
+    };
+
+    let rejected = receive("rejected");
+    assert_eq!(session.advisory_locks.owner("rejected"), Some(1));
+    session
+        .sql_killer()
+        .send_kill_signal(KillSignal::QueryInterrupted);
+    assert_eq!(rejected.accept(), Err(AdvisoryLockError::Cancelled));
+    wait_for_release("rejected");
+
+    session.sql_killer().reset();
+    receive("adopted").accept().unwrap();
+    session
+        .sql_killer()
+        .send_kill_signal(KillSignal::QueryInterrupted);
+    assert_eq!(session.advisory_locks.owner("adopted"), Some(42));
+    session.sql_killer().reset();
+    futures::executor::block_on(
+        session
+            .start_advisory_lock("adopted".into(), Duration::ZERO)
+            .unwrap(),
+    )
+    .unwrap()
+    .accept()
+    .unwrap();
+    assert!(session.advisory_locks.release("adopted"));
+    assert_eq!(session.advisory_locks.owner("adopted"), Some(42));
+    assert!(session.advisory_locks.release("adopted"));
+    assert!(!service.is_used("adopted"));
+
+    let pending_close = receive("closed");
+    drop(session);
+    assert_eq!(pending_close.accept(), Err(AdvisoryLockError::Cancelled));
+    wait_for_release("closed");
 }
 
 #[test]
