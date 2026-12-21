@@ -705,12 +705,14 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
     check_argument_cases(cases, enabled);
 }
 
-/// A HashAgg over a child that is not a table reader (#refine:#155) reads
-/// its input as nullable and declares its outputs nullable inside TiForth:
-/// a UNION column can carry a NULL its plan declares NOT NULL, and the
-/// native HashAgg passes it through. That declaration stays inside the
-/// route: the client's column metadata (type, flags such as NOT NULL) and
-/// the rows are the switch-off ones, and the HashAgg takes the route.
+/// Inputs that are not stored table columns are declared nullable inside
+/// TiForth, and a result TiForth infers nullable binds even where the plan
+/// declares NOT NULL (#refine:#155): a UNION ALL column can carry a NULL
+/// its plan declares NOT NULL, and the native operators pass it through.
+/// That declaration stays inside the route: the client's column metadata
+/// (type, flags such as NOT NULL) and the rows are the switch-off ones, a
+/// native Sort or Window above reads the route's nullable result as it
+/// reads the native one, and the named operator takes the route.
 #[cfg(feature = "tiforth-product-hash-agg")]
 #[test]
 fn a_union_child_keeps_the_native_rows_and_column_metadata() {
@@ -720,13 +722,21 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
     ]});
     let mut fixture = Fixture::new();
     fixture.setup(&spec);
+    let union = "(select a from un union all select null) x";
     let cases = [
-        "select null as a union (select 'abc') order by a",
-        "select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null",
-        "select a, s from un union select null, 'z' order by a, s",
-        "select x.a, count(*) from (select a from un union all select null) x group by x.a order by x.a",
+        ("select null as a union (select 'abc') order by a".to_owned(), "HashAgg"),
+        ("select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null".to_owned(), "HashAgg"),
+        ("select a, s from un union select null, 'z' order by a, s".to_owned(), "HashAgg"),
+        (format!("select x.a, count(*) from {union} group by x.a order by x.a"), "HashAgg"),
+        // A Projection and a Selection directly over the UNION ALL.
+        (format!("select x.a + 1 from {union}"), "Projection"),
+        (format!("select x.a from {union} where x.a is null or x.a > 1"), "Selection"),
+        // The route's nullable result under a native Sort and Window that
+        // the plan declares NOT NULL.
+        (format!("select x.a + 1 as b from {union} order by b"), "Projection"),
+        (format!("select y.b, row_number() over (order by y.b) as r from (select x.a + 1 as b from {union}) y"), "Projection"),
     ];
-    for sql in cases {
+    for (sql, operator) in &cases {
         let mut seen = Vec::new();
         for enabled in [false, true] {
             fixture.session.set_tiforth_enabled(enabled);
@@ -735,18 +745,20 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
             let (result, routes) = crate::driver::capture_routes(|| {
                 collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks)
             });
+            ctx.statement_memory().finish_statement();
+            let table: Vec<_> = routes
+                .iter()
+                .map(|route| format!("{} {} {} {:?}", route.node, route.operator, route.engine, route.reason))
+                .collect();
             result.unwrap_or_else(|error| {
-                let table: Vec<_> = routes
-                    .iter()
-                    .map(|route| format!("{} {} {} {:?}", route.node, route.operator, route.engine, route.reason))
-                    .collect();
                 panic!("{sql} (switch {enabled}): {error:?}\nroutes:\n{}", table.join("\n"))
             });
-            ctx.statement_memory().finish_statement();
-            let aggs: Vec<_> = routes.iter().filter(|route| route.operator == "HashAgg").collect();
-            assert!(!aggs.is_empty(), "{sql}: no HashAgg in {routes:?}");
             let expected = if enabled { "tiforth" } else { "native" };
-            assert!(aggs.iter().all(|route| route.engine == expected), "{sql} (switch {enabled}): {routes:?}");
+            assert!(
+                routes.iter().any(|route| route.operator == *operator && route.engine == expected),
+                "{sql} (switch {enabled}): no {operator} {expected} in\n{}",
+                table.join("\n")
+            );
             seen.push((fields, rows));
         }
         assert_eq!(seen[1].0, seen[0].0, "{sql}: column metadata on vs off");

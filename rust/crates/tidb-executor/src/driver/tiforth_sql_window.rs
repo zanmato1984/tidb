@@ -202,9 +202,12 @@ impl WindowBinding {
             return decline_as("R46", "window.function_count");
         };
         let json = descriptor.base.name == "json_arrayagg";
+        // The window's input is not a table read: every field nullable
+        // (`input_fields_from`, #refine:#155).
         let fields = input_fields_from(
             schema,
             native_fields,
+            false,
             if json {
                 tiforth_window_values::bind_type
             } else {

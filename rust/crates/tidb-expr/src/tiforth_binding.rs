@@ -801,7 +801,7 @@ fn logical_type(expr: &Expression) -> Option<ResultType> {
     }
 }
 
-fn compatible_field(result: ResultType, declared: Option<SqlType>, field: &FieldType) -> bool {
+fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &FieldType) -> bool {
     let Some(native) = declared else {
         return false;
     };
@@ -822,7 +822,13 @@ fn compatible_field(result: ResultType, declared: Option<SqlType>, field: &Field
                 }
             )
         ))
-        && (!result.nullable || nullable(field))
+    // Nullability is not compared. TiForth declares an input column
+    // nullable unless it is a stored NOT NULL table column (#refine:#155),
+    // so it can infer a nullable result where the plan declares NOT NULL.
+    // The route binds that result as TiForth infers it; the client and the
+    // operators above still read the plan's declaration, as natively.
+    // Type, width and the other properties are compared through
+    // `declared`, which the callers derive from `field`.
 }
 
 /// Native unique IDs are nonnegative i64. A repeated slot uses the high

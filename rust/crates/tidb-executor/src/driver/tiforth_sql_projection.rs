@@ -67,12 +67,26 @@ pub(super) fn input_fields_for(
     reader: &dyn Executor,
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
 ) -> Option<Vec<LogicalField<'_>>> {
-    input_fields_from(reader.schema(), reader.ret_field_types(), resolve)
+    input_fields_from(
+        reader.schema(),
+        reader.ret_field_types(),
+        reader.reads_stored_columns(),
+        resolve,
+    )
 }
 
+/// The TiForth input fields of `schema`. A field is declared NOT NULL only
+/// when `stored` (its reader returns stored table columns as it reads
+/// them), the column is a table column that is not computed at read time
+/// (not a virtual generated column), and its type is NOT NULL. Every other
+/// field is declared nullable: a plan can declare NOT NULL on a column
+/// that carries NULL (Rust TiDB's UNION ALL over a NULL arm keeps NOT NULL
+/// where Go drops it), and the native operators pass such a NULL through
+/// (#refine:#155).
 fn input_fields_from<'a>(
     schema: &'a Schema,
     types: &[FieldType],
+    stored: bool,
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
 ) -> Option<Vec<LogicalField<'a>>> {
     let columns = &schema.columns;
@@ -92,7 +106,8 @@ fn input_fields_from<'a>(
                 id: tiforth_binding::input_field_id(col.unique_id, original, index)
                     .or_decline_as("R24", "input.field_id")?,
                 name: &col.orig_name,
-                nullable: nullable(ty),
+                nullable: nullable(ty)
+                    || !(stored && col.id > 0 && col.virtual_expr.is_none()),
                 sql_type: resolve(ty).or_decline_as("R24", "input.field_type")?,
             })
         })
@@ -104,9 +119,11 @@ fn unsupported_input_declarations_stop_before_logical_schema() {
     use tidb_datatype::FieldTypeFlags;
 
     let check = |ty: &FieldType| {
-        let column = Column::new(1, ty.clone());
+        let mut column = Column::new(1, ty.clone());
+        // A stored table column: its declared NOT NULL holds.
+        column.id = 1;
         let schema = Schema::new(vec![column]);
-        input_fields_from(&schema, std::slice::from_ref(ty), field_type).map(|fields| {
+        input_fields_from(&schema, std::slice::from_ref(ty), true, field_type).map(|fields| {
             LogicalSchema::new(&fields).unwrap();
             fields[0].nullable
         })

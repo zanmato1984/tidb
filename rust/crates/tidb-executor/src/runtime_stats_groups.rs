@@ -196,6 +196,10 @@ impl Executor for RegisterStatsOnClose {
         self.child.union_scan_reader()
     }
 
+    fn reads_stored_columns(&self) -> bool {
+        self.child.reads_stored_columns()
+    }
+
     fn agg_tree_input_empty(&self) -> bool {
         self.child.agg_tree_input_empty()
     }

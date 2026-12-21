@@ -1676,6 +1676,10 @@ impl Executor for IndexLookUpExecutor {
         Some(self)
     }
 
+    fn reads_stored_columns(&self) -> bool {
+        true
+    }
+
     /// Go `IndexLookUpExecutor.Open`: `memTracker` attached to the
     /// statement's, the key ranges built (charging it), then `open`'s reset
     /// and attach again; the workers start at the first `Next`.
