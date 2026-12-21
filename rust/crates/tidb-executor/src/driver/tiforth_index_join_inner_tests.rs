@@ -392,6 +392,42 @@ fn index_join_under_apply() {
     }
 }
 
+/// An inner chain that binds no fragment because its bottom operator's own
+/// binding refused (#refine:#153): that operator records its refusal under
+/// its own reason and cause, as it would outside an index join, and the
+/// inner nodes above it record `index_join.inner_unbound` (R14). Here the
+/// refusal is the Apply's correlated column in the inner Selection, the
+/// only inner operator.
+#[test]
+fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
+    let sql = "SELECT t.a, (SELECT /*+ NO_DECORRELATE(), INL_JOIN(s) */ SUM(s.v) FROM t t2 JOIN s ON t2.b = s.k WHERE s.v + s.w > t.a * 10) AS x FROM t ORDER BY t.a";
+    let fixture = Fixture::new();
+    let routes = super::tiforth_route_edge::RouteSet::of(&[
+        super::tiforth_route_edge::Route::Projection,
+        super::tiforth_route_edge::Route::Selection,
+    ]);
+    let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
+    let (_, physical) = fixture.physical(sql, &ctx);
+    let inner = index_join_inner(&physical).unwrap_or_else(|| panic!("no index join in {physical:#?}"));
+    let selection = plan_id(inner, "Selection").unwrap_or_else(|| panic!("no Selection in {inner:#?}"));
+    // Checks note their causes only while a receipt records.
+    let (decided, _) = super::tiforth_routes::capture::rows(|| {
+        tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, &ctx).unwrap()
+    });
+    let Err(unbound) = decided else {
+        panic!("the correlated Selection bound a fragment");
+    };
+    assert_eq!(unbound.cause, "index_join.inner_unbound");
+    assert_eq!(
+        unbound.refused,
+        Some((selection, "R28", std::borrow::Cow::Borrowed("selection.expression_variant")))
+    );
+    let off = fixture.run(sql, OFF);
+    let on = fixture.run(sql, ON);
+    assert_eq!(on.rows, off.rows);
+    assert_eq!(on.routed_tasks(None), 0);
+}
+
 /// A composed Projection over Selection needs both routes: with Selection
 /// alone the Selection directly over the reader is the fragment.
 #[test]
@@ -770,6 +806,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     ]);
     let shape = tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, &ctx)
         .unwrap()
+        .ok()
         .expect("the Selection over the keep-order reader binds");
     let reader_plan = &inner.children()[0];
     let rows: Vec<Vec<Datum>> = (0..8i64)
