@@ -368,3 +368,45 @@ fn a_cross_join_still_cancels_rather_than_spilling() {
     assert!(matches!(error, ExecError::MemoryExceedForQuery { .. }));
     assert!(!join.build_side_spilled());
 }
+
+/// #tiforth-general:#51: after a parallel probe, every Close returns the
+/// build side's memory and disk charge, as Go's `HashJoinV1Exec.Close` does
+/// once its join workers end; the next Open is not what releases it. Each
+/// round stops reading partway, with probe runs still in flight.
+#[test]
+fn close_returns_the_build_charge_after_a_parallel_probe() {
+    for (label, memory, spills) in [
+        ("resident", StatementMemory::new(1 << 30, OomAction::Cancel, 1), false),
+        ("spilled", tight_quota(), true),
+    ] {
+        let mut join = join_with_memory(
+            JoinKind::Inner,
+            vec![eq_on(0, 0, 2)],
+            fixture(BUILD_ROWS, BUILD_KEYS),
+            fixture(BUILD_ROWS, BUILD_KEYS),
+            2,
+            memory,
+        );
+        for round in 0..3 {
+            join.open().unwrap();
+            let mut req = join.new_chunk();
+            for _ in 0..2 {
+                join.next(&mut req).unwrap();
+                assert!(req.num_rows() > 0, "{label} round {round}: the probe ended early");
+            }
+            assert!(
+                join.parallel_probe_windows() > 0,
+                "{label} round {round}: the probe did not run on the workers"
+            );
+            let (mem, disk) = join.build_charge().expect("the build side was read");
+            assert!(mem > 0, "{label} round {round}: nothing charged for the build side");
+            assert_eq!(disk > 0, spills, "{label} round {round}: build disk charge {disk}");
+            join.close().unwrap();
+            assert_eq!(
+                join.build_charge(),
+                Some((0, 0)),
+                "{label} round {round}: Close kept the build side's charge"
+            );
+        }
+    }
+}
