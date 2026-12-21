@@ -855,16 +855,21 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
     let binding = bind(&calls, &output).expect("nullable scalar FIRST_ROW");
     assert!(binding.bound.output_types().unwrap()[0].nullable);
 
-    // With an incompatible output declaration the same plan must stay
-    // native. EmitDefault itself makes FIRST_ROW nullable.
+    // A NOT NULL output declaration no longer keeps the plan native: only
+    // nullability is relaxed, and the route keeps the NULL that EmitDefault
+    // gives FIRST_ROW (#refine:#155).
     output.columns[0]
         .ret_type
         .as_mut()
         .unwrap()
         .add_flags(FieldTypeFlags::NOT_NULL);
+    let binding = bind(&calls, &output).expect("the declared NOT NULL is relaxed");
+    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    // Any other incompatibility still keeps it native.
+    output.columns[0].ret_type.as_mut().unwrap().set_code(FieldTypeCode::Double);
     assert!(
         bind(&calls, &output).is_none(),
-        "EmitDefault must preserve the native fallback"
+        "a different output type must preserve the native fallback"
     );
 }
 

@@ -3038,7 +3038,7 @@ impl SqlPush {
             ));
         };
         let source = lock(&self.sources[0]);
-        let fields = input_fields(source.reader.as_ref())
+        let fields = bound_input_fields(source.reader.as_ref(), &binding.input_nullable)
             .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&binding.input_layouts))

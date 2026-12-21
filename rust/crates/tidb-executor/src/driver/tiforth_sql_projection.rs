@@ -63,6 +63,25 @@ fn input_fields(reader: &dyn Executor) -> Option<Vec<LogicalField<'_>>> {
     input_fields_for(reader, field_type)
 }
 
+/// The input fields a bound run reads `reader` as: its fields with the
+/// nullability declared when it was bound. The child a run reads can be
+/// another executor than the one bound (an index join task's fresh reader
+/// for its planned schema), and a wrapper need not report the stored
+/// columns its reader does (#refine:#155).
+fn bound_input_fields<'a>(
+    reader: &'a dyn Executor,
+    nullable: &[bool],
+) -> Option<Vec<LogicalField<'a>>> {
+    let mut fields = input_fields(reader)?;
+    if fields.len() != nullable.len() {
+        return None;
+    }
+    for (field, nullable) in fields.iter_mut().zip(nullable) {
+        field.nullable = *nullable;
+    }
+    Some(fields)
+}
+
 pub(super) fn input_fields_for(
     reader: &dyn Executor,
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
@@ -197,6 +216,9 @@ pub(super) struct Binding {
     // cells. Every computed output goes through the native datum writer.
     computed_outputs: Vec<bool>,
     input_layouts: Vec<PhysicalLayout>,
+    // The bound input nullability (`input_fields_from`). A run reads its
+    // child with it, not with what the runtime child's wrapper reports.
+    input_nullable: Vec<bool>,
     statement_policy: (Arc<StatementContext>, crate::StmtContext),
     signatures: Vec<ScalarFuncSig>,
     output_effect_order: OutputEffectOrder,
@@ -438,6 +460,7 @@ fn bind_projection_traced(
         OutputEffectOrder::RowMajor
     };
     let input_layouts = page_layouts(input);
+    let input_nullable = input.fields().iter().map(|field| field.nullable).collect::<Vec<_>>();
     let input = input
         .with_layouts(&input_layouts)
         .map_err(|e| diagnostic(&ctx.statement_memory(), format!("{e:?}")))?;
@@ -488,6 +511,7 @@ fn bind_projection_traced(
             .map(|expr| !matches!(expr, Expression::Column(_)))
             .collect(),
         input_layouts,
+        input_nullable,
         statement_policy: (statement_context(ctx)?, ctx.clone()),
         signatures: trace_signatures(expressions),
         output_effect_order,
@@ -572,6 +596,7 @@ pub(super) fn bind_selection(
     let input = LogicalSchema::new(&fields)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     let input_layouts = page_layouts(input);
+    let input_nullable = input.fields().iter().map(|field| field.nullable).collect::<Vec<_>>();
     let input = input
         .with_layouts(&input_layouts)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
@@ -598,6 +623,7 @@ pub(super) fn bind_selection(
         output_schema: page_schema(input),
         computed_outputs: Vec::new(),
         input_layouts,
+        input_nullable,
         statement_policy: (statement, ctx.clone()),
         signatures: trace_signatures(filters),
         output_effect_order: OutputEffectOrder::RowMajor,
@@ -1168,7 +1194,7 @@ impl Binding {
         if !selection_reports && !projection_reports {
             return None;
         }
-        let fields = input_fields(reader)?;
+        let fields = bound_input_fields(reader, &self.input_nullable)?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&self.input_layouts))
             .ok()?;
@@ -1187,6 +1213,7 @@ impl Binding {
             output_schema: page_schema(input),
             computed_outputs: Vec::new(),
             input_layouts: self.input_layouts.clone(),
+            input_nullable: self.input_nullable.clone(),
             statement_policy: self.statement_policy.clone(),
             signatures: self.signatures.drain(..selected.signature_count).collect(),
             output_effect_order: OutputEffectOrder::RowMajor,
@@ -1287,7 +1314,7 @@ impl Binding {
         let BoundOperator::Projection { outputs, .. } = &self.operator else {
             return Ok(false);
         };
-        let Some(fields) = input_fields(child) else {
+        let Some(fields) = bound_input_fields(child, &self.input_nullable) else {
             return Ok(false);
         };
         let input = LogicalSchema::new(&fields)
@@ -3771,7 +3798,7 @@ impl SqlFragment {
         .map_err(|e| diagnostic(&self.statement, e))?;
         let reader = self.reader.clone();
         let mut child = lock_read(&reader);
-        let fields = input_fields(child.child())
+        let fields = bound_input_fields(child.child(), &self.binding.input_nullable)
             .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&self.binding.input_layouts))

@@ -728,9 +728,11 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
         ("select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null".to_owned(), "HashAgg"),
         ("select a, s from un union select null, 'z' order by a, s".to_owned(), "HashAgg"),
         (format!("select x.a, count(*) from {union} group by x.a order by x.a"), "HashAgg"),
-        // A Projection and a Selection directly over the UNION ALL.
+        // A Projection directly over the UNION ALL. The planner pushes a
+        // filter into every UNION ALL arm, so a Selection reads the UNION
+        // ALL's column through a LIMIT that keeps the filter above it.
         (format!("select x.a + 1 from {union}"), "Projection"),
-        (format!("select x.a from {union} where x.a is null or x.a > 1"), "Selection"),
+        (format!("select y.a from (select x.a from {union} limit 100) y where y.a is null or y.a > 1"), "Selection"),
         // The route's nullable result under a native Sort and Window that
         // the plan declares NOT NULL.
         (format!("select x.a + 1 as b from {union} order by b"), "Projection"),
