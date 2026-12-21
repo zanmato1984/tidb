@@ -476,11 +476,11 @@ fn bind_with_input_nullability(
     settings: AggregateSettings,
     tasks: NonZeroUsize,
     relax: bool,
-    declared: Declared,
+    trust: Declared,
 ) -> Option<Result<(TypedAggregate, bool), DriverError>> {
     let groups = group_items.iter().map(slot).collect::<Option<Vec<_>>>().or_decline("aggregate.group_not_column")?;
     let mut fields = columns::input_fields_for(child, field_type)?;
-    if declared == Declared::Untrusted {
+    if trust == Declared::Untrusted {
         for field in &mut fields {
             field.nullable = true;
         }
@@ -756,7 +756,7 @@ fn bind_with_input_nullability(
         if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
             return decline("aggregate.output_type");
         }
-        let nullable = nullable(ty) || declared == Declared::Untrusted;
+        let nullable = nullable(ty) || trust == Declared::Untrusted;
         if result.nullable && !nullable {
             if relaxed.is_empty() {
                 return decline("aggregate.output_nullability");
