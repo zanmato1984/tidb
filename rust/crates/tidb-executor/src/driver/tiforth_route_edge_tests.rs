@@ -430,6 +430,44 @@ fn route_causes() {
     }
 }
 
+/// The HashAgg route reads any child: the child is built on the HashAgg's
+/// own edge, which grants the edge routes (R11), and the typed binding
+/// reads its chunks (#refine:#155).
+#[test]
+fn hash_agg_reads_any_child() {
+    let v1 = Tune::default();
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        // An expression key computed by a Projection child.
+        ("SELECT a * a AS p, COUNT(v) FROM t GROUP BY a * a", &[("HashAgg_", "tiforth")]),
+        // A UNION ALL child.
+        (
+            "SELECT x.a, COUNT(x.v) FROM (SELECT a, v FROM t UNION ALL SELECT a, v FROM u) x GROUP BY x.a",
+            &[("HashAgg_", "tiforth")],
+        ),
+        // An index lookup child.
+        ("SELECT /*+ USE_INDEX(ix, ik) */ k, COUNT(v) FROM ix WHERE k > 3 GROUP BY k", &[("HashAgg_", "tiforth")]),
+        // A clustered (common handle free) primary key reader.
+        ("SELECT k, COUNT(v) FROM pk GROUP BY k", &[("HashAgg_", "tiforth")]),
+    ];
+    let fixture = Fixture::new();
+    for (sql, expected) in cases {
+        let table = fixture.table(sql, ALL_ON, v1);
+        for (plan, route) in *expected {
+            let found = table.iter().any(|line| {
+                line.trim_start().trim_start_matches("+ ").starts_with(plan)
+                    && line.contains(&format!(" route={route}"))
+            });
+            assert!(found, "{sql}: no {plan} with route={route} in\n{}", table.join("\n"));
+        }
+        assert!(!table.iter().any(|line| line.contains(":unrecorded")), "{sql}:\n{}", table.join("\n"));
+        assert!(
+            !table.iter().any(|line| line.contains(":R32:") || line.contains(":R33:")),
+            "{sql}: a HashAgg source gate remains:\n{}",
+            table.join("\n")
+        );
+    }
+}
+
 const EXPECTED: &str = "\
 == scalar_projection_selection
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
