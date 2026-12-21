@@ -1934,7 +1934,10 @@ fn partition_window_route_at_one_task() {
     //   +416 for the per-block retained overhead TiForth declares (32 B over
     //   the class of most blocks) on the blocks live at the peak.
     // With the host switch on the outer Projection also uses TiForth.
-    assert_eq!(route.peak, 177740);
+    // 177172 since TiForth #589 changed four window files: 568 B below
+    // 177740, which returns when only those files are reverted on this host
+    // (#refine:#114, msg c8b80d43).
+    assert_eq!(route.peak, 177172);
 }
 
 // The Shuffle and its window workers stay native across frame and spill
