@@ -740,7 +740,13 @@ fn statement_kind_lock_and_prepared_execution_do_not_narrow_routes() {
             table.join("\n")
         );
     }
-    let ctx = fixture.ctx(v1).with_prepared_params(vec![].into());
+    // The switch is set here, not read from TIDB_TIFORTH_ENABLED, so the
+    // assertion holds with either setting of the process.
+    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 44);
+    session.set_tiforth_enabled(true);
+    let ctx = crate::StmtContext::for_query_with_memory(session.statement())
+        .with_prepared_params(vec![].into());
+    assert!(ctx.is_prepared_execution());
     assert_eq!(format!("{:?}", query_build_state(&ctx).route_policy.routes()), "CPSUJWA");
 }
 
