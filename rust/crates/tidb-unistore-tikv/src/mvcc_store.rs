@@ -488,11 +488,7 @@ impl MvccStore {
             "1pc commitTS less than startTS"
         );
         self.update_latest_ts(min_commit_ts);
-        for (mutation, item) in mutations.iter().zip(items) {
-            if mutation.op == KvrpcOp::CheckNotExists as i32 {
-                continue;
-            }
-            let lock = build_prewrite_lock(mutation, item.as_ref(), req)?;
+        for (mutation, lock) in prewrite_locks(mutations, items, req)? {
             // Go `writeBatch.Commit` (`write.go:256`), applied per key.
             let meta = DbUserMeta::new(req.start_version, min_commit_ts);
             if lock.hdr.op == KvrpcOp::PessimisticLock as i32 as u8 {
@@ -598,11 +594,7 @@ impl MvccStore {
                 return Ok(outcome);
             }
         }
-        for (mutation, item) in mutations.iter().zip(items) {
-            if mutation.op == KvrpcOp::CheckNotExists as i32 {
-                continue;
-            }
-            let lock = build_prewrite_lock(mutation, item.as_ref(), &req)?;
+        for (mutation, lock) in prewrite_locks(mutations, items, &req)? {
             // Go `writeBatch.Prewrite` (`write.go:252`).
             self.lock_store_put(&mutation.key, &lock.marshal_binary());
         }
@@ -2629,9 +2621,56 @@ struct RollbackAction {
     delete_lock: bool,
 }
 
-/// Go `buildPrewriteLock` (`mvcc.go`). Named narrowing: `rowcodec.IsRowKey`
-/// plus `encodeFromOldRow` — the old-row-format re-encode of a row key's
-/// value, which needs the row codec.
+/// Go's write batch becomes visible after every lock value and its
+/// assertions have been built successfully, in the same sorted-key order.
+fn prewrite_locks<'a>(
+    mutations: &'a [KvrpcMutation],
+    items: &[Option<(Vec<u8>, DbUserMeta)>],
+    request: &PrewriteReq,
+) -> Result<Vec<(&'a KvrpcMutation, Lock)>, KvError> {
+    mutations.iter().zip(items)
+        .filter(|(m, _)| m.op != KvrpcOp::CheckNotExists as i32)
+        .map(|(mutation, item)| {
+            let lock = build_prewrite_lock(mutation, item.as_ref(), request)?;
+            Ok((mutation, lock))
+        })
+        .collect()
+}
+
+/// Go `encodeFromOldRow` in the normal MVCC row-key put. The old flags
+/// carry each value's datum kind. No SQL catalog or field type participates.
+fn encode_lock_value(mutation: &KvrpcMutation, op: u8) -> Result<Vec<u8>, KvError> {
+    let key = tidb_rowcodec::remove_keyspace_prefix(
+        &mutation.key,
+        tidb_config_kerneltype::is_classic(),
+        tidb_intest::IN_TEST,
+        tidb_txnkv::standalone_tidb(),
+    );
+    if op != KvrpcOp::Put as u8 || !tidb_rowcodec::is_row_key(key) {
+        return Ok(mutation.value.clone());
+    }
+    if mutation.value.is_empty() {
+        return Err(KvError::Message("empty encoded table row".to_owned()));
+    }
+    if tidb_rowcodec::is_new_format(&mutation.value) {
+        return Ok(mutation.value.clone());
+    }
+    let (mut ids, mut values) = (Vec::new(), Vec::new());
+    let mut input = mutation.value.as_slice();
+    while input.len() > 1 {
+        let (rest, id) = tidb_codec::decode_one(input).map_err(|e| KvError::Message(e.to_string()))?;
+        let (rest, value) = tidb_codec::decode_one(rest).map_err(|e| KvError::Message(e.to_string()))?;
+        ids.push(id.get_int64());
+        values.push(value);
+        input = rest;
+    }
+    let mut encoded = Vec::new();
+    tidb_rowcodec::encode_row(Some(&tidb_datatype::SessionTimeZone::utc()), &ids, &values, &mut encoded)
+        .map_err(|e| KvError::Message(e.to_string()))?;
+    Ok(encoded)
+}
+
+/// Go `buildPrewriteLock` (`mvcc.go`).
 ///
 /// Assertions check BEFORE the `Op_Insert` tail, against the latest
 /// committed version. Go's unistore always reads the Write CF, so unlike
@@ -2697,7 +2736,7 @@ fn build_prewrite_lock(
             has_old_ver: false,
         },
         primary: req.primary_lock.clone(),
-        value: mutation.value.clone(),
+        value: encode_lock_value(mutation, op)?,
         secondaries: req.secondaries.clone(),
     })
 }
