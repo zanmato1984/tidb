@@ -796,6 +796,9 @@ pub(super) fn build_projection_child(
     Ok(match (result, child) {
         (BuiltSelection::Child(selected), PhysicalPlan::Limit(limit)) => {
             // Keep the existing Selection and reader beneath the native LIMIT.
+            // It is built here, not through `build_with_state`, so record the
+            // missing Limit route as that path would (#refine:#153).
+            state.decisions.native(child, "R44", "limit.no_route");
             let native = build_limit(child, limit, selected, ctx);
             BuiltSelection::Child(state.meter(child, native, ctx.statement_memory()))
         }
