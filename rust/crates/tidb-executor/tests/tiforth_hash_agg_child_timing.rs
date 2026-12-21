@@ -34,7 +34,10 @@
 //! Tables of [`ROWS`] rows (`TIFORTH_HA_TIMING_ROWS`), `p` in 513 values
 //! (-256..=256), `v` NULL in every 7th row:
 //! - `reader`: HashAgg directly over the table reader (the removed R33 path
-//!   now takes the common chunk-to-page source);
+//!   now takes the common chunk-to-page source); the partial aggregation
+//!   runs in the coprocessor, so the reader yields one row per group;
+//! - `reader_full`: `reader` with `count` blacklisted for pushdown, so the
+//!   reader hands all [`ROWS`] rows to the TiDB HashAgg;
 //! - `projection_key`: `GROUP BY p * p`, a Projection child;
 //! - `union`: HashAgg over UNION ALL of two tables;
 //! - `index_lookup`: HashAgg over an IndexLookUp (`p > 0`, half the rows);
@@ -118,32 +121,46 @@ struct Shape {
     sql: &'static str,
     /// The operator the routed arm must take on TiForth.
     routed: &'static str,
+    /// False: `count` is blacklisted for every store (Go
+    /// `mysql.expr_pushdown_blacklist`), so no partial aggregation runs in the
+    /// coprocessor and the readers hand every row to the TiDB HashAgg.
+    cop_agg: bool,
 }
 
 const SHAPES: &[Shape] = &[
-    Shape { name: "reader", sql: "SELECT p, COUNT(*), COUNT(v) FROM f GROUP BY p", routed: "HashAgg" },
-    Shape { name: "projection_key", sql: "SELECT p * p AS s, COUNT(v) FROM f GROUP BY p * p", routed: "HashAgg" },
+    Shape { name: "reader", sql: "SELECT p, COUNT(*), COUNT(v) FROM f GROUP BY p", routed: "HashAgg", cop_agg: true },
+    Shape {
+        name: "reader_full",
+        sql: "SELECT p, COUNT(*), COUNT(v) FROM f GROUP BY p",
+        routed: "HashAgg",
+        cop_agg: false,
+    },
+    Shape { name: "projection_key", sql: "SELECT p * p AS s, COUNT(v) FROM f GROUP BY p * p", routed: "HashAgg", cop_agg: true },
     Shape {
         name: "union",
         sql: "SELECT x.p, COUNT(*), COUNT(x.v) FROM (SELECT p, v FROM f UNION ALL SELECT p, v FROM g) x GROUP BY x.p",
         routed: "HashAgg",
+        cop_agg: true,
     },
     Shape {
         name: "index_lookup",
         sql: "SELECT /*+ USE_INDEX(f, ip), HASH_AGG() */ p, COUNT(v) FROM f WHERE p > 0 GROUP BY p",
         routed: "HashAgg",
+        cop_agg: true,
     },
-    Shape { name: "common_handle", sql: "SELECT p, COUNT(*), COUNT(v) FROM ch GROUP BY p", routed: "HashAgg" },
-    Shape { name: "partition", sql: "SELECT p, COUNT(*), COUNT(v) FROM pt GROUP BY p", routed: "HashAgg" },
+    Shape { name: "common_handle", sql: "SELECT p, COUNT(*), COUNT(v) FROM ch GROUP BY p", routed: "HashAgg", cop_agg: true },
+    Shape { name: "partition", sql: "SELECT p, COUNT(*), COUNT(v) FROM pt GROUP BY p", routed: "HashAgg", cop_agg: true },
     Shape {
         name: "union_projection",
         sql: "SELECT x.p + 1, x.v FROM (SELECT p, v FROM f UNION ALL SELECT p, v FROM g) x",
         routed: "Projection",
+        cop_agg: true,
     },
     Shape {
         name: "union_selection",
         sql: "SELECT y.q FROM (SELECT x.p + 1 AS q, x.v, x.p FROM (SELECT p, v FROM f UNION ALL SELECT p, v FROM g) x LIMIT 1000000000) y WHERE y.v IS NULL OR y.p > 0",
         routed: "Selection",
+        cop_agg: true,
     },
 ];
 
@@ -210,6 +227,15 @@ struct Outcome {
 }
 
 impl Fixture {
+    fn shape_ctx(&self, shape: &Shape) -> StmtContext {
+        let ctx = self.ctx();
+        if shape.cop_agg {
+            return ctx;
+        }
+        let blacklist = std::iter::once(("count".to_owned(), u32::MAX)).collect();
+        ctx.with_pushdown_blacklists((std::sync::Arc::new(blacklist), std::sync::Arc::default()))
+    }
+
     fn ctx(&self) -> StmtContext {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
@@ -247,7 +273,7 @@ impl Fixture {
 
     fn run_once(&self, shape: &Shape, routed: bool) -> Outcome {
         self.session.set_tiforth_enabled(routed);
-        let ctx = self.ctx();
+        let ctx = self.shape_ctx(shape);
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
             panic!("not a query: {}", shape.sql)
         };
