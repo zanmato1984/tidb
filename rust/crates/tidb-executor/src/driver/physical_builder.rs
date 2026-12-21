@@ -923,6 +923,10 @@ impl Executor for SqlKillerCheckExec {
         self.child.union_scan_reader()
     }
 
+    fn reads_stored_columns(&self) -> bool {
+        self.child.reads_stored_columns()
+    }
+
     fn agg_tree_input_empty(&self) -> bool {
         self.child.agg_tree_input_empty()
     }
@@ -3445,6 +3449,10 @@ impl Executor for MeteredIndexJoinInner {
 
     fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
         self.inner.union_scan_reader()
+    }
+
+    fn reads_stored_columns(&self) -> bool {
+        self.inner.reads_stored_columns()
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), crate::ExecError> {

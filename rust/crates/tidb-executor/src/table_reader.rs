@@ -989,6 +989,10 @@ impl Executor for TableReaderExecutor {
         Some(self)
     }
 
+    fn reads_stored_columns(&self) -> bool {
+        true
+    }
+
     /// Go `TableReaderExecutor.Open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)

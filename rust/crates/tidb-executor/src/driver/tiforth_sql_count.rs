@@ -405,12 +405,7 @@ fn build_count(
             #[cfg(feature = "tiforth-product-hash-agg")]
             let typed_binding = if mode == Mode::Run {
                 tiforth_routes::forget();
-                let declared = if matches!(input_plan, PhysicalPlan::TableReader(_)) {
-                    typed::Declared::Trusted
-                } else {
-                    typed::Declared::Untrusted
-                };
-                typed::bind(agg_plan, agg, child.as_ref(), None, settings, plan.tasks, declared)?.map(
+                typed::bind(agg_plan, agg, child.as_ref(), None, settings, plan.tasks)?.map(
                     |bound| CountBinding {
                         product: ProductBinding::Typed(bound),
                         output_order: None,
@@ -612,7 +607,6 @@ fn build_group_concat(
         Some(&proof),
         settings,
         plan.tasks,
-        typed::Declared::Trusted,
     )? {
         if matches!(reader_plan, PhysicalPlan::Projection(_)) {
             sql_proof_trace!(

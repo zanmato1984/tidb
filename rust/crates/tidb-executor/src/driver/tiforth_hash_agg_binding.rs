@@ -344,12 +344,6 @@ fn resolve_column(
     Some(HashAggColumn::Aggregate(index))
 }
 
-/// `declared`: how far the child's declared NOT NULL can be trusted. A
-/// table reader's columns carry the table's declaration. Any other child
-/// (#refine:#155) can carry a NULL its plan schema declares NOT NULL, for
-/// instance a UNION column whose arms disagree; the native HashAgg passes
-/// that NULL through, so the route reads every input and declares every
-/// output nullable.
 pub(super) fn bind(
     plan: &PhysicalPlan,
     agg: &PhysicalHashAgg,
@@ -357,7 +351,6 @@ pub(super) fn bind(
     group_concat: Option<&GroupConcatProof>,
     settings: AggregateSettings,
     tasks: NonZeroUsize,
-    declared: Declared,
 ) -> Result<Option<TypedAggregate>, DriverError> {
     let Some(descriptors) = resolved_descriptors(&agg.agg_funcs, child.schema())? else {
         return Ok(decline("aggregate.descriptors"));
@@ -376,15 +369,7 @@ pub(super) fn bind(
         false,
         settings,
         tasks,
-        declared,
     )
-}
-
-/// Whether a child's declared NOT NULL holds for the rows it returns.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Declared {
-    Trusted,
-    Untrusted,
 }
 
 pub(super) fn bind_stream(
@@ -418,7 +403,6 @@ pub(super) fn bind_stream(
         true,
         settings,
         tasks,
-        Declared::Trusted,
     )
 }
 
@@ -433,7 +417,6 @@ fn bind_resolved(
     // The input tasks of a HashAgg or ScalarAgg; GlobalGroupConcat and
     // OrderedAgg run one.
     tasks: NonZeroUsize,
-    declared: Declared,
 ) -> Result<Option<TypedAggregate>, DriverError> {
     let bind = |relax| {
         bind_with_input_nullability(
@@ -446,20 +429,33 @@ fn bind_resolved(
             settings,
             tasks,
             relax,
-            declared,
         )
     };
-    let Some((binding, check_declared)) = bind(true).transpose()? else {
+    let Some((mut binding, check_declared)) = bind(true).transpose()? else {
         return Ok(None);
     };
     if check_declared {
-        // FIRST_ROW with EmitDefault, for instance, can return NULL even
-        // with a NOT NULL argument. Keep the native fallback if the same
-        // plan bound against the declared inputs still disagrees.
-        if bind(false).transpose()?.is_none() {
+        // A result nullable only because a stored NOT NULL column was
+        // relaxed keeps the declared NOT NULL, which the host checks at
+        // receipt. One nullable under the declared inputs too (FIRST_ROW
+        // with EmitDefault, an input that is not a stored table column) is
+        // declared nullable, as TiForth infers it (#refine:#155).
+        let Some((strict, _)) = bind(false).transpose()? else {
             tiforth_routes::note("aggregate.declared_nullability");
             return Ok(None);
-        }
+        };
+        binding.declared_output = Arc::new(arrow_schema::Schema::new_with_metadata(
+            binding
+                .declared_output
+                .fields()
+                .iter()
+                .zip(strict.declared_output.fields().iter())
+                .map(|(field, strict)| {
+                    Arc::new(field.as_ref().clone().with_nullable(field.is_nullable() || strict.is_nullable()))
+                })
+                .collect::<Vec<_>>(),
+            binding.declared_output.metadata().clone(),
+        ));
     }
     Ok(Some(binding))
 }
@@ -476,15 +472,9 @@ fn bind_with_input_nullability(
     settings: AggregateSettings,
     tasks: NonZeroUsize,
     relax: bool,
-    trust: Declared,
 ) -> Option<Result<(TypedAggregate, bool), DriverError>> {
     let groups = group_items.iter().map(slot).collect::<Option<Vec<_>>>().or_decline("aggregate.group_not_column")?;
     let mut fields = columns::input_fields_for(child, field_type)?;
-    if trust == Declared::Untrusted {
-        for field in &mut fields {
-            field.nullable = true;
-        }
-    }
     if stream || groups.is_empty() {
         let mut unsigned_counts = Vec::new();
         for descriptor in descriptors.iter().filter(|call| {
@@ -756,10 +746,14 @@ fn bind_with_input_nullability(
         if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
             return decline("aggregate.output_type");
         }
-        let nullable = nullable(ty) || trust == Declared::Untrusted;
+        let nullable = nullable(ty);
         if result.nullable && !nullable {
             if relaxed.is_empty() {
-                return decline("aggregate.output_nullability");
+                // Nullable under the declared inputs: a plan can declare
+                // NOT NULL on a result that carries NULL natively
+                // (#refine:#155). Declare it as TiForth infers it.
+                declared.push(true);
+                continue;
             }
             check_declared = true;
         }
@@ -835,7 +829,6 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
             false,
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
             NonZeroUsize::MIN,
-            Declared::Trusted,
         )
         .unwrap()
     };
@@ -862,16 +855,21 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
     let binding = bind(&calls, &output).expect("nullable scalar FIRST_ROW");
     assert!(binding.bound.output_types().unwrap()[0].nullable);
 
-    // With an incompatible output declaration the same plan must stay
-    // native. EmitDefault itself makes FIRST_ROW nullable.
+    // A NOT NULL output declaration no longer keeps the plan native: only
+    // nullability is relaxed, and the route keeps the NULL that EmitDefault
+    // gives FIRST_ROW (#refine:#155).
     output.columns[0]
         .ret_type
         .as_mut()
         .unwrap()
         .add_flags(FieldTypeFlags::NOT_NULL);
+    let binding = bind(&calls, &output).expect("the declared NOT NULL is relaxed");
+    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    // Any other incompatibility still keeps it native.
+    output.columns[0].ret_type.as_mut().unwrap().set_code(FieldTypeCode::Double);
     assert!(
         bind(&calls, &output).is_none(),
-        "EmitDefault must preserve the native fallback"
+        "a different output type must preserve the native fallback"
     );
 }
 

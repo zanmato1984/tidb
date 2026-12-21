@@ -719,9 +719,50 @@ fn list_parameter_refusal(text: &str, now: &PlannedCall) {
 /// its options from these facts, while the shared catalog decides whether
 /// the call can execute.
 pub(crate) fn plan_call(call: &crate::scalar_function::ScalarFunction) -> PlannedCall {
+    plan_call_with(call, None)
+}
+
+/// [`plan_call`] over operands bound nullable where the plan declares them
+/// NOT NULL. Only a stored table column keeps its declared NOT NULL as a
+/// TiForth input, so a call over another input (a UNION ALL column, which
+/// Rust TiDB keeps NOT NULL over a NULL arm) is planned again with those
+/// operands, and its result, nullable (#refine:#155). Every other fact of
+/// the call is the plan's.
+fn plan_call_relaxed(
+    call: &crate::scalar_function::ScalarFunction,
+    operands: &[ResultType],
+) -> PlannedCall {
+    plan_call_with(call, Some(operands))
+}
+
+fn plan_call_with(
+    call: &crate::scalar_function::ScalarFunction,
+    operands: Option<&[ResultType]>,
+) -> PlannedCall {
     use PlanRule::{Declaration, Diagnostic, Operand};
-    let native = call.ret_type.as_ref().ok_or(Declaration)?;
     let args = &call.args;
+    if operands.is_some_and(|operands| operands.len() != args.len()) {
+        return Err(PlanRule::Arity.into());
+    }
+    // A relaxed operand and the call's result drop the plan's NOT NULL.
+    let relaxed = |index: Option<usize>, ty: &FieldType| {
+        let mut ty = ty.clone();
+        let relax = match (operands, index) {
+            (Some(operands), Some(index)) => operands[index].nullable,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if relax {
+            ty.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        }
+        ty
+    };
+    let native = &relaxed(None, call.ret_type.as_ref().ok_or(Declaration)?);
+    let static_types = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| Some(relaxed(Some(index), arg.static_type()?)))
+        .collect::<Vec<_>>();
     use ScalarFuncSig as Sig;
     let code = call.pb_code();
     // A call with no signature is refused before its operands are typed.
@@ -734,10 +775,15 @@ pub(crate) fn plan_call(call: &crate::scalar_function::ScalarFunction) -> Planne
     let binding = BINDING.read().unwrap();
     let arguments = args
         .iter()
-        .map(|arg| {
-            let declared = wire(arg.static_type()?);
+        .zip(&static_types)
+        .enumerate()
+        .map(|(index, (arg, static_type))| {
+            let declared = wire(static_type.as_ref()?);
             Some(WireOperand {
-                bound: logical_type(arg)?,
+                bound: match operands {
+                    Some(operands) => operands[index],
+                    None => logical_type(arg)?,
+                },
                 layout: match arg {
                     Expression::ScalarFunction(function) => match &function.tiforth_call {
                         Some(Ok(planned)) => planned.result_layout(),
@@ -1107,7 +1153,7 @@ fn logical_type(expr: &Expression) -> Option<ResultType> {
     }
 }
 
-fn compatible_field(result: ResultType, declared: Option<SqlType>, field: &FieldType) -> bool {
+fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &FieldType) -> bool {
     let Some(native) = declared else {
         return false;
     };
@@ -1128,7 +1174,13 @@ fn compatible_field(result: ResultType, declared: Option<SqlType>, field: &Field
                 }
             )
         ))
-        && (!result.nullable || nullable(field))
+    // Nullability is not compared. TiForth declares an input column
+    // nullable unless it is a stored NOT NULL table column (#refine:#155),
+    // so it can infer a nullable result where the plan declares NOT NULL.
+    // The route binds that result as TiForth infers it; the client and the
+    // operators above still read the plan's declaration, as natively.
+    // Type, width and the other properties are compared through
+    // `declared`, which the callers derive from `field`.
 }
 
 /// Native unique IDs are nonnegative i64. A repeated slot uses the high
@@ -1163,7 +1215,10 @@ fn slot(column: &Column, schema: LogicalSchema<'_>) -> Result<usize, Refusal> {
     {
         return Err(refuse(SlotRule::Identity));
     }
-    if field.sql_type != ty.sql_type || field.nullable != ty.nullable {
+    // An input can be declared nullable where the plan's column is NOT
+    // NULL: only a stored table column keeps its NOT NULL as an input
+    // (#refine:#155). The column then binds with the input's nullability.
+    if field.sql_type != ty.sql_type || (ty.nullable && !field.nullable) {
         return Err(refuse(SlotRule::Declaration));
     }
     Ok(index)
@@ -1321,8 +1376,28 @@ impl Attachments<'_> {
                 }
                 let (ids, args): (Vec<_>, Vec<_>) = children.into_iter().unzip();
                 if let Some(planned) = planned {
+                    // The same planned call over the same operands binds the
+                    // same way, relaxed or not.
                     self.intern(PhysicalNode::Call(Arc::as_ptr(planned), ids), || {
-                        BoundExpression::from_bound_call(planned.call.clone(), args)
+                        let operands = args.iter().map(BoundExpression::result_type).collect::<Vec<_>>();
+                        let relax = operands.len() == planned.argument_types().len()
+                            && operands.iter().zip(planned.argument_types()).any(|(bound, plan)| {
+                                bound.sql_type == plan.sql_type && bound.nullable && !plan.nullable
+                            });
+                        let call = if relax {
+                            match plan_call_relaxed(function, &operands) {
+                                Ok(call) => call,
+                                Err(PlanRefusal::Catalog(error)) => {
+                                    return Err(Refusal::CatalogRejected(HERE, error))
+                                }
+                                Err(PlanRefusal::Host(rule)) => {
+                                    return Err(Refusal::CallNotPlanned(HERE, rule))
+                                }
+                            }
+                        } else {
+                            planned.clone()
+                        };
+                        BoundExpression::from_bound_call(call.call.clone(), args)
                             .map_err(|_| Refusal::CallNotPlanned(HERE, PlanRule::OperandContract))
                     })?
                 } else {

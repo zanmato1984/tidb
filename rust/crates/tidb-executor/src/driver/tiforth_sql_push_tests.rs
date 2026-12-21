@@ -190,6 +190,7 @@ pub(super) fn native_projection(
         signatures: vec![],
         output_effect_order: OutputEffectOrder::RowMajor,
         input_layouts: Vec::new(),
+        input_nullable: fields.iter().map(|field| field.nullable).collect(),
         correlated: None,
     };
     (binding, reader, second, meta)
@@ -302,6 +303,7 @@ fn push_decimal_product_matches_native_chunk() {
     ];
     let binding = Binding {
         computed_outputs: vec![false, true, true],
+        input_nullable: input.fields().iter().map(|field| field.nullable).collect(),
         input_layouts,
         requirements: Default::default(),
         output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
@@ -4478,6 +4480,7 @@ fn linked_pull(tasks: usize) -> (OrderedPull, Arc<std::sync::OnceLock<Arc<Charge
         signatures: vec![],
         output_effect_order: OutputEffectOrder::RowMajor,
         input_layouts: Vec::new(),
+        input_nullable: fields.iter().map(|field| field.nullable).collect(),
         correlated: None,
     };
     let projection = Binding {
