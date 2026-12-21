@@ -368,7 +368,11 @@ impl HostDispatch {
         }
     }
 
-    fn submit(&self, io: bool, work: Step) -> Result<(), ()> {
+    /// `queue`: the caller must not wait for a lane, not even its own: a
+    /// read step handing the child's lock to the next read (`hand_off`),
+    /// which then runs on a free lane or once one frees, while the caller
+    /// finishes its own read.
+    fn submit(&self, io: bool, queue: bool, work: Step) -> Result<(), ()> {
         let helped = lock(&self.outlet.state).help.is_some();
         if helped {
             // A lane gets one pull per queued step that no idle waiting
@@ -385,20 +389,20 @@ impl HostDispatch {
                 for _ in 0..pulls {
                     #[cfg(test)]
                     self.outlet.jobs.pool_job();
-                    if lane && LanePull::on_lane(&self.outlet) {
+                    if lane && !queue && LanePull::on_lane(&self.outlet) {
                         self.deferred_io.fetch_add(1, Ordering::SeqCst);
                         continue;
                     }
                     let pull = Self::pull(self.outlet.clone(), lane, self.deferred_io.clone());
                     if lane {
-                        submit_io(&self.io, &self.failure, false, pull)?;
+                        submit_io(&self.io, &self.failure, queue, pull)?;
                     } else {
                         worker_pool::enqueue_public(Box::new(pull));
                     }
                 }
             }
         } else if io {
-            submit_io(&self.io, &self.failure, false, work)?;
+            submit_io(&self.io, &self.failure, queue, work)?;
         } else {
             worker_pool::enqueue_public(work);
         }
@@ -408,6 +412,21 @@ impl HostDispatch {
     /// Runs a host step that is not a BP callback, such as a native read,
     /// under this run's admission: the run is not joined until it returns.
     fn spawn(&self, io: bool, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
+        self.spawn_with(io, false, step)
+    }
+
+    /// [`Self::spawn`] of a native read that must not wait for a lane
+    /// (`submit`'s `queue`).
+    fn spawn_queued(&self, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
+        self.spawn_with(true, true, step)
+    }
+
+    fn spawn_with(
+        &self,
+        io: bool,
+        queue: bool,
+        step: impl FnOnce() + Send + 'static,
+    ) -> Result<(), ()> {
         if self.runs_inline(io) {
             // Already in the step scope: the producer runs in it.
             step();
@@ -417,6 +436,7 @@ impl HostDispatch {
         let scope = self.scope.clone();
         self.submit(
             io,
+            queue,
             Box::new(move || {
                 scope.enter(step);
                 drop(admission);
@@ -491,7 +511,7 @@ where
                 let _ = reply.send(result);
             }
         };
-        self.submit(io, Box::new(worker))
+        self.submit(io, false, Box::new(worker))
             .map_err(|()| T::Error::host("TiDB BP I/O lanes closed"))?;
         let result = done
             .await
@@ -749,6 +769,14 @@ struct InputState {
     // them waits in the queue without a step (`held`).
     budget: Option<usize>,
     held: usize,
+    // Read steps started and not yet given a job. At most one step job at a
+    // time waits for or holds the child's lock (`running`): the child is read
+    // under that lock anyway, so a second job would only wait on it, holding
+    // an I/O thread (#refine:#155). The job hands the lock's turn to the next
+    // started step as it lets the lock go, so a step's work after the read
+    // still overlaps the next read, as with one job per step.
+    starts: usize,
+    running: bool,
 }
 
 /// One native child shared by the tasks of a BP source. Each request of a
@@ -790,9 +818,11 @@ struct ReadService {
 }
 
 impl ReadService {
-    fn read_one(&self) {
+    fn read_one(self: &Arc<Self>) {
         let mut reader = lock(&self.reader);
         let Some(task) = lock(&self.state).queue.pop_front() else {
+            drop(reader);
+            self.hand_off();
             return;
         };
         let ended = lock(&self.state).ended;
@@ -830,6 +860,7 @@ impl ReadService {
         // earlier one under an earlier hold of the reader's lock.
         let issued = self.next_seq.load(Ordering::Relaxed);
         drop(reader);
+        self.hand_off();
         if eof && self.ordered.load(Ordering::Relaxed) {
             // The outlet's unsequenced tail waits for this end and for
             // every issued number to be done (`OrderState`). Told with no
@@ -998,8 +1029,55 @@ impl ReadService {
     }
 
     fn start_read(self: &Arc<Self>) -> Result<(), ()> {
+        {
+            let mut state = lock(&self.state);
+            state.starts += 1;
+            if state.running {
+                return Ok(());
+            }
+            state.running = true;
+        }
+        self.spawn_step(false).inspect_err(|()| {
+            let mut state = lock(&self.state);
+            state.starts -= 1;
+            state.running = false;
+        })
+    }
+
+    /// `handed`: called by a read step as it lets the child's lock go,
+    /// on its own lane, which the next read must not wait for.
+    fn spawn_step(self: &Arc<Self>, handed: bool) -> Result<(), ()> {
         let read = self.clone();
-        self.dispatch.spawn(true, move || read.read_one())
+        let step = move || {
+            lock(&read.state).starts -= 1;
+            read.read_one();
+        };
+        if handed {
+            self.dispatch.spawn_queued(step)
+        } else {
+            self.dispatch.spawn(true, step)
+        }
+    }
+
+    /// Called by a step job as it lets the child's lock go: gives the next
+    /// started step its job, or records that none is running.
+    fn hand_off(self: &Arc<Self>) {
+        {
+            let mut state = lock(&self.state);
+            if state.starts == 0 {
+                state.running = false;
+                return;
+            }
+        }
+        if self.spawn_step(true).is_err() {
+            // The run's lanes closed under started steps: the writer learns
+            // it, as when lifting the read limit (`unlimit_reads`).
+            lock(&self.state).running = false;
+            self.scope.outlet.fail_producer(
+                &self.scope.statement,
+                ExecError::internal("TiDB reader lanes closed"),
+            );
+        }
     }
 }
 
