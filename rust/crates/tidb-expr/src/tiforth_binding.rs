@@ -100,6 +100,9 @@ pub fn wire_field(ty: &FieldType) -> WireFieldType {
         },
         decimal: narrow(ty.decimal()),
         elems: ty.elems().len(),
+        // Go's vectorized filter counts an ENUM/SET empty name true when ''
+        // is a member (`toBool`).
+        empty_member: ty.with_elems_visible(|elems| elems.iter().any(|elem| elem.is_empty())),
         array: ty.is_array(),
     }
 }
