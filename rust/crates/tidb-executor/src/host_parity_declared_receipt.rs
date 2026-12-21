@@ -735,7 +735,13 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
             let (result, routes) = crate::driver::capture_routes(|| {
                 collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks)
             });
-            result.unwrap_or_else(|error| panic!("{sql} (switch {enabled}): {error:?}"));
+            result.unwrap_or_else(|error| {
+                let table: Vec<_> = routes
+                    .iter()
+                    .map(|route| format!("{} {} {} {:?}", route.node, route.operator, route.engine, route.reason))
+                    .collect();
+                panic!("{sql} (switch {enabled}): {error:?}\nroutes:\n{}", table.join("\n"))
+            });
             ctx.statement_memory().finish_statement();
             let aggs: Vec<_> = routes.iter().filter(|route| route.operator == "HashAgg").collect();
             assert!(!aggs.is_empty(), "{sql}: no HashAgg in {routes:?}");
