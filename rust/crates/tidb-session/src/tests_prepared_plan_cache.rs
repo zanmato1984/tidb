@@ -3052,6 +3052,7 @@ fn test_table_mode_resolve_context() {
 #[test]
 fn a_prepared_window_cursor_returns_each_row_once() {
     use crate::domain::session_api::GeneralExecuteOutcome;
+    use crate::domain::resultset_source::ResultSetSource;
     let mut session = Session::new();
     for sql in [
         "CREATE TABLE wc (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
