@@ -704,3 +704,48 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
     ));
     check_argument_cases(cases, enabled);
 }
+
+/// A HashAgg over a child that is not a table reader (#refine:#155) reads
+/// its input as nullable and declares its outputs nullable inside TiForth:
+/// a UNION column can carry a NULL its plan declares NOT NULL, and the
+/// native HashAgg passes it through. That declaration stays inside the
+/// route: the client's column metadata (type, flags such as NOT NULL) and
+/// the rows are the switch-off ones, and the HashAgg takes the route.
+#[cfg(feature = "tiforth-product-hash-agg")]
+#[test]
+fn a_union_child_keeps_the_native_rows_and_column_metadata() {
+    let spec = json!({"id": "declared/union-child", "setup": [
+        "CREATE TABLE un (a BIGINT NOT NULL, s VARCHAR(8) NOT NULL)",
+        "INSERT INTO un VALUES (1,'x'),(2,'y'),(2,'y')",
+    ]});
+    let mut fixture = Fixture::new();
+    fixture.setup(&spec);
+    let cases = [
+        "select null as a union (select 'abc') order by a",
+        "select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null",
+        "select a, s from un union select null, 'z' order by a, s",
+        "select x.a, count(*) from (select a from un union all select null) x group by x.a order by x.a",
+    ];
+    for sql in cases {
+        let mut seen = Vec::new();
+        for enabled in [false, true] {
+            fixture.session.set_tiforth_enabled(enabled);
+            let ctx = fixture.ctx(&spec);
+            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+            let (result, routes) = crate::driver::capture_routes(|| {
+                collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks)
+            });
+            result.unwrap_or_else(|error| panic!("{sql} (switch {enabled}): {error:?}"));
+            ctx.statement_memory().finish_statement();
+            let aggs: Vec<_> = routes.iter().filter(|route| route.operator == "HashAgg").collect();
+            assert!(!aggs.is_empty(), "{sql}: no HashAgg in {routes:?}");
+            let expected = if enabled { "tiforth" } else { "native" };
+            assert!(aggs.iter().all(|route| route.engine == expected), "{sql} (switch {enabled}): {routes:?}");
+            seen.push((fields, rows));
+        }
+        assert_eq!(seen[1].0, seen[0].0, "{sql}: column metadata on vs off");
+        // Without ORDER BY the group order may differ; the multiset may not.
+        assert_eq!(sorted(seen[1].1.clone()), sorted(seen[0].1.clone()), "{sql}: rows on vs off");
+    }
+    fixture.session.set_tiforth_enabled(false);
+}
