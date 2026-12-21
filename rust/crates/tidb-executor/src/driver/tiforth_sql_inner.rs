@@ -293,6 +293,16 @@ impl Worker<Expressions> {
     }
 }
 
+/// Why an index join's inner chain has no fragment, for its receipt.
+#[derive(Clone)]
+pub(in crate::driver::physical_builder) struct InnerUnbound {
+    /// The R14 cause of the inner nodes outside any fragment.
+    pub(in crate::driver::physical_builder) cause: tiforth_routes::Cause,
+    /// The inner node whose own binding refused, with that refusal's reason
+    /// and cause, as the node would record them outside an index join.
+    pub(in crate::driver::physical_builder) refused: Option<(i32, &'static str, tiforth_routes::Cause)>,
+}
+
 /// The Selection, the Projection, or the Projection over a Selection
 /// directly over an index join's per-task inner reader, run as one fragment
 /// per inner worker (#36, design #tiforth-general:#31 S2/S3).
@@ -319,12 +329,20 @@ impl IndexJoinShape {
     /// fragment is the bottom of the chain: the Projection over the
     /// Selection over the reader when both bind together, else the
     /// operator directly over the reader. The chain above it stays native.
+    ///
+    /// `Err`: why there is none. A refusal is that of the chain's bottom
+    /// operator binding alone, the last candidate tried; a composed
+    /// candidate's refusal may be either operator's and is not kept.
     pub(in crate::driver::physical_builder) fn decide(
         inner: &PhysicalPlan,
         routes: RouteSet,
         ctx: &crate::StmtContext,
-    ) -> Result<Option<Self>, DriverError> {
+    ) -> Result<Result<Self, InnerUnbound>, DriverError> {
         tiforth_routes::forget();
+        let unbound = |cause: &'static str| InnerUnbound {
+            cause: tiforth_routes::Cause::Borrowed(cause),
+            refused: None,
+        };
         let mut chain = Vec::new();
         let mut node = inner;
         let reader = loop {
@@ -334,10 +352,7 @@ impl IndexJoinShape {
                     node = only_child(node)?;
                 }
                 node if is_leaf_reader(node) => break node,
-                _ => {
-                    tiforth_routes::note("index_join.inner_shape");
-                    return Ok(None);
-                }
+                _ => return Ok(Err(unbound("index_join.inner_shape"))),
             }
         };
         let shape = |root: &PhysicalPlan, selection: Option<&PhysicalPlan>| Self {
@@ -364,19 +379,39 @@ impl IndexJoinShape {
             _ => {}
         }
         if candidates.is_empty() {
-            tiforth_routes::note("index_join.not_granted");
+            return Ok(Err(unbound("index_join.not_granted")));
         }
+        let mut refused = None;
         for candidate in candidates {
-            if candidate.bind(ctx)?.is_some() {
+            tiforth_routes::forget();
+            let bound = candidate.bind(ctx);
+            let noted = tiforth_routes::take_declined();
+            if bound?.is_some() {
                 sql_proof_trace!(
                     "TiForth SQL index join inner fragment root={} reader={}",
                     candidate.root.id(),
                     candidate.reader.id()
                 );
-                return Ok(Some(candidate));
+                return Ok(Ok(candidate));
+            }
+            if candidate.selection.is_none() {
+                // The reason the operator's own build records for a decline
+                // that noted none (`native_declined`).
+                let default = match candidate.root {
+                    PhysicalPlan::Selection(_) => "R19",
+                    _ => "R18",
+                };
+                refused = noted.map(|(reason, cause)| (candidate.root.id(), reason.unwrap_or(default), cause));
             }
         }
-        Ok(None)
+        Ok(Err(match refused {
+            Some(refused) => InnerUnbound {
+                cause: tiforth_routes::Cause::Borrowed("index_join.inner_unbound"),
+                refused: Some(refused),
+            },
+            // The binding declined at a check that noted no cause.
+            None => unbound("index_join.bind"),
+        }))
     }
 
     pub(in crate::driver::physical_builder) fn folded_selection(&self) -> Option<&PhysicalPlan> {

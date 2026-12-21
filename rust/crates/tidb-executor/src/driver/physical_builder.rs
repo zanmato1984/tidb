@@ -2695,9 +2695,9 @@ struct DataReaderBuilder {
     /// TiForth fragment over its tasks' readers (#36), decided at build.
     #[cfg(feature = "tiforth")]
     fragment: Option<tiforth_sql_projection::inner::IndexJoinShape>,
-    /// Why the inner chain has no fragment, for its receipt (R14).
+    /// Why the inner chain has no fragment, for its receipt.
     #[cfg(feature = "tiforth")]
-    fragment_cause: tiforth_routes::Cause,
+    fragment_unbound: Option<tiforth_sql_projection::inner::InnerUnbound>,
     /// The building statement's host-parity recorder, when it records: the
     /// inner workers' events reach it as the builder drops.
     events: index_join_events::Events,
@@ -2789,9 +2789,11 @@ impl DataReaderBuilder {
         let partitioned =
             (table_info.get_partition_info().is_some() && !ctx.static_partition_prune()).then(|| Arc::clone(&table));
         #[cfg(feature = "tiforth")]
-        let fragment = tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, ctx)?;
-        #[cfg(feature = "tiforth")]
-        let fragment_cause = tiforth_routes::take_cause("index_join.bind");
+        let (fragment, fragment_unbound) =
+            match tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, ctx)? {
+                Ok(shape) => (Some(shape), None),
+                Err(unbound) => (None, Some(unbound)),
+            };
         Ok(Some(Self {
             route_subject: state.decisions.worker(),
             route_enabled: state.effective_switch(&ctx.statement_memory()),
@@ -2814,7 +2816,7 @@ impl DataReaderBuilder {
             #[cfg(feature = "tiforth")]
             fragment,
             #[cfg(feature = "tiforth")]
-            fragment_cause,
+            fragment_unbound,
             events: index_join_events::current(),
         }))
     }
@@ -2850,12 +2852,17 @@ impl DataReaderBuilder {
                 | PhysicalPlan::StreamAgg(_)
                 | PhysicalPlan::HashJoin(_)
         ) {
-            let cause = if self.fragment.is_some() {
-                tiforth_routes::Cause::Borrowed("index_join.above_fragment")
-            } else {
-                self.fragment_cause.clone()
-            };
-            decisions.native(plan, "R14", cause);
+            match &self.fragment_unbound {
+                None => decisions.native(plan, "R14", "index_join.above_fragment"),
+                // The inner node whose own binding refused records that
+                // refusal (#refine:#153).
+                Some(tiforth_sql_projection::inner::InnerUnbound { refused: Some((id, reason, cause)), .. })
+                    if *id == plan.id() =>
+                {
+                    decisions.native(plan, *reason, cause.clone())
+                }
+                Some(unbound) => decisions.native(plan, "R14", unbound.cause.clone()),
+            }
         }
         let memory = self.ctx.statement_memory();
         if let Err(error) = decisions.take(plan, &memory, self.route_enabled).record() {
