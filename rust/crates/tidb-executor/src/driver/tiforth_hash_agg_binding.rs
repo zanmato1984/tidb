@@ -48,60 +48,6 @@ fn slot(expression: &Expression) -> Option<usize> {
     }
 }
 
-pub(super) fn accepts_native_projection(agg: &PhysicalHashAgg, expressions: &[Expression]) -> bool {
-    let decimal = agg
-        .agg_funcs
-        .iter()
-        .any(|agg| matches!(agg.base.name.as_str(), "sum" | "avg"));
-    let double = agg
-        .agg_funcs
-        .iter()
-        .any(|agg| VarianceAggregate::from_name(agg.base.name.as_str()).is_some());
-    if !decimal && !double {
-        return false;
-    }
-    let mut has_cast = false;
-    for expr in expressions {
-        if matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()) {
-            continue;
-        }
-        let Expression::ScalarFunction(cast) = expr else {
-            return false;
-        };
-        let [Expression::Column(column)] = cast.args.as_slice() else {
-            return false;
-        };
-        if cast.func_name.lowercase() != "cast"
-            || column.virtual_expr.is_some()
-            || !matches!(
-                column
-                    .ret_type
-                    .as_ref()
-                    .and_then(field_type)
-                    .map(|ty| ty.kind),
-                Some(SqlKind::Signed { .. } | SqlKind::Unsigned { .. })
-            )
-        {
-            return false;
-        }
-        let target = cast
-            .ret_type
-            .as_ref()
-            .and_then(result_type)
-            .map(|ty| ty.kind);
-        let eligible = match target {
-            Some(SqlKind::Decimal { .. }) => decimal,
-            Some(SqlKind::Float64) => double && cast.pb_code() == ScalarFuncSig::CastIntAsReal,
-            _ => false,
-        };
-        if !eligible {
-            return false;
-        }
-        has_cast = true;
-    }
-    has_cast
-}
-
 /// tipb `AggFunctionMode` as the shared aggregate binding names it.
 fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
     match mode {

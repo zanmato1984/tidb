@@ -328,127 +328,101 @@ fn build_count(
             return Ok(Some(selected));
         }
     }
-    let reader_plan = match input_plan {
-        PhysicalPlan::TableReader(_) => input_plan,
-        #[cfg(feature = "tiforth-product-hash-agg")]
-        PhysicalPlan::Projection(projection)
-            if mode == Mode::Run && typed::accepts_native_projection(agg, &projection.exprs) =>
-        {
-            only_child(input_plan)?
-        }
-        PhysicalPlan::Projection(_) => {
-            return declined(state, agg_plan, "R32", "hash_agg.source_projection");
-        }
-        _ => return declined(state, agg_plan, "R32", "hash_agg.source"),
+    // A plain TiKV table scan keeps the key-only COUNT binding and the
+    // fused output projection. Any other child (#155) is built by the
+    // ordinary builder on the HashAgg's own child edge, so it takes the
+    // routes that edge grants, and the typed binding reads its chunks.
+    let fast_scan = match input_plan {
+        PhysicalPlan::TableReader(reader) => match reader.table_plan.as_deref() {
+            Some(PhysicalPlan::TableScan(scan))
+                if tidb_config::tikvcfg::get_global_config()
+                    .tikv_client
+                    .enable_chunk_rpc
+                    && reader.store_type == tidb_kv::store_type::StoreType::TiKv
+                    && !scan.is_partition
+                    && scan.dynamic_partition_access.is_none()
+                    && scan.group_by_col_idxs.is_empty()
+                    && scan
+                        .table
+                        .as_ref()
+                        .is_some_and(|table| !table.read().is_common_handle) =>
+            {
+                Some(scan)
+            }
+            _ => None,
+        },
+        _ => None,
     };
-    let PhysicalPlan::TableReader(reader) = reader_plan else {
+    #[cfg(not(feature = "tiforth-product-hash-agg"))]
+    if fast_scan.is_none() {
         return declined(state, agg_plan, "R32", "hash_agg.source");
-    };
-    let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref() else {
-        return declined(state, agg_plan, "R32", "hash_agg.source_scan");
-    };
-    let source = if !tidb_config::tikvcfg::get_global_config()
-        .tikv_client
-        .enable_chunk_rpc
-    {
-        Some(("R16", "budget.chunk_rpc_off"))
-    } else if reader.store_type != tidb_kv::store_type::StoreType::TiKv {
-        Some(("R32", "hash_agg.source_store"))
-    } else if scan.is_partition || scan.dynamic_partition_access.is_some() {
-        Some(("R32", "hash_agg.source_partition"))
-    } else if !scan.group_by_col_idxs.is_empty() {
-        Some(("R32", "hash_agg.source_group_by"))
-    } else if scan
-        .table
-        .as_ref()
-        .is_none_or(|table| table.read().is_common_handle)
-    {
-        Some(("R32", "hash_agg.source_common_handle"))
-    } else {
-        None
-    };
-    if let Some((reason, cause)) = source {
-        return declined(state, agg_plan, reason, cause);
+    }
+    // Only the key-only binding has test modes; the typed binding runs.
+    if fast_scan.is_none() && mode != Mode::Run {
+        return declined(state, agg_plan, "R31", "hash_agg.typed_test_mode");
     }
     // Construction can shape the reader schema. Bind against that same
-    // unopened reader; a rejection must not rebuild it or acquire its cursor.
-    let reader_edge = child_edge(
-        agg_plan,
-        reader_plan,
-        Role::RouteReader,
-        edge,
-        RouteSet::EMPTY,
-    );
-    let mut child = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
-    let ordinary_reader = child
-        .union_scan_reader()
-        .and_then(|r| r.downcast_ref::<crate::table_reader::TableReaderExecutor>())
-        .is_some_and(crate::table_reader::TableReaderExecutor::supports_tiforth_input);
-    #[cfg(feature = "tiforth-product-hash-agg")]
-    if let PhysicalPlan::Projection(projection) = input_plan {
-        let expressions = resolve_expressions(&projection.exprs, child.schema())?;
-        let executor = native_projection_from_child(
-            input_plan,
-            meta(ctx, input_plan, plan_schema(input_plan)?),
-            expressions,
-            child,
-            ctx,
-            state,
-            projection.avoid_column_evaluator,
-        );
-        child = if state.untraced {
-            executor
-        } else {
-            state.decisions.native(input_plan, "R33", "hash_agg.cast_projection");
-            state.meter(input_plan, executor, ctx.statement_memory())
+    // unopened child; a rejection must not rebuild it or acquire its cursor.
+    let input_edge = if matches!(input_plan, PhysicalPlan::TableReader(_)) {
+        child_edge(agg_plan, input_plan, Role::RouteReader, edge, RouteSet::EMPTY)
+    } else {
+        let role = Role::HashAggChild {
+            parallel: native.workers.is_some(),
         };
-    }
-    let fragment = if ordinary_reader {
-        tiforth_routes::forget();
-        // Reopened Apply retains the typed binding. The older key-only path
-        // constructs its binding from the round's input and memory.
-        let keyed = if !reopen && matches!(input_plan, PhysicalPlan::TableReader(_)) {
-            bind(
-                agg_plan,
-                agg,
-                child.as_ref(),
-                spill != SpillKind::None,
-                #[cfg(feature = "tiforth-product-hash-agg")]
-                settings.time_zone,
-            )?
-        } else {
-            KeyedMatch::Fallback
-        };
-        match keyed {
-            KeyedMatch::Bound(binding) => Some(binding),
-            other => {
+        child_edge(agg_plan, input_plan, role, edge, state.routes_at(&edge))
+    };
+    let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
+    // The key-only binding decodes the reader's own chunks. Native
+    // post-processing or merged ranges leave only the typed binding.
+    let keyed_reader = fast_scan.is_some()
+        && child
+            .union_scan_reader()
+            .and_then(|r| r.downcast_ref::<crate::table_reader::TableReaderExecutor>())
+            .is_some_and(crate::table_reader::TableReaderExecutor::supports_tiforth_input);
+    tiforth_routes::forget();
+    // Reopened Apply retains the typed binding. The older key-only path
+    // constructs its binding from the round's input and memory.
+    let keyed = if keyed_reader && !reopen {
+        bind(
+            agg_plan,
+            agg,
+            child.as_ref(),
+            spill != SpillKind::None,
+            #[cfg(feature = "tiforth-product-hash-agg")]
+            settings.time_zone,
+        )?
+    } else {
+        KeyedMatch::Fallback
+    };
+    let fragment = match keyed {
+        KeyedMatch::Bound(binding) => Some(binding),
+        other => {
+            if keyed_reader {
                 // The key-only COUNT's own decline, unless the typed
                 // binding below is tried and notes its own.
                 tiforth_routes::note_as("R34", "count.keyed_shape");
-                #[cfg(feature = "tiforth-product-hash-agg")]
-                let typed_binding = if mode == Mode::Run {
-                    tiforth_routes::forget();
-                    typed::bind(agg_plan, agg, child.as_ref(), None, settings, plan.tasks)?.map(
-                        |bound| CountBinding {
-                            product: ProductBinding::Typed(bound),
-                            output_order: None,
-                            projectable: false,
-                        },
-                    )
-                } else {
-                    None
-                };
-                #[cfg(not(feature = "tiforth-product-hash-agg"))]
-                let typed_binding = None;
-                if typed_binding.is_some() {
-                    typed_binding
-                } else {
-                    other.unbound()?
-                }
+            }
+            #[cfg(feature = "tiforth-product-hash-agg")]
+            let typed_binding = if mode == Mode::Run {
+                tiforth_routes::forget();
+                typed::bind(agg_plan, agg, child.as_ref(), None, settings, plan.tasks)?.map(
+                    |bound| CountBinding {
+                        product: ProductBinding::Typed(bound),
+                        output_order: None,
+                        projectable: false,
+                    },
+                )
+            } else {
+                None
+            };
+            #[cfg(not(feature = "tiforth-product-hash-agg"))]
+            let typed_binding = None;
+            if typed_binding.is_some() {
+                typed_binding
+            } else {
+                other.unbound()?
             }
         }
-    } else {
-        None
     };
     if let Some(binding) = fragment {
         // Only at the native serial position: `set_serial_grouping`
@@ -481,10 +455,11 @@ fn build_count(
             && (quota <= 0 || quota >= tidb_memory::DEF_MEM_QUOTA_QUERY)
             && mode != Mode::RetainFirst
             && binding.projectable
-            && scan
-                .table
-                .as_ref()
-                .is_some_and(|table| !table.read().pk_is_handle)
+            && fast_scan.is_some_and(|scan| {
+                scan.table
+                    .as_ref()
+                    .is_some_and(|table| !table.read().pk_is_handle)
+            })
         {
             output_projection(
                 parent,
@@ -508,7 +483,7 @@ fn build_count(
             reader: AggRead::shared(child, &statement),
             run_statement: run_statement(ctx, reopen),
             statement,
-            reader_id: reader_plan.id(),
+            reader_id: input_plan.id(),
             agg_id: agg_plan.id(),
             parent_id: parent.id(),
             parent_kind: if matches!(parent, PhysicalPlan::HashJoin(_)) {
@@ -575,11 +550,7 @@ fn build_count(
             projected,
         }));
     }
-    if ordinary_reader {
-        state.decisions.native_declined(agg_plan, "R38");
-    } else {
-        state.decisions.native(agg_plan, "R32", "hash_agg.reader_capability");
-    }
+    state.decisions.native_declined(agg_plan, "R38");
     let native = build_agg_from_child_exec(
         agg_plan,
         &agg.agg_funcs,

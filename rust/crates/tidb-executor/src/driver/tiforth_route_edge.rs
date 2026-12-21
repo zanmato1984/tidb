@@ -332,6 +332,7 @@ pub(super) enum Role {
 /// | parent → child | eligible pull |
 /// |---|---|
 /// | Sort, TopN, Limit, StreamAgg → child | caller |
+/// | HashAgg → child | caller, or the fetcher thread of a parallel HashAgg |
 /// | Apply → outer | caller or dedicated thread |
 /// | IndexJoin / IndexHashJoin → outer | dedicated lane |
 /// | Native V1 HashJoin → either child | caller |
@@ -441,6 +442,7 @@ pub(super) fn child_edge(
     let eligible = matches!(
         (parent, role),
         (PhysicalPlan::Sort(_) | PhysicalPlan::TopN(_) | PhysicalPlan::Limit(_) | PhysicalPlan::StreamAgg(_), Role::Child)
+            | (PhysicalPlan::HashAgg(_), Role::HashAggChild { .. })
             | (PhysicalPlan::Apply(_), Role::Apply { .. })
             | (_, Role::IndexJoinOuter)
             | (PhysicalPlan::HashJoin(_), Role::HashJoin { .. })
