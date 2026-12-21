@@ -53,7 +53,7 @@ const CASES: &[(&str, &[&str])] = &[
         &["-3,1,1", "-2,1,0", "-1,1,1", "0,2,1", "1,1,1", "2,1,1", "3,3,3", "5,1,1"],
     ),
     // An index lookup child.
-    ("SELECT /*+ USE_INDEX(f, ip) */ p, COUNT(v) FROM f WHERE p > 0 GROUP BY p ORDER BY p", &["1,1", "2,1", "3,2"]),
+    ("SELECT /*+ USE_INDEX(f, ip), HASH_AGG() */ p, COUNT(v) FROM f WHERE p > 0 GROUP BY p ORDER BY p", &["1,1", "2,1", "3,2"]),
     // A common-handle reader.
     ("SELECT p, COUNT(v), SUM(v) FROM ch GROUP BY p ORDER BY p", &["1,2,3", "2,0,NULL", "3,1,4"]),
     // A partitioned table.
