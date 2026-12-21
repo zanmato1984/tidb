@@ -324,6 +324,7 @@ impl IndexJoinShape {
         routes: RouteSet,
         ctx: &crate::StmtContext,
     ) -> Result<Option<Self>, DriverError> {
+        tiforth_routes::forget();
         let mut chain = Vec::new();
         let mut node = inner;
         let reader = loop {
@@ -333,7 +334,10 @@ impl IndexJoinShape {
                     node = only_child(node)?;
                 }
                 node if is_leaf_reader(node) => break node,
-                _ => return Ok(None),
+                _ => {
+                    tiforth_routes::note("index_join.inner_shape");
+                    return Ok(None);
+                }
             }
         };
         let shape = |root: &PhysicalPlan, selection: Option<&PhysicalPlan>| Self {
@@ -358,6 +362,9 @@ impl IndexJoinShape {
             (_, Some(last @ PhysicalPlan::Selection(_))) if selection => candidates.push(shape(last, None)),
             (_, Some(last @ PhysicalPlan::Projection(_))) if projection => candidates.push(shape(last, None)),
             _ => {}
+        }
+        if candidates.is_empty() {
+            tiforth_routes::note("index_join.not_granted");
         }
         for candidate in candidates {
             if candidate.bind(ctx)?.is_some() {

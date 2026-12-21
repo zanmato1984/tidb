@@ -23,6 +23,7 @@ use tiforth_operator::{
     },
 };
 use tiforth_types::{binary_json::JsonEncoding, SqlKind, SqlType, TiDbEnumSet};
+use crate::driver::physical_builder::tiforth_routes::{decline_as, OrDecline};
 
 enum Function {
     RowNumber(RankingBinding),
@@ -66,7 +67,7 @@ impl WindowBinding {
         meta: &ExecutorMeta,
         ctx: &crate::StmtContext,
     ) -> Option<Self> {
-        let page_rows = NonZeroUsize::new(child.max_chunk_size())?;
+        let page_rows = NonZeroUsize::new(child.max_chunk_size()).or_decline("window.page_rows")?;
         let (schema, native) = (child.schema(), child.ret_field_types());
         // The route takes the window on the whole input's binding, as
         // before; it then runs it on the columns the window reads.
@@ -198,7 +199,7 @@ impl WindowBinding {
         page_rows: NonZeroUsize,
     ) -> Option<Self> {
         let [descriptor] = plan.window_func_descs.as_slice() else {
-            return None;
+            return decline_as("R46", "window.function_count");
         };
         let json = descriptor.base.name == "json_arrayagg";
         let fields = input_fields_from(
@@ -235,25 +236,26 @@ impl WindowBinding {
             .iter()
             .map(|expr| match expr {
                 Expression::Column(column) => {
-                    let slot = usize::try_from(column.index).ok()?;
-                    if native_fields.get(slot)?.code() == FieldTypeCode::VectorFloat32 {
-                        return None;
+                    let slot = usize::try_from(column.index).ok().or_decline_as("R46", "window.partition_slot")?;
+                    let native = native_fields.get(slot).or_decline_as("R46", "window.partition_slot")?;
+                    if native.code() == FieldTypeCode::VectorFloat32 {
+                        return decline_as("R46", "window.partition_vector");
                     }
                     Some(PartitionKey {
                         slot,
-                        sql_type: fields.get(slot)?.sql_type,
+                        sql_type: fields.get(slot).or_decline_as("R46", "window.partition_slot")?.sql_type,
                     })
                 }
-                _ => None,
+                _ => decline_as("R46", "window.partition_not_column"),
             })
             .collect::<Option<Vec<_>>>()?;
         let fields_match =
             output.len() == fields.len() + 1 && output[..fields.len()] == *native_fields;
         if !fields_match {
-            return None;
+            return decline_as("R46", "window.output_fields");
         }
-        let result = output.last()?;
-        let result_name = meta.schema().columns.last()?.orig_name.clone();
+        let result = output.last().or_decline_as("R46", "window.output_fields")?;
+        let result_name = meta.schema().columns.last().or_decline_as("R46", "window.output_fields")?.orig_name.clone();
         let mut range_texts = None;
         // The column arguments with their bound types; any other argument
         // stays native.
@@ -263,13 +265,13 @@ impl WindowBinding {
             .iter()
             .map(|arg| match arg {
                 Expression::Column(column) => {
-                    let slot = usize::try_from(column.index).ok()?;
+                    let slot = usize::try_from(column.index).ok().or_decline_as("R46", "window.argument_slot")?;
                     Some((
-                        tidb_expr::tiforth_binding::wire(native_fields.get(slot)?),
-                        fields.get(slot)?.sql_type,
+                        tidb_expr::tiforth_binding::wire(native_fields.get(slot).or_decline_as("R46", "window.argument_slot")?),
+                        fields.get(slot).or_decline_as("R46", "window.argument_slot")?.sql_type,
                     ))
                 }
-                _ => None,
+                _ => decline_as("R46", "window.argument_not_column"),
             })
             .collect::<Option<Vec<_>>>()?;
         let function = window_function(
@@ -281,7 +283,7 @@ impl WindowBinding {
                 vector: tiforth_window_values::describe_vector,
             },
         )
-        .ok()?;
+        .or_decline_as("R46", "window.function_signature")?;
         let (function, output) = match function {
             WindowFunction::RowNumber => {
                 // The reader delivers the rows in the window's order, so the
@@ -303,19 +305,20 @@ impl WindowBinding {
                 // no peers (tiforth-operator window/framed_aggregate/ranking.rs),
                 // so TiForth never compares them at run time.
                 if partition_keys.iter().any(|key| !binary_collation(&native_fields[key.slot])) {
-                    return None;
+                    return decline_as("R47", "window.row_number.partition_collation");
                 }
                 let order_keys = plan
                     .order_by
                     .iter()
                     .map(|(column, _)| {
-                        let slot = usize::try_from(column.index).ok()?;
-                        if native_fields.get(slot)?.code() == FieldTypeCode::VectorFloat32 {
-                            return None;
+                        let slot = usize::try_from(column.index).ok().or_decline_as("R46", "window.order_slot")?;
+                        let native = native_fields.get(slot).or_decline_as("R46", "window.order_slot")?;
+                        if native.code() == FieldTypeCode::VectorFloat32 {
+                            return decline_as("R46", "window.row_number.order_vector");
                         }
                         Some(PartitionKey {
                             slot,
-                            sql_type: fields.get(slot)?.sql_type,
+                            sql_type: fields.get(slot).or_decline_as("R46", "window.order_slot")?.sql_type,
                         })
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -325,16 +328,19 @@ impl WindowBinding {
                     function: RankingFunction::RowNumber,
                     result_name,
                 };
-                let output: SchemaRef = binding.output_schema(input.as_ref()).ok()?.clone();
+                let output: SchemaRef = binding
+                    .output_schema(input.as_ref())
+                    .or_decline_as("R46", "window.row_number.output_schema")?
+                    .clone();
                 (Function::RowNumber(binding), output)
             }
             WindowFunction::JsonArrayAgg { value: value_type } => {
                 let [Expression::Column(column)] = descriptor.base.args.as_slice() else {
-                    return None;
+                    return decline_as("R48", "window.json_arrayagg.argument");
                 };
-                let value = usize::try_from(column.index).ok()?;
-                let (frame, compares) =
-                    json_frame(plan, native_fields, &fields, &input, meta, ctx)?;
+                let value = usize::try_from(column.index).or_decline_as("R48", "window.json_arrayagg.argument")?;
+                let (frame, compares) = json_frame(plan, native_fields, &fields, &input, meta, ctx)
+                    .or_decline_as("R48", "window.json_arrayagg.frame")?;
                 let mut binding = FramedAggregateBinding {
                     partition_keys,
                     frame,
@@ -348,7 +354,7 @@ impl WindowBinding {
                         value,
                         value_type,
                         result_type: SqlType::new(SqlKind::Json(JsonEncoding::TiDbBinaryV1))
-                            .ok()?,
+                            .or_decline_as("R48", "window.json_arrayagg.result_type")?,
                     },
                     result_name,
                 };
@@ -392,7 +398,10 @@ impl WindowBinding {
                         }
                     }
                 }
-                let output: SchemaRef = binding.output_schema(input.as_ref()).ok()?.clone();
+                let output: SchemaRef = binding
+                    .output_schema(input.as_ref())
+                    .or_decline_as("R48", "window.json_arrayagg.output_schema")?
+                    .clone();
                 (Function::JsonArrayAgg(binding), output)
             }
         };
@@ -1323,28 +1332,3 @@ pub(in crate::driver::physical_builder) fn is_json_field(field: &Field) -> bool 
     *field == JsonEncoding::TiDbBinaryV1.arrow_field(field.name(), field.is_nullable())
 }
 
-pub(in crate::driver::physical_builder) fn decline_reason(
-    plan: &tidb_executor_windows::WindowPlan,
-    fields: &[FieldType],
-) -> &'static str {
-    let [descriptor] = plan.window_func_descs.as_slice() else {
-        return "R46";
-    };
-    match descriptor.base.name.as_str() {
-        "json_arrayagg" => "R48",
-        "row_number"
-            if plan.partition_by.iter().any(|expr| {
-                let Expression::Column(column) = expr else {
-                    return false;
-                };
-                usize::try_from(column.index)
-                    .ok()
-                    .and_then(|i| fields.get(i))
-                    .is_some_and(|ty| !binary_collation(ty))
-            }) =>
-        {
-            "R47"
-        }
-        _ => "R46",
-    }
-}

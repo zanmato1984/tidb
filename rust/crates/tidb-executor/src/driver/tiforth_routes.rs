@@ -4,7 +4,165 @@ use super::*;
 use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::borrow::Cow;
+#[cfg(feature = "tiforth")]
+use std::cell::RefCell;
 use std::sync::OnceLock;
+
+/// Which check sent an operator native: a stable dotted name from the list in
+/// TiForth tests/host-parity/routes.md (`cause`), or `<operator>.catalog:<signature>`
+/// for a call the TiForth catalog refused.
+pub(super) type Cause = Cow<'static, str>;
+
+#[cfg(feature = "tiforth")]
+thread_local! {
+    // The check that last declined on this thread (`decline`): its cause,
+    // and its inventory reason when that differs from the operator's. A route
+    // attempt clears it first (`forget`) and its builder takes it when the
+    // operator goes native (`Decisions::native_declined`).
+    static DECLINED: RefCell<Option<(Option<&'static str>, Cause)>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "tiforth")]
+/// Notes why a route binding declines; nothing when no receipt is recorded.
+pub(super) fn note(cause: impl Into<Cause>) {
+    if recording() {
+        DECLINED.set(Some((None, cause.into())));
+    }
+}
+
+#[cfg(feature = "tiforth")]
+/// [`note`], for a check whose inventory reason is `reason`, not the
+/// declining operator's own.
+pub(super) fn note_as(reason: &'static str, cause: impl Into<Cause>) {
+    if recording() {
+        DECLINED.set(Some((Some(reason), cause.into())));
+    }
+}
+
+#[cfg(feature = "tiforth")]
+/// Notes `cause` and declines.
+pub(super) fn decline<T>(cause: &'static str) -> Option<T> {
+    note(cause);
+    None
+}
+
+#[cfg(feature = "tiforth")]
+/// Notes `cause` under `reason` ([`note_as`]) and declines.
+pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option<T> {
+    note_as(reason, cause);
+    None
+}
+
+/// Notes the binder's `refusal` of an `operator` (`projection`, `selection`,
+/// ...) under the inventory reason of its kind: `<operator>.catalog:<signature>`
+/// for a call the TiForth catalog refused, else `<operator>.<refusal>[:<rule>]`.
+#[cfg(feature = "tiforth")]
+pub(super) fn note_refusal(operator: &str, refusal: &tidb_expr::tiforth_binding::Refusal) {
+    use tidb_expr::tiforth_binding::Refusal;
+    if !recording() {
+        return;
+    }
+    let reason = match refusal {
+        Refusal::FieldType(_) => "R24",
+        Refusal::CallNotPlanned(..) | Refusal::CatalogRejected(..) => "R26",
+        Refusal::DeferredConstant(_)
+        | Refusal::LiteralType(_)
+        | Refusal::LiteralValue(..)
+        | Refusal::ColumnSlot(..) => "R27",
+        Refusal::ExpressionVariant(_) | Refusal::ResultIncompatible(_) => "R28",
+        Refusal::Registry(_) => "R29",
+    };
+    let cause = match (refusal.catalog_error(), refusal.rule()) {
+        (Some(call), _) => format!("{operator}.catalog:{}", call.signature()),
+        (None, Some(rule)) => format!("{operator}.{}:{}", snake(refusal.reason()), snake(&format!("{rule:?}"))),
+        (None, None) => format!("{operator}.{}", snake(refusal.reason())),
+    };
+    note_as(reason, cause);
+}
+
+/// `CamelCase` as `camel_case`.
+#[cfg(feature = "tiforth")]
+fn snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(feature = "tiforth")]
+/// Clears the noted cause before a route attempt.
+pub(super) fn forget() {
+    DECLINED.take();
+}
+
+#[cfg(feature = "tiforth")]
+/// Runs `build` (a child's build, with route attempts of its own) and keeps
+/// the cause this operator noted before it.
+pub(super) fn keep<R>(build: impl FnOnce() -> R) -> R {
+    let noted = DECLINED.take();
+    let built = build();
+    DECLINED.set(noted);
+    built
+}
+
+#[cfg(feature = "tiforth")]
+fn declined() -> Option<(Option<&'static str>, Cause)> {
+    DECLINED.take()
+}
+
+#[cfg(feature = "tiforth")]
+/// Takes the noted cause, for a decision recorded later (on another
+/// thread): `default` when none was noted.
+pub(super) fn take_cause(default: &'static str) -> Cause {
+    declined().map_or(Cow::Borrowed(default), |(_, cause)| cause)
+}
+
+#[cfg(feature = "tiforth")]
+/// Notes `cause` where a binding step declines (`None`, or an error it
+/// turns into a decline).
+pub(super) trait OrDecline<T>: Sized {
+    fn or_decline(self, cause: &'static str) -> Option<T>;
+
+    /// [`OrDecline::or_decline`] under `reason` ([`note_as`]).
+    fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T>;
+}
+
+#[cfg(feature = "tiforth")]
+impl<T> OrDecline<T> for Option<T> {
+    fn or_decline(self, cause: &'static str) -> Option<T> {
+        if self.is_none() {
+            note(cause);
+        }
+        self
+    }
+
+    fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T> {
+        if self.is_none() {
+            note_as(reason, cause);
+        }
+        self
+    }
+}
+
+#[cfg(feature = "tiforth")]
+impl<T, E> OrDecline<T> for Result<T, E> {
+    fn or_decline(self, cause: &'static str) -> Option<T> {
+        self.ok().or_decline(cause)
+    }
+
+    fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T> {
+        self.ok().or_decline_as(reason, cause)
+    }
+}
 
 struct Sink {
     path: std::path::PathBuf,
@@ -44,7 +202,7 @@ fn sink() -> Option<&'static Sink> {
 }
 
 pub(super) fn recording() -> bool {
-    sink().is_some()
+    sink().is_some() || capture::on()
 }
 
 // Unit fixtures may build multiple unrelated queries with one StmtContext.
@@ -73,6 +231,7 @@ impl Default for Decisions {
 struct Decision {
     delegated: bool,
     reason: Option<&'static str>,
+    cause: Option<Cause>,
     folds: Vec<(i32, String)>,
 }
 
@@ -93,12 +252,15 @@ impl Decisions {
     }
 
     pub(super) fn delegated(&mut self, owner: &PhysicalPlan, folded: &[&PhysicalPlan]) {
-        if sink().is_some() {
+        #[cfg(feature = "tiforth")]
+        forget();
+        if recording() {
             self.plans.insert(
                 owner.id(),
                 Decision {
                     delegated: true,
                     reason: None,
+                    cause: None,
                     folds: folded
                         .iter()
                         .map(|plan| (plan.id(), name(plan).to_owned()))
@@ -108,12 +270,14 @@ impl Decisions {
         }
     }
 
-    pub(super) fn native(&mut self, plan: &PhysicalPlan, reason: &'static str) {
-        if sink().is_some() {
+    /// `plan` runs natively for `reason`, at the check named `cause`.
+    pub(super) fn native(&mut self, plan: &PhysicalPlan, reason: &'static str, cause: impl Into<Cause>) {
+        if recording() {
             self.plans.insert(
                 plan.id(),
                 Decision {
                     reason: Some(reason),
+                    cause: Some(cause.into()),
                     ..Decision::default()
                 },
             );
@@ -121,11 +285,22 @@ impl Decisions {
     }
 
     #[cfg(feature = "tiforth")]
-    fn policy_reason(&self, enabled: bool) -> Option<&'static str> {
+    /// `plan` runs natively for `reason` after its route attempt declined,
+    /// at the check the attempt noted (`decline`). An attempt that noted
+    /// none is `unrecorded`, a gap in this receipt.
+    pub(super) fn native_declined(&mut self, plan: &PhysicalPlan, reason: &'static str) {
+        match declined() {
+            Some((noted, cause)) => self.native(plan, noted.unwrap_or(reason), cause),
+            None => self.native(plan, reason, "unrecorded"),
+        }
+    }
+
+    #[cfg(feature = "tiforth")]
+    fn policy_reason(&self, enabled: bool) -> Option<(&'static str, &'static str)> {
         if self.detached_index_child {
-            Some("R54")
+            Some(("R54", "policy.index_join_other_side"))
         } else if !enabled {
-            Some("R10")
+            Some(("R10", "policy.standalone_build"))
         } else {
             None
         }
@@ -139,7 +314,9 @@ impl Decisions {
         edge: RouteEdge,
         ctx: &crate::StmtContext,
     ) {
-        if sink().is_none() {
+        // A parent that offered this node its route first (a HashJoin's or
+        // Projection's aggregate attempt) recorded why it declined.
+        if !recording() || self.plans.contains_key(&plan.id()) {
             return;
         }
         let route = match plan {
@@ -149,27 +326,35 @@ impl Decisions {
             PhysicalPlan::Projection(_) => Route::Projection,
             PhysicalPlan::Window(_) => Route::Window,
             PhysicalPlan::HashJoin(_) => Route::HashJoin,
-            _ => return,
+            // No TiForth route exists for this operator: its build arm
+            // always constructs the native executor.
+            _ => {
+                if let Some(reason) = native_reason(plan) {
+                    self.native(plan, reason, format!("{}.no_route", snake(name(plan))));
+                }
+                return;
+            }
         };
-        if let Some(reason) = self.policy_reason(policy.enabled) {
-            self.native(plan, reason);
+        if let Some((reason, cause)) = self.policy_reason(policy.enabled) {
+            self.native(plan, reason, cause);
         } else if !policy.allows(route) {
-            self.native(plan, "R09");
+            let (reason, cause) = policy.missing(route);
+            self.native(plan, reason, cause);
         } else if !edge.admitted().contains(route) {
-            self.native(
-                plan,
-                if edge.in_shuffle || edge.under_pool {
-                    "R12"
-                } else if edge.reopen_cte {
-                    "R15"
-                } else if edge.open == Open::Reopened {
-                    "R13"
-                } else {
-                    "R11"
-                },
-            );
+            let (reason, cause) = if edge.in_shuffle {
+                ("R12", "edge.shuffle")
+            } else if edge.under_pool {
+                ("R12", "edge.shared_pool")
+            } else if edge.reopen_cte {
+                ("R15", "edge.recursive_cte")
+            } else if edge.open == Open::Reopened {
+                ("R13", "edge.reopened")
+            } else {
+                ("R11", "edge.not_granted")
+            };
+            self.native(plan, reason, cause);
         } else if !ctx.statement_memory().allows_tiforth_page_budget() {
-            self.native(plan, "R16");
+            self.native(plan, "R16", "budget.no_page_budget");
         }
     }
 
@@ -179,7 +364,12 @@ impl Decisions {
         memory: &crate::StatementMemory,
         enabled: bool,
     ) -> Opens {
-        if sink().is_none() {
+        if !recording() {
+            return Opens::default();
+        }
+        if capture::on() {
+            let decision = self.plans.remove(&plan.id()).unwrap_or_default();
+            capture::push(decision.rows(plan, enabled));
             return Opens::default();
         }
         let Some(stmt) = memory.lifetime.route_statement().or(self.label.as_deref()) else {
@@ -303,44 +493,55 @@ fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
     })
 }
 
+/// One record of the receipt, before its statement and switch are added.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub(super) node: String,
+    pub(super) operator: String,
+    pub(super) engine: &'static str,
+    /// The inventory reason and cause of a native node, with the switch on.
+    pub(super) reason: Option<(&'static str, Cause)>,
+    pub(super) folded_into: Option<String>,
+}
+
 impl Decision {
-    fn lines(&self, plan: &PhysicalPlan, stmt: &str, enabled: bool) -> String {
-        let mut lines = String::new();
+    fn rows(&self, plan: &PhysicalPlan, enabled: bool) -> Vec<Row> {
         let id = plan.id().to_string();
-        let mut emit =
-            |node: &str, operator: &str, engine: &str, reason: Option<&str>, folded: bool| {
-                let mut row = json!({
-                    "host":"rust-tidb", "stmt":stmt, "plan_id":node, "operator":operator,
-                    "engine":engine, "switch":if enabled { "on" } else { "off" },
-                });
-                if let Some(reason) = reason {
-                    row["reason"] = json!(if enabled { reason } else { "switch_off" });
-                }
-                if folded {
-                    row["folded_into"] = json!(id);
-                }
-                lines.push_str(&row.to_string());
-                lines.push('\n');
-            };
+        let mut rows = Vec::new();
+        let mut emit = |node: String, operator: &str, engine: &'static str, reason: Option<(&'static str, Cause)>, folded: bool| {
+            rows.push(Row {
+                node,
+                operator: operator.to_owned(),
+                engine,
+                reason: reason.map(|(reason, cause)| if enabled { (reason, cause) } else { ("switch_off", Cow::Borrowed("")) }),
+                folded_into: folded.then(|| id.clone()),
+            });
+        };
         if self.delegated {
-            emit(&id, name(plan), "tiforth", None, false);
+            emit(id.clone(), name(plan), "tiforth", None, false);
             for (fold, operator) in &self.folds {
-                emit(&fold.to_string(), operator, "tiforth", None, true);
+                emit(fold.to_string(), operator, "tiforth", None, true);
             }
-        } else if let Some(reason) = self.reason.or_else(|| native_reason(plan)) {
-            emit(&id, name(plan), "native", Some(reason), false);
+        } else if let Some(reason) = self.reason {
+            let cause = self.cause.clone().unwrap_or(Cow::Borrowed("unrecorded"));
+            emit(id.clone(), name(plan), "native", Some((reason, cause)), false);
+        } else if let Some(reason) = native_reason(plan) {
+            // No check recorded this native node: a gap in the receipt.
+            emit(id.clone(), name(plan), "native", Some((reason, Cow::Borrowed("unrecorded"))), false);
         } else {
-            emit(&id, name(plan), "host", None, false);
+            emit(id.clone(), name(plan), "host", None, false);
             // The host driver and its matching computation are distinct work.
             let join = match plan {
                 PhysicalPlan::Apply(p) => Some((
                     "R13",
+                    "apply",
                     &p.hash_join.left_conditions,
                     &p.hash_join.right_conditions,
                     &p.hash_join.other_conditions,
                 )),
                 PhysicalPlan::IndexJoin(p) => Some((
                     "R14",
+                    "index_join",
                     &p.left_conditions,
                     &p.right_conditions,
                     &p.other_conditions,
@@ -349,6 +550,7 @@ impl Decision {
                     let j = &p.physical_index_join;
                     Some((
                         "R14",
+                        "index_join",
                         &j.left_conditions,
                         &j.right_conditions,
                         &j.other_conditions,
@@ -356,21 +558,16 @@ impl Decision {
                 }
                 _ => None,
             };
-            if let Some((reason, left, right, other)) = join {
-                emit(
-                    &format!("{id}/match"),
-                    name(plan),
-                    "native",
-                    Some(reason),
-                    false,
-                );
+            if let Some((reason, driver, left, right, other)) = join {
+                let cause = |part: &str| Cow::Owned(format!("{driver}.{part}"));
+                emit(format!("{id}/match"), name(plan), "native", Some((reason, cause("match"))), false);
                 for (side, filters) in [("left", left), ("right", right), ("other", other)] {
                     if !filters.is_empty() {
                         emit(
-                            &format!("{id}/{side}"),
+                            format!("{id}/{side}"),
                             "Selection",
                             "native",
-                            Some(reason),
+                            Some((reason, cause(&format!("{side}_conditions")))),
                             false,
                         );
                     }
@@ -378,15 +575,64 @@ impl Decision {
             }
             if matches!(plan, PhysicalPlan::UnionScan(p) if !p.conditions.is_empty()) {
                 emit(
-                    &format!("{id}/conditions"),
+                    format!("{id}/conditions"),
                     "Selection",
                     "native",
-                    Some("R17"),
+                    Some(("R17", Cow::Borrowed("union_scan.conditions"))),
                     false,
                 );
             }
         }
+        rows
+    }
+
+    fn lines(&self, plan: &PhysicalPlan, stmt: &str, enabled: bool) -> String {
+        let mut lines = String::new();
+        for row in self.rows(plan, enabled) {
+            let mut line = json!({
+                "host":"rust-tidb", "stmt":stmt, "plan_id":row.node, "operator":row.operator,
+                "engine":row.engine, "switch":if enabled { "on" } else { "off" },
+            });
+            if let Some((reason, cause)) = &row.reason {
+                line["reason"] = json!(reason);
+                if enabled {
+                    line["cause"] = json!(cause);
+                }
+            }
+            if let Some(owner) = &row.folded_into {
+                line["folded_into"] = json!(owner);
+            }
+            lines.push_str(&line.to_string());
+            lines.push('\n');
+        }
         lines
+    }
+}
+
+/// Tests read the receipt rows of the builds `rows` runs, without a sink.
+pub(super) mod capture {
+    use super::Row;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static ROWS: RefCell<Option<Vec<Row>>> = const { RefCell::new(None) };
+    }
+
+    pub(in super::super) fn on() -> bool {
+        cfg!(test) && ROWS.with_borrow(Option::is_some)
+    }
+
+    pub(super) fn push(rows: Vec<Row>) {
+        ROWS.with_borrow_mut(|captured| captured.get_or_insert_default().extend(rows));
+    }
+
+    /// The rows the builds in `run` record on this thread.
+    #[cfg(test)]
+    pub(in super::super) fn rows<T>(run: impl FnOnce() -> T) -> (T, Vec<Row>) {
+        let previous = ROWS.replace(Some(Vec::new()));
+        let result = run();
+        let rows = ROWS.replace(previous).unwrap_or_default();
+        (result, rows)
     }
 }
 
@@ -399,10 +645,51 @@ mod tests {
     fn detached_index_children_keep_their_own_reason_in_workers() {
         let root = Decisions::default();
         let inner = root.index_other();
-        assert_eq!(inner.policy_reason(false), Some("R54"));
-        assert_eq!(inner.worker().policy_reason(false), Some("R54"));
-        assert_eq!(root.worker().policy_reason(false), Some("R10"));
+        let other_side = Some(("R54", "policy.index_join_other_side"));
+        assert_eq!(inner.policy_reason(false), other_side);
+        assert_eq!(inner.worker().policy_reason(false), other_side);
+        assert_eq!(root.worker().policy_reason(false), Some(("R10", "policy.standalone_build")));
         assert_eq!(root.policy_reason(true), None);
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn a_noted_decline_survives_child_builds_and_is_taken_once() {
+        let ((), rows) = capture::rows(|| {
+            assert_eq!(None::<()>.or_decline("a.first"), None);
+            assert_eq!(Ok::<_, ()>(1).or_decline("a.unused"), Some(1));
+            let child = keep(|| {
+                note_as("R24", "child.own");
+                take_cause("child.default")
+            });
+            assert_eq!(child, "child.own");
+            assert_eq!(declined(), Some((None, Cow::Borrowed("a.first"))));
+            assert_eq!(declined(), None);
+            assert_eq!(take_cause("a.default"), "a.default");
+            assert_eq!(Err::<(), _>(()).or_decline_as("R16", "budget.x"), None);
+            forget();
+            assert_eq!(declined(), None);
+            assert_eq!(decline_as::<()>("R27", "b.second"), None);
+            assert_eq!(declined(), Some((Some("R27"), Cow::Borrowed("b.second"))));
+        });
+        assert!(rows.is_empty());
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn nothing_is_noted_without_a_receipt() {
+        if recording() {
+            return;
+        }
+        note("x.y");
+        assert_eq!(declined(), None);
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn causes_name_the_refusal_in_snake_case() {
+        assert_eq!(snake("ExpressionVariant"), "expression_variant");
+        assert_eq!(snake("x"), "x");
     }
 
     #[test]
