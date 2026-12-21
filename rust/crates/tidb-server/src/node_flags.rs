@@ -35,6 +35,8 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    tidb_config::config_tree::config::tiforth_process_default()
+        .map_err(|reason| invalid("TIDB_TIFORTH_ENABLED", &reason))?;
     let mut arguments = arguments.into_iter().map(Into::into);
     let _program = arguments.next();
     // main.go's own flag surface is consumed FIRST, so every Go spelling
@@ -240,6 +242,8 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    tidb_config::config_tree::config::tiforth_process_default()
+        .map_err(|reason| invalid("TIDB_TIFORTH_ENABLED", &reason))?;
     let mut arguments = arguments.into_iter().map(Into::into);
     let _program = arguments.next();
     // main.go's own flag surface is consumed FIRST, so every Go spelling
