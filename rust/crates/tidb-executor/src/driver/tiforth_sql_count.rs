@@ -371,7 +371,7 @@ fn build_count(
         };
         child_edge(agg_plan, input_plan, role, edge, state.routes_at(&edge))
     };
-    let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
+    let mut child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
     // The key-only binding decodes the reader's own chunks. Native
     // post-processing or merged ranges leave only the typed binding.
     let keyed_reader = fast_scan.is_some()
