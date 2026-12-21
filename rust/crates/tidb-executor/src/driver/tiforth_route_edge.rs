@@ -659,9 +659,11 @@ impl RoutePolicy {
         } else if n.apply_worker {
             ("R13", "policy.apply_worker")
         } else {
-            // Unreachable with the switch on: the statement policy has
-            // every route (`for_statement`).
-            ("R09", "policy.unlisted")
+            // Unreachable: `policy_reason` handles a disabled policy first,
+            // and an enabled statement policy has every route
+            // (`for_statement`). Should it happen, the receipt shows a gap.
+            debug_assert!(false, "{route:?} missing from an unnarrowed policy");
+            ("R09", "unrecorded")
         }
     }
 
@@ -766,11 +768,21 @@ mod missing_tests {
             (Narrowed { restricted: RouteSet::of(&[Route::Projection]), dml_source: true, ..all }, Route::Projection, ("R55", "policy.test_restriction")),
             (Narrowed { dml_source: true, apply_worker: true, ..all }, Route::Count, ("R10", "policy.dml_source")),
             (Narrowed { apply_worker: true, ..all }, Route::HashJoin, ("R13", "policy.apply_worker")),
-            (all, Route::Push, ("R09", "policy.unlisted")),
         ];
         for (n, route, expected) in cases {
             assert_eq!(narrowed(n).missing(route), expected, "{route:?}");
         }
+    }
+
+    /// #refine:#154: with the switch on no statement kind, lock or prepared
+    /// execution removes a route, so `missing` never answers R09.
+    #[test]
+    fn an_enabled_statement_policy_has_every_route() {
+        let policy = RoutePolicy::for_statement(true);
+        for route in Route::ALL {
+            assert!(policy.allows(route), "{route:?}");
+        }
+        assert!(RoutePolicy::for_statement(true).count_mode_at(RouteSet::ALL).is_some());
     }
 
     #[test]
