@@ -446,7 +446,7 @@ fn hash_agg_reads_any_child() {
         ),
         // An index lookup child.
         ("SELECT /*+ USE_INDEX(ix, ik) */ k, COUNT(v) FROM ix WHERE k > 3 GROUP BY k", &[("HashAgg_", "tiforth")]),
-        // A clustered (common handle free) primary key reader.
+        // A reader over an integer primary-key handle.
         ("SELECT k, COUNT(v) FROM pk GROUP BY k", &[("HashAgg_", "tiforth")]),
     ];
     let fixture = Fixture::new();
