@@ -68,14 +68,23 @@ fn sorted(mut rows: Vec<Value>) -> Vec<Value> {
 enum Rejection {
     Input,
     Output(usize),
+    /// A fragment hands the declared column back to the host, which rejects
+    /// its NULL, but an operator outside the fragment drops the column (a
+    /// fragment cut point, `not_null_slot` null): the result has no slot
+    /// to check, only the rows delivered before the rejection.
+    Dropped,
 }
 
 impl Rejection {
     fn accepts(self, expected: &[Value], rows: &[Value], unordered: bool) -> bool {
-        let Self::Output(slot) = self else {
-            return rows.is_empty();
+        let slot = match self {
+            Self::Input => return rows.is_empty(),
+            Self::Output(slot) => Some(slot),
+            Self::Dropped => None,
         };
-        if rows.len() >= expected.len() || rows.iter().any(|row| row[slot].is_null()) {
+        if rows.len() >= expected.len()
+            || slot.is_some_and(|slot| rows.iter().any(|row| row[slot].is_null()))
+        {
             return false;
         }
         if !unordered {
@@ -94,8 +103,10 @@ impl Rejection {
     fn error(self, unordered: bool) -> &'static str {
         match self {
             Self::Input => "HashAgg input: NullabilityViolation",
-            Self::Output(_) if unordered => "TiForth SQL fragment output: NullabilityViolation",
-            Self::Output(_) => "NullabilityViolation",
+            Self::Output(_) | Self::Dropped if unordered => {
+                "TiForth SQL fragment output: NullabilityViolation"
+            }
+            Self::Output(_) | Self::Dropped => "NullabilityViolation",
         }
     }
 }
@@ -106,11 +117,11 @@ pub(super) fn check_violation(spec: &Value, rows: &[Value], message: Option<&str
     let rejection = if spec["reject_at_input"] == true {
         Rejection::Input
     } else {
-        Rejection::Output(
-            spec["not_null_slot"]
-                .as_u64()
-                .expect("NOT NULL output slot") as usize,
-        )
+        // Present, and null when the declared column is not in the result.
+        match spec.get("not_null_slot").expect("NOT NULL output slot") {
+            Value::Null => Rejection::Dropped,
+            slot => Rejection::Output(slot.as_u64().expect("NOT NULL output slot") as usize),
+        }
     };
     assert!(
         message.is_some_and(|text| text.contains(rejection.error(unordered))),
@@ -142,6 +153,12 @@ fn rows_before_rejection_keep_types_multiplicity_and_the_declared_slot() {
     assert!(!output.accepts(&go, &go[2..3], false));
     assert!(Rejection::Input.accepts(&go, &[], true));
     assert!(!Rejection::Input.accepts(&go, &go[..1], true));
+    // No slot: a NULL in a delivered row is a result value, as in Go's.
+    assert!(Rejection::Dropped.accepts(&go, &go[..2], false));
+    assert!(!Rejection::Dropped.accepts(&go, &[], false));
+    assert!(!Rejection::Dropped.accepts(&go, &go, false));
+    assert!(!Rejection::Dropped.accepts(&go, &go[2..3], false));
+    assert!(Rejection::Dropped.accepts(&go, &[], true));
     assert!(Rejection::Output(0).accepts(
         &[json!([0, null]), json!([null, 3])],
         &[json!([0, null])],
