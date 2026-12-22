@@ -271,6 +271,14 @@ struct OutletState {
 /// waits in its task's sink like a numbered one, and close, a failure or a
 /// KILL wake it the same way (`take_waiting`). Numbered outputs keep their
 /// order: the tail opens only after the last of them was accepted.
+///
+/// A read of the ordered input that fails with the child's own error
+/// (#216, `Outlet::order_end_failed`) ends the input there: it issued no
+/// number, and its task fails the run once every number issued is done
+/// (`Outlet::fail_in_order`, a task holding no number). The tail would go
+/// after that error, as the native parent stops at its child's error, so it
+/// never opens: a tail publication, whether it arrives before or after that
+/// error, waits until the run fails and then fails with it.
 struct OrderState {
     next_release: u64,
     // Per task: the number of the input it works on, until it asks for its
@@ -284,6 +292,9 @@ struct OrderState {
     // The numbers the ordered input issued in all, once its read reached
     // its end. Its last read issues none.
     issued: Option<u64>,
+    // The ordered input's last read failed with the child's error: the
+    // tail stays closed (the run fails once the inputs ended).
+    read_failed: bool,
     // The tasks whose publication waits in the tail, in arrival order. The
     // first goes on once the inputs ended; the next once it was accepted.
     tail: VecDeque<usize>,
@@ -299,6 +310,7 @@ impl OrderState {
             done: std::collections::BTreeSet::new(),
             waiting: (0..tasks).map(|_| None).collect(),
             issued: None,
+            read_failed: false,
             tail: VecDeque::new(),
             tail_rows: 0,
         }
@@ -338,10 +350,12 @@ impl OrderState {
     }
 
     /// The ordered input's read reached its end after issuing `issued`
-    /// numbers. Returns the waiting publications if the inputs ended.
-    fn end_input(&mut self, issued: u64) -> Vec<Waker> {
+    /// numbers, or, `failed`, the child's error there. Returns the waiting
+    /// publications (and failures) if the inputs ended.
+    fn end_input(&mut self, issued: u64, failed: bool) -> Vec<Waker> {
         debug_assert!(self.issued.is_none_or(|before| before == issued));
         self.issued = Some(issued);
+        self.read_failed |= failed;
         if self.inputs_ended() {
             self.take_waiting()
         } else {
@@ -350,12 +364,13 @@ impl OrderState {
     }
 
     /// Whether `task`'s tail publication may go on now; queues it in
-    /// arrival order on its first call.
+    /// arrival order on its first call. Never after a failed read: the
+    /// run's failure, not the tail, follows the inputs then.
     fn tail_turn(&mut self, task: usize) -> bool {
         if !self.tail.contains(&task) {
             self.tail.push_back(task);
         }
-        self.inputs_ended() && self.tail.front() == Some(&task)
+        self.inputs_ended() && !self.read_failed && self.tail.front() == Some(&task)
     }
 
     /// The tail's first publication was accepted with `rows`: the next one
@@ -1084,11 +1099,24 @@ impl Outlet {
     /// numbers (`OrderState::end_input`): once they are all done, the
     /// unsequenced tail goes on. Called with no lock of the read held.
     fn order_end(&self, issued: u64) {
+        self.end_order(issued, false);
+    }
+
+    /// The ordered input's read failed with the child's own error after
+    /// `issued` numbers (#216): the input ends there, as at its end, and
+    /// the task that asked for that read fails the run once they are all
+    /// done (`fail_in_order`); the unsequenced tail stays closed
+    /// (`OrderState`). Called with no lock of the read held.
+    fn order_end_failed(&self, issued: u64) {
+        self.end_order(issued, true);
+    }
+
+    fn end_order(&self, issued: u64, failed: bool) {
         let mut state = lock(&self.state);
         let Some(order) = state.order.as_mut() else {
             return;
         };
-        let wake = order.end_input(issued);
+        let wake = order.end_input(issued, failed);
         drop(state);
         for publisher in wake {
             publisher.wake();
@@ -1108,8 +1136,11 @@ impl Outlet {
     /// before it. An earlier input's failure fails the run first; this one
     /// then only returns. A task holding no input number (its drain, after
     /// it took its source's end) fails once every ordered input has ended,
-    /// as its outputs would go after them (`OrderState`, the tail). Without
-    /// an order the run fails now.
+    /// as its outputs would go after them (`OrderState`, the tail). So does
+    /// the task whose read of the ordered input failed with the child's
+    /// error (`NativeInput`, #216): that read issued no number, and every
+    /// number issued before it goes first. Without an order the run fails
+    /// now.
     async fn fail_in_order(
         &self,
         statement: &crate::StatementMemory,
