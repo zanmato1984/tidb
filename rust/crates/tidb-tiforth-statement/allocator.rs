@@ -135,32 +135,36 @@ impl ChargeFloor {
     /// up-front charge made while `statement` runs (Open, first Next). The
     /// grants under the floor charge nothing: this is the charge that can
     /// exceed the quota for them, as the native executor's own Consume
-    /// does. A host-parity limit armed for the next grant
-    /// (`host_parity_limit_next_grant`) applies to it when it grows the
-    /// statement; the caller checks the statement after it.
+    /// does. In a build with host-parity hooks (`test-util`), a limit armed
+    /// for the next grant (`host_parity_limit_next_grant`) applies to it
+    /// when it grows the statement; the caller checks the statement after
+    /// it. Without them it is the native charge alone.
     pub fn charge_floor(&self, statement: &StatementMemory, floor: i64) {
         let delta = self.change(|state| state.floor = floor);
-        if delta <= 0 || LIMITS_ARMED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            self.adjust(delta);
+        #[cfg(any(test, feature = "test-util"))]
+        if delta > 0 && LIMITS_ARMED.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            // As a grant's charge, alone: the statement's other gated charges
+            // come before or after an armed refusal, not during it.
+            statement.tiforth_account().with_tracker_alone(|_| {
+                if take_limit_next_grant(statement, NATIVE_CHARGE_SITE) {
+                    // Recorded before the charge: its limit action stops the
+                    // statement, and another task can return that stop to the
+                    // writer before this one returns (#216).
+                    record_refusal(statement, NATIVE_CHARGE_SITE, delta);
+                    consume_limited(statement, &self.tracker, delta);
+                    debug_assert!(
+                        statement.check().is_err(),
+                        "an armed refusal left the statement running"
+                    );
+                } else {
+                    self.adjust(delta);
+                }
+            });
             return;
         }
-        // As a grant's charge, alone: the statement's other gated charges
-        // come before or after an armed refusal, not during it.
-        statement.tiforth_account().with_tracker_alone(|_| {
-            if take_limit_next_grant(statement, NATIVE_CHARGE_SITE) {
-                // Recorded before the charge: its limit action stops the
-                // statement, and another task can return that stop to the
-                // writer before this one returns (#216).
-                record_refusal(statement, NATIVE_CHARGE_SITE, delta);
-                consume_limited(statement, &self.tracker, delta);
-                debug_assert!(
-                    statement.check().is_err(),
-                    "an armed refusal left the statement running"
-                );
-            } else {
-                self.adjust(delta);
-            }
-        });
+        #[cfg(not(any(test, feature = "test-util")))]
+        let _ = statement;
+        self.adjust(delta);
     }
 
     /// The floor, the live bytes, and the charge.
@@ -191,6 +195,11 @@ impl Drop for ChargeFloor {
     }
 }
 
+// Host parity hooks: only this crate's tests and builds with the
+// `test-util` feature have them (#216). Without it, no allocation takes a
+// global lock, keeps a record or logs for them, and none reads whether a
+// limit is armed: each charges as the native executor alone.
+//
 // Host parity hooks follow the session that owns the statement, not the
 // thread that allocates: a TiForth step can run on any host worker. Each
 // entry holds its session tracker weakly, not its address: while the entry
@@ -198,17 +207,21 @@ impl Drop for ChargeFloor {
 // session can reuse that address and find the entry as its own. Entries of
 // a session already dropped are discarded (a refusal no test takes, a
 // limit or a log a test armed and never ended).
+#[cfg(any(test, feature = "test-util"))]
 type HostParitySession = std::sync::Weak<Tracker>;
 
+#[cfg(any(test, feature = "test-util"))]
 fn host_parity_session(statement: &StatementMemory) -> HostParitySession {
     Arc::downgrade(statement.session_tracker())
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn is_session(owner: &HostParitySession, statement: &StatementMemory) -> bool {
     std::ptr::eq(owner.as_ptr(), Arc::as_ptr(statement.session_tracker()))
 }
 
 /// Drops the entries of sessions already dropped, and as many from `armed`.
+#[cfg(any(test, feature = "test-util"))]
 fn discard_dropped<T>(
     entries: &mut Vec<(HostParitySession, T)>,
     armed: Option<&std::sync::atomic::AtomicUsize>,
@@ -221,12 +234,15 @@ fn discard_dropped<T>(
 }
 
 // Armed sessions, each with the site it limits (`None`: any site).
+#[cfg(any(test, feature = "test-util"))]
 static LIMIT_NEXT_GRANT: std::sync::Mutex<Vec<(HostParitySession, Option<SiteId>)>> =
     std::sync::Mutex::new(Vec::new());
 // Armed hooks; the allocation path reads only this while none is armed.
+#[cfg(any(test, feature = "test-util"))]
 static LIMITS_ARMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Limit the session to fail the next nonempty grant of this statement's session.
+#[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_limit_next_grant(statement: &StatementMemory) {
     arm_limit(statement, None);
 }
@@ -235,10 +251,12 @@ pub fn host_parity_limit_next_grant(statement: &StatementMemory) {
 /// `site` only: the grants at other sites before it charge as without a
 /// limit. It stands for a quota between the statement before that grant
 /// and after it.
+#[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_limit_next_grant_at(statement: &StatementMemory, site: SiteId) {
     arm_limit(statement, Some(site));
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn arm_limit(statement: &StatementMemory, site: Option<SiteId>) {
     let mut armed = LIMIT_NEXT_GRANT
         .lock()
@@ -249,6 +267,7 @@ fn arm_limit(statement: &StatementMemory, site: Option<SiteId>) {
     LIMITS_ARMED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn take_limit_next_grant(statement: &StatementMemory, site: SiteId) -> bool {
     if LIMITS_ARMED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return false;
@@ -269,15 +288,19 @@ fn take_limit_next_grant(statement: &StatementMemory, site: SiteId) -> bool {
 }
 
 // A recording session's grants: site, size class and growth.
+#[cfg(any(test, feature = "test-util"))]
 type GrantLog = Vec<(SiteId, i64, i64)>;
 
+#[cfg(any(test, feature = "test-util"))]
 static GRANT_LOGS: std::sync::Mutex<Vec<(HostParitySession, GrantLog)>> =
     std::sync::Mutex::new(Vec::new());
 // Recording sessions; the allocation path reads only this while none records.
+#[cfg(any(test, feature = "test-util"))]
 static GRANTS_RECORDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Record each grant of this statement's session from now on: its site, its
 /// class and what it charged (0 for a grant a floor absorbs).
+#[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_record_grants(statement: &StatementMemory) {
     let mut logs = GRANT_LOGS
         .lock()
@@ -289,6 +312,7 @@ pub fn host_parity_record_grants(statement: &StatementMemory) {
 }
 
 /// How many grants this statement's session has recorded so far, if it records.
+#[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_recorded_grants(statement: &StatementMemory) -> Option<usize> {
     if GRANTS_RECORDED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return None;
@@ -302,6 +326,7 @@ pub fn host_parity_recorded_grants(statement: &StatementMemory) -> Option<usize>
 }
 
 /// Stop recording this statement's session; its grants as `(site, class, charged)`.
+#[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_take_grants(statement: &StatementMemory) -> Vec<(SiteId, i64, i64)> {
     let mut logs = GRANT_LOGS
         .lock()
@@ -314,6 +339,7 @@ pub fn host_parity_take_grants(statement: &StatementMemory) -> Vec<(SiteId, i64,
     logs.swap_remove(index).1
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn record_grant(statement: &StatementMemory, site: SiteId, class: i64, grow: i64) {
     if GRANTS_RECORDED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         return;
@@ -331,6 +357,7 @@ fn record_grant(statement: &StatementMemory, site: SiteId, class: i64, grow: i64
 
 /// The site recorded for a refused [`ChargeFloor::charge_floor`]: the
 /// native executor's up-front charge, made at no TiForth allocation site.
+#[cfg(any(test, feature = "test-util"))]
 pub const NATIVE_CHARGE_SITE: SiteId = SiteId::host(0);
 
 /// Charges `grow` to `tracker` as a charge that reaches the session's
@@ -339,11 +366,19 @@ pub const NATIVE_CHARGE_SITE: SiteId = SiteId::host(0);
 /// through the entry a reached limit runs them by. The session's limit is
 /// never changed, so no other charge of the statement, on any thread, can
 /// reach it in this one's place (#tiforth-general:#50).
+#[cfg(any(test, feature = "test-util"))]
 fn consume_limited(statement: &StatementMemory, tracker: &Arc<Tracker>, grow: i64) {
     if !tracker.consume_and_check_exceed(grow) {
         statement.session_tracker().run_limit_actions();
     }
 }
+
+// The row budget trace (`TIFORTH_ROW_BUDGET_TRACE`): each charge and refund
+// with its tracker's books, for host parity's diagnostic traces. Like the
+// hooks above, only this crate's tests and `test-util` builds have it
+// (#216); elsewhere it expands to nothing, and no charge reads the
+// environment or logs.
+#[cfg(any(test, feature = "test-util"))]
 macro_rules! row_budget_event {
     ($phase:literal, $bytes:expr, $tracker:ident) => {{
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -360,12 +395,18 @@ macro_rules! row_budget_event {
         }
     }};
 }
+#[cfg(not(any(test, feature = "test-util")))]
+macro_rules! row_budget_event {
+    ($phase:literal, $bytes:expr, $tracker:ident) => {};
+}
 
 // Each refusal: its session, and its site and bytes.
+#[cfg(any(test, feature = "test-util"))]
 static REFUSALS: std::sync::Mutex<Vec<(HostParitySession, (SiteId, i64))>> =
     std::sync::Mutex::new(Vec::new());
 
 /// The refused allocation recorded for this statement's session, if any.
+#[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_take_refusal(statement: &StatementMemory) -> Option<(SiteId, i64)> {
     let mut refusals = REFUSALS
         .lock()
@@ -498,6 +539,9 @@ pub fn retain_bytes_on(
     site: SiteId,
     floor: Option<&Arc<ChargeFloor>>,
 ) -> Result<RetainedBytes, MemoryError> {
+    // Host parity records a refusal at `site` (`record_refusal`).
+    #[cfg(not(any(test, feature = "test-util")))]
+    let _ = site;
     let bytes = i64::try_from(bytes).map_err(|_| MemoryError::InvalidLayout)?;
     let account = statement.tiforth_account();
     let owner = floor.map_or(Owner::Statement, |floor| Owner::Floor(floor.clone()));
@@ -526,6 +570,7 @@ pub fn retain_bytes_on(
         }
         row_budget_event!("charge", grow, tracker);
         let outcome = statement.check().map_err(|_| MemoryError::Denied);
+        #[cfg(any(test, feature = "test-util"))]
         if outcome.is_err() {
             record_refusal(statement, site, bytes);
         }
@@ -542,6 +587,9 @@ pub fn try_spill_buffer(
     size: usize,
     site: SiteId,
 ) -> Result<Option<SpillBuffer>, MemoryError> {
+    // Host parity records a refusal at `site` (`record_refusal`).
+    #[cfg(not(any(test, feature = "test-util")))]
+    let _ = site;
     let account = statement.tiforth_account();
     let Some(permit) = account.reserve_spill_buffer(size) else {
         return Ok(None);
@@ -576,6 +624,7 @@ pub fn try_spill_buffer(
         tracker.consume(bytes);
         row_budget_event!("charge", bytes, tracker);
         if statement.check().is_err() {
+            #[cfg(any(test, feature = "test-util"))]
             record_refusal(statement, site, bytes);
             return Err(MemoryError::Denied);
         }
@@ -607,6 +656,7 @@ impl Drop for Origin {
         if self.bytes != 0 {
             self.account.with_tracker(|statement_tracker| {
                 self.owner.release(statement_tracker, self.bytes);
+                #[cfg(any(test, feature = "test-util"))]
                 let tracker = self.owner.tracker(statement_tracker);
                 row_budget_event!("refund", self.bytes, tracker);
             });
@@ -632,6 +682,7 @@ impl HostRelease for Origin {
     }
 }
 
+#[cfg(any(test, feature = "test-util"))]
 fn record_refusal(statement: &StatementMemory, site: SiteId, bytes: i64) {
     let mut refusals = REFUSALS
         .lock()
@@ -684,7 +735,9 @@ impl HostAllocator for StatementAllocator {
             // absorbs adds nothing to the statement: no limit can refuse it.
             let grow = self.1.grow(class);
 
+            #[cfg(any(test, feature = "test-util"))]
             let armed = grow > 0 && take_limit_next_grant(statement, site);
+            #[cfg(any(test, feature = "test-util"))]
             if armed {
                 // Recorded before the charge: its limit action stops the
                 // statement, and another task can return that stop to the
@@ -694,14 +747,21 @@ impl HostAllocator for StatementAllocator {
             } else if grow != 0 {
                 tracker.consume(grow);
             }
+            #[cfg(not(any(test, feature = "test-util")))]
+            if grow != 0 {
+                tracker.consume(grow);
+            }
             row_budget_event!("charge", grow, tracker);
+            #[cfg(any(test, feature = "test-util"))]
             record_grant(statement, site, class, grow);
             if statement.check().is_err() {
+                #[cfg(any(test, feature = "test-util"))]
                 if !armed {
                     record_refusal(statement, site, class);
                 }
                 return Err(MemoryError::Denied);
             }
+            #[cfg(any(test, feature = "test-util"))]
             debug_assert!(!armed, "an armed refusal left the statement running");
             Ok(())
         };
@@ -709,11 +769,15 @@ impl HostAllocator for StatementAllocator {
         // statement's other gated charges come before or after the refused
         // one, not during it. The refusal itself changes no limit
         // (`consume_limited`).
-        if LIMITS_ARMED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        #[cfg(any(test, feature = "test-util"))]
+        let charged = if LIMITS_ARMED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             account.with_tracker(charge_here)
         } else {
             account.with_tracker_alone(charge_here)
-        }?;
+        };
+        #[cfg(not(any(test, feature = "test-util")))]
+        let charged = account.with_tracker(charge_here);
+        charged?;
         let origin = Arc::new(charge);
         let ptr = if physical.size() == 0 {
             NonNull::new(physical.align() as *mut u8).expect("layout alignment is nonzero")
