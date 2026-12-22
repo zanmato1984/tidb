@@ -1271,3 +1271,21 @@ mod field_name_tests {
         assert_eq!(label_of("select (select 1)"), "(select 1)");
     }
 }
+
+#[cfg(feature = "test-util")]
+pub use physical_builder::reader_replay;
+#[cfg(feature = "tiforth")]
+pub use physical_builder::row_bound_projection;
+pub use physical_builder::{
+    begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture,
+};
+#[cfg(any(test, feature = "test-util"))]
+pub use physical_builder::{capture_routes, CapturedRoute};
+#[cfg(all(test, feature = "tiforth"))]
+pub(crate) use physical_builder::{
+    native_reads_here, record_next_rows, route_join_type_for_test, run_steps_off_writer,
+    writer_takes_no_steps,
+};
+
+#[cfg(feature = "tiforth-count-test")]
+pub use physical_builder::inject_count_write_failure;

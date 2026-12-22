@@ -23,6 +23,60 @@ use crate::tests_support::row_text;
 use crate::Session;
 
 #[test]
+fn prepared_unsigned_range_subtraction_follows_each_execute_sql_mode() {
+    for modes in [
+        ["", "NO_UNSIGNED_SUBTRACTION"],
+        ["NO_UNSIGNED_SUBTRACTION", ""],
+    ] {
+        let mut session = Session::new();
+        for sql in [
+            "USE test",
+            "CREATE TABLE rup (g BIGINT NOT NULL, k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g,k,id) CLUSTERED)",
+            "INSERT INTO rup VALUES (1,0,1,1),(1,3,2,2),(1,7,3,3)",
+            "SET tidb_window_concurrency=1",
+            "SET tidb_enable_prepared_plan_cache=ON",
+        ] {
+            session.run(sql).unwrap();
+        }
+        session
+            .run(&format!("SET sql_mode='{}'", modes[0]))
+            .unwrap();
+        session
+            .run("PREPARE rp FROM 'SELECT id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY k RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS j FROM rup ORDER BY id'")
+            .unwrap();
+        // Execute in both modes, then revisit the first mode, with the
+        // same prepared statement and plan cache throughout.
+        for (mode, cached) in [
+            (modes[0], "0"),
+            (modes[0], "1"),
+            (modes[1], "0"),
+            (modes[1], "1"),
+            (modes[0], "1"),
+        ] {
+            session.run(&format!("SET sql_mode='{mode}'")).unwrap();
+            let (result, routes) =
+                tidb_executor::driver::capture_routes(|| session.run("EXECUTE rp"));
+            crate::tests_support::assert_tiforth_route(&routes, "Window");
+            if mode.is_empty() {
+                let error = result.unwrap_err().to_mysql_error();
+                assert_eq!(error.code, 1690);
+                assert_eq!(&error.state, b"22003");
+                assert_eq!(
+                    error.message,
+                    "BIGINT UNSIGNED value is out of range in '(test.rup.k - 5)'"
+                );
+            } else {
+                assert_eq!(
+                    row_text(result),
+                    [["1", "[1]"], ["2", "[1, 2]"], ["3", "[2, 3]"]]
+                );
+            }
+            assert_eq!(cache_flag(&mut session), cached, "EXECUTE under {mode:?}");
+        }
+    }
+}
+
+#[test]
 fn binary_prepared_execution_reuses_select_plan() {
     let mut session = Session::new();
     session
@@ -2991,4 +3045,115 @@ fn test_table_mode_resolve_context() {
         .to_mysql_error();
     assert_eq!(error.code, 8258);
     assert_eq!(error.message, "Table t is in mode Restore");
+}
+
+/// A prepared execution's TiForth Window read through a cursor, a few rows
+/// per pull (#refine:#154): every row once, in order, as the plain query
+/// returns them.
+#[test]
+fn a_prepared_window_cursor_returns_each_row_once() {
+    use crate::domain::resultset_source::ResultSetSource;
+    use crate::domain::session_api::GeneralExecuteOutcome;
+    let mut session = Session::new();
+    // `tidb_max_chunk_size` cannot go below 32 (Go `maxChunkSizeLowerBound`),
+    // so the table holds 80 rows to need more than one pull.
+    let values = (1..=80)
+        .map(|id| {
+            let v = if id % 7 == 0 {
+                "NULL".to_owned()
+            } else {
+                (id * 10).to_string()
+            };
+            format!("({},{id},{v})", id % 3 + 1)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    for sql in [
+        "CREATE TABLE wc (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)".to_owned(),
+        format!("INSERT INTO wc VALUES {values}"),
+        "SET tidb_window_concurrency=1".to_owned(),
+        "SET tidb_init_chunk_size=2".to_owned(),
+        "SET tidb_max_chunk_size=32".to_owned(),
+    ] {
+        session.run(&sql).unwrap();
+    }
+    let sql = "SELECT g, id, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS r FROM wc";
+    let expected = row_text(session.run(sql));
+    assert_eq!(expected.len(), 80);
+    let prepared = crate::tests_support::prepare_binary(&mut session, sql);
+    let (fetched, routes) = tidb_executor::driver::capture_routes(|| {
+        let GeneralExecuteOutcome::Rows(mut result) =
+            session.node_conn().execute_general(&prepared, &[]).unwrap()
+        else {
+            panic!("SELECT must retain its executor");
+        };
+        let source = result.source();
+        let mut chunk = source.new_chunk().expect("an executor's chunk");
+        let mut rows = Vec::new();
+        let mut pulls = 0;
+        loop {
+            source.next_chunk(&mut chunk).unwrap();
+            if chunk.num_rows() == 0 {
+                break;
+            }
+            pulls += 1;
+            for i in 0..chunk.num_rows() {
+                let row = chunk.get_row(i);
+                rows.push(
+                    (0..4)
+                        .map(|c| {
+                            if row.is_null(c) {
+                                "NULL".to_owned()
+                            } else {
+                                row.get_int64(c).to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        source.close().unwrap();
+        assert!(pulls > 1, "one pull returned every row");
+        rows
+    });
+    assert_eq!(fetched, expected);
+    crate::tests_support::assert_tiforth_route(&routes, "Window");
+}
+
+/// A prepared Window whose frame offset is a parameter (#refine:#154): each
+/// EXECUTE rebuilds with its own offset, on TiForth with the switch on, and
+/// returns what the same frame written as a literal returns. Go refuses to
+/// cache such a plan ("query has ? in window function frames is
+/// un-cacheable"), so no EXECUTE comes from the cache.
+///
+/// The frame is ROWS: a RANGE offset parameter does not PREPARE on the Rust
+/// planner (3586), because `build_window_function_frame_bound` lacks Go's
+/// `ParamMarkerInPrepareChecker` skip (logical_plan_builder.go:6926). That
+/// native defect is recorded separately; this test does not depend on it.
+#[test]
+fn a_prepared_window_frame_offset_follows_each_executes_parameter() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE wp (g BIGINT NOT NULL, k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        "INSERT INTO wp VALUES (1,0,1,1),(1,2,2,2),(1,3,3,3),(1,7,4,4),(2,1,5,5),(2,4,6,6),(2,9,7,NULL)",
+        "SET tidb_window_concurrency=1",
+        "SET tidb_enable_prepared_plan_cache=ON",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let frame = |offset: &str| {
+        format!("SELECT id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN {offset} PRECEDING AND CURRENT ROW) AS j FROM wp ORDER BY id")
+    };
+    session
+        .run(&format!("PREPARE wq FROM '{}'", frame("?")))
+        .unwrap();
+    for offset in [1, 1, 4, 0] {
+        let expected = row_text(session.run(&frame(&offset.to_string())));
+        session.run(&format!("SET @o = {offset}")).unwrap();
+        let (result, routes) =
+            tidb_executor::driver::capture_routes(|| session.run("EXECUTE wq USING @o"));
+        assert_eq!(row_text(result), expected, "offset {offset}");
+        assert_eq!(cache_flag(&mut session), "0", "offset {offset}");
+        crate::tests_support::assert_tiforth_route(&routes, "Window");
+    }
 }
