@@ -857,6 +857,34 @@ impl Expression {
             _ => None,
         }
     }
+
+    /// Detaches parameter and deferred markers after their current values
+    /// have been materialized, as an executor's own copy of a cached
+    /// physical expression needs. The cache-owned tree keeps its markers.
+    pub fn detach_parameter_markers(&mut self) {
+        // Test builds with the built-plan check: list the calls a parameter
+        // left on a build-time refusal before the markers go (#refine:#172).
+        #[cfg(all(feature = "tiforth-binding", any(test, feature = "tiforth-plan-check")))]
+        crate::tiforth_binding::note_parameter_refusals(self);
+        self.detach_markers();
+    }
+
+    pub(crate) fn detach_markers(&mut self) {
+        match self {
+            Expression::Column(_)
+            | Expression::CorrelatedColumn(_)
+            | Expression::ScalarSubQuery(_) => {}
+            Expression::Constant(constant) => {
+                constant.param_marker = None;
+                constant.deferred_expr = None;
+            }
+            Expression::ScalarFunction(function) => {
+                for argument in &mut function.args {
+                    argument.detach_markers();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
