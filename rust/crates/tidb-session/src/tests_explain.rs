@@ -9432,6 +9432,58 @@ fn an_index_lookup_takes_its_chunks_from_the_session_allocator_as_native_under_r
     assert_eq!(routed, native);
 }
 
+/// A direct column needs no additional Arrow result allocation. The route
+/// reads one native child chunk and preserves the five-worker charge floor
+/// through delivery. Native Go grows its parallel worker output chunk.
+#[test]
+fn a_routed_parallel_passthrough_projection_keeps_its_memory_floor() {
+    const NAME: &str =
+        "tests_explain::a_routed_parallel_passthrough_projection_keeps_its_memory_floor";
+    const CHILD: &str = "TIDB_TEST_PARALLEL_PASSTHROUGH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .env("TIDB_TIFORTH_ENABLED", "on")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))")
+        .unwrap();
+    let values = (1..=100)
+        .map(|row| format!("({row},{row},{row})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    let sql = "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 50";
+    session.run(sql).unwrap();
+    let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
+    let projection = rows
+        .iter()
+        .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == "Projection_4")
+        .unwrap_or_else(|| panic!("no Projection_4 in {rows:?}"));
+    assert_eq!(projection[2], "50", "{projection:?}");
+    assert!(projection[5].contains("Concurrency:5"), "{projection:?}");
+    let routed = tidb_executor::tiforth_built();
+    assert_eq!(
+        projection[5].contains("boundary:{"),
+        routed,
+        "{projection:?}"
+    );
+    if routed {
+        assert_eq!(projection[7], "5.57 KB", "{projection:?}");
+    }
+}
+
 /// Go's index worker decodes into one chunk from the session's allocator
 /// (`prepareHandleFetch`: `AllocPool.Alloc(indexTypes, MaxChunkSize,
 /// MaxChunkSize)`) and each table task's reader fills chunks from it

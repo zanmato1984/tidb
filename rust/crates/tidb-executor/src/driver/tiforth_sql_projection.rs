@@ -31,7 +31,7 @@ mod tiforth_window_values;
 use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
-use tidb_tiforth_statement::ChargeFloor;
+use tidb_tiforth_statement::{input_sites, ChargeFloor, PROJECTION_OUTPUT_OBJECTS};
 use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::{BoundExpression, EvaluationMode, OutputEffectOrder};
 use tiforth_functions::{
@@ -2014,8 +2014,7 @@ fn kernel_failures_without_a_condition_have_go_text() {
 
 // Transitional native Chunk -> Arrow terminal. Every data/validity buffer is
 // admitted by this statement; the pipe receives immutable owned Arrow arrays.
-/// Integers narrowed from 8-byte Chunk cells to their declared width.
-pub(crate) const NARROWED_INTEGERS: u16 = 0x4913;
+pub(crate) use tidb_tiforth_statement::input_sites::NARROWED_INTEGERS;
 
 fn admitted<T: ArrowNativeType>(
     count: usize,
@@ -2043,7 +2042,7 @@ fn validity(
     let mut bits = if nullable {
         Some(
             BitmapLayout::try_new(chunk.num_rows(), 0)
-                .and_then(|l| l.try_allocate(memory, SiteId::host(0x4905)))
+                .and_then(|l| l.try_allocate(memory, SiteId::host(input_sites::VALIDITY)))
                 .map_err(|e| ArrowError::MemoryError(format!("{e:?}")))?,
         )
     } else {
@@ -2146,7 +2145,7 @@ fn byte_column(
             "native Arrow input exceeds layout".into(),
         ))?,
         memory,
-        0x4906,
+        input_sites::BYTE_OFFSETS,
     )?;
     // A page without a selection has the Chunk's offsets and bytes in
     // Arrow's layout, but for the offsets' width: one copy of the bytes and
@@ -2173,7 +2172,7 @@ fn byte_column(
                     (Ok(start), Ok(end)) => data.get(start..end).ok_or_else(overflow)?,
                     _ => return Err(overflow()),
                 };
-                let mut bytes = admitted::<u8>(source.len(), memory, 0x4907)?;
+                let mut bytes = admitted::<u8>(source.len(), memory, input_sites::BYTE_VALUES)?;
                 bytes.as_mut_bytes().copy_from_slice(source);
                 Ok(bytes)
             })())
@@ -2205,7 +2204,7 @@ fn byte_column(
         }
         dst.copy_from_slice(&end.to_ne_bytes());
     }
-    let mut bytes = admitted::<u8>(end as usize, memory, 0x4907)?;
+    let mut bytes = admitted::<u8>(end as usize, memory, input_sites::BYTE_VALUES)?;
     let mut dest = bytes.as_mut_bytes();
     for i in 0..rows {
         let row = chunk.get_row(i);
@@ -2291,7 +2290,7 @@ fn vector_column(
             vector_payload(cells.get(physical))
         }
     };
-    let mut offsets = admitted::<i32>(rows + 1, memory, 0x490b)?;
+    let mut offsets = admitted::<i32>(rows + 1, memory, input_sites::VECTOR_OFFSETS)?;
     let mut count = 0i32;
     for (index, target) in offsets.as_mut_bytes().chunks_exact_mut(4).enumerate() {
         if index > 0 {
@@ -2302,7 +2301,7 @@ fn vector_column(
         }
         target.copy_from_slice(&count.to_ne_bytes());
     }
-    let mut values = admitted::<f32>(count as usize, memory, 0x4904)?;
+    let mut values = admitted::<f32>(count as usize, memory, input_sites::VALUES)?;
     let mut output = values.as_mut_bytes().chunks_exact_mut(4);
     for row in 0..rows {
         for lane in payload(row)?.chunks_exact(4) {
@@ -2479,7 +2478,7 @@ fn convert_input_page(
         let valid = validity(chunk, slot, field.is_nullable() || stores_null, memory)?;
         macro_rules! primitive {
             ($t:ty,$array:ty) => {{
-                let mut values = admitted::<$t>(rows, memory, 0x4904)?;
+                let mut values = admitted::<$t>(rows, memory, input_sites::VALUES)?;
                 // All admitted numeric Chunk columns use native-endian fixed cells.
                 // Borrow the backing storage once, including for a frozen reader page.
                 let column = chunk.column(slot);
@@ -2581,7 +2580,7 @@ fn convert_input_page(
             // Only a bound aggregate subtotal requests an Int64 Arrow
             // carrier for a native unsigned LongLong declaration.
             DataType::Int64 if ty.code() == FieldTypeCode::LongLong && ty.is_unsigned() => {
-                let mut values = admitted::<i64>(rows, memory, 0x4904)?;
+                let mut values = admitted::<i64>(rows, memory, input_sites::VALUES)?;
                 for (row, dst) in values.as_mut_bytes().chunks_exact_mut(8).enumerate() {
                     let row = chunk.get_row(row);
                     if !row.is_null(slot) {
@@ -2771,8 +2770,7 @@ struct RetainedSqlPage {
 
 type RetainedBytes = tidb_tiforth_statement::RetainedBytes;
 
-const PROJECTION_INPUT_OBJECTS: SiteId = SiteId::host(0x4910);
-const PROJECTION_OUTPUT_OBJECTS: SiteId = SiteId::host(0x4911);
+const PROJECTION_INPUT_OBJECTS: SiteId = SiteId::host(input_sites::PROJECTION_OBJECTS);
 const DELIVERY_OBJECTS: SiteId = SiteId::host(0x4912);
 
 #[derive(Default)]
@@ -5739,6 +5737,289 @@ mod batch_page_tests {
             }
         }
         chunk
+    }
+
+    #[test]
+    fn projection_attributes_only_the_buffers_it_delivers() {
+        use arrow_array::Decimal128Array;
+        use tiforth_functions::{
+            cast::CivilTimeZone,
+            scalar::{CallOptions, Scalar, ScalarFunction, BIGINT},
+            statement::StatementSettings,
+        };
+        use tiforth_types::statement::{KnownSourceFlags, RawSourceFlags, SourceErrorLevel};
+
+        // At 1,023 rows the string offsets and the eight-byte values both
+        // land on allocator size classes. The reported charge is comparable
+        // to the Arrow backing capacities even when jemalloc is selected.
+        const RESULTS: usize = 1023;
+        let string_type = field_type(&declared(
+            FieldTypeCode::Varchar,
+            16,
+            0,
+            "utf8mb4_bin",
+            false,
+        ))
+        .unwrap();
+        let decimal_type =
+            field_type(&declared(FieldTypeCode::NewDecimal, 20, 2, "", false)).unwrap();
+        let fields = [
+            ("number", BIGINT, false),
+            ("label", string_type, true),
+            ("left", BIGINT, true),
+            ("right", BIGINT, true),
+            ("decimal_left", decimal_type, true),
+            ("decimal_right", decimal_type, true),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (name, sql_type, nullable))| LogicalField {
+            id: id as u64,
+            name,
+            sql_type,
+            nullable,
+        })
+        .collect::<Vec<_>>();
+        let schema = LogicalSchema::new(&fields).unwrap();
+        let nullable_decimal = || {
+            Decimal128Array::from_iter((0..RESULTS).map(|row| (row != 1).then_some(row as i128)))
+                .with_precision_and_scale(20, 2)
+                .unwrap()
+        };
+        let input = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(
+                fields
+                    .iter()
+                    .map(|field| {
+                        field
+                            .sql_type
+                            .arrow_field(field.name, field.nullable)
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    (0..RESULTS).map(|row| 10_000_000 + row as i64),
+                )),
+                Arc::new(BinaryArray::from_iter(
+                    (0..RESULTS).map(|row| (row != 1).then_some(b"four")),
+                )),
+                Arc::new(Int64Array::from_iter(
+                    (0..RESULTS).map(|row| (row != 1).then_some(row as i64)),
+                )),
+                Arc::new(Int64Array::from_iter(
+                    (0..RESULTS).map(|row| (row != 2).then_some(row as i64)),
+                )),
+                Arc::new(nullable_decimal()),
+                Arc::new(nullable_decimal()),
+            ],
+        )
+        .unwrap();
+        let input_arrays: Vec<_> = input
+            .columns()
+            .iter()
+            .map(|array| array.to_data())
+            .collect();
+        let input_buffers = input_arrays
+            .iter()
+            .flat_map(|data| {
+                data.buffers()
+                    .iter()
+                    .chain(data.nulls().map(|nulls| nulls.buffer()))
+            })
+            .map(|buffer| buffer.data_ptr())
+            .collect::<std::collections::HashSet<_>>();
+        let number = BoundExpression::column(0, schema).unwrap();
+        let text = BoundExpression::column(1, schema).unwrap();
+        let literal = |n| BoundExpression::literal(BIGINT, Scalar::I64(Some(n))).unwrap();
+        let sum =
+            BoundExpression::call(ScalarFunction::PlusInt, [number.clone(), literal(1)]).unwrap();
+        let nested =
+            BoundExpression::call(ScalarFunction::MultiplyInt, [sum.clone(), literal(2)]).unwrap();
+        let concat = BoundExpression::call_with_options(
+            ScalarFunction::Concat,
+            [text.clone(), text],
+            CallOptions::result(string_type),
+        )
+        .unwrap();
+        let cast_char = BoundExpression::call_with_options(
+            ScalarFunction::CastSignedAsBytes,
+            [number.clone()],
+            CallOptions::result(string_type),
+        )
+        .unwrap();
+        let cast_decimal = BoundExpression::call_with_options(
+            ScalarFunction::CastIntAsDecimal,
+            [number.clone()],
+            CallOptions::result(decimal_type),
+        )
+        .unwrap();
+        let nullable_sum = BoundExpression::call(
+            ScalarFunction::PlusInt,
+            [
+                BoundExpression::column(2, schema).unwrap(),
+                BoundExpression::column(3, schema).unwrap(),
+            ],
+        )
+        .unwrap();
+        let product_type =
+            field_type(&declared(FieldTypeCode::NewDecimal, 40, 4, "", false)).unwrap();
+        let working_decimal = BoundExpression::call_with_options(
+            ScalarFunction::MultiplyDecimal,
+            [
+                BoundExpression::column(4, schema).unwrap(),
+                BoundExpression::column(5, schema).unwrap(),
+            ],
+            CallOptions::result(product_type),
+        )
+        .unwrap();
+        assert!(matches!(
+            working_decimal.physical_layout(),
+            PhysicalLayout::DecimalIntermediate(_)
+        ));
+        let context = Arc::new(
+            StatementContext::try_from(StatementSettings {
+                flags: KnownSourceFlags::try_from_raw(RawSourceFlags {
+                    sql_mode_raw: 0,
+                    sql_mode_known: 0,
+                    conversion_flags_raw: 0,
+                    pushdown_flags_raw: None,
+                    error_levels_raw: [SourceErrorLevel::Error as u8; 7],
+                })
+                .unwrap(),
+                time_zone: CivilTimeZone::UTC,
+                now: None,
+                div_precision_increment: 4,
+                default_week_format: None,
+                max_allowed_packet: Some(1 << 20),
+                block_encryption_mode: None,
+            })
+            .unwrap(),
+        );
+        for (name, result) in [
+            ("addition", sum),
+            ("nested arithmetic", nested),
+            ("concat", concat),
+            ("cast as char", cast_char),
+            ("cast as decimal", cast_decimal),
+            ("nullable addition", nullable_sum),
+            ("working decimal", working_decimal),
+        ] {
+            let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
+            let floor = ChargeFloor::new(statement.operator_tracker(9));
+            let template_memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+            let result_memory =
+                tidb_tiforth_statement::bind_page_floor(&statement, floor.clone()).unwrap();
+            let nullable = result.result_type().nullable;
+            let outputs = [
+                (
+                    "computed".into(),
+                    result.with_evaluation_mode(EvaluationMode::Vector),
+                ),
+                ("borrowed".into(), number.clone()),
+            ];
+            let projection = Projection::<TiForthTypes>::build_bound(
+                &outputs,
+                schema,
+                template_memory,
+                0,
+                &[nullable, false],
+            )
+            .unwrap()
+            .instance(result_memory, 0)
+            .with_config(ExpressionConfig::default().context(context.clone()))
+            .unwrap();
+            let output = projection.project(&input).unwrap();
+            assert_eq!(output.num_rows(), RESULTS, "{name}");
+            assert_eq!(
+                output.column(1).to_data(),
+                input.column(0).to_data(),
+                "{name}"
+            );
+            let column = output.column(0).to_data();
+            let expected = column
+                .buffers()
+                .iter()
+                .chain(column.nulls().map(|nulls| nulls.buffer()))
+                .filter(|buffer| !input_buffers.contains(&buffer.data_ptr()))
+                .map(|buffer| buffer.capacity() as i64)
+                .sum::<i64>();
+            assert!(expected > 0, "{name}");
+            let usage = floor.boundary_usage();
+            assert_eq!(usage.input_peak, 0, "{name}");
+            assert_eq!(usage.output_live, expected, "{name}");
+            assert_eq!(usage.output_peak, expected, "{name}");
+            match name {
+                "nullable addition" => assert_eq!(output.column(0).null_count(), 2),
+                "concat" | "working decimal" => assert_eq!(output.column(0).null_count(), 1),
+                _ => {}
+            }
+            drop(output);
+            assert_eq!(floor.boundary_usage().output_live, 0, "{name}");
+            assert_eq!(floor.charges(), (0, 0, 0), "{name}");
+        }
+    }
+
+    #[test]
+    fn mixed_chunk_conversion_accounts_for_all_imported_buffers() {
+        use tidb_datatype::{CoreTime, Time, TimeType, VectorFloat32};
+
+        let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
+        let floor = ChargeFloor::new(statement.operator_tracker(9));
+        let memory = tidb_tiforth_statement::bind_page_floor(&statement, floor.clone()).unwrap();
+        let mut kinds: Vec<_> = kinds()
+            .into_iter()
+            .filter(|(name, _, _)| {
+                matches!(
+                    *name,
+                    "int" | "bigint_unsigned" | "varchar_bin" | "decimal" | "double" | "float"
+                )
+            })
+            .collect();
+        kinds.push((
+            "datetime",
+            declared(FieldTypeCode::Datetime, 19, 0, "", false),
+            |chunk, slot, _| {
+                let value = CoreTime::from_date(2026, 3, 25, 12, 34, 56, 0);
+                chunk.append_time(slot, Time::new(value, TimeType::DateTime, 0).unwrap());
+            },
+        ));
+        kinds.push((
+            "vector",
+            declared(FieldTypeCode::VectorFloat32, 2, 0, "", false),
+            |chunk, slot, _| {
+                chunk.append_vector_float32(slot, &VectorFloat32::must_create(vec![1.0, -2.0]));
+            },
+        ));
+        let types: Vec<_> = kinds.iter().map(|(_, ty, _)| ty.clone()).collect();
+        let appends: Vec<_> = kinds.iter().map(|(_, _, append)| *append).collect();
+        let schema: SchemaRef = Arc::new(ArrowSchema::new(
+            kinds
+                .iter()
+                .map(|(name, ty, _)| field_type(ty).unwrap().arrow_field(*name, true).unwrap())
+                .collect::<Vec<_>>(),
+        ));
+        let native = native_chunk(&types, &appends);
+        let page = input_selection_page(
+            &native,
+            &schema,
+            &types,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
+        assert_eq!(page.num_columns(), 8);
+        let (_, live, charged) = floor.charges();
+        assert!(live > 0);
+        assert_eq!(live, charged);
+        assert_eq!(floor.boundary_usage().input_live, charged);
+        assert_eq!(floor.boundary_usage().peak_without_input, 0);
+
+        drop(page);
+        assert_eq!(floor.boundary_usage().input_live, 0);
+        assert_eq!(floor.charges(), (0, 0, 0));
+        assert_eq!(statement.bytes_consumed(), 0);
     }
 
     #[test]
