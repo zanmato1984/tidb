@@ -2254,16 +2254,19 @@ impl Source {
         outlet: &Outlet,
     ) -> Result<Option<Page>, ExecError> {
         Ok(self
-            .read_kept(schema, memory, statement, outlet, None)?
+            .read_kept(schema, None, memory, statement, outlet, None)?
             .map(|(page, _)| page))
     }
 
     /// [`Self::read`]; with a window's passthrough, the page of its sent
     /// columns and the read Chunk kept for the others (the reader reads on
     /// into a new Chunk, as the native window fetches each child chunk).
+    /// A window's page converts under its bound `carrier`
+    /// (`WindowBinding::carrier`), else under `schema` as every input page.
     fn read_kept(
         &mut self,
         schema: &SchemaRef,
+        carrier: Option<&SchemaRef>,
         memory: &HostMemory,
         statement: &crate::StatementMemory,
         outlet: &Outlet,
@@ -2304,9 +2307,13 @@ impl Source {
         // Recheck before charging the statement for a frozen Arrow page.
         outlet.check_producer()?;
         let Some(passthrough) = passthrough else {
-            return input_page(&input.chunk, schema, self.reader.ret_field_types(), memory)
-                .map(|page| Some((page, None)))
-                .map_err(|e| diagnostic(statement, e));
+            let native = self.reader.ret_field_types();
+            return match carrier {
+                Some(carrier) => input_page_under(&input.chunk, schema, native, memory, carrier),
+                None => input_page(&input.chunk, schema, native, memory),
+            }
+            .map(|page| Some((page, None)))
+            .map_err(|e| diagnostic(statement, e));
         };
         let types = self.reader.ret_field_types();
         let sent: Vec<FieldType> = passthrough
@@ -2314,8 +2321,16 @@ impl Source {
             .iter()
             .map(|&slot| types[slot].clone())
             .collect();
-        let page = input_page_of(&input.chunk, schema, &sent, &passthrough.sent, memory)
-            .map_err(|e| diagnostic(statement, e))?;
+        let carrier = carrier.unwrap_or(schema);
+        let page = input_page_of(
+            &input.chunk,
+            schema,
+            &sent,
+            &passthrough.sent,
+            memory,
+            carrier,
+        )
+        .map_err(|e| diagnostic(statement, e))?;
         // The read Chunk's bytes move from the reader chunk's tracker to the
         // kept page's charge (charged first, so the statement never holds
         // less); the new Chunk is charged as the reader's.
@@ -3192,6 +3207,9 @@ struct RangeRead {
     // The lanes reading two ranges at once.
     lanes: Option<LanePool>,
     schema: SchemaRef,
+    // A window's bound input, under which its pages convert
+    // (`WindowBinding::carrier`); None: `schema`.
+    carrier: Option<SchemaRef>,
     memory: HostMemory,
     statement: crate::StatementMemory,
     outlet: Arc<Outlet>,
@@ -3206,6 +3224,7 @@ impl RangeRead {
             let page = lock(source)
                 .read_kept(
                     &self.schema,
+                    self.carrier.as_ref(),
                     &self.memory,
                     &self.statement,
                     &self.outlet,
@@ -3234,6 +3253,7 @@ impl RangeRead {
                 let scope = self.statement.clone();
                 let outlet = self.outlet.clone();
                 let schema = self.schema.clone();
+                let carrier = self.carrier.clone();
                 let memory = self.memory.clone();
                 let labels = labels.clone();
                 let passthrough = self.passthrough.clone();
@@ -3244,6 +3264,7 @@ impl RangeRead {
                         with_worker_labels(labels.as_ref(), || {
                             lock(&source).read_kept(
                                 &schema,
+                                carrier.as_ref(),
                                 &memory,
                                 &scope,
                                 &outlet,
@@ -3443,6 +3464,11 @@ impl SqlPush {
             _ => None,
         };
         run.set_passthrough(passthrough.clone());
+        // The window's pages convert under the input it binds.
+        let carrier = match &self.binding {
+            PushBinding::Window(binding) => Some(binding.carrier.clone()),
+            _ => None,
+        };
         let host = run.host("tidb-tiforth-reader", 1);
         let outlet = host.reader_scope().outlet.clone();
         for (index, source) in self.sources.iter().enumerate() {
@@ -3540,6 +3566,7 @@ impl SqlPush {
                 passthrough,
                 lanes: None,
                 schema,
+                carrier,
                 memory: memory.clone(),
                 statement: statement.clone(),
                 outlet,
@@ -3762,6 +3789,7 @@ impl SqlPush {
                 passthrough: None,
                 lanes: None,
                 schema: binding.window.input.clone(),
+                carrier: Some(binding.window.carrier.clone()),
                 memory: memory.clone(),
                 statement: statement.clone(),
                 outlet,

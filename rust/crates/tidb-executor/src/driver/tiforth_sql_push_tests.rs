@@ -1230,6 +1230,7 @@ fn push_range_error_waits_for_peer_read_in_its_read_step() {
             passthrough: None,
             lanes: None,
             schema,
+            carrier: None,
             memory,
             statement: statement.clone(),
             outlet: outlet.clone(),
@@ -5340,6 +5341,105 @@ fn window_tcp_hold_failing_delivers_no_row() {
             Some(&(32, false)),
             "a taken page outlived the Next: {pages:?}"
         );
+        executor.close().unwrap();
+        drop(executor);
+        assert_eq!(parent.bytes_consumed(), 0);
+    });
+}
+
+/// I4: a window's input page may store a NULL in a column declared NOT
+/// NULL (docs/requirements.md#declared-not-null-at-host-receipt). The
+/// window binds over its carrier (`WindowBinding::carrier`), so TiForth's
+/// window admits the page; the host checks the declaration only on the
+/// rows it receives. `ROW_NUMBER() OVER (ORDER BY a)` over the scripted
+/// reader's `(a, b)`, both declared NOT NULL, whose row 2 stores a NULL
+/// `b`: a Next that receives rows 0 and 1 returns them, and the Next that
+/// receives row 2 fails with NullabilityViolation.
+///
+/// Before the fix the window bound the declared input, and the read page,
+/// whose `b` the input conversion relaxed, failed the run at the window's
+/// input ("ROW_NUMBER: input schema differs from bound schema"): the first
+/// Next failed although its rows store no NULL.
+#[test]
+fn window_input_admits_a_stored_null_in_a_not_null_column() {
+    use tidb_datatype::{Datum, FieldTypeFlags};
+    in_time(Duration::from_secs(30), || {
+        let (mut executor, parent, steps) = scripted_reader();
+        let ctx = crate::StmtContext::for_query();
+        let declared = Schema::new(
+            executor
+                .meta
+                .schema()
+                .columns
+                .iter()
+                .map(|column| {
+                    let mut column = column.clone();
+                    column
+                        .ret_type
+                        .as_mut()
+                        .unwrap()
+                        .add_flags(FieldTypeFlags::NOT_NULL);
+                    column
+                })
+                .collect(),
+        );
+        let (binding, meta) = row_number_window(&declared, &ctx);
+        assert!(binding
+            .input
+            .fields()
+            .iter()
+            .all(|field| !field.is_nullable()));
+        assert!(binding
+            .carrier
+            .fields()
+            .iter()
+            .all(|field| field.is_nullable()));
+        executor.binding = PushBinding::Window(binding);
+        executor.meta = meta;
+        executor.meters = StageMeters::default();
+        executor.native_workers = None;
+        let rows: Vec<_> = (0..4)
+            .map(|a| {
+                vec![
+                    Datum::Int(a),
+                    if a == 2 {
+                        Datum::Null
+                    } else {
+                        Datum::Int(a + 1)
+                    },
+                ]
+            })
+            .collect();
+        steps
+            .send(Ok(crate::test_region::canned_rows(&rows)))
+            .unwrap();
+        drop(steps);
+        executor.open().unwrap();
+        // Rows 0 and 1, `(a, b, rn)`: the stored NULL is in their page,
+        // not in them.
+        let mut req = executor.new_chunk();
+        req.set_required_rows(2, executor.max_chunk_size());
+        executor
+            .next(&mut req)
+            .expect("the rows before the stored NULL");
+        let received: Vec<_> = (0..req.num_rows())
+            .map(|index| {
+                let row = req.get_row(index);
+                (row.get_int64(0), row.get_int64(1), row.get_int64(2))
+            })
+            .collect();
+        assert_eq!(received, [(0, 1, 1), (1, 2, 2)]);
+        // Row 2 reaches the host with its NULL `b`.
+        let mut req = executor.new_chunk();
+        req.set_required_rows(2, executor.max_chunk_size());
+        let error = executor
+            .next(&mut req)
+            .expect_err("the stored NULL reached the host");
+        assert!(
+            format!("{error:?}").contains("TiForth SQL fragment output: NullabilityViolation"),
+            "{error:?}"
+        );
+        assert_eq!(req.num_rows(), 0, "rows left in the chunk of a failed Next");
         executor.close().unwrap();
         drop(executor);
         assert_eq!(parent.bytes_consumed(), 0);
