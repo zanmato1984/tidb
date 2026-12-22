@@ -176,11 +176,27 @@ mod tests {
         ] {
             session.run(sql).unwrap();
         }
-        let error = next_error(
-            &mut session,
-            "SELECT IF(id=1, CAST(val AS SIGNED), 9223372036854775807 + amount) \
-             FROM diag_input ORDER BY id",
-        );
+        let sql = "SELECT IF(id=1, CAST(val AS SIGNED), 9223372036854775807 + amount) \
+                   FROM diag_input ORDER BY id";
+        // The native ProjectionExec evaluates a whole chunk and fails it, so
+        // the first Next fails. The TiForth route delivers the rows before a
+        // row's error first (#187 9bb0348b): id=1, then 1690 on the next
+        // Next, whatever task the failing row ran on (#216).
+        let tiforth = tidb_executor::tiforth_built()
+            && tidb_config::config_tree::config::global_tiforth_enabled();
+        let error = if tiforth {
+            let mut result = execute_stmt(&mut session, sql).expect("ExecuteStmt must return a record set");
+            let source = result.source();
+            let mut chunk = source.new_chunk().expect("result-set chunk");
+            source.next_chunk(&mut chunk).expect("the row before the error");
+            assert_eq!(chunk.num_rows(), 1);
+            assert_eq!(chunk.get_row(0).get_int64(0), 0);
+            let error = source.next_chunk(&mut chunk).expect_err("Next must fail after id=1");
+            source.close().expect("close after Next failure");
+            error
+        } else {
+            next_error(&mut session, sql)
+        };
         assert_eq!(error.code, 1690);
         assert_eq!(error.state, *b"22003");
         check_diagnostics(
