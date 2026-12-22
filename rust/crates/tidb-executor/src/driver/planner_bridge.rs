@@ -910,18 +910,7 @@ pub(crate) fn admin_check_table_plan(
 /// after its current value has been materialized. The cache-owned physical
 /// tree keeps its markers and is rebuilt before this executor copy is made.
 pub(super) fn materialize_physical_expression(expression: &mut Expression) {
-    match expression {
-        Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
-        Expression::Constant(constant) => {
-            constant.param_marker = None;
-            constant.deferred_expr = None;
-        }
-        Expression::ScalarFunction(function) => {
-            for argument in &mut function.args {
-                materialize_physical_expression(argument);
-            }
-        }
-    }
+    expression.detach_parameter_markers();
 }
 
 struct InitStats<'a> {
