@@ -2031,17 +2031,18 @@ pub(super) fn input_page_under(
     stamped_input_page(chunk, schema, native, memory, Some(carrier), None)
 }
 
-/// [`input_page`] of the Chunk columns `slots` only: field `i` of `schema`
-/// (and of `native`) is column `slots[i]` (the window route's sent
-/// columns, `WindowBinding::sent`).
+/// [`input_page_under`] of the Chunk columns `slots` only: field `i` of
+/// `schema` (and of `native`, `carrier`) is column `slots[i]` (the window
+/// route's sent columns, `WindowBinding::sent`).
 pub(super) fn input_page_of(
     chunk: &Chunk,
     schema: &SchemaRef,
     native: &[FieldType],
     slots: &[usize],
     memory: &HostMemory,
+    carrier: &SchemaRef,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, None, Some(slots))
+    stamped_input_page(chunk, schema, native, memory, Some(carrier), Some(slots))
 }
 
 fn input_selection_page(
