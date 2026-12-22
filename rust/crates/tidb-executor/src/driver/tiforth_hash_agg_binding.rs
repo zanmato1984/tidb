@@ -604,59 +604,11 @@ fn bind_with_input_nullability(
         }
     };
     let schema = columns::page_schema(logical);
-    if let Some(
-        proof @ GroupConcatProof {
-            input: GroupConcatInput::OrderedColumn { mode, .. },
-            ..
-        },
-    ) = group_concat
-    {
-        let [descriptor] = descriptors else {
-            return decline("group_concat.ordered_shape");
-        };
-        let [native_column] = output.columns.as_slice() else {
-            return decline("group_concat.ordered_shape");
-        };
-        let (call, widths) = group_concat_options(&descriptor.base.args, descriptor, proof)?;
-        let [max_argument_bytes] = widths.as_slice() else {
-            return decline("group_concat.ordered_shape");
-        };
-        let bound = GlobalGroupConcat::bind(
-            schema.clone(),
-            logical,
-            *mode,
-            call,
-            *max_argument_bytes,
-            native_column.orig_name.clone(),
-            NonZeroUsize::new(32).unwrap(),
-        )
-        .or_decline("group_concat.ordered_bind")?;
-        let result = bound.result_type();
-        let ty = native_column
-            .ret_type
-            .as_ref()
-            .or_decline("aggregate.output_type")?;
-        if result.sql_type != result_type(ty).or_decline("aggregate.output_type")?
-            || result.nullable && !nullable(ty)
-        {
-            return decline("aggregate.output_type");
-        }
-        let bound = product::BoundAggregate::GlobalGroupConcat(bound);
-        let binding = TypedAggregate {
-            declared_output: product::declared_output(&bound),
-            decimal_output_scales: Box::default(),
-            bound,
-            schema,
-            native: child.ret_field_types().into(),
-            carrier: None,
-        };
-        return Some(Ok((binding, false)));
-    }
     // A column declared NOT NULL may store a NULL. The aggregate reads an
-    // argument, and OrderedAgg and ScalarAgg also a grouping column, as
-    // declared nullable, so the NULL is aggregated as the native operator
-    // aggregates it. The host checks the declared result on the rows it
-    // receives (`declared_output`;
+    // argument, and GlobalGroupConcat, OrderedAgg and ScalarAgg also a
+    // grouping column, as declared nullable, so the NULL is aggregated as
+    // the native operator aggregates it. The host checks the declared result
+    // on the rows it receives (`declared_output`;
     // docs/requirements.md#declared-not-null-at-host-receipt).
     let relaxed: Vec<usize> = (0..fields.len())
         .filter(|slot| {
@@ -680,6 +632,57 @@ fn bind_with_input_nullability(
             .into()))
         }
     };
+    if let Some(
+        proof @ GroupConcatProof {
+            input: GroupConcatInput::OrderedColumn { mode, .. },
+            ..
+        },
+    ) = group_concat
+    {
+        let [descriptor] = descriptors else {
+            return decline("group_concat.ordered_shape");
+        };
+        let [native_column] = output.columns.as_slice() else {
+            return decline("group_concat.ordered_shape");
+        };
+        let (call, widths) = group_concat_options(&descriptor.base.args, descriptor, proof)?;
+        let [max_argument_bytes] = widths.as_slice() else {
+            return decline("group_concat.ordered_shape");
+        };
+        // GROUP_CONCAT skips a NULL argument, which its result declaration
+        // admits: it is nullable, as checked below.
+        let input = carrier(&schema, &relaxed);
+        let bound = GlobalGroupConcat::bind(
+            input.clone(),
+            logical,
+            *mode,
+            call,
+            *max_argument_bytes,
+            native_column.orig_name.clone(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .or_decline("group_concat.ordered_bind")?;
+        let result = bound.result_type();
+        let ty = native_column
+            .ret_type
+            .as_ref()
+            .or_decline("aggregate.output_type")?;
+        if result.sql_type != result_type(ty).or_decline("aggregate.output_type")?
+            || result.nullable && !nullable(ty)
+        {
+            return decline("aggregate.output_type");
+        }
+        let bound = product::BoundAggregate::GlobalGroupConcat(bound);
+        let binding = TypedAggregate {
+            declared_output: product::declared_output(&bound),
+            decimal_output_scales: Box::default(),
+            bound,
+            carrier: (!relaxed.is_empty()).then_some(input),
+            schema,
+            native: child.ret_field_types().into(),
+        };
+        return Some(Ok((binding, false)));
+    }
     let mut calls = Vec::new();
     let outputs = descriptors
         .iter()
@@ -923,4 +926,104 @@ fn decimal_sum_and_avg_distinct_still_decline() {
         assert!(resolve_column(&desc, &[], &mut calls, None, 4).is_none());
         assert_eq!(calls.len(), 1);
     }
+}
+
+/// A `memory` page allocator for an input page test.
+#[cfg(test)]
+fn test_page_memory() -> (crate::StatementMemory, tiforth_memory::HostMemory) {
+    let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
+    let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+    (statement, memory)
+}
+
+/// I1: `GROUP_CONCAT(s ORDER BY s)` over a bounded ordered read of `s`,
+/// declared NOT NULL, that stores a NULL. The aggregate reads `s` as
+/// nullable under the bound carrier, so a page with the NULL enters
+/// TiForth, and GROUP_CONCAT skips it as Go does. Its result is nullable,
+/// so no row the host receives can violate a declaration.
+///
+/// Before the fix this path bound `carrier: None`: the page converted under
+/// the declared schema, and `Input::page` failed it with an input
+/// `NullabilityViolation` (#refine:#216 I1).
+#[test]
+fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
+    use tidb_datatype::FieldTypeFlags;
+    use tidb_exprctx::NoColumns;
+    use tidb_expression_aggregation::{names, ByItems};
+
+    let mut ty = FieldType::new(FieldTypeCode::Varchar);
+    ty.set_flen(10);
+    ty.set_charset_name("utf8mb4");
+    ty.set_collation_name("utf8mb4_bin");
+    ty.add_flags(FieldTypeFlags::NOT_NULL);
+    let mut column = Column::new(1, ty);
+    column.index = 0;
+    column.id = 7;
+    let input = Schema::new(vec![column.clone()]);
+    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let argument = Expression::Column(column.clone());
+    let separator = Expression::Constant(tidb_expr::constant::Constant::new(
+        Datum::Bytes(b",".to_vec()),
+        FieldType::new(FieldTypeCode::VarString),
+    ));
+    let mut descriptor = AggFuncDesc::new(
+        &NoColumns,
+        names::GROUP_CONCAT,
+        vec![argument.clone(), separator],
+        false,
+    )
+    .unwrap();
+    descriptor
+        .order_by_items
+        .push(ByItems::new(argument, false));
+    let output = Schema::new(vec![Column::new(2, descriptor.ret_type().clone())]);
+    let proof = GroupConcatProof {
+        max_rows: 8,
+        input: GroupConcatInput::OrderedColumn {
+            mode: GlobalGroupConcatMode::OrderBy(SortDirection::Ascending),
+            id: column.id,
+            max_bytes: 40,
+        },
+        max_len: 1024,
+    };
+    let binding = bind_resolved(
+        std::slice::from_ref(&descriptor),
+        &[],
+        &output,
+        &child,
+        Some(&proof),
+        false,
+        AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
+        HashAggShape::resident(NonZeroUsize::MIN),
+    )
+    .unwrap()
+    .expect("ordered GROUP_CONCAT binds");
+    assert_eq!(binding.bound.name(), "GlobalGroupConcat");
+    assert!(!binding.schema.field(0).is_nullable());
+    let carrier = binding
+        .carrier
+        .clone()
+        .expect("the argument takes its NULLs from the page");
+    assert!(carrier.field(0).is_nullable());
+    assert!(binding.declared_output.field(0).is_nullable());
+
+    let (_statement, memory) = test_page_memory();
+    let input = super::input::Input::typed(
+        memory,
+        binding.schema.clone(),
+        binding.native.clone(),
+        binding.carrier.clone(),
+    );
+    let mut chunk = Chunk::new(&binding.native, 4, 4);
+    for value in [Some(&b"b"[..]), None, Some(&b"a"[..])] {
+        match value {
+            Some(value) => chunk.append_bytes(0, value),
+            None => chunk.append_null(0),
+        }
+    }
+    // The page takes the bound input itself, which the aggregate admits.
+    let page = input.page(&chunk).unwrap();
+    assert_eq!(page.schema_ref(), &carrier);
+    assert_eq!(page.num_rows(), 3);
+    assert!(page.column(0).is_null(1));
 }

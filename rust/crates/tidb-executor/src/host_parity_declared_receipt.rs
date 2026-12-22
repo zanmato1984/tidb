@@ -466,6 +466,56 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
     }
 }
 
+/// The bounded GROUP_CONCAT route (TiForth's GlobalGroupConcat over a
+/// bounded ordered read) over `s`, declared NOT NULL, which stores NULLs at
+/// ids 3 and 6. GROUP_CONCAT skips a NULL argument, and its result is
+/// nullable, so no row the host receives violates a declaration: every
+/// statement returns Go's rows, with no error. Before the aggregate read
+/// `s` as nullable, a NULL that reached it failed the statement at input
+/// ("HashAgg input: NullabilityViolation").
+#[test]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
+fn ordered_group_concat_skips_a_stored_null_argument() {
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
+    let spec = json!({
+        "id": "receipt/group_concat_receipt",
+        "setup": [
+            "CREATE TABLE group_concat_receipt (id BIGINT PRIMARY KEY, s VARCHAR(10))",
+            "INSERT INTO group_concat_receipt VALUES \
+             (1,'b'),(2,'a'),(3,NULL),(4,'d'),(5,'c'),(6,NULL),(7,'e')",
+        ],
+        "declare_not_null": ["group_concat_receipt.s"],
+        "chunk_rows": 32,
+    });
+    let mut fixture = Fixture::new();
+    fixture.setup(&spec);
+    let bounded = |order: &str, filter: &str, limit: u32| {
+        format!(
+            "SELECT /*+ HASH_AGG() */ GROUP_CONCAT(s ORDER BY s{order}) AS c FROM \
+             (SELECT s FROM group_concat_receipt{filter} ORDER BY id LIMIT {limit}) x"
+        )
+    };
+    // MySQL's GROUP_CONCAT ignores NULL values and returns NULL when no
+    // value is left; Go TiDB returns the same.
+    let cases = [
+        // Ids 1..=6: 'b', 'a', NULL, 'd', 'c', NULL. Go returns "a,b,c,d".
+        (bounded("", "", 6), json!([["a,b,c,d"]])),
+        // The same rows descending. Go returns "d,c,b,a".
+        (bounded(" DESC", "", 6), json!([["d,c,b,a"]])),
+        // The LIMIT stops before id 3's NULL. Go returns "a,b".
+        (bounded("", "", 2), json!([["a,b"]])),
+        // Only id 3, whose s is NULL. Go returns NULL.
+        (bounded("", " WHERE id >= 3", 1), json!([[null]])),
+    ];
+    for (sql, expected) in cases {
+        let observed = observe(&fixture, &spec, &sql);
+        let stages: &[&str] = if enabled { &["HashAgg"] } else { &[] };
+        check_shared_opens(&observed.events, stages, &sql);
+        assert_eq!(observed.error, None, "{sql}: terminal");
+        assert_eq!(Value::Array(observed.rows), expected, "{sql}: rows");
+    }
+}
+
 // The 513 keys and 48 KiB quota of the native spill fixture
 // (count/spill), each key twice; every 100th row stores a NULL key.
 const SPILL_ROWS: i64 = 1026;
