@@ -1011,7 +1011,12 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
         }
     }
     // The page takes the bound input itself, which the aggregate admits.
-    let page = input.page(&chunk, &Default::default()).unwrap();
+    let page = input
+        .page(
+            &chunk,
+            super::super::tiforth_route_stats::Boundary::default().inlet(0),
+        )
+        .unwrap();
     assert_eq!(page.schema_ref(), &carrier);
     assert_eq!(page.num_rows(), 3);
     assert!(page.column(0).is_null(1));
@@ -1095,7 +1100,12 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
         chunk.append_int64(1, v);
     }
     // The page takes the bound input itself, which HashAgg admits.
-    let page = input.page(&chunk, &Default::default()).unwrap();
+    let page = input
+        .page(
+            &chunk,
+            super::super::tiforth_route_stats::Boundary::default().inlet(0),
+        )
+        .unwrap();
     assert_eq!(page.schema_ref(), &carrier);
     assert!(page.column(0).is_null(1));
 

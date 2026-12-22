@@ -59,7 +59,12 @@ pub fn row_bound_projection(
         tiforth_routes::Opens::decoded(&memory, false),
     );
     checked.host_parity_plan_id = -1;
-    let mut executor = binding.executor(checked, output, memory.clone(), 1, 2, 1);
+    let boundary = Arc::<Boundary>::default();
+    let executor = binding.executor(checked, output, memory.clone(), 1, 2, 1, &boundary);
+    // The Projection is the route's root: it writes its close records.
+    let mut executor = super::super::tiforth_route_stats::RouteStats::default()
+        .boundary_to(None, tiforth_routes::Closes::decoded(&memory), 2, &boundary)
+        .wrap(executor);
     executor
         .open()
         .map_err(|error| DriverError::from(error).to_mysql_error())?;

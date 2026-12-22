@@ -406,6 +406,69 @@ fn route_roots_report_their_boundary_conversions() {
     }
 }
 
+/// With a route receipt recorded, a route's root writes a close record at
+/// each Close: the input edges it converted pages in over (`imports`) and
+/// whether it delivered pages to its parent (`exports`). A Projection route
+/// reads one input and a HashJoin route two, each closed once; a Window on
+/// a serial Apply's inner side closes once per outer row. With every node
+/// native, none is written.
+#[test]
+fn route_roots_write_their_close_records() {
+    use super::tiforth_routes::capture;
+    let fixture = Fixture::new();
+    let (_, window_sql, _, _, _) = CASES[0];
+    let projection = "SELECT v + w FROM t WHERE a > 2";
+    let hash_join = "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a";
+    // The statement, its routes, the root's operator, its input edges and
+    // whether it is reopened.
+    let cases: [(&str, &[Route], &str, u64, bool); 3] = [
+        (projection, ALL_ON, "Projection", 1, false),
+        (hash_join, ALL_ON, "HashJoin", 2, false),
+        (window_sql, WINDOW_STREAM_AGG, "Window", 1, true),
+    ];
+    for (sql, grants, root, imports, reopened) in cases {
+        let (native, closes) = capture::closes(|| fixture.run(sql, OFF));
+        assert!(closes.is_empty(), "{sql}: native {closes:?}");
+        let (run, closes) = capture::closes(|| fixture.run(sql, grants));
+        let (mut got, mut want) = (run.rows.clone(), native.rows.clone());
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{sql}");
+        let id = run
+            .table
+            .iter()
+            .find_map(|entry| {
+                let (name, id) = entry.plan.rsplit_once('_')?;
+                (name == root).then(|| id.to_owned())
+            })
+            .unwrap_or_else(|| panic!("{sql}: no {root} in the plan"));
+        let at_root: Vec<_> = closes
+            .iter()
+            .filter(|closed| closed.plan_id == id)
+            .collect();
+        assert!(
+            !at_root.is_empty(),
+            "{sql}: {root}_{id} wrote no close record: {closes:?}"
+        );
+        assert_eq!(at_root.len() > 1, reopened, "{sql}: {closes:?}");
+        for closed in at_root {
+            assert_eq!(
+                (closed.imports, closed.exports),
+                (imports, 1),
+                "{sql}: {closed:?}"
+            );
+            assert!(
+                closed.import_pages >= imports && closed.export_pages > 0,
+                "{sql}: {closed:?}"
+            );
+            assert!(
+                closed.import_ns > 0 && closed.export_ns > 0,
+                "{sql}: {closed:?}"
+            );
+        }
+    }
+}
+
 /// Prints each probe statement's route table, rows and route events with
 /// the routes off and on (evidence for #35; not an assertion).
 #[test]
