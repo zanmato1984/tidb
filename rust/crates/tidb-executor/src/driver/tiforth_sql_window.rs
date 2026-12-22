@@ -988,6 +988,7 @@ mod tests {
                 &fields,
                 &mut req,
                 &OutputCheck::default(),
+                &Boundary::default(),
             )
             .map(|()| req.num_rows())
         };

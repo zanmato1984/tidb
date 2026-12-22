@@ -576,6 +576,7 @@ pub(in crate::driver::physical_builder) enum BuiltJoin {
     Native([Box<dyn Executor>; 2]),
 }
 
+/// The join over `readers`; its conversions count in `boundary`.
 pub(in crate::driver::physical_builder) fn executor(
     binding: JoinBinding,
     mut readers: [Box<dyn Executor>; 2],
@@ -583,6 +584,7 @@ pub(in crate::driver::physical_builder) fn executor(
     ctx: &crate::StmtContext,
     id: i32,
     reopen: bool,
+    boundary: &Arc<Boundary>,
 ) -> Result<BuiltJoin, DriverError> {
     // A physical TableReader can still be wrapped by a host that buffers or
     // rebuilds its ranges. Preserve the already-built native children on fallback.
@@ -660,6 +662,7 @@ pub(in crate::driver::physical_builder) fn executor(
             native: Source {
                 reader,
                 input: None,
+                boundary: boundary.clone(),
                 read_trace: false,
                 rows_read: Arc::default(),
             },
@@ -703,6 +706,7 @@ pub(in crate::driver::physical_builder) fn executor(
         v2,
         join_type,
         read_charge: Arc::default(),
+        boundary: boundary.clone(),
     })))
 }
 
@@ -727,6 +731,9 @@ struct SqlHashJoin {
     // The rows the join read and its next `Next` charges as its input
     // (`JoinRead::charge`).
     read_charge: Arc<AtomicUsize>,
+    // The join's conversions in and out, which its root reports
+    // (`RouteStats::boundary`).
+    boundary: Arc<Boundary>,
 }
 
 impl SqlHashJoin {
@@ -935,6 +942,7 @@ impl Executor for SqlHashJoin {
             PageOutput::original(&self.output_schema),
             self.meta.ret_field_types(),
             req,
+            &self.boundary,
         );
         // The join's own reads since the last Next are this Next's input, as
         // Window's (`SqlPush::next`); HashJoin's units count rows, not cells.

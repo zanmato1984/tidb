@@ -139,7 +139,7 @@ fn push_with_native_readers(ctx: &crate::StmtContext, split: bool) -> Box<SqlPus
     let (binding, reader, second, meta) = native_projection(ctx, split);
     // One task, as the native ProjectionExec's serial path; a test that
     // sets more tasks sets `ordered` for the production release.
-    let mut push = executor(binding, reader, second, 1, false, 0, meta, ctx, 1, 3, None);
+    let mut push = executor(binding, reader, second, 1, false, 0, meta, ctx, 1, 3, None, &Arc::default());
     // As many native workers as the tasks a test sets (`NativeCharge`).
     push.native_workers = None;
     push
@@ -327,7 +327,7 @@ fn push_decimal_product_matches_native_chunk() {
         32,
         32,
     );
-    let mut push = executor(binding, reader, None, 1, false, 0, meta, &ctx, 1, 3, None);
+    let mut push = executor(binding, reader, None, 1, false, 0, meta, &ctx, 1, 3, None, &Arc::default());
     let half = Decimal::from_literal("0.500000000000000000000000000000");
     let b = Decimal::from_literal("0.750000000000000000000000000000");
     let row = |x| {
@@ -4167,7 +4167,7 @@ fn overflowing_push(limit: Option<usize>, tasks: usize) -> OrderedPush {
         unreachable!("a Selection → Projection binding");
     };
     selection.predicate = vec![kept];
-    let mut executor = executor(binding, reader, second, 1, false, 0, meta, &ctx, 1, 3, None);
+    let mut executor = executor(binding, reader, second, 1, false, 0, meta, &ctx, 1, 3, None, &Arc::default());
     executor.native_workers = None;
     executor.dop = tasks;
     executor.ordered = tasks > 1;

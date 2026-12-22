@@ -254,6 +254,8 @@ impl Expressions {
 }
 
 impl Binding {
+    /// The fragment reopened over its retained child; its conversions
+    /// count in `boundary`.
     pub(in crate::driver::physical_builder) fn retained_executor(
         self,
         reader: Box<dyn Executor>,
@@ -261,9 +263,11 @@ impl Binding {
         statement: crate::StatementMemory,
         reader_id: i32,
         operator_id: i32,
+        boundary: &Arc<Boundary>,
     ) -> Box<dyn Executor> {
         let mut fragment = self.fragment(reader, meta, statement, reader_id, operator_id, 1);
         fragment.cte_delta = true;
+        fragment.boundary = boundary.clone();
         fragment.inner = Some(Box::new(Worker::new(Box::new(|| {
             Ok((Child::Retained, Bindings::default()))
         }))));
@@ -529,6 +533,9 @@ pub(in crate::driver::physical_builder) struct IndexJoinFragment {
     events: super::super::index_join_events::Events,
     /// A composed Selection's basic stats, as its native SelectionExec's.
     selection_stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+    /// The statement's runtime stats, where each task reports the worker
+    /// fragment's conversions (`boundary`) on its root.
+    runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
 }
 
 impl IndexJoinFragment {
@@ -571,6 +578,7 @@ impl IndexJoinFragment {
             root: shape.root.id(),
             events,
             selection_stats,
+            runtime_stats: runtime_stats.cloned(),
         })
     }
 
@@ -594,8 +602,10 @@ impl IndexJoinFragment {
             events: self.events.clone(),
             open: true,
         });
+        let boundary = lock_fragment(&self.fragment).boundary.clone();
         Ok(super::super::tiforth_route_stats::RouteStats::default()
             .segment(self.selection_stats.clone())
+            .boundary_to(self.runtime_stats.clone(), self.root, &boundary)
             .wrap(task))
     }
 }
