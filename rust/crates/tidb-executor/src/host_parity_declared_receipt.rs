@@ -18,6 +18,16 @@ struct Observed {
     rows: Vec<Value>,
     error: Option<String>,
     events: Vec<String>,
+    /// The statement tracker's peak.
+    peak: i64,
+    /// The statement disk tracker's peak: above 0 when an operator spilled.
+    disk_peak: i64,
+    /// The peak of the statement's HashAgg operator tracker (the statement
+    /// tracker's child labelled by the HashAgg plan's ID), 0 without one.
+    /// Both arms charge their aggregate state there: native `HashAggExec`
+    /// and the TiForth route's spill tracker, which its soft-limit action
+    /// watches.
+    agg_peak: i64,
 }
 
 fn observe(fixture: &Fixture, spec: &Value, sql: &str) -> Observed {
@@ -45,17 +55,42 @@ fn observe_in(fixture: &Fixture, ctx: crate::StmtContext, sql: &str) -> Observed
         before,
         "{sql}: unreleased statement memory after close"
     );
+    let peak = ctx.statement_memory().stmt_tracker().max_consumed();
+    let disk_peak = ctx.statement_memory().stmt_disk_tracker().max_consumed();
+    let aggs: Vec<i64> = events
+        .iter()
+        .filter_map(|event| {
+            event
+                .strip_prefix("plan ")?
+                .strip_suffix(" HashAgg")?
+                .parse()
+                .ok()
+        })
+        .collect();
+    let agg_peak = ctx
+        .statement_memory()
+        .stmt_tracker()
+        .get_children_for_test()
+        .iter()
+        .filter(|tracker| aggs.contains(&tracker.label()))
+        .map(|tracker| tracker.max_consumed())
+        .max()
+        .unwrap_or(0);
     ctx.statement_memory().finish_statement();
     Observed {
         rows,
         error,
         events,
+        peak,
+        disk_peak,
+        agg_peak,
     }
 }
 
-/// Whether the route switch `name` (`off` or `on`) delegates.
+/// Whether the route switch `name` (`off` or `on`) delegates. Unset is
+/// the process default, `on`, as the executor reads it.
 fn switch(name: &str) -> bool {
-    let mode = env::var(name).unwrap_or_else(|_| panic!("set {name} to off or on"));
+    let mode = env::var(name).unwrap_or_else(|_| "on".to_owned());
     assert!(matches!(mode.as_str(), "off" | "on"), "{name}={mode}");
     mode == "on" && cfg!(feature = "tiforth")
 }
@@ -183,7 +218,6 @@ fn push_w(id: i64) -> i64 {
 /// The push route: Selection, then Projection, over a table whose handle
 /// is not a column (push refuses a PK handle). `gt` stays in TiDB.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn push_selection_checks_declared_not_null_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let values = (1..=PUSH_ROWS)
@@ -323,6 +357,16 @@ fn count_fixture(
     k: impl Fn(i64) -> Option<i64>,
     declared: &str,
 ) -> (Fixture, Value) {
+    count_fixture_in(Fixture::new(), table, rows, k, declared)
+}
+
+fn count_fixture_in(
+    fixture: Fixture,
+    table: &str,
+    rows: i64,
+    k: impl Fn(i64) -> Option<i64>,
+    declared: &str,
+) -> (Fixture, Value) {
     let cell = |value: Option<i64>| value.map_or("NULL".to_owned(), |v| v.to_string());
     let mut setup = vec![format!("CREATE TABLE {table} (k BIGINT, v BIGINT)")];
     let values: Vec<_> = (1..=rows)
@@ -340,18 +384,18 @@ fn count_fixture(
         "blacklist": ["count", "max"],
         "chunk_rows": 32,
     });
-    let mut fixture = Fixture::new();
+    let mut fixture = fixture;
     fixture.setup(&spec);
     (fixture, spec)
 }
 
-/// One grouped statement: `stage` is the shared stage that opens with the
-/// switch on. `rejected` names the boundary and, at output, the
+/// One grouped statement: `stages` are the shared stages that open with
+/// the switch on. `rejected` names the boundary and, at output, the
 /// declared NOT NULL slot. `expected` gives
 /// the result row of each group.
 struct GroupedCase {
     sql: String,
-    stage: &'static str,
+    stages: Vec<&'static str>,
     rejected: Option<Rejection>,
     expected: Vec<Value>,
 }
@@ -360,17 +404,26 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
     let rows = |row: &dyn Fn(&Option<i64>, &Group) -> Value| {
         groups.iter().map(|(key, group)| row(key, group)).collect()
     };
+    // Stages (#refine:#216): a statement whose select list reorders the
+    // aggregate's output keeps a root Projection (the planner removes only
+    // an identity one, `eliminate_physical_projection`). That Projection
+    // opens as a shared stage: fused into the COUNT route's CountProjection
+    // when `build_count` may project (key-only COUNT(*), statement quota at
+    // least the default), otherwise as its own `Projection` fragment over
+    // the delegated aggregate (`physical_builder` root Projection arm).
+    // `check_shared_opens` counts a CountProjection as COUNT and Projection,
+    // so both give the same list.
     vec![
         // The COUNT key route.
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ k AS k, COUNT(*) AS n FROM {table} GROUP BY k"),
-            stage: "COUNT",
+            stages: vec!["COUNT", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.rows])),
         },
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ k AS k, COUNT(k) AS n FROM {table} GROUP BY k"),
-            stage: "COUNT",
+            stages: vec!["COUNT", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.keys])),
         },
@@ -382,14 +435,14 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
             sql: format!(
                 "SELECT /*+ HASH_AGG() */ k, COUNT(*) AS n, MAX(v) AS m FROM {table} GROUP BY k"
             ),
-            stage: "HashAgg",
+            stages: vec!["HashAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.rows, group.max])),
         },
         // The key is not output: the NULL group's row reaches the host.
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ COUNT(*) AS n FROM {table} GROUP BY k"),
-            stage: "HashAgg",
+            stages: vec!["HashAgg"],
             rejected: None,
             expected: rows(&|_, group| json!([group.rows])),
         },
@@ -397,7 +450,7 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
             sql: format!(
                 "SELECT /*+ HASH_AGG() */ COUNT(*) AS n, MAX(v) AS m FROM {table} GROUP BY k"
             ),
-            stage: "HashAgg",
+            stages: vec!["HashAgg"],
             rejected: None,
             expected: rows(&|_, group| json!([group.rows, group.max])),
         },
@@ -406,7 +459,7 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
 
 fn check_grouped(label: &str, case: &GroupedCase, observed: &Observed, enabled: bool) {
     let sql = &case.sql;
-    let stages: &[&str] = if enabled { &[case.stage] } else { &[] };
+    let stages: &[&str] = if enabled { &case.stages } else { &[] };
     check_shared_opens(&observed.events, stages, &format!("{label}: {sql}"));
     if let Some(rejection) = case.rejected.filter(|_| enabled) {
         assert!(
@@ -443,7 +496,6 @@ fn check_grouped(label: &str, case: &GroupedCase, observed: &Observed, enabled: 
 
 /// The COUNT key and typed HashAgg routes, resident.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn grouped_null_key_checks_declared_not_null_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let (fixture, spec) = count_fixture("count_receipt", COUNT_ROWS, count_k, "k");
@@ -463,14 +515,14 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
         GroupedCase {
             sql: "SELECT /*+ HASH_AGG() */ k, v, COUNT(*) AS n FROM count_receipt GROUP BY k, v"
                 .to_owned(),
-            stage: "HashAgg",
+            stages: vec!["HashAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: pairs.iter().map(|((k, v), n)| json!([k, v, n])).collect(),
         },
         GroupedCase {
             sql: "SELECT /*+ HASH_AGG() */ v, COUNT(*) AS n FROM count_receipt GROUP BY k, v"
                 .to_owned(),
-            stage: "HashAgg",
+            stages: vec!["HashAgg", "Projection"],
             rejected: None,
             expected: pairs.iter().map(|((_, v), n)| json!([v, n])).collect(),
         },
@@ -489,7 +541,6 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
 /// `s` as nullable, a NULL that reached it failed the statement at input
 /// ("HashAgg input: NullabilityViolation").
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn ordered_group_concat_skips_a_stored_null_argument() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let spec = json!({
@@ -531,11 +582,15 @@ fn ordered_group_concat_skips_a_stored_null_argument() {
     }
 }
 
-// The 513 keys and 48 KiB quota of the native spill fixture
-// (count/spill), each key twice; every 100th row stores a NULL key.
-const SPILL_ROWS: i64 = 1026;
-const SPILL_KEYS: i64 = 513;
-const SPILL_QUOTA: i64 = 48 << 10;
+// Enough groups that the aggregate holds most of the statement's memory,
+// as in the tasked COUNT fixture (host_parity_count_quota.rs): each key
+// four times; every 100th row stores a NULL key. Each statement then reruns
+// under the same route switch at its resident peak less half its HashAgg
+// tracker's resident peak: the aggregate's state cannot reach its resident
+// size, so the spill action fires, and the memory no spill releases (the
+// reader's response, the child chunk) keeps the room it had resident.
+const SPILL_ROWS: i64 = 24_000;
+const SPILL_KEYS: i64 = 6_000;
 
 fn spill_k(i: i64) -> Option<i64> {
     (i % 100 != 0).then_some((i * 7919) % SPILL_KEYS)
@@ -546,17 +601,70 @@ fn spill_k(i: i64) -> Option<i64> {
 /// A NULL key is checked where the host receives its group, after the
 /// aggregate consumed and spilled all its input.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on and TIFORTH_UNIT_SPILL_PATH"]
 fn grouped_null_key_checks_declared_not_null_after_spill() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
-    assert!(env::var_os("TIFORTH_UNIT_SPILL_PATH").is_some());
-    let (fixture, mut spec) = count_fixture("count_spill_receipt", SPILL_ROWS, spill_k, "k");
+    // The replay scripts name the native temporary space; alone, the test
+    // spills to its own directory.
+    let dir = tempfile::tempdir().unwrap();
+    let path = env::var_os("TIFORTH_UNIT_SPILL_PATH").map_or_else(|| dir.path().to_owned(), Into::into);
+    let (fixture, mut spec) = count_fixture_in(
+        Fixture::with_spill_path(Some(path)),
+        "count_spill_receipt",
+        SPILL_ROWS,
+        spill_k,
+        "k",
+    );
     spec["spill"] = json!(true);
-    spec["quota"] = json!(SPILL_QUOTA);
     let groups = count_groups(SPILL_ROWS, spill_k);
+    // Go TiDB 455ad14a's rows for these statements over the same table
+    // (testdata/declared_receipt_spill_go.py).
+    let go: Value =
+        serde_json::from_str(include_str!("../testdata/declared_receipt_spill_go.json")).unwrap();
     for case in grouped_cases("count_spill_receipt", &groups) {
+        let resident = observe(&fixture, &spec, &case.sql);
+        assert!(
+            resident.agg_peak > 0,
+            "{}: no HashAgg tracker peak in {} resident",
+            case.sql,
+            resident.peak
+        );
+        let mut spec = spec.clone();
+        // Spill must release at least half the aggregate's resident state.
+        let quota = resident.peak - resident.agg_peak / 2;
+        spec["quota"] = json!(quota);
         let observed = observe(&fixture, &spec, &case.sql);
         check_grouped("spill", &case, &observed, enabled);
+        // Both arms spill at this quota, and return the resident rows.
+        assert!(
+            resident.disk_peak == 0 && observed.disk_peak > 0,
+            "{}: disk peaks {} resident, {} at {quota} of {} (HashAgg {})",
+            case.sql,
+            resident.disk_peak,
+            observed.disk_peak,
+            resident.peak,
+            resident.agg_peak
+        );
+        // A rejected statement may deliver a different prefix before the
+        // rejection: only its error must match. Every other one returns the
+        // resident rows, which equal Go TiDB's (quota-independent) rows.
+        assert_eq!(observed.error, resident.error, "{}", case.sql);
+        if resident.error.is_none() {
+            assert_eq!(sorted(observed.rows.clone()), sorted(resident.rows.clone()), "{}", case.sql);
+            let record = go["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["sql"] == case.sql.as_str())
+                .unwrap_or_else(|| panic!("{}: no Go record", case.sql));
+            assert_eq!(record["error"], Value::Null, "{}", case.sql);
+            assert_eq!(
+                sorted(observed.rows.clone()),
+                sorted(record["rows"].as_array().unwrap().clone()),
+                "{}: Go TiDB {}",
+                case.sql,
+                go["go_tidb"]
+            );
+        }
         if enabled {
             let writes: usize = observed
                 .events
@@ -566,7 +674,13 @@ fn grouped_null_key_checks_declared_not_null_after_spill() {
                 .filter_map(|entry| entry.strip_prefix("writes="))
                 .map(|writes| writes.parse::<usize>().unwrap())
                 .sum();
-            assert!(writes > 0, "{}: no spill: {:?}", case.sql, observed.events);
+            assert!(
+                writes > 0,
+                "{}: no spill at {quota} of {}: {:?}",
+                case.sql,
+                resident.peak,
+                observed.events
+            );
         }
     }
 }
@@ -585,7 +699,6 @@ fn argument_k(i: i64) -> Option<i64> {
 /// only its non-NULL rows, as Go TiDB 455ad14a does (`[9, 0]` and
 /// `[NULL, 0]`), both natively and on the COUNT key route.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn count_argument_counts_its_non_null_rows() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let (fixture, spec) = count_fixture("count_argument", COUNT_ROWS, argument_k, "v");
@@ -594,7 +707,7 @@ fn count_argument_counts_its_non_null_rows() {
     let case = GroupedCase {
         sql: "SELECT /*+ HASH_AGG() */ k AS k, COUNT(v) AS n FROM count_argument GROUP BY k"
             .to_owned(),
-        stage: "COUNT",
+        stages: vec!["COUNT", "Projection"],
         rejected: None,
         expected: groups
             .iter()
@@ -651,7 +764,8 @@ fn argument_fixtures() -> ArgumentFixtures {
 }
 
 /// The statements of one aggregate route, under `hint`: `stage` opens for
-/// a grouped statement and `scalar` for one without GROUP BY. Each case
+/// a grouped statement, with a Projection where its select list reorders
+/// the aggregate's output, and `scalar` for one without GROUP BY. Each case
 /// names its fixture.
 fn argument_cases<'a>(
     fixtures: &'a ArgumentFixtures,
@@ -676,7 +790,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ k, ANY_VALUE(v) AS a FROM firstrow_receipt GROUP BY k"
                 ),
-                stage,
+                stages: vec![stage],
                 rejected: Some(Rejection::Output(1)),
                 expected: vec![json!([0, 0]), json!([1, 10]), json!([2, null])],
             },
@@ -688,7 +802,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ k, COUNT(v) AS n, MAX(v) AS m FROM argument_mixed GROUP BY k"
                 ),
-                stage,
+                stages: vec![stage, "Projection"],
                 rejected: None,
                 expected: rows(&mixed, &|key, group| json!([key, group.values, group.max])),
             },
@@ -699,7 +813,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ COUNT(v) AS n, MAX(v) AS m FROM argument_mixed"
                 ),
-                stage: scalar,
+                stages: vec![scalar],
                 rejected: None,
                 expected: vec![json!([total, max])],
             },
@@ -712,7 +826,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ k, COUNT(v) AS n, MAX(v) AS m FROM count_argument GROUP BY k"
                 ),
-                stage,
+                stages: vec![stage, "Projection"],
                 rejected: None,
                 expected: rows(&empty, &|key, group| json!([key, group.values, group.max])),
             },
@@ -732,7 +846,6 @@ fn check_argument_cases(cases: Vec<(&(Fixture, Value), GroupedCase)>, enabled: b
 /// receipt. Rows equal native's, which follow Go's semantics: COUNT and
 /// MAX skip the NULL.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn hash_aggregates_check_declared_not_null_arguments_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let fixtures = argument_fixtures();
@@ -746,7 +859,6 @@ fn hash_aggregates_check_declared_not_null_arguments_at_receipt() {
 /// same argument cases, and a NOT NULL key that stores a NULL, with and
 /// without the key in the result.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn stream_aggregates_check_declared_not_null_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let fixtures = argument_fixtures();
@@ -757,7 +869,7 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
         GroupedCase {
             sql: "SELECT /*+ STREAM_AGG() */ k, COUNT(*) AS n FROM stream_receipt GROUP BY k"
                 .to_owned(),
-            stage: "OrderedAgg",
+            stages: vec!["OrderedAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: keyed
                 .iter()
@@ -770,7 +882,7 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
         GroupedCase {
             sql: "SELECT /*+ STREAM_AGG() */ COUNT(*) AS n FROM stream_receipt GROUP BY k"
                 .to_owned(),
-            stage: "OrderedAgg",
+            stages: vec!["OrderedAgg"],
             rejected: None,
             expected: keyed.values().map(|group| json!([group.rows])).collect(),
         },
@@ -800,7 +912,6 @@ fn window_v(id: i64) -> Option<i64> {
 /// id 30, was refused at the window's input ("input schema differs from
 /// bound schema"), so the LIMIT statement failed too.
 #[test]
-#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
 fn window_range_frame_checks_declared_not_null_at_receipt() {
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
     let enabled = switch("TIDB_TIFORTH_ENABLED");

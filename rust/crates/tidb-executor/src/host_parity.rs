@@ -455,8 +455,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_spill_path(std::env::var_os("TIFORTH_UNIT_SPILL_PATH").map(Into::into))
+    }
+
+    /// A fixture whose Session spills to `path`, when given.
+    fn with_spill_path(path: Option<std::path::PathBuf>) -> Self {
         let mut session = SessionMemory::new(1 << 30, OomAction::Cancel, 1);
-        if let Some(path) = std::env::var_os("TIFORTH_UNIT_SPILL_PATH") {
+        if let Some(path) = path {
             use tidb_spill_storage::{SpillStorage, SpillStorageSpec};
             let storage = SpillStorage::open(SpillStorageSpec {
                 path: path.into(),
