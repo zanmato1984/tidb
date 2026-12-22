@@ -74,11 +74,11 @@ impl Input {
         }
     }
 
-    /// Native chunks converted under the declared `schema`. A page that
-    /// stores a NULL in a NOT NULL field relaxes only that field
-    /// (`input_page`). With a bound `carrier`, which marks the grouping
-    /// columns the aggregate takes NULLs from as nullable, each page is
-    /// handed over under that carrier when the carrier admits all its NULLs.
+    /// Native chunks converted under the declared `schema`, or under a bound
+    /// `carrier`, which marks the columns the aggregate takes NULLs from as
+    /// nullable. A page whose NULLs the carrier (else `schema`) admits is
+    /// handed over under it; a page that stores a NULL in a field it keeps
+    /// NOT NULL relaxes only that field (`input_page_under`).
     #[cfg(feature = "tiforth-product-hash-agg")]
     pub(super) fn typed(
         memory: HostMemory,
@@ -112,24 +112,14 @@ impl Input {
                 // converted under that `Arc<Schema>`, so the per-page cost
                 // is one reference count: no new `Schema` and no second batch.
                 let carrier = carrier.as_ref().unwrap_or(&self.schema);
-                match tiforth_sql_projection::input_page_under(
+                tiforth_sql_projection::input_page_under(
                     chunk,
                     &self.schema,
                     native,
                     &self.memory,
                     carrier,
                 )
-                .map_err(HashAggError::Arrow)?
-                {
-                    tiforth_sql_projection::CarriedPage::Fits(page) => Ok(page),
-                    // A NULL in a field the carrier keeps NOT NULL
-                    // (`TypedAggregate::carrier`).
-                    tiforth_sql_projection::CarriedPage::Widened => Err(HashAggError::Operator(
-                        tiforth_operator::aggregate::AggregateError::Input(
-                            tiforth_types::ErrorCode::NullabilityViolation,
-                        ),
-                    )),
-                }
+                .map_err(HashAggError::Arrow)
             }
         }
     }
