@@ -21,8 +21,6 @@ use super::tiforth_routes::{self, OrDecline};
 #[path = "tiforth_sql_inner.rs"]
 pub(super) mod inner;
 use inner::Template;
-#[path = "statement_selection.rs"]
-mod statement_selection;
 #[path = "tiforth_sql_functions.rs"]
 mod tiforth_sql_functions;
 #[path = "tiforth_sql_push.rs"]
@@ -30,7 +28,6 @@ pub(super) mod tiforth_sql_push;
 #[path = "tiforth_window_values.rs"]
 mod tiforth_window_values;
 use arrow_schema::ArrowError;
-use broken_pipeline::traits::arrow::{ArrowTypes, Batch};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::ChargeFloor;
@@ -48,10 +45,12 @@ use tiforth_memory::{
     AdmittedScalars, BitmapLayout, HostMemory, MemoryError, ScalarLayout, SiteId,
 };
 use tiforth_operator::{
+    batch_rows::materialize,
     expression_program::{ExpressionConfig, ProgramError},
     projection::Projection,
     selection as selection_pipe,
     spill::{poll_spill, SpillFuture, SpillPoll},
+    Batch, TiForthTypes,
 };
 use tiforth_sql_push::host_run::{self, NativeInput, NativeRead, StatementRound};
 use tiforth_types::{
@@ -461,7 +460,7 @@ fn bind_projection_traced(
     else {
         return Ok(None);
     };
-    let output_schema = Projection::<ArrowTypes>::bound_output_schema(&outputs)
+    let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     Ok(Some(Binding {
         requirements,
@@ -1238,7 +1237,7 @@ impl Binding {
         outputs: &[(String, BoundExpression)],
         input: LogicalSchema<'_>,
         memory: HostMemory,
-    ) -> Result<Projection<ArrowTypes>, ProgramError> {
+    ) -> Result<Projection<TiForthTypes>, ProgramError> {
         Ok(Projection::build_bound(outputs, input, memory, 0)?
             .with_output_effect_order(self.output_effect_order))
     }
@@ -2401,11 +2400,14 @@ impl RetainedSqlPage {
 
 struct SqlProjectionPipe {
     push: bool,
-    projection: Projection<ArrowTypes>,
+    projection: Projection<TiForthTypes>,
     statement: crate::StatementMemory,
     outputs: Arc<ProjectionOutputMemory>,
     // Per BP task: the input its Projection returned Blocked on.
     pending_input: Vec<Mutex<Option<RetainedSqlPage>>>,
+    // Per BP task: the Projection handed on the rows before a row's error
+    // (#refine:#187) and raises that error when BP re-enters it with `None`.
+    ahead_of_error: Vec<AtomicBool>,
     session_id: Option<u64>,
 }
 
@@ -2426,17 +2428,31 @@ fn projection_diagnostic(push: bool, error: ArrowError) -> ArrowError {
     }
 }
 
-impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
+/// The variant of a BP output, for an error that names it.
+fn op_output_kind(output: &OpOutput<Batch>) -> &'static str {
+    match output {
+        OpOutput::PipeSinkNeedsMore => "PipeSinkNeedsMore",
+        OpOutput::PipeEven(_) => "PipeEven",
+        OpOutput::SourcePipeHasMore(_) => "SourcePipeHasMore",
+        OpOutput::Blocked(_) => "Blocked",
+        OpOutput::PipeYield => "PipeYield",
+        OpOutput::PipeYieldBack => "PipeYieldBack",
+        OpOutput::Finished(_) => "Finished",
+        OpOutput::Cancelled => "Cancelled",
+    }
+}
+
+impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
     fn name(&self) -> &str {
         self.projection.name()
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         thread: ThreadId,
-        input: Option<Arc<RecordBatch>>,
-    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         self.outputs.prune();
         let pending_input = self
             .pending_input
@@ -2447,7 +2463,20 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
                 .retain(&self.statement, bytes, site)
                 .map_err(|error| ArrowError::MemoryError(error.to_string()))
         };
-        let (mut input, first_call, (input_bytes, input_columns)) = match input {
+        let ahead_of_error = self
+            .ahead_of_error
+            .get(thread)
+            .ok_or_else(|| ArrowError::ComputeError(format!("no projection task {thread}")))?;
+        if input.is_none() && ahead_of_error.swap(false, Ordering::Relaxed) {
+            // The rows before the error went on; the Projection now raises
+            // it, unless a later operator settled it.
+            return self
+                .projection
+                .pipe(ctx, thread, None)
+                .map_err(|error| projection_diagnostic(self.push, error));
+        }
+        let first_call = input.is_some();
+        let (mut input, handoff, (input_bytes, input_columns)) = match input {
             Some(batch) => {
                 if pending_input.lock().unwrap().is_some() {
                     return Err(projection_diagnostic(
@@ -2455,14 +2484,14 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
                         ProgramError::PendingBatch.into(),
                     ));
                 }
-                let objects = metadata_bytes(&batch);
+                let objects = metadata_bytes(batch.page());
                 let metadata = retain(objects.0, PROJECTION_INPUT_OBJECTS)?;
                 (
                     RetainedSqlPage {
-                        batch,
+                        batch: batch.page().clone(),
                         metadata: Some(metadata),
                     },
-                    true,
+                    Some(batch),
                     objects,
                 )
             }
@@ -2471,15 +2500,17 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
                     projection_diagnostic(self.push, ProgramError::MissingInput.into())
                 })?;
                 let objects = metadata_bytes(&input.batch);
-                (input, false, objects)
+                (input, None, objects)
             }
         };
         let progress = self
             .projection
-            .pipe(ctx, thread, first_call.then(|| input.batch.clone()))
+            .pipe(ctx, thread, handoff)
             .map_err(|error| projection_diagnostic(self.push, error))?;
-        let output = match progress {
-            OpOutput::PipeEven(output) => output,
+        let (output, ahead) = match progress {
+            OpOutput::PipeEven(output) => (output, false),
+            // The rows before a row's error, carrying it (#refine:#187).
+            OpOutput::SourcePipeHasMore(output) => (output, true),
             OpOutput::Blocked(resumer) => {
                 sql_proof_trace!(
                     "TiForth SQL Projection external blocked first_call={} input_rows={} session={:?}",
@@ -2491,9 +2522,15 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
                 debug_assert!(previous.is_none());
                 return Ok(OpOutput::Blocked(resumer));
             }
-            _ => unreachable!("projection emits one batch for each input"),
+            other => {
+                return Err(ArrowError::ComputeError(format!(
+                    "TiForth SQL Projection: unexpected {} from {} (one batch per input, or the rows before its error)",
+                    op_output_kind(&other),
+                    self.projection.name(),
+                )));
+            }
         };
-        let (output_bytes, output_columns) = metadata_bytes(&output);
+        let (output_bytes, output_columns) = metadata_bytes(output.page());
         let transferred = output_columns
             .iter()
             .filter(|(column, _)| input_columns.contains_key(column))
@@ -2509,7 +2546,11 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
             .as_mut()
             .expect("a projection input charges its objects")
             .transfer_to(&mut metadata, transferred);
-        self.outputs.remember(&output, metadata);
+        self.outputs.remember(output.page(), metadata);
+        if ahead {
+            ahead_of_error.store(true, Ordering::Relaxed);
+            return Ok(OpOutput::SourcePipeHasMore(output));
+        }
         Ok(OpOutput::PipeEven(output))
     }
 }
@@ -2521,7 +2562,7 @@ impl PipeOperator<ArrowTypes> for SqlProjectionPipe {
 /// error is the one its own task reported (`host_run::with_task_errors`):
 /// the tasks report at once.
 struct InputOrderedPipe {
-    inner: SharedPipeOp<ArrowTypes>,
+    inner: SharedPipeOp<TiForthTypes>,
     failure: host_run::InputOrderedFailure,
     statement: crate::StatementMemory,
     // The route's slot for a reported error no task kept (the push route,
@@ -2548,16 +2589,16 @@ impl InputOrderedPipe {
     /// source is a later stage's: every input has ended by then. It is the
     /// inner pipe's own and fails as it does.
     fn wrap(
-        pipes: Vec<SharedPipeOp<ArrowTypes>>,
+        pipes: Vec<SharedPipeOp<TiForthTypes>>,
         tasks: usize,
         failure: &host_run::InputOrderedFailure,
         statement: &crate::StatementMemory,
         sql_error: Option<&Arc<Mutex<Option<tidb_terror::MysqlError>>>>,
         error: fn(&crate::StatementMemory, ArrowError) -> ExecError,
-    ) -> Result<Vec<SharedPipeOp<ArrowTypes>>, ExecError> {
+    ) -> Result<Vec<SharedPipeOp<TiForthTypes>>, ExecError> {
         Ok(pipes
             .into_iter()
-            .map(|inner| -> SharedPipeOp<ArrowTypes> {
+            .map(|inner| -> SharedPipeOp<TiForthTypes> {
                 Arc::new(Self {
                     inner,
                     failure: failure.clone(),
@@ -2571,17 +2612,17 @@ impl InputOrderedPipe {
     }
 }
 
-impl PipeOperator<ArrowTypes> for InputOrderedPipe {
+impl PipeOperator<TiForthTypes> for InputOrderedPipe {
     fn name(&self) -> &str {
         self.inner.name()
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         thread: ThreadId,
-        input: Option<Arc<RecordBatch>>,
-    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         self.ordered(ctx, thread, |ctx| self.inner.pipe(ctx, thread, input))
     }
 
@@ -2593,13 +2634,13 @@ impl PipeOperator<ArrowTypes> for InputOrderedPipe {
     /// after every ordered input (`InputOrderedPipe::wrap`).
     fn drain(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         thread: ThreadId,
-    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         self.ordered(ctx, thread, |ctx| self.inner.drain(ctx, thread))
     }
 
-    fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<ArrowTypes>> {
+    fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<TiForthTypes>> {
         self.inner.implicit_source()
     }
 }
@@ -2609,10 +2650,10 @@ impl InputOrderedPipe {
     /// the run in input order, and the task waits until it does.
     fn ordered(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         thread: ThreadId,
-        call: impl FnOnce(&TaskContext<ArrowTypes>) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError>,
-    ) -> Result<OpOutput<Arc<RecordBatch>>, ArrowError> {
+        call: impl FnOnce(&TaskContext<TiForthTypes>) -> Result<OpOutput<Batch>, ArrowError>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         let mut failing = self
             .failing
             .get(thread)
@@ -3129,14 +3170,14 @@ impl PrimeHold {
     }
 }
 
-impl PipeOperator<ArrowTypes> for NativeBatchSelection {
+impl PipeOperator<TiForthTypes> for NativeBatchSelection {
     fn name(&self) -> &str {
         self.pipe.name()
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
         input: Option<Batch>,
     ) -> Result<OpOutput<Batch>, ArrowError> {
@@ -3175,7 +3216,7 @@ impl PipeOperator<ArrowTypes> for NativeBatchSelection {
 struct Run {
     // Joined before the child's input is released.
     run: Option<StatementRound>,
-    input: Arc<NativeInput<ArrowTypes>>,
+    input: Arc<NativeInput<TiForthTypes>>,
     reader: Arc<Mutex<FragmentRead>>,
     projection_output: Arc<ProjectionOutputMemory>,
     selection: Option<Arc<SelectionMeter>>,
@@ -3757,26 +3798,26 @@ enum Stage {
 // Observe the real callbacks, including Selection's re-entry with None.
 // This evidence belongs to the host experiment, not the computation pipes.
 fn observe(
-    pipe: SharedPipeOp<ArrowTypes>,
+    pipe: SharedPipeOp<TiForthTypes>,
     stage: Stage,
     ids: Arc<str>,
-) -> SharedPipeOp<ArrowTypes> {
+) -> SharedPipeOp<TiForthTypes> {
     struct Observed {
-        pipe: SharedPipeOp<ArrowTypes>,
+        pipe: SharedPipeOp<TiForthTypes>,
         stage: Stage,
         ids: Arc<str>,
     }
-    impl PipeOperator<ArrowTypes> for Observed {
+    impl PipeOperator<TiForthTypes> for Observed {
         fn name(&self) -> &str {
             self.pipe.name()
         }
         fn pipe(
             &self,
-            ctx: &TaskContext<ArrowTypes>,
+            ctx: &TaskContext<TiForthTypes>,
             thread: ThreadId,
             input: Option<Batch>,
         ) -> Result<OpOutput<Batch>, ArrowError> {
-            let rows = input.as_ref().map_or(0, |batch| batch.num_rows());
+            let rows = input.as_ref().map_or(0, |batch| batch.len());
             let output = self.pipe.pipe(ctx, thread, input)?;
             let page = match &output {
                 OpOutput::PipeEven(b) | OpOutput::SourcePipeHasMore(b) => Some(b),
@@ -3785,7 +3826,7 @@ fn observe(
             let stage = match &self.stage {
                 Stage::Selection(meter) => {
                     if let Some(batch) = page {
-                        meter.handoff(thread, batch.num_rows(), batch.num_columns());
+                        meter.handoff(thread, batch.len(), batch.page().num_columns());
                     }
                     "selection"
                 }
@@ -3797,7 +3838,7 @@ fn observe(
                 stage,
                 rows,
                 output.label(),
-                page.map_or(0, |batch| batch.num_rows())
+                page.map_or(0, |batch| batch.len())
             );
             Ok(output)
         }
@@ -3806,18 +3847,18 @@ fn observe(
         }
         fn drain(
             &self,
-            ctx: &TaskContext<ArrowTypes>,
+            ctx: &TaskContext<TiForthTypes>,
             thread: ThreadId,
         ) -> Result<OpOutput<Batch>, ArrowError> {
             let output = self.pipe.drain(ctx, thread)?;
             if let (Stage::Selection(meter), OpOutput::Finished(Some(batch))) =
                 (&self.stage, &output)
             {
-                meter.handoff(thread, batch.num_rows(), batch.num_columns());
+                meter.handoff(thread, batch.len(), batch.page().num_columns());
             }
             Ok(output)
         }
-        fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<ArrowTypes>> {
+        fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<TiForthTypes>> {
             self.pipe.implicit_source()
         }
     }
@@ -3934,7 +3975,7 @@ impl SqlFragment {
         let charge = (tasks > 1).then(|| Arc::new(NextCharge::default()));
         let mut select = |predicate: &[BoundExpression],
                           row_ordered: bool|
-         -> Result<SharedPipeOp<ArrowTypes>, ExecError> {
+         -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
             let pipe = match pipes.selection.take() {
                 Some(instance) => instance,
                 None => {
@@ -3949,7 +3990,7 @@ impl SqlFragment {
                 .map_err(|e| diagnostic(&self.statement, e))?;
             if let (false, Some(at_input_end)) = (row_ordered, &native_batch_end) {
                 return Ok(Arc::new(NativeBatchSelection {
-                    pipe: pipe.with_predicate_major_batch(),
+                    pipe,
                     at_input_end: at_input_end.clone(),
                     hold: prime_hold.clone(),
                 }));
@@ -3958,10 +3999,10 @@ impl SqlFragment {
                 return Ok(Arc::new(pipe));
             }
             row_selection = true;
-            Ok(Arc::new(statement_selection::StatementSelection::new(pipe)))
+            Ok(Arc::new(pipe))
         };
         let mut selection_meter = None;
-        let pipes: Vec<SharedPipeOp<ArrowTypes>> = match &self.binding.operator {
+        let pipes: Vec<SharedPipeOp<TiForthTypes>> = match &self.binding.operator {
             BoundOperator::Projection { outputs, selection } => {
                 let projection = match pipes.projection.take() {
                     Some(instance) => instance,
@@ -3989,6 +4030,7 @@ impl SqlFragment {
                     statement: self.statement.clone(),
                     outputs: projection_output.clone(),
                     pending_input: (0..tasks).map(|_| Mutex::default()).collect(),
+                    ahead_of_error: (0..tasks).map(|_| AtomicBool::new(false)).collect(),
                     session_id: tidb_exprctx::Columns::connection_id(
                         &self.binding.statement_policy.1,
                     ),
@@ -4111,7 +4153,7 @@ impl SqlFragment {
             chunk_charge,
             cte_projection_floor,
             schema: schema.clone(),
-            memory,
+            memory: memory.clone(),
             selection: selection_meter.clone(),
             standalone_selection: matches!(&self.binding.operator, BoundOperator::Selection { .. }),
             max_chunk_size: self.meta.max_chunk_size(),
@@ -4167,9 +4209,9 @@ impl SqlFragment {
             (round, host)
         });
         let native: Arc<Mutex<dyn NativeRead>> = reader.clone();
-        let source = host.input::<ArrowTypes>("fragment reader", native);
+        let source = host.input::<TiForthTypes>("fragment reader", native);
         let input = source.clone();
-        let sink = host.outlet::<ArrowTypes>(tasks, None);
+        let sink = host.outlet::<TiForthTypes>(tasks, &memory, None);
         let pipes = if tasks > 1 {
             // Set before the run starts, so no task's request starts a read.
             input.limit_reads(0);
@@ -4198,7 +4240,7 @@ impl SqlFragment {
                 sink,
             );
             let result = host
-                .run(&pipeline, tasks, &host_run::context::<ArrowTypes>())
+                .run(&pipeline, tasks, &host_run::context::<TiForthTypes>())
                 .await;
             drop(pipeline);
             host.join().await;

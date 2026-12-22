@@ -12,6 +12,7 @@ use tidb_txnkv::{
 
 use tiforth_functions::scalar::{BOOLEAN_VALIDITY_SITE, BOOLEAN_VALUES_SITE};
 use tiforth_memory::SiteId;
+use tiforth_operator::RecordBatchRows;
 
 const SOURCE_VALUES_SITE: SiteId = SiteId::host(0x4904);
 const SOURCE_VALIDITY_SITE: SiteId = SiteId::host(0x4905);
@@ -173,7 +174,7 @@ pub(super) fn native_projection(
     let binding = Binding {
         computed_outputs: vec![false, true],
         requirements: Default::default(),
-        output_schema: Arc::new(Projection::<ArrowTypes>::bound_output_schema(&outputs).unwrap()),
+        output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
         operator: BoundOperator::Projection {
             outputs,
             selection: Some(SelectedInput {
@@ -303,7 +304,7 @@ fn push_decimal_product_matches_native_chunk() {
         computed_outputs: vec![false, true, true],
         input_layouts,
         requirements: Default::default(),
-        output_schema: Arc::new(Projection::<ArrowTypes>::bound_output_schema(&outputs).unwrap()),
+        output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
         operator: BoundOperator::Projection {
             outputs,
             selection: Some(SelectedInput {
@@ -1934,7 +1935,7 @@ fn push_two_tasks_peer_cancellation_cannot_replace_original_bp_error() {
     let (selection, _, _, _) = executor.fragment(&memory, Arc::default()).unwrap();
     let invalid = Arc::new(RecordBatch::new_empty(Arc::new(ArrowSchema::empty())));
     let error = selection
-        .pipe(&host_run::context::<ArrowTypes>(), 0, Some(invalid))
+        .pipe(&host_run::context::<TiForthTypes>(), 0, Some(tiforth_operator::Batch::all(invalid)))
         .err()
         .expect("the catalog pipe must reject a missing input column");
     let expected =
@@ -1963,8 +1964,8 @@ fn push_two_tasks_peer_cancellation_cannot_replace_original_bp_error() {
         );
         let host = run.host("tidb-tiforth-reader", 1);
         let reader: Arc<Mutex<dyn host_run::NativeRead>> = Arc::new(Mutex::new(InvalidPages));
-        let input = host.input::<ArrowTypes>("host reader", reader);
-        let sink = host.outlet::<ArrowTypes>(2, None);
+        let input = host.input::<TiForthTypes>("host reader", reader);
+        let sink = host.statement_outlet::<TiForthTypes>(2);
         let scope = statement.clone();
         run.spawn(async move {
             let pipeline = broken_pipeline::Pipeline::new(
@@ -1973,7 +1974,7 @@ fn push_two_tasks_peer_cancellation_cannot_replace_original_bp_error() {
                 sink,
             );
             let result = host
-                .run(&pipeline, 2, &host_run::context::<ArrowTypes>())
+                .run(&pipeline, 2, &host_run::context::<TiForthTypes>())
                 .await;
             drop(pipeline);
             host.join().await;
@@ -2022,17 +2023,17 @@ struct HoldFirstPage {
     release: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
-impl broken_pipeline::PipeOperator<ArrowTypes> for HoldFirstPage {
+impl broken_pipeline::PipeOperator<TiForthTypes> for HoldFirstPage {
     fn name(&self) -> &str {
         "hold the first page"
     }
 
     fn pipe(
         &self,
-        _: &broken_pipeline::TaskContext<ArrowTypes>,
+        _: &broken_pipeline::TaskContext<TiForthTypes>,
         _: broken_pipeline::TaskId,
-        input: Option<Page>,
-    ) -> Result<OpOutput<Page>, ArrowError> {
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         let release = lock(&self.release).take();
         if let Some(release) = release {
             lock(&self.entered).take().unwrap().send(()).unwrap();
@@ -2095,8 +2096,8 @@ fn push_two_tasks_native_read_error_wins_over_running_peer_cancellation() {
             started,
             fail: Some(failing),
         }));
-        let input = host.input::<ArrowTypes>("host reader", reader);
-        let sink = host.outlet::<ArrowTypes>(2, None);
+        let input = host.input::<TiForthTypes>("host reader", reader);
+        let sink = host.statement_outlet::<TiForthTypes>(2);
         let scope = statement.clone();
         run.spawn(async move {
             let pipeline = broken_pipeline::Pipeline::new(
@@ -2105,7 +2106,7 @@ fn push_two_tasks_native_read_error_wins_over_running_peer_cancellation() {
                 sink,
             );
             let result = host
-                .run(&pipeline, 2, &host_run::context::<ArrowTypes>())
+                .run(&pipeline, 2, &host_run::context::<TiForthTypes>())
                 .await;
             drop(pipeline);
             host.join().await;
@@ -2168,24 +2169,25 @@ impl host_run::NativeRead for FourRowPages {
 /// A Selection that emits each input as two contiguous runs, as the catalog
 /// filter does for a sparse mask.
 #[derive(Default)]
-struct TwoRuns(Mutex<Option<Page>>);
+struct TwoRuns(Mutex<Option<Batch>>);
 
-impl broken_pipeline::PipeOperator<ArrowTypes> for TwoRuns {
+impl broken_pipeline::PipeOperator<TiForthTypes> for TwoRuns {
     fn name(&self) -> &str {
         "two runs"
     }
 
     fn pipe(
         &self,
-        _: &broken_pipeline::TaskContext<ArrowTypes>,
+        _: &broken_pipeline::TaskContext<TiForthTypes>,
         _: broken_pipeline::TaskId,
-        input: Option<Page>,
-    ) -> Result<OpOutput<Page>, ArrowError> {
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         Ok(match input {
             Some(page) => {
-                let half = page.num_rows() / 2;
-                *lock(&self.0) = Some(Arc::new(page.slice(half, page.num_rows() - half)));
-                OpOutput::SourcePipeHasMore(Arc::new(page.slice(0, half)))
+                let narrow = |offset, len| page.narrow(offset, len).expect("a run of the input");
+                let half = page.len() / 2;
+                *lock(&self.0) = Some(narrow(half, page.len() - half));
+                OpOutput::SourcePipeHasMore(narrow(0, half))
             }
             None => OpOutput::PipeEven(lock(&self.0).take().expect("a pending run")),
         })
@@ -2194,17 +2196,17 @@ impl broken_pipeline::PipeOperator<ArrowTypes> for TwoRuns {
 
 struct PassThrough;
 
-impl broken_pipeline::PipeOperator<ArrowTypes> for PassThrough {
+impl broken_pipeline::PipeOperator<TiForthTypes> for PassThrough {
     fn name(&self) -> &str {
         "pass through"
     }
 
     fn pipe(
         &self,
-        _: &broken_pipeline::TaskContext<ArrowTypes>,
+        _: &broken_pipeline::TaskContext<TiForthTypes>,
         _: broken_pipeline::TaskId,
-        input: Option<Page>,
-    ) -> Result<OpOutput<Page>, ArrowError> {
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         Ok(OpOutput::PipeEven(input.expect("an input page")))
     }
 }
@@ -2246,12 +2248,12 @@ fn push_limit_filled_inside_an_input_ends_the_task_without_its_next_run() {
     let host = run.host("tidb-tiforth-reader", 1);
     let (pages, reads) = FourRowPages::new();
     let reader: Arc<Mutex<dyn host_run::NativeRead>> = Arc::new(Mutex::new(pages));
-    let input: broken_pipeline::SharedSourceOp<ArrowTypes> = Arc::new(stages::PushInput {
-        input: host.input::<ArrowTypes>("host reader", reader),
+    let input: broken_pipeline::SharedSourceOp<TiForthTypes> = Arc::new(stages::PushInput {
+        input: host.input::<TiForthTypes>("host reader", reader),
         progress: progress.clone(),
         limit,
     });
-    let sink = host.outlet::<ArrowTypes>(1, None);
+    let sink = host.statement_outlet::<TiForthTypes>(1);
     let scope = statement.clone();
     run.spawn(async move {
         let pipeline = broken_pipeline::Pipeline::new(
@@ -2260,7 +2262,7 @@ fn push_limit_filled_inside_an_input_ends_the_task_without_its_next_run() {
             sink,
         );
         let result = host
-            .run(&pipeline, 1, &host_run::context::<ArrowTypes>())
+            .run(&pipeline, 1, &host_run::context::<TiForthTypes>())
             .await;
         drop(pipeline);
         host.join().await;
@@ -2321,8 +2323,8 @@ fn proof_run(proof: Proof) -> Result<Vec<Vec<i64>>, ExecError> {
     );
     let host = run.host("tidb-tiforth-reader", 1);
     let reader: Arc<Mutex<dyn host_run::NativeRead>> = Arc::new(Mutex::new(FourRowPages::new().0));
-    let input = host.input::<ArrowTypes>("host reader", reader);
-    let sink = host.outlet::<ArrowTypes>(1, None);
+    let input = host.input::<TiForthTypes>("host reader", reader);
+    let sink = host.statement_outlet::<TiForthTypes>(1);
     let scope = statement.clone();
     run.spawn(async move {
         let pipeline = broken_pipeline::Pipeline::new(
@@ -2331,7 +2333,7 @@ fn proof_run(proof: Proof) -> Result<Vec<Vec<i64>>, ExecError> {
             sink,
         );
         let result = host
-            .run(&pipeline, 1, &host_run::context::<ArrowTypes>())
+            .run(&pipeline, 1, &host_run::context::<TiForthTypes>())
             .await;
         drop(pipeline);
         host.join().await;
@@ -2442,23 +2444,23 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
 #[derive(Default)]
 struct EmptyPageFirst {
     inputs: AtomicUsize,
-    held: Mutex<Option<Page>>,
+    held: Mutex<Option<Batch>>,
 }
 
-impl broken_pipeline::PipeOperator<ArrowTypes> for EmptyPageFirst {
+impl broken_pipeline::PipeOperator<TiForthTypes> for EmptyPageFirst {
     fn name(&self) -> &str {
         "empty page first"
     }
 
     fn pipe(
         &self,
-        _: &broken_pipeline::TaskContext<ArrowTypes>,
+        _: &broken_pipeline::TaskContext<TiForthTypes>,
         _: broken_pipeline::TaskId,
-        input: Option<Page>,
-    ) -> Result<OpOutput<Page>, ArrowError> {
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         Ok(match input {
             Some(page) if self.inputs.fetch_add(1, Ordering::SeqCst) == 1 => {
-                let empty = Arc::new(page.slice(0, 0));
+                let empty = page.narrow(0, 0).expect("no row of the input");
                 *lock(&self.held) = Some(page);
                 OpOutput::SourcePipeHasMore(empty)
             }
@@ -2492,10 +2494,10 @@ fn rows_around_an_empty_page(on_demand: bool) -> Vec<i64> {
     let host = run.host("tidb-tiforth-reader", 1);
     let (pages, _) = FourRowPages::new();
     let reader: Arc<Mutex<dyn host_run::NativeRead>> = Arc::new(Mutex::new(pages));
-    let input = host.input::<ArrowTypes>("host reader", reader);
-    let pipes: Vec<broken_pipeline::SharedPipeOp<ArrowTypes>> =
+    let input = host.input::<TiForthTypes>("host reader", reader);
+    let pipes: Vec<broken_pipeline::SharedPipeOp<TiForthTypes>> =
         vec![Arc::new(EmptyPageFirst::default())];
-    let sink = host.outlet::<ArrowTypes>(1, None);
+    let sink = host.statement_outlet::<TiForthTypes>(1);
     let scope = statement.clone();
     run.spawn(async move {
         let pipeline = broken_pipeline::Pipeline::new(
@@ -2504,7 +2506,7 @@ fn rows_around_an_empty_page(on_demand: bool) -> Vec<i64> {
             sink,
         );
         let result = host
-            .run(&pipeline, 1, &host_run::context::<ArrowTypes>())
+            .run(&pipeline, 1, &host_run::context::<TiForthTypes>())
             .await;
         drop(pipeline);
         host.join().await;
@@ -2597,9 +2599,9 @@ fn push_two_tasks_report_each_input_with_its_native_delivery() {
         let pulls = log.clone();
         let pulled: Arc<dyn Fn(usize) + Send + Sync> =
             Arc::new(move |rows| lock(&pulls).push(format!("input rows={rows}")));
-        let input = host.input_with_pulls::<ArrowTypes>("host reader", reader, Some(pulled));
-        let pipes: Vec<broken_pipeline::SharedPipeOp<ArrowTypes>> = vec![Arc::new(PassThrough)];
-        let sink = host.outlet::<ArrowTypes>(2, None);
+        let input = host.input_with_pulls::<TiForthTypes>("host reader", reader, Some(pulled));
+        let pipes: Vec<broken_pipeline::SharedPipeOp<TiForthTypes>> = vec![Arc::new(PassThrough)];
+        let sink = host.statement_outlet::<TiForthTypes>(2);
         let scope = statement.clone();
         run.spawn(async move {
             let pipeline = broken_pipeline::Pipeline::new(
@@ -2608,7 +2610,7 @@ fn push_two_tasks_report_each_input_with_its_native_delivery() {
                 sink,
             );
             let result = host
-                .run(&pipeline, 2, &host_run::context::<ArrowTypes>())
+                .run(&pipeline, 2, &host_run::context::<TiForthTypes>())
                 .await;
             drop(pipeline);
             host.join().await;
@@ -3195,14 +3197,20 @@ impl OrderedPush {
     }
 }
 
-/// The first `a` of a Selection or Projection input page.
-fn first_a(page: &Page) -> Option<i64> {
-    (page.num_rows() > 0).then(|| {
-        page.column(0)
+/// The first `a` of a Selection or Projection input batch.
+fn first_a(page: &Batch) -> Option<i64> {
+    (!page.is_empty()).then(|| {
+        let row = match page.rows() {
+            RecordBatchRows::All => 0,
+            RecordBatchRows::Slice { offset, .. } => *offset,
+            RecordBatchRows::Gather(rows) => rows.value(0) as usize,
+        };
+        page.page()
+            .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("an int64 column")
-            .value(0)
+            .value(row)
     })
 }
 
@@ -3288,7 +3296,7 @@ fn push_ordered_tasks_deliver_in_read_order_past_a_slow_first_input() {
         let mut push = ordered_push(3, None);
         let view = Arc::new(Mutex::new(None));
         let (outlet, reads, held) = (push.outlet.clone(), push.reads.clone(), view.clone());
-        push.executor.hooks.projection = Some(Arc::new(move |page: &Page| {
+        push.executor.hooks.projection = Some(Arc::new(move |page: &Batch| {
             if first_a(page) != Some(0) {
                 return;
             }
@@ -3343,7 +3351,7 @@ fn push_ordered_tasks_complete_on_one_thread_with_the_first_input_slowest() {
     in_time(Duration::from_secs(60), || {
         host_run::run_steps_on_writer(true);
         let mut push = ordered_push(2, None);
-        push.executor.hooks.projection = Some(Arc::new(|page: &Page| {
+        push.executor.hooks.projection = Some(Arc::new(|page: &Batch| {
             if first_a(page) == Some(0) {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -3369,7 +3377,7 @@ fn held_ordered_push() -> (OrderedPush, mpsc::Sender<()>) {
     let mut push = ordered_push(3, None);
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    push.executor.hooks.projection = Some(Arc::new(move |page: &Page| {
+    push.executor.hooks.projection = Some(Arc::new(move |page: &Batch| {
         if first_a(page) == Some(0) {
             let _ = lock(&held).recv_timeout(TIMEOUT);
         }
@@ -3443,7 +3451,7 @@ fn push_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
 /// LIMIT stage) and in the Projection.
 fn limited_push(tasks: usize) -> (Vec<Vec<i64>>, usize, usize) {
     let mut push = ordered_push(tasks, Some(70));
-    let slow = Arc::new(|page: &Page| {
+    let slow = Arc::new(|page: &Batch| {
         if first_a(page) == Some(0) {
             std::thread::sleep(Duration::from_millis(150));
         }
@@ -3658,7 +3666,7 @@ fn pull_ordered_tasks_deliver_in_read_order_past_a_slow_first_input() {
         let mut pull = ordered_pull(3);
         let view = Arc::new(Mutex::new(None));
         let (outlet, reads, held) = (pull.outlet.clone(), pull.reads(), view.clone());
-        pull.fragment.hooks.projection = Some(Arc::new(move |page: &Page| {
+        pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
             if first_a(page) != Some(0) {
                 return;
             }
@@ -3753,7 +3761,7 @@ fn pull_ordered_tasks_complete_on_one_thread_with_the_first_input_slowest() {
     in_time(Duration::from_secs(60), || {
         host_run::run_steps_on_writer(true);
         let mut pull = ordered_pull(2);
-        pull.fragment.hooks.projection = Some(Arc::new(|page: &Page| {
+        pull.fragment.hooks.projection = Some(Arc::new(|page: &Batch| {
             if first_a(page) == Some(0) {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -3784,7 +3792,7 @@ fn pull_tasks_resume_their_own_projection_input() {
         pull.fragment.hooks.projection_rows = NonZeroUsize::new(1);
         // The first inputs of all tasks enter the Projection together.
         let arrived = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
-        pull.fragment.hooks.projection = Some(Arc::new(move |page: &Page| {
+        pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
             if first_a(page).is_none_or(|a| a >= 32 * TASKS as i64) {
                 return;
             }
@@ -3810,7 +3818,7 @@ fn held_ordered_pull() -> (OrderedPull, mpsc::Sender<()>) {
     let mut pull = ordered_pull(3);
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    pull.fragment.hooks.projection = Some(Arc::new(move |page: &Page| {
+    pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
         if first_a(page) == Some(0) {
             let _ = lock(&held).recv_timeout(TIMEOUT);
         }
@@ -3891,7 +3899,7 @@ fn overflowing_pull(tasks: usize) -> OrderedPull {
         };
         let outputs = vec![("a2".into(), twice(PlusInt, &a)), ("b2".into(), twice(MultiplyInt, &b))];
         binding.output_schema =
-            Arc::new(Projection::<ArrowTypes>::bound_output_schema(&outputs).unwrap());
+            Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap());
         binding.operator = BoundOperator::Projection { outputs, selection: None };
     })
 }
@@ -3910,13 +3918,14 @@ const OUT_OF_RANGE: i64 = 1 << 62;
 // per call) to its own failure, and the writer receives the earlier
 // input's error, as the native ProjectionExec, which takes its workers'
 // outputs in input order. Last-writer-wins returns the later input's.
+// The earlier input's rows before its failing row go first (#refine:#187).
 #[test]
 fn pull_ordered_tasks_return_the_earliest_inputs_error() {
     in_time(Duration::from_secs(30), || {
         let mut pull = overflowing_pull(2);
         pull.fragment.hooks.projection_rows = NonZeroUsize::new(1);
         let (outlet, sql_error) = (pull.outlet.clone(), pull.fragment.sql_error.clone());
-        pull.fragment.hooks.projection = Some(Arc::new(move |page: &Page| {
+        pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
             if first_a(page) != Some(1) {
                 return;
             }
@@ -3935,7 +3944,21 @@ fn pull_ordered_tasks_return_the_earliest_inputs_error() {
         pull.steps.send(Ok(pairs(|_| 0, |_| OUT_OF_RANGE))).unwrap();
         pull.end_input();
         pull.open();
-        let error = pull.writer_error();
+        let mut rows = Vec::new();
+        let error = loop {
+            let mut req = pull.fragment.new_chunk();
+            match pull.fragment.next(&mut req) {
+                Ok(()) => {
+                    assert_ne!(req.num_rows(), 0, "the run ended without the error");
+                    rows.extend(writer_rows(&req));
+                }
+                Err(error) => {
+                    assert_eq!(req.num_rows(), 0);
+                    break crate::driver::DriverError::from(error).to_mysql_error();
+                }
+            }
+        };
+        assert_eq!(rows, (1..=31).map(|a| (a + a, 0)).collect::<Vec<_>>());
         assert_eq!(
             (error.code, error.message.as_str()),
             (1690, "BIGINT value is out of range in '+'"),
@@ -3995,7 +4018,7 @@ fn push_returns_the_earliest_inputs_error(limit: Option<usize>) {
     in_time(Duration::from_secs(30), move || {
         let mut push = ordered_push(2, limit);
         let outlet = push.outlet.clone();
-        push.executor.hooks.projection_failure = Some(Arc::new(move |page: &Page| {
+        push.executor.hooks.projection_failure = Some(Arc::new(move |page: &Batch| {
             if first_a(page) != Some(0) {
                 return Err(ArrowError::ComputeError("injected failure of the later input".into()));
             }
@@ -4030,6 +4053,145 @@ fn push_ordered_tasks_return_the_earliest_inputs_error() {
 #[test]
 fn push_ordered_limit_tasks_return_the_earliest_inputs_error() {
     push_returns_the_earliest_inputs_error(Some(100));
+}
+
+/// The push route at `tasks` tasks, with `limit`, whose Selection keeps
+/// `a < a + b` (BIGINT: out of range in '+' where `a + b` passes 2^63).
+fn overflowing_push(limit: Option<usize>, tasks: usize) -> OrderedPush {
+    use tiforth_functions::scalar::ScalarFunction::{LtI64, PlusInt};
+    let (steps, script) = mpsc::channel();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let cop = CountedCop(ScriptedCop(Arc::new(Mutex::new(script))), reads.clone());
+    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+        .with_client(Arc::new(cop));
+    let parent = crate::StatementMemory::default()
+        .with_tmp_storage_on_oom(false)
+        .with_coprocessor_worker_scope();
+    parent.renew_coprocessor_worker_scope();
+    let ctx =
+        crate::StmtContext::for_query_with_memory(parent.clone()).with_txn_store(Box::new(store));
+    let (mut binding, reader, second, meta) = native_projection(&ctx, false);
+    let fields = input_fields(reader.as_ref()).unwrap();
+    let input = LogicalSchema::new(&fields).unwrap();
+    let [a, b] = [0, 1].map(|slot| BoundExpression::column(slot, input).unwrap());
+    let sum = BoundExpression::call(PlusInt, [a.clone(), b]).unwrap();
+    let kept = BoundExpression::call(LtI64, [a, sum]).unwrap();
+    let BoundOperator::Projection { selection: Some(selection), .. } = &mut binding.operator else {
+        unreachable!("a Selection → Projection binding");
+    };
+    selection.predicate = vec![kept];
+    let mut executor = executor(binding, reader, second, 1, false, 0, meta, &ctx, 1, 3, None);
+    executor.native_workers = None;
+    executor.dop = tasks;
+    executor.ordered = tasks > 1;
+    executor.limit = limit.map(|rows| (9, NonZeroUsize::new(rows).unwrap()));
+    OrderedPush {
+        executor,
+        parent,
+        steps,
+        reads,
+        outlet: Arc::default(),
+    }
+}
+
+/// The writer's rows of `b` until the end or an error, and the error.
+fn writer_rows_until_error(executor: &mut SqlPush) -> (Vec<i64>, Option<tidb_terror::MysqlError>) {
+    let mut rows = Vec::new();
+    loop {
+        let mut req = executor.new_chunk();
+        match executor.next(&mut req) {
+            Ok(()) if req.num_rows() == 0 => return (rows, None),
+            Ok(()) => rows.extend(writer_rows(&req).map(|(b, kept)| {
+                assert_eq!(kept, 1);
+                b
+            })),
+            Err(error) => {
+                assert_eq!(req.num_rows(), 0);
+                return (rows, Some(crate::driver::DriverError::from(error).to_mysql_error()));
+            }
+        }
+    }
+}
+
+// #refine:#187: a row's error fails the Selection's page, which hands on
+// the rows before that row carrying the error and raises it when it is
+// called again. Rows 0 to 9 keep `a < a + b`; row 10's sum is out of
+// range. The push binder admits no call that reports a condition, so the
+// overflow forced into this binding fails through the push route's guard
+// (`unexpected_condition`) rather than as Go's 1690 text; what counts here
+// is where the error goes. Without a LIMIT the writer receives the ten
+// rows, then the error, as Go evaluates row by row; so does a LIMIT they
+// do not fill, whose projection stage at two tasks takes them from the
+// LIMIT queue before the LIMIT stage's failure (`LimitQueue::fail`). A
+// LIMIT those ten rows fill settles the error: the statement returns them
+// and no error.
+#[test]
+fn push_limit_filled_before_a_selections_row_error_returns_the_rows_without_it() {
+    in_time(Duration::from_secs(30), || {
+        let at_ten = |value: i64| move |row: i64| if row == 10 { OUT_OF_RANGE } else { row + value };
+        for (limit, tasks) in [(None, 1), (Some(20), 2)] {
+            let mut push = overflowing_push(limit, tasks);
+            push.steps.send(Ok(pairs(at_ten(0), at_ten(1)))).unwrap();
+            push.end_input();
+            push.open();
+            let (rows, error) = writer_rows_until_error(&mut push.executor);
+            assert_eq!(rows, (1..=10).collect::<Vec<_>>(), "LIMIT {limit:?} at {tasks} tasks");
+            let error = error.expect("the row's error after the rows before it");
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (1105, "TiForth SQL fragment: Execution(Kernel(TypeMismatch))"),
+                "LIMIT {limit:?} at {tasks} tasks"
+            );
+            push.executor.close().unwrap();
+        }
+
+        let mut limited = overflowing_push(Some(10), 1);
+        limited.steps.send(Ok(pairs(at_ten(0), at_ten(1)))).unwrap();
+        limited.end_input();
+        // The statement's memory before the run.
+        let before = limited.parent.bytes_consumed();
+        limited.open();
+        let (rows, error) = writer_rows_until_error(&mut limited.executor);
+        assert_eq!(rows, (1..=10).collect::<Vec<_>>());
+        assert!(error.is_none(), "the LIMIT did not settle the error: {error:?}");
+        limited.executor.close().unwrap();
+        drop(limited.executor);
+        assert_eq!(limited.parent.bytes_consumed(), before);
+    });
+}
+
+// #refine:#187: the LIMIT stage fails when BP re-enters its Selection,
+// right after it queued the rows before a row's error. The failure waits
+// in the queue: a projection task asking for a page while another holds
+// the queued one waits; the holder, asking again once it delivered the
+// page, gets the error, and the waiting task then ends.
+#[test]
+fn limit_queue_failure_follows_the_page_taken_before_it() {
+    use broken_pipeline::{SinkOperator, SourceOperator};
+    let context = host_run::context::<TiForthTypes>();
+    let outlet = Arc::new(Outlet::new(3, Proof::Off, Arc::default()));
+    outlet.release_in_order(2);
+    let queue = stages::LimitQueue::new(outlet);
+    let (sink, source) = (queue.sink(), queue.source());
+    let page = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![1_i64, 2])) as ArrayRef)])
+        .unwrap();
+    let queued = sink.sink(&context, 0, Some(tiforth_operator::Batch::all(Arc::new(page))));
+    assert!(matches!(queued, Ok(OpOutput::PipeSinkNeedsMore)));
+    let taken = source.source(&context, 0);
+    assert!(matches!(&taken, Ok(OpOutput::SourcePipeHasMore(page)) if page.len() == 2));
+    queue.fail(ArrowError::ComputeError("BIGINT value is out of range in '+'".into()));
+    let waiting = source.source(&context, 1);
+    assert!(
+        matches!(waiting, Ok(OpOutput::Blocked(_))),
+        "a task got the LIMIT stage's error while task 0 still held its page: {waiting:?}"
+    );
+    match source.source(&context, 0) {
+        Err(ArrowError::ComputeError(message)) => {
+            assert_eq!(message, "BIGINT value is out of range in '+'")
+        }
+        other => panic!("task 0 did not get the error after its page: {other:?}"),
+    }
+    assert!(matches!(source.source(&context, 1), Ok(OpOutput::Finished(None))));
 }
 
 // #refine:#49 B2 PR4: a Projection route charges as the native
@@ -4291,7 +4453,7 @@ fn linked_pull(tasks: usize) -> (OrderedPull, Arc<std::sync::OnceLock<Arc<Charge
     let floor = Arc::new(std::sync::OnceLock::<Arc<ChargeFloor>>::new());
     let first = Arc::new(Mutex::new(None));
     let (charge, seen) = (floor.clone(), first.clone());
-    selected.hooks.selection = Some(Arc::new(move |_: &Page| {
+    selected.hooks.selection = Some(Arc::new(move |_: &Batch| {
         let live = charge.get().expect("the Projection's charge").charges().1;
         lock(&seen).get_or_insert(live);
     }));
@@ -5019,7 +5181,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
                 let mut pull = ordered_pull(2);
                 let projection_threads = Arc::new(Mutex::new(Vec::<ThreadId>::new()));
                 let observed = Arc::clone(&projection_threads);
-                pull.fragment.hooks.projection = Some(Arc::new(move |_page: &Page| {
+                pull.fragment.hooks.projection = Some(Arc::new(move |_page: &Batch| {
                     lock(&observed).push(thread::current().id());
                 }));
                 for start in [0, 32, 64] {
@@ -5278,7 +5440,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
             let (mut first, _) = recorded_pull(1, false);
             let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let once = Arc::clone(&panicked);
-            first.fragment.hooks.projection = Some(Arc::new(move |_page: &Page| {
+            first.fragment.hooks.projection = Some(Arc::new(move |_page: &Batch| {
                 let on_pool = thread::current().name() == Some("tidb-exec-pool");
                 if on_pool && !once.swap(true, Ordering::SeqCst) {
                     panic!("injected step panic on the pool thread");

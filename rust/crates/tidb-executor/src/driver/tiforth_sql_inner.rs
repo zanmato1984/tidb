@@ -162,7 +162,7 @@ impl ReopenRounds {
 }
 
 pub(super) struct Expressions {
-    projection: Option<Projection<ArrowTypes>>,
+    projection: Option<Projection<TiForthTypes>>,
     selection: Option<Arc<selection_pipe::SelectionPlan>>,
     pub(super) memory: HostMemory,
     // A statement retains every attached tracker, even after a refund.
@@ -176,7 +176,7 @@ pub(super) struct Expressions {
 pub(super) struct Pipes {
     // The caller adds this opening's reporter and services before configuring each pipe.
     pub(super) config: ExpressionConfig,
-    pub(super) projection: Option<Projection<ArrowTypes>>,
+    pub(super) projection: Option<Projection<TiForthTypes>>,
     pub(super) selection: Option<selection_pipe::SelectionPipe>,
 }
 

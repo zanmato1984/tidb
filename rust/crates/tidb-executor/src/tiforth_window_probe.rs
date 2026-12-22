@@ -1,13 +1,13 @@
 //! Test observer on the actual bound Window pipe in the disposable host.
 use arrow_array::RecordBatch;
-use broken_pipeline::traits::arrow::{ArrowTypes, Batch};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, Weak};
 use tidb_memory::Tracker;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
+use tiforth_operator::{Batch, TiForthTypes};
 
-type Output = BpResult<OpOutput<Batch>, ArrowTypes>;
+type Output = BpResult<OpOutput<Batch>, TiForthTypes>;
 
 #[derive(Default)]
 struct Events {
@@ -88,15 +88,15 @@ impl Drop for Scope {
 }
 
 struct Observed {
-    pipe: SharedPipeOp<ArrowTypes>,
+    pipe: SharedPipeOp<TiForthTypes>,
     probe: Arc<Probe>,
     killer: Arc<SqlKiller>,
 }
 
 pub(crate) fn wrap(
-    pipe: SharedPipeOp<ArrowTypes>,
+    pipe: SharedPipeOp<TiForthTypes>,
     statement: &crate::StatementMemory,
-) -> SharedPipeOp<ArrowTypes> {
+) -> SharedPipeOp<TiForthTypes> {
     let active = ACTIVE.lock().unwrap().clone();
     let Some(probe) =
         active.filter(|probe| Arc::ptr_eq(&probe.session, statement.session_tracker()))
@@ -138,10 +138,10 @@ impl Observed {
             OpOutput::PipeEven(page)
             | OpOutput::SourcePipeHasMore(page)
             | OpOutput::Finished(Some(page)) => {
-                events.outputs.push(page.num_rows());
-                events.output_owners.push(Arc::downgrade(page));
+                events.outputs.push(page.len());
+                events.output_owners.push(Arc::downgrade(page.page()));
                 events.result_field.get_or_insert_with(|| {
-                    let schema = page.schema_ref();
+                    let schema = page.schema();
                     let field = schema.fields().last().unwrap();
                     let metadata: std::collections::BTreeMap<_, _> =
                         field.metadata().iter().collect();
@@ -154,16 +154,16 @@ impl Observed {
     }
 }
 
-impl PipeOperator<ArrowTypes> for Observed {
+impl PipeOperator<TiForthTypes> for Observed {
     fn name(&self) -> &str {
         self.pipe.name()
     }
 
-    fn pipe(&self, ctx: &TaskContext<ArrowTypes>, task: ThreadId, input: Option<Batch>) -> Output {
+    fn pipe(&self, ctx: &TaskContext<TiForthTypes>, task: ThreadId, input: Option<Batch>) -> Output {
         if let Some(page) = &input {
             let mut events = self.probe.events.lock().unwrap();
-            events.inputs.push(page.num_rows());
-            events.input_owners.push(Arc::downgrade(page));
+            events.inputs.push(page.len());
+            events.input_owners.push(Arc::downgrade(page.page()));
         }
         if std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on") {
             eprintln!("TiForth Partition Window pipe_callback task={task} worker={:?}",
@@ -178,7 +178,7 @@ impl PipeOperator<ArrowTypes> for Observed {
         self.pipe.has_drain()
     }
 
-    fn drain(&self, ctx: &TaskContext<ArrowTypes>, task: ThreadId) -> Output {
+    fn drain(&self, ctx: &TaskContext<TiForthTypes>, task: ThreadId) -> Output {
         self.probe.events.lock().unwrap().drain += 1;
         let output = self.pipe.drain(ctx, task)?;
         self.observe(&output);

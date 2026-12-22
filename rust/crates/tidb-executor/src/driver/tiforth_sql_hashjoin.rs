@@ -52,7 +52,7 @@ impl From<HashJoinError> for JoinError {
 struct JoinTypes;
 
 impl PipelineTypes for JoinTypes {
-    type Batch = Page;
+    type Batch = Batch;
     type Error = JoinError;
     type Context = ();
 
@@ -265,6 +265,12 @@ pub(in crate::driver::physical_builder) fn bind(
     })
 }
 
+impl From<arrow_schema::ArrowError> for JoinError {
+    fn from(error: arrow_schema::ArrowError) -> Self {
+        Self::Operator(error.into())
+    }
+}
+
 impl HostError for JoinError {
     fn host(message: &'static str) -> Self {
         Self::Host(message)
@@ -372,8 +378,8 @@ impl SinkOperator<JoinTypes> for TracedBuild {
         &self,
         ctx: &TaskContext<JoinTypes>,
         task: ThreadId,
-        page: Option<Page>,
-    ) -> Result<OpOutput<Page>, JoinError> {
+        page: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, JoinError> {
         self.join.sink(ctx, task, page)
     }
 
@@ -401,8 +407,8 @@ impl PipeOperator<JoinTypes> for TracedProbe {
         &self,
         ctx: &TaskContext<JoinTypes>,
         task: ThreadId,
-        page: Option<Page>,
-    ) -> Result<OpOutput<Page>, JoinError> {
+        page: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, JoinError> {
         self.probe.pipe(ctx, task, page)
     }
 
@@ -414,7 +420,7 @@ impl PipeOperator<JoinTypes> for TracedProbe {
         &self,
         ctx: &TaskContext<JoinTypes>,
         task: ThreadId,
-    ) -> Result<OpOutput<Page>, JoinError> {
+    ) -> Result<OpOutput<Batch>, JoinError> {
         self.probe.drain(ctx, task)
     }
 
@@ -442,7 +448,7 @@ impl SourceOperator<JoinTypes> for TracedSource {
         &self,
         ctx: &TaskContext<JoinTypes>,
         task: ThreadId,
-    ) -> Result<OpOutput<Page>, JoinError> {
+    ) -> Result<OpOutput<Batch>, JoinError> {
         self.source.source(ctx, task)
     }
 
@@ -825,7 +831,7 @@ impl Executor for SqlHashJoin {
         let accepted = self.tcp_probe.clone().map(|tcp_probe| {
             Arc::new(move |rows| tcp_probe.accepted(rows)) as Arc<dyn Fn(usize) + Send + Sync>
         });
-        let result = host.outlet::<JoinTypes>(probe_tasks.get(), accepted);
+        let result = host.outlet::<JoinTypes>(probe_tasks.get(), &memory, accepted);
         let statement = host.statement().clone();
         let template = self.template.clone();
         let producer = async move {

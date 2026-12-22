@@ -112,7 +112,7 @@ impl SourceOperator<Types> for Pages {
             return Ok(OpOutput::Finished(None));
         }
         let page = arrow_array::RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
-        Ok(OpOutput::SourcePipeHasMore(Arc::new(page)))
+        Ok(OpOutput::SourcePipeHasMore(Batch::all(Arc::new(page))))
     }
 }
 

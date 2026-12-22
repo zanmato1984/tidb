@@ -3,7 +3,6 @@
 //! native reader and both BP terminals.
 
 use super::*;
-use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, TaskContext, ThreadId};
 use std::cmp::Ordering;
 use tiforth_functions::window::{
@@ -429,7 +428,7 @@ impl WindowBinding {
         statement: &crate::StatementMemory,
         probe: Option<&Arc<crate::tiforth_window_tcp_probe::Probe>>,
         tasks: NonZeroUsize,
-    ) -> Result<SharedPipeOp<ArrowTypes>, ExecError> {
+    ) -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
         let pip = self.pipe(memory, statement, tasks)?;
         let pip = crate::tiforth_window_probe::wrap(pip, statement);
         Ok(crate::tiforth_window_tcp_probe::wrap(pip, probe))
@@ -447,8 +446,8 @@ impl WindowBinding {
         memory: &HostMemory,
         statement: &crate::StatementMemory,
         dop: NonZeroUsize,
-    ) -> Result<SharedPipeOp<ArrowTypes>, ExecError> {
-        let pip: SharedPipeOp<ArrowTypes> = match &self.function {
+    ) -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
+        let pip: SharedPipeOp<TiForthTypes> = match &self.function {
             // Output pages of at most the rows of the pages the window reads,
             // so each input page is one output page, as the route's reader
             // and the Sort page them.
@@ -464,7 +463,7 @@ impl WindowBinding {
                 .map_err(|e| diagnostic(statement, e))?,
             ),
             Function::JsonArrayAgg(binding) => {
-                let pipe: SharedPipeOp<ArrowTypes> = Arc::new(
+                let pipe: SharedPipeOp<TiForthTypes> = Arc::new(
                     FramedAggregatePipe::bind(
                         self.input.clone(),
                         binding.clone(),
@@ -1031,7 +1030,7 @@ fn native_edge(
 /// overflow: TiForth reports which edge's bound overflowed, and this
 /// attaches that edge's operand text for [`diagnostic_error`].
 struct OffsetTextsPipe {
-    pipe: SharedPipeOp<ArrowTypes>,
+    pipe: SharedPipeOp<TiForthTypes>,
     texts: Arc<OffsetTexts>,
 }
 
@@ -1070,17 +1069,17 @@ impl OffsetTextsPipe {
     }
 }
 
-impl PipeOperator<ArrowTypes> for OffsetTextsPipe {
+impl PipeOperator<TiForthTypes> for OffsetTextsPipe {
     fn name(&self) -> &str {
         self.pipe.name()
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
         input: Option<Batch>,
-    ) -> BpResult<OpOutput<Batch>, ArrowTypes> {
+    ) -> BpResult<OpOutput<Batch>, TiForthTypes> {
         self.pipe
             .pipe(ctx, task, input)
             .map_err(|error| self.text(error))
@@ -1092,9 +1091,9 @@ impl PipeOperator<ArrowTypes> for OffsetTextsPipe {
 
     fn drain(
         &self,
-        ctx: &TaskContext<ArrowTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
-    ) -> BpResult<OpOutput<Batch>, ArrowTypes> {
+    ) -> BpResult<OpOutput<Batch>, TiForthTypes> {
         self.pipe.drain(ctx, task).map_err(|error| self.text(error))
     }
 }

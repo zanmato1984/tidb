@@ -3,7 +3,6 @@
 use super::input::Input;
 use crate::ExecError;
 use arrow_schema::{ArrowError, SchemaRef};
-use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{
     CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedResumer,
     SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext, ThreadId,
@@ -31,6 +30,7 @@ use tiforth_operator::{
     ordering::OrderingError,
     scalar_agg::ScalarAgg,
     slot_projection::SlotProjection,
+    Batch,
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
@@ -563,6 +563,12 @@ impl From<ProgramError> for Error {
     }
 }
 
+impl From<ArrowError> for Error {
+    fn from(error: ArrowError) -> Self {
+        Self::Arrow(error)
+    }
+}
+
 impl From<tiforth_memory::MemoryError> for Error {
     fn from(error: tiforth_memory::MemoryError) -> Self {
         Self::Operator(error.into())
@@ -817,7 +823,7 @@ pub(super) async fn produce(
     let statement = host.statement().clone();
     let check = move || check_statement(&statement);
     let context = context::<Types>();
-    let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, None);
+    let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, &memory, None);
     let (source, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
             let sink = bound.sink_with_cancel::<Types>(memory, check)?;
