@@ -27,8 +27,10 @@
 //!   callback slots; liveness registration tokens preserve the source's
 //!   conditional compare-and-swap removal.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -82,11 +84,100 @@ struct KillEventState {
     /// until it is triggered or reset, like Go's `killer.killEvent.ch`: a
     /// caller receives a clone of it, never a channel of its own.
     channel: Option<(Sender<()>, Receiver<()>)>,
+    cause: Option<KillCause>,
+    last_subscription: u64,
+    callbacks: BTreeMap<u64, KillCallback>,
+    running: BTreeMap<u64, ThreadId>,
+}
+
+type KillCallback = Box<dyn Fn(TerrorError) + Send + Sync>;
+
+struct InstalledKill {
+    cause: KillCause,
+    callbacks: Vec<u64>,
+    #[cfg(feature = "failpoints")]
+    plain_signal: bool,
+}
+
+struct RetiredKillEvent {
+    previous_signal: u32,
+    callbacks: BTreeMap<u64, KillCallback>,
+    wait_through: Option<u64>,
+}
+
+// A later send can update the native event description. Subscribers observe
+// the reason and connection that actually won this generation's signal CAS.
+#[derive(Clone)]
+struct KillCause {
+    reason: KillSignal,
+    desc: String,
+    conn_id: u64,
+}
+
+impl KillCause {
+    fn error(&self) -> Option<TerrorError> {
+        SqlKiller::kill_error(self.conn_id, self.reason.raw(), &self.desc)
+    }
 }
 
 #[derive(Default)]
 struct KillEventShared {
     state: Mutex<KillEventState>,
+    callback_done: Condvar,
+}
+
+impl KillEventShared {
+    fn notify(
+        &self,
+        mut state: MutexGuard<'_, KillEventState>,
+        id: u64,
+        error: impl FnOnce() -> Option<TerrorError>,
+    ) {
+        // Complete even on unwind, after releasing the callback's captures.
+        struct Running<'a>(&'a KillEventShared, u64);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                lock_unpoison(&self.0.state).running.remove(&self.1);
+                self.0.callback_done.notify_all();
+            }
+        }
+        let _running;
+        // Reset or Drop may already have retired this registration.
+        let Some(callback) = state.callbacks.remove(&id) else {
+            return;
+        };
+        state.running.insert(id, thread::current().id());
+        _running = Running(self, id);
+        drop(state);
+        if let Some(error) = error() {
+            callback(error);
+        }
+    }
+}
+
+/// One statement's kill notification. Dropping it unregisters the callback
+/// and waits for an invocation already running on another thread.
+#[must_use = "dropping the subscription unregisters the callback"]
+pub struct KillSubscription {
+    event: Arc<KillEventShared>,
+    id: u64,
+}
+
+impl Drop for KillSubscription {
+    fn drop(&mut self) {
+        let mut state = lock_unpoison(&self.event.state);
+        let callback = state.callbacks.remove(&self.id);
+        let current = thread::current().id();
+        let state = self
+            .event
+            .callback_done
+            .wait_while(state, |state| {
+                state.running.get(&self.id).is_some_and(|owner| *owner != current)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(state);
+        drop(callback);
+    }
 }
 
 type AliveFn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -167,6 +258,30 @@ impl SqlKiller {
         rx
     }
 
+    /// Registers a one-shot callback for this statement's first kill signal.
+    /// If the statement is already killed, it runs before this call returns.
+    /// The callback runs outside the killer lock on the notifying thread and
+    /// should only signal work to stop. Reset retires pending callbacks quietly.
+    pub fn subscribe_kill(
+        &self,
+        callback: impl Fn(TerrorError) + Send + Sync + 'static,
+    ) -> KillSubscription {
+        let mut state = lock_unpoison(&self.kill_event.state);
+        state.last_subscription = state
+            .last_subscription
+            .checked_add(1)
+            .expect("kill subscription ID exhausted");
+        let id = state.last_subscription;
+        state.callbacks.insert(id, Box::new(callback));
+        if let Some(cause) = state.cause.clone() {
+            self.kill_event.notify(state, id, || cause.error());
+        }
+        KillSubscription {
+            event: Arc::clone(&self.kill_event),
+            id,
+        }
+    }
+
     fn trigger_kill_event_locked(state: &mut KillEventState) {
         if state.triggered {
             return;
@@ -191,58 +306,66 @@ impl SqlKiller {
     /// Sets the kill-event reason and sends the signal (Go
     /// `SendKillSignalWithKillEventReason`).
     pub fn send_kill_signal_with_reason(&self, signal: KillSignal, desc: &str) {
-        let (signal_sent, event_desc) = {
-            let mut state = lock_unpoison(&self.kill_event.state);
-            state.desc = desc.to_string();
-            let result = self.send_kill_signal_locked(&state, signal);
-            Self::trigger_kill_event_locked(&mut state);
-            result
-        };
-        if signal_sent {
-            self.log_kill_signal(signal, &event_desc);
-        }
-    }
-
-    fn send_kill_signal_locked(
-        &self,
-        state: &KillEventState,
-        reason: KillSignal,
-    ) -> (bool, String) {
-        if self
-            .signal
-            .compare_exchange(0, reason.raw(), SeqCst, SeqCst)
-            .is_ok()
-        {
-            (true, state.desc.clone())
-        } else {
-            (false, String::new())
-        }
-    }
-
-    fn log_kill_signal(&self, reason: KillSignal, desc: &str) {
-        let err = self
-            .kill_error(reason.raw(), desc)
-            .expect("a newly installed kill signal must map to an error");
-        tracing::warn!(
-            connection_id = self.conn_id.load(SeqCst),
-            reason = %err,
-            "kill initiated"
-        );
+        self.notify_kill(self.install_kill(signal, Some(desc)));
     }
 
     /// Sends a kill signal to the query (Go `SendKillSignal`).
     pub fn send_kill_signal(&self, reason: KillSignal) {
-        let (signal_sent, event_desc) = {
-            let mut state = lock_unpoison(&self.kill_event.state);
-            let result = self.send_kill_signal_locked(&state, reason);
-            Self::trigger_kill_event_locked(&mut state);
-            result
-        };
-        if signal_sent {
-            #[cfg(feature = "failpoints")]
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", &mut ());
-            self.log_kill_signal(reason, &event_desc);
+        self.notify_kill(self.install_kill(reason, None));
+    }
+
+    // The statement handle keeps its generation lock through installation.
+    // Snapshot IDs so a subsequent reset can still retire pending callbacks.
+    fn install_kill(&self, reason: KillSignal, desc: Option<&str>) -> Option<InstalledKill> {
+        #[cfg(all(test, feature = "failpoints"))]
+        tidb_failpoint::inject_call("tidb-sqlkiller/test/beforeInstallKill", &mut ());
+        let mut state = lock_unpoison(&self.kill_event.state);
+        if let Some(desc) = desc {
+            state.desc = desc.to_owned();
         }
+        let first = self
+            .signal
+            .compare_exchange(0, reason.raw(), SeqCst, SeqCst)
+            .is_ok();
+        Self::trigger_kill_event_locked(&mut state);
+        if !first {
+            return None;
+        }
+        let cause = KillCause {
+            reason,
+            desc: state.desc.clone(),
+            conn_id: self.conn_id.load(SeqCst),
+        };
+        state.cause = Some(cause.clone());
+        Some(InstalledKill {
+            cause,
+            callbacks: state.callbacks.keys().copied().collect(),
+            #[cfg(feature = "failpoints")]
+            plain_signal: desc.is_none(),
+        })
+    }
+
+    fn notify_kill(&self, installed: Option<InstalledKill>) {
+        let Some(installed) = installed else {
+            return;
+        };
+        let error = installed
+            .cause
+            .error()
+            .expect("a newly installed kill signal must map to an error");
+        for id in installed.callbacks {
+            let state = lock_unpoison(&self.kill_event.state);
+            self.kill_event.notify(state, id, || Some(error.clone()));
+        }
+        #[cfg(feature = "failpoints")]
+        if installed.plain_signal {
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", &mut ());
+        }
+        tracing::warn!(
+            connection_id = installed.cause.conn_id,
+            reason = %error,
+            "kill initiated"
+        );
     }
 
     /// Gets the current kill signal.
@@ -252,8 +375,7 @@ impl SqlKiller {
 
     /// The error for a kill status (Go `getKillError`); `None` when no kill
     /// is pending.
-    fn kill_error(&self, status: u32, desc: &str) -> Option<TerrorError> {
-        let conn_id = self.conn_id.load(SeqCst);
+    fn kill_error(conn_id: u64, status: u32, desc: &str) -> Option<TerrorError> {
         let by_args = |proto: &TerrorError, args: &[FormatArg]| {
             let template = proto.message().to_string();
             let formatted = proto.fast_gen(&template, args);
@@ -374,7 +496,7 @@ impl SqlKiller {
         } else {
             (status, String::new())
         };
-        let err = self.kill_error(status, &desc);
+        let err = Self::kill_error(self.conn_id.load(SeqCst), status, &desc);
         if status == KillSignal::ServerMemoryExceeded.raw() {
             tracing::warn!(
                 conn = self.conn_id.load(SeqCst),
@@ -398,18 +520,42 @@ impl SqlKiller {
 
     /// Resets the killer (Go `Reset`).
     pub fn reset(&self) {
-        let status = {
-            let mut state = lock_unpoison(&self.kill_event.state);
-            let status = self.signal.swap(0, SeqCst);
-            #[cfg(feature = "failpoints")]
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", &mut ());
-            Self::reset_kill_event_locked(&mut state);
-            status
-        };
-        if status != 0 {
+        self.finish_reset(self.retire_kill_event());
+    }
+
+    fn retire_kill_event(&self) -> RetiredKillEvent {
+        let mut state = lock_unpoison(&self.kill_event.state);
+        let previous_signal = self.signal.swap(0, SeqCst);
+        #[cfg(feature = "failpoints")]
+        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", &mut ());
+        Self::reset_kill_event_locked(&mut state);
+        state.cause = None;
+        *lock_unpoison(&self.last_check_time) = None;
+        // A reentrant Reset must not make callbacks wait for one another.
+        let current = thread::current().id();
+        let wait = !state.running.is_empty() && !state.running.values().any(|owner| *owner == current);
+        RetiredKillEvent {
+            previous_signal,
+            callbacks: std::mem::take(&mut state.callbacks),
+            wait_through: wait.then_some(state.last_subscription),
+        }
+    }
+
+    fn finish_reset(&self, retired: RetiredKillEvent) {
+        // A captured resource may call back into the killer from its Drop.
+        drop(retired.callbacks);
+        if let Some(last) = retired.wait_through {
+            let state = lock_unpoison(&self.kill_event.state);
+            drop(
+                self.kill_event
+                    .callback_done
+                    .wait_while(state, |state| state.running.range(..=last).next().is_some())
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+        if retired.previous_signal != 0 {
             tracing::warn!(conn = self.conn_id.load(SeqCst), "kill finished");
         }
-        *lock_unpoison(&self.last_check_time) = None;
     }
 }
 
@@ -482,11 +628,15 @@ impl StatementCancellation {
     /// Resets the current internal task at Track/UnTrack boundaries. A stale
     /// handle cannot clear the cancellation of a reused session's next task.
     pub fn reset(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation == self.generation {
+        let retired = {
+            let mut state = lock_unpoison(&self.state);
+            if state.generation != self.generation {
+                return;
+            }
             state.requested = false;
-            self.killer.reset();
-        }
+            self.killer.retire_kill_event()
+        };
+        self.killer.finish_reset(retired);
     }
 
     /// Interrupts the command that owns this handle.
@@ -498,13 +648,15 @@ impl StatementCancellation {
     /// `killQuery`: `MaxExecTimeExceeded` for `max_execution_time`,
     /// `RunawayQueryExceeded` for a runaway rule).
     pub fn cancel_with(&self, signal: KillSignal) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.generation != self.generation {
-            return;
-        }
-        state.requested = true;
-        drop(state);
-        self.killer.send_kill_signal(signal);
+        let installed = {
+            let mut state = lock_unpoison(&self.state);
+            if state.generation != self.generation {
+                return;
+            }
+            state.requested = true;
+            self.killer.install_kill(signal, None)
+        };
+        self.killer.notify_kill(installed);
     }
 }
 
@@ -516,6 +668,9 @@ impl Drop for StatementCancellation {
         }
     }
 }
+
+#[cfg(test)]
+mod kill_subscription_tests;
 
 #[cfg(test)]
 mod kill_event_channel_tests {
@@ -567,8 +722,12 @@ mod tests {
     fn concurrent_reset_keeps_signal_and_event_state_consistent() {
         let killer = Arc::new(SqlKiller::default());
         let before_log_killer = Arc::clone(&killer);
+        // Failpoints are process-wide; only this test's calls use these killers.
+        let test_thread = thread::current().id();
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", move |_| {
-            before_log_killer.reset();
+            if thread::current().id() == test_thread {
+                before_log_killer.reset();
+            }
         })
         .unwrap();
 
@@ -593,6 +752,9 @@ mod tests {
         let (sent_tx, sent_rx) = mpsc::channel();
         let stale_receiver = killer.get_kill_event_chan();
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", move |_| {
+            if thread::current().id() != test_thread {
+                return;
+            }
             assert!(after_reset_killer.kill_event.state.try_lock().is_err());
             let sender_killer = Arc::clone(&after_reset_killer);
             let sent_tx = sent_tx.clone();

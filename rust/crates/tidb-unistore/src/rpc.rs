@@ -47,7 +47,7 @@ use tikv_client::{Error, Result};
 
 use crate::cluster::Cluster;
 use tidb_unistore_cophandler::mpp_task::{MppCtx, MppRpcClient, MppTaskHandler};
-use tidb_unistore_tikv::kv_handler::{KvHandler, SharedDbReader};
+use tidb_unistore_tikv::kv_handler::{KvHandler, PessimisticLockWait, SharedDbReader};
 
 /// Client-go `tikvrpc.GenRegionErrorResp`: the response of `req`'s command
 /// carrying only `e`; a command outside its switch is an error.
@@ -106,6 +106,28 @@ pub struct RpcClient {
     addr: String,
     closed: Arc<AtomicBool>,
     send_hook: Arc<Mutex<Option<UnistoreRPCClientSendHook>>>,
+}
+
+/// Withdraws an abandoned cancellable wait's waiter. Other abandoned waits
+/// keep upstream behavior: the waiter stays until its own timeout or wake-up.
+struct PessimisticWaitGuard<'a> {
+    client: &'a RpcClient,
+    start_ts: u64,
+    cancel_on_drop: bool,
+    pending: Option<PessimisticLockWait>,
+}
+
+impl Drop for PessimisticWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.cancel_on_drop {
+            return;
+        }
+        if let Some(wait) = self.pending.take() {
+            self.client
+                .lock()
+                .kv_pessimistic_lock_cancel(self.start_ts, wait);
+        }
+    }
 }
 
 /// Go `RPCClient` as the connector client-rust's PD client opens store
@@ -436,9 +458,16 @@ impl tikv_client::tikv::Client for RpcClient {
                 return Ok(Box::new(response));
             };
             let waiter = Arc::clone(wait.waiter());
+            let mut waiting = PessimisticWaitGuard {
+                client: self,
+                start_ts: request.start_version,
+                cancel_on_drop: tidb_txnkv::rpc::in_cancellable_pessimistic_wait(),
+                pending: Some(wait),
+            };
             let result = tokio::task::spawn_blocking(move || waiter.wait())
                 .await
                 .map_err(|error| Error::StringError(error.to_string()))?;
+            let wait = waiting.pending.take().expect("pending pessimistic lock wait");
             return Ok(Box::new(
                 self.lock()
                     .kv_pessimistic_lock_finish(request, response, wait, result),

@@ -1,0 +1,20 @@
+[package]
+name = "tidb-tiforth-statement"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "allocator.rs"
+
+[features]
+jemalloc = ["dep:tikv-jemalloc-sys"]
+
+[dependencies]
+tidb-memory = { path = "../tidb-memory" }
+tidb-variable = { path = "../tidb-variable" }
+tiforth-memory = { path = "../../../../tiforth/crates/tiforth-memory" }
+tikv-jemalloc-sys = { version = "=0.7.1", optional = true }
+
+[dev-dependencies]
+tidb-vardef = { path = "../tidb-vardef" }
