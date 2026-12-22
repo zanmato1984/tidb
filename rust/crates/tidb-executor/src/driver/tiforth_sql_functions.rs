@@ -122,7 +122,7 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 },
             );
             if matches!(kind, VariableWrite) {
-                scalar.and_then(RegisteredScalar::strict_null_arguments)
+                scalar.and_then(RegisteredScalar::null_propagating)
             } else {
                 scalar
             }

@@ -402,9 +402,30 @@ fn float_to_decimal_matches_gos_values_and_warnings() {
     }
 }
 
+/// Whether TiForth evaluates `op` over these operands in this test build:
+/// the build links the TiForth binding, the node has TiForth on, and the
+/// TiForth catalog implements the operator for the operands' evaluation type
+/// (plus and multiply for INT, REAL and DECIMAL; divide for DECIMAL only).
+/// The route records of #refine:#237 confirm the list.
+fn tiforth_evaluates(op: &str, eval: &str) -> bool {
+    tidb_expr::plans_tiforth_calls()
+        && match op {
+            "+" | "*" => true,
+            "/" => eval == "decimal",
+            _ => false,
+        }
+}
+
 /// Go's scalar arithmetic NULL rules differ from its operand-batch ordering.
+///
+/// TiForth evaluates every argument of an ordinary function in both
+/// evaluation modes (TiForth `docs/requirements.md` 400-416), so the
+/// overflowing right operand reports 1690 even after a NULL left operand.
+/// Go's row evaluator skips it and returns NULL; that Go result is recorded
+/// as `go` and the cell counts as a compatibility difference
+/// (`go_row_comparison=false`, #refine:#237).
 #[test]
-fn arithmetic_null_short_circuit_follows_vectorization_mode() {
+fn arithmetic_null_evaluates_every_operand_in_tiforth() {
     let mut session = Session::new();
     session
         .run("CREATE TABLE arith_i(a BIGINT,b BIGINT)")
@@ -420,6 +441,12 @@ fn arithmetic_null_short_circuit_follows_vectorization_mode() {
         .unwrap();
     for table in ["arith_i", "arith_r"] {
         for op in ["+", "-", "*", "/", "DIV", "MOD"] {
+            // INT / INT divides DECIMAL operands.
+            let eval = match (table, op) {
+                ("arith_i", "/") => "decimal",
+                ("arith_i", _) => "int",
+                _ => "real",
+            };
             for vectorized in [false, true] {
                 session
                     .run(&format!(
@@ -429,7 +456,10 @@ fn arithmetic_null_short_circuit_follows_vectorization_mode() {
                     .unwrap();
                 let sql = format!("SELECT a {op} (b*2) FROM {table}");
                 let result = session.run(&sql);
-                if vectorized || (table == "arith_r" && op == "+") || op == "MOD" {
+                // Go 455ad14a: vec=1, REAL plus and MOD report 1690; the
+                // row evaluator returns NULL for the others.
+                let go_reports = vectorized || (table == "arith_r" && op == "+") || op == "MOD";
+                if go_reports || tiforth_evaluates(op, eval) {
                     assert!(
                         result
                             .as_ref()
@@ -472,8 +502,16 @@ fn real_integer_division_uses_decimal_operands_in_sql() {
     }
 }
 
+/// String operands convert to DOUBLE (DECIMAL for DIV). TiForth converts
+/// both operands of every row in both modes (requirements 398-406), so a
+/// TiForth operator reports both truncations; Go's row evaluator skips the
+/// right operand after a NULL left one for `-`, `*`, `/` and `DIV` and
+/// reports only '2y'. That Go result is recorded as `go`
+/// (`go_row_comparison=false`, #refine:#237). The order of the two rows'
+/// warnings may follow the evaluation mode (requirements 430-438), so a
+/// TiForth operator is compared as a multiset.
 #[test]
-fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
+fn string_arithmetic_nulls_convert_every_operand_in_tiforth() {
     let mut session = Session::new();
     session
         .run("CREATE TABLE string_arith(a VARCHAR(30),b VARCHAR(30))")
@@ -495,17 +533,20 @@ fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
                 StmtResult::Rows(vec![vec![Datum::Null]; 2]),
                 "{sql}/{vectorized}"
             );
-            let inputs: &[&str] = if vectorized {
+            let tiforth = tiforth_evaluates(op, if op == "DIV" { "decimal" } else { "real" });
+            // Go 455ad14a.
+            let go: &[&str] = if vectorized {
                 &["2y", "3z"]
             } else if matches!(op, "+" | "MOD") {
                 &["3z", "2y"]
             } else {
                 &["2y"]
             };
-            let expected = inputs
+            let inputs: &[&str] = if tiforth { &["2y", "3z"] } else { go };
+            let mut expected = inputs
                 .iter()
                 .map(|value| {
-                    if op == "DIV" && vectorized {
+                    if op == "DIV" && vectorized && !tiforth {
                         (1265, "Data truncated for column '%s' at row %d".to_owned())
                     } else {
                         let class = if op == "DIV" { "DECIMAL" } else { "DOUBLE" };
@@ -516,11 +557,11 @@ fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
                     }
                 })
                 .collect::<Vec<_>>();
-            let warnings = session
-                .warnings()
-                .iter()
-                .map(|warning| (warning.code(), warning.message().to_owned()))
-                .collect::<Vec<_>>();
+            let mut warnings = warnings_of(&session);
+            if tiforth {
+                expected.sort();
+                warnings.sort();
+            }
             assert_eq!(warnings, expected, "{sql}/{vectorized}");
         }
     }
@@ -706,7 +747,13 @@ fn temporal_and_json_arithmetic_match_go_sql() {
                 [["NULL"]],
                 "{sql}/{vectorized}"
             );
-            let expected = if vectorized || matches!(op, "+" | "MOD") {
+            // Go 455ad14a's row evaluator skips the JSON operand after the
+            // NULL `a` for `-`, `*`, `/` and `DIV`. TiForth converts it in
+            // both modes (requirements 398-406); that Go result is recorded
+            // as `go` (`go_row_comparison=false`, #refine:#237).
+            let go_converts = vectorized || matches!(op, "+" | "MOD");
+            let tiforth = tiforth_evaluates(op, if op == "DIV" { "decimal" } else { "real" });
+            let expected = if go_converts || tiforth {
                 vec![(
                     1292,
                     format!(
