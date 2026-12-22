@@ -3844,6 +3844,35 @@ impl OrderedPull {
         assert_eq!(req.num_rows(), 0);
         crate::driver::DriverError::from(error).to_mysql_error()
     }
+
+    /// The writer's rows of `b` until its error, across as many Nexts as
+    /// it takes.
+    fn rows_until_error(&mut self) -> (Vec<i64>, tidb_terror::MysqlError) {
+        let mut rows = Vec::new();
+        loop {
+            let mut req = self.fragment.new_chunk();
+            match self.fragment.next(&mut req) {
+                Ok(()) => {
+                    assert_ne!(
+                        req.num_rows(),
+                        0,
+                        "the run ended without its error after {rows:?}"
+                    );
+                    rows.extend(writer_rows(&req).map(|(b, kept)| {
+                        assert_eq!(kept, 1);
+                        b
+                    }));
+                }
+                Err(error) => {
+                    assert_eq!(req.num_rows(), 0);
+                    return (
+                        rows,
+                        crate::driver::DriverError::from(error).to_mysql_error(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn pages_from(firsts: impl IntoIterator<Item = i64>) -> Vec<Vec<i64>> {
@@ -4030,7 +4059,12 @@ fn pull_tasks_resume_their_own_projection_input() {
 /// Three tasks: the first input's task is held in its Projection until
 /// `release`, and the next inputs' pages wait for their turn.
 fn held_ordered_pull() -> (OrderedPull, mpsc::Sender<()>) {
-    let mut pull = ordered_pull(3);
+    held_ordered_pull_at(3)
+}
+
+/// As [`held_ordered_pull`], at `tasks` tasks.
+fn held_ordered_pull_at(tasks: usize) -> (OrderedPull, mpsc::Sender<()>) {
+    let mut pull = ordered_pull(tasks);
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
     pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
@@ -4077,8 +4111,11 @@ fn pull_ordered_kill_releases_the_pages_waiting_for_their_turn() {
 }
 
 // A native read error while a page waits for the held first input: the
-// waiting publisher is woken, the writer receives the error and no row,
-// and no page is delivered after it.
+// error's task waits for its turn too, and once the held input goes on the
+// writer receives the rows of both inputs read before the error, then the
+// error. The expectation changed with #216: the read error used to fail the
+// run at once, overtaking the earlier inputs (the writer received the error
+// and no row).
 #[test]
 fn pull_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
     in_time(Duration::from_secs(30), || {
@@ -4091,24 +4128,74 @@ fn pull_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
             "the second page did not wait for its turn"
         );
         pull.steps.send(Err(storage_failure())).unwrap();
-        assert!(wait_on(&pull.outlet, TIMEOUT, |state| {
-            state.error.is_some() && ordered_waiters(state) == 0
-        }));
+        assert!(
+            wait_on(&pull.outlet, TIMEOUT, |state| ordered_waiters(state) == 2),
+            "the read error did not wait for its turn"
+        );
+        assert!(
+            lock(&pull.outlet.get().unwrap().state).error.is_none(),
+            "the read error overtook the earlier inputs"
+        );
         release.send(()).unwrap();
-        assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.finished));
-        let error = pull.writer_error();
+        let (rows, error) = pull.rows_until_error();
+        assert_eq!(
+            rows,
+            (1..=64).collect::<Vec<_>>(),
+            "the rows read before the error"
+        );
         assert_eq!(
             (error.code, error.message.as_str()),
             (1205, "injected storage lock wait timeout")
         );
-        assert_eq!(
-            lock(&pull.outlet.get().unwrap().state).accepted,
-            0,
-            "a page after the error"
-        );
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(pull.parent.bytes_consumed(), 0);
+    });
+}
+
+// #216 at the fragment level: the child executor fails on its second Next,
+// on another task than the one holding the first input (rows 1..=32) in
+// its Projection. The error's task waits for its turn, the other tasks take
+// the input's end; once the first input goes on, the writer receives its
+// rows, then the child's error. Before the fix the error failed the run at
+// once (the wait below timed out) and the writer received no row.
+#[test]
+fn pull_ordered_child_error_on_its_second_next_goes_after_the_first_input() {
+    in_time(Duration::from_secs(60), || {
+        for tasks in [2, 5] {
+            let (mut pull, release) = held_ordered_pull_at(tasks);
+            pull.steps.send(Ok(rows_from(0, true))).unwrap();
+            pull.steps.send(Err(storage_failure())).unwrap();
+            assert!(
+                wait_on(&pull.outlet, TIMEOUT, |state| ordered_waiters(state) == 1),
+                "{tasks} tasks: the read error did not wait for its turn"
+            );
+            let state = lock(&pull.outlet.get().unwrap().state);
+            assert!(
+                state.error.is_none(),
+                "{tasks} tasks: the read error overtook the first input"
+            );
+            assert_eq!(state.accepted, 0, "{tasks} tasks");
+            drop(state);
+            release.send(()).unwrap();
+            let (rows, error) = pull.rows_until_error();
+            assert_eq!(
+                rows,
+                (1..=32).collect::<Vec<_>>(),
+                "{tasks} tasks: the first input's rows"
+            );
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (1205, "injected storage lock wait timeout"),
+                "{tasks} tasks"
+            );
+            // `reads` counts the child's Nexts that returned a chunk, not
+            // its error: the first only.
+            assert_eq!(pull.reads()(), 1, "{tasks} tasks: reads");
+            pull.fragment.close().unwrap();
+            drop(pull.fragment);
+            assert_eq!(pull.parent.bytes_consumed(), 0, "{tasks} tasks");
+        }
     });
 }
 
