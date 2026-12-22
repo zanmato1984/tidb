@@ -736,6 +736,11 @@ struct InputState {
     // them waits in the queue without a step (`held`).
     budget: Option<usize>,
     held: usize,
+    // Read steps started and not yet run. One step job at a time runs them
+    // (`running`): the child is read under one lock anyway, so a second job
+    // would only wait on it, holding an I/O thread (#refine:#155).
+    starts: usize,
+    running: bool,
 }
 
 /// One native child shared by the tasks of a BP source. Each request of a
@@ -985,8 +990,36 @@ impl ReadService {
     }
 
     fn start_read(self: &Arc<Self>) -> Result<(), ()> {
+        {
+            let mut state = lock(&self.state);
+            state.starts += 1;
+            if state.running {
+                return Ok(());
+            }
+            state.running = true;
+        }
         let read = self.clone();
-        self.dispatch.spawn(true, move || read.read_one())
+        self.dispatch.spawn(true, move || read.read_started()).inspect_err(|()| {
+            let mut state = lock(&self.state);
+            state.starts -= 1;
+            state.running = false;
+        })
+    }
+
+    /// Runs the started read steps one after another, in start order,
+    /// until none is left.
+    fn read_started(&self) {
+        loop {
+            {
+                let mut state = lock(&self.state);
+                if state.starts == 0 {
+                    state.running = false;
+                    return;
+                }
+                state.starts -= 1;
+            }
+            self.read_one();
+        }
     }
 }
 

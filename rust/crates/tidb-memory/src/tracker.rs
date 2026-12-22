@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
 use super::action::ArcAction;
 use super::{
@@ -457,11 +457,13 @@ impl TrackerArbitration {
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
 pub struct Tracker {
-    parent: Mutex<Weak<Tracker>>,
+    // Read on every charge up the tree, written on attach and detach:
+    // read-mostly, so concurrent charges do not queue on it (#refine:#155).
+    parent: RwLock<Weak<Tracker>>,
     children: Mutex<HashMap<i64, Vec<Arc<Tracker>>>>,
     action_for_hard_limit: ActionSlot,
     action_for_soft_limit: ActionSlot,
-    limits: Mutex<BytesLimits>,
+    limits: RwLock<BytesLimits>,
     label: Mutex<i64>,
     bytes_consumed: AtomicI64,
     bytes_released: AtomicI64,
@@ -474,7 +476,7 @@ pub struct Tracker {
     /// The query killer polled during consumption (Go `Killer`).
     pub killer: Arc<SqlKiller>,
     kill_signal_transport: AtomicU8,
-    arbitration: Mutex<Option<Arc<TrackerArbitration>>>,
+    arbitration: RwLock<Option<Arc<TrackerArbitration>>>,
     /// Go `t.MemArbitrator.AwaitAlloc` of the last `InitMemArbitrator`.
     await_alloc: Mutex<Option<Arc<AwaitAlloc>>>,
 }
@@ -503,7 +505,7 @@ impl Tracker {
 
     fn new_inner(label: i64, bytes_limit: i64, is_global: bool) -> Arc<Tracker> {
         Arc::new(Tracker {
-            parent: Mutex::new(Weak::new()),
+            parent: RwLock::new(Weak::new()),
             children: Mutex::new(HashMap::new()),
             action_for_hard_limit: ActionSlot {
                 action: Mutex::new(Some(Arc::new(super::LogOnExceed::default()))),
@@ -511,7 +513,7 @@ impl Tracker {
             action_for_soft_limit: ActionSlot::default(),
             // Go NewTracker stores hard/soft directly even for <=0; SetBytesLimit
             // normalizes. Keep the same: only explicit setters normalize.
-            limits: Mutex::new(BytesLimits {
+            limits: RwLock::new(BytesLimits {
                 hard: bytes_limit,
                 soft: (bytes_limit as f64 * SOFT_SCALE) as i64,
             }),
@@ -524,7 +526,7 @@ impl Tracker {
             is_global,
             killer: Arc::new(SqlKiller::default()),
             kill_signal_transport: AtomicU8::new(KillSignalTransport::Panic as u8),
-            arbitration: Mutex::new(None),
+            arbitration: RwLock::new(None),
             await_alloc: Mutex::new(None),
         })
     }
@@ -597,7 +599,7 @@ impl Tracker {
         });
         *lock_unpoison(&self.await_alloc) = Some(Arc::clone(&registration.await_alloc));
 
-        let previous = lock_unpoison(&self.arbitration).replace(Arc::clone(&registration));
+        let previous = self.arbitration.write().unwrap_or_else(PoisonError::into_inner).replace(Arc::clone(&registration));
         if let Some(previous) = previous {
             previous.finish(true, 0);
         }
@@ -617,7 +619,7 @@ impl Tracker {
     /// Releases this statement's arbitrator budget before the tracker leaves
     /// the session tree.
     pub fn detach_mem_arbitrator(&self, exception: bool) -> bool {
-        let registration = lock_unpoison(&self.arbitration).take();
+        let registration = self.arbitration.write().unwrap_or_else(PoisonError::into_inner).take();
         let Some(registration) = registration else {
             return false;
         };
@@ -644,29 +646,29 @@ impl Tracker {
 
     /// Go `CheckBytesLimit` (test helper).
     pub fn check_bytes_limit(&self, val: i64) -> bool {
-        self.limits.lock().unwrap().hard == val
+        self.limits.read().unwrap().hard == val
     }
 
     /// Sets the byte limit; `<= 0` means no limit (Go `SetBytesLimit`).
     pub fn set_bytes_limit(&self, bytes_limit: i64) {
-        *self.limits.lock().unwrap() = limits_for(bytes_limit);
+        *self.limits.write().unwrap() = limits_for(bytes_limit);
     }
 
     /// The hard byte limit; `<= 0` means no limit (Go `GetBytesLimit`).
     pub fn get_bytes_limit(&self) -> i64 {
-        self.limits.lock().unwrap().hard
+        self.limits.read().unwrap().hard
     }
 
     /// The soft byte limit, 80% of the hard one; `<= 0` means none. A
     /// consume whose `consumed + released` reaches it runs the soft-limit
     /// action.
     pub fn get_bytes_soft_limit(&self) -> i64 {
-        self.limits.lock().unwrap().soft
+        self.limits.read().unwrap().soft
     }
 
     /// Whether consumption reached the hard limit (Go `CheckExceed`).
     pub fn check_exceed(&self) -> bool {
-        let hard = self.limits.lock().unwrap().hard;
+        let hard = self.limits.read().unwrap().hard;
         self.bytes_consumed.load(SeqCst) >= hard && hard > 0
     }
 
@@ -858,7 +860,7 @@ impl Tracker {
 
         let mut cursor = Some(Arc::clone(self));
         while let Some(tracker) = cursor {
-            if let Some(arbitration) = lock_unpoison(&tracker.arbitration).clone() {
+            if let Some(arbitration) = tracker.arbitration.read().unwrap_or_else(PoisonError::into_inner).clone() {
                 arbitration.consume(bs);
             }
             if tracker.is_root_tracker_of_sess.load(SeqCst) {
@@ -866,7 +868,7 @@ impl Tracker {
             }
             let consumed = tracker.bytes_consumed.fetch_add(bs, SeqCst) + bs;
             let released = tracker.bytes_released.load(SeqCst);
-            let limits = *tracker.limits.lock().unwrap();
+            let limits = *tracker.limits.read().unwrap();
             if consumed + released >= limits.hard && limits.hard > 0 {
                 hard_limit_reached = true;
                 root_exceed = Some(Arc::clone(&tracker));
@@ -1104,11 +1106,11 @@ impl Tracker {
     }
 
     fn get_parent(&self) -> Option<Arc<Tracker>> {
-        self.parent.lock().unwrap().upgrade()
+        self.parent.read().unwrap().upgrade()
     }
 
     fn set_parent(&self, parent: Option<&Arc<Tracker>>) {
-        *self.parent.lock().unwrap() = match parent {
+        *self.parent.write().unwrap() = match parent {
             Some(p) => Arc::downgrade(p),
             None => Weak::new(),
         };

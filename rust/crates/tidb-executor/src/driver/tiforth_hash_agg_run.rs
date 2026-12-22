@@ -509,9 +509,6 @@ impl Error {
             Self::Operator(AggregateError::Distinct(DistinctCountError::Collation(error))) => {
                 Some(ExecError::internal(match error {
                     CollationError::UnimplementedPinyinKey => "implement me",
-                    CollationError::UndefinedUca900Weight => {
-                        "source UCA 9.0 table index is out of range"
-                    }
                 }))
             }
             Self::Operator(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
@@ -530,13 +527,7 @@ impl Error {
 
 #[test]
 fn distinct_collation_errors_keep_native_client_text() {
-    for (error, expected) in [
-        (CollationError::UnimplementedPinyinKey, "implement me"),
-        (
-            CollationError::UndefinedUca900Weight,
-            "source UCA 9.0 table index is out of range",
-        ),
-    ] {
+    for (error, expected) in [(CollationError::UnimplementedPinyinKey, "implement me")] {
         let failure = Error::Operator(AggregateError::Distinct(DistinctCountError::Collation(
             error,
         )));

@@ -34,7 +34,10 @@
 //! Tables of [`ROWS`] rows (`TIFORTH_HA_TIMING_ROWS`), `p` in 513 values
 //! (-256..=256), `v` NULL in every 7th row:
 //! - `reader`: HashAgg directly over the table reader (the removed R33 path
-//!   now takes the common chunk-to-page source);
+//!   now takes the common chunk-to-page source); the partial aggregation
+//!   runs in the coprocessor, so the reader yields one row per group;
+//! - `reader_full`: `reader` with `count` blacklisted for pushdown, so the
+//!   reader hands all [`ROWS`] rows to the TiDB HashAgg;
 //! - `projection_key`: `GROUP BY p * p`, a Projection child;
 //! - `union`: HashAgg over UNION ALL of two tables;
 //! - `index_lookup`: HashAgg over an IndexLookUp (`p > 0`, half the rows);
@@ -63,6 +66,24 @@
 //! arm's of the same round, else the test prints `HASH_AGG_TIMING_FAILURE`
 //! and panics.
 //!
+//! `TIFORTH_HA_TIMING_SOURCE=memory` takes the store's scan out of both
+//! arms: before a shape's rounds, one run of the first arm records every table
+//! reader's chunks ([`tidb_executor::driver::reader_replay`]); every later
+//! run, the route checks included, gets the same chunks from memory in place
+//! of the reader, so the timing measures the operators above it.
+//!
+//! # Memory
+//!
+//! Every sample also records `tracker_peak_bytes`: the statement memory
+//! tracker's peak (Go `MaxConsumed`), read after close. Native operators and
+//! the TiForth account charge the same statement tracker, so both arms are
+//! measured on the same scale.
+//!
+//! `TIFORTH_HA_TIMING_ARMS=native` or `routed` runs one arm only (default
+//! `both`): the route check covers that arm, and with the memory source its
+//! readers are recorded by that arm, so a process runs no statement of the
+//! other arm and its peak resident set (`/usr/bin/time -l`) is that arm's.
+//!
 //! Output: `HASH_AGG_TIMING_CONFIG {json}`, then one `HASH_AGG_TIMING {json}`
 //! line per run sample, warmups included.
 
@@ -72,6 +93,7 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 use serde_json::json;
 use std::hint::black_box;
 use std::time::Instant;
+use tidb_executor::driver::reader_replay;
 use tidb_executor::SessionMemory;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::StmtContext;
@@ -80,7 +102,10 @@ use tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage;
 const ROWS: usize = 65_536;
 const CHUNK: usize = 512;
 const INSERT_BATCH: usize = 2048;
-const TRACE_CONTROLS: [&str; 2] = ["TIFORTH_EXPERIMENT_SQL_UDF", "TIFORTH_EXPERIMENT_SQL_SESSION_TRACE"];
+const TRACE_CONTROLS: [&str; 2] = [
+    "TIFORTH_EXPERIMENT_SQL_UDF",
+    "TIFORTH_EXPERIMENT_SQL_SESSION_TRACE",
+];
 
 #[inline(always)]
 fn mix(a: u64, b: u64) -> u64 {
@@ -96,32 +121,46 @@ struct Shape {
     sql: &'static str,
     /// The operator the routed arm must take on TiForth.
     routed: &'static str,
+    /// False: `count` is blacklisted for every store (Go
+    /// `mysql.expr_pushdown_blacklist`), so no partial aggregation runs in the
+    /// coprocessor and the readers hand every row to the TiDB HashAgg.
+    cop_agg: bool,
 }
 
 const SHAPES: &[Shape] = &[
-    Shape { name: "reader", sql: "SELECT p, COUNT(*), COUNT(v) FROM f GROUP BY p", routed: "HashAgg" },
-    Shape { name: "projection_key", sql: "SELECT p * p AS s, COUNT(v) FROM f GROUP BY p * p", routed: "HashAgg" },
+    Shape { name: "reader", sql: "SELECT p, COUNT(*), COUNT(v) FROM f GROUP BY p", routed: "HashAgg", cop_agg: true },
+    Shape {
+        name: "reader_full",
+        sql: "SELECT p, COUNT(*), COUNT(v) FROM f GROUP BY p",
+        routed: "HashAgg",
+        cop_agg: false,
+    },
+    Shape { name: "projection_key", sql: "SELECT p * p AS s, COUNT(v) FROM f GROUP BY p * p", routed: "HashAgg", cop_agg: true },
     Shape {
         name: "union",
         sql: "SELECT x.p, COUNT(*), COUNT(x.v) FROM (SELECT p, v FROM f UNION ALL SELECT p, v FROM g) x GROUP BY x.p",
         routed: "HashAgg",
+        cop_agg: true,
     },
     Shape {
         name: "index_lookup",
         sql: "SELECT /*+ USE_INDEX(f, ip), HASH_AGG() */ p, COUNT(v) FROM f WHERE p > 0 GROUP BY p",
         routed: "HashAgg",
+        cop_agg: true,
     },
-    Shape { name: "common_handle", sql: "SELECT p, COUNT(*), COUNT(v) FROM ch GROUP BY p", routed: "HashAgg" },
-    Shape { name: "partition", sql: "SELECT p, COUNT(*), COUNT(v) FROM pt GROUP BY p", routed: "HashAgg" },
+    Shape { name: "common_handle", sql: "SELECT p, COUNT(*), COUNT(v) FROM ch GROUP BY p", routed: "HashAgg", cop_agg: true },
+    Shape { name: "partition", sql: "SELECT p, COUNT(*), COUNT(v) FROM pt GROUP BY p", routed: "HashAgg", cop_agg: true },
     Shape {
         name: "union_projection",
         sql: "SELECT x.p + 1, x.v FROM (SELECT p, v FROM f UNION ALL SELECT p, v FROM g) x",
         routed: "Projection",
+        cop_agg: true,
     },
     Shape {
         name: "union_selection",
         sql: "SELECT y.q FROM (SELECT x.p + 1 AS q, x.v, x.p FROM (SELECT p, v FROM f UNION ALL SELECT p, v FROM g) x LIMIT 1000000000) y WHERE y.v IS NULL OR y.p > 0",
         routed: "Selection",
+        cop_agg: true,
     },
 ];
 
@@ -132,7 +171,13 @@ fn setup_statements(rows: usize) -> Vec<String> {
         "CREATE TABLE ch (k VARCHAR(12) NOT NULL, p BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (k) CLUSTERED)".to_owned(),
         "CREATE TABLE pt (id BIGINT NOT NULL, p BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (id) CLUSTERED) PARTITION BY HASH (id) PARTITIONS 3".to_owned(),
     ];
-    let value = |id: usize| if id % 7 == 0 { "NULL".to_owned() } else { (id % 1000).to_string() };
+    let value = |id: usize| {
+        if id % 7 == 0 {
+            "NULL".to_owned()
+        } else {
+            (id % 1000).to_string()
+        }
+    };
     let key = |id: usize| (id % 513) as i64 - 256;
     for table in ["f", "g", "ch", "pt"] {
         let mut start = 0;
@@ -155,7 +200,11 @@ fn setup_statements(rows: usize) -> Vec<String> {
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
-        .map(|value| value.parse().unwrap_or_else(|_| panic!("{name}={value}: not a count")))
+        .map(|value| {
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("{name}={value}: not a count"))
+        })
         .unwrap_or(default)
 }
 
@@ -163,6 +212,9 @@ struct Fixture {
     catalog: SessionExtendedInfoSchema,
     store: SharedMemStorage,
     session: SessionMemory,
+    /// With `TIFORTH_HA_TIMING_SOURCE=memory`: the readers' chunks, recorded
+    /// once per shape from a native run and handed back from memory.
+    replay: Option<reader_replay::ReaderChunks>,
 }
 
 struct Outcome {
@@ -171,9 +223,19 @@ struct Outcome {
     close_ns: u64,
     rows: usize,
     checksum: u64,
+    tracker_peak_bytes: i64,
 }
 
 impl Fixture {
+    fn shape_ctx(&self, shape: &Shape) -> StmtContext {
+        let ctx = self.ctx();
+        if shape.cop_agg {
+            return ctx;
+        }
+        let blacklist = std::iter::once(("count".to_owned(), u32::MAX)).collect();
+        ctx.with_pushdown_blacklists((std::sync::Arc::new(blacklist), std::sync::Arc::default()))
+    }
+
     fn ctx(&self) -> StmtContext {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
@@ -203,8 +265,15 @@ impl Fixture {
     }
 
     fn run(&self, shape: &Shape, routed: bool) -> Outcome {
+        match &self.replay {
+            Some(chunks) => reader_replay::replay_readers(chunks, || self.run_once(shape, routed)),
+            None => self.run_once(shape, routed),
+        }
+    }
+
+    fn run_once(&self, shape: &Shape, routed: bool) -> Outcome {
         self.session.set_tiforth_enabled(routed);
-        let ctx = self.ctx();
+        let ctx = self.shape_ctx(shape);
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
             panic!("not a query: {}", shape.sql)
         };
@@ -228,7 +297,9 @@ impl Fixture {
         let mut rows = 0usize;
         let started = Instant::now();
         loop {
-            result.next(&mut chunk).unwrap_or_else(|e| panic!("{}: next: {e:?}", shape.sql));
+            result
+                .next(&mut chunk)
+                .unwrap_or_else(|e| panic!("{}: next: {e:?}", shape.sql));
             let count = chunk.num_rows();
             if count == 0 {
                 break;
@@ -237,7 +308,11 @@ impl Fixture {
                 let row = chunk.get_row(index);
                 let mut term = 0u64;
                 for column in 0..columns {
-                    let cell = if row.is_null(column) { u64::MAX } else { row.get_int64(column) as u64 };
+                    let cell = if row.is_null(column) {
+                        u64::MAX
+                    } else {
+                        row.get_int64(column) as u64
+                    };
                     term = mix(term ^ column as u64, cell);
                 }
                 // Order-independent: HashAgg output order is not fixed.
@@ -252,8 +327,16 @@ impl Fixture {
         result.finish().unwrap();
         drop(result);
         let close_ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
+        let tracker_peak_bytes = ctx.statement_memory().stmt_tracker().max_consumed();
         ctx.statement_memory().finish_statement();
-        Outcome { open_ns, next_ns, close_ns, rows, checksum }
+        Outcome {
+            open_ns,
+            next_ns,
+            close_ns,
+            rows,
+            checksum,
+            tracker_peak_bytes,
+        }
     }
 
     /// The engine of `operator` in an untimed run, from the route capture.
@@ -286,6 +369,17 @@ fn hash_agg_child_route_timing() {
             .collect(),
         Err(_) => SHAPES.to_vec(),
     };
+    let memory_source = match std::env::var("TIFORTH_HA_TIMING_SOURCE").as_deref() {
+        Ok("memory") => true,
+        Ok("store") | Err(_) => false,
+        Ok(other) => panic!("TIFORTH_HA_TIMING_SOURCE={other}: store or memory"),
+    };
+    let arms: &[bool] = match std::env::var("TIFORTH_HA_TIMING_ARMS").as_deref() {
+        Ok("both") | Err(_) => &[false, true],
+        Ok("native") => &[false],
+        Ok("routed") => &[true],
+        Ok(other) => panic!("TIFORTH_HA_TIMING_ARMS={other}: both, native or routed"),
+    };
     for switch in TRACE_CONTROLS {
         std::env::remove_var(switch);
     }
@@ -294,35 +388,61 @@ fn hash_agg_child_route_timing() {
         json!({"rows": rows, "chunk_rows": CHUNK, "rounds": rounds, "warmups": warmups, "samples": samples,
                "shapes": selected.iter().map(|shape| json!({"name": shape.name, "sql": shape.sql})).collect::<Vec<_>>(),
                "base": "native", "cand": "routed",
+               "arms": arms.iter().map(|&routed| if routed { "routed" } else { "native" }).collect::<Vec<_>>(),
+               "source": if memory_source { "memory: each table reader's chunks recorded once from a run of the first arm (native unless TIFORTH_HA_TIMING_ARMS=routed), replayed from memory" } else { "store: the in-memory TiKV store" },
                "timed": "open_ns: build and open; next_ns: first Next through EOF Next; close_ns: finish and drop; total_ns: the three summed"})
     );
     let mut fixture = Fixture {
         catalog: tidb_infoschema_perfschema::mock_catalog(),
         store: SharedMemStorage::default(),
         session: SessionMemory::new(1 << 32, tidb_vardef::OomAction::Cancel, 1),
+        replay: None,
     };
     fixture.setup(&setup_statements(rows));
 
     for shape in &selected {
+        if memory_source {
+            fixture.replay = None;
+            let (_, chunks) = reader_replay::record_readers(|| fixture.run(shape, arms[0]));
+            let (readers, rows) = chunks.summary();
+            println!(
+                "HASH_AGG_TIMING_SOURCE {}",
+                json!({"shape": shape.name, "readers": readers, "rows": rows})
+            );
+            assert!(readers > 0, "{}: no table reader recorded", shape.name);
+            fixture.replay = Some(chunks);
+        }
         for round in 0..rounds {
-            let routed_nodes = fixture.engine(shape, true);
-            let native_nodes = fixture.engine(shape, false);
-            if routed_nodes.is_empty()
-                || routed_nodes.iter().all(|(_, engine)| *engine != "tiforth")
-                || native_nodes.iter().any(|(_, engine)| *engine == "tiforth")
-            {
+            let routes = |routed: bool| {
+                arms.contains(&routed)
+                    .then(|| fixture.engine(shape, routed))
+                    .unwrap_or_default()
+            };
+            let routed_nodes = routes(true);
+            let native_nodes = routes(false);
+            let routed_ok = !arms.contains(&true)
+                || routed_nodes.iter().any(|(_, engine)| *engine == "tiforth");
+            if !routed_ok || native_nodes.iter().any(|(_, engine)| *engine == "tiforth") {
                 let record = json!({"shape": shape.name, "round": round, "reason": "route",
                     "routed": format!("{routed_nodes:?}"), "native": format!("{native_nodes:?}")});
                 println!("HASH_AGG_TIMING_FAILURE {record}");
                 panic!("HashAgg timing route check failed: {record}");
             }
             let mut base: Option<(usize, u64)> = None;
-            let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+            let order = if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
             for index in 0..warmups + samples {
                 let phase = if index < warmups { "warmup" } else { "sample" };
-                for routed in order {
+                for routed in order.into_iter().filter(|routed| arms.contains(routed)) {
                     let outcome = fixture.run(shape, routed);
-                    let (arm, role) = if routed { ("routed", "cand") } else { ("native", "base") };
+                    let (arm, role) = if routed {
+                        ("routed", "cand")
+                    } else {
+                        ("native", "base")
+                    };
                     println!(
                         "HASH_AGG_TIMING {}",
                         json!({"shape": shape.name, "arm": arm, "role": role, "round": round,
@@ -330,6 +450,7 @@ fn hash_agg_child_route_timing() {
                                "open_ns": outcome.open_ns, "next_ns": outcome.next_ns,
                                "close_ns": outcome.close_ns,
                                "total_ns": outcome.open_ns + outcome.next_ns + outcome.close_ns,
+                               "tracker_peak_bytes": outcome.tracker_peak_bytes,
                                "checksum": outcome.checksum.to_string()})
                     );
                     let got = (outcome.rows, outcome.checksum);
