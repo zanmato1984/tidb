@@ -73,6 +73,9 @@ struct LaneActivity {
 struct LaneActivityState {
     in_flight: usize,
     closed: bool,
+    // Tasks `submit_or_queue` accepted while every slot was in use. A slot
+    // that frees takes the first of them (`LaneActivityGuard`).
+    pending: VecDeque<LaneTask>,
 }
 
 /// A per-executor view of a process-wide registry of reusable lanes for work
@@ -99,6 +102,7 @@ impl LanePool {
                 state: Mutex::new(LaneActivityState {
                     in_flight: 0,
                     closed: false,
+                    pending: VecDeque::new(),
                 }),
                 done: Condvar::new(),
             }),
@@ -108,10 +112,20 @@ impl LanePool {
 
     /// Queues one task for a reusable lane. Admission is bounded per
     /// executor, while idle lane sets are reused across executors.
+    ///
+    /// This may wait for a slot, so it must not be called from a memory
+    /// tracker action ([`enter_memory_action`]): a lane task that charges
+    /// memory waits for that action to return. Debug builds panic there;
+    /// use [`Self::submit_or_queue`].
     pub fn submit<F>(&self, task: F) -> Result<(), ()>
     where
         F: FnOnce() + Send + 'static,
     {
+        debug_assert!(
+            !IN_MEMORY_ACTION.get(),
+            "LanePool::submit may wait for a lane slot inside a memory tracker action; \
+             a lane task that charges memory waits for the action: use submit_or_queue"
+        );
         {
             let mut state = self
                 .activity
@@ -130,21 +144,36 @@ impl LanePool {
             }
             state.in_flight += 1;
         }
-        let activity = Arc::clone(&self.activity);
-        let result = self.shared.sender.send(Box::new(move || {
-            let _guard = LaneActivityGuard { activity };
-            task();
-        }));
-        if result.is_err() {
+        start_on_slot(&self.shared.sender, &self.activity, Box::new(task))
+    }
+
+    /// [`Self::submit`] for a caller that must not wait for a slot, such as
+    /// a thread of the shared CPU pool ([`on_shared_pool`]): with every slot
+    /// in use the task is queued, and the next task of this view to finish
+    /// starts it on the slot it frees, whichever caller submitted either.
+    /// The queued task runs on a lane thread, never under this view's lock.
+    /// Returns whether the task was queued; fails only once the view is
+    /// closed.
+    pub fn submit_or_queue<F>(&self, task: F) -> Result<bool, ()>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        {
             let mut state = self
                 .activity
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = state.in_flight.saturating_sub(1);
-            self.activity.done.notify_all();
+            if state.closed {
+                return Err(());
+            }
+            if state.in_flight >= self.width {
+                state.pending.push_back(Box::new(task));
+                return Ok(true);
+            }
+            state.in_flight += 1;
         }
-        result.map_err(|_| ())
+        start_on_slot(&self.shared.sender, &self.activity, Box::new(task)).map(|()| false)
     }
 
     /// Waits for every task currently admitted through this executor view.
@@ -166,19 +195,61 @@ impl LanePool {
     }
 }
 
+/// Sends `task` to the lane set on a slot already counted in `in_flight`.
+/// The slot is returned when the task ends, unwinding included, or here if
+/// the send fails.
+fn start_on_slot(
+    sender: &std::sync::mpsc::SyncSender<LaneTask>,
+    activity: &Arc<LaneActivity>,
+    task: LaneTask,
+) -> Result<(), ()> {
+    let guard = LaneActivityGuard {
+        activity: Arc::clone(activity),
+        sender: sender.clone(),
+    };
+    let result = sender.send(Box::new(move || {
+        let _guard = guard;
+        task();
+    }));
+    // A failed send drops the task with its guard, which returns the slot
+    // (and hands it on to a queued task, whose own send fails the same way).
+    result.map_err(|_| ())
+}
+
 struct LaneActivityGuard {
     activity: Arc<LaneActivity>,
+    sender: std::sync::mpsc::SyncSender<LaneTask>,
 }
 
 impl Drop for LaneActivityGuard {
+    /// Returns the slot, or hands it to the first queued task. Only the
+    /// hand-over happens under the lock: the queued task is sent after it is
+    /// released and runs on a lane thread, so a slow task never holds the
+    /// view's lock.
     fn drop(&mut self) {
-        let mut state = self
-            .activity
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.in_flight = state.in_flight.saturating_sub(1);
-        self.activity.done.notify_all();
+        let next = {
+            let mut state = self
+                .activity
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next = if state.closed {
+                None
+            } else {
+                state.pending.pop_front()
+            };
+            if next.is_none() {
+                state.in_flight = state.in_flight.saturating_sub(1);
+                self.activity.done.notify_all();
+            }
+            next
+        };
+        if let Some(task) = next {
+            // The slot stays counted for `task`. The set has a lane per slot
+            // and this one is free once this task returns, so the send does
+            // not wait for long.
+            let _ = start_on_slot(&self.sender, &self.activity, task);
+        }
     }
 }
 impl Drop for LanePool {
@@ -189,7 +260,17 @@ impl Drop for LanePool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
+        // Queued tasks never started and own no slot: drop them unrun,
+        // outside the lock.
+        let pending = std::mem::take(&mut state.pending);
         self.activity.done.notify_all();
+        drop(state);
+        drop(pending);
+        let mut state = self
+            .activity
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while state.in_flight != 0 {
             state = self
                 .activity
@@ -305,10 +386,51 @@ struct Shared {
     signal: Condvar,
 }
 
+static PUBLIC_POOL: OnceLock<Arc<Shared>> = OnceLock::new();
+
+thread_local! {
+    // Set on every worker thread of a pool that all statements share.
+    static SHARED_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Set while this thread runs a memory tracker action
+    // (`enter_memory_action`).
+    static IN_MEMORY_ACTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as running a memory tracker action until the
+/// guard drops (`tidb-memory`'s `ActionSlot::try_action`, which holds the
+/// tracker's action lock meanwhile). Such a thread must not wait for a lane
+/// slot ([`LanePool::submit`]): the lane task holding the slot may charge
+/// memory and so wait for this action.
+#[must_use]
+pub fn enter_memory_action() -> MemoryActionGuard {
+    MemoryActionGuard {
+        outer: IN_MEMORY_ACTION.replace(true),
+    }
+}
+
+/// See [`enter_memory_action`].
+pub struct MemoryActionGuard {
+    outer: bool,
+}
+
+impl Drop for MemoryActionGuard {
+    fn drop(&mut self) {
+        IN_MEMORY_ACTION.set(self.outer);
+    }
+}
+
+/// Whether the calling thread is a worker of a CPU pool that all statements
+/// share ([`PUBLIC_POOL`]). Such a thread must not block on external I/O:
+/// work that may block goes to a lane instead (`LanePool::submit_or_queue`).
+/// Lane sets (`LanePool`), owned by one executor at a time, and
+/// [`spawn_lane`] threads are not shared pools.
+#[must_use]
+pub fn on_shared_pool() -> bool {
+    SHARED_POOL_WORKER.get()
+}
+
 fn shared() -> &'static Arc<Shared> {
-    static POOL: OnceLock<Arc<Shared>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let shared = Arc::new(Shared::default());
+    PUBLIC_POOL.get_or_init(|| {
         // Go's GOMAXPROCS: one worker per core. Every task on this pool is
         // compute that runs to completion; a lane that blocks for a query's
         // lifetime (an aggregate partial lane, an index-join task draining
@@ -319,18 +441,43 @@ fn shared() -> &'static Arc<Shared> {
             .map(|n| n.get())
             .unwrap_or(4)
             .max(2);
-        for _ in 0..workers {
-            let worker_shared = Arc::clone(&shared);
-            std::thread::Builder::new()
-                .name("tidb-exec-pool".to_owned())
-                .spawn(move || worker_loop(worker_shared))
-                .expect("spawn persistent exec pool worker");
-        }
-        shared
+        start_public_pool(workers)
     })
 }
 
+/// Starts the process pool with one worker. Call only in an isolated test
+/// process, before any code uses the pool.
+#[cfg(feature = "test-util")]
+pub fn start_single_public_worker_for_test() {
+    start_public_workers_for_test(1);
+}
+
+/// Starts the process pool with `workers` workers. Call only in an isolated
+/// test process, before any code uses the pool.
+#[cfg(feature = "test-util")]
+pub fn start_public_workers_for_test(workers: usize) {
+    let mut initialized = false;
+    PUBLIC_POOL.get_or_init(|| {
+        initialized = true;
+        start_public_pool(workers)
+    });
+    assert!(initialized, "the public pool was already initialized");
+}
+
+fn start_public_pool(workers: usize) -> Arc<Shared> {
+    let shared = Arc::new(Shared::default());
+    for _ in 0..workers {
+        let worker_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("tidb-exec-pool".to_owned())
+            .spawn(move || worker_loop(worker_shared))
+            .expect("spawn persistent exec pool worker");
+    }
+    shared
+}
+
 fn worker_loop(shared: Arc<Shared>) {
+    SHARED_POOL_WORKER.set(true);
     loop {
         let task = {
             let mut state = shared
@@ -757,5 +904,134 @@ mod tests {
         let out = map((0..8).map(|i| move || vec![i; 3]), 4);
         assert_eq!(out.len(), 8);
         assert_eq!(out[7], vec![7, 7, 7]);
+    }
+
+    fn lane_thread_name() -> String {
+        std::thread::current().name().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn submit_or_queue_queues_on_a_full_view_and_the_freed_slot_starts_it() {
+        let lanes = LanePool::new("test-queue-handover", 1);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started, starting) = std::sync::mpsc::channel();
+        let (ran, runs) = std::sync::mpsc::channel();
+        lanes
+            .submit(move || {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+            })
+            .unwrap();
+        starting.recv().unwrap();
+        // Every slot is in use: the task is queued, and the call returns
+        // without waiting for one.
+        let queued_ran = ran.clone();
+        assert!(lanes
+            .submit_or_queue(move || queued_ran.send(lane_thread_name()).unwrap())
+            .unwrap());
+        assert_eq!(lanes.activity.state.lock().unwrap().pending.len(), 1);
+        assert!(runs.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        // The slot that frees starts it, on a lane thread.
+        release.send(()).unwrap();
+        assert_eq!(runs.recv().unwrap(), "test-queue-handover");
+        lanes.wait();
+        let state = lanes.activity.state.lock().unwrap();
+        assert_eq!((state.in_flight, state.pending.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_queued_task_runs_outside_the_view_lock() {
+        // The queued task submits again: under the view's lock it would
+        // deadlock, and a slow queued task would hold every submitter.
+        let lanes = Arc::new(LanePool::new("test-queue-unlocked", 1));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel();
+        lanes.submit(move || released.recv().unwrap()).unwrap();
+        let inner = Arc::clone(&lanes);
+        lanes
+            .submit_or_queue(move || {
+                assert!(inner.activity.state.try_lock().is_ok(), "ran under the view lock");
+                let done = done.clone();
+                inner.submit_or_queue(move || done.send(()).unwrap()).unwrap();
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the task queued by a queued task ran");
+        lanes.wait();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "inside a memory tracker action")]
+    fn a_blocking_submit_inside_a_memory_action_panics_in_debug_builds() {
+        let lanes = LanePool::new("test-memory-action", 1);
+        let _action = enter_memory_action();
+        let _ = lanes.submit(|| {});
+    }
+
+    #[test]
+    fn submit_or_queue_is_allowed_inside_a_memory_action_and_the_mark_nests() {
+        let lanes = LanePool::new("test-memory-action-queue", 1);
+        {
+            let _outer = enter_memory_action();
+            {
+                let _inner = enter_memory_action();
+            }
+            // The inner guard restores the outer mark, not a cleared one.
+            assert!(IN_MEMORY_ACTION.get());
+            let (ran, runs) = std::sync::mpsc::channel();
+            assert!(!lanes.submit_or_queue(move || ran.send(()).unwrap()).unwrap());
+            runs.recv().unwrap();
+        }
+        assert!(!IN_MEMORY_ACTION.get());
+        lanes.submit(|| {}).unwrap();
+        lanes.wait();
+    }
+
+    #[test]
+    fn closing_a_view_drops_queued_tasks_unrun() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let lanes = LanePool::new("test-queue-close", 1);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        lanes.submit(move || released.recv().unwrap()).unwrap();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let capture = Dropped(Arc::clone(&dropped));
+        lanes
+            .submit_or_queue(move || {
+                let _capture = capture;
+                panic!("a queued task of a closed view must not run");
+            })
+            .unwrap();
+        let activity = Arc::clone(&lanes.activity);
+        let closer = std::thread::spawn(move || drop(lanes));
+        // Close drops the queued task while the running one still holds
+        // its slot.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !dropped.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "queued capture kept after close");
+            std::thread::yield_now();
+        }
+        assert!(activity.state.lock().unwrap().closed);
+        release.send(()).unwrap();
+        closer.join().unwrap();
+        assert_eq!(activity.state.lock().unwrap().in_flight, 0);
+    }
+
+    #[test]
+    fn only_public_pool_workers_are_marked_shared() {
+        assert!(!on_shared_pool(), "a test thread is not a pool worker");
+        assert!(submit(on_shared_pool), "a public pool worker is marked");
+        let lanes = LanePool::new("test-not-shared", 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        lanes.submit(move || tx.send(on_shared_pool()).unwrap()).unwrap();
+        assert!(!rx.recv().unwrap(), "a lane is not a shared pool");
+        assert!(!spawn_lane("test-not-shared-lane", on_shared_pool).recv().unwrap());
     }
 }
