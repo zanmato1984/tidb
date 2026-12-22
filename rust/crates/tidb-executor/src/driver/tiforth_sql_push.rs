@@ -2530,7 +2530,7 @@ pub(super) struct SqlPush {
     first_next_floor: Option<i64>,
     // A projection run of several tasks: its input, whose reads are held
     // from Open until the first Next (`open_on_runner`).
-    reads_held_until_next: Option<Arc<host_run::NativeInput<TiForthTypes>>>,
+    reads_held_until_next: Option<Arc<host_run::NativeInput<ArrowTypes>>>,
     reader_id: i32,
     projection_id: i32,
     limit: Option<(i32, NonZeroUsize)>,
@@ -2551,22 +2551,21 @@ pub(super) struct SqlPush {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct TestHooks {
-    pub(super) selection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
-    pub(super) projection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
+    pub(super) selection: Option<Arc<dyn Fn(&Page) + Send + Sync>>,
+    pub(super) projection: Option<Arc<dyn Fn(&Page) + Send + Sync>>,
     // The pull route's Projection returns to BP after this many rows.
     pub(super) projection_rows: Option<NonZeroUsize>,
     // The push route's Projection fails an input this returns an error for.
-    pub(super) projection_failure:
-        Option<Arc<dyn Fn(&Batch) -> Result<(), ArrowError> + Send + Sync>>,
+    pub(super) projection_failure: Option<Arc<dyn Fn(&Page) -> Result<(), ArrowError> + Send + Sync>>,
     // A window opens with the Window TCP fixture's probe in its cancel arm.
     pub(super) window_tcp_cancel: bool,
 }
 
 #[cfg(test)]
 pub(super) fn hooked(
-    pipe: SharedPipeOp<TiForthTypes>,
-    hook: Option<&Arc<dyn Fn(&Batch) + Send + Sync>>,
-) -> SharedPipeOp<TiForthTypes> {
+    pipe: SharedPipeOp<ArrowTypes>,
+    hook: Option<&Arc<dyn Fn(&Page) + Send + Sync>>,
+) -> SharedPipeOp<ArrowTypes> {
     match hook {
         Some(hook) => Arc::new(stages::HookPipe {
             inner: pipe,
@@ -2998,10 +2997,6 @@ impl Drop for Run {
         if let Some(passthrough) = &self.passthrough {
             passthrough.clear();
         }
-        // Nor the charge of an output page the writer never took back: the
-        // page is gone by now, and the run's last prune may have come
-        // before (a LIMIT that ends inside a page, #refine:#187).
-        self.scope.outlet.projection_output.prune();
     }
 }
 
@@ -3023,8 +3018,8 @@ impl SqlPush {
         projection_output: Arc<ProjectionOutputMemory>,
     ) -> Result<
         (
-            SharedPipeOp<TiForthTypes>,
-            SharedPipeOp<TiForthTypes>,
+            SharedPipeOp<ArrowTypes>,
+            SharedPipeOp<ArrowTypes>,
             SchemaRef,
             i32,
         ),
@@ -3080,9 +3075,6 @@ impl SqlPush {
             statement: self.statement.clone(),
             outputs: projection_output,
             pending_input: (0..self.dop).map(|_| Mutex::default()).collect(),
-            ahead_of_error: (0..self.dop)
-                .map(|_| std::sync::atomic::AtomicBool::new(false))
-                .collect(),
             session_id: tidb_exprctx::Columns::connection_id(&binding.statement_policy.1),
         };
         Ok((
@@ -3412,7 +3404,7 @@ impl SqlPush {
             *reads += 1;
             eprintln!("TiForth SQL Push input projection={id} read={} rows={rows}", *reads);
         });
-        let input = host.input_with_pulls::<TiForthTypes>(
+        let input = host.input_with_pulls::<ArrowTypes>(
             "host reader",
             Arc::new(Mutex::new(RangeRead {
                 exhausted: vec![false; self.sources.len()],
@@ -3421,7 +3413,7 @@ impl SqlPush {
                 passthrough,
                 lanes: None,
                 schema,
-                memory: memory.clone(),
+                memory,
                 statement: statement.clone(),
                 outlet,
             })),
@@ -3462,7 +3454,7 @@ impl SqlPush {
         } else {
             (pipes, projection_stage)
         };
-        let input: broken_pipeline::SharedSourceOp<TiForthTypes> = if selection_id.is_some() {
+        let input: broken_pipeline::SharedSourceOp<ArrowTypes> = if selection_id.is_some() {
             Arc::new(stages::PushInput {
                 input,
                 progress,
@@ -3471,12 +3463,12 @@ impl SqlPush {
         } else {
             input
         };
-        let sink = host.outlet::<TiForthTypes>(tasks, &memory, None);
+        let sink = host.outlet::<ArrowTypes>(tasks, None);
         if let Some(projection) = projection_stage {
             let queue = stages::LimitQueue::new(host.reader_scope().outlet.clone());
             run.spawn(async move {
                 let scope = host.reader_scope().clone();
-                let context = host_run::context::<TiForthTypes>();
+                let context = host_run::context::<ArrowTypes>();
                 // A stage's failure is the run's: the other stage stops, and
                 // the queue lets go of its waiting tasks.
                 let failed = |error| {
@@ -3499,17 +3491,12 @@ impl SqlPush {
                     )],
                     sink,
                 );
-                // The LIMIT stage's own failure waits in the queue for the
-                // pages it queued (`LimitQueue::fail`): a Selection hands on
-                // the rows before a row's error, and the LIMIT stage fails
-                // when BP re-enters it, right after those rows entered the
-                // queue (#refine:#187). The projection stage publishes them,
-                // then fails the run with the error.
                 let produce = async {
-                    match host.run(&limited, 1, &context).await {
-                        Ok(_) => queue.end(true),
-                        Err(error) => queue.fail(error),
+                    let result = host.run(&limited, 1, &context).await;
+                    if result.is_ok() {
+                        queue.end(true);
                     }
+                    result.map(drop).map_err(&failed)
                 };
                 let consume = async {
                     host.run(&projected, tasks, &context)
@@ -3520,10 +3507,10 @@ impl SqlPush {
                 // As the partition window's stages: the projection stage is
                 // polled first, so its tasks are entered before the LIMIT
                 // stage dispatches anything.
-                let (consumed, ()) = futures::join!(consume, produce);
+                let (consumed, produced) = futures::join!(consume, produce);
                 drop((limited, projected));
                 host.join().await;
-                consumed
+                produced.and(consumed)
             });
             self.runner = Some(run);
             return Ok(());
@@ -3535,7 +3522,7 @@ impl SqlPush {
                 sink,
             );
             let result = host
-                .run(&pipeline, tasks, &host_run::context::<TiForthTypes>())
+                .run(&pipeline, tasks, &host_run::context::<ArrowTypes>())
                 .await;
             drop(pipeline);
             host.join().await;
@@ -3624,7 +3611,7 @@ impl SqlPush {
             *reads += 1;
             eprintln!("TiForth SQL Push input projection={id} read={} rows={rows}", *reads);
         });
-        let input = host.input_with_pulls::<TiForthTypes>(
+        let input = host.input_with_pulls::<ArrowTypes>(
             "TiDB TableReader",
             Arc::new(Mutex::new(partition.traced(RangeRead {
                 exhausted: vec![false; self.sources.len()],
@@ -3633,13 +3620,13 @@ impl SqlPush {
                 passthrough: None,
                 lanes: None,
                 schema: binding.window.input.clone(),
-                memory: memory.clone(),
+                memory,
                 statement: statement.clone(),
                 outlet,
             }))),
             Some(pulled),
         );
-        let sink = host.outlet::<TiForthTypes>(partition.tasks(), &memory, None);
+        let sink = host.outlet::<ArrowTypes>(partition.tasks(), None);
         run.spawn(async move {
             let result = partition.run(&host, input, sink).await;
             // Every admitted step returns before the run ends, whatever

@@ -338,16 +338,8 @@ impl Decisions {
         if let Some((reason, cause)) = self.policy_reason(policy.enabled) {
             self.native(plan, reason, cause);
         } else if !policy.allows(route) {
-            match policy.missing(route) {
-                Some((reason, cause)) => self.native(plan, reason, cause),
-                // A gap, under the operator's own reason (every routed
-                // operator above has one).
-                None => {
-                    if let Some(reason) = native_reason(plan) {
-                        self.native(plan, reason, "unrecorded");
-                    }
-                }
-            }
+            let (reason, cause) = policy.missing(route);
+            self.native(plan, reason, cause);
         } else if !edge.admitted().contains(route) {
             let (reason, cause) = if edge.in_shuffle {
                 ("R12", "edge.shuffle")

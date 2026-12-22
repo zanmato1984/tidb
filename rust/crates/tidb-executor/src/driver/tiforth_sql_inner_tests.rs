@@ -282,7 +282,7 @@ fn retained_child_takes_new_correlated_and_parameter_slots_each_time() {
         ),
     ];
     binding.output_schema =
-        Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap());
+        Arc::new(Projection::<ArrowTypes>::bound_output_schema(&outputs).unwrap());
     binding.operator = BoundOperator::Projection {
         outputs,
         selection: None,
@@ -599,7 +599,7 @@ fn single_and_reopened_selection_compact_each_sparse_cte_delta() {
         let handoffs = Arc::new(Mutex::new(Vec::new()));
         let seen = handoffs.clone();
         fragment.hooks.projection = Some(Arc::new(move |page| {
-            seen.lock().unwrap().push(page.len());
+            seen.lock().unwrap().push(page.num_rows());
         }));
         let rounds = if reusable { 3 } else { 1 };
         for round in 0..rounds {
@@ -796,7 +796,7 @@ fn fused_cte_follows_the_native_copy_charge_within_a_round() {
         let (selection, floor) = read.get().unwrap();
         let (minimum, live, charged) = floor.charges();
         seen.lock().unwrap().push((
-            page.len(),
+            page.num_rows(),
             selection.bytes_consumed(),
             minimum,
             live,

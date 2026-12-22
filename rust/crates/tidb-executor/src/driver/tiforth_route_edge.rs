@@ -651,21 +651,21 @@ impl RoutePolicy {
     }
 
     /// The inventory reason and receipt cause for `route` missing from this
-    /// policy, the first restriction that removed it. None for no
-    /// restriction: unreachable, since `policy_reason` handles a disabled
-    /// policy first and an enabled statement policy has every route
-    /// (`for_statement`); should it happen, the receipt shows a gap.
-    pub(super) fn missing(&self, route: Route) -> Option<(&'static str, &'static str)> {
+    /// policy, the first restriction that removed it.
+    pub(super) fn missing(&self, route: Route) -> (&'static str, &'static str) {
         let n = &self.narrowed;
         if n.restricted.contains(route) {
-            Some(("R55", "policy.test_restriction"))
+            ("R55", "policy.test_restriction")
         } else if n.dml_source {
-            Some(("R10", "policy.dml_source"))
+            ("R10", "policy.dml_source")
         } else if n.apply_worker {
-            Some(("R13", "policy.apply_worker"))
+            ("R13", "policy.apply_worker")
         } else {
+            // Unreachable: `policy_reason` handles a disabled policy first,
+            // and an enabled statement policy has every route
+            // (`for_statement`). Should it happen, the receipt shows a gap.
             debug_assert!(false, "{route:?} missing from an unnarrowed policy");
-            None
+            ("R09", "unrecorded")
         }
     }
 
@@ -772,12 +772,12 @@ mod missing_tests {
             (Narrowed { apply_worker: true, ..all }, Route::HashJoin, ("R13", "policy.apply_worker")),
         ];
         for (n, route, expected) in cases {
-            assert_eq!(narrowed(n).missing(route), Some(expected), "{route:?}");
+            assert_eq!(narrowed(n).missing(route), expected, "{route:?}");
         }
     }
 
     /// #refine:#154: with the switch on no statement kind, lock or prepared
-    /// execution removes a route; only the switch decides.
+    /// execution removes a route, so `missing` never answers R09.
     #[test]
     fn an_enabled_statement_policy_has_every_route() {
         let policy = RoutePolicy::for_statement(true);
@@ -789,24 +789,11 @@ mod missing_tests {
 
     #[test]
     fn the_constructors_record_their_restriction() {
-        assert_eq!(
-            RoutePolicy::for_dml_source(true).missing(Route::Count),
-            Some(("R10", "policy.dml_source"))
-        );
+        assert_eq!(RoutePolicy::for_dml_source(true).missing(Route::Count), ("R10", "policy.dml_source"));
         let worker = narrowed(Narrowed::default()).for_apply_worker();
-        assert_eq!(
-            worker.missing(Route::HashJoin),
-            Some(("R13", "policy.apply_worker"))
-        );
-        let restricted =
-            RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
-        assert_eq!(
-            restricted.missing(Route::Projection),
-            Some(("R55", "policy.test_restriction"))
-        );
-        assert_eq!(
-            restricted.missing(Route::Count),
-            Some(("R10", "policy.dml_source"))
-        );
+        assert_eq!(worker.missing(Route::HashJoin), ("R13", "policy.apply_worker"));
+        let restricted = RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
+        assert_eq!(restricted.missing(Route::Projection), ("R55", "policy.test_restriction"));
+        assert_eq!(restricted.missing(Route::Count), ("R10", "policy.dml_source"));
     }
 }

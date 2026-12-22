@@ -104,33 +104,6 @@ mod row;
 pub mod scalar_function;
 #[cfg(feature = "tiforth-binding")]
 pub mod tiforth_binding;
-
-/// Whether the end of `physical_optimize` plans TiForth calls: only a build
-/// with the TiForth binding, on a node with TiForth on (#refine:#177).
-pub fn plans_tiforth_calls() -> bool {
-    #[cfg(feature = "tiforth-binding")]
-    {
-        tiforth_binding::plans_final_calls()
-    }
-    #[cfg(not(feature = "tiforth-binding"))]
-    {
-        false
-    }
-}
-
-/// Plan the TiForth calls of a root Projection's expressions or a root
-/// Selection's conditions once the physical plan is final, before it is
-/// cached (#refine:#177). TiForth evaluates no other expression: a reader's
-/// pushed-down plan and every other operator's expressions stay unplanned.
-/// Does nothing unless [`plans_tiforth_calls`].
-pub fn plan_tiforth_calls(expressions: &mut [expression::Expression]) {
-    #[cfg(feature = "tiforth-binding")]
-    if tiforth_binding::plans_final_calls() {
-        tiforth_binding::plan_unplanned(expressions);
-    }
-    #[cfg(not(feature = "tiforth-binding"))]
-    let _ = expressions;
-}
 #[cfg(feature = "tiforth-binding")]
 pub mod tiforth_scalar;
 pub mod scalar_subquery;

@@ -176,7 +176,7 @@ fn string_with_ctx_constant(
 }
 
 /// Go `Datum.TruncatedStringify` as text.
-pub(crate) fn constant_value_text(value: &Datum) -> Option<String> {
+fn constant_value_text(value: &Datum) -> Option<String> {
     value
         .truncated_stringify()
         .ok()

@@ -237,8 +237,8 @@ tracing = "0.1"
 [dev-dependencies]
 tidb-goruntime = { path = "../tidb-goruntime", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
-# With `tiforth`, the TiForth route checks each call's plan against a fresh one
-# (#refine:#142, #refine:#177); this crate's tests and the workspace's test build only.
+# With `tiforth`, the TiForth route checks each call's build-time plan against a
+# fresh one (#refine:#142); this crate's tests and the workspace's test build only.
 tidb-expr = { path = "../tidb-expr", features = ["tiforth-plan-check"] }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-session = { path = "../tidb-session" }

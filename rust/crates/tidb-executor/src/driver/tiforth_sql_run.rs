@@ -608,32 +608,19 @@ impl RunHost {
         })
     }
 
-    /// The BP sink that delivers pages to the SQL writer. It gathers the
-    /// rows a batch carries into one page with `memory`, the fragment's.
+    /// The BP sink that delivers pages to the SQL writer.
     pub(in crate::driver::physical_builder) fn outlet<T: 'static>(
         &self,
         dop: usize,
-        memory: &HostMemory,
         accepted: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     ) -> Arc<OutletSink<T>> {
         Arc::new(OutletSink {
             outlet: self.scope.outlet.clone(),
             statement: self.scope.statement.clone(),
-            memory: memory.clone(),
             pending: (0..dop).map(|_| Mutex::default()).collect(),
             accepted,
             _types: PhantomData,
         })
-    }
-
-    /// Tests: [`Self::outlet`] charging the run's statement.
-    #[cfg(test)]
-    pub(in crate::driver::physical_builder) fn statement_outlet<T: 'static>(
-        &self,
-        dop: usize,
-    ) -> Arc<OutletSink<T>> {
-        let memory = tidb_tiforth_statement::bind_page(self.statement()).expect("a page budget");
-        self.outlet(dop, &memory, None)
     }
 
     /// The run's outlet releases the outputs of its `tasks` sink tasks in
@@ -911,14 +898,14 @@ impl ReadService {
 
 impl<T> SourceOperator<T> for NativeInput<T>
 where
-    T: PipelineTypes<Batch = Batch>,
+    T: PipelineTypes<Batch = Page>,
     T::Error: HostError,
 {
     fn name(&self) -> &str {
         self.name
     }
 
-    fn source(&self, ctx: &TaskContext<T>, task: TaskId) -> Result<OpOutput<Batch>, T::Error> {
+    fn source(&self, ctx: &TaskContext<T>, task: TaskId) -> Result<OpOutput<Page>, T::Error> {
         let service = &self.service;
         let ordered = service.ordered.load(Ordering::Relaxed);
         if ordered {
@@ -962,7 +949,7 @@ where
                 pulled(0);
             }
             return Ok(match page {
-                Some(page) => OpOutput::SourcePipeHasMore(Batch::all(page)),
+                Some(page) => OpOutput::SourcePipeHasMore(page),
                 None => OpOutput::Finished(None),
             });
         }
@@ -1124,8 +1111,6 @@ impl<T> NativeInput<T> {
 pub(in crate::driver::physical_builder) struct OutletSink<T> {
     outlet: Arc<Outlet>,
     statement: crate::StatementMemory,
-    // Charged for gathering the rows a batch carries into one page.
-    memory: HostMemory,
     pending: Vec<Mutex<Option<SpillFuture<usize>>>>,
     accepted: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     _types: PhantomData<fn() -> T>,
@@ -1133,8 +1118,8 @@ pub(in crate::driver::physical_builder) struct OutletSink<T> {
 
 impl<T> SinkOperator<T> for OutletSink<T>
 where
-    T: PipelineTypes<Batch = Batch>,
-    T::Error: HostError + From<ArrowError>,
+    T: PipelineTypes<Batch = Page>,
+    T::Error: HostError,
 {
     fn name(&self) -> &str {
         "TiDB SQL result outlet"
@@ -1144,14 +1129,13 @@ where
         &self,
         ctx: &TaskContext<T>,
         task: TaskId,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, T::Error> {
+        input: Option<Page>,
+    ) -> Result<OpOutput<Page>, T::Error> {
         let mut slot = lock(&self.pending[task]);
         if let Some(page) = input {
             if slot.is_some() {
                 return Err(T::Error::host("TiDB BP resumed outlet with a second page"));
             }
-            let page = materialize(&page, &self.memory)?;
             let outlet = self.outlet.clone();
             let statement = self.statement.clone();
             *slot = Some(Box::pin(async move {
@@ -1629,6 +1613,7 @@ mod tests {
     use super::*;
     use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field};
+    use broken_pipeline::traits::arrow::ArrowTypes;
     use broken_pipeline::PipelineChannel;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1823,17 +1808,17 @@ mod tests {
     /// request outstanding.
     struct CountSink(AtomicUsize, Arc<ReadProbe>);
 
-    impl SinkOperator<TiForthTypes> for CountSink {
+    impl SinkOperator<ArrowTypes> for CountSink {
         fn name(&self) -> &str {
             "count"
         }
 
         fn sink(
             &self,
-            _: &TaskContext<TiForthTypes>,
+            _: &TaskContext<ArrowTypes>,
             _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             let probe = &self.1;
             if input.is_some() && probe.slow_writer_sink.load(Ordering::SeqCst) {
                 let on_writer = *lock(&probe.writer) == Some(std::thread::current().id());
@@ -1854,7 +1839,7 @@ mod tests {
                 }
             }
             if let Some(page) = input {
-                self.0.fetch_add(page.len(), Ordering::SeqCst);
+                self.0.fetch_add(page.num_rows(), Ordering::SeqCst);
             }
             Ok(OpOutput::PipeSinkNeedsMore)
         }
@@ -1879,7 +1864,7 @@ mod tests {
             served: 0,
             probe: probe.clone(),
         }));
-        let input = host.input::<TiForthTypes>("fake native child", reader);
+        let input = host.input::<ArrowTypes>("fake native child", reader);
         *lock(&probe.service) = Some(Arc::downgrade(&input.service));
         let outlet = run.run.scope.outlet.clone();
         *lock(&probe.outlet) = Some(outlet.clone());
@@ -1903,10 +1888,10 @@ mod tests {
             }));
         }
         let count = Arc::new(CountSink(AtomicUsize::new(0), probe.clone()));
-        let sink: Arc<dyn SinkOperator<TiForthTypes>> = if counted {
+        let sink: Arc<dyn SinkOperator<ArrowTypes>> = if counted {
             count.clone()
         } else {
-            host.statement_outlet::<TiForthTypes>(dop)
+            host.outlet::<ArrowTypes>(dop, None)
         };
         run.spawn(async move {
             let pipeline = Pipeline::new(
@@ -1914,7 +1899,7 @@ mod tests {
                 vec![PipelineChannel::new(input, vec![])],
                 sink,
             );
-            let result = host.run(&pipeline, dop, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, dop, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result
@@ -2271,7 +2256,7 @@ mod tests {
             let outlet = run.run.scope.outlet.clone();
             let host = run.host("tidb-tiforth-inline-wake-test", 2);
             run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
                 for _ in 0..ROUNDS {
                     let woken = Arc::new(AtomicBool::new(false));
                     let parked: Arc<Mutex<Option<Waker>>> = Arc::default();
@@ -2284,7 +2269,7 @@ mod tests {
                         Poll::Pending
                     });
                     let (wake, slot) = (woken.clone(), parked.clone());
-                    let step = DispatchHost::<TiForthTypes>::dispatch(
+                    let step = DispatchHost::<ArrowTypes>::dispatch(
                         &*host.dispatch,
                         TaskHintType::Cpu,
                         move || {
@@ -2332,8 +2317,8 @@ mod tests {
         let peer_ran = Arc::new(AtomicBool::new(false));
         let (failing, ran) = (outlet.clone(), peer_ran.clone());
         run.spawn(async move {
-            DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 2);
-            let status = DispatchHost::<TiForthTypes>::dispatch(
+            DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 2);
+            let status = DispatchHost::<ArrowTypes>::dispatch(
                 &*host.dispatch,
                 TaskHintType::Io,
                 move || {
@@ -2396,9 +2381,9 @@ mod tests {
             let host = run.host("tidb-tiforth-carry-test", 1);
             let (sender, polled) = mpsc::channel();
             run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
                 let (ran, step_thread) = mpsc::channel();
-                let status = DispatchHost::<TiForthTypes>::dispatch(
+                let status = DispatchHost::<ArrowTypes>::dispatch(
                     &*host.dispatch,
                     TaskHintType::Cpu,
                     move || {
@@ -2463,26 +2448,25 @@ mod tests {
         let (seen, waited) = (polled_mid.clone(), waited_out.clone());
         let (produced, producer_done) = mpsc::channel();
         run.spawn(async move {
-            DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
+            DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
             let (mid, woken) = oneshot::channel::<()>();
-            let step =
-                DispatchHost::<TiForthTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, {
-                    let seen = seen.clone();
-                    move || {
-                        // The poll that dispatched this step has returned.
-                        std::thread::sleep(Duration::from_millis(20));
-                        let _ = mid.send(());
-                        let deadline = Instant::now() + Duration::from_secs(5);
-                        while !seen.load(Ordering::SeqCst) {
-                            if Instant::now() > deadline {
-                                waited.store(true, Ordering::SeqCst);
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(1));
+            let step = DispatchHost::<ArrowTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, {
+                let seen = seen.clone();
+                move || {
+                    // The poll that dispatched this step has returned.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let _ = mid.send(());
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !seen.load(Ordering::SeqCst) {
+                        if Instant::now() > deadline {
+                            waited.store(true, Ordering::SeqCst);
+                            break;
                         }
-                        TaskStatus::Finished
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                });
+                    TaskStatus::Finished
+                }
+            });
             let mid_poll = async {
                 let _ = woken.await;
                 seen.store(true, Ordering::SeqCst);
@@ -2615,16 +2599,12 @@ mod tests {
             let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
             let record = seen.clone();
             run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
                 let record = record.clone();
-                DispatchHost::<TiForthTypes>::dispatch(
-                    &*host.dispatch,
-                    TaskHintType::Cpu,
-                    move || {
-                        lock(&record).push(super::super::row_executor_trace::enabled());
-                        TaskStatus::Finished
-                    },
-                )
+                DispatchHost::<ArrowTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, move || {
+                    lock(&record).push(super::super::row_executor_trace::enabled());
+                    TaskStatus::Finished
+                })
                 .await
                 .map_err(|error| ExecError::internal(error.to_string()))?;
                 Ok(())
@@ -2665,9 +2645,9 @@ mod tests {
             let seen: Arc<Mutex<Vec<(bool, std::thread::ThreadId)>>> = Arc::default();
             let record = seen.clone();
             run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
                 let record = record.clone();
-                DispatchHost::<TiForthTypes>::dispatch(
+                DispatchHost::<ArrowTypes>::dispatch(
                     &*host.dispatch,
                     TaskHintType::Cpu,
                     move || {
@@ -2721,8 +2701,8 @@ mod tests {
             let outlet = run.run.scope.outlet.clone();
             let host = run.host("tidb-tiforth-retire-subject-test", 2);
             run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
-                DispatchHost::<TiForthTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, || {
+                DispatchHost::<ArrowTypes>::enter_tasks(&*host.dispatch, 1);
+                DispatchHost::<ArrowTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, || {
                     TaskStatus::Finished
                 })
                 .await
@@ -2756,26 +2736,26 @@ mod tests {
         starved: Arc<AtomicUsize>,
     }
 
-    impl SourceOperator<TiForthTypes> for BackendSource {
+    impl SourceOperator<ArrowTypes> for BackendSource {
         fn name(&self) -> &str {
             "backend source"
         }
 
         fn source(
             &self,
-            _: &TaskContext<TiForthTypes>,
+            _: &TaskContext<ArrowTypes>,
             _: TaskId,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+        ) -> Result<OpOutput<Page>, ArrowError> {
             self.started.store(true, Ordering::SeqCst);
             let served = self.served.fetch_add(1, Ordering::SeqCst);
             if served < self.pages {
-                Ok(OpOutput::SourcePipeHasMore(Batch::all(page(served + 1))))
+                Ok(OpOutput::SourcePipeHasMore(page(served + 1)))
             } else {
                 Ok(OpOutput::Finished(None))
             }
         }
 
-        fn backend(&self) -> Option<broken_pipeline::TaskGroup<TiForthTypes>> {
+        fn backend(&self) -> Option<broken_pipeline::TaskGroup<ArrowTypes>> {
             let started = self.started.clone();
             let starved = self.starved.clone();
             let task = broken_pipeline::Task::new("waits for the foreground", move |_, _| {
@@ -2812,14 +2792,14 @@ mod tests {
                 started: Arc::default(),
                 starved: starved.clone(),
             });
-            let sink = host.statement_outlet::<TiForthTypes>(1);
+            let sink = host.outlet::<ArrowTypes>(1, None);
             run.spawn(async move {
                 let pipeline = Pipeline::new(
                     "backend-test",
                     vec![PipelineChannel::new(source, vec![])],
                     sink,
                 );
-                let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
+                let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
                 drop(pipeline);
                 host.join().await;
                 result
@@ -2961,17 +2941,17 @@ mod tests {
         }
     }
 
-    impl SinkOperator<TiForthTypes> for FaultSink {
+    impl SinkOperator<ArrowTypes> for FaultSink {
         fn name(&self) -> &str {
             "fault"
         }
 
         fn sink(
             &self,
-            _: &TaskContext<TiForthTypes>,
+            _: &TaskContext<ArrowTypes>,
             _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             if input.is_some() && self.pages.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
                 match self.fault {
                     Fault::Step => {
@@ -3048,9 +3028,9 @@ mod tests {
             failed_on: failed_on.clone(),
             after_failure: after_failure.clone(),
         }));
-        let input = host.input::<TiForthTypes>("fake native child", reader);
-        let sink: Arc<dyn SinkOperator<TiForthTypes>> = match fault {
-            Fault::Memory => host.statement_outlet::<TiForthTypes>(1),
+        let input = host.input::<ArrowTypes>("fake native child", reader);
+        let sink: Arc<dyn SinkOperator<ArrowTypes>> = match fault {
+            Fault::Memory => host.outlet::<ArrowTypes>(1, None),
             _ => Arc::new(FaultSink {
                 fault,
                 statement: statement.clone(),
@@ -3064,7 +3044,7 @@ mod tests {
                 vec![PipelineChannel::new(input, vec![])],
                 sink,
             );
-            let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result
@@ -3130,17 +3110,17 @@ mod tests {
         calls: [AtomicUsize; 2],
     }
 
-    impl SinkOperator<TiForthTypes> for ViolatingSink {
+    impl SinkOperator<ArrowTypes> for ViolatingSink {
         fn name(&self) -> &str {
             "protocol violation"
         }
 
         fn sink(
             &self,
-            ctx: &TaskContext<TiForthTypes>,
+            ctx: &TaskContext<ArrowTypes>,
             task: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             self.calls[task].fetch_add(1, Ordering::SeqCst);
             if task == 1 {
                 let resumer = ctx.make_resumer()?;
@@ -3177,7 +3157,7 @@ mod tests {
                 failed_on: Arc::default(),
                 after_failure: Arc::default(),
             }));
-            let input = host.input::<TiForthTypes>("fake native child", reader);
+            let input = host.input::<ArrowTypes>("fake native child", reader);
             let sink = Arc::new(ViolatingSink {
                 parked: AtomicBool::new(false),
                 resumer: Mutex::default(),
@@ -3190,9 +3170,9 @@ mod tests {
                 let pipeline = Pipeline::new(
                     "protocol-violation-test",
                     vec![PipelineChannel::new(input, vec![])],
-                    seen as Arc<dyn SinkOperator<TiForthTypes>>,
+                    seen as Arc<dyn SinkOperator<ArrowTypes>>,
                 );
-                let result = host.run(&pipeline, 2, &context::<TiForthTypes>()).await;
+                let result = host.run(&pipeline, 2, &context::<ArrowTypes>()).await;
                 drop(pipeline);
                 host.join().await;
                 joined_.store(true, Ordering::SeqCst);
@@ -3519,15 +3499,15 @@ mod tests {
     ) -> StatementRound {
         let run = StatementRound::open(statement, 7, options);
         let host = run.host(lane, 1);
-        let input = host.input::<TiForthTypes>("fake native child", reader);
-        let sink = host.statement_outlet::<TiForthTypes>(1);
+        let input = host.input::<ArrowTypes>("fake native child", reader);
+        let sink = host.outlet::<ArrowTypes>(1, None);
         run.spawn(async move {
             let pipeline = Pipeline::new(
                 "nested-run-test",
                 vec![PipelineChannel::new(input, vec![])],
                 sink,
             );
-            let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result
@@ -3650,19 +3630,19 @@ mod tests {
     /// reject a whole page.
     struct Keep(fn(i64) -> bool);
 
-    impl broken_pipeline::PipeOperator<TiForthTypes> for Keep {
+    impl broken_pipeline::PipeOperator<ArrowTypes> for Keep {
         fn name(&self) -> &str {
             "keep"
         }
 
         fn pipe(
             &self,
-            _: &TaskContext<TiForthTypes>,
+            _: &TaskContext<ArrowTypes>,
             _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             let page = input.expect("an input page");
-            Ok(if (self.0)(value(page.page())) {
+            Ok(if (self.0)(value(&page)) {
                 OpOutput::PipeEven(page)
             } else {
                 OpOutput::PipeSinkNeedsMore
@@ -3674,22 +3654,22 @@ mod tests {
     /// route runs.
     fn pull_run(
         reader: CountedRead,
-        pipe: broken_pipeline::SharedPipeOp<TiForthTypes>,
-    ) -> (StatementRound, Arc<NativeInput<TiForthTypes>>) {
+        pipe: broken_pipeline::SharedPipeOp<ArrowTypes>,
+    ) -> (StatementRound, Arc<NativeInput<ArrowTypes>>) {
         let statement = crate::StatementMemory::default();
         let run = StatementRound::open(&statement, 7, on_demand());
         let host = run.host("tidb-tiforth-pull-test", 1);
         let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(reader));
-        let input = host.input::<TiForthTypes>("pull child", reader);
+        let input = host.input::<ArrowTypes>("pull child", reader);
         let source = input.clone();
-        let sink = host.statement_outlet::<TiForthTypes>(1);
+        let sink = host.outlet::<ArrowTypes>(1, None);
         run.spawn(async move {
             let pipeline = Pipeline::new(
                 "pull-test",
                 vec![PipelineChannel::new(source, vec![pipe])],
                 sink,
             );
-            let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result
@@ -3699,7 +3679,7 @@ mod tests {
         (run, input)
     }
 
-    fn prime(run: &mut StatementRound, input: &NativeInput<TiForthTypes>) -> Result<(), ExecError> {
+    fn prime(run: &mut StatementRound, input: &NativeInput<ArrowTypes>) -> Result<(), ExecError> {
         input.limit_reads(1);
         let primed = run.prime(&|| input.reads_held());
         input.unlimit_reads();
@@ -3866,8 +3846,8 @@ mod tests {
         statement: crate::StatementMemory,
         run: StatementRound,
         _host: RunHost,
-        input: Arc<NativeInput<TiForthTypes>>,
-        context: Arc<TaskContext<TiForthTypes>>,
+        input: Arc<NativeInput<ArrowTypes>>,
+        context: Arc<TaskContext<ArrowTypes>>,
         reads: Arc<AtomicUsize>,
     }
 
@@ -3892,20 +3872,20 @@ mod tests {
             reads: reads.clone(),
             hold,
         }));
-        let input = host.input::<TiForthTypes>("charged native child", reader);
+        let input = host.input::<ArrowTypes>("charged native child", reader);
         DirectInput {
             _held: held,
             statement,
             run,
             _host: host,
             input,
-            context: context::<TiForthTypes>(),
+            context: context::<ArrowTypes>(),
             reads,
         }
     }
 
     impl DirectInput {
-        fn source(&self, task: TaskId) -> Result<OpOutput<Batch>, ArrowError> {
+        fn source(&self, task: TaskId) -> Result<OpOutput<Page>, ArrowError> {
             self.input.source(&self.context, task)
         }
 
@@ -4178,20 +4158,20 @@ mod tests {
     /// does; the old pull driver rechecked such a wait every 10 ms.
     struct External {
         delay: Option<Duration>,
-        parked: Mutex<Option<Batch>>,
+        parked: Mutex<Option<Page>>,
     }
 
-    impl broken_pipeline::PipeOperator<TiForthTypes> for External {
+    impl broken_pipeline::PipeOperator<ArrowTypes> for External {
         fn name(&self) -> &str {
             "external"
         }
 
         fn pipe(
             &self,
-            ctx: &TaskContext<TiForthTypes>,
+            ctx: &TaskContext<ArrowTypes>,
             _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             let Some(page) = input else {
                 let page = lock(&self.parked).take().expect("a parked page");
                 return Ok(OpOutput::PipeEven(page));
@@ -4303,19 +4283,19 @@ mod tests {
         release: Mutex<mpsc::Receiver<()>>,
     }
 
-    impl broken_pipeline::PipeOperator<TiForthTypes> for HoldFirst {
+    impl broken_pipeline::PipeOperator<ArrowTypes> for HoldFirst {
         fn name(&self) -> &str {
             "hold first"
         }
 
         fn pipe(
             &self,
-            _: &TaskContext<TiForthTypes>,
+            _: &TaskContext<ArrowTypes>,
             _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             let page = input.expect("an input page");
-            if value(page.page()) == 1 {
+            if value(&page) == 1 {
                 let _ = lock(&self.inside).send(());
                 let _ = lock(&self.release).recv_timeout(TIMEOUT);
             }
@@ -4359,23 +4339,23 @@ mod tests {
             reads: reads.clone(),
             fail: fail_at.map(|at| (at, failing)),
         }));
-        let input = host.input::<TiForthTypes>("charged native child", reader);
+        let input = host.input::<ArrowTypes>("charged native child", reader);
         input.in_order();
         host.release_in_order(tasks);
         let (inside, entered) = mpsc::channel();
         let (release, held) = mpsc::channel();
-        let pipe: broken_pipeline::SharedPipeOp<TiForthTypes> = Arc::new(HoldFirst {
+        let pipe: broken_pipeline::SharedPipeOp<ArrowTypes> = Arc::new(HoldFirst {
             inside: Mutex::new(inside),
             release: Mutex::new(held),
         });
-        let sink = host.statement_outlet::<TiForthTypes>(tasks);
+        let sink = host.outlet::<ArrowTypes>(tasks, None);
         run.spawn(async move {
             let pipeline = Pipeline::new(
                 "ordered-test",
                 vec![PipelineChannel::new(input, vec![pipe])],
                 sink,
             );
-            let result = host.run(&pipeline, tasks, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, tasks, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result
@@ -4507,12 +4487,12 @@ mod tests {
     ) -> StatementRound {
         let run = StatementRound::open(statement, 7, read_ahead());
         let host = run.host("tidb-stale-read", tasks);
-        let input = host.input::<TiForthTypes>("native child", Arc::new(Mutex::new(reader)));
+        let input = host.input::<ArrowTypes>("native child", Arc::new(Mutex::new(reader)));
         *lock(&input.service.after_read) = after_read;
-        let sink = host.statement_outlet::<TiForthTypes>(tasks);
+        let sink = host.outlet::<ArrowTypes>(tasks, None);
         run.spawn(async move {
             let pipeline = Pipeline::new("read", vec![PipelineChannel::new(input, vec![])], sink);
-            let result = host.run(&pipeline, tasks, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, tasks, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result.map(drop).map_err(|e| ExecError::internal(e.to_string()))
@@ -4617,7 +4597,7 @@ mod tests {
             let OpOutput::SourcePipeHasMore(page) = run.source(0).unwrap() else {
                 panic!("expected one completed page");
             };
-            assert_eq!(value(page.page()), expected);
+            assert_eq!(value(&page), expected);
         };
 
         let first = blocked();
@@ -4666,19 +4646,19 @@ mod tests {
         fail_first: bool,
     }
 
-    impl broken_pipeline::PipeOperator<TiForthTypes> for TailPipe {
+    impl broken_pipeline::PipeOperator<ArrowTypes> for TailPipe {
         fn name(&self) -> &str {
             "tail pipe"
         }
 
         fn pipe(
             &self,
-            _: &TaskContext<TiForthTypes>,
+            _: &TaskContext<ArrowTypes>,
             _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+            input: Option<Page>,
+        ) -> Result<OpOutput<Page>, ArrowError> {
             let page = input.expect("an input page");
-            match value(page.page()) {
+            match value(&page) {
                 1 => {
                     let _ = lock(&self.inside).send(());
                     let _ = lock(&self.release).recv_timeout(TIMEOUT);
@@ -4696,16 +4676,9 @@ mod tests {
             true
         }
 
-        fn drain(
-            &self,
-            _: &TaskContext<TiForthTypes>,
-            task: TaskId,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
+        fn drain(&self, _: &TaskContext<ArrowTypes>, task: TaskId) -> Result<OpOutput<Page>, ArrowError> {
             let task = i64::try_from(task).unwrap();
-            Ok(OpOutput::Finished(Some(Batch::all(charged_page(
-                &self.memory,
-                100 + task,
-            )))))
+            Ok(OpOutput::Finished(Some(charged_page(&self.memory, 100 + task))))
         }
     }
 
@@ -4731,12 +4704,12 @@ mod tests {
             reads: reads.clone(),
             pages: 4,
         }));
-        let input = host.input::<TiForthTypes>("charged native child", reader);
+        let input = host.input::<ArrowTypes>("charged native child", reader);
         input.in_order();
         host.release_in_order(TASKS);
         let (inside, entered) = mpsc::channel();
         let (release, held) = mpsc::channel();
-        let pipe: broken_pipeline::SharedPipeOp<TiForthTypes> = Arc::new(TailPipe {
+        let pipe: broken_pipeline::SharedPipeOp<ArrowTypes> = Arc::new(TailPipe {
             memory,
             inside: Mutex::new(inside),
             release: Mutex::new(held),
@@ -4756,10 +4729,10 @@ mod tests {
             vec![pipe]
         };
         assert!(pipes[0].has_drain(), "the drain is forwarded");
-        let sink = host.statement_outlet::<TiForthTypes>(TASKS);
+        let sink = host.outlet::<ArrowTypes>(TASKS, None);
         run.spawn(async move {
             let pipeline = Pipeline::new("tail-test", vec![PipelineChannel::new(input, pipes)], sink);
-            let result = host.run(&pipeline, TASKS, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, TASKS, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result
@@ -4888,11 +4861,11 @@ mod tests {
     }
 
     fn start_reader(round: &StatementRound, host: RunHost, reader: impl NativeRead + 'static) {
-        let input = host.input::<TiForthTypes>("inner reader", Arc::new(Mutex::new(reader)));
-        let sink = host.statement_outlet::<TiForthTypes>(1);
+        let input = host.input::<ArrowTypes>("inner reader", Arc::new(Mutex::new(reader)));
+        let sink = host.outlet::<ArrowTypes>(1, None);
         round.spawn(async move {
             let pipeline = Pipeline::new("inner", vec![PipelineChannel::new(input, vec![])], sink);
-            let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
+            let result = host.run(&pipeline, 1, &context::<ArrowTypes>()).await;
             drop(pipeline);
             host.join().await;
             result.map(drop).map_err(|e| ExecError::internal(e.to_string()))

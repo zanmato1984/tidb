@@ -670,32 +670,5 @@ pub fn physical_optimize<C: OptimizeContext>(
         .base_mut()
         .base
         .set_output_names(logical.output_names().to_vec());
-    // The plan is final: plan its TiForth calls once, before it is cached
-    // (#refine:#177).
-    if tidb_expr::plans_tiforth_calls() {
-        plan_tiforth_calls(&mut physical);
-    }
     Ok((physical, cost))
-}
-
-/// Plan the calls TiForth can evaluate in a final physical plan: a root
-/// Projection's expressions and a root Selection's conditions (the two
-/// TiForth route binders read no other plan). A reader's pushed-down plan
-/// is a field of the reader, not a child, so it is never visited; another
-/// operator's expressions are not planned. A CTE's parts, a DML statement's
-/// source plan and a scalar subquery's plan are optimized, and planned, on
-/// their own.
-fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
-    match plan {
-        PhysicalPlan::Projection(projection) => {
-            tidb_expr::plan_tiforth_calls(&mut projection.exprs);
-        }
-        PhysicalPlan::Selection(selection) => {
-            tidb_expr::plan_tiforth_calls(&mut selection.conditions);
-        }
-        _ => {}
-    }
-    for child in plan.base_mut().children_mut() {
-        plan_tiforth_calls(child);
-    }
 }

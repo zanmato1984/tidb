@@ -100,9 +100,6 @@ pub fn wire_field(ty: &FieldType) -> WireFieldType {
         },
         decimal: narrow(ty.decimal()),
         elems: ty.elems().len(),
-        // Go's vectorized filter counts an ENUM/SET empty name true when ''
-        // is a member (`toBool`).
-        empty_member: ty.with_elems_visible(|elems| elems.iter().any(|elem| elem.is_empty())),
         array: ty.is_array(),
     }
 }
@@ -236,9 +233,7 @@ pub enum PlanRule {
     OperandContract,
     /// The catalog's result type differs from the host's declared result.
     Result,
-    /// An operand of an arithmetic call has overflow text the host cannot
-    /// render ([`renders_operand_text`]). Go renders it; listed in the
-    /// refusal inventory (#refine:#177).
+    /// The arithmetic diagnostic text could not be produced.
     Diagnostic,
     /// The shared binding keeps this documented case native.
     Unsupported,
@@ -418,105 +413,7 @@ impl From<PlanRule> for PlanRefusal {
     }
 }
 
-pub(crate) type PlannedCall = Result<Arc<Planned>, PlanRefusal>;
-
-/// A call planned for TiForth: its binding and, for an arithmetic call, the
-/// operands of its overflow text.
-#[derive(Debug)]
-pub(crate) struct Planned {
-    call: BoundCall,
-    /// The planned call renders it only when it reports an overflow. Its
-    /// `Debug` renders it, so the built-plan check compares the text too.
-    #[allow(dead_code)]
-    operand_text: Option<Arc<OperandText>>,
-}
-
-impl std::ops::Deref for Planned {
-    type Target = BoundCall;
-
-    fn deref(&self) -> &BoundCall {
-        &self.call
-    }
-}
-
-/// Go's overflow text for an arithmetic call (`builtin_arithmetic.go:246`,
-/// `:662`, `:700`, `:716`: `fmt.Sprintf("(%s + %s)", args[0].StringWithCtx,
-/// args[1].StringWithCtx)`), from the operands the call was planned with.
-/// Calls are planned once the physical plan is final ([`plan_unplanned`]
-/// from `physical_optimize`), so these are the operands the executor
-/// evaluates; the text is rendered only when the call reports the overflow
-/// (#refine:#177).
-pub(crate) struct OperandText {
-    sig: &'static str,
-    operands: [Expression; 2],
-}
-
-impl OperandText {
-    fn render(&self) -> Option<String> {
-        let [left, right] = &self.operands;
-        let text = |operand| crate::scalar_function::string_with_ctx(operand, &crate::NoColumns);
-        tiforth_host_binding::arithmetic_diagnostic_text(self.sig, &text(left)?, &text(right)?)
-    }
-}
-
-impl fmt::Debug for OperandText {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_tuple("OperandText")
-            .field(&self.render())
-            .finish()
-    }
-}
-
-/// Whether Go's overflow text names this signature's operands.
-fn has_operand_text(sig: &str) -> bool {
-    tiforth_host_binding::arithmetic_signatures().any(|name| name.eq_ignore_ascii_case(sig))
-}
-
-/// Whether `string_with_ctx` renders `expr` under [`crate::NoColumns`],
-/// without rendering it: `explain.rs`'s `None` cases. Go renders each of
-/// them; the call is refused until the host renders them as Go does
-/// (refusal inventory, #refine:#177).
-fn renders_operand_text(expr: &Expression) -> bool {
-    match expr {
-        Expression::Column(column) => match (column.is_hidden, column.virtual_expr.as_deref()) {
-            (true, Some(virtual_expr)) => renders_operand_text(virtual_expr),
-            _ => true,
-        },
-        Expression::CorrelatedColumn(_) => true,
-        Expression::ScalarFunction(function) => {
-            // `cast(arg, RetType.String())` needs the cast's result type.
-            !(function.args.len() == 1
-                && function.func_name.lowercase() == "cast"
-                && function.ret_type.is_none())
-                && function.args.iter().all(renders_operand_text)
-        }
-        Expression::Constant(constant) => constant_renders(constant),
-        Expression::ScalarSubQuery(subquery) => constant_renders(&subquery.embedded_constant()),
-    }
-}
-
-fn constant_renders(constant: &Constant) -> bool {
-    if constant.param_marker.is_some() {
-        // `?` under `NoColumns`.
-        return true;
-    }
-    if let Some(deferred) = &constant.deferred_expr {
-        return renders_operand_text(deferred);
-    }
-    // Only a value carrying bytes can fail `Datum::truncated_stringify` or
-    // its UTF-8 check: bytes that are not UTF-8 in their first 64, a
-    // character cut at the 64th byte, or `Raw` that does not decode.
-    match &constant.value {
-        Datum::String(_)
-        | Datum::Bytes(_)
-        | Datum::Json(_)
-        | Datum::Enum(..)
-        | Datum::Set(..)
-        | Datum::Raw(_) => crate::explain::constant_value_text(&constant.value).is_some(),
-        _ => true,
-    }
-}
+pub(crate) type PlannedCall = Result<Arc<BoundCall>, PlanRefusal>;
 
 fn contains_parameter(expr: &Expression) -> bool {
     match expr {
@@ -537,23 +434,19 @@ thread_local! {
     static BUILD_UNPLANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether a final physical plan's calls are planned (#refine:#177). Calls
-/// are planned once, when `physical_optimize` has finished rewriting them
-/// and before the plan is cached ([`crate::plan_tiforth_calls`]); building
-/// an expression plans nothing, since later rewrites replace operands, types
-/// and nullability in place. Only a node with TiForth on plans; with the
-/// switch off, optimizing runs no TiForth code. The switch is per statement,
-/// so a plan can be optimized by one switch and executed by the other (a
-/// cached prepared plan, a session that overrides the node). Every reader of
-/// a plan therefore first plans what is still unplanned ([`plan_unplanned`]);
-/// a plan made at the end of optimizing is kept.
-pub(crate) fn plans_final_calls() -> bool {
+/// Whether a call is planned as it is built. Only a node with TiForth on
+/// plans then; with the switch off, building an expression runs no TiForth
+/// code. The switch is per statement, so an expression can be built by one
+/// switch and used by the other (a cached prepared plan, a session that
+/// overrides the node). Every reader of a plan therefore first plans what is
+/// still unplanned ([`plan_unplanned`]); a plan made at build time is kept.
+pub(crate) fn plans_at_build() -> bool {
     tidb_config::config_tree::config::global_tiforth_enabled() && !BUILD_UNPLANNED.get()
 }
 
-/// Run `build` as a node with TiForth off would: the plans it optimizes on
-/// this thread stay unplanned. For tests of a plan optimized by one switch
-/// and executed by the other.
+/// Run `build` as a node with TiForth off would: the calls it builds on this
+/// thread stay unplanned. For tests of an expression built by one switch and
+/// used by the other.
 #[doc(hidden)]
 pub fn build_unplanned<R>(build: impl FnOnce() -> R) -> R {
     struct Restore(bool);
@@ -566,14 +459,12 @@ pub fn build_unplanned<R>(build: impl FnOnce() -> R) -> R {
     build()
 }
 
-/// Plan each still unplanned call in `expressions`, operands first. A call
-/// over an operand planned here is planned again: its plan read that
-/// operand's layout and result while it was unplanned. A failed plan is
-/// stored too, so the route refuses it. The end of `physical_optimize`
-/// calls this for root Projection and Selection expressions
-/// ([`crate::plan_tiforth_calls`]); the TiForth route calls it before it
-/// reads a plan, and before binding can move a literal's bytes out of an
-/// operand, for a plan that was not optimized with TiForth on.
+/// Plan each call in `expressions` built unplanned, operands first, as
+/// building does. A call over an operand planned here is planned again: its
+/// plan read that operand's layout and result while it was unplanned. A
+/// failed plan is stored as building stores one, so the route refuses it
+/// the same way. Only the TiForth route calls this: before it reads a plan,
+/// and before binding can move a literal's bytes out of an operand.
 pub fn plan_unplanned(expressions: &mut [Expression]) {
     for expr in expressions {
         plan_unplanned_call(expr);
@@ -596,13 +487,12 @@ fn plan_unplanned_call(expr: &mut Expression) -> bool {
     true
 }
 
-/// Test builds only: each call planned when its plan was optimized must plan
-/// the same now, a refusal and the overflow text included. A call changed
-/// after planning (its result type, an operand) would otherwise bind a stale
-/// plan on the TiForth route.
+/// Test builds only: each call planned while it was built must plan the
+/// same now, a refusal included. A call changed after building (its result
+/// type, an operand) would otherwise bind a stale plan on the TiForth route.
 ///
 /// One known case is listed instead of failing (#refine:#172): a prepared
-/// statement's `?` has no type while the statement is optimized, so its call is
+/// statement's `?` has no type while the statement is built, so its call is
 /// refused for the operand ([`PlanRule::Operand`]). The execution's value
 /// types the marker, but the built refusal stays: a call that plans now is
 /// kept native, and one refused now is recorded under the wrong reason.
@@ -654,14 +544,14 @@ fn call_text(expr: &Expression) -> String {
 }
 
 /// Test builds with the built-plan check only (#refine:#172): the calls an
-/// executor's copy carried with a planned [`PlanRule::Operand`] refusal
+/// executor's copy carried with a build-time [`PlanRule::Operand`] refusal
 /// over a parameter operand, by their text once the markers are detached.
 #[cfg(any(test, feature = "tiforth-plan-check"))]
 static PARAMETER_REFUSALS: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Test builds with the built-plan check only (#refine:#172): remembers each
-/// call in `expression` refused when planned for an operand while an operand
+/// call in `expression` refused at build for an operand while an operand
 /// holds a parameter marker. Called right before the markers are detached.
 #[cfg(any(test, feature = "tiforth-plan-check"))]
 pub(crate) fn note_parameter_refusals(expression: &Expression) {
@@ -864,9 +754,13 @@ fn plan_call_with(
             },
             SessionCapabilities::default(),
             division_statement.as_ref().unwrap_or(&PLANNING),
-            // Go's overflow text is rendered only when the call reports the
-            // overflow ([`OperandText`]), never while planning.
-            |_| Ok(None),
+            // Go's overflow text names each operand's `StringWithCtx`. The
+            // planner renders every operand, so a failure refuses the call.
+            |index| {
+                crate::scalar_function::string_with_ctx(&args[index], &crate::NoColumns)
+                    .map(Some)
+                    .ok_or(Diagnostic)
+            },
         )
         .map_err(|error| match error {
             TreeError::Declined(decline) => declined(code, decline),
@@ -876,30 +770,7 @@ fn plan_call_with(
         })?
         .call;
     drop(binding);
-    let (call, operand_text) = match &args[..] {
-        [left, right] if has_operand_text(code.as_str_name()) => {
-            // Go's overflow text names each operand's `StringWithCtx`; an
-            // operand the host cannot render refuses the call.
-            if !(renders_operand_text(left) && renders_operand_text(right)) {
-                return Err(Diagnostic.into());
-            }
-            let text = Arc::new(OperandText {
-                sig: code.as_str_name(),
-                operands: [left.clone(), right.clone()],
-            });
-            let render = Arc::clone(&text);
-            let call = bound
-                .with_arithmetic_diagnostic_renderer(Arc::new(move || {
-                    let text = render.render();
-                    debug_assert!(text.is_some(), "planning checked the operand text");
-                    text.unwrap_or_default()
-                }))
-                .map_err(|_| declined(code, Decline::Unsupported("arithmetic diagnostic text")))?;
-            (call, Some(text))
-        }
-        _ => (bound, None),
-    };
-    Ok(Arc::new(Planned { call, operand_text }))
+    Ok(Arc::new(bound))
 }
 
 /// What an operand is in the plan, as far as the shared binding reads it.
@@ -1234,7 +1105,7 @@ enum PhysicalNode {
     Column(usize),
     Correlated(usize),
     Literal(*const Constant),
-    Call(*const Planned, Vec<usize>),
+    Call(*const BoundCall, Vec<usize>),
     Native(*const crate::scalar_function::ScalarFunction, Vec<usize>),
 }
 
@@ -1400,7 +1271,7 @@ impl Attachments<'_> {
                         } else {
                             planned.clone()
                         };
-                        BoundExpression::from_bound_call(call.call.clone(), args)
+                        BoundExpression::from_bound_call(call.as_ref().clone(), args)
                             .map_err(|_| Refusal::CallNotPlanned(HERE, PlanRule::OperandContract))
                     })?
                 } else {
@@ -1437,8 +1308,7 @@ impl Attachments<'_> {
         input: LogicalSchema<'_>,
         moved_bytes: &mut bool,
     ) -> Result<Vec<BoundExpression>, Refusal> {
-        // Before any literal's bytes move: the check renders each planned
-        // call's overflow text.
+        // Before any literal's bytes move: planning renders every operand.
         #[cfg(any(test, feature = "tiforth-plan-check"))]
         {
             #[cfg(test)]
@@ -1969,18 +1839,17 @@ mod tests {
             .as_ref()
             .expect("missing planned binding")
         {
-            Ok(bound) => &bound.call,
+            Ok(bound) => bound.as_ref(),
             Err(PlanRefusal::Catalog(error)) => panic!("catalog refused: {error}"),
             Err(PlanRefusal::Host(rule)) => panic!("host declined: {rule:?}"),
         }
     }
 
-    /// Building a call plans nothing, whatever the switch (#refine:#177):
-    /// later rewrites replace operands, types and nullability in place, so
-    /// calls are planned once the physical plan is final. Planning then, or
-    /// on the TiForth route before it reads a plan, plans operands first.
+    /// A node with TiForth off builds no plan. The TiForth route plans such a
+    /// call before it reads one, operands first, into the plan that building
+    /// with the switch on makes.
     #[test]
-    fn building_a_call_plans_nothing() {
+    fn a_call_built_unplanned_gets_the_plan_building_makes() {
         use FieldTypeCode::LongLong;
         let int = |value: i64| {
             Expression::Constant(Constant::new(Datum::Int(value), FieldType::new(LongLong)))
@@ -2012,105 +1881,13 @@ mod tests {
         };
         let mut unplanned = build_unplanned(build);
         assert_eq!(plans(&unplanned), ["None", "None"]);
+        // Outside the scope, this thread builds as the node switch says; a
+        // test process with TiForth off plans the reference here.
         let mut built = build();
-        assert_eq!(plans(&built), ["None", "None"]);
         plan_unplanned(std::slice::from_mut(&mut built));
         plan_unplanned(std::slice::from_mut(&mut unplanned));
         assert!(!planned_call(&unplanned).result_type().nullable);
         assert_eq!(plans(&unplanned), plans(&built));
-    }
-
-    /// An arithmetic call's plan keeps the operands of its overflow text,
-    /// not the text: TiForth renders it only when the call reports the
-    /// overflow (#refine:#177). Its `Debug` renders it, so the built-plan
-    /// check compares the text the plan would report.
-    #[test]
-    fn an_arithmetic_plan_keeps_its_overflow_operands_not_their_text() {
-        use FieldTypeCode::LongLong;
-        let seven = Expression::Constant(Constant::new(Datum::Int(7), FieldType::new(LongLong)));
-        let mut plus = new_function(
-            &Context,
-            "plus",
-            FieldType::new(FieldTypeCode::Unspecified),
-            vec![special_form_column(2, 1, LongLong, true), seven],
-        )
-        .unwrap();
-        plan_unplanned(std::slice::from_mut(&mut plus));
-        let Expression::ScalarFunction(function) = &plus else {
-            panic!("expected PLUS")
-        };
-        let Some(Ok(planned)) = &function.tiforth_call else {
-            panic!("PLUS was not planned: {:?}", function.tiforth_call)
-        };
-        let text = planned
-            .operand_text
-            .as_ref()
-            .expect("PLUS has overflow text");
-        assert_eq!(text.render().as_deref(), Some("(Column#2 + 7)"));
-        assert!(format!("{planned:?}").contains(r#"OperandText(Some("(Column#2 + 7)"))"#));
-    }
-
-    /// The operand texts Rust TiDB cannot render as `String` while Go
-    /// renders their bytes (refusal inventory, #refine:#177): the check
-    /// finds them without rendering any other operand, and their call is
-    /// refused for [`PlanRule::Diagnostic`].
-    #[test]
-    fn an_operand_text_that_does_not_render_refuses_its_call() {
-        use FieldTypeCode::{LongLong, VarString};
-        let constant =
-            |value, code| Expression::Constant(Constant::new(value, FieldType::new(code)));
-        // 22 three-byte characters: the 64-byte cut splits the 22nd.
-        let cut = "一二三四五六七八九十一二三四五六七八九十一二".to_owned();
-        assert_eq!(cut.len(), 66);
-        for (value, renders) in [
-            (Datum::Bytes(vec![0xff]), false),
-            (Datum::new_string_datum(cut.as_str()), false),
-            (Datum::new_string_datum(&cut[..63]), true),
-            (Datum::new_string_datum("abc"), true),
-            (Datum::Int(1), true),
-        ] {
-            let operand = constant(value.clone(), VarString);
-            assert_eq!(renders_operand_text(&operand), renders, "{value:?}");
-            assert_eq!(
-                crate::scalar_function::string_with_ctx(&operand, &crate::NoColumns).is_some(),
-                renders,
-                "{value:?}"
-            );
-            let concat = new_function(
-                &Context,
-                "concat",
-                FieldType::new(FieldTypeCode::Unspecified),
-                vec![special_form_column(3, 2, VarString, true), operand],
-            )
-            .unwrap();
-            let length = new_function(
-                &Context,
-                "length",
-                FieldType::new(FieldTypeCode::Unspecified),
-                vec![concat],
-            )
-            .unwrap();
-            let mut plus = new_function(
-                &Context,
-                "plus",
-                FieldType::new(FieldTypeCode::Unspecified),
-                vec![special_form_column(2, 1, LongLong, true), length],
-            )
-            .unwrap();
-            plan_unplanned(std::slice::from_mut(&mut plus));
-            let Expression::ScalarFunction(function) = &plus else {
-                panic!("expected PLUS")
-            };
-            assert_eq!(
-                matches!(
-                    function.tiforth_call,
-                    Some(Err(PlanRefusal::Host(PlanRule::Diagnostic)))
-                ),
-                !renders,
-                "{value:?}: {:?}",
-                function.tiforth_call
-            );
-        }
     }
 
     /// The reader layout of `special_form_column` IDs 1..=4 at slots 0..=3:
@@ -2430,7 +2207,7 @@ mod tests {
     }
 
     /// #refine:#172: a prepared statement's parameter has no type while the
-    /// statement is optimized, so its call is refused for the operand. Once the
+    /// statement is built, so its call is refused for the operand. Once the
     /// executor detaches the marker the call plans, and the built-plan check
     /// lists the call instead of failing.
     #[test]

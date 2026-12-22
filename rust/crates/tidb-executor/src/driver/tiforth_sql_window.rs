@@ -3,6 +3,7 @@
 //! native reader and both BP terminals.
 
 use super::*;
+use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, TaskContext, ThreadId};
 use std::cmp::Ordering;
 use tiforth_functions::window::{
@@ -431,7 +432,7 @@ impl WindowBinding {
         statement: &crate::StatementMemory,
         probe: Option<&Arc<crate::tiforth_window_tcp_probe::Probe>>,
         tasks: NonZeroUsize,
-    ) -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
+    ) -> Result<SharedPipeOp<ArrowTypes>, ExecError> {
         let pip = self.pipe(memory, statement, tasks)?;
         let pip = crate::tiforth_window_probe::wrap(pip, statement);
         Ok(crate::tiforth_window_tcp_probe::wrap(pip, probe))
@@ -449,8 +450,8 @@ impl WindowBinding {
         memory: &HostMemory,
         statement: &crate::StatementMemory,
         dop: NonZeroUsize,
-    ) -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
-        let pip: SharedPipeOp<TiForthTypes> = match &self.function {
+    ) -> Result<SharedPipeOp<ArrowTypes>, ExecError> {
+        let pip: SharedPipeOp<ArrowTypes> = match &self.function {
             // Output pages of at most the rows of the pages the window reads,
             // so each input page is one output page, as the route's reader
             // and the Sort page them.
@@ -466,7 +467,7 @@ impl WindowBinding {
                 .map_err(|e| diagnostic(statement, e))?,
             ),
             Function::JsonArrayAgg(binding) => {
-                let pipe: SharedPipeOp<TiForthTypes> = Arc::new(
+                let pipe: SharedPipeOp<ArrowTypes> = Arc::new(
                     FramedAggregatePipe::bind(
                         self.input.clone(),
                         binding.clone(),
@@ -1034,7 +1035,7 @@ fn native_edge(
 /// overflow: TiForth reports which edge's bound overflowed, and this
 /// attaches that edge's operand text for [`diagnostic_error`].
 struct OffsetTextsPipe {
-    pipe: SharedPipeOp<TiForthTypes>,
+    pipe: SharedPipeOp<ArrowTypes>,
     texts: Arc<OffsetTexts>,
 }
 
@@ -1073,17 +1074,17 @@ impl OffsetTextsPipe {
     }
 }
 
-impl PipeOperator<TiForthTypes> for OffsetTextsPipe {
+impl PipeOperator<ArrowTypes> for OffsetTextsPipe {
     fn name(&self) -> &str {
         self.pipe.name()
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<TiForthTypes>,
+        ctx: &TaskContext<ArrowTypes>,
         task: ThreadId,
         input: Option<Batch>,
-    ) -> BpResult<OpOutput<Batch>, TiForthTypes> {
+    ) -> BpResult<OpOutput<Batch>, ArrowTypes> {
         self.pipe
             .pipe(ctx, task, input)
             .map_err(|error| self.text(error))
@@ -1095,9 +1096,9 @@ impl PipeOperator<TiForthTypes> for OffsetTextsPipe {
 
     fn drain(
         &self,
-        ctx: &TaskContext<TiForthTypes>,
+        ctx: &TaskContext<ArrowTypes>,
         task: ThreadId,
-    ) -> BpResult<OpOutput<Batch>, TiForthTypes> {
+    ) -> BpResult<OpOutput<Batch>, ArrowTypes> {
         self.pipe.drain(ctx, task).map_err(|error| self.text(error))
     }
 }
@@ -1300,9 +1301,6 @@ pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowE
     if let Err(stop) = statement.check() {
         return ExecError::Mysql(stop.to_mysql_error());
     }
-    if let Some(text) = go_kernel_text(&error) {
-        return ExecError::internal(text);
-    }
     if let ArrowError::ExternalError(error) = error {
         let error = match error.downcast::<NativeWindowError>() {
             Ok(error) => return error.0,
@@ -1337,3 +1335,4 @@ pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowE
 pub(in crate::driver::physical_builder) fn is_json_field(field: &Field) -> bool {
     *field == JsonEncoding::TiDbBinaryV1.arrow_field(field.name(), field.is_nullable())
 }
+
