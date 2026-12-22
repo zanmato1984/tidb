@@ -573,6 +573,9 @@ pub(in crate::driver::physical_builder) struct IndexJoinFragment {
     /// The statement's runtime stats, where each task reports the worker
     /// fragment's conversions (`boundary`) on its root.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    /// The root's close records, one per task, when a route receipt is
+    /// recorded.
+    closes: Option<super::super::tiforth_routes::Closes>,
 }
 
 impl IndexJoinFragment {
@@ -582,6 +585,7 @@ impl IndexJoinFragment {
         runtime_stats: Option<
             &Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
         >,
+        closes: Option<super::super::tiforth_routes::Closes>,
         events: super::super::index_join_events::Events,
     ) -> Result<Self, ExecError> {
         let (mut binding, meta) = shape
@@ -620,6 +624,7 @@ impl IndexJoinFragment {
             events,
             selection_stats,
             runtime_stats: runtime_stats.cloned(),
+            closes,
         })
     }
 
@@ -646,7 +651,12 @@ impl IndexJoinFragment {
         let boundary = lock_fragment(&self.fragment).boundary.clone();
         Ok(super::super::tiforth_route_stats::RouteStats::default()
             .segment(self.selection_stats.clone())
-            .boundary_to(self.runtime_stats.clone(), self.root, &boundary)
+            .boundary_to(
+                self.runtime_stats.clone(),
+                self.closes.clone(),
+                self.root,
+                &boundary,
+            )
             .wrap(task))
     }
 }

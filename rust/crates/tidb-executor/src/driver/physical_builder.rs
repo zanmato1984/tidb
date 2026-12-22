@@ -2208,7 +2208,7 @@ fn build_window(
                         &boundary,
                     );
                     return Ok(tiforth_route_stats::RouteStats::default()
-                        .boundary(state, plan.id(), &boundary)
+                        .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
                         .wrap(route));
                 }
             }
@@ -2322,7 +2322,7 @@ fn partition_window_route(
     Ok(Some(
         tiforth_route_stats::RouteStats::default()
             .mirror(state.covered_stats(sort_plan.id()))
-            .boundary(state, window_plan.id(), &boundary)
+            .boundary(state, &ctx.statement_memory(), window_plan.id(), &boundary)
             .wrap(route),
     ))
 }
@@ -3021,6 +3021,8 @@ impl DataReaderBuilder {
                         shape,
                         &self.ctx,
                         self.runtime_stats.as_ref(),
+                        self.route_subject
+                            .closes(&self.ctx.statement_memory(), shape.root_id()),
                         self.events.clone(),
                     )
                 })
@@ -7213,7 +7215,7 @@ fn build_selection(
                             &boundary,
                         );
                         let executor = tiforth_route_stats::RouteStats::default()
-                            .boundary(state, plan.id(), &boundary)
+                            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
                             .wrap(executor);
                         state.decisions.delegated(plan, &[]);
                         return Ok(BuiltSelection::Child(state.meter(
@@ -7239,7 +7241,7 @@ fn build_selection(
                         &boundary,
                     );
                     let executor = tiforth_route_stats::RouteStats::default()
-                        .boundary(state, plan.id(), &boundary)
+                        .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
                         .wrap(executor);
                     state.decisions.delegated(plan, &[]);
                     return Ok(BuiltSelection::Child(state.meter(
@@ -7637,7 +7639,7 @@ fn build_with_state(
                         };
                         let executor = tiforth_route_stats::RouteStats::default()
                             .projection_concurrency(state, plan.id(), workers)
-                            .boundary(state, plan.id(), &boundary)
+                            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
                             .wrap(executor);
                         state.decisions.delegated(plan, &[]);
                         return Ok(state.meter(plan, executor, ctx.statement_memory()));
@@ -7897,7 +7899,7 @@ fn build_with_state(
                             .then_some("*join.HashJoinV2Exec.Next")
                             .or_else(|| go_executor_next_region(plan));
                         let executor = tiforth_route_stats::RouteStats::default()
-                            .boundary(state, plan.id(), &boundary)
+                            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
                             .wrap(executor);
                         state.decisions.delegated(plan, &[]);
                         return Ok(state.meter_as(plan, executor, ctx.statement_memory(), region));

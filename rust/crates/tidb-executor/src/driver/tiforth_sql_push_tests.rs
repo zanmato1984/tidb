@@ -407,7 +407,15 @@ fn push_decimal_product_matches_native_chunk() {
 /// The pull route over the same reader and binding: a `SqlFragment`.
 fn fragment_with_native_reader(ctx: &crate::StmtContext) -> Box<dyn Executor> {
     let (binding, reader, _, meta) = native_projection(ctx, false);
-    binding.executor(reader, meta, ctx.statement_memory(), 1, 3, 1)
+    binding.executor(
+        reader,
+        meta,
+        ctx.statement_memory(),
+        1,
+        3,
+        1,
+        &Arc::default(),
+    )
 }
 
 struct BlockedReader {

@@ -1045,6 +1045,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
         &shape,
         &ctx,
         None,
+        None,
         Default::default(),
     )
     .unwrap();
