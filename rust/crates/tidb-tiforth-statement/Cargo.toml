@@ -9,6 +9,10 @@ path = "allocator.rs"
 
 [features]
 jemalloc = ["dep:tikv-jemalloc-sys"]
+# Host-parity hooks other crates' tests call (an armed next-grant limit, the
+# refusal and grant logs). A build without it charges as the native executor
+# alone (#216).
+test-util = []
 
 [dependencies]
 tidb-memory = { path = "../tidb-memory" }
