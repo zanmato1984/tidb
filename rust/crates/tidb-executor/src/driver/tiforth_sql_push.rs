@@ -3069,9 +3069,9 @@ impl SqlPush {
         #[cfg(test)]
         let _projection_scope =
             tiforth_functions::scalar::host_parity_binding::planning("projection");
-        let projection = Projection::build_bound(outputs, input, memory.clone(), 0)
+        let projection = binding
+            .compile_projection(outputs, input, memory.clone())
             .map_err(|e| diagnostic(&self.statement, e))?
-            .with_output_effect_order(binding.output_effect_order)
             .with_config(config)
             .map_err(|e| diagnostic(&self.statement, e))?;
         let projection = SqlProjectionPipe {

@@ -443,6 +443,7 @@ fn bind_projection_traced(
         return Ok(None);
     };
     let vectorizable = output_effect_order == OutputEffectOrder::OutputMajor;
+    let output_nullable: Vec<_> = outputs.iter().map(|(_, field)| nullable(field)).collect();
     let Ok(outputs) = outputs
         .into_iter()
         .zip(expressions.iter().zip(bound))
@@ -462,6 +463,15 @@ fn bind_projection_traced(
     };
     let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
+    let output_schema = ArrowSchema::new_with_metadata(
+        output_schema
+            .fields()
+            .iter()
+            .zip(output_nullable)
+            .map(|(field, nullable)| field.as_ref().clone().with_nullable(nullable))
+            .collect::<Vec<_>>(),
+        output_schema.metadata().clone(),
+    );
     Ok(Some(Binding {
         requirements,
         operator: BoundOperator::Projection { outputs, selection },
@@ -1238,8 +1248,20 @@ impl Binding {
         input: LogicalSchema<'_>,
         memory: HostMemory,
     ) -> Result<Projection<TiForthTypes>, ProgramError> {
-        Ok(Projection::build_bound(outputs, input, memory, 0)?
-            .with_output_effect_order(self.output_effect_order))
+        let output_nullable: Vec<_> = self
+            .output_schema
+            .fields()
+            .iter()
+            .map(|field| field.is_nullable())
+            .collect();
+        let projection = Projection::build_bound_with_output_nullability(
+            outputs,
+            input,
+            memory,
+            0,
+            &output_nullable,
+        )?;
+        Ok(projection.with_output_effect_order(self.output_effect_order))
     }
 
     fn projection_config(
