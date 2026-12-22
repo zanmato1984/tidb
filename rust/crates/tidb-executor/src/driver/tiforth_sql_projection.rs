@@ -1254,7 +1254,7 @@ impl Binding {
             .iter()
             .map(|field| field.is_nullable())
             .collect();
-        let projection = Projection::build_bound_with_output_nullability(
+        let projection = Projection::build_bound(
             outputs,
             input,
             memory,
