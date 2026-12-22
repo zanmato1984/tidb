@@ -825,3 +825,391 @@ fn fused_cte_follows_the_native_copy_charge_within_a_round() {
     delta.lock().unwrap().deref_and_close().unwrap();
     assert_eq!(statement.bytes_consumed(), 0);
 }
+
+/// Each TiForth route takes its chunks of its native child's rows from the
+/// session's chunk allocator as the native operators it replaces take them
+/// (`ChildChunks`): as many, of the same capacities, in the same order. The
+/// allocator records each chunk taken from it; the routes and the native
+/// executors read the same child, every request taken outside it.
+mod child_chunk_draws {
+    use super::*;
+    use tidb_chunk::alloc::{AllocatedChunk, Allocator, ChunkAllocator};
+    use tidb_expr::expression::Expression;
+
+    /// The session's allocator, recording the capacity of each chunk taken
+    /// from it (Go `AllocPool.Alloc`).
+    #[derive(Default)]
+    struct DrawnPool {
+        pool: ChunkAllocator,
+        draws: Mutex<Vec<usize>>,
+    }
+
+    impl Allocator for DrawnPool {
+        fn alloc(
+            &self,
+            fields: &[FieldType],
+            capacity: usize,
+            max_chunk_size: usize,
+        ) -> AllocatedChunk {
+            self.draws.lock().unwrap().push(capacity);
+            self.pool.alloc(fields, capacity, max_chunk_size)
+        }
+
+        fn check_reuse_alloc_size(&self) -> bool {
+            self.pool.check_reuse_alloc_size()
+        }
+
+        fn reset(&self) {
+            self.pool.reset()
+        }
+    }
+
+    impl DrawnPool {
+        fn draws(&self) -> Vec<usize> {
+            self.draws.lock().unwrap().clone()
+        }
+    }
+
+    /// `meta`, taking its chunks from `pool`.
+    fn pooled_meta(pool: &Arc<DrawnPool>, meta: &ExecutorMeta) -> ExecutorMeta {
+        let pool: Arc<dyn Allocator> = pool.clone();
+        meta.clone().with_alloc_pool(Some(pool))
+    }
+
+    /// Opens `executor`, reads it to its end into a request taken outside
+    /// the pool, and closes it: the rows it returned.
+    fn run(executor: &mut dyn Executor) -> usize {
+        executor.open().unwrap();
+        let mut req = Chunk::new(executor.ret_field_types(), 32, 32);
+        let mut rows = 0;
+        loop {
+            executor.next(&mut req).unwrap();
+            if req.num_rows() == 0 {
+                break;
+            }
+            rows += req.num_rows();
+        }
+        executor.close().unwrap();
+        rows
+    }
+
+    /// The native ProjectionExec of `workers` workers over `child`, its
+    /// output `meta`'s columns.
+    fn projection(
+        meta: &ExecutorMeta,
+        child: Box<dyn Executor>,
+        statement: &crate::StatementMemory,
+        workers: usize,
+    ) -> Box<dyn Executor> {
+        let columns = meta
+            .schema()
+            .columns
+            .iter()
+            .cloned()
+            .map(Expression::Column)
+            .collect();
+        Box::new(
+            crate::projection::ProjectionExec::new_projection_exec(
+                meta.clone(),
+                columns,
+                child,
+                crate::StmtContext::for_query_with_memory(statement.clone()),
+                true,
+            )
+            .with_workers(workers),
+        )
+    }
+
+    /// The native SelectionExec over `child`, passing every row.
+    fn selection(
+        meta: &ExecutorMeta,
+        child: Box<dyn Executor>,
+        statement: &crate::StatementMemory,
+    ) -> Box<dyn Executor> {
+        Box::new(crate::selection::SelectionExec::new(
+            meta.clone(),
+            Vec::new(),
+            child,
+            crate::StmtContext::for_query_with_memory(statement.clone()),
+            statement.clone(),
+        ))
+    }
+
+    /// Reads `source` to its end as the push, window and join routes read
+    /// it: Open, every page, Close. The rows it read.
+    fn read_source(source: &mut Source) -> usize {
+        let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
+        let schema = {
+            let fields = input_fields(source.reader.as_ref()).unwrap();
+            page_schema(LogicalSchema::new(&fields).unwrap())
+        };
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let outlet = Outlet::new(3, Proof::Off, Arc::default());
+        source.open(&statement, 2).unwrap();
+        let mut rows = 0;
+        while let Some(page) = source.read(&schema, &memory, &statement, &outlet).unwrap() {
+            rows += page.num_rows();
+        }
+        source.input.take();
+        source.reader.close().unwrap();
+        rows
+    }
+
+    // D2: the bare Projection route at one task takes one chunk from the
+    // pool at Open, which every read reuses, as the native serial
+    // ProjectionExec; at three tasks none, as its parallel path (Go
+    // `prepare`'s `NewFirstChunk`).
+    #[test]
+    fn a_bare_projection_route_takes_its_child_chunk_as_the_native_projection() {
+        for (tasks, expected) in [(1, vec![32_usize]), (3, Vec::new())] {
+            let statement = crate::StatementMemory::default();
+            let (mut binding, meta) = fixture(&statement);
+            let BoundOperator::Projection { selection, .. } = &mut binding.operator else {
+                unreachable!("a Projection binding");
+            };
+            *selection = None;
+            let counts = Arc::new(Counts::default());
+            let routed = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+            let mut fragment = binding.fragment(
+                Box::new(child),
+                meta.clone(),
+                statement.clone(),
+                1,
+                3,
+                tasks,
+            );
+            assert_eq!(run(&mut fragment), 64, "tasks {tasks}");
+            drop(fragment);
+            let native = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+            let workers = NativeCharge::workers_of(tasks);
+            let mut native_projection = projection(&meta, Box::new(child), &statement, workers);
+            assert_eq!(run(native_projection.as_mut()), 64, "tasks {tasks}");
+            assert_eq!(routed.draws(), native.draws(), "tasks {tasks}");
+            assert_eq!(routed.draws(), expected, "tasks {tasks}");
+        }
+    }
+
+    // The fused Selection + Projection route: the native SelectionExec's
+    // chunk from the pool at Open; and on the native ProjectionExec's serial
+    // path its own over the Selection, also at Open.
+    #[test]
+    fn a_filter_projection_route_takes_its_child_chunks_as_the_native_selection_and_projection() {
+        for (tasks, expected) in [(1, vec![32_usize, 32]), (3, vec![32])] {
+            let statement = crate::StatementMemory::default();
+            let (binding, meta) = fixture(&statement);
+            let counts = Arc::new(Counts::default());
+            let routed = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+            let mut fragment = binding.fragment(
+                Box::new(child),
+                pooled_meta(&routed, &meta),
+                statement.clone(),
+                1,
+                3,
+                tasks,
+            );
+            assert_eq!(run(&mut fragment), 64, "tasks {tasks}");
+            drop(fragment);
+            let native = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+            let selected = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
+            let workers = NativeCharge::workers_of(tasks);
+            let mut native_projection =
+                projection(&pooled_meta(&native, &meta), selected, &statement, workers);
+            assert_eq!(run(native_projection.as_mut()), 64, "tasks {tasks}");
+            assert_eq!(routed.draws(), native.draws(), "tasks {tasks}");
+            assert_eq!(routed.draws(), expected, "tasks {tasks}");
+        }
+    }
+
+    // The push route's source: the native SelectionExec's chunk, then a
+    // covered LIMIT's and a serial ProjectionExec's, each from the pool at
+    // its Open (the Projection's at the LIMIT's init cap).
+    #[test]
+    fn a_push_route_takes_its_child_chunks_as_the_native_selection_limit_and_projection() {
+        let cases = [
+            (0, None, vec![32_usize, 32]),
+            (3, None, vec![32]),
+            (0, Some(5), vec![32, 32, 5]),
+            (3, Some(5), vec![32, 32]),
+        ];
+        for (workers, limit, expected) in cases {
+            let statement = crate::StatementMemory::default();
+            let (_, meta) = fixture(&statement);
+            let counts = Arc::new(Counts::default());
+            let limit = limit.map(|rows: usize| (4, NonZeroUsize::new(rows).unwrap()));
+            let routed = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+            let chunks = push_chunks(workers, limit, &pooled_meta(&routed, &meta));
+            let mut source =
+                Source::new(Box::new(child), chunks, &Arc::default(), 0, Arc::default());
+            assert_eq!(read_source(&mut source), 64);
+            drop(source);
+            let native = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+            let mut below = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
+            if let Some((_, rows)) = limit {
+                // `build_limit`: the LIMIT's init cap is its count, at most
+                // a chunk.
+                let limit_meta = ExecutorMeta::new(
+                    meta.schema().clone(),
+                    4,
+                    rows.get().min(meta.max_chunk_size()),
+                    meta.max_chunk_size(),
+                );
+                below = Box::new(crate::LimitExec::new(
+                    pooled_meta(&native, &limit_meta),
+                    0,
+                    rows.get() as u64,
+                    below,
+                ));
+            }
+            let mut native_projection =
+                projection(&pooled_meta(&native, &meta), below, &statement, workers);
+            run(native_projection.as_mut());
+            let case = format!("workers {workers}, limit {limit:?}");
+            assert_eq!(routed.draws(), native.draws(), "{case}");
+            assert_eq!(routed.draws(), expected, "{case}");
+        }
+    }
+
+    // The window route's source: a chunk from the pool for every read, the
+    // read that ends the input included, as the native WindowExec's and
+    // PipelinedWindowExec's `fetch_child`; and the one the native
+    // PipelinedWindowExec takes when it is built.
+    #[test]
+    fn a_window_route_takes_a_child_chunk_for_every_read_as_the_native_window() {
+        for pipelined in [false, true] {
+            let statement = crate::StatementMemory::default();
+            let (_, meta) = fixture(&statement);
+            let counts = Arc::new(Counts::default());
+            let routed = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+            let mut source = Source::new(
+                Box::new(child),
+                window_chunks(pipelined),
+                &Arc::default(),
+                0,
+                Arc::default(),
+            );
+            assert_eq!(read_source(&mut source), 64);
+            drop(source);
+            let native = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+            let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
+            let row_number = tidb_expression_aggregation::WindowFuncDesc::new(
+                &ctx,
+                "row_number",
+                Vec::new(),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            let mut columns = meta.schema().columns.clone();
+            let mut result = Column::new(3, FieldType::new(FieldTypeCode::LongLong));
+            result.id = 3;
+            result.index = 2;
+            columns.push(result);
+            // The window's result chunks are its own, not its child's: its
+            // meta takes them outside the recording pool.
+            let window_meta = ExecutorMeta::new(Schema::new(columns), 4, 32, 32);
+            let plan = tidb_executor_windows::WindowPlan {
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                window_func_descs: vec![row_number],
+                frame: None,
+            };
+            let mut window = tidb_executor_windows::build(
+                window_meta,
+                ctx,
+                plan,
+                Box::new(child),
+                false,
+                pipelined,
+            )
+            .unwrap();
+            assert_eq!(run(window.as_mut()), 64, "pipelined {pipelined}");
+            assert_eq!(routed.draws(), native.draws(), "pipelined {pipelined}");
+        }
+    }
+
+    // The HashJoin route's sides. The probe side takes nothing from the
+    // pool (`new_first_chunk`). The V1 build takes a chunk from the join's
+    // pool for every fetch, its capacity growing from the join's init cap
+    // (`JoinExec::build_table`, replayed here over the same child); the V2
+    // build takes its `concurrency + 2` chunks once (`split_build_chunks`).
+    #[test]
+    fn a_hash_join_route_takes_each_sides_chunks_as_the_native_join() {
+        let statement = crate::StatementMemory::default();
+        let (_, meta) = fixture(&statement);
+        let join = ExecutorMeta::new(meta.schema().clone(), 5, 4, 32);
+        let counts = Arc::new(Counts::default());
+        let routed = |build: bool, v2: bool| {
+            let pool = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&pool, &meta), &counts, 0);
+            let chunks = hashjoin::side_chunks(build, v2, 3, &pooled_meta(&pool, &join));
+            let mut source =
+                Source::new(Box::new(child), chunks, &Arc::default(), 0, Arc::default());
+            assert_eq!(read_source(&mut source), 64);
+            drop(source);
+            pool.draws()
+        };
+        let native_v1_build = {
+            let pool = Arc::new(DrawnPool::default());
+            let mut child = ChildRows::new(&pooled_meta(&pool, &meta), &counts, 0);
+            let join = pooled_meta(&pool, &join);
+            child.open().unwrap();
+            let max_chunk_size = join.max_chunk_size();
+            let mut next_chunk_cap = join.init_cap().max(1);
+            loop {
+                let chunk_cap = next_chunk_cap.min(max_chunk_size);
+                let mut chunk = join.new_chunk_with_capacity(
+                    child.ret_field_types(),
+                    chunk_cap,
+                    max_chunk_size,
+                );
+                child.next(&mut chunk).unwrap();
+                let rows = chunk.num_rows();
+                if rows == 0 {
+                    break;
+                }
+                if rows >= chunk_cap && next_chunk_cap < max_chunk_size {
+                    next_chunk_cap = (next_chunk_cap * 2).max(rows).min(max_chunk_size);
+                }
+            }
+            child.close().unwrap();
+            pool.draws()
+        };
+        assert_eq!(routed(true, false), native_v1_build);
+        assert_eq!(native_v1_build, [4_usize, 32, 32]);
+        assert_eq!(routed(true, true), [32_usize; 5]);
+        assert_eq!(routed(false, false), Vec::<usize>::new());
+        assert_eq!(routed(false, true), Vec::<usize>::new());
+    }
+
+    // The HashAgg route: on the native serial path its `childResult` and
+    // its `tmpChkForSpill` from the pool at Open; on the parallel path each
+    // partial worker's chunk, of no capacity, and its input chunks never.
+    #[test]
+    fn a_hash_agg_route_takes_its_child_chunks_as_the_native_hash_agg() {
+        let statement = crate::StatementMemory::default();
+        let (_, meta) = fixture(&statement);
+        let counts = Arc::new(Counts::default());
+        let draws = |workers: Option<(usize, usize)>| {
+            let pool = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&pool, &meta), &counts, 0);
+            let mut chunks = crate::driver::physical_builder::tiforth_sql_count::hash_agg_chunks(
+                workers,
+                &pooled_meta(&pool, &meta),
+            );
+            let read = chunks.take_read(&child);
+            let held = chunks.take_held(&child);
+            drop((read, held));
+            pool.draws()
+        };
+        assert_eq!(draws(None), [32_usize, 32]);
+        assert_eq!(draws(Some((4, 5))), [0_usize; 4]);
+    }
+}

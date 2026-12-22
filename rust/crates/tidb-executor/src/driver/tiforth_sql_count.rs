@@ -6,6 +6,7 @@ use super::tiforth_sql_projection::{
     inner::ReopenRounds,
     tiforth_sql_push::host_run::{NativeRead, RunOptions, StatementRound},
 };
+use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap};
 use super::tiforth_tasks::SpillKind;
 use super::*;
 use crate::ExecError;
@@ -221,7 +222,13 @@ pub(super) fn build_stream(
         let boundary = Arc::<tiforth_route_stats::Boundary>::default();
         let executor = Box::new(SqlCountExec {
             meta: meta(ctx, plan, plan_schema(plan)?),
-            reader: AggRead::shared(child, &statement, &boundary),
+            // Go `StreamAggExec.Open`: `childResult` from the pool.
+            reader: AggRead::shared(
+                child,
+                ChildChunks::at_open(ChildChunk::Pooled),
+                &statement,
+                &boundary,
+            ),
             run_statement: run_statement(ctx, reopen),
             statement,
             reader_id: only_child(plan)?.id(),
@@ -517,9 +524,15 @@ fn build_count(
             (agg_plan, agg_schema)
         };
         let boundary = Arc::<tiforth_route_stats::Boundary>::default();
+        let owner_meta = meta(ctx, owner, schema);
         let exec = SqlCountExec {
-            meta: meta(ctx, owner, schema),
-            reader: AggRead::shared(child, &statement, &boundary),
+            reader: AggRead::shared(
+                child,
+                hash_agg_chunks(native.workers, &owner_meta),
+                &statement,
+                &boundary,
+            ),
+            meta: owner_meta,
             run_statement: run_statement(ctx, reopen),
             statement,
             reader_id: reader_plan.id(),
@@ -666,9 +679,15 @@ fn build_group_concat(
             );
         }
         let boundary = Arc::<tiforth_route_stats::Boundary>::default();
+        let agg_meta = meta(ctx, agg_plan, plan_schema(agg_plan)?);
         let executor = Box::new(SqlCountExec {
-            meta: meta(ctx, agg_plan, plan_schema(agg_plan)?),
-            reader: AggRead::shared(child, &ctx.statement_memory(), &boundary),
+            reader: AggRead::shared(
+                child,
+                hash_agg_chunks(native.workers, &agg_meta),
+                &ctx.statement_memory(),
+                &boundary,
+            ),
+            meta: agg_meta,
             run_statement: run_statement(ctx, state.reopen_apply_inner),
             statement: ctx.statement_memory(),
             reader_id: reader_plan.id(),
@@ -1157,6 +1176,22 @@ fn diagnostic(statement: &crate::StatementMemory, error: impl std::fmt::Display)
     }
 }
 
+/// How the native HashAgg at a route's position takes chunks of its child's
+/// rows (`ChildChunks`), at its `workers` (`native_hash_agg_workers`). On
+/// its serial path (no workers): its `childResult` and its
+/// `tmpChkForSpill`, each from the pool at Open (`agg_hash_executor.rs`
+/// `init_for_unparallel_exec`, Go `initForUnparallelExec`). On its
+/// parallel path: each partial worker's chunk from the pool at Open, of no
+/// capacity (`init_for_parallel_exec`, Go `NewChunkWithCapacity(child, 0,
+/// max)`), and its fetcher's input chunks never from it (`chunk.New`).
+pub(super) fn hash_agg_chunks(workers: Option<(usize, usize)>, meta: &ExecutorMeta) -> ChildChunks {
+    match workers {
+        None => ChildChunks::at_open(ChildChunk::Pooled).holding(meta, [ChunkCap::Child]),
+        Some((partial, _)) => ChildChunks::at_open(ChildChunk::First)
+            .holding(meta, std::iter::repeat(ChunkCap::Rows(0)).take(partial)),
+    }
+}
+
 /// The aggregate's native child as the run's read service calls it, on
 /// whichever thread runs the read step.
 struct AggRead {
@@ -1166,6 +1201,11 @@ struct AggRead {
     boundary: Arc<tiforth_route_stats::Boundary>,
     // Set while a run is open.
     input: Option<input::Input>,
+    // How the native aggregate takes chunks of its child's rows
+    // (`ChildChunks`), and of them the ones it only holds, from Open until
+    // the next Open, as native holds them.
+    chunks: ChildChunks,
+    _held: Vec<Chunk>,
     chunk: Option<Chunk>,
     chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
     stream_input_empty: Option<bool>,
@@ -1176,6 +1216,7 @@ struct AggRead {
 impl AggRead {
     fn shared(
         reader: Box<dyn Executor>,
+        chunks: ChildChunks,
         statement: &crate::StatementMemory,
         boundary: &Arc<tiforth_route_stats::Boundary>,
     ) -> Arc<Mutex<Self>> {
@@ -1184,6 +1225,8 @@ impl AggRead {
             statement: statement.clone(),
             boundary: boundary.clone(),
             input: None,
+            chunks,
+            _held: Vec::new(),
             chunk: None,
             chunk_tracker: None,
             stream_input_empty: None,
@@ -1513,8 +1556,12 @@ impl Executor for SqlCountExec {
             }
             // The native reader chunk remains live while BP consumes the
             // Arrow keys. Its column capacities belong to this aggregate
-            // until the run closes.
-            let chunk = reader.reader.new_chunk();
+            // until the run closes. It and the chunks only held are taken as
+            // the native aggregate takes them at its Open (`ChildChunks`).
+            let chunk = reader.chunks.take_read(reader.reader.as_ref());
+            let reader = &mut *reader;
+            let held = reader.chunks.take_held(reader.reader.as_ref());
+            reader._held = held;
             chunk_tracker.consume(chunk.memory_usage());
             reader.input = Some(input);
             reader.chunk = Some(chunk);
