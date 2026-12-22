@@ -287,7 +287,9 @@ impl HostError for JoinError {
 struct GroupTrace {
     id: i32,
     stage: Stage,
-    // Host parity: the build index's first grant is refused.
+    // Host parity: the build index's first grant is refused. Only in this
+    // crate's tests and `tiforth-count-test` builds (#216).
+    #[cfg(any(test, feature = "tiforth-count-test"))]
     fail_build: Option<crate::StatementMemory>,
 }
 
@@ -301,6 +303,7 @@ impl GroupTrace {
         let name: Arc<str> = group.name().into();
         let tasks = group.num_tasks();
         let continued = group.continuation().is_some();
+        #[cfg(any(test, feature = "tiforth-count-test"))]
         let fail_build = self
             .fail_build
             .clone()
@@ -316,11 +319,13 @@ impl GroupTrace {
                 move |ctx, task| {
                     if !started.swap(true, Ordering::AcqRel) {
                         eprintln!("HASHJOIN group id={id} stage={stage:?} name={name}");
+                        #[cfg(any(test, feature = "tiforth-count-test"))]
                         if let Some(statement) = &fail_build {
                             tidb_tiforth_statement::host_parity_limit_next_grant(statement);
                         }
                     }
                     let result = step.run(ctx, task);
+                    #[cfg(any(test, feature = "tiforth-count-test"))]
                     if let Some((site, bytes)) = fail_build
                         .as_ref()
                         .and_then(tidb_tiforth_statement::host_parity_take_refusal)
@@ -750,6 +755,9 @@ impl Executor for SqlHashJoin {
             .tmp_storage_on_oom()
             .then(|| NativeSpill::new(&self.statement, i64::from(self.id)))
             .map(Arc::new);
+        // Host parity's `TIFORTH_HASHJOIN_FAIL_BUILD`, a test switch as the
+        // spill's below (#216).
+        #[cfg(any(test, feature = "tiforth-count-test"))]
         let fail_build = (std::env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref() == Ok("on"))
             .then(|| self.statement.clone());
         let build_tasks = self.tasks.build_tasks;
@@ -758,6 +766,7 @@ impl Executor for SqlHashJoin {
         let trace = move |stage| GroupTrace {
             id,
             stage,
+            #[cfg(any(test, feature = "tiforth-count-test"))]
             fail_build: fail_build.clone(),
         };
         let options = RunOptions {
@@ -843,10 +852,16 @@ impl Executor for SqlHashJoin {
                         .filter(|&n| n > 0)
                         .map_or(usize::MAX, |n| (n / 2).max(1));
                     let tracker = statement.session_tracker().clone();
+                    // Test switches, only in this crate's tests and
+                    // `tiforth-count-test` builds (#216): a forced spill, and
+                    // the build's eviction target in bytes instead of half
+                    // the quota. The request rule is unchanged.
+                    #[cfg(any(test, feature = "tiforth-count-test"))]
                     let force =
                         std::env::var("TIFORTH_HASHJOIN_FORCE_SPILL").as_deref() == Ok("on");
-                    // Test switch: the build's eviction target in bytes,
-                    // instead of half the quota. The request rule is unchanged.
+                    #[cfg(not(any(test, feature = "tiforth-count-test")))]
+                    let force = false;
+                    #[cfg(any(test, feature = "tiforth-count-test"))]
                     let target = spill_target(std::env::var("TIFORTH_HASHJOIN_SPILL_TARGET"))
                         .unwrap_or(target);
                     let statement = statement.clone();
@@ -1008,6 +1023,7 @@ impl Drop for SqlHashJoin {
 /// build's eviction target (a test switch, for a partial spill without a
 /// quota). Unset, it has no effect; any other value has none either, and
 /// says so in one trace line.
+#[cfg(any(test, feature = "tiforth-count-test"))]
 fn spill_target(value: Result<String, std::env::VarError>) -> Option<usize> {
     let value = match value {
         Err(std::env::VarError::NotPresent) => return None,
