@@ -671,7 +671,8 @@ pub(in crate::driver::physical_builder) fn executor(
     let [left, right] = readers;
     let [left_id, right_id] = input_ids;
     let [left_binding, right_binding] = inputs;
-    let make_reader = |reader, id, binding| {
+    // Input edge `edge`: the plan's left (0) or right (1) child.
+    let make_reader = |reader, id, binding, edge| {
         Arc::new(Mutex::new(Reader {
             id,
             binding,
@@ -679,6 +680,7 @@ pub(in crate::driver::physical_builder) fn executor(
                 reader,
                 input: None,
                 boundary: boundary.clone(),
+                edge,
                 read_trace: false,
                 rows_read: Arc::default(),
             },
@@ -707,8 +709,8 @@ pub(in crate::driver::physical_builder) fn executor(
     }
     Ok(BuiltJoin::Delegated(Box::new(SqlHashJoin {
         readers: [
-            make_reader(left, left_id, left_binding),
-            make_reader(right, right_id, right_binding),
+            make_reader(left, left_id, left_binding, 0),
+            make_reader(right, right_id, right_binding, 1),
         ],
         id,
         build,

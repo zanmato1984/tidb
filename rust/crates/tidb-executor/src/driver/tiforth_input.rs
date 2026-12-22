@@ -2,7 +2,7 @@
 //! chunks by the run's read service.
 use std::sync::Arc;
 
-use super::super::tiforth_route_stats::Boundary;
+use super::super::tiforth_route_stats::Inlet;
 #[cfg(feature = "tiforth-product-hash-agg")]
 use super::super::tiforth_sql_projection;
 #[cfg(feature = "tiforth-product-hash-agg")]
@@ -99,19 +99,19 @@ impl Input {
         self.schema.clone()
     }
 
-    /// One nonempty native chunk as an input page, counted in the route's
-    /// `boundary`.
+    /// One nonempty native chunk as an input page, counted on the route's
+    /// input edge `inlet`.
     pub(super) fn page(
         &self,
         chunk: &Chunk,
-        boundary: &Boundary,
+        inlet: Inlet<'_>,
     ) -> Result<Arc<RecordBatch>, HashAggError> {
         match &self.layout {
             Layout::Key {
                 slot,
                 bitmap,
                 argument,
-            } => boundary.convert_in(|| self.key_page(chunk, *slot, *bitmap, *argument)),
+            } => inlet.convert_in(|| self.key_page(chunk, *slot, *bitmap, *argument)),
             #[cfg(feature = "tiforth-product-hash-agg")]
             Layout::Native(native, carrier) => {
                 // The carrier is built once at bind time; each page is
@@ -124,7 +124,7 @@ impl Input {
                     native,
                     &self.memory,
                     carrier,
-                    boundary,
+                    inlet,
                 )
                 .map_err(HashAggError::Arrow)
             }
