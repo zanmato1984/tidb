@@ -26,13 +26,14 @@
 //! Go builds the outer hash table on its own goroutine while the inner rows
 //! are fetched; here the worker builds it before the fetch.
 
-use super::index_lookup_join::{handle_lookup, panic_message, IndexLookUpJoinParts};
+use super::index_lookup_join::{handle_lookup, inner_worker, panic_message, IndexLookUpJoinParts};
+use crate::index_lookup::IndexJoinInnerWorker;
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Mutex;
-use std::thread::JoinHandle;
+use super::index_join_workers::IndexJoinWorkers;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
 
@@ -47,7 +48,7 @@ const MAX_ROWS_PER_FETCH: usize = 4096;
 
 /// Go `indexHashJoinResult`: a filled join chunk and the worker's resource
 /// channel it goes back to, or an error.
-type HashJoinResult = Result<(Chunk, SyncSender<Chunk>), ExecError>;
+type HashJoinResult = Result<(Chunk, crossbeam_channel::Sender<Chunk>), ExecError>;
 
 /// Go `indexHashJoinTask`, as the outer worker hands it on.
 struct IndexHashJoinTask {
@@ -68,8 +69,8 @@ struct HashKeys {
 pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     meta: ExecutorMeta,
     outer_child: Option<Box<dyn Executor>>,
-    outer_worker: Option<JoinHandle<Box<dyn Executor>>>,
-    inner_workers: Vec<JoinHandle<()>>,
+    /// The outer and inner workers' lanes, while they run.
+    workers: IndexJoinWorkers,
     source: Arc<Mutex<IndexLookupSource>>,
     shared: Arc<IndexTaskShared<C>>,
     outer_filter: Vec<Expression>,
@@ -86,6 +87,9 @@ pub struct IndexNestedLoopHashJoin<C: Columns + Clone + Send + Sync + 'static> {
     task_ch: Option<Receiver<Receiver<HashJoinResult>>>,
     /// Go `curTask`.
     cur_task: Option<Receiver<HashJoinResult>>,
+    /// Go `cancelFunc` for the inner workers' waits: dropped at Close, it
+    /// wakes a worker waiting for its join chunk back.
+    closing: Option<crossbeam_channel::Sender<()>>,
     finished: Arc<AtomicBool>,
     concurrency: usize,
     max_batch_size: usize,
@@ -127,8 +131,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         Ok(Self {
             meta: parts.meta,
             outer_child: Some(parts.outer),
-            outer_worker: None,
-            inner_workers: Vec::new(),
+            workers: IndexJoinWorkers::default(),
             source: Arc::new(Mutex::new(parts.source)),
             shared: parts.shared,
             outer_filter: parts.outer_filter,
@@ -141,6 +144,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             result_ch: None,
             task_ch: None,
             cur_task: None,
+            closing: None,
             finished: Arc::new(AtomicBool::new(false)),
             concurrency: parts.concurrency,
             max_batch_size: parts.max_batch_size,
@@ -166,6 +170,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         let (inner_tx, inner_rx) = crossbeam_channel::bounded::<IndexHashJoinTask>(concurrency);
         let (result_tx, result_rx) = sync_channel::<HashJoinResult>(concurrency);
         let (task_tx, task_rx) = sync_channel::<Receiver<HashJoinResult>>(concurrency);
+        let (closing_tx, closing_rx) = crossbeam_channel::bounded::<()>(0);
+        self.closing = Some(closing_tx);
         if self.keep_outer_order {
             self.task_ch = Some(task_rx);
         } else {
@@ -187,17 +193,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         let unordered_errors = (!self.keep_outer_order).then(|| result_tx.clone());
         let span = tidb_tracing::current_span();
         let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-        self.outer_worker = Some(
-            std::thread::Builder::new()
-                .name("IndexHashJoinOuterWorker".to_owned())
-                .spawn(move || {
-                    let _span = tidb_tracing::with_thread_span(span);
-                    let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                    outer.run(child.as_mut(), &inner_tx, &task_tx, unordered_errors.as_ref());
-                    child
-                })
-                .map_err(|error| ExecError::internal(format!("index hash join outer worker: {error}")))?,
-        );
+        self.workers.start_outer("IndexHashJoinOuterWorker", move || {
+            let _span = tidb_tracing::with_thread_span(span);
+            let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+            outer.run(child.as_mut(), &inner_tx, &task_tx, unordered_errors.as_ref());
+            child
+        })?;
+        self.workers.start_inner(concurrency);
         let max_fetch_rows = self.support_incremental_look_up().then_some(MAX_ROWS_PER_FETCH);
         let held = if self.keep_outer_order { NUM_RES_CHK_HOLD } else { 1 };
         for _ in 0..concurrency {
@@ -206,7 +208,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 .stmt_tracker()
                 .consume(self.worker_ranges_bytes);
             // Go `joinChkResourceCh[i]`.
-            let (resource_tx, resource_rx) = sync_channel(held);
+            let (resource_tx, resource_rx) = crossbeam_channel::bounded(held);
             for _ in 0..held {
                 // Go `exec.NewFirstChunk(e)`.
                 let _ = resource_tx.send(self.meta.new_first_chunk());
@@ -222,21 +224,17 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 max_fetch_rows,
                 resource_tx,
                 resource_rx,
+                closing: closing_rx.clone(),
                 result_ch: (!self.keep_outer_order).then(|| result_tx.clone()),
             };
             let inner_rx = inner_rx.clone();
             let span = tidb_tracing::current_span();
             let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-            self.inner_workers.push(
-                std::thread::Builder::new()
-                    .name("IndexHashJoinInnerWorker".to_owned())
-                    .spawn(move || {
-                        let _span = tidb_tracing::with_thread_span(span);
-                        let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                        worker.run(&inner_rx);
-                    })
-                    .map_err(|error| ExecError::internal(format!("index hash join inner worker: {error}")))?,
-            );
+            self.workers.submit_inner("IndexHashJoinInnerWorker", move || {
+                let _span = tidb_tracing::with_thread_span(span);
+                let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+                worker.run(&inner_rx);
+            })?;
         }
         Ok(())
     }
@@ -355,8 +353,10 @@ struct HashJoinInnerWorker<C: Columns> {
     null_eq: Vec<bool>,
     /// Go `maxFetchSize`.
     max_fetch_rows: Option<usize>,
-    resource_tx: SyncSender<Chunk>,
-    resource_rx: Receiver<Chunk>,
+    resource_tx: crossbeam_channel::Sender<Chunk>,
+    resource_rx: crossbeam_channel::Receiver<Chunk>,
+    /// Disconnected when the join closes (Go `ctx.Done()`).
+    closing: crossbeam_channel::Receiver<()>,
     /// Go `iw.resultCh`, unordered only.
     result_ch: Option<SyncSender<HashJoinResult>>,
 }
@@ -367,15 +367,16 @@ type OuterLookupMap = FastBytesMap<Vec<RowPtr>>;
 impl<C: Columns> HashJoinInnerWorker<C> {
     /// Go `indexHashJoinInnerWorker.run`.
     fn run(mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) {
-        let Ok(mut join_chk) = self.resource_rx.recv() else {
+        let Some(mut join_chk) = self.new_join_chunk() else {
             return;
         };
+        let mut lookup = inner_worker(&self.source);
         for task in task_ch.iter() {
             if self.finished.load(Ordering::SeqCst) {
                 return;
             }
             let task_result = task.result_ch.clone();
-            let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_task(task, join_chk)))
+            let outcome = catch_unwind(AssertUnwindSafe(|| self.handle_task(lookup.as_mut(), task, join_chk)))
                 .unwrap_or_else(|panic| {
                     self.finished.store(true, Ordering::SeqCst);
                     Err(ExecError::internal(format!(
@@ -393,7 +394,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
                     if task_result.is_none() {
                         return;
                     }
-                    let Ok(chk) = self.resource_rx.recv() else {
+                    let Some(chk) = self.new_join_chunk() else {
                         return;
                     };
                     join_chk = chk;
@@ -411,17 +412,21 @@ impl<C: Columns> HashJoinInnerWorker<C> {
 
     /// Go `indexHashJoinInnerWorker.handleTask`: returns the join chunk the
     /// worker holds afterwards.
-    fn handle_task(&mut self, mut task: IndexHashJoinTask, join_chk: Chunk) -> Result<Chunk, ExecError> {
+    fn handle_task(
+        &mut self,
+        lookup: &mut dyn IndexJoinInnerWorker,
+        mut task: IndexHashJoinTask,
+        join_chk: Chunk,
+    ) -> Result<Chunk, ExecError> {
         let lookup_map = self.build_hash_table_for_outer_result(&task.outer)?;
         let ordered = task.result_ch.is_some();
-        let source = Arc::clone(&self.source);
         let shared = Arc::clone(&self.shared);
         let max_fetch_rows = self.max_fetch_rows;
         let mut join_chk = Some(join_chk);
         // Go `task.outerRowStatus`, kept across the task's inner windows.
         let mut status = FastBytesMap::default();
         let outer = &mut task.outer;
-        handle_lookup(&shared, &source, outer, max_fetch_rows, |outer, inner, done| {
+        handle_lookup(&shared, lookup, outer, max_fetch_rows, |outer, inner, done| {
             if ordered {
                 return Ok(());
             }
@@ -528,9 +533,23 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         result_ch
             .send(Ok((chk, self.resource_tx.clone())))
             .map_err(|_| ExecError::internal("the index hash join stopped"))?;
-        self.resource_rx
-            .recv()
-            .map_err(|_| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))
+        self.new_join_chunk()
+            .ok_or_else(|| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))
+    }
+
+    /// Go `getNewJoinResult`: the next chunk back from the main thread, or
+    /// `None` once the join closes (Go's `ctx.Done()`). Close drops the
+    /// result channel with the chunks still in it, and this worker holds a
+    /// sender of its own resource channel, so only `closing` can wake it.
+    fn new_join_chunk(&self) -> Option<Chunk> {
+        if let Ok(chk) = self.resource_rx.try_recv() {
+            return Some(chk);
+        }
+        let _waiting = super::join_chunk_waits::Waiting::enter(self.shared.memory.stmt_tracker());
+        crossbeam_channel::select! {
+            recv(self.resource_rx) -> chk => chk.ok(),
+            recv(self.closing) -> _ => None,
+        }
     }
 
     /// Go `doJoinUnordered` over one window of inner rows; once the inner
@@ -705,17 +724,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
             source.register_stats(*plan_id, Box::new(stats.snapshot()));
         }
         self.finished.store(true, Ordering::SeqCst);
+        self.closing = None;
         self.result_ch = None;
         self.task_ch = None;
         self.cur_task = None;
-        if let Some(worker) = self.outer_worker.take() {
-            match worker.join() {
-                Ok(child) => self.outer_child = Some(child),
-                Err(_) => return Err(ExecError::internal("the index hash join outer worker panicked")),
-            }
-        }
-        for worker in self.inner_workers.drain(..) {
-            let _ = worker.join();
+        if let Some(child) = self.workers.stop("the index hash join outer worker panicked")? {
+            self.outer_child = Some(child);
         }
         self.prepared = false;
         let closed = if self.shared.inner_opened.swap(false, Ordering::SeqCst) {
