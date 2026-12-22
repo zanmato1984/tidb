@@ -2209,6 +2209,21 @@ impl tidb_txnkv::Response for ScopedResponse {
 struct Source {
     reader: Box<dyn Executor>,
     input: Option<ChargedChunk>,
+    // How the native operators the route replaces take chunks of the
+    // reader's rows (`ChildChunks`).
+    chunks: ChildChunks,
+    // Of them, the ones only held: from Open until the next Open, or until
+    // the source drops, as native holds them.
+    _held: Vec<Chunk>,
+    // The one a native PipelinedWindowExec takes when it is built, until
+    // the first read replaces it.
+    _built: Option<Chunk>,
+    // The rows its reads returned since Open, and whether a read ended
+    // them: a partition window's native window takes its chunks then
+    // (`ChildChunks::take_after_end`), once.
+    read_since_open: usize,
+    started: bool,
+    ended: bool,
     // The route's conversions, its reads' pages counted in on input edge
     // `edge` (`Boundary::inlet`).
     boundary: Arc<Boundary>,
@@ -2222,6 +2237,33 @@ struct Source {
 }
 
 impl Source {
+    /// The source of `reader`, the route's input edge `edge`, whose rows
+    /// the native operators the route replaces take chunks of as `chunks`
+    /// describes.
+    fn new(
+        reader: Box<dyn Executor>,
+        chunks: ChildChunks,
+        boundary: &Arc<Boundary>,
+        edge: u32,
+        rows_read: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let built = chunks.take_built(reader.as_ref());
+        Self {
+            reader,
+            input: None,
+            chunks,
+            _held: Vec::new(),
+            _built: built,
+            read_since_open: 0,
+            started: false,
+            ended: false,
+            boundary: boundary.clone(),
+            edge,
+            read_trace: false,
+            rows_read,
+        }
+    }
+
     fn open(
         &mut self,
         statement: &crate::StatementMemory,
@@ -2237,13 +2279,27 @@ impl Source {
         chunk_tracker: &mut Option<Arc<tidb_memory::Tracker>>,
     ) -> Result<(), ExecError> {
         self.reader.open()?;
+        // Taken at Open (the native SelectionExec's, Go `open`'s
+        // `TryNewCacheChunk`), or for every read (`read_kept`).
+        let chunk = if self.chunks.reads_anew() {
+            Chunk::default()
+        } else {
+            self.chunks.take_read(self.reader.as_ref())
+        };
         let input = ChargedChunk {
-            chunk: self.reader.new_chunk(),
+            chunk,
             tracker: chunk_tracker
                 .get_or_insert_with(|| statement.operator_tracker(i64::from(projection)))
                 .clone(),
         };
         input.tracker.consume(input.chunk.memory_usage());
+        // After it, as the native operators above the reading one open
+        // after it.
+        let held = self.chunks.take_held(self.reader.as_ref());
+        self._held = held;
+        self.read_since_open = 0;
+        self.started = false;
+        self.ended = false;
         check(statement)?;
         self.input = Some(input);
         self.read_trace = std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on");
@@ -2278,11 +2334,27 @@ impl Source {
     ) -> Result<Option<(Page, Option<KeptPage>)>, ExecError> {
         check(statement)?;
         let input = self.input.as_mut().expect("opened reader");
-        let before = input.chunk.memory_usage();
         // The source mutex is held. This is the admission point even for a
         // worker queued before Close or a peer failure. Native Next can
         // consume buffered rows without ever consulting its transport.
         outlet.check_producer()?;
+        if !self.started {
+            self.started = true;
+            drop(self.chunks.take_before_first_read(self.reader.as_ref()));
+        }
+        if self.chunks.reads_anew() {
+            // A new chunk for every read, as native fetches each child
+            // chunk (Go `fetchChild`, `fetchBuildSideRows`); the one before
+            // is converted, or kept by its page.
+            let read = self.chunks.take_read(self.reader.as_ref());
+            let replaced = std::mem::replace(&mut input.chunk, read);
+            input
+                .tracker
+                .consume(input.chunk.memory_usage() - replaced.memory_usage());
+            // Native drops the chunk it took when built at its first fetch.
+            self._built = None;
+        }
+        let before = input.chunk.memory_usage();
         let result = {
             // No executor's Next counts this read, wherever the step runs:
             // the old driver read on its own lanes, where none was current.
@@ -2302,9 +2374,22 @@ impl Source {
         input.tracker.consume(input.chunk.memory_usage() - before);
         result?;
         let rows = input.chunk.num_rows();
+        self.chunks.read_returned(rows);
         if rows == 0 {
+            if !self.ended {
+                self.ended = true;
+                drop(
+                    self.chunks
+                        .take_after_end(self.reader.as_ref(), self.read_since_open),
+                );
+            }
             return Ok(None);
         }
+        self.read_since_open += rows;
+        // The native window's result chunk for this fetch. A pooled chunk's
+        // columns go back to the pool only when it resets, so dropping it
+        // here leaves the pool as native's holding it does.
+        drop(self.chunks.take_after_read(rows));
         self.rows_read
             .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
         // An already-admitted Next may return rows after retirement.
@@ -2351,8 +2436,14 @@ impl Source {
         .map_err(|e| diagnostic(statement, e))?;
         // The read Chunk's bytes move from the reader chunk's tracker to the
         // kept page's charge (charged first, so the statement never holds
-        // less); the new Chunk is charged as the reader's.
-        let read = std::mem::replace(&mut input.chunk, self.reader.new_chunk());
+        // less); the new Chunk, if one is taken here, is charged as the
+        // reader's. Taken for every read, the next read takes it.
+        let replacement = if self.chunks.reads_anew() {
+            Chunk::default()
+        } else {
+            self.chunks.take_read(self.reader.as_ref())
+        };
+        let read = std::mem::replace(&mut input.chunk, replacement);
         let read_bytes = read.memory_usage();
         let kept = KeptPage::keep(read, &passthrough.kept, types, statement)?;
         input
@@ -2707,6 +2798,7 @@ pub(super) fn executor(
     let split = second.is_some();
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     let rows_read = Arc::default();
+    let chunks = push_chunks(native_workers, limit, &meta);
     let mut sources = Vec::new();
     for (index, mut reader) in std::iter::once(reader).chain(second).enumerate() {
         let native = native_reader(&mut reader);
@@ -2714,15 +2806,21 @@ pub(super) fn executor(
             native.assign_tiforth_half(index == 1);
         }
         native.scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
-        sources.push(Arc::new(Mutex::new(Source {
+        // The split-range experiment's second range stands for no native
+        // operator above the Selection: its own Selection's chunk only.
+        let chunks = if index == 0 {
+            chunks.clone()
+        } else {
+            ChildChunks::at_open(ChildChunk::Pooled)
+        };
+        sources.push(Arc::new(Mutex::new(Source::new(
             reader,
-            input: None,
-            boundary: boundary.clone(),
+            chunks,
+            boundary,
             // Both halves of a split scan read the one child.
-            edge: 0,
-            read_trace: false,
-            rows_read: Arc::clone(&rows_read),
-        })));
+            0,
+            Arc::clone(&rows_read),
+        ))));
     }
     let meter = |ty| Ruv2NextCache::new(ty, ctx.ruv2_metrics());
     let BoundOperator::Projection {
@@ -2764,6 +2862,50 @@ pub(super) fn executor(
         #[cfg(test)]
         hooks: TestHooks::default(),
     })
+}
+
+/// The push route's chunks of its reader's rows (`ChildChunks`): the native
+/// SelectionExec's from the pool at its Open (Go `open`'s
+/// `TryNewCacheChunk`), which each read reuses; then, held, a covered
+/// LIMIT's (its child the Selection, Go `LimitExec.open`) and a serial
+/// ProjectionExec's (its child the LIMIT, of the LIMIT's init cap, else the
+/// Selection), each from the pool at its Open.
+pub(super) fn push_chunks(
+    native_workers: usize,
+    limit: Option<(i32, NonZeroUsize)>,
+    meta: &ExecutorMeta,
+) -> ChildChunks {
+    let mut held = Vec::new();
+    if limit.is_some() {
+        held.push(ChunkCap::Rows(meta.init_cap()));
+    }
+    if ChildChunk::of_projection(native_workers, meta) == ChildChunk::Pooled {
+        // `build_limit`: the LIMIT's init cap is its count, at most a chunk.
+        let rows = limit.map_or(meta.init_cap(), |(_, rows)| {
+            rows.get().min(meta.max_chunk_size())
+        });
+        held.push(ChunkCap::Rows(rows));
+    }
+    ChildChunks::at_open(ChildChunk::Pooled).holding(meta, held)
+}
+
+/// The window routes' chunks of their reader's rows (`ChildChunks`): one
+/// from the pool for every fetch, the fetch that ends the input included,
+/// as the native WindowExec and PipelinedWindowExec (`fetch_child`, Go
+/// `fetchChild`) and the SortExec a partition window replaces (Go
+/// `fetchChunksUnparallel`); and, `pipelined`, the one the native
+/// PipelinedWindowExec takes when it is built; and the native window's
+/// own: its result chunk of `window`'s output after every fetch that
+/// returned rows, and, `over_sort` (a partition window), its fetches of
+/// the Sort's output too.
+pub(super) fn window_chunks(
+    pipelined: bool,
+    window: &ExecutorMeta,
+    over_sort: bool,
+) -> ChildChunks {
+    ChildChunks::per_read()
+        .built_by_pipelined_window(pipelined)
+        .with_window_results(window, over_sort)
 }
 
 impl SqlPush {
@@ -2845,20 +2987,21 @@ fn make_window_executor(
     native_reader(&mut reader)
         .scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
     let rows_read = Arc::default();
+    let over_sort = matches!(binding, PushBinding::PartitionWindow(_));
+    let chunks = window_chunks(ctx.enable_pipelined_window_exec(), &meta, over_sort);
     Box::new(SqlPush {
         tcp_probe: None,
         binding,
         meta,
         statement: scoped.statement_memory(),
         joins_subject: None,
-        sources: vec![Arc::new(Mutex::new(Source {
+        sources: vec![Arc::new(Mutex::new(Source::new(
             reader,
-            input: None,
-            boundary: boundary.clone(),
-            edge: 0,
-            read_trace: false,
-            rows_read: Arc::clone(&rows_read),
-        }))],
+            chunks,
+            boundary,
+            0,
+            Arc::clone(&rows_read),
+        )))],
         dop: tasks.get(),
         // The window keeps its own order (its partitions).
         ordered: false,

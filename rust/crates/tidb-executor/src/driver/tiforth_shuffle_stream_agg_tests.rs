@@ -131,7 +131,10 @@ impl Fixture {
     }
 
     fn run_apply(&self, sql: &str, grants: &[Route], parallel: bool) -> Run {
-        let ctx = self.apply_ctx(parallel);
+        self.run_in(sql, grants, self.apply_ctx(parallel))
+    }
+
+    fn run_in(&self, sql: &str, grants: &[Route], ctx: crate::StmtContext) -> Run {
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -717,4 +720,89 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
         on.events
     );
     assert_eq!(on.after_close, 0);
+}
+
+/// The session's chunk allocator, recording each chunk taken from it (Go
+/// `AllocPool.Alloc`) in order: its column types and capacity.
+#[derive(Default)]
+struct DrawnPool {
+    pool: tidb_chunk::alloc::ChunkAllocator,
+    draws: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+impl tidb_chunk::alloc::Allocator for DrawnPool {
+    fn alloc(
+        &self,
+        fields: &[tidb_datatype::FieldType],
+        capacity: usize,
+        max_chunk_size: usize,
+    ) -> tidb_chunk::alloc::AllocatedChunk {
+        self.draws
+            .lock()
+            .unwrap()
+            .push((format!("{fields:?}"), capacity));
+        self.pool.alloc(fields, capacity, max_chunk_size)
+    }
+
+    fn check_reuse_alloc_size(&self) -> bool {
+        self.pool.check_reuse_alloc_size()
+    }
+
+    fn reset(&self) {
+        self.pool.reset()
+    }
+}
+
+/// A route that replaces a final aggregate with no GROUP BY takes the native
+/// aggregate's `DefaultVal` from the session's allocator when it is built,
+/// as the native HashAgg and StreamAgg do (Go `e.DefaultVal =
+/// e.AllocPool.Alloc(RetTypes, 1, 1)`), so a statement leaves the pool as
+/// native does. Each statement's whole draw sequence, routes on, equals its
+/// sequence with them off.
+#[test]
+fn a_scalar_aggregate_route_takes_the_native_default_row_chunk() {
+    let fixture = Fixture::new();
+    for sql in [
+        "SELECT /*+ STREAM_AGG() */ SUM(w) FROM t",
+        "SELECT /*+ HASH_AGG() */ COUNT(w) FROM t",
+    ] {
+        let draws = |grants: &[Route]| {
+            let pool = std::sync::Arc::new(DrawnPool::default());
+            let allocator: std::sync::Arc<dyn tidb_chunk::alloc::Allocator> = pool.clone();
+            // COUNT stays off the coprocessor, so the HashAgg counts in
+            // complete mode over the TableScan (R32), and no spill action
+            // stands for a scalar HashAgg (R31): the route binds it. Only
+            // because the R31 and R32 refusals still stand (#203/#207 and
+            // #155 remove them): once removed, this test runs on the default
+            // settings, under which a scalar HashAgg never takes the route.
+            let blacklist: HashMap<String, u32> =
+                [("gt".to_owned(), 1), ("count".to_owned(), 1)].into();
+            let run = fixture.run_in(
+                sql,
+                grants,
+                fixture
+                    .ctx()
+                    .with_pushdown_blacklists((blacklist.into(), Default::default()))
+                    .with_tmp_storage_on_oom(false)
+                    .with_statement_chunk_alloc(true, Some(allocator)),
+            );
+            let draws = pool.draws.lock().unwrap().clone();
+            (run, draws)
+        };
+        let (off, native) = draws(OFF);
+        let (on, routed) = draws(ALL_ON);
+        assert_eq!(on.rows, off.rows, "{sql}");
+        assert!(any_route_opens(&off.events).is_empty(), "{sql}");
+        assert!(
+            !any_route_opens(&on.events).is_empty(),
+            "{sql}: {:#?}",
+            on.events
+        );
+        // The default row's chunk: one row of the aggregate's output.
+        assert!(
+            native.iter().any(|&(_, capacity)| capacity == 1),
+            "{sql}: {native:?}"
+        );
+        assert_eq!(routed, native, "{sql}");
+    }
 }

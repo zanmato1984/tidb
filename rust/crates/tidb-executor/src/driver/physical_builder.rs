@@ -1138,6 +1138,30 @@ fn meta(ctx: &crate::StmtContext, plan: &PhysicalPlan, schema: Schema) -> Execut
     .with_alloc_pool(ctx.chunk_allocator())
 }
 
+/// Go `e.DefaultVal` of a HashAgg or StreamAgg, `meta` its output: only a
+/// final global aggregate that is not all FIRSTROW answers a default row
+/// over no input (issues #35295, #30923), in a chunk from the session's
+/// allocator taken when the executor is built (`e.AllocPool.Alloc(
+/// exec.RetTypes(e), 1, 1)`). A TiForth route that replaces such an
+/// aggregate takes it here too, at the same point, so the pool hands later
+/// draws the same columns.
+pub(super) fn default_val(
+    meta: &ExecutorMeta,
+    no_group_by: bool,
+    descriptors: &[AggFuncDesc],
+) -> Option<Chunk> {
+    (no_group_by
+        && !tidb_expression_aggregation::is_all_first_row(descriptors)
+        && is_final_agg(descriptors))
+    .then(|| {
+        let mut default_val = meta.new_chunk_with_capacity(meta.ret_field_types(), 1, 1);
+        for (i, descriptor) in descriptors.iter().enumerate() {
+            default_val.append_datum(i, &descriptor.base.get_default_value());
+        }
+        default_val
+    })
+}
+
 fn only_child(plan: &PhysicalPlan) -> Result<&PhysicalPlan, DriverError> {
     let [child] = plan.children() else {
         return Err(DriverError::unsupported(
@@ -2002,17 +2026,7 @@ fn build_hash_agg_from_child_exec(
         final_agg_funcs.push(final_agg_func);
     }
     let executor_meta = meta(ctx, plan, output_schema);
-    let default_val = (group_by.is_empty()
-        && !tidb_expression_aggregation::is_all_first_row(descriptors)
-        && is_final_agg(descriptors))
-    .then(|| {
-        // Go `e.DefaultVal = e.AllocPool.Alloc(exec.RetTypes(e), 1, 1)`.
-        let mut default_val = executor_meta.new_chunk_with_capacity(executor_meta.ret_field_types(), 1, 1);
-        for (i, descriptor) in descriptors.iter().enumerate() {
-            default_val.append_datum(i, &descriptor.base.get_default_value());
-        }
-        default_val
-    });
+    let default_val = default_val(&executor_meta, group_by.is_empty(), descriptors);
     let plan_id = i64::from(plan.id());
     let memory = ctx.statement_memory();
     let runtime_stats = ctx.executor_runtime_stats_source().filter(|_| register_runtime_stats).cloned();
@@ -2086,19 +2100,7 @@ fn build_stream_agg_from_child_exec(
         return Ok(None);
     };
     let executor_meta = meta(ctx, plan, output_schema);
-    // Go: only a final global aggregate that is not all FIRSTROW answers
-    // a default row over no input (issues #35295, #30923).
-    let default_val = (group_by.is_empty()
-        && !tidb_expression_aggregation::is_all_first_row(descriptors)
-        && is_final_agg(descriptors))
-    .then(|| {
-        // Go `e.DefaultVal = e.AllocPool.Alloc(exec.RetTypes(e), 1, 1)`.
-        let mut default_val = executor_meta.new_chunk_with_capacity(executor_meta.ret_field_types(), 1, 1);
-        for (i, descriptor) in descriptors.iter().enumerate() {
-            default_val.append_datum(i, &descriptor.base.get_default_value());
-        }
-        default_val
-    });
+    let default_val = default_val(&executor_meta, group_by.is_empty(), descriptors);
     let plan_id = i64::from(plan.id());
     // Go attaches the executor's tracker to the statement's when
     // `tidb_track_aggregate_memory_usage` is on.

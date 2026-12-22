@@ -1433,6 +1433,7 @@ impl Binding {
                 label,
                 ids: ids.clone(),
                 input: None,
+                _held: Vec::new(),
             })),
             meta,
             statement,
@@ -1514,6 +1515,325 @@ impl NativeCharge {
                 let workers = i64::try_from(workers).expect("native projection workers fit i64");
                 (0, Some(workers * (input + output)))
             }
+        }
+    }
+}
+
+/// How a native executor takes a chunk for its child's rows. The session's
+/// chunk allocator (Go `AllocPool`) hands a statement the columns the
+/// statements before it returned, so a route takes from it exactly what
+/// the native operators it replaces take: as many chunks, of the same types
+/// and capacities, at the same points, and none where they take none.
+/// Every TiForth route that reads a native child takes its chunks of that
+/// child's rows by this rule, through [`ChildChunks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildChunk {
+    /// Go `exec.TryNewCacheChunk(child)` / `AllocPool.Alloc`
+    /// (`Executor::new_chunk`, `ExecutorMeta::new_chunk_with_capacity`):
+    /// from the session's allocator.
+    Pooled,
+    /// Go `exec.NewFirstChunk(child)` / `chunk.New`: never from it.
+    First,
+}
+
+impl ChildChunk {
+    /// A native ProjectionExec's child chunk at `workers` workers, `meta`
+    /// its output: on its serial path (Go `isUnparallelExec`: no worker, or
+    /// no output column) from the pool at Open (`projection.rs` `open`); on
+    /// its parallel path, one worker included, never (`parallel_next`'s
+    /// `new_first_chunk`, Go `prepare`'s `NewFirstChunk`). Not
+    /// [`NativeCharge::of`], whose serial path also stands for one worker.
+    pub(super) fn of_projection(workers: usize, meta: &ExecutorMeta) -> Self {
+        if crate::projection::is_unparallel_exec(workers, meta.ret_field_types()) {
+            Self::Pooled
+        } else {
+            Self::First
+        }
+    }
+
+    /// A chunk of `child`'s own types and sizes.
+    pub(super) fn take(self, child: &dyn Executor) -> Chunk {
+        match self {
+            Self::Pooled => child.new_chunk(),
+            Self::First => tidb_executor_internal_exec::new_first_chunk(child),
+        }
+    }
+
+    /// A chunk of `fields` at `capacity` rows, from `pool` when pooled.
+    fn take_sized(
+        self,
+        pool: Option<&Arc<dyn tidb_chunk::alloc::Allocator>>,
+        fields: &[FieldType],
+        capacity: usize,
+        max_chunk_size: usize,
+    ) -> Chunk {
+        match self {
+            Self::Pooled => tidb_executor_internal_exec::new_chunk_with_alloc_pool(
+                pool,
+                fields,
+                capacity,
+                max_chunk_size,
+            ),
+            Self::First => Chunk::new(fields, capacity, max_chunk_size),
+        }
+    }
+}
+
+/// The capacity of a chunk a native executor takes for its child's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChunkCap {
+    /// The child's own (`Executor::new_chunk`).
+    Child,
+    /// This many rows, at the route's max chunk size (Go
+    /// `AllocPool.Alloc(fields, rows, maxChunkSize)`).
+    Rows(usize),
+}
+
+/// When a route takes the chunk it reads its native child into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cadence {
+    /// Once, as the route opens its child, every read reusing it (Go
+    /// `open`'s `childResult`, the probe fetcher's chunks).
+    Open,
+    /// Anew for every read, the read that ends the input included (Go
+    /// `WindowExec.fetchChild`, `SortExec`'s fetch loop).
+    EachRead,
+    /// As `EachRead`, at the HashJoin V1 build's capacities (Go
+    /// `fetchBuildSideRows`, `JoinExec::build_table`): from the join's init
+    /// cap, doubled (or grown to the rows read) whenever a read fills its
+    /// chunk.
+    EachReadGrowing,
+}
+
+/// The chunks of a route's native child's rows that the native operators
+/// it replaces take ([`ChildChunk`]): the one each read goes into, taken
+/// at Open or anew for every read ([`Cadence`]), and the ones the
+/// operators above the reading one take from the pool at Open beside it
+/// (a covered LIMIT's, a serial ProjectionExec's, a serial HashAgg's spill
+/// chunk, a parallel HashAgg's partial workers', a V2 build's spare
+/// chunks). A route converts each read by copy, so it reads into the one
+/// chunk and only holds the others, from its Open until the next, or until
+/// it drops, as native holds them. A native PipelinedWindowExec also takes
+/// one when it is built (`tidb-executor-windows` `builder.rs`; Go takes
+/// none): the route takes it when it is built and drops it at its first
+/// read, as native replaces it at its first fetch. Beside the chunks of
+/// the child's rows, the native operators above the reading one take
+/// chunks of their own child's types from the pool too, and the route
+/// takes them as well: a native window's result chunk after every fetch
+/// that returned rows, the native window over the Sort a partition window
+/// replaces (its fetches of the sorted rows), and a serial ProjectionExec
+/// over a HashAgg the route covers.
+#[derive(Clone)]
+pub(super) struct ChildChunks {
+    read: ChildChunk,
+    cadence: Cadence,
+    held: Vec<ChunkCap>,
+    // Held after `held`, of other types than the child's: a serial
+    // ProjectionExec's over the covered HashAgg (the HashAgg's output, at
+    // its init cap).
+    held_typed: Vec<(Vec<FieldType>, usize)>,
+    built: bool,
+    // The native window's output types: its result chunk (Go
+    // `AllocPool.Alloc(RetFieldTypes, 0, numRows)`) after every fetch that
+    // returned rows.
+    window_result: Option<Vec<FieldType>>,
+    // The native window reads a Sort's output rather than the child: its
+    // fetches and results are taken once the child ends, as the sorted
+    // rows' pages (`over_sort`).
+    over_sort: bool,
+    // The `Rows` and growing chunks' allocator and sizes: the session's,
+    // from the route's own meta, as the native operator's.
+    pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
+    init_cap: usize,
+    max_chunk_size: usize,
+    // `EachReadGrowing`: the next read's capacity.
+    next_cap: usize,
+}
+
+impl ChildChunks {
+    /// `read`, taken once at Open and reused.
+    pub(super) fn at_open(read: ChildChunk) -> Self {
+        Self {
+            read,
+            cadence: Cadence::Open,
+            held: Vec::new(),
+            held_typed: Vec::new(),
+            built: false,
+            window_result: None,
+            over_sort: false,
+            pool: None,
+            init_cap: 0,
+            max_chunk_size: 0,
+            next_cap: 0,
+        }
+    }
+
+    /// From the pool anew for every read.
+    pub(super) fn per_read() -> Self {
+        Self {
+            cadence: Cadence::EachRead,
+            ..Self::at_open(ChildChunk::Pooled)
+        }
+    }
+
+    /// From `meta`'s pool anew for every read, at the V1 build's
+    /// capacities.
+    pub(super) fn per_read_growing(meta: &ExecutorMeta) -> Self {
+        Self {
+            cadence: Cadence::EachReadGrowing,
+            ..Self::at_open(ChildChunk::Pooled)
+        }
+        .sized_by(meta)
+    }
+
+    /// Also `held`, from the pool at Open, after the read chunk; a `Rows`
+    /// one from `meta`'s.
+    pub(super) fn holding(
+        mut self,
+        meta: &ExecutorMeta,
+        held: impl IntoIterator<Item = ChunkCap>,
+    ) -> Self {
+        self.held.extend(held);
+        self.sized_by(meta)
+    }
+
+    /// Also one from the pool when the route is built, if `pipelined`: the
+    /// native PipelinedWindowExec's.
+    pub(super) fn built_by_pipelined_window(mut self, pipelined: bool) -> Self {
+        self.built = pipelined;
+        self
+    }
+
+    /// Also a chunk of `fields` at `rows` rows held from Open, after the
+    /// others, from `meta`'s pool: a serial ProjectionExec's over the
+    /// covered HashAgg.
+    pub(super) fn holding_typed(
+        mut self,
+        meta: &ExecutorMeta,
+        fields: Vec<FieldType>,
+        rows: usize,
+    ) -> Self {
+        self.held_typed.push((fields, rows));
+        self.sized_by(meta)
+    }
+
+    /// Also the native window's result chunks, `window` its output: after
+    /// every fetch that returned rows (`window.rs` / `pipelined_window.rs`
+    /// `fetch_child`, Go `fetchChild`). `over_sort`: the window reads the
+    /// Sort the route replaces, so its fetches of the sorted rows and their
+    /// results are taken once the child ends ([`Self::take_after_end`]).
+    pub(super) fn with_window_results(mut self, window: &ExecutorMeta, over_sort: bool) -> Self {
+        self.window_result = Some(window.ret_field_types().to_vec());
+        self.over_sort = over_sort;
+        self.sized_by(window)
+    }
+
+    fn sized_by(mut self, meta: &ExecutorMeta) -> Self {
+        self.pool = meta.alloc_pool().cloned();
+        self.init_cap = meta.init_cap();
+        self.max_chunk_size = meta.max_chunk_size();
+        self
+    }
+
+    /// Whether each read takes its chunk anew (none is taken at Open).
+    pub(super) fn reads_anew(&self) -> bool {
+        self.cadence != Cadence::Open
+    }
+
+    /// The chunk taken when the route is built, if native takes one then.
+    pub(super) fn take_built(&self, child: &dyn Executor) -> Option<Chunk> {
+        self.built.then(|| ChildChunk::Pooled.take(child))
+    }
+
+    /// The chunk a read goes into: at Open, or for every read.
+    pub(super) fn take_read(&self, child: &dyn Executor) -> Chunk {
+        match self.cadence {
+            Cadence::Open | Cadence::EachRead => self.read.take(child),
+            Cadence::EachReadGrowing => self.read.take_sized(
+                self.pool.as_ref(),
+                child.ret_field_types(),
+                self.next_cap.min(self.max_chunk_size),
+                self.max_chunk_size,
+            ),
+        }
+    }
+
+    /// At Open, after the read chunk: the held chunks. Restarts the
+    /// growing capacity.
+    pub(super) fn take_held(&mut self, child: &dyn Executor) -> Vec<Chunk> {
+        self.next_cap = self.init_cap.max(1);
+        self.held
+            .iter()
+            .map(|cap| match *cap {
+                ChunkCap::Child => ChildChunk::Pooled.take(child),
+                ChunkCap::Rows(rows) => ChildChunk::Pooled.take_sized(
+                    self.pool.as_ref(),
+                    child.ret_field_types(),
+                    rows,
+                    self.max_chunk_size,
+                ),
+            })
+            .chain(self.held_typed.iter().map(|(fields, rows)| {
+                ChildChunk::Pooled.take_sized(
+                    self.pool.as_ref(),
+                    fields,
+                    *rows,
+                    self.max_chunk_size,
+                )
+            }))
+            .collect()
+    }
+
+    /// After a read of the child that returned `rows` rows: the native
+    /// window's result chunk, when the window reads the child itself.
+    pub(super) fn take_after_read(&self, rows: usize) -> Option<Chunk> {
+        let fields = self
+            .window_result
+            .as_ref()
+            .filter(|_| rows > 0 && !self.over_sort)?;
+        Some(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, rows))
+    }
+
+    /// Before the first read of the child, when the native window reads the
+    /// Sort the route replaces: the window's first fetch of the sorted rows,
+    /// which it takes before the Sort reads its child (`SortExec::next`
+    /// fetches and sorts at the first Next it is asked for).
+    pub(super) fn take_before_first_read(&self, child: &dyn Executor) -> Option<Chunk> {
+        (self.window_result.is_some() && self.over_sort).then(|| ChildChunk::Pooled.take(child))
+    }
+
+    /// Once the child ended after `rows` rows in all, when the native window
+    /// reads the Sort the route replaces: after its first fetch
+    /// ([`Self::take_before_first_read`]), each fetch that returned rows
+    /// (the Sort fills each to the max chunk size, `SortExec::next`) is
+    /// followed by its result chunk and the next fetch, the last of them
+    /// the one that ends the sorted rows. A fetch is of the child's types
+    /// and sizes, the Sort's own.
+    pub(super) fn take_after_end(&self, child: &dyn Executor, rows: usize) -> Vec<Chunk> {
+        let Some(fields) = self.window_result.as_ref().filter(|_| self.over_sort) else {
+            return Vec::new();
+        };
+        let page = self.max_chunk_size.max(1);
+        let mut chunks = Vec::new();
+        let mut left = rows;
+        while left > 0 {
+            let read = left.min(page);
+            chunks.push(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, read));
+            chunks.push(ChildChunk::Pooled.take(child));
+            left -= read;
+        }
+        chunks
+    }
+
+    /// A read returned `rows` rows: Go `fetchBuildSideRows` grows the next
+    /// chunk's capacity when a read filled its chunk.
+    pub(super) fn read_returned(&mut self, rows: usize) {
+        if self.cadence != Cadence::EachReadGrowing {
+            return;
+        }
+        let capacity = self.next_cap.min(self.max_chunk_size);
+        if rows >= capacity && self.next_cap < self.max_chunk_size {
+            self.next_cap = (self.next_cap * 2).max(rows).min(self.max_chunk_size);
         }
     }
 }
@@ -3421,12 +3741,19 @@ struct FragmentRead {
     ids: Arc<str>,
     // Set while a run is open.
     input: Option<FragmentInput>,
+    // The child chunks the native operators above the reading one take at
+    // their Open and the fragment only holds (`ChildChunks`): from its
+    // Open until the next, as native holds them.
+    _held: Vec<Chunk>,
 }
 
 struct FragmentInput {
     // None until the first read for a Projection on the native parallel
     // path, whose workers' chunks exist only from the first Next.
     chunk: Option<Chunk>,
+    // How that chunk is taken: as the native executor whose child chunk it
+    // is takes it (`ChildChunks`).
+    child_chunks: ChildChunks,
     chunk_charge: ChunkCharge,
     // On a fused recursive entry both operators follow the copy supplied
     // by CTETable, which replaces the input on every nonempty read.
@@ -3479,7 +3806,9 @@ impl NativeRead for FragmentRead {
             }
         }
         if input.chunk.is_none() {
-            let chunk = self.reader.as_deref().expect("an open child").new_chunk();
+            let chunk = input
+                .child_chunks
+                .take_read(self.reader.as_deref().expect("an open child"));
             let usage = chunk.memory_usage();
             input.chunk = Some(chunk);
             input.chunk_charge.consume(usage);
@@ -4292,21 +4621,39 @@ impl SqlFragment {
         // first Next; on the serial path, here, as the native Open.
         let deferred = matches!(chunk_charge, ChunkCharge::Floor { .. })
             && matches!(native, NativeCharge::Parallel(_));
+        // The chunks of the child's rows, taken as the native operators the
+        // fragment replaces take them (`ChildChunks`): a bare Projection's
+        // is the native ProjectionExec's own, none from the pool on its
+        // parallel path; a Selection's is the native SelectionExec's, from
+        // the pool at its Open, and a ProjectionExec over it on its serial
+        // path takes one more there, of the Selection's output.
+        let projection_chunk = ChildChunk::of_projection(self.native_workers, &self.meta);
+        let mut child_chunks = match (&chunk_charge, &self.binding.operator) {
+            (ChunkCharge::Floor { .. }, _) => ChildChunks::at_open(projection_chunk),
+            (
+                ChunkCharge::Tracker(_),
+                BoundOperator::Projection {
+                    selection: Some(_), ..
+                },
+            ) if projection_chunk == ChildChunk::Pooled => ChildChunks::at_open(ChildChunk::Pooled)
+                .holding(&self.meta, [ChunkCap::Rows(self.meta.init_cap())]),
+            (ChunkCharge::Tracker(_), _) => ChildChunks::at_open(ChildChunk::Pooled),
+        };
         // Only a fused recursive Selection + Projection is guaranteed to
         // read CTETable directly here. Its Next replaces the entire request
-        // with a delta copy, or just resets it at EOF. Borrowing a pooled
-        // chunk would hold unused columns and size both charges from an
-        // unrelated statement. Start empty and charge the copy at read time.
+        // with a delta copy, or just resets it at EOF, as it replaces the
+        // native SelectionExec's: the Projection's charge follows each copy.
         let cte_projection_floor = floor
             .as_ref()
             .filter(|_| self.cte_delta && selection_meter.is_some())
             .cloned();
+        let chunk = (!deferred).then(|| child_chunks.take_read(child.child()));
+        // Taken after the chunk read into, as the native operators above
+        // the reading one open after it.
+        child._held = child_chunks.take_held(child.child());
         let input = FragmentInput {
-            chunk: if cte_projection_floor.is_some() {
-                Some(Chunk::default())
-            } else {
-                (!deferred).then(|| child.child().new_chunk())
-            },
+            chunk,
+            child_chunks,
             chunk_charge,
             cte_projection_floor,
             schema: schema.clone(),

@@ -9274,6 +9274,164 @@ fn an_apply_charges_its_inner_list_and_cache_like_go() {
     );
 }
 
+/// The statements of the Go capture below, in order, on fresh sessions under
+/// the process's routing switch: each lookup operator's memory cell, and how
+/// many statements had a TiForth route root (its `boundary:{` item).
+/// What one memory cell of [`index_lookup_allocator_charges`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocatorCell {
+    /// A charge of chunks from the session allocator, in the Go capture.
+    Pool,
+    /// The same, outside the Go capture: the lookup under the parallel
+    /// Projection, whose own cell is not a pool effect.
+    PoolUncaptured,
+    /// A parallel ProjectionExec's own charge, in the Go capture. Its workers
+    /// take unpooled first chunks, so it shows how the Projection is
+    /// charged, not what the allocator handed out. A route, which allocates
+    /// no worker output chunks for its pass-through column, charges less;
+    /// #236 asserts its real value and records the exemption (from #229).
+    ParallelProjection,
+}
+
+fn index_lookup_allocator_charges() -> (Vec<(&'static str, AllocatorCell, String)>, usize) {
+    let fresh = |rows: i32| {
+        let mut session = Session::new();
+        session
+            .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))")
+            .unwrap();
+        let values = (1..=rows)
+            .map(|i| format!("({i},{i},{i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        session
+            .run(&format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+        session
+    };
+    let mut charges = Vec::new();
+    let mut roots = 0;
+    let mut memory = |session: &mut Session, sql: &'static str, cells: &[(&str, AllocatorCell)]| {
+        let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
+        roots += usize::from(rows.iter().any(|row| row[5].contains("boundary:{")));
+        for &(operator, kind) in cells {
+            let cell = rows
+                .iter()
+                .find(|row| {
+                    row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == operator
+                })
+                .unwrap_or_else(|| panic!("{sql}: no {operator} in {rows:?}"))[7]
+                .clone();
+            charges.push((sql, kind, cell));
+        }
+    };
+    let pool = AllocatorCell::Pool;
+    let mut session = fresh(100);
+    let sql = "SELECT b, c FROM t USE INDEX(b) WHERE b > 1";
+    memory(&mut session, sql, &[("IndexLookUp_7", pool)]);
+    memory(&mut session, sql, &[("IndexLookUp_7", pool)]);
+    for (sql, cells) in [
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1",
+            &[("IndexLookUp_8", pool)][..],
+        ),
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 LIMIT 5",
+            &[("IndexLookUp_14", pool)][..],
+        ),
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 50",
+            &[
+                ("Projection_4", AllocatorCell::ParallelProjection),
+                ("IndexLookUp_9", AllocatorCell::PoolUncaptured),
+            ][..],
+        ),
+    ] {
+        let mut session = fresh(100);
+        session.run(sql).unwrap();
+        memory(&mut session, sql, cells);
+    }
+    // A table-side Selection runs in the coprocessor and draws nothing from
+    // the allocator in Go; the source's local filter scratch must not either.
+    let mut session = fresh(10);
+    for (sql, operator) in [
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5",
+            "IndexLookUp_9",
+        ),
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5",
+            "IndexLookUp_9",
+        ),
+        (
+            "SELECT b, c FROM t USE INDEX(b) WHERE b > 1 AND c > 5",
+            "IndexLookUp_8",
+        ),
+    ] {
+        memory(&mut session, sql, &[(operator, pool)]);
+    }
+    (charges, roots)
+}
+
+/// A TiForth route takes its child chunks as the native operator it stands
+/// for (`ChildChunk`: a serial Projection pools its child chunk at open, a
+/// parallel one takes an unpooled first chunk), so it leaves the session
+/// allocator as native does and the next statement's lookup tasks are
+/// charged the same. The statements of the Go capture, run by this test's
+/// own executable once with `TIDB_TIFORTH_ENABLED=off` and once with `on`:
+/// equal to each other, whatever native's own difference from Go (#227).
+/// It compares the cells charged from pool chunks, the lookup under the
+/// parallel Projection included; that Projection's own cell is how it is
+/// charged, not what the allocator handed out (its routed value: #236).
+#[test]
+fn an_index_lookup_takes_its_chunks_from_the_session_allocator_as_native_under_routes() {
+    const NAME: &str = "tests_explain::an_index_lookup_takes_its_chunks_from_the_session_allocator_as_native_under_routes";
+    if std::env::var_os("TIDB_TEST_ALLOCATOR_CHILD").is_some() {
+        let (charges, roots) = index_lookup_allocator_charges();
+        // The parallel Projection's own cell is a charge, not a pool effect.
+        for (sql, _, cell) in charges
+            .into_iter()
+            .filter(|(_, kind, _)| *kind != AllocatorCell::ParallelProjection)
+        {
+            println!("ALLOCATOR_CHARGE {sql}\t{cell}");
+        }
+        println!("ALLOCATOR_ROOTS {roots}");
+        return;
+    }
+    let run = |switch: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env("TIDB_TEST_ALLOCATOR_CHILD", "1")
+            .env("TIDB_TIFORTH_ENABLED", switch)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{switch}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let charges = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("ALLOCATOR_CHARGE "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let roots = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("ALLOCATOR_ROOTS "))
+            .and_then(|roots| roots.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("{switch}: no root count in {stdout}"));
+        (charges, roots)
+    };
+    let (native, native_roots) = run("off");
+    let (routed, routed_roots) = run("on");
+    assert_eq!(native.len(), 8, "{native:?}");
+    assert_eq!(native_roots, 0);
+    if tidb_executor::tiforth_built() {
+        assert!(routed_roots > 0, "no statement ran a TiForth route");
+    }
+    assert_eq!(routed, native);
+}
+
 /// Go's index worker decodes into one chunk from the session's allocator
 /// (`prepareHandleFetch`: `AllocPool.Alloc(indexTypes, MaxChunkSize,
 /// MaxChunkSize)`) and each table task's reader fills chunks from it
@@ -9282,51 +9440,22 @@ fn an_apply_charges_its_inner_list_and_cache_like_go() {
 /// 1,024-row column lands in a charged task chunk on a second run. Go's
 /// serial `ProjectionExec` takes its child chunk from the pool in `open`;
 /// a parallel one takes none. Values captured from a Go tidb-server, one
-/// connection per query (plain run, then EXPLAIN ANALYZE).
+/// connection per query (plain run, then EXPLAIN ANALYZE). The routed half
+/// above holds the routes to native's values, so this holds under either
+/// switch. Tracks #227: native's IndexLookUp charges 13 bytes more than Go
+/// (6.84 KB against 6.83 KB), so this fails until that is fixed.
 #[test]
 fn an_index_lookup_takes_its_chunks_from_the_session_allocator_like_go() {
-    let fresh = || {
-        let mut session = Session::new();
-        session
-            .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))")
-            .unwrap();
-        let values = (1..=100).map(|i| format!("({i},{i},{i})")).collect::<Vec<_>>().join(",");
-        session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
-        session
-    };
-    let mut session = fresh();
-    let memory = |session: &mut Session, sql: &str, operator: &str| {
-        let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
-        rows.iter()
-            .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == operator)
-            .unwrap_or_else(|| panic!("{sql}: no {operator} in {rows:?}"))[7]
-            .clone()
-    };
-    let sql = "SELECT b, c FROM t USE INDEX(b) WHERE b > 1";
-    assert_eq!(memory(&mut session, sql, "IndexLookUp_7"), "6.83 KB");
-    assert_eq!(memory(&mut session, sql, "IndexLookUp_7"), "14.1 KB");
-    for (sql, operator, expected) in [
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1", "IndexLookUp_8", "6.83 KB"),
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 LIMIT 5", "IndexLookUp_14", "9.76 KB"),
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 50", "Projection_4", "6.07 KB"),
-    ] {
-        let mut session = fresh();
-        session.run(sql).unwrap();
-        assert_eq!(memory(&mut session, sql, operator), expected, "{sql}");
-    }
-    // A table-side Selection runs in the coprocessor and draws nothing from
-    // the allocator in Go; the source's local filter scratch must not either.
-    let mut session = Session::new();
-    session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))").unwrap();
-    let values = (1..=10).map(|i| format!("({i},{i},{i})")).collect::<Vec<_>>().join(",");
-    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
-    for (sql, operator, expected) in [
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5", "IndexLookUp_9", "2.20 KB"),
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5", "IndexLookUp_9", "2.20 KB"),
-        ("SELECT b, c FROM t USE INDEX(b) WHERE b > 1 AND c > 5", "IndexLookUp_8", "10.1 KB"),
-    ] {
-        assert_eq!(memory(&mut session, sql, operator), expected, "{sql}");
-    }
+    let (charges, _) = index_lookup_allocator_charges();
+    let go = [
+        "6.83 KB", "14.1 KB", "6.83 KB", "9.76 KB", "6.07 KB", "2.20 KB", "2.20 KB", "10.1 KB",
+    ];
+    let charges = charges
+        .iter()
+        .filter(|(_, kind, _)| *kind != AllocatorCell::PoolUncaptured)
+        .map(|(_, _, cell)| cell.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(charges, go);
 }
 
 /// Go `NewPartialAggregate` splits a DISTINCT aggregate over a cop task too

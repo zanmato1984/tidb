@@ -581,6 +581,32 @@ impl NativeRead for JoinRead {
     }
 }
 
+/// A join side's chunks of its reader's rows (`ChildChunks`), as the native
+/// join takes them. The probe side's are never from the pool (Go
+/// `hash_join_base.go` `initializeForProbeBase`, `exec.NewFirstChunk`; V1
+/// `JoinExec::build_table`'s `probe.new_first_chunk()`, V2
+/// `HashJoinV2Executor::prepare` and `ProbeStage`'s `new_first_chunk`).
+/// The build side's are from the pool: the native V1 build takes one for
+/// every fetch at growing capacities (`JoinExec::build_table`, Go
+/// `fetchBuildSideRows`); the native V2 build takes its `concurrency + 2`
+/// recycled chunks once as its build starts (`build_worker.rs`
+/// `split_build_chunks`), where Go takes one for every fetch.
+pub(super) fn side_chunks(
+    build: bool,
+    v2: bool,
+    build_tasks: usize,
+    meta: &ExecutorMeta,
+) -> ChildChunks {
+    match (build, v2) {
+        (false, _) => ChildChunks::at_open(ChildChunk::First),
+        (true, false) => ChildChunks::per_read_growing(meta),
+        (true, true) => ChildChunks::at_open(ChildChunk::Pooled).holding(
+            meta,
+            std::iter::repeat(ChunkCap::Child).take(build_tasks + 1),
+        ),
+    }
+}
+
 pub(in crate::driver::physical_builder) enum BuiltJoin {
     Delegated(Box<dyn Executor>),
     Native([Box<dyn Executor>; 2]),
@@ -671,19 +697,16 @@ pub(in crate::driver::physical_builder) fn executor(
     let [left, right] = readers;
     let [left_id, right_id] = input_ids;
     let [left_binding, right_binding] = inputs;
+    // Each side's chunks of its reader's rows, as the native join takes
+    // them (`ChildChunks`, `side_chunks`).
+    let [left_chunks, right_chunks] =
+        [0, 1].map(|side| side_chunks(side == build, v2, tasks.build_tasks.get(), &meta));
     // Input edge `edge`: the plan's left (0) or right (1) child.
-    let make_reader = |reader, id, binding, edge| {
+    let make_reader = |reader, id, binding, chunks, edge| {
         Arc::new(Mutex::new(Reader {
             id,
             binding,
-            native: Source {
-                reader,
-                input: None,
-                boundary: boundary.clone(),
-                edge,
-                read_trace: false,
-                rows_read: Arc::default(),
-            },
+            native: Source::new(reader, chunks, boundary, edge, Arc::default()),
             chunk_tracker: None,
             needs_close: false,
         }))
@@ -709,8 +732,8 @@ pub(in crate::driver::physical_builder) fn executor(
     }
     Ok(BuiltJoin::Delegated(Box::new(SqlHashJoin {
         readers: [
-            make_reader(left, left_id, left_binding, 0),
-            make_reader(right, right_id, right_binding, 1),
+            make_reader(left, left_id, left_binding, left_chunks, 0),
+            make_reader(right, right_id, right_binding, right_chunks, 1),
         ],
         id,
         build,
