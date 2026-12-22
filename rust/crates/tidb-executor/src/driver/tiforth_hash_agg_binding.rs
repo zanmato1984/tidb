@@ -29,8 +29,8 @@ pub(super) struct TypedAggregate {
     pub(super) native: Arc<[FieldType]>,
     /// The bound Arrow input when the aggregate takes some NOT NULL columns'
     /// NULLs from the page: those fields are nullable. Without it a page
-    /// binds under `schema`, and a NULL in a field the bound input declares
-    /// NOT NULL fails at input (`Input::page`).
+    /// binds under `schema`. Either way a page converts as every input page
+    /// does (`tiforth_sql_projection::input_page_under`).
     pub(super) carrier: Option<SchemaRef>,
     /// The result schema the host receives, with the declared nullability
     /// of each output (docs/requirements.md#declared-not-null-at-host-receipt).
