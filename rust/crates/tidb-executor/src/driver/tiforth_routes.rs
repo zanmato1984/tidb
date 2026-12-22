@@ -1,5 +1,6 @@
 //! Record the executor that actually opens. Builders may discard speculative
-//! children. Emit once per instance, after the first successful open.
+//! children. Emit once per instance, after the first successful open. A
+//! TiForth route root also records each Close ([`Closes`]).
 use super::*;
 use serde_json::json;
 use std::borrow::Cow;
@@ -249,7 +250,8 @@ struct Decision {
     delegated: bool,
     reason: Option<&'static str>,
     cause: Option<Cause>,
-    folds: Vec<(i32, String)>,
+    // Each folded node's id, operator and children.
+    folds: Vec<(i32, String, Vec<String>)>,
 }
 
 impl Decisions {
@@ -280,7 +282,7 @@ impl Decisions {
                     cause: None,
                     folds: folded
                         .iter()
-                        .map(|plan| (plan.id(), name(plan).to_owned()))
+                        .map(|plan| (plan.id(), name(plan).to_owned(), children(plan)))
                         .collect(),
                 },
             );
@@ -402,6 +404,105 @@ impl Decisions {
         let lines = decision.lines(plan, stmt, enabled);
         Opens::new(lines)
     }
+
+    #[cfg(feature = "tiforth")]
+    /// The close records of the TiForth route rooted at `plan_id` in
+    /// `memory`'s statement, under its opens' statement; `None` when no
+    /// receipt is recorded.
+    pub(super) fn closes(&self, memory: &crate::StatementMemory, plan_id: i32) -> Option<Closes> {
+        if capture::on() {
+            return Some(Closes {
+                stmt: None,
+                plan_id: plan_id.to_string(),
+            });
+        }
+        sink()?;
+        let stmt = memory
+            .lifetime
+            .route_statement()
+            .or(self.label.as_deref())?;
+        Some(Closes {
+            stmt: Some(stmt.into()),
+            plan_id: plan_id.to_string(),
+        })
+    }
+}
+
+/// Where a TiForth route root writes a close record at each Close: the
+/// statement and plan id of its opens ([`Decisions::closes`]).
+#[cfg(feature = "tiforth")]
+#[derive(Clone)]
+pub(super) struct Closes {
+    // `None`: captured by a test (`capture`).
+    stmt: Option<Arc<str>>,
+    plan_id: String,
+}
+
+#[cfg(feature = "tiforth")]
+impl Closes {
+    /// [`Opens::decoded`]'s Projection.
+    pub(super) fn decoded(memory: &crate::StatementMemory) -> Option<Self> {
+        if capture::on() {
+            return Some(Self {
+                stmt: None,
+                plan_id: "decoded/2".to_owned(),
+            });
+        }
+        let stmt = memory
+            .lifetime
+            .route_statement()
+            .filter(|_| sink().is_some())?;
+        Some(Self {
+            stmt: Some(stmt.into()),
+            plan_id: "decoded/2".to_owned(),
+        })
+    }
+
+    /// Writes the record of one Close: `boundary`, what the route
+    /// converted since its last Close.
+    pub(super) fn record(
+        &self,
+        boundary: &super::tiforth_route_stats::TiForthBoundary,
+    ) -> Result<(), crate::ExecError> {
+        let closed = Closed {
+            plan_id: self.plan_id.clone(),
+            imports: boundary.imports(),
+            exports: boundary.exports(),
+            import_pages: boundary.in_pages,
+            export_pages: boundary.out_pages,
+            import_ns: boundary.in_ns,
+            export_ns: boundary.out_ns,
+        };
+        let Some(stmt) = &self.stmt else {
+            capture::close(closed);
+            return Ok(());
+        };
+        let line = json!({
+            "host": "rust-tidb", "stmt": &**stmt, "plan_id": closed.plan_id, "switch": "on",
+            "record": "close", "imports": closed.imports, "exports": closed.exports,
+            "import_pages": closed.import_pages, "export_pages": closed.export_pages,
+            "import_ns": closed.import_ns, "export_ns": closed.export_ns,
+        });
+        sink()
+            .ok_or_else(|| std::io::Error::other("missing route sink"))
+            .and_then(|sink| sink.append(&format!("{line}\n")))
+            .map_err(|e| crate::ExecError::internal(format!("write SQL executor routes: {e}")))
+    }
+}
+
+/// One close record of the receipt (`Closes::record`).
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
+pub(super) struct Closed {
+    pub(super) plan_id: String,
+    /// Input edges a page was converted in over.
+    pub(super) imports: u64,
+    /// Output edges a page was written out over (0 or 1).
+    pub(super) exports: u64,
+    pub(super) import_pages: u64,
+    pub(super) export_pages: u64,
+    pub(super) import_ns: u64,
+    pub(super) export_ns: u64,
 }
 
 #[derive(Default)]
@@ -430,9 +531,11 @@ impl Opens {
         } else {
             ("decoded/1", "MemTable", "host")
         };
+        let children: &[&str] = if projection { &["decoded/1"] } else { &[] };
         let row = json!({
-            "host": "rust-tidb", "stmt": stmt, "plan_id": id, "operator": operator,
-            "engine": engine, "switch": if memory.tiforth_enabled() { "on" } else { "off" },
+            "host": "rust-tidb", "stmt": stmt, "plan_id": id, "children": children,
+            "operator": operator, "engine": engine,
+            "switch": if memory.tiforth_enabled() { "on" } else { "off" },
         });
         Self::new(format!("{row}\n"))
     }
@@ -496,6 +599,14 @@ fn name(plan: &PhysicalPlan) -> &str {
     }
 }
 
+/// The ids of `plan`'s children in the original plan.
+fn children(plan: &PhysicalPlan) -> Vec<String> {
+    plan.children()
+        .iter()
+        .map(|child| child.id().to_string())
+        .collect()
+}
+
 fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
     use PhysicalPlan::*;
     Some(match plan {
@@ -519,6 +630,8 @@ fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Row {
     pub(super) node: String,
+    /// The ids of the node's children in the original plan.
+    pub(super) children: Vec<String>,
     pub(super) operator: String,
     pub(super) engine: &'static str,
     /// The inventory reason and cause of a native node, with the switch on.
@@ -531,12 +644,14 @@ impl Decision {
         let id = plan.id().to_string();
         let mut rows = Vec::new();
         let mut emit = |node: String,
+                        children: Vec<String>,
                         operator: &str,
                         engine: &'static str,
                         reason: Option<(&'static str, Cause)>,
                         folded: bool| {
             rows.push(Row {
                 node,
+                children,
                 operator: operator.to_owned(),
                 engine,
                 reason: reason.map(|(reason, cause)| {
@@ -550,14 +665,29 @@ impl Decision {
             });
         };
         if self.delegated {
-            emit(id.clone(), name(plan), "tiforth", None, false);
-            for (fold, operator) in &self.folds {
-                emit(fold.to_string(), operator, "tiforth", None, true);
+            emit(
+                id.clone(),
+                children(plan),
+                name(plan),
+                "tiforth",
+                None,
+                false,
+            );
+            for (fold, operator, below) in &self.folds {
+                emit(
+                    fold.to_string(),
+                    below.clone(),
+                    operator,
+                    "tiforth",
+                    None,
+                    true,
+                );
             }
         } else if let Some(reason) = self.reason {
             let cause = self.cause.clone().unwrap_or(Cow::Borrowed("unrecorded"));
             emit(
                 id.clone(),
+                children(plan),
                 name(plan),
                 "native",
                 Some((reason, cause)),
@@ -567,13 +697,14 @@ impl Decision {
             // No check recorded this native node: a gap in the receipt.
             emit(
                 id.clone(),
+                children(plan),
                 name(plan),
                 "native",
                 Some((reason, Cow::Borrowed("unrecorded"))),
                 false,
             );
         } else {
-            emit(id.clone(), name(plan), "host", None, false);
+            emit(id.clone(), children(plan), name(plan), "host", None, false);
             // The host driver and its matching computation are distinct work.
             let join = match plan {
                 PhysicalPlan::Apply(p) => Some((
@@ -606,6 +737,7 @@ impl Decision {
                 let cause = |part: &str| Cow::Owned(format!("{driver}.{part}"));
                 emit(
                     format!("{id}/match"),
+                    Vec::new(),
                     name(plan),
                     "native",
                     Some((reason, cause("match"))),
@@ -615,6 +747,7 @@ impl Decision {
                     if !filters.is_empty() {
                         emit(
                             format!("{id}/{side}"),
+                            Vec::new(),
                             "Selection",
                             "native",
                             Some((reason, cause(&format!("{side}_conditions")))),
@@ -626,6 +759,7 @@ impl Decision {
             if matches!(plan, PhysicalPlan::UnionScan(p) if !p.conditions.is_empty()) {
                 emit(
                     format!("{id}/conditions"),
+                    Vec::new(),
                     "Selection",
                     "native",
                     Some(("R17", Cow::Borrowed("union_scan.conditions"))),
@@ -640,8 +774,9 @@ impl Decision {
         let mut lines = String::new();
         for row in self.rows(plan, enabled) {
             let mut line = json!({
-                "host":"rust-tidb", "stmt":stmt, "plan_id":row.node, "operator":row.operator,
-                "engine":row.engine, "switch":if enabled { "on" } else { "off" },
+                "host":"rust-tidb", "stmt":stmt, "plan_id":row.node, "children":row.children,
+                "operator":row.operator, "engine":row.engine,
+                "switch":if enabled { "on" } else { "off" },
             });
             if let Some((reason, cause)) = &row.reason {
                 line["reason"] = json!(reason);
@@ -659,21 +794,46 @@ impl Decision {
     }
 }
 
-/// Tests read the receipt rows of the builds `rows` runs, without a sink.
+/// Tests read the receipt rows of the builds `rows` runs, and the close
+/// records of the roots `closes` builds and runs, without a sink.
 pub(super) mod capture {
-    use super::Row;
+    use super::{Closed, Row};
     use std::cell::RefCell;
 
     thread_local! {
         static ROWS: RefCell<Option<Vec<Row>>> = const { RefCell::new(None) };
+        static CLOSES: RefCell<Option<Vec<Closed>>> = const { RefCell::new(None) };
     }
 
     pub(in super::super) fn on() -> bool {
-        cfg!(test) && ROWS.with_borrow(Option::is_some)
+        cfg!(test) && (ROWS.with_borrow(Option::is_some) || CLOSES.with_borrow(Option::is_some))
     }
 
     pub(super) fn push(rows: Vec<Row>) {
-        ROWS.with_borrow_mut(|captured| captured.get_or_insert_default().extend(rows));
+        ROWS.with_borrow_mut(|captured| {
+            if let Some(captured) = captured {
+                captured.extend(rows);
+            }
+        });
+    }
+
+    #[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
+    pub(super) fn close(closed: Closed) {
+        CLOSES.with_borrow_mut(|captured| {
+            if let Some(captured) = captured {
+                captured.push(closed);
+            }
+        });
+    }
+
+    /// The close records the route roots built and closed in `run` write
+    /// on this thread.
+    #[cfg(all(test, feature = "tiforth"))]
+    pub(in super::super) fn closes<T>(run: impl FnOnce() -> T) -> (T, Vec<Closed>) {
+        let previous = CLOSES.replace(Some(Vec::new()));
+        let result = run();
+        let closes = CLOSES.replace(previous).unwrap_or_default();
+        (result, closes)
     }
 
     /// The rows the builds in `run` record on this thread.

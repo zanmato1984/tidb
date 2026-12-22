@@ -2209,8 +2209,10 @@ impl tidb_txnkv::Response for ScopedResponse {
 struct Source {
     reader: Box<dyn Executor>,
     input: Option<ChargedChunk>,
-    // The route's conversions, its reads' pages counted in.
+    // The route's conversions, its reads' pages counted in on input edge
+    // `edge` (`Boundary::inlet`).
     boundary: Arc<Boundary>,
+    edge: u32,
     // The partition-window fixture's per-read line, switched when the source
     // opens rather than on every read.
     read_trace: bool,
@@ -2317,9 +2319,15 @@ impl Source {
                     native,
                     memory,
                     carrier,
-                    &self.boundary,
+                    self.boundary.inlet(self.edge),
                 ),
-                None => input_page(&input.chunk, schema, native, memory, &self.boundary),
+                None => input_page(
+                    &input.chunk,
+                    schema,
+                    native,
+                    memory,
+                    self.boundary.inlet(self.edge),
+                ),
             }
             .map(|page| Some((page, None)))
             .map_err(|e| diagnostic(statement, e));
@@ -2338,7 +2346,7 @@ impl Source {
             &passthrough.sent,
             memory,
             carrier,
-            &self.boundary,
+            self.boundary.inlet(self.edge),
         )
         .map_err(|e| diagnostic(statement, e))?;
         // The read Chunk's bytes move from the reader chunk's tracker to the
@@ -2710,6 +2718,8 @@ pub(super) fn executor(
             reader,
             input: None,
             boundary: boundary.clone(),
+            // Both halves of a split scan read the one child.
+            edge: 0,
             read_trace: false,
             rows_read: Arc::clone(&rows_read),
         })));
@@ -2845,6 +2855,7 @@ fn make_window_executor(
             reader,
             input: None,
             boundary: boundary.clone(),
+            edge: 0,
             read_trace: false,
             rows_read: Arc::clone(&rows_read),
         }))],

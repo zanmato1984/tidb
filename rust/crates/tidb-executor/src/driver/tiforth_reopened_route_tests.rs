@@ -43,9 +43,15 @@ const SETUP: &[&str] = &[
     "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
     "CREATE TABLE u (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
     "CREATE TABLE pk (id BIGINT NOT NULL PRIMARY KEY CLUSTERED, k BIGINT, v BIGINT)",
+    // The HashJoin route's inputs: two columns, a nullable BIGINT key and a
+    // NOT NULL BIGINT id (`tiforth_sql_hashjoin::bind_input`).
+    "CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
+    "CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
     "INSERT INTO t VALUES (1,10,1,1),(2,20,2,2),(3,30,3,3),(4,40,4,4),(5,50,5,5)",
     "INSERT INTO u VALUES (1,1,10,0),(2,2,20,0),(2,3,21,0),(3,1,30,0),(3,4,31,0),(3,5,32,0),(5,2,50,0),(5,2,51,0)",
     "INSERT INTO pk VALUES (10,1,100),(20,2,200),(30,2,300),(40,3,400)",
+    "INSERT INTO lhs VALUES (1,1),(2,2),(3,NULL),(4,3)",
+    "INSERT INTO rhs VALUES (10,1),(20,2),(30,2),(40,NULL)",
 ];
 
 struct Fixture {
@@ -434,6 +440,71 @@ fn route_roots_report_their_boundary_conversions() {
                     "{sql}: {plan} {info}"
                 );
             }
+        }
+    }
+}
+
+/// With a route receipt recorded, a route's root writes a close record at
+/// each Close: the input edges it converted pages in over (`imports`) and
+/// whether it delivered pages to its parent (`exports`). A Projection route
+/// reads one input and a HashJoin route two, each closed once; a Window on
+/// a serial Apply's inner side closes once per outer row. With every node
+/// native, none is written.
+#[test]
+fn route_roots_write_their_close_records() {
+    use super::tiforth_routes::capture;
+    let fixture = Fixture::new();
+    let (_, window_sql, _, _, _) = CASES[0];
+    let projection = "SELECT v + w FROM t WHERE a > 2";
+    // A HashJoin route sits under a Projection that reorders its columns.
+    let hash_join =
+        "SELECT /*+ HASH_JOIN(l, r) */ r.id, l.k, l.id FROM lhs l JOIN rhs r ON l.k = r.k";
+    // The statement, its routes, the root's operator, its input edges and
+    // whether it is reopened.
+    let cases: [(&str, &[Route], &str, u64, bool); 3] = [
+        (projection, ALL_ON, "Projection", 1, false),
+        (hash_join, ALL_ON, "HashJoin", 2, false),
+        (window_sql, WINDOW_STREAM_AGG, "Window", 1, true),
+    ];
+    for (sql, grants, root, imports, reopened) in cases {
+        let (native, closes) = capture::closes(|| fixture.run(sql, OFF));
+        assert!(closes.is_empty(), "{sql}: native {closes:?}");
+        let (run, closes) = capture::closes(|| fixture.run(sql, grants));
+        let (mut got, mut want) = (run.rows.clone(), native.rows.clone());
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{sql}");
+        let id = run
+            .table
+            .iter()
+            .find_map(|entry| {
+                let (name, id) = entry.plan.rsplit_once('_')?;
+                (name == root).then(|| id.to_owned())
+            })
+            .unwrap_or_else(|| panic!("{sql}: no {root} in the plan"));
+        let at_root: Vec<_> = closes
+            .iter()
+            .filter(|closed| closed.plan_id == id)
+            .collect();
+        assert!(
+            !at_root.is_empty(),
+            "{sql}: {root}_{id} wrote no close record: {closes:?}"
+        );
+        assert_eq!(at_root.len() > 1, reopened, "{sql}: {closes:?}");
+        for closed in at_root {
+            assert_eq!(
+                (closed.imports, closed.exports),
+                (imports, 1),
+                "{sql}: {closed:?}"
+            );
+            assert!(
+                closed.import_pages >= imports && closed.export_pages > 0,
+                "{sql}: {closed:?}"
+            );
+            assert!(
+                closed.import_ns > 0 && closed.export_ns > 0,
+                "{sql}: {closed:?}"
+            );
         }
     }
 }

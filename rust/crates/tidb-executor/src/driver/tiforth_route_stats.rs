@@ -17,7 +17,8 @@
 //! handles are `None` and the route's executor is not wrapped.
 //!
 //! The route's root also reports its [`Boundary`]: the time and bytes of
-//! its conversions between native Chunks and Arrow pages.
+//! its conversions between native Chunks and Arrow pages, and, when a route
+//! receipt is recorded, its close record (`tiforth_routes::Closes`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,7 @@ use tidb_execdetails::runtime_stats::{
 use tidb_executor_internal_exec::Executor;
 use tidb_expr::schema::Schema;
 
+use super::tiforth_routes::Closes;
 use super::BuildState;
 
 impl BuildState {
@@ -111,12 +113,14 @@ impl SegmentStats {
 }
 
 /// A route's boundary: its conversions of a native Chunk into an Arrow page
-/// (in: `stamped_input_page`, the COUNT key page) and of Arrow rows into the
-/// parent's Chunk (out: `write_page`), each timed once at its outermost
-/// entry. Counted on every page; the root reports them
-/// ([`RouteStats::boundary`]).
+/// (in: `stamped_input_page`, the COUNT key page, through an [`Inlet`]) and
+/// of Arrow rows into the parent's Chunk (out: `write_page`), each timed
+/// once at its outermost entry. Counted on every page; the root reports
+/// them ([`RouteStats::boundary`]).
 #[derive(Default)]
 pub(super) struct Boundary {
+    // Bit `i`: a page converted in over the route's input edge `i`.
+    in_edges: AtomicU64,
     in_pages: AtomicU64,
     in_ns: AtomicU64,
     in_bytes: AtomicU64,
@@ -127,23 +131,14 @@ pub(super) struct Boundary {
 }
 
 impl Boundary {
-    /// Times `convert`, a native Chunk's conversion into a page. Its bytes
-    /// are the page's buffers, allocated while the Chunk is live: the
-    /// overlap of the two.
-    pub(super) fn convert_in<E>(
-        &self,
-        convert: impl FnOnce() -> Result<Arc<RecordBatch>, E>,
-    ) -> Result<Arc<RecordBatch>, E> {
-        let start = Instant::now();
-        let page = convert();
-        add_elapsed(&self.in_ns, start);
-        if let Ok(page) = &page {
-            self.in_pages.fetch_add(1, Ordering::Relaxed);
-            let bytes = u64::try_from(page.get_array_memory_size()).unwrap_or(u64::MAX);
-            self.in_bytes.fetch_add(bytes, Ordering::Relaxed);
-            self.peak_bytes.fetch_max(bytes, Ordering::Relaxed);
+    /// The route's input edge `edge`: its plan child at that index (a
+    /// HashJoin's left 0 and right 1; every reader of a one-child route,
+    /// split halves included, 0).
+    pub(super) fn inlet(&self, edge: u32) -> Inlet<'_> {
+        Inlet {
+            boundary: self,
+            edge: edge.min(u64::BITS - 1),
         }
-        page
     }
 
     /// Times `convert`, a page's rows written into `req`. Its bytes are the
@@ -170,6 +165,7 @@ impl Boundary {
     fn take(&self) -> TiForthBoundary {
         let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
         TiForthBoundary {
+            in_edges: take(&self.in_edges),
             in_pages: take(&self.in_pages),
             in_ns: take(&self.in_ns),
             in_bytes: take(&self.in_bytes),
@@ -178,6 +174,39 @@ impl Boundary {
             out_bytes: take(&self.out_bytes),
             peak_bytes: take(&self.peak_bytes),
         }
+    }
+}
+
+/// One input edge of a route's [`Boundary`] ([`Boundary::inlet`]): the
+/// pages it converts in count there, and on this edge.
+#[derive(Clone, Copy)]
+pub(super) struct Inlet<'a> {
+    boundary: &'a Boundary,
+    edge: u32,
+}
+
+impl Inlet<'_> {
+    /// Times `convert`, a native Chunk's conversion into a page. Its bytes
+    /// are the page's buffers, allocated while the Chunk is live: the
+    /// overlap of the two.
+    pub(super) fn convert_in<E>(
+        self,
+        convert: impl FnOnce() -> Result<Arc<RecordBatch>, E>,
+    ) -> Result<Arc<RecordBatch>, E> {
+        let counts = self.boundary;
+        let start = Instant::now();
+        let page = convert();
+        add_elapsed(&counts.in_ns, start);
+        if let Ok(page) = &page {
+            counts
+                .in_edges
+                .fetch_or(1u64 << self.edge, Ordering::Relaxed);
+            counts.in_pages.fetch_add(1, Ordering::Relaxed);
+            let bytes = u64::try_from(page.get_array_memory_size()).unwrap_or(u64::MAX);
+            counts.in_bytes.fetch_add(bytes, Ordering::Relaxed);
+            counts.peak_bytes.fetch_max(bytes, Ordering::Relaxed);
+        }
+        page
     }
 }
 
@@ -194,6 +223,9 @@ const TP_TIFORTH_BOUNDARY: i32 = 100;
 /// out:<time>/<bytes>/<n> pages}` in EXPLAIN ANALYZE).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TiForthBoundary {
+    /// The route's input edges a page was converted in over: bit `i` for
+    /// its plan child `i` ([`Self::imports`]).
+    pub in_edges: u64,
     /// Native Chunks converted into Arrow pages, one per page.
     pub in_pages: u64,
     /// Nanoseconds converting native Chunks into Arrow pages.
@@ -212,6 +244,19 @@ pub struct TiForthBoundary {
 }
 
 impl TiForthBoundary {
+    /// Input edges over which at least one page was converted in.
+    #[must_use]
+    pub fn imports(&self) -> u64 {
+        u64::from(self.in_edges.count_ones())
+    }
+
+    /// Output edges over which at least one page was written out: the
+    /// route's one, when it delivered a page.
+    #[must_use]
+    pub fn exports(&self) -> u64 {
+        u64::from(self.out_pages > 0)
+    }
+
     /// The boundary the route rooted at `plan_id` registered in `coll`,
     /// summed over its Closes; `None` when it registered none.
     #[must_use]
@@ -250,6 +295,7 @@ impl tidb_execdetails::RuntimeStats for TiForthBoundary {
 
     fn merge(&mut self, other: &dyn tidb_execdetails::RuntimeStats) {
         if let Some(other) = other.as_any().downcast_ref::<Self>() {
+            self.in_edges |= other.in_edges;
             self.in_pages = self.in_pages.saturating_add(other.in_pages);
             self.out_pages = self.out_pages.saturating_add(other.out_pages);
             self.in_ns = self.in_ns.saturating_add(other.in_ns);
@@ -288,9 +334,18 @@ pub(super) struct RouteStats {
     /// HashAgg a route replaces: the statement's stats, the plan id and the
     /// native partial and final workers.
     hash_agg: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64, (usize, usize))>,
-    /// The route's [`Boundary`]: the statement's stats, the root's plan id
-    /// and the counts, registered at each Close.
-    boundary: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64, Arc<Boundary>)>,
+    /// The route's [`Boundary`], taken at each Close.
+    boundary: Option<RootBoundary>,
+}
+
+/// What a route's root does with its [`Boundary`] at each Close.
+struct RootBoundary {
+    counts: Arc<Boundary>,
+    /// The statement's stats and the root's plan id it registers them
+    /// under, when the statement collects runtime stats.
+    stats: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64)>,
+    /// The root's close record, when a route receipt is recorded.
+    closes: Option<Closes>,
 }
 
 impl RouteStats {
@@ -347,31 +402,41 @@ impl RouteStats {
         self
     }
 
-    /// The route rooted at `plan_id` reports `boundary` there: each Close
-    /// registers what it converted since the last.
+    /// The route rooted at `plan_id` of `memory`'s statement reports
+    /// `boundary` there: each Close registers what it converted since the
+    /// last, and writes it as the root's close record.
     pub(super) fn boundary(
         self,
         state: &BuildState,
+        memory: &crate::StatementMemory,
         plan_id: i32,
         boundary: &Arc<Boundary>,
     ) -> Self {
         let source = (!state.untraced)
             .then(|| state.executor_runtime_stats_source.clone())
             .flatten();
-        self.boundary_to(source, plan_id, boundary)
+        let closes = state.decisions.closes(memory, plan_id);
+        self.boundary_to(source, closes, plan_id, boundary)
     }
 
     /// [`Self::boundary`] into `source`, the statement's runtime stats when
-    /// it collects them.
+    /// it collects them, and `closes`, the root's close records when a
+    /// receipt is recorded.
     pub(super) fn boundary_to(
         mut self,
         source: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
+        closes: Option<Closes>,
         plan_id: i32,
         boundary: &Arc<Boundary>,
     ) -> Self {
-        self.boundary = source
+        let stats = source
             .filter(|_| plan_id > 0)
-            .map(|source| (source, i64::from(plan_id), boundary.clone()));
+            .map(|source| (source, i64::from(plan_id)));
+        self.boundary = (stats.is_some() || closes.is_some()).then(|| RootBoundary {
+            counts: boundary.clone(),
+            stats,
+            closes,
+        });
         self
     }
 
@@ -414,8 +479,9 @@ impl RouteStats {
         }
     }
 
-    /// `total`: the route's Open, Next and Close time.
-    fn close(&self, elapsed: Duration, total: Duration) {
+    /// `total`: the route's Open, Next and Close time. Fails when the
+    /// root's close record cannot be written.
+    fn close(&self, elapsed: Duration, total: Duration) -> Result<(), crate::ExecError> {
         // Pages handed up after the route's last Next (its run joined at
         // Close): recorded with no time of their own.
         for segment in &self.segments {
@@ -450,9 +516,16 @@ impl RouteStats {
             stats.add_final_wall_time(since);
             source.register_stats(*plan_id, Box::new(stats.snapshot()));
         }
-        if let Some((source, plan_id, boundary)) = &self.boundary {
-            source.register_stats(*plan_id, Box::new(boundary.take()));
+        let Some(root) = &self.boundary else {
+            return Ok(());
+        };
+        let boundary = root.counts.take();
+        if let Some((source, plan_id)) = &root.stats {
+            source.register_stats(*plan_id, Box::new(boundary));
         }
+        root.closes
+            .as_ref()
+            .map_or(Ok(()), |closes| closes.record(&boundary))
     }
 }
 
@@ -510,8 +583,8 @@ impl Executor for RouteStatsExec {
             Duration::ZERO
         };
         self.total += elapsed;
-        self.stats.close(elapsed, std::mem::take(&mut self.total));
-        result
+        let recorded = self.stats.close(elapsed, std::mem::take(&mut self.total));
+        result.and(recorded)
     }
 
     fn schema(&self) -> &Schema {
@@ -685,7 +758,12 @@ mod tests {
             .mirror(state.covered_stats(6))
             .projection_concurrency(&state, 7, 3)
             .hash_agg_workers(&state, 6, Some((2, 3)))
-            .boundary(&state, 7, &Arc::default());
+            .boundary(
+                &state,
+                &crate::StatementMemory::default(),
+                7,
+                &Arc::default(),
+            );
         assert!(
             route.mirrors.is_empty()
                 && route.segments.is_empty()
@@ -697,7 +775,8 @@ mod tests {
 
     /// The root registers its route's conversions at each Close: the bytes
     /// of the pages converted in and of the rows written out since the
-    /// last, summed over Closes, as one `boundary` item.
+    /// last, summed over Closes, as one `boundary` item, and the input
+    /// edges they came over. Each Close writes its own close record.
     #[test]
     fn the_root_reports_its_boundary() {
         use tidb_datatype::FieldTypeCode;
@@ -708,21 +787,15 @@ mod tests {
             ..BuildState::default()
         };
         let boundary = Arc::<Boundary>::default();
-        let mut route = RouteStats::default()
-            .boundary(&state, 7, &boundary)
-            .wrap(Box::new(Pages {
-                meta: ExecutorMeta::new(Schema::new(vec![]), 7, 32, 32),
-                pages: [].into(),
-                handed_up: Box::new(|_| {}),
-                calls: 0,
-            }));
         let types = [FieldType::new(FieldTypeCode::LongLong)];
-        // One page of four BIGINTs in and its rows out, per Open and Close;
-        // out counts the rows' bytes, what the Chunk's use grew by.
-        let convert = || {
+        // One page of four BIGINTs in over input edge `edge` and its rows
+        // out, per Open and Close; out counts the rows' bytes, what the
+        // Chunk's use grew by.
+        let convert = |edge| {
             let values: arrow_array::ArrayRef =
                 Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3, 4]));
             let page = boundary
+                .inlet(edge)
                 .convert_in(|| RecordBatch::try_from_iter([("a", values)]).map(Arc::new))
                 .unwrap();
             let mut req = Chunk::new(&types, 4, 4);
@@ -742,12 +815,40 @@ mod tests {
         };
         assert_eq!(TiForthBoundary::reported(&coll, 7), None);
         let mut sizes = vec![];
-        for _ in 0..2 {
-            route.open().unwrap();
-            sizes.push(convert());
-            route.close().unwrap();
+        // Built and run with its close records captured.
+        let ((), closes) = super::super::tiforth_routes::capture::closes(|| {
+            let memory = crate::StatementMemory::default();
+            let mut route = RouteStats::default()
+                .boundary(&state, &memory, 7, &boundary)
+                .wrap(Box::new(Pages {
+                    meta: ExecutorMeta::new(Schema::new(vec![]), 7, 32, 32),
+                    pages: [].into(),
+                    handed_up: Box::new(|_| {}),
+                    calls: 0,
+                }));
+            for edge in 0..2 {
+                route.open().unwrap();
+                sizes.push(convert(edge));
+                route.close().unwrap();
+            }
+        });
+        // One record per Close: one input edge, one output edge each.
+        assert_eq!(closes.len(), 2, "{closes:?}");
+        for closed in &closes {
+            assert_eq!(closed.plan_id, "7");
+            assert_eq!((closed.imports, closed.exports), (1, 1), "{closed:?}");
+            assert_eq!(
+                (closed.import_pages, closed.export_pages),
+                (1, 1),
+                "{closed:?}"
+            );
         }
         let reported = TiForthBoundary::reported(&coll, 7).expect("the root reported its boundary");
+        // Merged over Closes: the edges either Close converted over.
+        assert_eq!(
+            (reported.in_edges, reported.imports(), reported.exports()),
+            (0b11, 2, 1)
+        );
         assert_eq!(reported.in_bytes, sizes[0].0 + sizes[1].0);
         assert_eq!(reported.out_bytes, sizes[0].1 + sizes[1].1);
         assert!(reported.out_bytes >= 2 * 4 * 8, "{reported:?}");

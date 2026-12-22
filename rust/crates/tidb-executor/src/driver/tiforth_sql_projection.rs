@@ -1,7 +1,7 @@
 //! Opt-in streaming fragment over the native child's resolved SQL output.
 //! Only this adapter knows about TiDB Chunk layout, plan IDs or SQL metadata.
 
-use super::tiforth_route_stats::Boundary;
+use super::tiforth_route_stats::{Boundary, Inlet};
 use super::tiforth_routes::{self, OrDecline};
 use super::*;
 use crate::ExecError;
@@ -997,7 +997,7 @@ impl ComposedRoot<'_> {
                 .segment(selection_stats)
                 .segment(limit_stats)
                 .projection_concurrency(state, projection_id, native_workers)
-                .boundary(state, projection_id, &boundary)
+                .boundary(state, &ctx.statement_memory(), projection_id, &boundary)
                 .wrap(executor);
             // The producer records stage RU during execution. Preserve the
             // host's panic/killer boundary around the result handoff, with
@@ -1048,7 +1048,7 @@ impl ComposedRoot<'_> {
                 let stats = super::tiforth_route_stats::RouteStats::default()
                     .segment(binding.selection_stats())
                     .projection_concurrency(state, projection_id, native_workers)
-                    .boundary(state, projection_id, &boundary);
+                    .boundary(state, &ctx.statement_memory(), projection_id, &boundary);
                 let executor = binding.retained_executor(
                     reader,
                     output,
@@ -1083,7 +1083,7 @@ impl ComposedRoot<'_> {
                         &conversions,
                     );
                     let selected = super::tiforth_route_stats::RouteStats::default()
-                        .boundary(state, selection.id(), &conversions)
+                        .boundary(state, &ctx.statement_memory(), selection.id(), &conversions)
                         .wrap(selected);
                     state.decisions.delegated(selection, &[]);
                     state.decisions.delegated(self.projection, &[]);
@@ -1115,7 +1115,7 @@ impl ComposedRoot<'_> {
             let executor = super::tiforth_route_stats::RouteStats::default()
                 .segment(covered)
                 .projection_concurrency(state, projection_id, native_workers)
-                .boundary(state, projection_id, &boundary)
+                .boundary(state, &ctx.statement_memory(), projection_id, &boundary)
                 .wrap(executor);
             return Ok(BuiltSelection::Projected(state.meter(
                 self.projection,
@@ -1321,7 +1321,7 @@ impl Binding {
     }
 
     /// The pull route at `tasks` BP tasks: 1 for a Selection, whose native
-    /// executor is serial.
+    /// executor is serial. Its conversions count in `boundary`.
     pub(super) fn executor(
         self,
         reader: Box<dyn Executor>,
@@ -1330,8 +1330,11 @@ impl Binding {
         reader_id: i32,
         operator_id: i32,
         tasks: usize,
+        boundary: &Arc<Boundary>,
     ) -> Box<dyn Executor> {
-        Box::new(self.fragment(reader, meta, statement, reader_id, operator_id, tasks))
+        let mut fragment = self.fragment(reader, meta, statement, reader_id, operator_id, tasks);
+        fragment.boundary = boundary.clone();
+        Box::new(fragment)
     }
 
     /// As [`Self::executor`], a Projection standing for a native
@@ -1905,9 +1908,9 @@ pub(super) fn input_page(
     schema: &SchemaRef,
     native: &[FieldType],
     memory: &HostMemory,
-    boundary: &Boundary,
+    inlet: Inlet<'_>,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    input_selection_page(chunk, schema, native, memory, boundary)
+    input_selection_page(chunk, schema, native, memory, inlet)
 }
 
 fn checked_average_subtotal_count(count: u64) -> Result<i64, ArrowError> {
@@ -2046,9 +2049,9 @@ pub(super) fn input_page_under(
     native: &[FieldType],
     memory: &HostMemory,
     carrier: &SchemaRef,
-    boundary: &Boundary,
+    inlet: Inlet<'_>,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, Some(carrier), None, boundary)
+    stamped_input_page(chunk, schema, native, memory, Some(carrier), None, inlet)
 }
 
 /// [`input_page_under`] of the Chunk columns `slots` only: field `i` of
@@ -2061,7 +2064,7 @@ pub(super) fn input_page_of(
     slots: &[usize],
     memory: &HostMemory,
     carrier: &SchemaRef,
-    boundary: &Boundary,
+    inlet: Inlet<'_>,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
     stamped_input_page(
         chunk,
@@ -2070,7 +2073,7 @@ pub(super) fn input_page_of(
         memory,
         Some(carrier),
         Some(slots),
-        boundary,
+        inlet,
     )
 }
 
@@ -2079,14 +2082,14 @@ fn input_selection_page(
     schema: &SchemaRef,
     native: &[FieldType],
     memory: &HostMemory,
-    boundary: &Boundary,
+    inlet: Inlet<'_>,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, None, None, boundary)
+    stamped_input_page(chunk, schema, native, memory, None, None, inlet)
 }
 
 /// Every native page's conversion into an input page, its date and
-/// DECIMAL columns' (`read_*`) included, counted in the route's
-/// `boundary`.
+/// DECIMAL columns' (`read_*`) included, counted in the route's boundary
+/// on its input edge (`inlet`).
 fn stamped_input_page(
     chunk: &Chunk,
     schema: &SchemaRef,
@@ -2094,9 +2097,9 @@ fn stamped_input_page(
     memory: &HostMemory,
     carrier: Option<&SchemaRef>,
     slots: Option<&[usize]>,
-    boundary: &Boundary,
+    inlet: Inlet<'_>,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    boundary.convert_in(|| convert_input_page(chunk, schema, native, memory, carrier, slots))
+    inlet.convert_in(|| convert_input_page(chunk, schema, native, memory, carrier, slots))
 }
 
 fn convert_input_page(
@@ -3546,7 +3549,8 @@ impl NativeRead for FragmentRead {
                     .expect("an open child")
                     .ret_field_types(),
                 &input.memory,
-                &input.boundary,
+                // A fragment reads its one child.
+                input.boundary.inlet(0),
             )
             .map(Some)
             .map_err(|e| diagnostic(&self.statement, e))
@@ -4847,7 +4851,7 @@ mod carried_page_tests {
             &page_schema(logical),
             &input_types,
             &memory,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
 
@@ -5045,7 +5049,7 @@ mod carried_page_tests {
             &native,
             &memory,
             &declared,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
         assert!(page.schema().field(0).is_nullable());
@@ -5062,7 +5066,7 @@ mod carried_page_tests {
             &native,
             &memory,
             &carrier,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
         assert!(Arc::ptr_eq(clean.schema_ref(), &carrier));
@@ -5075,7 +5079,7 @@ mod carried_page_tests {
             &native,
             &memory,
             &carrier,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
@@ -5085,9 +5089,14 @@ mod carried_page_tests {
         assert_eq!(page.column(1).null_count(), 0);
 
         // Without a carrier (Projection and Selection input) the same.
-        let relaxed =
-            input_selection_page(&chunk, &declared, &native, &memory, &Boundary::default())
-                .unwrap();
+        let relaxed = input_selection_page(
+            &chunk,
+            &declared,
+            &native,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
         assert!(relaxed.schema().field(0).is_nullable());
         assert!(!relaxed.schema().field(1).is_nullable());
         assert!(relaxed.column(0).is_null(1));
@@ -5104,8 +5113,14 @@ mod carried_page_tests {
         let declared = bigints([false, false]);
         let carrier = bigints([true, false]);
         let (clean, native) = bigint_chunk(&[(Some(1), 10), (Some(2), 20)]);
-        let page = input_selection_page(&clean, &declared, &native, &memory, &Boundary::default())
-            .unwrap();
+        let page = input_selection_page(
+            &clean,
+            &declared,
+            &native,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
         assert!(page.column(0).nulls().is_none());
         let page = input_page_under(
@@ -5114,7 +5129,7 @@ mod carried_page_tests {
             &native,
             &memory,
             &declared,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
@@ -5124,7 +5139,7 @@ mod carried_page_tests {
             &native,
             &memory,
             &carrier,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
@@ -5133,9 +5148,14 @@ mod carried_page_tests {
         // Row 1's NULL is not selected: the page is rows 0 and 2.
         let (mut filtered, _) = bigint_chunk(&[(Some(1), 10), (None, 20), (Some(3), 30)]);
         filtered.set_sel(Some(vec![0, 2]));
-        let page =
-            input_selection_page(&filtered, &declared, &native, &memory, &Boundary::default())
-                .unwrap();
+        let page = input_selection_page(
+            &filtered,
+            &declared,
+            &native,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
         assert_eq!(page.num_rows(), 2);
         assert_eq!(page.column(0).null_count(), 0);
@@ -5145,7 +5165,7 @@ mod carried_page_tests {
             &native,
             &memory,
             &declared,
-            &Boundary::default(),
+            Boundary::default().inlet(0),
         )
         .unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
@@ -5374,13 +5394,24 @@ mod batch_page_tests {
 
         // Into Arrow: the page without a selection (whole buffers) against
         // the same rows under an identity selection (the row loops).
-        let page =
-            input_selection_page(&native, &schema, &types, &memory, &Boundary::default()).unwrap();
+        let page = input_selection_page(
+            &native,
+            &schema,
+            &types,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
         let mut selected = native_chunk(&types, &appends);
         selected.set_sel(Some((0..ROWS).collect()));
-        let by_row =
-            input_selection_page(&selected, &schema, &types, &memory, &Boundary::default())
-                .unwrap();
+        let by_row = input_selection_page(
+            &selected,
+            &schema,
+            &types,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
         for (slot, (name, _, _)) in kinds.iter().enumerate() {
             let (bulk, rows) = (page.column(slot).to_data(), by_row.column(slot).to_data());
             assert_eq!(bulk, rows, "{name}");
