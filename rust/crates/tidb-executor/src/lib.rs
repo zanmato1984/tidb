@@ -408,3 +408,10 @@ mod tiforth_window_tcp_probe;
 
 #[cfg(feature = "tiforth")]
 mod tiforth_hashjoin_tcp_probe;
+
+/// Whether this build carries the TiForth adapter (`tiforth` feature): a
+/// test whose expectation differs on the TiForth route reads it together
+/// with the process switch.
+pub fn tiforth_built() -> bool {
+    cfg!(feature = "tiforth")
+}
