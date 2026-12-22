@@ -8890,7 +8890,7 @@ fn query_build_state(ctx: &crate::StmtContext) -> BuildState {
 }
 
 #[cfg(all(test, feature = "tiforth"))]
-fn query_build_state_with(_ctx: &crate::StmtContext, eligible: &[Route]) -> BuildState {
+fn query_build_state_with(ctx: &crate::StmtContext, eligible: &[Route]) -> BuildState {
     BuildState {
         switch_override: Some(!eligible.is_empty()),
         route_policy: RoutePolicy::for_statement(!eligible.is_empty()).restrict_to(RouteSet::of(eligible)),
@@ -10257,7 +10257,6 @@ pub(crate) use row_executor_trace::storage_plan;
 pub struct CapturedRoute {
     /// The plan node (`<plan id>` or `<plan id>/<part>`).
     pub node: String,
-    /// The operator the record names (the receipt's `operator` column).
     pub operator: String,
     /// `tiforth`, `native` or `host`.
     pub engine: &'static str,

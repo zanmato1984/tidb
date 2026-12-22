@@ -3,6 +3,7 @@
 use super::input::Input;
 use crate::ExecError;
 use arrow_schema::{ArrowError, SchemaRef};
+use broken_pipeline::traits::arrow::Batch;
 use broken_pipeline::{
     CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedResumer,
     SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext, ThreadId,
@@ -16,7 +17,6 @@ use tiforth_collation::CollationError;
 use tiforth_functions::{
     aggregate::{AggregateCall, CountArgument, CountMode, DistinctCountError},
     cast::CivilTimeZone,
-    sql_key::SqlKeyError,
 };
 use tiforth_memory::HostMemory;
 use tiforth_operator::{
@@ -30,7 +30,6 @@ use tiforth_operator::{
     ordering::OrderingError,
     scalar_agg::ScalarAgg,
     slot_projection::SlotProjection,
-    Batch,
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
@@ -506,14 +505,12 @@ impl Error {
     pub(super) fn native_error(&self) -> Option<ExecError> {
         match self {
             // Match the native executor's 1105/HY000 for a failed DISTINCT
-            // or group key. Neither the wrapper nor the Rust variant is
-            // client text.
-            Self::Operator(
-                AggregateError::Distinct(DistinctCountError::Collation(error))
-                | AggregateError::Key(SqlKeyError::Collation(error)),
-            ) => Some(ExecError::internal(match error {
-                CollationError::UnimplementedPinyinKey => "implement me",
-            })),
+            // key. Neither the wrapper nor the Rust variant is client text.
+            Self::Operator(AggregateError::Distinct(DistinctCountError::Collation(error))) => {
+                Some(ExecError::internal(match error {
+                    CollationError::UnimplementedPinyinKey => "implement me",
+                }))
+            }
             Self::Operator(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
                 tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()),
             )),
@@ -529,17 +526,14 @@ impl Error {
 }
 
 #[test]
-fn key_collation_errors_keep_native_client_text() {
+fn distinct_collation_errors_keep_native_client_text() {
     for (error, expected) in [(CollationError::UnimplementedPinyinKey, "implement me")] {
-        for failure in [
-            AggregateError::Distinct(DistinctCountError::Collation(error)),
-            AggregateError::Key(SqlKeyError::Collation(error)),
-        ] {
-            assert!(matches!(
-                Error::Operator(failure).native_error(),
-                Some(ExecError::Internal(text)) if text == expected
-            ));
-        }
+        let failure = Error::Operator(AggregateError::Distinct(DistinctCountError::Collation(
+            error,
+        )));
+        assert!(
+            matches!(failure.native_error(), Some(ExecError::Internal(text)) if text == expected)
+        );
     }
     let other = Error::Operator(AggregateError::Distinct(DistinctCountError::EmptyArguments));
     assert!(other.native_error().is_none());
@@ -560,12 +554,6 @@ impl From<OrderingError> for Error {
 impl From<ProgramError> for Error {
     fn from(error: ProgramError) -> Self {
         Self::Arrow(error.into())
-    }
-}
-
-impl From<ArrowError> for Error {
-    fn from(error: ArrowError) -> Self {
-        Self::Arrow(error)
     }
 }
 
@@ -823,7 +811,7 @@ pub(super) async fn produce(
     let statement = host.statement().clone();
     let check = move || check_statement(&statement);
     let context = context::<Types>();
-    let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, &memory, None);
+    let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, None);
     let (source, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
             let sink = bound.sink_with_cancel::<Types>(memory, check)?;

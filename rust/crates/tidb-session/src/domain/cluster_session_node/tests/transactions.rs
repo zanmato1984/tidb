@@ -91,7 +91,7 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
 /// - A Projection above the lock takes the TiForth route.
 /// - A Window above the lock stays native for its own source rule (`R45`,
 ///   `window.source`: the Window reads only a table reader or Sort), not for
-///   the lock.
+///   the lock: no `R09`.
 #[test]
 fn a_locking_read_retries_and_returns_its_rows_once() {
     if crate::domain::isolate_process_globals() {
@@ -121,6 +121,10 @@ fn a_locking_read_retries_and_returns_its_rows_once() {
         assert_eq!(read, (1..=3).map(row).collect::<Vec<_>>(), "{sql}");
         // The first lock was told to retry; the re-run locked.
         assert_eq!(cluster.lock_waits.lock().unwrap().len(), 2, "{sql}");
+        assert!(
+            routes.iter().all(|route| route.reason != Some("R09")),
+            "{sql}: {routes:?}"
+        );
         if operator == "Projection" {
             crate::tests_support::assert_tiforth_route(&routes, operator);
         } else {

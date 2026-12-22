@@ -600,10 +600,11 @@ impl ScalarFunction {
         self.cannot_convert_string_as_warning = warning;
         // The FromBinary factory sets this *after* constructing its scalar.
         // Its explicit-cast warning mode is not the implicit fatal signature,
-        // so a plan made for the old mode is dropped.
+        // so a plan made for the old mode is dropped either way.
         #[cfg(feature = "tiforth-binding")]
         {
-            self.tiforth_call = None;
+            self.tiforth_call = crate::tiforth_binding::plans_at_build()
+                .then(|| crate::tiforth_binding::plan_call(self));
         }
     }
 
@@ -705,6 +706,11 @@ impl ScalarFunction {
             like_pattern_cache: Default::default(),
             ilike_pattern_cache: Default::default(),
         };
+        #[cfg(feature = "tiforth-binding")]
+        {
+            function.tiforth_call = crate::tiforth_binding::plans_at_build()
+                .then(|| crate::tiforth_binding::plan_call(&function));
+        }
         function
     }
 

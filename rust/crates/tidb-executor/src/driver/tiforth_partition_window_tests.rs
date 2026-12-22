@@ -68,12 +68,12 @@ impl NativeRead for Pages {
 #[derive(Default)]
 struct Pass(AtomicUsize);
 
-impl PipeOperator<TiForthTypes> for Pass {
+impl PipeOperator<ArrowTypes> for Pass {
     fn name(&self) -> &str {
         "pass"
     }
 
-    fn pipe(&self, _: &BpContext, _: TaskId, input: Option<Batch>) -> OpResult {
+    fn pipe(&self, _: &BpContext, _: TaskId, input: Option<Page>) -> OpResult {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(match input {
             Some(page) => OpOutput::PipeEven(page),
@@ -177,7 +177,7 @@ fn run_partition_with(
         RunReport::default(),
     );
     let host = run.host("tidb-tiforth-partition-test", partition.io_lanes());
-    let input = host.input_with_pulls::<TiForthTypes>(
+    let input = host.input_with_pulls::<ArrowTypes>(
         "TiDB TableReader",
         Arc::new(Mutex::new(partition.traced(Pages {
             id,
@@ -187,7 +187,7 @@ fn run_partition_with(
         }))),
         None,
     );
-    let sink = host.statement_outlet::<TiForthTypes>(partition.tasks());
+    let sink = host.outlet::<ArrowTypes>(partition.tasks(), None);
     let (go, gate) = futures::channel::oneshot::channel::<()>();
     let joined = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let joined_ = joined.clone();
@@ -392,7 +392,7 @@ fn a_rejected_stage_dispatches_nothing_and_the_run_still_joins() {
         None,
         |run| {
             run.reject_window = true;
-            run.pipe = pipe as SharedPipeOp<TiForthTypes>;
+            run.pipe = pipe as SharedPipeOp<ArrowTypes>;
         },
         || (),
     );

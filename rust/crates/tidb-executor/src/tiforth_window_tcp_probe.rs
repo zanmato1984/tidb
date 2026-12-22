@@ -1,5 +1,6 @@
 //! Disposable TCP fixture. The client sends KILL QUERY on a second connection.
 use arrow_array::RecordBatch;
+use broken_pipeline::traits::arrow::{ArrowTypes, Batch};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
 use futures::channel::oneshot;
 use serde_json::json;
@@ -8,9 +9,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tidb_memory::Tracker;
 use tidb_sqlkiller::SqlKiller;
-use tiforth_operator::{Batch, TiForthTypes};
 
-type Output = BpResult<OpOutput<Batch>, TiForthTypes>;
+type Output = BpResult<OpOutput<Batch>, ArrowTypes>;
 
 #[derive(Default)]
 struct Pages {
@@ -186,9 +186,9 @@ impl Probe {
 }
 
 pub(crate) fn wrap(
-    pipe: SharedPipeOp<TiForthTypes>,
+    pipe: SharedPipeOp<ArrowTypes>,
     probe: Option<&Arc<Probe>>,
-) -> SharedPipeOp<TiForthTypes> {
+) -> SharedPipeOp<ArrowTypes> {
     match probe {
         Some(probe) => Arc::new(Observed {
             pipe,
@@ -200,7 +200,7 @@ pub(crate) fn wrap(
 }
 
 struct Observed {
-    pipe: SharedPipeOp<TiForthTypes>,
+    pipe: SharedPipeOp<ArrowTypes>,
     probe: Arc<Probe>,
     // The last call yielded: the next one, the step the runner moves to the
     // run's I/O lane, first holds as the fixture's yield hook.
@@ -227,8 +227,8 @@ impl Observed {
             OpOutput::PipeEven(page)
             | OpOutput::SourcePipeHasMore(page)
             | OpOutput::Finished(Some(page)) => {
-                pages.output_sizes.push(page.len());
-                pages.outputs.push(Arc::downgrade(page.page()));
+                pages.output_sizes.push(page.num_rows());
+                pages.outputs.push(Arc::downgrade(page));
             }
             OpOutput::PipeYield => {
                 pages.yields += 1;
@@ -240,7 +240,7 @@ impl Observed {
     }
 }
 
-impl PipeOperator<TiForthTypes> for Observed {
+impl PipeOperator<ArrowTypes> for Observed {
     fn name(&self) -> &str {
         self.pipe.name()
     }
@@ -248,24 +248,19 @@ impl PipeOperator<TiForthTypes> for Observed {
         self.pipe.has_drain()
     }
 
-    fn pipe(
-        &self,
-        ctx: &TaskContext<TiForthTypes>,
-        task: ThreadId,
-        input: Option<Batch>,
-    ) -> Output {
+    fn pipe(&self, ctx: &TaskContext<ArrowTypes>, task: ThreadId, input: Option<Batch>) -> Output {
         self.after_yield()?;
         if let Some(input) = &input {
             let mut pages = self.probe.pages.lock().unwrap();
-            pages.input_sizes.push(input.len());
-            pages.inputs.push(Arc::downgrade(input.page()));
+            pages.input_sizes.push(input.num_rows());
+            pages.inputs.push(Arc::downgrade(input));
         }
         let output = self.pipe.pipe(ctx, task, input)?;
         self.output(&output);
         Ok(output)
     }
 
-    fn drain(&self, ctx: &TaskContext<TiForthTypes>, task: ThreadId) -> Output {
+    fn drain(&self, ctx: &TaskContext<ArrowTypes>, task: ThreadId) -> Output {
         self.after_yield()?;
         let output = self.pipe.drain(ctx, task)?;
         self.output(&output);

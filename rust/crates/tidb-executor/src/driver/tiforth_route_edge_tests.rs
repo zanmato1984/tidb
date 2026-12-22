@@ -883,7 +883,7 @@ fn concurrent_projection_builds_share_the_native_registry() {
 
 /// The switch is per statement, while a prepared plan is cached by whichever
 /// switch executes it first. A node with TiForth off plans no call as it
-/// optimizes, so a statement with TiForth on that reuses such a plan plans the
+/// builds, so a statement with TiForth on that reuses such a plan plans the
 /// calls when it binds them and takes the route. A statement with TiForth
 /// off runs a plan cached with it on without touching TiForth. The rows
 /// agree throughout.

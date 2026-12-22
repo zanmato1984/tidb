@@ -9,6 +9,7 @@ use super::product::Error as HashAggError;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
+use broken_pipeline::traits::arrow::Batch;
 #[cfg(not(feature = "tiforth-product-hash-agg"))]
 use grouped_count_probe::hashagg::HashAggError;
 use tidb_chunk::chunk::Chunk;
@@ -99,7 +100,7 @@ impl Input {
     }
 
     /// One nonempty native chunk as an input page.
-    pub(super) fn page(&self, chunk: &Chunk) -> Result<Arc<RecordBatch>, HashAggError> {
+    pub(super) fn page(&self, chunk: &Chunk) -> Result<Batch, HashAggError> {
         match &self.layout {
             Layout::Key {
                 slot,
@@ -142,7 +143,7 @@ impl Input {
         key_slot: usize,
         bitmap: bool,
         argument: Option<usize>,
-    ) -> Result<Arc<RecordBatch>, HashAggError> {
+    ) -> Result<Batch, HashAggError> {
         let rows = chunk.num_rows();
         let mut keys = ScalarLayout::<i64>::try_new(rows, 0)?.try_allocate(
             &self.memory,

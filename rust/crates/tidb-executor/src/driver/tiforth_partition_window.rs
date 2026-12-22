@@ -21,8 +21,8 @@ const QUEUE_PAGES: usize = 1;
 
 use crate::driver::physical_builder::tiforth_routes::{decline_as, OrDecline};
 
-type BpContext = TaskContext<TiForthTypes>;
-type OpResult = Result<OpOutput<Batch>, ArrowError>;
+type BpContext = TaskContext<ArrowTypes>;
+type OpResult = Result<OpOutput<Page>, ArrowError>;
 
 pub(in crate::driver::physical_builder) struct PartitionWindowBinding {
     pub(super) window: window::WindowBinding,
@@ -189,7 +189,7 @@ impl PartitionRun {
         input: SchemaRef,
         partition_keys: &[tiforth_operator::partition_keys::PartitionKey],
         sort: &Sort,
-        pipe: SharedPipeOp<TiForthTypes>,
+        pipe: SharedPipeOp<ArrowTypes>,
         memory: &HostMemory,
         sort_memory: &HostMemory,
         statement: &crate::StatementMemory,
@@ -205,7 +205,7 @@ impl PartitionRun {
         let buckets = buckets.into_iter().collect();
         let scope = statement.clone();
         let sort_sink = sort
-            .sink_with_cancel::<TiForthTypes>(sort_memory.clone(), None, move || {
+            .sink_with_cancel::<ArrowTypes>(sort_memory.clone(), None, move || {
                 check(&scope).map_err(host_error)
             })
             .map_err(|error| failure(error.into()))?;
@@ -236,14 +236,14 @@ fn host_error(error: ExecError) -> ArrowError {
 /// returned without its page, so a read the same thread runs later is
 /// traced after both.
 struct TracedInput {
-    input: SharedSourceOp<TiForthTypes>,
+    input: SharedSourceOp<ArrowTypes>,
     // Per task: the last call returned `Blocked`.
     waiting: Vec<std::sync::atomic::AtomicBool>,
     trace: Trace,
     keys: [usize; 2],
 }
 
-impl SourceOperator<TiForthTypes> for TracedInput {
+impl SourceOperator<ArrowTypes> for TracedInput {
     fn name(&self) -> &str {
         self.input.name()
     }
@@ -263,7 +263,6 @@ impl SourceOperator<TiForthTypes> for TracedInput {
                 .event(format_args!("phase=read event=blocked task={task}")),
             OpOutput::SourcePipeHasMore(page) => {
                 if self.trace.enabled {
-                    let page = page.page();
                     let keys = self.keys.map(|slot| {
                         page.column(slot)
                             .as_any()
@@ -310,7 +309,7 @@ impl<R: host_run::NativeRead> host_run::NativeRead for TracedRead<R> {
 
 struct BucketSources(Vec<BucketSource>, Trace);
 
-impl SourceOperator<TiForthTypes> for BucketSources {
+impl SourceOperator<ArrowTypes> for BucketSources {
     fn name(&self) -> &str {
         "TiForth Repartition Buckets"
     }
@@ -333,20 +332,20 @@ impl SourceOperator<TiForthTypes> for BucketSources {
 
 struct SortInput {
     statement: crate::StatementMemory,
-    sink: SharedSinkOp<TiForthTypes>,
+    sink: SharedSinkOp<ArrowTypes>,
     trace: Trace,
     // Tests: fail at this accepted page (counted here).
     #[cfg(test)]
     fault: Option<(usize, std::sync::atomic::AtomicUsize)>,
 }
 
-impl SinkOperator<TiForthTypes> for SortInput {
+impl SinkOperator<ArrowTypes> for SortInput {
     fn name(&self) -> &str {
         self.sink.name()
     }
 
-    fn sink(&self, ctx: &BpContext, task: TaskId, input: Option<Batch>) -> OpResult {
-        let rows = input.as_ref().map(|page| page.len());
+    fn sink(&self, ctx: &BpContext, task: TaskId, input: Option<Page>) -> OpResult {
+        let rows = input.as_ref().map(|page| page.num_rows());
         #[cfg(test)]
         if let (Some(_), Some((page, seen))) = (rows, &self.fault) {
             if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == *page {
@@ -365,22 +364,22 @@ impl SinkOperator<TiForthTypes> for SortInput {
         Ok(output)
     }
 
-    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+    fn frontend(&self) -> Vec<TaskGroup<ArrowTypes>> {
         self.sink.frontend()
     }
 
-    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+    fn backend(&self) -> Option<TaskGroup<ArrowTypes>> {
         self.sink.backend()
     }
 
-    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
+    fn implicit_source(&self) -> Option<SharedSourceOp<ArrowTypes>> {
         self.sink.implicit_source()
     }
 }
 
-struct SortedSource(SharedSourceOp<TiForthTypes>, Trace);
+struct SortedSource(SharedSourceOp<ArrowTypes>, Trace);
 
-impl SourceOperator<TiForthTypes> for SortedSource {
+impl SourceOperator<ArrowTypes> for SortedSource {
     fn name(&self) -> &str {
         self.0.name()
     }
@@ -390,22 +389,22 @@ impl SourceOperator<TiForthTypes> for SortedSource {
         match &output {
             OpOutput::SourcePipeHasMore(page) => self.1.event(format_args!(
                 "phase=window event=sorted_page task={task} rows={}",
-                page.len()
+                page.num_rows()
             )),
             OpOutput::Finished(page) => self.1.event(format_args!(
                 "phase=window event=sorted_eof task={task} rows={}",
-                page.as_ref().map_or(0, |p| p.len())
+                page.as_ref().map_or(0, |p| p.num_rows())
             )),
             _ => (),
         }
         Ok(output)
     }
 
-    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+    fn frontend(&self) -> Vec<TaskGroup<ArrowTypes>> {
         self.0.frontend()
     }
 
-    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+    fn backend(&self) -> Option<TaskGroup<ArrowTypes>> {
         self.0.backend()
     }
 }
@@ -438,10 +437,10 @@ impl Trace {
 /// run (`StatementRound`).
 pub(super) struct PartitionRun {
     lease: ProducerLease,
-    exchange: SharedSinkOp<TiForthTypes>,
+    exchange: SharedSinkOp<ArrowTypes>,
     buckets: Vec<BucketSource>,
-    sort: SharedSinkOp<TiForthTypes>,
-    pipe: SharedPipeOp<TiForthTypes>,
+    sort: SharedSinkOp<ArrowTypes>,
+    pipe: SharedPipeOp<ArrowTypes>,
     dop: NonZeroUsize,
     trace: Trace,
     keys: [usize; 2],
@@ -479,8 +478,8 @@ impl PartitionRun {
     pub(super) async fn run(
         self,
         host: &host_run::RunHost,
-        input: SharedSourceOp<TiForthTypes>,
-        outlet: SharedSinkOp<TiForthTypes>,
+        input: SharedSourceOp<ArrowTypes>,
+        outlet: SharedSinkOp<ArrowTypes>,
     ) -> Result<(), ExecError> {
         let Self {
             lease,
@@ -497,7 +496,7 @@ impl PartitionRun {
             reject_window,
         } = self;
         let scope = host.reader_scope().clone();
-        let context = host_run::context::<TiForthTypes>();
+        let context = host_run::context::<ArrowTypes>();
         let produce = async {
             let source = Arc::new(TracedInput {
                 input,
