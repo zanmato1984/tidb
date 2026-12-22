@@ -48,60 +48,6 @@ fn slot(expression: &Expression) -> Option<usize> {
     }
 }
 
-pub(super) fn accepts_native_projection(agg: &PhysicalHashAgg, expressions: &[Expression]) -> bool {
-    let decimal = agg
-        .agg_funcs
-        .iter()
-        .any(|agg| matches!(agg.base.name.as_str(), "sum" | "avg"));
-    let double = agg
-        .agg_funcs
-        .iter()
-        .any(|agg| VarianceAggregate::from_name(agg.base.name.as_str()).is_some());
-    if !decimal && !double {
-        return false;
-    }
-    let mut has_cast = false;
-    for expr in expressions {
-        if matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()) {
-            continue;
-        }
-        let Expression::ScalarFunction(cast) = expr else {
-            return false;
-        };
-        let [Expression::Column(column)] = cast.args.as_slice() else {
-            return false;
-        };
-        if cast.func_name.lowercase() != "cast"
-            || column.virtual_expr.is_some()
-            || !matches!(
-                column
-                    .ret_type
-                    .as_ref()
-                    .and_then(field_type)
-                    .map(|ty| ty.kind),
-                Some(SqlKind::Signed { .. } | SqlKind::Unsigned { .. })
-            )
-        {
-            return false;
-        }
-        let target = cast
-            .ret_type
-            .as_ref()
-            .and_then(result_type)
-            .map(|ty| ty.kind);
-        let eligible = match target {
-            Some(SqlKind::Decimal { .. }) => decimal,
-            Some(SqlKind::Float64) => double && cast.pb_code() == ScalarFuncSig::CastIntAsReal,
-            _ => false,
-        };
-        if !eligible {
-            return false;
-        }
-        has_cast = true;
-    }
-    has_cast
-}
-
 /// tipb `AggFunctionMode` as the shared aggregate binding names it.
 fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
     match mode {
@@ -485,17 +431,31 @@ fn bind_resolved(
             relax,
         )
     };
-    let Some((binding, check_declared)) = bind(true).transpose()? else {
+    let Some((mut binding, check_declared)) = bind(true).transpose()? else {
         return Ok(None);
     };
     if check_declared {
-        // FIRST_ROW with EmitDefault, for instance, can return NULL even
-        // with a NOT NULL argument. Keep the native fallback if the same
-        // plan bound against the declared inputs still disagrees.
-        if bind(false).transpose()?.is_none() {
+        // A result nullable only because a stored NOT NULL column was
+        // relaxed keeps the declared NOT NULL, which the host checks at
+        // receipt. One nullable under the declared inputs too (FIRST_ROW
+        // with EmitDefault, an input that is not a stored table column) is
+        // declared nullable, as TiForth infers it (#refine:#155).
+        let Some((strict, _)) = bind(false).transpose()? else {
             tiforth_routes::note("aggregate.declared_nullability");
             return Ok(None);
-        }
+        };
+        binding.declared_output = Arc::new(arrow_schema::Schema::new_with_metadata(
+            binding
+                .declared_output
+                .fields()
+                .iter()
+                .zip(strict.declared_output.fields().iter())
+                .map(|(field, strict)| {
+                    Arc::new(field.as_ref().clone().with_nullable(field.is_nullable() || strict.is_nullable()))
+                })
+                .collect::<Vec<_>>(),
+            binding.declared_output.metadata().clone(),
+        ));
     }
     Ok(Some(binding))
 }
@@ -789,7 +749,11 @@ fn bind_with_input_nullability(
         let nullable = nullable(ty);
         if result.nullable && !nullable {
             if relaxed.is_empty() {
-                return decline("aggregate.output_nullability");
+                // Nullable under the declared inputs: a plan can declare
+                // NOT NULL on a result that carries NULL natively
+                // (#refine:#155). Declare it as TiForth infers it.
+                declared.push(true);
+                continue;
             }
             check_declared = true;
         }
@@ -891,16 +855,21 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
     let binding = bind(&calls, &output).expect("nullable scalar FIRST_ROW");
     assert!(binding.bound.output_types().unwrap()[0].nullable);
 
-    // With an incompatible output declaration the same plan must stay
-    // native. EmitDefault itself makes FIRST_ROW nullable.
+    // A NOT NULL output declaration no longer keeps the plan native: only
+    // nullability is relaxed, and the route keeps the NULL that EmitDefault
+    // gives FIRST_ROW (#refine:#155).
     output.columns[0]
         .ret_type
         .as_mut()
         .unwrap()
         .add_flags(FieldTypeFlags::NOT_NULL);
+    let binding = bind(&calls, &output).expect("the declared NOT NULL is relaxed");
+    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    // Any other incompatibility still keeps it native.
+    output.columns[0].ret_type.as_mut().unwrap().set_code(FieldTypeCode::Double);
     assert!(
         bind(&calls, &output).is_none(),
-        "EmitDefault must preserve the native fallback"
+        "a different output type must preserve the native fallback"
     );
 }
 
