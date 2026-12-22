@@ -242,7 +242,7 @@ pub(super) fn build_stream(
             declared: None,
         });
         return Ok(tiforth_route_stats::RouteStats::default()
-            .boundary(state, plan.id(), &boundary)
+            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
             .wrap(executor));
     }
     state.decisions.native_declined(plan, "R37");
@@ -556,7 +556,7 @@ fn build_count(
         // (#17).
         let mut route = tiforth_route_stats::RouteStats::default()
             .hash_agg_workers(state, agg_plan.id(), native.workers)
-            .boundary(state, owner.id(), &boundary);
+            .boundary(state, &ctx.statement_memory(), owner.id(), &boundary);
         if projected {
             // The HashAgg the fused Projection covers (#17): the Projection
             // is 1:1, so its pages are the HashAgg's. The Projection
@@ -693,7 +693,7 @@ fn build_group_concat(
         // (#17).
         tiforth_route_stats::RouteStats::default()
             .hash_agg_workers(state, agg_plan.id(), native.workers)
-            .boundary(state, agg_plan.id(), &boundary)
+            .boundary(state, &ctx.statement_memory(), agg_plan.id(), &boundary)
             .wrap(executor)
     } else {
         state.decisions.native_declined(agg_plan, "R39");
@@ -1229,7 +1229,8 @@ impl NativeRead for AggRead {
         }
         let input = self.input.as_ref().expect("an open aggregate input");
         input
-            .page(chunk, &self.boundary)
+            // An aggregate reads its one child.
+            .page(chunk, self.boundary.inlet(0))
             .map(Some)
             .map_err(|e| diagnostic(&self.statement, e))
     }

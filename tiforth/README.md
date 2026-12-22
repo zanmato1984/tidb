@@ -55,7 +55,10 @@ The replay labels each subject and statement. To observe unlabeled builds
 in a standalone test process too, set `TIDB_TIFORTH_TRACE_ALL=on`.
 Each executor instance emits its route after its first successful open.
 Reopening it adds no record. A new worker or inner instance records its
-own open under the same plan ID. A failed receipt write returns an error.
+own open under the same plan ID. Each record lists the node's plan
+children. A TiForth route root also writes a close record at every Close:
+the input and output edges it converted pages over, and its pages and
+time each way. A failed receipt write returns an error.
 The shared validator is in TiForth's `tests/host-parity/routes.py`.
 
 The fixture observers only act when their harness enables them.
