@@ -591,7 +591,7 @@ fn bind_with_input_nullability(
     // the native operator aggregates it. The host checks the declared result
     // on the rows it receives (`declared_output`;
     // docs/requirements.md#declared-not-null-at-host-receipt). HashAgg keys
-    // follow the layout choice below.
+    // take their NULLs from the page (below).
     let relaxed: Vec<usize> = (0..fields.len())
         .filter(|slot| {
             relax
@@ -700,32 +700,14 @@ fn bind_with_input_nullability(
             .or_decline("aggregate.scalar_bind")?,
         )
     } else if !stream {
-        // A grouping column declared NOT NULL takes its NULLs from the page
-        // when the result does not output it: they form one NULL group, whose
-        // row the host receives without that key. Pages keep the declared
-        // conversion, so a NULL-free page carries no extra bitmap. Binding
-        // these keys' NULL flags can widen the key layout (two one-word keys
-        // leave Words2), so only such a key binds them; the other keys then
-        // share the physical layout and take their NULLs from the page too.
-        //
-        // When every NOT NULL key is output, the keys keep the declared
-        // layout and a NULL key fails at input (`Input::page`). That is the
-        // exit check's outcome: the NULL row forms a NULL group, which the
-        // result outputs with that key, and the host rejects a NULL in a
-        // declared NOT NULL output. HashAgg emits no row before it has
-        // consumed all its input, so no row reaches the host first either
-        // way; only the error text differs
-        // (docs/requirements.md#declared-not-null-at-host-receipt).
-        let output_groups: Vec<usize> = outputs
-            .iter()
-            .filter_map(|output| match output.column {
-                HashAggColumn::Group(index) => Some(groups[index]),
-                _ => None,
-            })
-            .collect();
-        let physical = groups
-            .iter()
-            .any(|slot| !schema.field(*slot).is_nullable() && !output_groups.contains(slot));
+        // A grouping column declared NOT NULL takes its NULLs from the page:
+        // they form one NULL group. The host checks that group's row where
+        // it receives it, against the key's NOT NULL declaration when the
+        // result outputs the key (`declared_output`;
+        // docs/requirements.md#declared-not-null-at-host-receipt). Pages keep
+        // the declared conversion, so a NULL-free page carries no extra
+        // bitmap.
+        let physical = groups.iter().any(|slot| !schema.field(*slot).is_nullable());
         if physical {
             carried.extend(
                 groups
@@ -1033,4 +1015,121 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     assert_eq!(page.schema_ref(), &carrier);
     assert_eq!(page.num_rows(), 3);
     assert!(page.column(0).is_null(1));
+}
+
+/// I3: a HashAgg whose result outputs its only grouping key `k`, declared
+/// NOT NULL, over a page that stores a NULL `k`. The key takes its NULLs
+/// from the page, so the page enters TiForth and the NULL rows form one
+/// NULL group. The host checks `k`'s declaration only on the rows it
+/// receives: a LIMIT that stops before the NULL group's row succeeds, and
+/// receiving that row fails with `NullabilityViolation`.
+///
+/// Before the fix every NOT NULL key that the result outputs kept the
+/// declared layout: no carrier was bound, and `Input::page` failed the page
+/// with an input `NullabilityViolation` before the aggregate saw it.
+#[test]
+fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
+    use tidb_datatype::FieldTypeFlags;
+    use tidb_exprctx::NoColumns;
+    use tidb_expression_aggregation::names;
+
+    let bigint = |not_null: bool| {
+        let mut ty = FieldType::new(FieldTypeCode::LongLong);
+        if not_null {
+            ty.add_flags(FieldTypeFlags::NOT_NULL);
+        }
+        ty.set_flen(20);
+        ty.set_decimal(0);
+        ty
+    };
+    let mut k = Column::new(1, bigint(true));
+    k.index = 0;
+    let mut v = Column::new(2, bigint(false));
+    v.index = 1;
+    let input = Schema::new(vec![k.clone(), v.clone()]);
+    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let groups = [Expression::Column(k)];
+    let first =
+        AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![groups[0].clone()], false).unwrap();
+    let count = AggFuncDesc::new(&NoColumns, names::COUNT, vec![Expression::Column(v)], false)
+        .unwrap();
+    assert!(!nullable(first.ret_type()));
+    let output = Schema::new(vec![
+        Column::new(3, first.ret_type().clone()),
+        Column::new(4, count.ret_type().clone()),
+    ]);
+    let binding = bind_resolved(
+        &[first.clone(), count.clone()],
+        &groups,
+        &output,
+        &child,
+        None,
+        false,
+        AggregateSettings::for_groups(&crate::StmtContext::for_query(), &groups).unwrap(),
+        HashAggShape::resident(NonZeroUsize::MIN),
+    )
+    .unwrap()
+    .expect("HashAgg binds");
+    assert_eq!(binding.bound.name(), "HashAgg");
+    let carrier = binding
+        .carrier
+        .clone()
+        .expect("the output key takes its NULLs from the page");
+    assert!(carrier.field(0).is_nullable());
+    // The host receives `k` under its NOT NULL declaration.
+    assert!(!binding.declared_output.field(0).is_nullable());
+
+    let (_statement, memory) = test_page_memory();
+    let input = super::input::Input::typed(
+        memory,
+        binding.schema.clone(),
+        binding.native.clone(),
+        binding.carrier.clone(),
+    );
+    let mut chunk = Chunk::new(&binding.native, 4, 4);
+    for (k, v) in [(Some(1), 10), (None, 20), (Some(1), 30)] {
+        match k {
+            Some(k) => chunk.append_int64(0, k),
+            None => chunk.append_null(0),
+        }
+        chunk.append_int64(1, v);
+    }
+    // The page takes the bound input itself, which HashAgg admits.
+    let page = input.page(&chunk).unwrap();
+    assert_eq!(page.schema_ref(), &carrier);
+    assert!(page.column(0).is_null(1));
+
+    // The groups (1, 2) and (NULL, 1) as the aggregate emits them.
+    let groups_page = RecordBatch::try_new(
+        binding.bound.output_schema().clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
+            Arc::new(Int64Array::from(vec![2, 1])) as arrow_array::ArrayRef,
+        ],
+    )
+    .unwrap();
+    let types = [first.ret_type().clone(), count.ret_type().clone()];
+    let receive = |rows: std::ops::Range<usize>| {
+        let mut req = Chunk::new(&types, 4, 4);
+        columns::write_page(
+            &groups_page,
+            rows,
+            columns::PageOutput::aggregate(
+                &binding.declared_output,
+                &binding.decimal_output_scales,
+            ),
+            &types,
+            &mut req,
+            &columns::OutputCheck::default(),
+        )
+        .map(|()| req.num_rows())
+    };
+    // A LIMIT 1 above the aggregate receives the first group only.
+    assert_eq!(receive(0..1).unwrap(), 1);
+    // Receiving the NULL group's row violates `k`'s declaration.
+    let error = receive(0..2).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("TiForth SQL fragment output: NullabilityViolation"),
+        "{error:?}"
+    );
 }

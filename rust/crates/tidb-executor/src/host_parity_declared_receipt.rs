@@ -354,13 +354,16 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.keys])),
         },
-        // The typed HashAgg route.
+        // The typed HashAgg route: the NULL key forms a NULL group, which
+        // the host rejects where it receives it in the NOT NULL `k`. Before
+        // the key took its NULLs from the page, the page was refused at
+        // input ("HashAgg input: NullabilityViolation").
         GroupedCase {
             sql: format!(
                 "SELECT /*+ HASH_AGG() */ k, COUNT(*) AS n, MAX(v) AS m FROM {table} GROUP BY k"
             ),
             stage: "HashAgg",
-            rejected: Some(Rejection::Input),
+            rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.rows, group.max])),
         },
         // The key is not output: the NULL group's row reaches the host.
@@ -430,8 +433,8 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
         let observed = observe(&fixture, &spec, &case.sql);
         check_grouped("resident", &case, &observed, enabled);
     }
-    // Two keys: the NOT NULL k binds its NULL flag only when it is not
-    // output (the key layout choice in `bind_resolved`).
+    // Two keys: the NOT NULL k takes its NULLs from the page whether or
+    // not it is output (`bind_with_input_nullability`).
     let mut pairs = BTreeMap::<_, i64>::new();
     for i in 1..=COUNT_ROWS {
         *pairs.entry((count_k(i), count_v(i))).or_default() += 1;
@@ -441,7 +444,7 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
             sql: "SELECT /*+ HASH_AGG() */ k, v, COUNT(*) AS n FROM count_receipt GROUP BY k, v"
                 .to_owned(),
             stage: "HashAgg",
-            rejected: Some(Rejection::Input),
+            rejected: Some(Rejection::Output(0)),
             expected: pairs.iter().map(|((k, v), n)| json!([k, v, n])).collect(),
         },
         GroupedCase {
@@ -519,8 +522,9 @@ fn spill_k(i: i64) -> Option<i64> {
 }
 
 /// The same routes when the native serial spill action spills: each
-/// delegated run that is not refused at input writes spill runs, and the
-/// key-dropping ones restore them.
+/// delegated run writes spill runs, and the key-dropping ones restore them.
+/// A NULL key is checked where the host receives its group, after the
+/// aggregate consumed and spilled all its input.
 #[test]
 #[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on and TIFORTH_UNIT_SPILL_PATH"]
 fn grouped_null_key_checks_declared_not_null_after_spill() {
@@ -533,8 +537,7 @@ fn grouped_null_key_checks_declared_not_null_after_spill() {
     for case in grouped_cases("count_spill_receipt", &groups) {
         let observed = observe(&fixture, &spec, &case.sql);
         check_grouped("spill", &case, &observed, enabled);
-        // A NULL key refused at input fails the statement before it spills.
-        if enabled && case.rejected != Some(Rejection::Input) {
+        if enabled {
             let writes: usize = observed
                 .events
                 .iter()
