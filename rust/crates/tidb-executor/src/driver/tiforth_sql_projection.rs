@@ -2277,7 +2277,7 @@ pub(super) fn write_page(
     req: &mut Chunk,
     checked: &OutputCheck,
 ) -> Result<(), ExecError> {
-    write_selection_page(page, rows, output, native, req, checked, None)
+    write_selection_page(page, rows, output, native, req, checked, None, Receipt::Host)
 }
 
 /// [`write_page`] into the Chunk columns `slots`: page column `i` (field `i`
@@ -2293,7 +2293,50 @@ pub(super) fn write_page_into(
     checked: &OutputCheck,
     slots: &[usize],
 ) -> Result<(), ExecError> {
-    write_selection_page(page, rows, output, native, req, checked, Some(slots))
+    write_selection_page(
+        page,
+        rows,
+        output,
+        native,
+        req,
+        checked,
+        Some(slots),
+        Receipt::Host,
+    )
+}
+
+/// [`write_page`] of rows a host callback reads inside the fragment, such as
+/// the window RANGE comparator's operands (`tiforth_sql_window::json_frame`),
+/// not rows the host receives. Each column keeps the page's physical
+/// validity, as the fragment's operators bind it, so no declared NOT NULL
+/// field is applied (docs/requirements.md#declared-not-null-at-host-receipt).
+/// The page's own schema describes it.
+pub(super) fn write_fragment_page(
+    page: &RecordBatch,
+    rows: std::ops::Range<usize>,
+    native: &[FieldType],
+    req: &mut Chunk,
+) -> Result<(), ExecError> {
+    write_selection_page(
+        page,
+        rows,
+        PageOutput::original(page.schema_ref()),
+        native,
+        req,
+        &OutputCheck::default(),
+        None,
+        Receipt::Fragment,
+    )
+}
+
+/// Who reads the rows a page write appends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    /// The host receives them: each must honour its declared NOT NULL
+    /// fields (`slice_as_declared`).
+    Host,
+    /// A host callback inside the fragment ([`write_fragment_page`]).
+    Fragment,
 }
 
 struct RetainedSqlPage {
@@ -2880,6 +2923,7 @@ pub(crate) fn check_first_row_product(raw: [u8; 40]) -> [u8; 40] {
     got
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_selection_page(
     page: &RecordBatch,
     rows: std::ops::Range<usize>,
@@ -2888,14 +2932,25 @@ fn write_selection_page(
     req: &mut Chunk,
     checked: &OutputCheck,
     slots: Option<&[usize]>,
+    receipt: Receipt,
 ) -> Result<(), ExecError> {
     let schema = output.schema;
     let at = |index: usize| slots.map_or(index, |slots| slots[index]);
-    // The rows this host receives must honour every declared NOT NULL field.
-    // A NULL outside `rows`, such as one a Selection filtered out, is allowed
-    // (docs/requirements.md#declared-not-null-at-host-receipt).
-    let page = tiforth_types::slice_as_declared(schema, page, rows)
-        .map_err(|code| ExecError::internal(format!("TiForth SQL fragment output: {code:?}")))?;
+    let page = match receipt {
+        // The rows this host receives must honour every declared NOT NULL
+        // field. A NULL outside `rows`, such as one a Selection filtered
+        // out, is allowed (docs/requirements.md#declared-not-null-at-host-receipt).
+        Receipt::Host => tiforth_types::slice_as_declared(schema, page, rows).map_err(|code| {
+            ExecError::internal(format!("TiForth SQL fragment output: {code:?}"))
+        })?,
+        // Rows read inside the fragment keep their physical validity.
+        Receipt::Fragment => {
+            if rows.start > rows.end || rows.end > page.num_rows() {
+                return Err(ExecError::internal("TiForth SQL fragment page range"));
+            }
+            page.slice(rows.start, rows.len())
+        }
+    };
     let page = &page;
     let rows = 0..page.num_rows();
     if page.num_columns() != slots.map_or(req.num_cols(), <[usize]>::len)
@@ -2912,7 +2967,8 @@ fn write_selection_page(
     if !checked.0.load(std::sync::atomic::Ordering::Relaxed) {
         // Chunk stores BinaryJSON as the same type-code byte and payload, so
         // a binary field is JSON exactly when its native type is. The page
-        // carries the declared fields (`slice_as_declared`).
+        // carries the declared fields (`slice_as_declared`), or its own
+        // (`write_fragment_page`).
         for (index, field) in schema.fields().iter().enumerate() {
             if *field.data_type() == DataType::Binary
                 && (native[at(index)].code() == FieldTypeCode::Json)

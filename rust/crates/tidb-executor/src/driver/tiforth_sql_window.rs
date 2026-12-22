@@ -928,6 +928,76 @@ mod tests {
         };
         assert!(bind_row_number(&types, constant, &[(1, false)]).is_none(), "constant key");
     }
+
+    /// I2: the host RANGE comparator's operand rows. A stored NULL in an
+    /// ORDER BY column declared NOT NULL is SQL NULL inside the fragment:
+    /// the comparator reads it as a NULL Datum, which its Datum comparison
+    /// orders. Only rows the host receives are checked against the
+    /// declaration: a page range that stops before the NULL row (a LIMIT)
+    /// is written, and one that delivers it fails with
+    /// `NullabilityViolation`.
+    ///
+    /// Before the fix the comparator built each operand row under the
+    /// declared projection, whose NOT NULL field `RecordBatch::try_new`
+    /// rejects for a NULL, and wrote it through the host-receipt check
+    /// (`write_page`), so the frame computation failed at input.
+    #[test]
+    fn range_compare_rows_read_a_stored_null_as_sql_null() {
+        use tiforth_operator::window::RangeColumn;
+
+        let fields = [bigint()];
+        let declared: SchemaRef = Arc::new(ArrowSchema::new(vec![Field::new(
+            "k",
+            DataType::Int64,
+            false,
+        )]));
+        let keys = Int64Array::from(vec![Some(5), None, Some(7)]);
+        // The window's page, whose `k` the input conversion relaxed.
+        let page = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new("k", DataType::Int64, true)])),
+            vec![Arc::new(keys.clone()) as ArrayRef],
+        )
+        .unwrap();
+        let order = [RangeColumn::Int64(keys)];
+        let compare_row = |row: usize| {
+            range_compare_row(
+                &declared,
+                RangeRow {
+                    batch: &page,
+                    row,
+                    order: &order,
+                },
+                &fields,
+                Chunk::new(&fields, 1, 1),
+            )
+        };
+        let null = compare_row(1).unwrap();
+        assert_eq!(null.num_rows(), 1);
+        assert!(null.get_row(0).is_null(0));
+        let value = compare_row(2).unwrap();
+        assert_eq!(value.num_rows(), 1);
+        assert_eq!(value.get_row(0).get_int64(0), 7);
+
+        // The host-receipt boundary over the same page.
+        let receive = |rows: std::ops::Range<usize>| {
+            let mut req = Chunk::new(&fields, 4, 4);
+            write_page(
+                &page,
+                rows,
+                PageOutput::original(&declared),
+                &fields,
+                &mut req,
+                &OutputCheck::default(),
+            )
+            .map(|()| req.num_rows())
+        };
+        assert_eq!(receive(0..1).unwrap(), 1);
+        let error = receive(0..3).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("TiForth SQL fragment output: NullabilityViolation"),
+            "{error:?}"
+        );
+    }
 }
 
 /// Whether a ROW_NUMBER partition key of `ty` compares as bytes: a key
@@ -1276,24 +1346,8 @@ fn json_frame(
     let ctx = ctx.clone();
     let meta = meta.clone();
     let compare = move |edge: FrameEdge, current: RangeRow<'_>, candidate: RangeRow<'_>| {
-        let build = |row: RangeRow<'_>| -> Result<Chunk, ExecError> {
-            let operands = row
-                .order
-                .iter()
-                .map(|column| column.as_array().slice(row.row, 1))
-                .collect();
-            let page = RecordBatch::try_new(schema.clone(), operands)
-                .map_err(|error| ExecError::internal(error.to_string()))?;
-            let mut chunk = meta.new_chunk_with_capacity(&fields, 1, 1);
-            write_page(
-                &page,
-                0..1,
-                PageOutput::original(&schema),
-                &fields,
-                &mut chunk,
-                &OutputCheck::default(),
-            )?;
-            Ok(chunk)
+        let build = |row: RangeRow<'_>| {
+            range_compare_row(&schema, row, &fields, meta.new_chunk_with_capacity(&fields, 1, 1))
         };
         let run = || -> Result<Ordering, ExecError> {
             let current = build(current)?;
@@ -1336,6 +1390,36 @@ fn json_frame(
             native,
         }),
     ))
+}
+
+/// `row` of its page's ORDER BY operands as the one-row `chunk` the host
+/// comparator evaluates its frame expressions over. `declared` is the
+/// window input's projection to the ORDER BY columns and `fields` their
+/// native types.
+///
+/// The operands are the fragment's own, not rows the host receives: a
+/// physical NULL in an ORDER BY column declared NOT NULL is SQL NULL here,
+/// which the Datum comparison orders. So the row takes its nullability from
+/// the common input conversion (`physical_validity_schema`, which reads only
+/// each operand's null count) and is written without the host-receipt check
+/// (`write_fragment_page`). The host checks the declaration only on the rows
+/// it receives (docs/requirements.md#declared-not-null-at-host-receipt).
+fn range_compare_row(
+    declared: &SchemaRef,
+    row: RangeRow<'_>,
+    fields: &[FieldType],
+    mut chunk: Chunk,
+) -> Result<Chunk, ExecError> {
+    let operands: Vec<ArrayRef> = row
+        .order
+        .iter()
+        .map(|column| column.as_array().slice(row.row, 1))
+        .collect();
+    let schema = physical_validity_schema(declared, |index| operands[index].null_count() != 0);
+    let page = RecordBatch::try_new(schema, operands)
+        .map_err(|error| ExecError::internal(error.to_string()))?;
+    write_fragment_page(&page, 0..1, fields, &mut chunk)?;
+    Ok(chunk)
 }
 
 pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowError) -> ExecError {
