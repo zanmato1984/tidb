@@ -23,8 +23,8 @@ use tiforth_operator::{
     aggregate::AggregateError,
     expression_program::ProgramError,
     hash_agg::{
-        GlobalGroupConcat, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggSerialSpill,
-        HashAggSpill,
+        GlobalGroupConcat, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute,
+        HashAggSerialSpill, HashAggShape, HashAggSpill,
     },
     ordered_agg::OrderedAgg,
     ordering::OrderingError,
@@ -38,7 +38,7 @@ use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
 };
 
-use super::spill_io;
+use super::{SpillKind, spill_io};
 #[cfg(test)]
 pub(crate) use spill_io::pause_next_spill_seal;
 
@@ -656,6 +656,18 @@ fn check_statement(statement: &crate::StatementMemory) -> Result<(), ArrowError>
         .map_err(|stop| ArrowError::ComputeError(stop.to_mysql_error().to_string()))
 }
 
+pub(super) fn hash_agg_shape(tasks: NonZeroUsize, spill: SpillKind) -> HashAggShape {
+    let route = match spill {
+        SpillKind::None => HashAggRoute::Resident,
+        SpillKind::SerialSpill => HashAggRoute::SerialSpill,
+        SpillKind::Spilling => HashAggRoute::Spill,
+    };
+    HashAggShape {
+        route,
+        ..HashAggShape::resident(tasks)
+    }
+}
+
 /// Bind the COUNT key route. The logical key keeps its declared
 /// nullability `key_nullable`. A NOT NULL key binds with native source
 /// validity: a physical NULL in a page forms one NULL group, and the result's
@@ -667,7 +679,7 @@ pub(super) fn bind(
     native_key: usize,
     key_nullable: bool,
     time_zone: CivilTimeZone,
-    tasks: NonZeroUsize,
+    shape: HashAggShape,
 ) -> Result<HashAgg, Error> {
     let argument = match argument {
         CountArgument::Column(slot) if slot == native_key => CountArgument::Column(0),
@@ -723,7 +735,7 @@ pub(super) fn bind(
         LogicalSchema::new(field).map_err(AggregateError::from)?,
         plan,
         time_zone,
-        tasks,
+        shape,
         NonZeroUsize::new(32).unwrap(),
     )?)
 }

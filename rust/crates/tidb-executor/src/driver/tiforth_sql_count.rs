@@ -428,13 +428,19 @@ fn build_count(
                 #[cfg(feature = "tiforth-product-hash-agg")]
                 let typed_binding = if mode == Mode::Run {
                     tiforth_routes::forget();
-                    typed::bind(agg_plan, agg, child.as_ref(), None, settings, plan.tasks)?.map(
-                        |bound| CountBinding {
-                            product: ProductBinding::Typed(bound),
-                            output_order: None,
-                            projectable: false,
-                        },
-                    )
+                    typed::bind(
+                        agg_plan,
+                        agg,
+                        child.as_ref(),
+                        None,
+                        settings,
+                        product::hash_agg_shape(plan.tasks, plan.spill),
+                    )?
+                    .map(|bound| CountBinding {
+                        product: ProductBinding::Typed(bound),
+                        output_order: None,
+                        projectable: false,
+                    })
                 } else {
                     None
                 };
@@ -635,7 +641,7 @@ fn build_group_concat(
         child.as_ref(),
         Some(&proof),
         settings,
-        plan.tasks,
+        product::hash_agg_shape(plan.tasks, plan.spill),
     )? {
         if matches!(reader_plan, PhysicalPlan::Projection(_)) {
             sql_proof_trace!(
@@ -1408,9 +1414,15 @@ impl Executor for SqlCountExec {
                     _ => None,
                 };
                 let input = input::Input::new(memory.clone(), *slot, *nullable, counted);
-                let bound =
-                    product::bind(&input, *argument, *slot, *nullable, *time_zone, self.tasks)
-                        .map_err(|e| diagnostic(&self.statement, e))?;
+                let bound = product::bind(
+                    &input,
+                    *argument,
+                    *slot,
+                    *nullable,
+                    *time_zone,
+                    product::hash_agg_shape(self.tasks, self.spill),
+                )
+                .map_err(|e| diagnostic(&self.statement, e))?;
                 let bound = product::BoundAggregate::Single(bound);
                 // The rows this host receives: [key, count] or the
                 // CountProjection's slots of them, as declared.

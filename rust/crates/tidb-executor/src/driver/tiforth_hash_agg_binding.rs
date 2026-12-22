@@ -13,7 +13,7 @@ use tiforth_host_binding::{
 use tiforth_operator::{
     hash_agg::{
         GlobalGroupConcat, GlobalGroupConcatMode, HashAgg, HashAggColumn, HashAggOutput,
-        HashAggPlan,
+        HashAggPlan, HashAggShape,
     },
     ordered_agg::{OrderedAgg, OrderedAggPlan},
     ordering::SortDirection,
@@ -404,7 +404,7 @@ pub(super) fn bind(
     child: &dyn Executor,
     group_concat: Option<&GroupConcatProof>,
     settings: AggregateSettings,
-    tasks: NonZeroUsize,
+    shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
     let Some(descriptors) = resolved_descriptors(&agg.agg_funcs, child.schema())? else {
         return Ok(decline("aggregate.descriptors"));
@@ -422,7 +422,7 @@ pub(super) fn bind(
         group_concat,
         false,
         settings,
-        tasks,
+        shape,
     )
 }
 
@@ -456,7 +456,7 @@ pub(super) fn bind_stream(
         None,
         true,
         settings,
-        tasks,
+        HashAggShape::resident(tasks),
     )
 }
 
@@ -468,9 +468,7 @@ fn bind_resolved(
     group_concat: Option<&GroupConcatProof>,
     stream: bool,
     settings: AggregateSettings,
-    // The input tasks of a HashAgg or ScalarAgg; GlobalGroupConcat and
-    // OrderedAgg run one.
-    tasks: NonZeroUsize,
+    shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
     let bind = |relax| {
         bind_with_input_nullability(
@@ -481,7 +479,7 @@ fn bind_resolved(
             group_concat,
             stream,
             settings,
-            tasks,
+            shape,
             relax,
         )
     };
@@ -510,7 +508,7 @@ fn bind_with_input_nullability(
     group_concat: Option<&GroupConcatProof>,
     stream: bool,
     settings: AggregateSettings,
-    tasks: NonZeroUsize,
+    shape: HashAggShape,
     relax: bool,
 ) -> Option<Result<(TypedAggregate, bool), DriverError>> {
     let groups = group_items.iter().map(slot).collect::<Option<Vec<_>>>().or_decline("aggregate.group_not_column")?;
@@ -685,7 +683,7 @@ fn bind_with_input_nullability(
                 carrier(&schema, &carried),
                 logical,
                 ScalarAggPlan { calls, outputs },
-                tasks,
+                shape.input_tasks,
                 empty_input,
             )
             .or_decline("aggregate.scalar_bind")?,
@@ -736,12 +734,12 @@ fn bind_with_input_nullability(
                 logical,
                 plan,
                 settings.time_zone,
-                tasks,
+                shape,
                 page_rows,
             )
             .or_decline("aggregate.hash_bind")?
         } else {
-            HashAgg::bind(input, logical, plan, settings.time_zone, tasks, page_rows)
+            HashAgg::bind(input, logical, plan, settings.time_zone, shape, page_rows)
                 .or_decline("aggregate.hash_bind")?
         })
     } else {
@@ -864,7 +862,7 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
             None,
             false,
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
-            NonZeroUsize::MIN,
+            HashAggShape::resident(NonZeroUsize::MIN),
         )
         .unwrap()
     };
