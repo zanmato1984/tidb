@@ -669,8 +669,7 @@ pub(super) fn hash_agg_shape(tasks: NonZeroUsize, spill: SpillKind) -> HashAggSh
 }
 
 /// Bind the COUNT key route. The logical key keeps its declared
-/// nullability `key_nullable`. A NOT NULL key binds with native source
-/// validity: a physical NULL in a page forms one NULL group, and the result's
+/// nullability `key_nullable`. A physical NULL forms one NULL group and the result's
 /// receiver checks the declaration (`SqlCountExec`'s exit check). A non-key
 /// COUNT column counts by the validity `input` carries as its second field.
 pub(super) fn bind(
@@ -725,12 +724,7 @@ pub(super) fn bind(
             },
         ],
     };
-    let bind = if key_nullable {
-        HashAgg::bind
-    } else {
-        HashAgg::bind_with_native_source_validity
-    };
-    Ok(bind(
+    Ok(HashAgg::bind(
         schema,
         LogicalSchema::new(field).map_err(AggregateError::from)?,
         plan,
@@ -740,9 +734,7 @@ pub(super) fn bind(
     )?)
 }
 
-/// The result schema a host receives from `bound`: its Arrow fields with
-/// the declared nullability of each output. A grouping key bound with native
-/// source validity has a nullable Arrow field over a NOT NULL declaration.
+/// The result schema the host checks when it receives aggregate pages.
 pub(super) fn declared_output(bound: &BoundAggregate) -> SchemaRef {
     let schema = bound.output_schema();
     let Some(types) = bound.output_types() else {

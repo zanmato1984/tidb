@@ -4689,7 +4689,87 @@ pub(super) use tiforth_sql_push::hashjoin;
 #[cfg(test)]
 mod carried_page_tests {
     use super::*;
-    use tidb_datatype::FieldTypeCode;
+    use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags};
+    use tidb_expr::{constant::Constant, new_function::new_function};
+
+    #[test]
+    fn projection_receipt_uses_the_wire_nullability() {
+        let ctx = crate::StmtContext::for_query();
+        let memory = tidb_tiforth_statement::bind_page(&ctx.statement_memory()).unwrap();
+        let mut bigint = FieldType::new(FieldTypeCode::LongLong);
+        bigint.add_flags(FieldTypeFlags::NOT_NULL);
+        let fields = [LogicalField {
+            id: 1,
+            name: "c",
+            sql_type: field_type(&bigint).unwrap(),
+            nullable: false,
+        }];
+        let logical = LogicalSchema::new(&fields).unwrap();
+        let input_types = [bigint.clone()];
+        let mut input = Chunk::new(&input_types, 2, 2);
+        input.append_int64(0, 7);
+        input.append_null(0);
+        let input = input_selection_page(&input, &page_schema(logical), &input_types, &memory).unwrap();
+
+        for is_nullable in [true, false] {
+            let mut column = Column::new(1, bigint.clone());
+            column.index = 0;
+            let mut expression = new_function(
+                &ctx,
+                "plus",
+                FieldType::new(FieldTypeCode::Unspecified),
+                vec![
+                    Expression::Column(column),
+                    Expression::Constant(Constant::new(Datum::Int(1), bigint.clone())),
+                ],
+            )
+            .unwrap();
+            let Expression::ScalarFunction(function) = &mut expression else {
+                panic!("PLUS over a column must remain a call");
+            };
+            let field = function.ret_type.as_mut().unwrap();
+            if is_nullable {
+                field.del_flag(FieldTypeFlags::NOT_NULL);
+            } else {
+                field.add_flags(FieldTypeFlags::NOT_NULL);
+            }
+            let result_type = field.clone();
+            let expressions = std::slice::from_mut(&mut expression);
+            tiforth_binding::plan_unplanned(expressions);
+            let binding = bind_projection(
+                expressions,
+                vec![("x".into(), result_type.clone())],
+                logical,
+                None,
+                &ctx,
+                &mut false,
+            )
+            .unwrap()
+            .expect("the native output declaration admits this bound call");
+            let BoundOperator::Projection { outputs, .. } = &binding.operator else {
+                panic!("expected Projection");
+            };
+            assert!(!outputs[0].1.result_type().nullable);
+            assert_eq!(binding.output_schema.field(0).is_nullable(), is_nullable);
+            let projection = binding.compile_projection(outputs, logical, memory.clone()).unwrap();
+            let projected = projection.project(&input);
+            if is_nullable {
+                let page = projected.unwrap();
+                let native = [result_type];
+                let mut chunk = Chunk::new(&native, 2, 2);
+                write_page(&page, 0..2, binding.page_output(), &native, &mut chunk, &OutputCheck::default())
+                    .unwrap();
+                // Go 455ad14a: SELECT c + 1 with stored [7, NULL] and NOT NULL c.
+                assert_eq!(chunk.get_row(0).get_datum_row(&native), vec![Datum::Int(8)]);
+                assert_eq!(chunk.get_row(1).get_datum_row(&native), vec![Datum::Null]);
+            } else {
+                assert!(matches!(
+                    projected,
+                    Err(ProgramError::Layout(tiforth_types::ErrorCode::NullabilityViolation))
+                ));
+            }
+        }
+    }
 
     #[test]
     fn truncated_string_keeps_native_condition_and_lengths() {
