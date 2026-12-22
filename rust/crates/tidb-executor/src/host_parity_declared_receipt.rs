@@ -21,7 +21,10 @@ struct Observed {
 }
 
 fn observe(fixture: &Fixture, spec: &Value, sql: &str) -> Observed {
-    let ctx = fixture.ctx(spec);
+    observe_in(fixture, fixture.ctx(spec), sql)
+}
+
+fn observe_in(fixture: &Fixture, ctx: crate::StmtContext, sql: &str) -> Observed {
     let before = ctx.statement_memory().stmt_tracker().bytes_consumed();
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
@@ -781,4 +784,113 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
         },
     ));
     check_argument_cases(cases, enabled);
+}
+
+const WINDOW_ROWS: i64 = 64;
+
+// Row 30 stores a NULL in v, in the first 32-row reader page.
+fn window_v(id: i64) -> Option<i64> {
+    (id != 30).then_some(id * 3)
+}
+
+/// The window route (I4): JSON_ARRAYAGG over a RANGE frame on the ordered
+/// reader, whose argument `v`, declared NOT NULL, stores a NULL at id 30.
+/// TiForth's window admits only pages of its bound input; it binds over
+/// the carrier that admits a stored NULL (`WindowBinding::carrier`), so the
+/// NULL is SQL NULL inside the fragment, and the host checks `v`'s
+/// declaration on the rows it receives
+/// (docs/requirements.md#declared-not-null-at-host-receipt). A LIMIT that
+/// stops before id 30 returns Go's rows with no error; the statement that
+/// delivers id 30's NULL `v` is rejected with NullabilityViolation, after
+/// at most the rows before it (Go and native return the NULL).
+///
+/// Before the window bound the carrier, the first reader page, which holds
+/// id 30, was refused at the window's input ("input schema differs from
+/// bound schema"), so the LIMIT statement failed too.
+#[test]
+#[ignore = "run with TIDB_TIFORTH_ENABLED=off and =on"]
+fn window_range_frame_checks_declared_not_null_at_receipt() {
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
+    let values = (1..=WINDOW_ROWS)
+        .map(|id| {
+            let v = window_v(id).map_or("NULL".to_owned(), |v| v.to_string());
+            format!("(1,{id},{v})")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let spec = json!({
+        "id": "receipt/window",
+        "setup": [
+            "CREATE TABLE window_receipt (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT, \
+             PRIMARY KEY (g, id) CLUSTERED)",
+            format!("INSERT INTO window_receipt VALUES {values}"),
+        ],
+        "declare_not_null": ["window_receipt.v"],
+        "chunk_rows": 32,
+    });
+    let mut fixture = Fixture::new();
+    fixture.setup(&spec);
+    // The window's order is the reader's (g, id), so the route reads the
+    // ordered reader; its frame is RANGE over id, `n` the frame's size,
+    // JSON_ARRAYAGG keeping a NULL `v` as a JSON null.
+    let sql = |limit: &str| {
+        format!(
+            "SELECT g, id, v, JSON_LENGTH(JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY id \
+             RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING)) AS n FROM window_receipt \
+             ORDER BY g, id{limit}"
+        )
+    };
+    let row = |id: i64| {
+        let n = if id == 1 || id == WINDOW_ROWS { 2 } else { 3 };
+        json!([1, id, window_v(id), n])
+    };
+    // (SQL, expected rows, whether id 30's NULL reaches the declared v)
+    let cases = [
+        // The LIMIT stops at id 20, before the NULL row.
+        (
+            sql(" LIMIT 20"),
+            (1..=20).map(row).collect::<Vec<_>>(),
+            false,
+        ),
+        // Every row: id 30 reaches the host with its NULL v.
+        (sql(""), (1..=WINDOW_ROWS).map(row).collect(), true),
+    ];
+    for (sql, expected, survives) in cases {
+        // One window task, as the window route takes it.
+        let ctx = fixture.ctx(&spec);
+        let mut env = ctx.optimizer_cost_env().clone();
+        env.session.shuffle_options.window_concurrency = 1;
+        let observed = observe_in(&fixture, ctx.with_optimizer_cost_env(env), &sql);
+        let stages: &[&str] = if enabled { &["Push"] } else { &[] };
+        check_shared_opens(&observed.events, stages, &sql);
+        assert_eq!(
+            observed
+                .events
+                .iter()
+                .any(|event| event.starts_with("window range compare ")),
+            enabled,
+            "{sql}: the RANGE frame was not bound on the window route: {:?}",
+            observed.events
+        );
+        if enabled && survives {
+            assert!(
+                observed.error.as_deref().is_some_and(
+                    |text| text.contains("TiForth SQL fragment output: NullabilityViolation")
+                ),
+                "{sql}: unexpected rejection {:?}",
+                observed.error
+            );
+            // Rows in order before id 30, possibly none: the Next that
+            // would receive id 30 delivers no row.
+            assert!(
+                observed.rows.len() < 30 && expected.starts_with(&observed.rows),
+                "{sql}: delivered {:?}",
+                observed.rows
+            );
+        } else {
+            assert_eq!(observed.error, None, "{sql}: terminal");
+            assert_eq!(observed.rows, expected, "{sql}: rows");
+        }
+    }
 }
