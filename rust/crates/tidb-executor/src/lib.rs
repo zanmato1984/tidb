@@ -404,6 +404,9 @@ mod host_parity;
 pub mod tiforth_window_probe;
 
 #[cfg(feature = "tiforth")]
+pub use driver::physical_builder::TiForthBoundary;
+
+#[cfg(feature = "tiforth")]
 mod tiforth_window_tcp_probe;
 
 #[cfg(feature = "tiforth")]

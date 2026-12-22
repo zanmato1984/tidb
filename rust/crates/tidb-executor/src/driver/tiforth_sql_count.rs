@@ -218,9 +218,10 @@ pub(super) fn build_stream(
     };
     if let Some(typed) = binding {
         state.decisions.delegated(plan, &[]);
-        return Ok(Box::new(SqlCountExec {
+        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
+        let executor = Box::new(SqlCountExec {
             meta: meta(ctx, plan, plan_schema(plan)?),
-            reader: AggRead::shared(child, &statement),
+            reader: AggRead::shared(child, &statement, &boundary),
             run_statement: run_statement(ctx, reopen),
             statement,
             reader_id: only_child(plan)?.id(),
@@ -236,9 +237,13 @@ pub(super) fn build_stream(
             reopened: reopen.then(ReopenedAggregate::default),
             run: None,
             output_check: Default::default(),
+            boundary: boundary.clone(),
             #[cfg(feature = "tiforth-product-hash-agg")]
             declared: None,
-        }));
+        });
+        return Ok(tiforth_route_stats::RouteStats::default()
+            .boundary(state, plan.id(), &boundary)
+            .wrap(executor));
     }
     state.decisions.native_declined(plan, "R37");
     build_agg_from_child_exec(plan, descriptors, groups, true, child, ctx, register)
@@ -511,9 +516,10 @@ fn build_count(
         } else {
             (agg_plan, agg_schema)
         };
+        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
         let exec = SqlCountExec {
             meta: meta(ctx, owner, schema),
-            reader: AggRead::shared(child, &statement),
+            reader: AggRead::shared(child, &statement, &boundary),
             run_statement: run_statement(ctx, reopen),
             statement,
             reader_id: reader_plan.id(),
@@ -543,17 +549,16 @@ fn build_count(
             reopened: reopen.then(ReopenedAggregate::default),
             run: None,
             output_check: Default::default(),
+            boundary: boundary.clone(),
             #[cfg(feature = "tiforth-product-hash-agg")]
             declared: None,
         };
         let mut executor: Box<dyn Executor> = Box::new(exec);
         // The native HashAgg's worker stats, when it would run parallel
         // (#17).
-        let mut route = tiforth_route_stats::RouteStats::default().hash_agg_workers(
-            state,
-            agg_plan.id(),
-            native.workers,
-        );
+        let mut route = tiforth_route_stats::RouteStats::default()
+            .hash_agg_workers(state, agg_plan.id(), native.workers)
+            .boundary(state, owner.id(), &boundary);
         if projected {
             // The HashAgg the fused Projection covers (#17): the Projection
             // is 1:1, so its pages are the HashAgg's. The Projection
@@ -660,9 +665,10 @@ fn build_group_concat(
                 reader_plan.id()
             );
         }
+        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
         let executor = Box::new(SqlCountExec {
             meta: meta(ctx, agg_plan, plan_schema(agg_plan)?),
-            reader: AggRead::shared(child, &ctx.statement_memory()),
+            reader: AggRead::shared(child, &ctx.statement_memory(), &boundary),
             run_statement: run_statement(ctx, state.reopen_apply_inner),
             statement: ctx.statement_memory(),
             reader_id: reader_plan.id(),
@@ -682,6 +688,7 @@ fn build_group_concat(
             reopened: state.reopen_apply_inner.then(ReopenedAggregate::default),
             run: None,
             output_check: Default::default(),
+            boundary: boundary.clone(),
             #[cfg(feature = "tiforth-product-hash-agg")]
             declared: None,
         });
@@ -690,6 +697,7 @@ fn build_group_concat(
         // (#17).
         tiforth_route_stats::RouteStats::default()
             .hash_agg_workers(state, agg_plan.id(), native.workers)
+            .boundary(state, agg_plan.id(), &boundary)
             .wrap(executor)
     } else {
         state.decisions.native_declined(agg_plan, "R39");
@@ -1154,6 +1162,8 @@ fn diagnostic(statement: &crate::StatementMemory, error: impl std::fmt::Display)
 struct AggRead {
     reader: Box<dyn Executor>,
     statement: crate::StatementMemory,
+    // The route's conversions, its reads' pages counted in.
+    boundary: Arc<tiforth_route_stats::Boundary>,
     // Set while a run is open.
     input: Option<input::Input>,
     chunk: Option<Chunk>,
@@ -1164,10 +1174,15 @@ struct AggRead {
 }
 
 impl AggRead {
-    fn shared(reader: Box<dyn Executor>, statement: &crate::StatementMemory) -> Arc<Mutex<Self>> {
+    fn shared(
+        reader: Box<dyn Executor>,
+        statement: &crate::StatementMemory,
+        boundary: &Arc<tiforth_route_stats::Boundary>,
+    ) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             reader,
             statement: statement.clone(),
+            boundary: boundary.clone(),
             input: None,
             chunk: None,
             chunk_tracker: None,
@@ -1218,7 +1233,7 @@ impl NativeRead for AggRead {
         }
         let input = self.input.as_ref().expect("an open aggregate input");
         input
-            .page(chunk)
+            .page(chunk, &self.boundary)
             .map(Some)
             .map_err(|e| diagnostic(&self.statement, e))
     }
@@ -1351,6 +1366,9 @@ struct SqlCountExec {
     reopened: Option<ReopenedAggregate>,
     run: Option<Run>,
     output_check: super::tiforth_sql_projection::OutputCheck,
+    /// The route's conversions in and out, which its root reports
+    /// (`RouteStats::boundary`).
+    boundary: Arc<tiforth_route_stats::Boundary>,
     /// The COUNT key route's result schema as this host receives it, set
     /// when the run binds.
     #[cfg(feature = "tiforth-product-hash-agg")]
@@ -1606,11 +1624,13 @@ impl Executor for SqlCountExec {
                     self.meta.ret_field_types(),
                     req,
                     &self.output_check,
+                    &self.boundary,
                 );
             }
             let declared =
                 declared.ok_or_else(|| ExecError::internal("TiForth COUNT is not open"))?;
-            append_count_page(req, page, order, declared)
+            self.boundary
+                .convert_out(req, |req| append_count_page(req, page, order, declared))
         };
         // Every kind at every task count fills the caller's demand until
         // EOF, as native does: serial HashAgg (spilling or not) and

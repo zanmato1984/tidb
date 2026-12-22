@@ -374,6 +374,70 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     memory.finish_statement();
 }
 
+/// A route's root reports its boundary, the conversions between native
+/// Chunks and Arrow pages (`boundary:{in:<time>/<bytes>/<n> pages,
+/// out:<time>/<bytes>/<n> pages}` in its execution info): time, bytes and
+/// pages each way once its route converted pages, summed over a reopened
+/// route's rounds. With every node native, no
+/// node reports one.
+#[test]
+fn route_roots_report_their_boundary_conversions() {
+    let fixture = Fixture::new();
+    let (_, window_sql, _, _, window_rows) = CASES[0];
+    let cases: [(&str, &[Route], &[&str]); 2] = [
+        // A Projection route, opened once.
+        ("SELECT v + w FROM t WHERE a > 2", ALL_ON, &["6", "8", "10"]),
+        // The Window route on a serial Apply's inner side, reopened per row.
+        (window_sql, WINDOW_STREAM_AGG, window_rows),
+    ];
+    for (sql, grants, rows) in cases {
+        for routed in [true, false] {
+            let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+            let ctx = fixture
+                .ctx()
+                .with_executor_runtime_stats_source(Some(coll.clone()));
+            let run = fixture.run_in(sql, if routed { grants } else { OFF }, ctx);
+            let (mut got, mut want) = (run.rows.clone(), rows.to_vec());
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{sql}");
+            let reported: Vec<_> = run
+                .table
+                .iter()
+                .filter_map(|entry| {
+                    let id = entry.plan.rsplit_once('_')?.1.parse().ok()?;
+                    let boundary = TiForthBoundary::reported(&coll, id)?;
+                    Some((entry.plan.clone(), id, boundary))
+                })
+                .collect();
+            if !routed {
+                assert!(reported.is_empty(), "{sql}: native {reported:?}");
+                continue;
+            }
+            assert!(
+                !reported.is_empty(),
+                "{sql}: no route root reported a boundary"
+            );
+            for (plan, id, boundary) in &reported {
+                assert!(
+                    boundary.in_ns > 0 && boundary.in_bytes > 0,
+                    "{sql}: {plan} {boundary:?}"
+                );
+                assert!(
+                    boundary.out_ns > 0 && boundary.out_bytes > 0,
+                    "{sql}: {plan} {boundary:?}"
+                );
+                let info = coll.root_runtime_info(i64::from(*id)).unwrap_or_default();
+                assert_eq!(
+                    info.matches("boundary:{in:").count(),
+                    1,
+                    "{sql}: {plan} {info}"
+                );
+            }
+        }
+    }
+}
+
 /// Prints each probe statement's route table, rows and route events with
 /// the routes off and on (evidence for #35; not an assertion).
 #[test]
