@@ -11,7 +11,10 @@ autotests = false
 
 [features]
 # Only the server test harness supplies a fault injector across the crate boundary.
-tiforth-count-test = ["tiforth", "tidb-expr/test-util"]
+# It also carries the HashJoin route's host-parity switches
+# (`TIFORTH_HASHJOIN_FAIL_BUILD`, `_FORCE_SPILL`, `_SPILL_TARGET`) and the
+# statement allocator's hooks they arm (#216).
+tiforth-count-test = ["tiforth", "tidb-expr/test-util", "tidb-tiforth-statement/test-util"]
 tiforth-product-hash-agg = ["dep:arrow-data"]
 tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
 tiforth = [
@@ -240,6 +243,9 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 # With `tiforth`, the TiForth route checks each call's plan against a fresh one
 # (#refine:#142, #refine:#177); this crate's tests and the workspace's test build only.
 tidb-expr = { path = "../tidb-expr", features = ["tiforth-plan-check"] }
+# This crate's host-parity tests arm and read the statement allocator's hooks
+# (#216); the test build only.
+tidb-tiforth-statement = { path = "../tidb-tiforth-statement", features = ["test-util"] }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-session = { path = "../tidb-session" }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
