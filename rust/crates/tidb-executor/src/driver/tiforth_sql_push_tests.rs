@@ -18,6 +18,15 @@ const SOURCE_VALUES_SITE: SiteId = SiteId::host(0x4904);
 const SOURCE_VALIDITY_SITE: SiteId = SiteId::host(0x4905);
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a test waits for a state its run must reach (`wait_on`, a
+/// helper's event). It bounds a hang, not a latency: on a loaded machine
+/// (swap) a thread can stall for seconds before it gets there.
+const STATE_WAIT: Duration = Duration::from_secs(25);
+/// How long a helper keeps a state the test arranged (an input held in its
+/// Projection, a read waiting for its command) before giving up: longer
+/// than [`STATE_WAIT`], so the arranged state cannot end before the test's
+/// wait for it does.
+const HOLD: Duration = Duration::from_secs(60);
 const SNAPSHOT_TS: u64 = 7345;
 
 #[derive(Debug)]
@@ -109,19 +118,17 @@ impl Response for BlockingResponse {
                 end,
             })
             .unwrap();
-        let release = match command.recv_timeout(TIMEOUT).expect("native read command") {
+        let release = match command.recv_timeout(HOLD).expect("native read command") {
             ReadEnd::Page(rows) => return Ok(Some(rows)),
             ReadEnd::Eof => return Ok(None),
             ReadEnd::StorageError => return Err(storage_failure()),
             ReadEnd::Cancel { release } => release,
         };
         // A broken join-before-cancel must fail the test, not hang Cargo.
-        let cancelled = self.request.unary_cancellation().wait_timeout(TIMEOUT);
+        let cancelled = self.request.unary_cancellation().wait_timeout(STATE_WAIT);
         self.cop.stopped.send(cancelled).unwrap();
         if let Some(release) = release {
-            release
-                .recv_timeout(TIMEOUT)
-                .expect("release cancelled read");
+            release.recv_timeout(HOLD).expect("release cancelled read");
         }
         if cancelled {
             Err(QueryResponseError::Cancelled)
@@ -425,10 +432,10 @@ fn blocking_reader_for(split: bool) -> BlockedReader {
 fn overlapping_ranges(reads: &mpsc::Receiver<ReadStarted>) -> [ReadStarted; 2] {
     let mut pair = [
         reads
-            .recv_timeout(TIMEOUT)
+            .recv_timeout(STATE_WAIT)
             .expect("first native range read"),
         reads
-            .recv_timeout(TIMEOUT)
+            .recv_timeout(STATE_WAIT)
             .expect("overlapping native range read"),
     ];
     pair.sort_by(|a, b| a.range.start_key.cmp(&b.range.start_key));
@@ -1702,7 +1709,7 @@ fn wait_for_outlet(executor: &SqlPush, predicate: impl Fn(&OutletState) -> bool)
     let outlet = &executor.test_outlet();
     let (state, _) = outlet
         .changed
-        .wait_timeout_while(lock(&outlet.state), TIMEOUT, |state| !predicate(state))
+        .wait_timeout_while(lock(&outlet.state), STATE_WAIT, |state| !predicate(state))
         .unwrap();
     assert!(
         predicate(&state),
@@ -1991,11 +1998,11 @@ fn push_two_tasks_join_active_range_before_storage_error_or_kill() {
             parent
                 .sql_killer()
                 .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-            assert!(stopped.recv_timeout(TIMEOUT).unwrap());
+            assert!(stopped.recv_timeout(STATE_WAIT).unwrap());
         } else {
             first.end.send(ReadEnd::StorageError).unwrap();
         }
-        assert!(stopped.recv_timeout(TIMEOUT).unwrap());
+        assert!(stopped.recv_timeout(STATE_WAIT).unwrap());
         // The other BP task is waiting for the source mutex. Even after
         // cancellation, the task that owns the refill must await its I/O.
         assert!(!lock(&executor.test_outlet().state).finished);
@@ -3386,6 +3393,25 @@ fn wait_on(
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    // Where the run stood: which state it did not reach.
+    match outlet.get() {
+        Some(outlet) => {
+            let state = lock(&outlet.state);
+            std::eprintln!(
+                "wait_on: not ready after {limit:?}: ordered waiters {}, accepted {}, \
+                 blocked {}, queued rows {}, wanted {}, error {}, finished {}, closed {}",
+                ordered_waiters(&state),
+                state.accepted,
+                state.blocked.len(),
+                state.queued_rows,
+                state.wanted,
+                state.error.is_some(),
+                state.finished,
+                state.closed,
+            );
+        }
+        None => std::eprintln!("wait_on: not ready after {limit:?}: the outlet never opened"),
+    }
     false
 }
 
@@ -3542,7 +3568,7 @@ fn held_ordered_push() -> (OrderedPush, mpsc::Sender<()>) {
     let held = Mutex::new(held);
     push.executor.hooks.projection = Some(Arc::new(move |page: &Batch| {
         if first_a(page) == Some(0) {
-            let _ = lock(&held).recv_timeout(TIMEOUT);
+            let _ = lock(&held).recv_timeout(HOLD);
         }
     }));
     push.open();
@@ -3562,13 +3588,14 @@ fn push_ordered_kill_releases_the_pages_waiting_for_their_turn() {
             push.steps.send(Ok(rows_from(start, true))).unwrap();
         }
         assert!(
-            wait_on(&push.outlet, TIMEOUT, |state| ordered_waiters(state) == 2),
+            wait_on(&push.outlet, STATE_WAIT, |state| ordered_waiters(state)
+                == 2),
             "the later pages did not wait for their turn"
         );
         push.parent
             .sql_killer()
             .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-        assert!(wait_on(&push.outlet, TIMEOUT, |state| state.closed
+        assert!(wait_on(&push.outlet, STATE_WAIT, |state| state.closed
             && ordered_waiters(state) == 0));
         release.send(()).unwrap();
         wait_for_outlet(&push.executor, |state| state.finished);
@@ -3598,14 +3625,18 @@ fn push_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
             push.steps.send(Ok(rows_from(start, true))).unwrap();
         }
         assert!(
-            wait_on(&push.outlet, TIMEOUT, |state| ordered_waiters(state) == 1),
+            wait_on(&push.outlet, STATE_WAIT, |state| ordered_waiters(state)
+                == 1),
             "the second page did not wait for its turn"
         );
         push.steps.send(Err(storage_failure())).unwrap();
-        assert!(wait_on(&push.outlet, TIMEOUT, |state| {
+        assert!(wait_on(&push.outlet, STATE_WAIT, |state| {
             state.error.is_some() && ordered_waiters(state) == 0
         }));
-        assert_writer_storage_error(&mut push.executor);
+        // The held first input still runs: the run has not ended, and the
+        // writer's Next waits for its end (as the native ordered
+        // ProjectionExec waits for its first worker), so release it first.
+        assert!(!lock(&push.executor.test_outlet().state).finished);
         release.send(()).unwrap();
         wait_for_outlet(&push.executor, |state| state.finished);
         assert_eq!(
@@ -3613,6 +3644,7 @@ fn push_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
             0,
             "a page after the error"
         );
+        assert_writer_storage_error(&mut push.executor);
         assert_writer_storage_error(&mut push.executor);
         push.executor.close().unwrap();
     });
@@ -4070,7 +4102,7 @@ fn held_ordered_pull_at(tasks: usize) -> (OrderedPull, mpsc::Sender<()>) {
     let held = Mutex::new(held);
     pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
         if first_a(page) == Some(0) {
-            let _ = lock(&held).recv_timeout(TIMEOUT);
+            let _ = lock(&held).recv_timeout(HOLD);
         }
     }));
     pull.open();
@@ -4089,16 +4121,17 @@ fn pull_ordered_kill_releases_the_pages_waiting_for_their_turn() {
             pull.steps.send(Ok(rows_from(start, true))).unwrap();
         }
         assert!(
-            wait_on(&pull.outlet, TIMEOUT, |state| ordered_waiters(state) == 2),
+            wait_on(&pull.outlet, STATE_WAIT, |state| ordered_waiters(state)
+                == 2),
             "the later pages did not wait for their turn"
         );
         pull.parent
             .sql_killer()
             .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-        assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.closed
+        assert!(wait_on(&pull.outlet, STATE_WAIT, |state| state.closed
             && ordered_waiters(state) == 0));
         release.send(()).unwrap();
-        assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.finished));
+        assert!(wait_on(&pull.outlet, STATE_WAIT, |state| state.finished));
         assert_eq!(pull.writer_error().code, 1317);
         assert_eq!(
             lock(&pull.outlet.get().unwrap().state).accepted,
@@ -4125,12 +4158,14 @@ fn pull_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
             pull.steps.send(Ok(rows_from(start, true))).unwrap();
         }
         assert!(
-            wait_on(&pull.outlet, TIMEOUT, |state| ordered_waiters(state) == 1),
+            wait_on(&pull.outlet, STATE_WAIT, |state| ordered_waiters(state)
+                == 1),
             "the second page did not wait for its turn"
         );
         pull.steps.send(Err(storage_failure())).unwrap();
         assert!(
-            wait_on(&pull.outlet, TIMEOUT, |state| ordered_waiters(state) == 2),
+            wait_on(&pull.outlet, STATE_WAIT, |state| ordered_waiters(state)
+                == 2),
             "the read error did not wait for its turn"
         );
         assert!(
@@ -4168,7 +4203,8 @@ fn pull_ordered_child_error_on_its_second_next_goes_after_the_first_input() {
             pull.steps.send(Ok(rows_from(0, true))).unwrap();
             pull.steps.send(Err(storage_failure())).unwrap();
             assert!(
-                wait_on(&pull.outlet, TIMEOUT, |state| ordered_waiters(state) == 1),
+                wait_on(&pull.outlet, STATE_WAIT, |state| ordered_waiters(state)
+                    == 1),
                 "{tasks} tasks: the read error did not wait for its turn"
             );
             let state = lock(&pull.outlet.get().unwrap().state);
@@ -4254,7 +4290,7 @@ fn pull_ordered_tasks_return_the_earliest_inputs_error() {
             }
             // The later input failed (it waits for its turn; a run that
             // does not order its failures has its error already).
-            let failed = wait_on(&outlet, TIMEOUT, |state| {
+            let failed = wait_on(&outlet, STATE_WAIT, |state| {
                 ordered_waiters(state) == 1 || state.error.is_some() || lock(&sql_error).is_some()
             });
             assert!(failed, "the later input did not fail");
@@ -4314,7 +4350,7 @@ fn pull_held_pages_are_released_when_the_writer_stops_taking() {
         // The second page accepted and held for the writer, the third and
         // fourth waiting for their turn: four reads, no more.
         assert!(
-            wait_on(&pull.outlet, TIMEOUT, |state| {
+            wait_on(&pull.outlet, STATE_WAIT, |state| {
                 state.accepted == 2 && !state.blocked.is_empty() && ordered_waiters(state) == 2
             }),
             "the publishers do not wait for the writer"
@@ -4358,7 +4394,7 @@ fn push_returns_the_earliest_inputs_error(limit: Option<usize>) {
             }
             // The later input failed (it waits for its turn; a run that
             // does not order its failures has failed already).
-            let failed = wait_on(&outlet, TIMEOUT, |state| {
+            let failed = wait_on(&outlet, STATE_WAIT, |state| {
                 ordered_waiters(state) == 1 || state.error.is_some()
             });
             assert!(failed, "the later input did not fail");
