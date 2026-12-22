@@ -361,7 +361,7 @@ impl WindowBinding {
                     return decline_as("R48", "window.json_arrayagg.argument");
                 };
                 let value = usize::try_from(column.index).or_decline_as("R48", "window.json_arrayagg.argument")?;
-                let (frame, compares) = json_frame(plan, native_fields, &fields, &input, meta, ctx)
+                let (frame, compares) = json_frame(plan, native_fields, &fields, &input, ctx)
                     .or_decline_as("R48", "window.json_arrayagg.frame")?;
                 let mut binding = FramedAggregateBinding {
                     partition_keys,
@@ -999,6 +999,120 @@ mod tests {
             "{error:?}"
         );
     }
+
+    /// The session's allocator, counting the chunks taken from it.
+    #[derive(Default)]
+    struct CountedPool {
+        pool: tidb_chunk::alloc::ChunkAllocator,
+        draws: std::sync::atomic::AtomicUsize,
+    }
+
+    impl tidb_chunk::alloc::Allocator for CountedPool {
+        fn alloc(
+            &self,
+            fields: &[FieldType],
+            capacity: usize,
+            max_chunk_size: usize,
+        ) -> tidb_chunk::alloc::AllocatedChunk {
+            self.draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.pool.alloc(fields, capacity, max_chunk_size)
+        }
+
+        fn check_reuse_alloc_size(&self) -> bool {
+            self.pool.check_reuse_alloc_size()
+        }
+
+        fn reset(&self) {
+            self.pool.reset()
+        }
+    }
+
+    /// #229 gap 4: the host RANGE comparison takes no chunk from the
+    /// session's allocator. The native window compares its rows in place;
+    /// the comparison's one-row operand chunks are scratch (`Chunk::new`),
+    /// so a statement's later pooled draws get the same columns with the
+    /// route as without it. Before the fix each comparison took two 1x1
+    /// chunks from the window's meta pool. The comparison is evaluated by
+    /// the host row by row, a deviation of its own (#refine:#204).
+    ///
+    /// JSON_ARRAYAGG(v) OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND
+    /// CURRENT ROW) whose bound computes a constant rather than `k`: TiForth
+    /// compares only column bounds, so this one takes the host comparison,
+    /// as a DATETIME INTERVAL bound does.
+    #[test]
+    fn a_host_range_compare_takes_no_chunk_from_the_session_pool() {
+        use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, WindowFrame};
+        use tiforth_operator::window::RangeColumn;
+
+        let ctx = crate::StmtContext::for_query();
+        let types = [bigint(), bigint()];
+        let columns: Vec<_> = ["k", "v"]
+            .iter()
+            .enumerate()
+            .map(|(slot, name)| {
+                let mut column = Column::new(slot as i64 + 1, types[slot].clone());
+                column.index = slot as i64;
+                column.orig_name = (*name).into();
+                column
+            })
+            .collect();
+        let descriptor = WindowFuncDesc::new(
+            &ctx,
+            "json_arrayagg",
+            vec![Expression::Column(columns[1].clone())],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        let mut result = Column::new(3, descriptor.base.ret_type.clone());
+        result.index = 2;
+        result.orig_name = "j".into();
+        let bound = || FrameBound {
+            bound_type: BoundType::CurrentRow,
+            unbounded: false,
+            calc_funcs: vec![Expression::Constant(tidb_expr::constant::Constant::new(
+                tidb_datatype::Datum::Int(5),
+                bigint(),
+            ))],
+            ..FrameBound::default()
+        };
+        let plan = tidb_executor_windows::WindowPlan {
+            partition_by: vec![],
+            order_by: vec![(columns[0].clone(), false)],
+            window_func_descs: vec![descriptor],
+            frame: Some(WindowFrame {
+                frame_type: FrameType::Ranges,
+                start: Some(bound()),
+                end: Some(bound()),
+            }),
+        };
+        let pool = Arc::new(CountedPool::default());
+        let allocator: Arc<dyn tidb_chunk::alloc::Allocator> = pool.clone();
+        let mut output = columns.clone();
+        output.push(result);
+        let meta = ExecutorMeta::new(Schema::new(output), 2, 32, 32).with_alloc_pool(Some(allocator));
+        let page_rows = NonZeroUsize::new(32).unwrap();
+        let binding = WindowBinding::bind_input(&plan, &Schema::new(columns), &types, &meta, &ctx, page_rows)
+            .expect("JSON_ARRAYAGG RANGE binds");
+        let Some(RangeCompareKind::Host(host)) = &binding.json_binding().unwrap().compare else {
+            panic!("a constant bound takes the host comparison");
+        };
+        let keys = Int64Array::from(vec![3, 5, 7]);
+        let page = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![Field::new("k", DataType::Int64, true)])),
+            vec![Arc::new(keys.clone()) as ArrayRef],
+        )
+        .unwrap();
+        let order = [RangeColumn::Int64(keys)];
+        let row = |row: usize| RangeRow { batch: &page, row, order: &order };
+        let drawn = pool.draws.load(std::sync::atomic::Ordering::Relaxed);
+        // The start bound compares the candidate's `k` with the constant.
+        for (candidate, expected) in [(0, Ordering::Less), (1, Ordering::Equal), (2, Ordering::Greater)] {
+            let order = (host.compare)(FrameEdge::Start, row(0), row(candidate)).unwrap();
+            assert_eq!(order, expected, "candidate {candidate}");
+        }
+        assert_eq!(pool.draws.load(std::sync::atomic::Ordering::Relaxed), drawn);
+    }
 }
 
 /// Whether a ROW_NUMBER partition key of `ty` compares as bytes: a key
@@ -1220,7 +1334,6 @@ fn json_frame(
     native_fields: &[FieldType],
     bound_fields: &[tiforth_types::LogicalField<'_>],
     input: &ArrowSchema,
-    meta: &ExecutorMeta,
     ctx: &crate::StmtContext,
 ) -> Option<(WindowFrame, Option<RangeCompares>)> {
     use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType};
@@ -1345,10 +1458,12 @@ fn json_frame(
         ))
     })();
     let ctx = ctx.clone();
-    let meta = meta.clone();
     let compare = move |edge: FrameEdge, current: RangeRow<'_>, candidate: RangeRow<'_>| {
+        // A scratch chunk outside the session's allocator: the native
+        // window compares its rows in place and takes nothing from it here
+        // (`ChildChunk`).
         let build = |row: RangeRow<'_>| {
-            range_compare_row(&schema, row, &fields, meta.new_chunk_with_capacity(&fields, 1, 1))
+            range_compare_row(&schema, row, &fields, Chunk::new(&fields, 1, 1))
         };
         let run = || -> Result<Ordering, ExecError> {
             let current = build(current)?;
