@@ -2895,6 +2895,9 @@ fn explain_analyze_registers_executor_runtime_stats() {
     // Without statistics the estimate is a full chunk, so Go runs the
     // projection workers (`Concurrency:5`; `Concurrency:OFF` below a chunk).
     let projection = find(&rows, "Projection_");
+    // A TiForth route root adds its boundary conversions last, an item Go
+    // does not have.
+    let projection = projection.split(", boundary:{").next().unwrap();
     assert!(projection.ends_with(", Concurrency:5"), "{projection}");
 
     let rows = row_text(session.run(

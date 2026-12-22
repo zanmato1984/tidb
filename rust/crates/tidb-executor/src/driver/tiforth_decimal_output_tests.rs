@@ -53,6 +53,7 @@ fn check_output(name: &str) {
         &types,
         &mut result,
         &OutputCheck::default(),
+        &Boundary::default(),
     )
     .unwrap();
     let (expected, error) = MyDecimal::from_string(b"-1.123456789012345678901234567891");

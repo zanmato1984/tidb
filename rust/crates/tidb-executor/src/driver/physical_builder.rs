@@ -116,6 +116,17 @@ mod tiforth_sql_count;
 #[cfg(feature = "tiforth-count-test")]
 pub use tiforth_sql_count::inject_count_write_failure;
 #[cfg(feature = "tiforth")]
+#[path = "tiforth_route_stats.rs"]
+mod tiforth_route_stats;
+#[cfg(feature = "tiforth")]
+#[path = "tiforth_sql_projection.rs"]
+mod tiforth_sql_projection;
+#[cfg(feature = "tiforth")]
+#[path = "tiforth_tasks.rs"]
+mod tiforth_tasks;
+#[cfg(feature = "tiforth")]
+pub use tiforth_route_stats::TiForthBoundary;
+#[cfg(feature = "tiforth")]
 #[path = "tiforth_cte.rs"]
 mod tiforth_cte;
 #[cfg(all(test, feature = "tiforth"))]
@@ -133,21 +144,12 @@ mod tiforth_route_edge;
 #[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_route_edge_tests.rs"]
 mod tiforth_route_edge_tests;
-#[cfg(feature = "tiforth")]
-#[path = "tiforth_route_stats.rs"]
-mod tiforth_route_stats;
 #[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_row_number_window_tests.rs"]
 mod tiforth_row_number_window_tests;
 #[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_shuffle_stream_agg_tests.rs"]
 mod tiforth_shuffle_stream_agg_tests;
-#[cfg(feature = "tiforth")]
-#[path = "tiforth_sql_projection.rs"]
-mod tiforth_sql_projection;
-#[cfg(feature = "tiforth")]
-#[path = "tiforth_tasks.rs"]
-mod tiforth_tasks;
 use tiforth_route_edge::{child_edge, Open, Pull, Role, RouteEdge, RouteSet};
 #[cfg(feature = "tiforth")]
 use tiforth_route_edge::{is_leaf_reader, Route, RoutePolicy};
@@ -2194,7 +2196,8 @@ fn build_window(
                     window::WindowBinding::bind(&window_plan, child.as_ref(), &meta, ctx)
                 {
                     state.decisions.delegated(plan, &[]);
-                    return Ok(window_executor(
+                    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
+                    let route = window_executor(
                         binding,
                         child,
                         meta,
@@ -2202,7 +2205,11 @@ fn build_window(
                         child_plan.id(),
                         plan.id(),
                         tasks,
-                    ));
+                        &boundary,
+                    );
+                    return Ok(tiforth_route_stats::RouteStats::default()
+                        .boundary(state, plan.id(), &boundary)
+                        .wrap(route));
                 }
             }
             state.decisions.native_declined(plan, "R45");
@@ -2299,6 +2306,7 @@ fn partition_window_route(
     // The inner Sort's RU v2 recording (SortExec), which the route makes
     // for the Sort it replaces.
     let sort_meter = state.ruv2_cache(sort_plan, go_executor_next_region(sort_plan));
+    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
     let route = partition_window_executor(
         binding,
         reader,
@@ -2307,12 +2315,14 @@ fn partition_window_route(
         reader_plan.id(),
         window_plan.id(),
         sort_meter,
+        &boundary,
     );
     // The Sort's basic stats (#17 R5): the window is 1:1, so its pages are
     // the Sort's rows; the Sort's memory is its own tracker already.
     Ok(Some(
         tiforth_route_stats::RouteStats::default()
             .mirror(state.covered_stats(sort_plan.id()))
+            .boundary(state, window_plan.id(), &boundary)
             .wrap(route),
     ))
 }
@@ -7192,6 +7202,7 @@ fn build_selection(
                     &mut moved_bytes,
                     state.reopen_apply_inner,
                 )? {
+                    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
                     if edge.reopen_cte {
                         let executor = binding.retained_executor(
                             child,
@@ -7199,7 +7210,11 @@ fn build_selection(
                             ctx.statement_memory(),
                             child_plan.id(),
                             plan.id(),
+                            &boundary,
                         );
+                        let executor = tiforth_route_stats::RouteStats::default()
+                            .boundary(state, plan.id(), &boundary)
+                            .wrap(executor);
                         state.decisions.delegated(plan, &[]);
                         return Ok(BuiltSelection::Child(state.meter(
                             plan,
@@ -7221,7 +7236,11 @@ fn build_selection(
                         1,
                         0,
                         Some(link),
+                        &boundary,
                     );
+                    let executor = tiforth_route_stats::RouteStats::default()
+                        .boundary(state, plan.id(), &boundary)
+                        .wrap(executor);
                     state.decisions.delegated(plan, &[]);
                     return Ok(BuiltSelection::Child(state.meter(
                         plan,
@@ -7592,6 +7611,7 @@ fn build_with_state(
                             reopens
                         })
                     {
+                        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
                         let executor = if edge.reopen_cte {
                             binding.retained_executor(
                                 child,
@@ -7599,6 +7619,7 @@ fn build_with_state(
                                 ctx.statement_memory(),
                                 reader_plan.id(),
                                 plan.id(),
+                                &boundary,
                             )
                         } else {
                             let link = state.take_selection_charge(reader_plan.id());
@@ -7611,10 +7632,12 @@ fn build_with_state(
                                 tasks,
                                 workers,
                                 link,
+                                &boundary,
                             )
                         };
                         let executor = tiforth_route_stats::RouteStats::default()
                             .projection_concurrency(state, plan.id(), workers)
+                            .boundary(state, plan.id(), &boundary)
                             .wrap(executor);
                         state.decisions.delegated(plan, &[]);
                         return Ok(state.meter(plan, executor, ctx.statement_memory()));
@@ -7857,6 +7880,7 @@ fn build_with_state(
                     state,
                     edge_to(right_plan, Role::HashJoinRoute { index: 1 }),
                 )?;
+                let boundary = Arc::<tiforth_route_stats::Boundary>::default();
                 let [left, right] = match executor(
                     binding,
                     [left, right],
@@ -7864,6 +7888,7 @@ fn build_with_state(
                     ctx,
                     plan.id(),
                     state.reopen_apply_inner,
+                    &boundary,
                 )? {
                     BuiltJoin::Delegated(executor) => {
                         // Go meters the join it builds: V2's region when the
@@ -7871,6 +7896,9 @@ fn build_with_state(
                         let region = use_v2
                             .then_some("*join.HashJoinV2Exec.Next")
                             .or_else(|| go_executor_next_region(plan));
+                        let executor = tiforth_route_stats::RouteStats::default()
+                            .boundary(state, plan.id(), &boundary)
+                            .wrap(executor);
                         state.decisions.delegated(plan, &[]);
                         return Ok(state.meter_as(plan, executor, ctx.statement_memory(), region));
                     }

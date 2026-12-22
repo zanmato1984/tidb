@@ -76,12 +76,21 @@
 //!   drains and joins its run and flushes (`tiforth_sql_run.rs`).
 //! - `total_ns = open_ns + next_ns + close_ns`, the time judged against the
 //!   1.25 line (Joe 83a94816).
+//! - `boundary_in_pages`, `boundary_in_ns`, `boundary_in_bytes`,
+//!   `boundary_out_pages`, `boundary_out_ns`,
+//!   `boundary_out_bytes`, `boundary_peak_bytes`: the routed arm's
+//!   conversions between native Chunks and Arrow pages, inside the three
+//!   timers ([`tidb_executor::TiForthBoundary`], summed over the plan's
+//!   nodes); zero in the native arm. The time judged without them is
+//!   `total_ns - boundary_in_ns - boundary_out_ns`.
 //!
-//! The statement's memory release after close is outside all three. The routed arm runs
-//! with `tiforth_window_probe` active, which costs one mutex lock per input
-//! and per output page (256 per sample at the defaults); the probe proves the
-//! route each sample took: TiForth's ROW_NUMBER pipe in the routed arm, no
-//! TiForth window in the native arm.
+//! Both arms collect execution info (a `RuntimeStatsColl`, as EXPLAIN
+//! ANALYZE and the default session do), where the routed root reports its
+//! boundary. The statement's memory release after close is outside all
+//! three. The routed arm runs with `tiforth_window_probe` active, which
+//! costs one mutex lock per input and per output page (256 per sample at
+//! the defaults); the probe proves the route each sample took: TiForth's
+//! ROW_NUMBER pipe in the routed arm, no TiForth window in the native arm.
 //!
 //! # Rounds
 //!
@@ -107,9 +116,12 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Instant;
+use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_executor::tiforth_window_probe;
 use tidb_executor::SessionMemory;
+use tidb_executor::TiForthBoundary;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::StmtContext;
 use tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage;
@@ -415,6 +427,7 @@ struct Outcome {
     checksum: u64,
     operator: Option<String>,
     output_pages: usize,
+    boundary: TiForthBoundary,
     numbers: Vec<(i64, i64)>,
 }
 
@@ -452,7 +465,10 @@ impl Fixture {
     /// (id, ROW_NUMBER), for a failure report only (never in a timed sample).
     fn run(&self, shape: &Shape, routed: bool, record: bool) -> Outcome {
         self.session.set_tiforth_enabled(routed);
-        let ctx = self.ctx();
+        let coll = Arc::new(RuntimeStatsColl::new(None));
+        let ctx = self
+            .ctx()
+            .with_executor_runtime_stats_source(Some(coll.clone()));
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
             panic!("not a query: {}", shape.sql)
         };
@@ -507,6 +523,18 @@ impl Fixture {
         let snapshot = probe.snapshot();
         drop(probe);
         ctx.statement_memory().finish_statement();
+        let mut boundary = TiForthBoundary::default();
+        let mut plans = vec![&physical];
+        while let Some(plan) = plans.pop() {
+            if let Some(reported) = TiForthBoundary::reported(&coll, plan.id()) {
+                boundary.in_ns += reported.in_ns;
+                boundary.in_bytes += reported.in_bytes;
+                boundary.out_ns += reported.out_ns;
+                boundary.out_bytes += reported.out_bytes;
+                boundary.peak_bytes = boundary.peak_bytes.max(reported.peak_bytes);
+            }
+            plans.extend(plan.children());
+        }
         Outcome {
             open_ns,
             next_ns,
@@ -515,6 +543,7 @@ impl Fixture {
             checksum,
             operator: snapshot["operator"].as_str().map(str::to_owned),
             output_pages: snapshot["outputs"].as_array().map_or(0, Vec::len),
+            boundary,
             numbers,
         }
     }
@@ -575,7 +604,8 @@ fn row_number_route_timing() {
                "warmups": warmups, "samples": samples,
                "shapes": selected.iter().map(|shape| shape.name).collect::<Vec<_>>(),
                "base": "native", "cand": "routed",
-               "timed": "open_ns: build and open; next_ns: first Next through EOF Next; close_ns: finish and drop; total_ns: the three summed"})
+               "timed": "open_ns: build and open; next_ns: first Next through EOF Next; close_ns: finish and drop; total_ns: the three summed; boundary_*: the routed root's Chunk/page conversions, inside total_ns",
+               "runtime_stats": "collected in both arms"})
     );
 
     let mut fixture = Fixture {
@@ -625,6 +655,13 @@ fn row_number_route_timing() {
                                "total_ns": outcome.open_ns + outcome.next_ns + outcome.close_ns,
                                "checksum": outcome.checksum.to_string(),
                                "expected_checksum": closed_form.to_string(),
+                               "boundary_in_pages": outcome.boundary.in_pages,
+                               "boundary_in_ns": outcome.boundary.in_ns,
+                               "boundary_in_bytes": outcome.boundary.in_bytes,
+                               "boundary_out_pages": outcome.boundary.out_pages,
+                               "boundary_out_ns": outcome.boundary.out_ns,
+                               "boundary_out_bytes": outcome.boundary.out_bytes,
+                               "boundary_peak_bytes": outcome.boundary.peak_bytes,
                                "route": route, "output_pages": outcome.output_pages})
                     );
                     if route != if routed { "tiforth" } else { "native" } {
