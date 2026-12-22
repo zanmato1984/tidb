@@ -736,6 +736,9 @@ enum Request {
     Waiting(SharedResumer),
     // A page with its number in the child's read order.
     Ready(Result<Option<(u64, Page)>, ()>),
+    // The child's own error in an ordered run: the task's failure of the
+    // run, waiting for its turn (`Outlet::fail_in_order`).
+    Failing(SpillFuture<()>),
 }
 
 #[derive(Default)]
@@ -756,6 +759,11 @@ struct InputState {
 /// call the child under the reader's own lock, in arrival order, so the
 /// child sees one `next` at a time on whichever thread runs the step.
 /// After the child's end or a failure, the child is not called again.
+///
+/// In an ordered run the child's own error (#216) holds its place in the
+/// read order, as an operator's error does (`InputOrderedFailure`): the
+/// task that asked for that read fails the run only once every page read
+/// before it was delivered, and the other tasks take the input's end.
 pub(in crate::driver::physical_builder) struct NativeInput<T> {
     name: &'static str,
     service: Arc<ReadService>,
@@ -771,8 +779,8 @@ struct ReadService {
     // the child's read order.
     next_seq: AtomicU64,
     // Each task's page carries its read number to the outlet's ordered
-    // release, and the child's end the count of numbers issued
-    // (`NativeInput::in_order`).
+    // release, the child's end the count of numbers issued, and the child's
+    // error its task's failure in input order (`NativeInput::in_order`).
     ordered: AtomicBool,
     // Lock order: the reader, then the run's outlet, then this state.
     // Nothing calls into the outlet while holding it (`Outlet::prime` asks
@@ -798,6 +806,9 @@ impl ReadService {
         let ended = lock(&self.state).ended;
         // The child's own end, not a read after it or a failure.
         let mut eof = false;
+        // The child's own error, a recovered panic included, not a failed
+        // admission.
+        let mut read_failed = false;
         let result = if ended {
             Ok(None)
         } else {
@@ -811,7 +822,11 @@ impl ReadService {
                 // already carries the statement's labels.
                 #[cfg(test)]
                 NATIVE_READS_HERE.set(NATIVE_READS_HERE.get() + 1);
-                tidb_driver_error::panic_recovery::recover_worker_panic(|| reader.read_for(task))
+                let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                    reader.read_for(task)
+                });
+                read_failed = read.is_err();
+                read
             })
         };
         if !matches!(result, Ok(Some(_))) {
@@ -830,7 +845,8 @@ impl ReadService {
         // earlier one under an earlier hold of the reader's lock.
         let issued = self.next_seq.load(Ordering::Relaxed);
         drop(reader);
-        if eof && self.ordered.load(Ordering::Relaxed) {
+        let ordered = self.ordered.load(Ordering::Relaxed);
+        if eof && ordered {
             // The outlet's unsequenced tail waits for this end and for
             // every issued number to be done (`OrderState`). Told with no
             // lock held, before this read's end is handed to its task.
@@ -839,11 +855,30 @@ impl ReadService {
             // call, or the last number's `order_next`, opens the tail.
             self.scope.outlet.order_end(issued);
         }
+        // The child's error in an ordered run goes after every page read
+        // before it (#216), as an operator's error on an input does: the
+        // pages with earlier numbers may still be in other tasks' pipes or
+        // waiting for their turn, and failing the run now would drop them.
+        // The input ends here, at `issued` (the child is not called again:
+        // `ended`), and this read's task fails the run once every issued
+        // number is done (`NativeInput::source`). Told, as the end is, with
+        // no lock held and before the task is resumed. A read the KILL
+        // cancelled fails the run now, as the KILL does; so does every
+        // failed admission (a KILL, Close or an earlier failure), which
+        // follows no input, and an unordered run's error.
+        let in_order = read_failed && ordered && self.check_stopped().is_ok();
+        if in_order {
+            self.scope.outlet.order_end_failed(issued);
+        }
         let result = result.map_err(|error| {
+            if in_order {
+                return Some(InputOrderedFailure(self.scope.clone()).fail(task, error));
+            }
             // The writer receives the native error itself.
             self.scope
                 .outlet
                 .fail_producer(&self.scope.statement, error);
+            None
         });
         #[cfg(test)]
         if let Some(stop) = lock(&self.after_read).as_mut() {
@@ -855,15 +890,16 @@ impl ReadService {
         // lock the page would be stored under: a signal read as 0 here was
         // stored after this read, and the KILL's release, queued after that
         // store, takes this lock after this page is stored and finds it.
-        let (result, stopped) = match result {
+        let (request, stopped) = match result {
             Ok(Some(page)) => match self.check_stopped() {
-                Ok(()) => (Ok(Some(page)), None),
-                Err(error) => (Err(()), Some((page, error))),
+                Ok(()) => (Request::Ready(Ok(Some(page))), None),
+                Err(error) => (Request::Ready(Err(())), Some((page, error))),
             },
-            other => (other, None),
+            Ok(None) => (Request::Ready(Ok(None)), None),
+            Err(Some(failing)) => (Request::Failing(failing), None),
+            Err(None) => (Request::Ready(Err(())), None),
         };
-        let Request::Waiting(resume) =
-            std::mem::replace(&mut state.requests[task], Request::Ready(result))
+        let Request::Waiting(resume) = std::mem::replace(&mut state.requests[task], request)
         else {
             unreachable!("a queued read has a waiting task");
         };
@@ -915,6 +951,37 @@ where
             }
             Request::Ready(Ok(None)) => Some(None),
             Request::Ready(Err(())) => return Err(T::Error::host("TiDB native input failed")),
+            // The child's error on this task's read, in an ordered run
+            // (`ReadService::read_one`): the task holds no input number (it
+            // finished its last one above, before it asked for this read),
+            // so it fails the run once every ordered input has ended. Every
+            // page read before the error is then delivered: accepted by the
+            // outlet, whose writer takes accepted rows before the error.
+            // The task then returns the error to BP. Until then it is
+            // blocked, as `InputOrderedPipe` blocks a failed task, and its
+            // failure is kept here across BP's calls. Polled with no lock
+            // held: it locks the outlet, and lock order is the outlet, then
+            // `state`.
+            //
+            // The other tasks take the input's end (`ended`) and finish
+            // normally; their drains' outputs wait in the unsequenced
+            // tail, which stays closed after a failed read and fails with
+            // the run (`OrderState`), as a drain's own failure waits for
+            // the same end (`Outlet::fail_in_order`). A KILL or Close
+            // meanwhile wakes the failure, which then only returns.
+            Request::Failing(mut failing) => {
+                drop(state);
+                return match poll_spill(ctx, &mut failing)? {
+                    SpillPoll::Blocked(resume) => {
+                        // Nothing else takes this slot meanwhile: the task
+                        // waits for no read, and a KILL's release takes
+                        // only pages.
+                        lock(&service.state).requests[task] = Request::Failing(failing);
+                        Ok(OpOutput::Blocked(resume))
+                    }
+                    SpillPoll::Ready(_) => Err(T::Error::host("TiDB native input failed")),
+                };
+            }
             Request::Waiting(resume) => {
                 state.requests[task] = Request::Waiting(resume.clone());
                 return Ok(OpOutput::Blocked(resume));
@@ -1005,7 +1072,9 @@ impl ReadService {
 
 impl<T> NativeInput<T> {
     /// Each page a task takes carries its read number to the run's ordered
-    /// release (`RunHost::release_in_order`). Set before the run starts.
+    /// release (`RunHost::release_in_order`), and the child's error fails
+    /// the run after every page read before it (#216). Set before the run
+    /// starts.
     pub(in crate::driver::physical_builder) fn in_order(&self) {
         self.service.ordered.store(true, Ordering::Relaxed);
     }
@@ -3852,6 +3921,7 @@ mod tests {
                         Request::Ready(Ok(Some(_))) => "page",
                         Request::Ready(Ok(None)) => "end",
                         Request::Ready(Err(())) => "failed",
+                        Request::Failing(_) => "failing",
                     }).collect::<Vec<_>>();
                     panic!("{what}: {requests:?}, queue {:?}", state.queue);
                 }
@@ -4380,24 +4450,171 @@ mod tests {
         run.released_after_failure(3);
     }
 
+    /// Every delivered page's value, in delivery order, until the run's
+    /// error (on a one-page or a filled outlet).
+    fn values_until_error(run: &StatementRound) -> (Vec<i64>, ExecError) {
+        let mut values = Vec::new();
+        loop {
+            match run.outlet().take_rows(256, &mut Proof::Off) {
+                Ok(Some(pages)) => values.extend(pages.iter().map(|(page, _)| value(&page.batch))),
+                Ok(None) => panic!("the run ended without its error after {values:?}"),
+                Err(error) => return (values, error),
+            }
+        }
+    }
+
+    /// Drops the run (the writer's join returns), then waits for the
+    /// statement's memory to be back where it was before the reads.
+    fn joined_and_released(run: StatementRound, statement: &crate::StatementMemory, at: &str) {
+        let (dropped, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(run);
+            dropped.send(()).unwrap();
+        });
+        done.recv_timeout(TIMEOUT)
+            .unwrap_or_else(|_| panic!("{at}: the writer's join did not return"));
+        let deadline = Instant::now() + TIMEOUT;
+        while statement.bytes_consumed() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(statement.bytes_consumed(), 0, "{at}: a page was not released");
+    }
+
     // A native read error while a page waits for the held first one: the
-    // waiting publisher is woken and fails, no page is delivered, the
-    // writer receives the native error, and every page is released before
-    // the writer's join.
+    // error's task waits for its turn too, and once the held task goes on
+    // the writer takes both pages read before the error, then the native
+    // error; every page is released by the writer's join.
+    // The expectation changed with #216: the read error used to fail the
+    // run at once, overtaking (and dropping) the earlier input numbers.
     #[test]
     fn an_ordered_run_read_error_releases_the_pages_waiting_for_their_turn() {
-        let run = ordered_run(3, Some(3), 1);
-        assert!(run.statement.bytes_consumed() > 0, "the pages are charged");
-        run.fail.send(()).unwrap();
-        assert!(wait_state(&run.run, |state| state.error.is_some()));
-        assert_eq!(
-            ordered_waiting(&lock(&run.run.outlet().state)),
-            0,
-            "a waiting publisher was not woken"
+        let OrderedRun {
+            statement,
+            run,
+            release,
+            fail,
+            reads,
+        } = ordered_run(3, Some(3), 1);
+        assert!(statement.bytes_consumed() > 0, "the pages are charged");
+        fail.send(()).unwrap();
+        assert!(
+            wait_state(&run, |state| ordered_waiting(state) == 2),
+            "the read error did not wait for its turn"
         );
-        let error = run.released_after_failure(3);
+        let state = lock(&run.outlet().state);
+        assert!(state.error.is_none(), "the read error overtook the earlier pages");
+        assert_eq!(state.order.as_ref().unwrap().issued, Some(2));
+        drop(state);
+        release.send(()).unwrap();
+        let (values, error) = values_until_error(&run);
+        assert_eq!(values, [1, 2], "the pages read before the error");
         let error = format!("{error:?}");
         assert!(error.contains("injected native read failure"), "{error}");
+        assert_eq!(reads.load(Ordering::SeqCst), 3, "the child was called after its error");
+        joined_and_released(run, &statement, "3 tasks");
+    }
+
+    /// A read-ahead run of `tasks` tasks over charged pages whose second
+    /// read fails with the child's error, as #216's child fragment
+    /// (Projection_12) under a five-task Projection_5. The task that took
+    /// page 1 (the first read) is held in its pipe until `release`; this
+    /// returns once it is. Several tasks release in read order (with each
+    /// page held until taken when `hold`, as the pull route's), and the
+    /// second read is then another task's: the held one asks for no read.
+    /// One task is unordered, as the routes run it.
+    fn second_read_error_run(tasks: usize, hold: bool) -> OrderedRun {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRound::open(&statement, 7, read_ahead());
+        let host = run.host("tidb-tiforth-read-error-test", 1);
+        let reads = Arc::new(AtomicUsize::new(0));
+        // The second read fails as soon as it is made.
+        let (fail, failing) = mpsc::channel();
+        fail.send(()).unwrap();
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(OrderedCharged {
+            memory: tidb_tiforth_statement::bind_page(&statement).unwrap(),
+            reads: reads.clone(),
+            fail: Some((2, failing)),
+        }));
+        let input = host.input::<TiForthTypes>("charged native child", reader);
+        if tasks > 1 {
+            input.in_order();
+            host.release_in_order(tasks);
+            if hold {
+                host.hold_pages_until_taken();
+            }
+        }
+        let (inside, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let pipe: broken_pipeline::SharedPipeOp<TiForthTypes> = Arc::new(HoldFirst {
+            inside: Mutex::new(inside),
+            release: Mutex::new(held),
+        });
+        let sink = host.statement_outlet::<TiForthTypes>(tasks);
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "read-error-test",
+                vec![PipelineChannel::new(input, vec![pipe])],
+                sink,
+            );
+            let result = host.run(&pipeline, tasks, &context::<TiForthTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        entered.recv_timeout(TIMEOUT).expect("the first page was not held");
+        OrderedRun {
+            statement,
+            run,
+            release,
+            fail,
+            reads,
+        }
+    }
+
+    // #216: an ordered run whose child fails on its second read, on another
+    // task than the one holding page 1 (row 1) in its pipe. The error's
+    // task waits for its turn while page 1 is held; once page 1 goes on,
+    // the writer takes it, then the error. The other tasks (at five) take
+    // the input's end and finish. Before the fix the read error failed the
+    // run at once: the error's task never waited (the first wait below
+    // timed out), page 1's publication then failed, and the writer's first
+    // take returned the error without row 1. One task, unordered, for
+    // contrast: its second read follows page 1's delivery, and its error
+    // fails the run at once, as before.
+    #[test]
+    fn an_ordered_run_read_error_on_another_task_goes_after_the_held_first_page() {
+        for (tasks, hold) in [(2, false), (2, true), (5, false), (5, true), (1, false)] {
+            let at = format!("{tasks} tasks, held until taken {hold}");
+            let OrderedRun {
+                statement,
+                run,
+                release,
+                reads,
+                ..
+            } = second_read_error_run(tasks, hold);
+            if tasks > 1 {
+                assert!(
+                    wait_state(&run, |state| ordered_waiting(state) == 1),
+                    "{at}: the read error did not wait for its turn"
+                );
+                let state = lock(&run.outlet().state);
+                assert!(state.error.is_none(), "{at}: the read error overtook page 1");
+                assert_eq!(state.accepted, 0, "{at}");
+                assert_eq!(state.order.as_ref().unwrap().issued, Some(1), "{at}");
+                drop(state);
+            } else {
+                assert!(lock(&run.outlet().state).order.is_none(), "{at}");
+            }
+            release.send(()).unwrap();
+            let (values, error) = values_until_error(&run);
+            assert_eq!(values, [1], "{at}: page 1 goes before the error");
+            let error = format!("{error:?}");
+            assert!(error.contains("injected native read failure"), "{at}: {error}");
+            assert_eq!(reads.load(Ordering::SeqCst), 2, "{at}: the child was called after its error");
+            joined_and_released(run, &statement, &at);
+        }
     }
 
     #[test]
@@ -4638,6 +4855,13 @@ mod tests {
     /// and the third task took pages 3 and 4 (keeping nothing) and the end,
     /// and its drain's page waits in the tail.
     fn tail_run(wrapped: bool, fill: bool, fail_first: bool) -> OrderedRun {
+        tail_run_with(wrapped, fill, fail_first, false)
+    }
+
+    /// As [`tail_run`]; with `read_error`, the fifth read fails with the
+    /// child's error instead of returning the end. The third task then
+    /// waits with that error for its turn (#216) and drains nothing.
+    fn tail_run_with(wrapped: bool, fill: bool, fail_first: bool, read_error: bool) -> OrderedRun {
         const TASKS: usize = 3;
         let statement = crate::StatementMemory::default();
         let options = RunOptions {
@@ -4648,11 +4872,22 @@ mod tests {
         let host = run.host("tidb-tiforth-tail-test", 1);
         let reads = Arc::new(AtomicUsize::new(0));
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(FiniteCharged {
-            memory: memory.clone(),
-            reads: reads.clone(),
-            pages: 4,
-        }));
+        // The fifth read, with `read_error`, fails as soon as it is made.
+        let (fail, failing) = mpsc::channel();
+        let reader = if read_error {
+            fail.send(()).unwrap();
+            Arc::new(Mutex::new(OrderedCharged {
+                memory: memory.clone(),
+                reads: reads.clone(),
+                fail: Some((5, failing)),
+            })) as Arc<Mutex<dyn NativeRead>>
+        } else {
+            Arc::new(Mutex::new(FiniteCharged {
+                memory: memory.clone(),
+                reads: reads.clone(),
+                pages: 4,
+            })) as Arc<Mutex<dyn NativeRead>>
+        };
         let input = host.input::<TiForthTypes>("charged native child", reader);
         input.in_order();
         host.release_in_order(TASKS);
@@ -4689,10 +4924,13 @@ mod tests {
                 .map_err(|error| ExecError::internal(error.to_string()))
         });
         entered.recv_timeout(TIMEOUT).expect("the first page was not held");
+        // The third task's drain waits in the tail, or (`read_error`) its
+        // failure waits for its turn.
+        let tail = usize::from(!read_error);
         assert!(
             wait_state(&run, |state| {
                 let order = state.order.as_ref().unwrap();
-                ordered_waiting(state) == 2 && order.tail.len() == 1 && order.issued == Some(4)
+                ordered_waiting(state) == 2 && order.tail.len() == tail && order.issued == Some(4)
             }),
             "the drain did not wait in the tail"
         );
@@ -4701,10 +4939,11 @@ mod tests {
         // Pages 3 and 4 are done, 1 and 2 are not: the tail stays closed.
         assert_eq!(order.next_release, 0);
         assert!(!order.inputs_ended());
+        assert_eq!(order.read_failed, read_error);
         assert!(state.queue.is_empty() && state.page.is_none() && state.accepted == 0);
+        assert!(state.error.is_none(), "the read error overtook the earlier pages");
         drop(state);
-        assert_eq!(reads.load(Ordering::SeqCst), 5, "four pages and the end");
-        let (fail, _) = mpsc::channel();
+        assert_eq!(reads.load(Ordering::SeqCst), 5, "four pages and the end (or the error)");
         OrderedRun {
             statement,
             run,
@@ -4780,6 +5019,37 @@ mod tests {
         let error = run.released_after_failure(5);
         let error = format!("{error:?}");
         assert!(error.contains("injected pipe failure"), "{error}");
+    }
+
+    // #216 and the tail: the fifth read fails with the child's error while
+    // page 1 is held and page 2 waits for its turn. The error goes after
+    // pages 1 and 2. The tasks that then take the input's end finish their
+    // source normally and drain, and their drains' pages, which would go
+    // after the error, wait in the tail and fail with the run: the writer
+    // takes pages 1 and 2, then the error, never a tail page (without the
+    // closed tail one could be accepted first, as the error's task and the
+    // tail are woken together once the inputs ended). Directly, through
+    // `InputOrderedPipe`, and on a filled outlet.
+    #[test]
+    fn an_ordered_run_read_error_goes_after_its_inputs_and_closes_its_tail() {
+        for (wrapped, fill) in [(false, false), (true, false), (false, true), (true, true)] {
+            let at = format!("wrapped {wrapped} fill {fill}");
+            let OrderedRun {
+                statement,
+                run,
+                release,
+                reads,
+                ..
+            } = tail_run_with(wrapped, fill, false, true);
+            release.send(()).unwrap();
+            let (values, error) = values_until_error(&run);
+            assert_eq!(values, [1, 2], "{at}");
+            let error = format!("{error:?}");
+            assert!(error.contains("injected native read failure"), "{at}: {error}");
+            assert_eq!(run.ordered_tail_rows(), Some(0), "{at}");
+            assert_eq!(reads.load(Ordering::SeqCst), 5, "{at}");
+            joined_and_released(run, &statement, &at);
+        }
     }
 
     #[test]
