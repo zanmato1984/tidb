@@ -148,10 +148,12 @@ impl ChargeFloor {
         // come before or after an armed refusal, not during it.
         statement.tiforth_account().with_tracker_alone(|_| {
             if take_limit_next_grant(statement, NATIVE_CHARGE_SITE) {
+                // Recorded before the charge: its limit action stops the
+                // statement, and another task can return that stop to the
+                // writer before this one returns (#216).
+                record_refusal(statement, NATIVE_CHARGE_SITE, delta);
                 consume_limited(statement, &self.tracker, delta);
-                if statement.check().is_err() {
-                    record_refusal(statement, NATIVE_CHARGE_SITE, delta);
-                }
+                debug_assert!(statement.check().is_err(), "an armed refusal left the statement running");
             } else {
                 self.adjust(delta);
             }
@@ -668,7 +670,12 @@ impl HostAllocator for StatementAllocator {
             // absorbs adds nothing to the statement: no limit can refuse it.
             let grow = self.1.grow(class);
 
-            if grow > 0 && take_limit_next_grant(statement, site) {
+            let armed = grow > 0 && take_limit_next_grant(statement, site);
+            if armed {
+                // Recorded before the charge: its limit action stops the
+                // statement, and another task can return that stop to the
+                // writer before this one returns (#216).
+                record_refusal(statement, site, class);
                 consume_limited(statement, tracker, grow);
             } else if grow != 0 {
                 tracker.consume(grow);
@@ -676,9 +683,12 @@ impl HostAllocator for StatementAllocator {
             row_budget_event!("charge", grow, tracker);
             record_grant(statement, site, class, grow);
             if statement.check().is_err() {
-                record_refusal(statement, site, class);
+                if !armed {
+                    record_refusal(statement, site, class);
+                }
                 return Err(MemoryError::Denied);
             }
+            debug_assert!(!armed, "an armed refusal left the statement running");
             Ok(())
         };
         // While a host-parity limit is armed, each charge runs alone: the
@@ -1176,6 +1186,105 @@ mod tests {
         );
         floor.set_floor(0);
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
+    }
+
+    /// What another thread holding the statement saw: whether it was
+    /// stopped, and the refusal host parity took for it then.
+    type Seen = (bool, Option<(SiteId, i64)>);
+
+    /// A soft-limit action that, each time it runs, asks another thread to
+    /// look at the statement and waits for its answer. It runs among the
+    /// limit actions of a refused charge, after the session's cancel: the
+    /// other thread looks while that charge has not returned.
+    struct StopObserver {
+        ask: std::sync::Mutex<std::sync::mpsc::Sender<std::sync::mpsc::Sender<Seen>>>,
+        seen: std::sync::Mutex<Vec<Seen>>,
+    }
+
+    impl tidb_memory::ActionOnExceed for StopObserver {
+        fn action(&self, _: &Arc<Tracker>) {
+            let (reply, answer) = std::sync::mpsc::channel();
+            self.ask.lock().unwrap().send(reply).unwrap();
+            self.seen.lock().unwrap().push(answer.recv().unwrap());
+        }
+        fn set_fallback(&self, _: Option<tidb_memory::ArcAction>) {}
+        fn get_fallback(&self) -> Option<tidb_memory::ArcAction> {
+            None
+        }
+        fn get_priority(&self) -> i64 {
+            0
+        }
+        fn set_finished(&self) {}
+        fn is_finished(&self) -> bool {
+            false
+        }
+    }
+
+    // #216: an armed refusal is recorded before its charge stops the
+    // statement. Another task of the statement can see that stop and hand
+    // it to the writer before the refused charge returns, and host parity
+    // takes the refusal as soon as the statement fails. Here a second
+    // thread holding the statement looks while the refused charge's limit
+    // actions run (`StopObserver`), after the session's cancel stopped the
+    // statement and before `consume_limited` returns: it finds the
+    // statement stopped and the refusal already there. Recorded after
+    // `consume_limited`, it found the stop and no refusal; the refused
+    // charge recorded it only after that look. Both armed charges: a page
+    // grant and a floor's native charge.
+    #[test]
+    fn an_armed_refusal_is_recorded_before_its_stop_is_seen() {
+        let request = RetainedLayout::new(1024, 8, 0).unwrap();
+        let class = charge_bytes(request.layout()).unwrap();
+        for floor_charge in [false, true] {
+            let stmt =
+                StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
+            let (ask, asks) = std::sync::mpsc::channel();
+            let observer = Arc::new(StopObserver {
+                ask: std::sync::Mutex::new(ask),
+                seen: std::sync::Mutex::new(Vec::new()),
+            });
+            stmt.session_tracker()
+                .fallback_old_and_set_new_action_for_soft_limit(observer.clone());
+            let host = bind_page(&stmt).unwrap();
+            let floor = ChargeFloor::new(stmt.operator_tracker(9));
+            let other = stmt.clone();
+            let looked = std::thread::scope(|scope| {
+                let looking = scope.spawn(move || {
+                    let reply: std::sync::mpsc::Sender<Seen> = asks
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("the refused charge ran no limit action");
+                    let seen = (other.check().is_err(), host_parity_take_refusal(&other));
+                    reply.send(seen).unwrap();
+                    seen
+                });
+                host_parity_limit_next_grant(&stmt);
+                if floor_charge {
+                    floor.charge_floor(&stmt, 4000);
+                } else {
+                    assert!(matches!(
+                        host.try_allocate(request, SITE),
+                        Err(MemoryError::Denied)
+                    ));
+                }
+                looking.join().unwrap()
+            });
+            let refused = if floor_charge {
+                (NATIVE_CHARGE_SITE, 4000)
+            } else {
+                (SITE, class)
+            };
+            assert_eq!(
+                looked,
+                (true, Some(refused)),
+                "a stopped statement had no refusal recorded (floor charge: {floor_charge})"
+            );
+            assert_eq!(*observer.seen.lock().unwrap(), [looked]);
+            assert!(stmt.check().is_err());
+            assert_eq!(host_parity_take_refusal(&stmt), None, "the refusal was recorded twice");
+            floor.set_floor(0);
+            drop(host);
+            assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
+        }
     }
 
     // #refine:#49 B2 PR5 (Joe aa9e477b): host-parity entries follow their
