@@ -18,7 +18,9 @@ fn key(statement: &Arc<Tracker>) -> usize {
 }
 
 fn waiting() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
-    WAITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    WAITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Counts `statement`'s waiting inner workers while it lives.
@@ -59,7 +61,10 @@ fn unwatch(statement: &Arc<Tracker>) {
 }
 
 fn count(statement: &Arc<Tracker>) -> usize {
-    waiting().iter().find(|(k, _)| *k == key(statement)).map_or(0, |(_, n)| *n)
+    waiting()
+        .iter()
+        .find(|(k, _)| *k == key(statement))
+        .map_or(0, |(_, n)| *n)
 }
 
 /// Counts one waiting worker of `statement` while it lives.

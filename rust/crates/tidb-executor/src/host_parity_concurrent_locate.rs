@@ -1,7 +1,7 @@
 //! Keep five real, independently bound SQL result sets live against one table.
 use std::{
     collections::HashSet,
-    sync::{Arc, mpsc},
+    sync::{mpsc, Arc},
     thread,
     time::Duration,
 };
@@ -122,14 +122,12 @@ fn read_thread(
         let at_page = memory.bytes_consumed();
         let rows: Vec<_> = (0..batch.num_rows())
             .map(|i| {
-                json!(
-                    batch
-                        .get_row(i)
-                        .get_datum_row(&types)
-                        .iter()
-                        .map(cell)
-                        .collect::<Vec<_>>()
-                )
+                json!(batch
+                    .get_row(i)
+                    .get_datum_row(&types)
+                    .iter()
+                    .map(cell)
+                    .collect::<Vec<_>>())
             })
             .collect();
         rs.next(&mut batch).unwrap();
@@ -201,7 +199,8 @@ fn five_live_binary_literals() {
                 catalog: table.catalog.clone(),
                 session: SessionMemory::new(1 << 30, OomAction::Cancel, 1),
             };
-            let thread = scope.spawn(move || read_thread(reader, spec, (index, needle), ready, gate, enabled));
+            let thread = scope
+                .spawn(move || read_thread(reader, spec, (index, needle), ready, gate, enabled));
             handles.push(thread);
         }
         drop(ready);

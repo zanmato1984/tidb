@@ -83,7 +83,11 @@ impl Fixture {
     }
 
     fn apply_ctx(&self, parallel: bool) -> crate::StmtContext {
-        let memory = tidb_variable::mem_quota::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+        let memory = tidb_variable::mem_quota::StatementMemory::new(
+            1 << 30,
+            tidb_vardef::OomAction::Cancel,
+            1,
+        );
         self.apply_ctx_with_memory(parallel, memory)
     }
 
@@ -124,14 +128,17 @@ impl Fixture {
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let ((rows, table), events) = crate::host_parity::record_events(|| {
             let state = query_build_state_with(&query, &ctx, grants);
-            let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
+            let (built, table) =
+                record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             loop {
                 let mut chunk = executor.new_chunk();
-                executor.next(&mut chunk).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                executor
+                    .next(&mut chunk)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                 if chunk.num_rows() == 0 {
                     break;
                 }
@@ -144,7 +151,11 @@ impl Fixture {
             ctx.statement_memory().finish_statement();
             (rows, table)
         });
-        Run { rows, table, events }
+        Run {
+            rows,
+            table,
+            events,
+        }
     }
 }
 
@@ -161,7 +172,12 @@ fn reopened(table: &[record::Entry], kind: &str) -> i32 {
         .iter()
         .filter(|entry| entry.plan.starts_with(&format!("{kind}_")))
         .map(|entry| {
-            assert_eq!(entry.edge.open, super::tiforth_route_edge::Open::Reopened, "{}", entry.plan);
+            assert_eq!(
+                entry.edge.open,
+                super::tiforth_route_edge::Open::Reopened,
+                "{}",
+                entry.plan
+            );
             entry.plan[kind.len() + 1..].parse::<i32>().unwrap()
         })
         .collect();
@@ -176,12 +192,22 @@ fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
         .iter()
-        .filter(|event| event.strip_prefix(&prefix).is_some_and(|kind| kind.contains("::tiforth_")))
+        .filter(|event| {
+            event
+                .strip_prefix(&prefix)
+                .is_some_and(|kind| kind.contains("::tiforth_"))
+        })
         .count()
 }
 
 /// `(name, sql, routed node kind, opens of that node, Go rows)`.
-type Case = (&'static str, &'static str, &'static str, usize, &'static [&'static str]);
+type Case = (
+    &'static str,
+    &'static str,
+    &'static str,
+    usize,
+    &'static [&'static str],
+);
 
 /// Go TiDB 455ad14a rows (`go.jsonl` of `run-go.sh`), in statement order.
 const CASES: &[Case] = &[
@@ -232,7 +258,12 @@ fn reopened_routes_match_go() {
             let on = fixture.run(sql, grants);
             assert_eq!(reopened(&on.table, kind), id, "{name}");
             // The route is taken at each open of the node.
-            assert_eq!(route_opens(&on.events, id), opens, "{name}: {:#?}", on.events);
+            assert_eq!(
+                route_opens(&on.events, id),
+                opens,
+                "{name}: {:#?}",
+                on.events
+            );
             assert_eq!(on.rows, go_rows, "{name}: route on");
             if name == "apply_stream_agg_sum" && grants == WINDOW_STREAM_AGG {
                 let after = tiforth_sql_projection::inner::build_counts();
@@ -290,7 +321,8 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("expected a SELECT");
     };
-    let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let mut physical =
+        crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
     let mut state = query_build_state_with(&query, &ctx, &[Route::HashJoin]);
     let mut executor = build_with_apply_reopen(
@@ -357,10 +389,19 @@ fn reopened_routes_probe() {
         let ctx = fixture.apply_ctx(parallel);
         if let Ok(tidb_ast::Stmt::Query(query)) = ctx.parse(&sql) {
             if let tidb_ast::QueryStmt::Select(select) = &*query {
-                match crate::explain_select_stmt(select, &fixture.catalog, "test", &ctx, ExplainFormat::Brief) {
+                match crate::explain_select_stmt(
+                    select,
+                    &fixture.catalog,
+                    "test",
+                    &ctx,
+                    ExplainFormat::Brief,
+                ) {
                     Ok((_, plan)) => {
                         for row in plan {
-                            println!("plan| {}", row.iter().map(text).collect::<Vec<_>>().join(" | "));
+                            println!(
+                                "plan| {}",
+                                row.iter().map(text).collect::<Vec<_>>().join(" | ")
+                            );
                         }
                     }
                     Err(error) => println!("explain error: {error:?}"),
@@ -379,14 +420,19 @@ fn reopened_routes_probe() {
                 for entry in &run.table {
                     println!(
                         "table| {}{} allowed={:?} open={:?}",
-                        "  ".repeat(entry.depth), entry.plan, entry.allowed, entry.edge.open
+                        "  ".repeat(entry.depth),
+                        entry.plan,
+                        entry.allowed,
+                        entry.edge.open
                     );
                 }
             }
             println!("[{arm}] rows={:?}", run.rows);
-            for event in run.events.iter().filter(|event| {
-                event.starts_with("TiForth") || event.starts_with("open_plan ")
-            }) {
+            for event in run
+                .events
+                .iter()
+                .filter(|event| event.starts_with("TiForth") || event.starts_with("open_plan "))
+            {
                 println!("[{arm}] event| {event}");
             }
         }

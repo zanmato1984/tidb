@@ -5,12 +5,12 @@ use std::{
 };
 
 use tidb_expr::{
-    EvalErrorSql,
     scalar_function::ScalarFunction,
     tiforth_scalar::{self, NativeScalar, NativeScalarError},
+    EvalErrorSql,
 };
 use tidb_exprctx::Columns;
-use tidb_sessionctx::{AdvisoryLockAcknowledgement, advisory_lock_state::AdvisoryLockError};
+use tidb_sessionctx::{advisory_lock_state::AdvisoryLockError, AdvisoryLockAcknowledgement};
 use tiforth_functions::scalar::{
     BindingRequest, BoundCall, FunctionRequirements, KernelError, RegisteredScalar, RegistryError,
     ResultType, RowCallProgress, RowResources, Scalar, ScalarCallAcknowledgement,

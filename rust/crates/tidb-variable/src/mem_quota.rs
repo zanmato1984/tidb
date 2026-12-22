@@ -700,11 +700,13 @@ impl StatementMemory {
     /// Capture this specific statement. A block holds the account, not a
     /// StatementMemory clone: its lifetime cannot delay native query teardown.
     pub fn tiforth_account(&self) -> Arc<TiForthStatementAccount> {
-        Arc::clone(self.lifetime.retained.get_or_init(|| Arc::new(TiForthStatementAccount {
-            tracker: Arc::clone(self.stmt_tracker()),
-            gate: RwLock::new(()),
-            spill_buffers: AtomicUsize::new(0),
-        })))
+        Arc::clone(self.lifetime.retained.get_or_init(|| {
+            Arc::new(TiForthStatementAccount {
+                tracker: Arc::clone(self.stmt_tracker()),
+                gate: RwLock::new(()),
+                spill_buffers: AtomicUsize::new(0),
+            })
+        }))
     }
 
     /// Selection and projection adopt the statement's native LOG or CANCEL policy.
@@ -1118,7 +1120,9 @@ mod tiforth_account_tests {
     const HELD: Duration = Duration::from_millis(200);
 
     /// A thread inside `with_tracker` until `leave` is sent.
-    fn charge_in_flight(account: &Arc<TiForthStatementAccount>) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    fn charge_in_flight(
+        account: &Arc<TiForthStatementAccount>,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
         let (inside, entered) = mpsc::channel();
         let (leave, left) = mpsc::channel::<()>();
         let account = Arc::clone(account);

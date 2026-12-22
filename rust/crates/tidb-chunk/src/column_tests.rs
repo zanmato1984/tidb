@@ -1896,9 +1896,14 @@ fn batch_start(field: FieldTypeCode, capacity: usize, prior: usize, reset: bool)
 #[test]
 fn batch_appends_match_row_appends() {
     let mut rng = Rng(7);
-    for (capacity, prior, reset) in
-        [(32, 0, false), (4, 0, false), (32, 5, false), (8, 13, false), (16, 9, true), (0, 0, false)]
-    {
+    for (capacity, prior, reset) in [
+        (32, 0, false),
+        (4, 0, false),
+        (32, 5, false),
+        (8, 13, false),
+        (16, 9, true),
+        (0, 0, false),
+    ] {
         for rows in [0, 1, 7, 8, 9, 64, 600] {
             for null_every in [0, 1, 2, 5] {
                 let shift = (rng.next_u64() % 13) as usize;
@@ -1929,11 +1934,19 @@ fn batch_appends_match_row_appends() {
                     }
                 });
                 for (row, value) in values.iter().enumerate() {
-                    if valid_at(row) { each.append_int64(*value) } else { each.append_null() }
+                    if valid_at(row) {
+                        each.append_int64(*value)
+                    } else {
+                        each.append_null()
+                    }
                 }
                 assert_eq!(batch, each, "i64 {label}");
                 assert_eq!(batch.memory_usage(), each.memory_usage(), "i64 {label}");
-                assert_eq!(batch.get_null_bitmap_cap(), each.get_null_bitmap_cap(), "i64 {label}");
+                assert_eq!(
+                    batch.get_null_bitmap_cap(),
+                    each.get_null_bitmap_cap(),
+                    "i64 {label}"
+                );
 
                 // 4-byte cells.
                 let floats: Vec<f32> = (0..rows).map(|row| row as f32 * 1.5 - 9.0).collect();
@@ -1945,7 +1958,11 @@ fn batch_appends_match_row_appends() {
                     }
                 });
                 for (row, value) in floats.iter().enumerate() {
-                    if valid_at(row) { each.append_float32(*value) } else { each.append_null() }
+                    if valid_at(row) {
+                        each.append_float32(*value)
+                    } else {
+                        each.append_null()
+                    }
                 }
                 assert_eq!(batch, each, "f32 {label}");
                 assert_eq!(batch.memory_usage(), each.memory_usage(), "f32 {label}");
@@ -1966,7 +1983,9 @@ fn batch_appends_match_row_appends() {
                         let (mut kept, mut ends) = (bytes[..3].to_vec(), vec![3i32]);
                         for row in 0..rows {
                             if valid_at(row) {
-                                kept.extend_from_slice(&bytes[offsets[row] as usize..offsets[row + 1] as usize]);
+                                kept.extend_from_slice(
+                                    &bytes[offsets[row] as usize..offsets[row + 1] as usize],
+                                );
                             }
                             ends.push(kept.len() as i32);
                         }
@@ -1977,14 +1996,20 @@ fn batch_appends_match_row_appends() {
                     batch.append_var_cells(&values, &offsets, valid);
                     for row in 0..rows {
                         if valid_at(row) {
-                            each.append_bytes(&values[offsets[row] as usize..offsets[row + 1] as usize]);
+                            each.append_bytes(
+                                &values[offsets[row] as usize..offsets[row + 1] as usize],
+                            );
                         } else {
                             each.append_null();
                         }
                     }
                     assert_eq!(batch, each, "bytes {label} empty NULLs {empty_nulls}");
                     assert_eq!(batch.memory_usage(), each.memory_usage(), "bytes {label}");
-                    assert_eq!(batch.get_offset_cap(), each.get_offset_cap(), "bytes {label}");
+                    assert_eq!(
+                        batch.get_offset_cap(),
+                        each.get_offset_cap(),
+                        "bytes {label}"
+                    );
                 }
             }
         }
@@ -1992,10 +2017,13 @@ fn batch_appends_match_row_appends() {
     // A frozen backing takes the per-row appends' copy-on-write path.
     let mut frozen = Column::new_column(&FieldType::new(FieldTypeCode::LongLong), 4);
     frozen.append_int64(5);
-    frozen.data = crate::shared_bytes::SharedBytes::from_bytes(bytes::Bytes::from(frozen.data.snapshot()));
+    frozen.data =
+        crate::shared_bytes::SharedBytes::from_bytes(bytes::Bytes::from(frozen.data.snapshot()));
     let mut each = frozen.clone();
     let bits = [0b101u8];
-    frozen.append_fixed_cells(3, Some((&bits, 0)), |cells| cells.copy_from_slice(&[1u8; 24]));
+    frozen.append_fixed_cells(3, Some((&bits, 0)), |cells| {
+        cells.copy_from_slice(&[1u8; 24])
+    });
     each.append_int64(i64::from_ne_bytes([1; 8]));
     each.append_null();
     each.append_int64(i64::from_ne_bytes([1; 8]));

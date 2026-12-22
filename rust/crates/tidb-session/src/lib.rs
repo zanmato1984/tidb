@@ -3367,7 +3367,8 @@ impl Session {
             // Go's TiDBContext.ExecuteStmt appends errors returned by
             // ExecuteStmt. After it returns a record set, Next propagates
             // the error to the caller without adding another diagnostic.
-            if !returned_record_set && reported.code != 1148 && reported.code != 3057 && !eval_fatal {
+            if !returned_record_set && reported.code != 1148 && reported.code != 3057 && !eval_fatal
+            {
                 // The inner execution may have already filed this exact
                 // error row (the SET arm's `handleErr` append through the
                 // delegated-account route); go's SHOW WARNINGS carries it

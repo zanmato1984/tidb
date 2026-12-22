@@ -1,11 +1,11 @@
 //! Host unit-test overlay for the pinned Rust TiDB executor.
-#[path = "host_parity_locate_resources.rs"]
-mod locate_resources;
 #[path = "host_parity_count_quota.rs"]
 mod count_quota;
+#[path = "host_parity_locate_resources.rs"]
+mod locate_resources;
 
-use crate::{StmtContext, driver};
-use serde_json::{Value, json};
+use crate::{driver, StmtContext};
+use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap, env, fmt, fs};
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;
@@ -15,20 +15,20 @@ use tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage;
 use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::{SessionMemory, StatementMemory};
 
-#[path = "host_parity_locate_scan.rs"]
-mod locate_scan;
-#[path = "host_parity_legacy.rs"]
-mod legacy;
-#[path = "host_parity_meter_queries.rs"]
-mod meter_queries;
-#[path = "host_parity_statement_replay.rs"]
-mod statement_replay;
 #[path = "host_parity_bounded_history.rs"]
 pub(crate) mod bounded_history;
 #[path = "host_parity_concurrent_locate.rs"]
 mod concurrent_locate;
 #[path = "host_parity_declared_receipt.rs"]
 mod declared_receipt;
+#[path = "host_parity_legacy.rs"]
+mod legacy;
+#[path = "host_parity_locate_scan.rs"]
+mod locate_scan;
+#[path = "host_parity_meter_queries.rs"]
+mod meter_queries;
+#[path = "host_parity_statement_replay.rs"]
+mod statement_replay;
 
 // Use the same allocator as the corresponding Rust TiDB binary in each build.
 #[cfg(feature = "tiforth-jemalloc")]
@@ -119,8 +119,12 @@ static GRANT_MARKS: std::sync::Mutex<Option<(StatementMemory, Vec<(usize, String
 
 #[cfg(feature = "tiforth")]
 fn mark_grants(message: fmt::Arguments<'_>) {
-    let mut marks = GRANT_MARKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((statement, marks)) = marks.as_mut() else { return };
+    let mut marks = GRANT_MARKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((statement, marks)) = marks.as_mut() else {
+        return;
+    };
     if let Some(grants) = tidb_tiforth_statement::host_parity_recorded_grants(statement) {
         marks.push((grants, message.to_string()));
     }
@@ -130,14 +134,19 @@ fn mark_grants(message: fmt::Arguments<'_>) {
 /// each trace until [`take_grant_marks`].
 #[cfg(feature = "tiforth")]
 pub(crate) fn mark_grants_of(statement: &StatementMemory) {
-    let mut marks = GRANT_MARKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut marks = GRANT_MARKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(marks.is_none(), "grant marks already taken for a statement");
     *marks = Some((statement.clone(), Vec::new()));
 }
 
 #[cfg(feature = "tiforth")]
 pub(crate) fn take_grant_marks() -> Vec<(usize, String)> {
-    let marks = GRANT_MARKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let marks = GRANT_MARKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     marks.expect("grant marks not taken").1
 }
 
@@ -150,7 +159,10 @@ pub(crate) fn recording() -> bool {
 pub(crate) fn record_events<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let result = f();
-    (result, EVENTS.with_borrow_mut(|events| events.take().unwrap_or_default()))
+    (
+        result,
+        EVENTS.with_borrow_mut(|events| events.take().unwrap_or_default()),
+    )
 }
 
 /// Whether a case's route expectations are asserted: they are written for
@@ -221,7 +233,10 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             "CountProjection" => {
                 let aggregate = id_for("aggregate", &["HashAgg"]);
                 let projection = id_for("projection", &["Projection", "ColumnMapping"]);
-                assert_ne!(aggregate, projection, "{label}: fused COUNT and Projection IDs");
+                assert_ne!(
+                    aggregate, projection,
+                    "{label}: fused COUNT and Projection IDs"
+                );
                 (projection, "::tiforth_sql_count::SqlCountExec")
             }
             "Selection" => (
@@ -319,17 +334,21 @@ fn scan_values(rows: &[Vec<Datum>], spec: &Value) -> Vec<Value> {
     }
     rows.iter()
         .map(|row| {
-            Value::Array(row.iter()
-                .enumerate()
-                .map(|(slot, value)| {
-                    if slot < byte_columns && !value.is_null() {
-                        let bytes = value.get_binary_string_encoded().expect("encoded scan column");
-                        json!(tidb_tablecodec::table_key::hex(&bytes))
-                    } else {
-                        cell(value)
-                    }
-                })
-                .collect())
+            Value::Array(
+                row.iter()
+                    .enumerate()
+                    .map(|(slot, value)| {
+                        if slot < byte_columns && !value.is_null() {
+                            let bytes = value
+                                .get_binary_string_encoded()
+                                .expect("encoded scan column");
+                            json!(tidb_tablecodec::table_key::hex(&bytes))
+                        } else {
+                            cell(value)
+                        }
+                    })
+                    .collect(),
+            )
         })
         .collect()
 }
@@ -355,12 +374,13 @@ fn context(store: &SharedMemStorage, spec: &Value) -> StmtContext {
 /// - `mixed`: each at a value of its own, the V1 HashJoin.
 fn concurrency_config(env: &mut CostEnv) -> (usize, usize) {
     let config = std::env::var("TIFORTH_UNIT_CONCURRENCY").ok();
-    let (executor, projection, hashagg, hash_join, window, stream_agg, merge_join, v2) = match config.as_deref() {
-        None => return (1, 1),
-        Some("default") => (5, 5, (5, 5), 5, 5, 1, 1, true),
-        Some("mixed") => (3, 2, (4, 1), 6, 4, 5, 2, false),
-        Some(other) => panic!("TIFORTH_UNIT_CONCURRENCY={other}: expected default or mixed"),
-    };
+    let (executor, projection, hashagg, hash_join, window, stream_agg, merge_join, v2) =
+        match config.as_deref() {
+            None => return (1, 1),
+            Some("default") => (5, 5, (5, 5), 5, 5, 1, 1, true),
+            Some("mixed") => (3, 2, (4, 1), 6, 4, 5, 2, false),
+            Some(other) => panic!("TIFORTH_UNIT_CONCURRENCY={other}: expected default or mixed"),
+        };
     env.session.union_concurrency = executor as f64;
     env.session.projection_concurrency = projection as f64;
     env.session.hashagg_final_concurrency = hashagg.1 as f64;
@@ -368,7 +388,8 @@ fn concurrency_config(env: &mut CostEnv) -> (usize, usize) {
     env.session.shuffle_options.window_concurrency = window;
     env.session.shuffle_options.stream_agg_concurrency = stream_agg;
     env.session.shuffle_options.merge_join_concurrency = merge_join;
-    env.session.use_hash_join_v2 = v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
+    env.session.use_hash_join_v2 =
+        v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
     hashagg
 }
 
@@ -404,7 +425,9 @@ fn statement(
     };
     let chunk_rows = spec["chunk_rows"].as_u64().unwrap_or(32) as usize;
     // Chunks start at `chunk_rows` and may grow to `max_chunk_rows`.
-    let max_chunk_rows = spec["max_chunk_rows"].as_u64().map_or(chunk_rows, |rows| rows as usize);
+    let max_chunk_rows = spec["max_chunk_rows"]
+        .as_u64()
+        .map_or(chunk_rows, |rows| rows as usize);
     let mut ctx = ctx
         .with_optimizer_cost_env(env)
         .with_hashagg_concurrency(hashagg.0, hashagg.1)
@@ -460,8 +483,9 @@ impl Fixture {
             use tidb_spill_storage::{SpillStorage, SpillStorageSpec};
             let storage = SpillStorage::open(SpillStorageSpec {
                 path: path.into(),
-                quota_bytes: std::env::var("TIFORTH_UNIT_SPILL_QUOTA")
-                    .map_or(-1, |value| value.parse().expect("native temporary space quota")),
+                quota_bytes: std::env::var("TIFORTH_UNIT_SPILL_QUOTA").map_or(-1, |value| {
+                    value.parse().expect("native temporary space quota")
+                }),
                 encryption: std::env::var("TIFORTH_UNIT_SPILL_ENCRYPTION")
                     .unwrap_or_else(|_| "plaintext".into())
                     .parse()
@@ -494,8 +518,9 @@ impl Fixture {
         // See docs/requirements.md#declared-not-null-at-host-receipt.
         for column in spec["declare_not_null"].as_array().into_iter().flatten() {
             let (table, name) = column.as_str().unwrap().split_once('.').unwrap();
-            let Some(tidb_infoschema::TableEntry::Kv(entry)) =
-                self.catalog.table_mut_in(tidb_infoschema::DEFAULT_DATABASE, table)
+            let Some(tidb_infoschema::TableEntry::Kv(entry)) = self
+                .catalog
+                .table_mut_in(tidb_infoschema::DEFAULT_DATABASE, table)
             else {
                 panic!("setup {}: {table} is not storage-backed", spec["id"]);
             };
@@ -633,14 +658,12 @@ fn stop_query_after_first_page(fixture: &Fixture, spec: &Value, interrupt: bool)
     let read_first = || -> Vec<_> {
         (0..first.num_rows())
             .map(|i| {
-                json!(
-                    first
-                        .get_row(i)
-                        .get_datum_row(&types)
-                        .iter()
-                        .map(cell)
-                        .collect::<Vec<_>>()
-                )
+                json!(first
+                    .get_row(i)
+                    .get_datum_row(&types)
+                    .iter()
+                    .map(cell)
+                    .collect::<Vec<_>>())
             })
             .collect()
     };
@@ -651,7 +674,9 @@ fn stop_query_after_first_page(fixture: &Fixture, spec: &Value, interrupt: bool)
         // Spill partition order is not observable SQL ordering.
         let mut unmatched = expected.clone();
         for row in &rows {
-            let index = unmatched.iter().position(|expected| expected == row)
+            let index = unmatched
+                .iter()
+                .position(|expected| expected == row)
                 .expect("first spill page is a subset of the reference bag");
             unmatched.swap_remove(index);
         }
@@ -732,10 +757,16 @@ fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> V
     let mut readers = operators
         .iter()
         .filter(|op| op["id"].as_str().unwrap().contains("TableReader_"));
-    let reader = readers.next().expect("analyzed COUNT must open its table reader");
+    let reader = readers
+        .next()
+        .expect("analyzed COUNT must open its table reader");
     assert!(readers.next().is_none());
     assert_eq!(reader["task"], "root");
-    let read_rows = reader["actRows"].as_str().unwrap().parse::<usize>().unwrap();
+    let read_rows = reader["actRows"]
+        .as_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
     assert_eq!(read_rows, spec["scan_expected"].as_array().unwrap().len());
     let diagnostics: Vec<_> = ctx
         .take_warnings()
@@ -746,14 +777,18 @@ fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> V
     // Whether events show a TiForth route, and the native HashAggExec.
     let route = |events: &[String]| {
         (
-            events.iter().any(|event| event.contains("TiForth") || event.contains("::tiforth_sql_")),
+            events
+                .iter()
+                .any(|event| event.contains("TiForth") || event.contains("::tiforth_sql_")),
             events.iter().any(|event| event.contains("::HashAggExec<")),
         )
     };
     // The same SELECT run as ordinary execution, collecting execution info.
-    let plain = fixture.ctx(spec).with_executor_runtime_stats_source(Some(std::sync::Arc::new(
-        tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
-    )));
+    let plain = fixture
+        .ctx(spec)
+        .with_executor_runtime_stats_source(Some(std::sync::Arc::new(
+            tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
+        )));
     EVENTS.with_borrow_mut(|e| *e = Some(vec![]));
     let mut rs =
         driver::open_query_meta_stmt_with_physical(query, None, &fixture.catalog, "test", &plain)
@@ -821,11 +856,9 @@ fn dense_projection_resources(spec: &Value, fixture: &Fixture, full_fields: &[Va
         ctx.statement_memory().finish_statement();
         let after_close = ctx.statement_memory().bytes_consumed();
         let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        assert!(
-            events
-                .iter()
-                .any(|event| { event.starts_with("TiForth experimental SQL Projection opened ") })
-        );
+        assert!(events
+            .iter()
+            .any(|event| { event.starts_with("TiForth experimental SQL Projection opened ") }));
         assert_eq!(
             ctx.statement_memory().quota(),
             spec["quota"].as_i64().unwrap()
@@ -834,14 +867,12 @@ fn dense_projection_resources(spec: &Value, fixture: &Fixture, full_fields: &[Va
         if let Some(batch) = first {
             rows = (0..batch.num_rows())
                 .map(|index| {
-                    json!(
-                        batch
-                            .get_row(index)
-                            .get_datum_row(&types)
-                            .iter()
-                            .map(cell)
-                            .collect::<Vec<_>>()
-                    )
+                    json!(batch
+                        .get_row(index)
+                        .get_datum_row(&types)
+                        .iter()
+                        .map(cell)
+                        .collect::<Vec<_>>())
                 })
                 .collect();
         }
@@ -869,11 +900,9 @@ fn dense_projection_resources(spec: &Value, fixture: &Fixture, full_fields: &[Va
     )
     .unwrap();
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-    assert!(
-        events
-            .iter()
-            .any(|event| { event.starts_with("TiForth experimental SQL Projection opened ") })
-    );
+    assert!(events
+        .iter()
+        .any(|event| { event.starts_with("TiForth experimental SQL Projection opened ") }));
     ctx.statement_memory().finish_statement();
     let after_close = ctx.statement_memory().bytes_consumed();
     assert_eq!(rows, *expected);
@@ -1036,7 +1065,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         assert!(
             error.as_ref().is_some_and(|error| error["code"] == 8175)
                 && rows.is_empty()
-                && refused.is_some_and(|(site, bytes)| site != tidb_tiforth_statement::NATIVE_CHARGE_SITE && bytes > 0),
+                && refused.is_some_and(|(site, bytes)| site
+                    != tidb_tiforth_statement::NATIVE_CHARGE_SITE
+                    && bytes > 0),
             "{id}/{mode}: query was not refused: error={error:?} rows={} allocator={refused:?}",
             rows.len()
         );
@@ -1057,41 +1088,72 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         );
     }
     let mut refusals = events.iter().filter_map(|event| {
-        event.strip_prefix("TiForth experimental SQL Projection rejected ")
+        event
+            .strip_prefix("TiForth experimental SQL Projection rejected ")
             .or_else(|| event.strip_prefix("TiForth experimental SQL COUNT rejected "))
             .or_else(|| event.strip_prefix("TiForth experimental SQL Selection rejected "))
     });
     let core_message = refusals.next();
-    assert!(refusals.next().is_none(), "{id}/{mode}: multiple final catalog refusals");
+    assert!(
+        refusals.next().is_none(),
+        "{id}/{mode}: multiple final catalog refusals"
+    );
     // tidb/catalog_declines.py: the shared catalog declines this resolved
     // call and Rust TiDB keeps its native operator.
-    if let Some(signature) = spec["catalog_fallback"].as_str().filter(|_| enabled && route_checks()) {
+    if let Some(signature) = spec["catalog_fallback"]
+        .as_str()
+        .filter(|_| enabled && route_checks())
+    {
         let wanted = format!(" signature={signature} ");
         assert!(
-            events.iter().any(|event| event.starts_with("TiForth experimental SQL Projection fallback reason=CatalogRejected ")
-                && event.contains(&wanted)),
+            events.iter().any(|event| event.starts_with(
+                "TiForth experimental SQL Projection fallback reason=CatalogRejected "
+            ) && event.contains(&wanted)),
             "{id}/{mode}: missing the shared catalog decline of {signature}: {events:?}"
         );
     }
-    let expected_refusal = enabled.then(|| spec["catalog_rejection"].as_str()).flatten();
+    let expected_refusal = enabled
+        .then(|| spec["catalog_rejection"].as_str())
+        .flatten();
     if route_checks() {
-        assert_eq!(core_message, expected_refusal, "{id}/{mode}: catalog refusal");
+        assert_eq!(
+            core_message, expected_refusal,
+            "{id}/{mode}: catalog refusal"
+        );
     }
     if let Some(message) = core_message {
-        assert_eq!(error, Some(json!({"code":1235,"sqlstate":"42000","message":message})));
+        assert_eq!(
+            error,
+            Some(json!({"code":1235,"sqlstate":"42000","message":message}))
+        );
     }
     let go = &spec["go"];
-    let names = json!(fields.iter().map(|field| &field["name"]).collect::<Vec<_>>());
+    let names = json!(fields
+        .iter()
+        .map(|field| &field["name"])
+        .collect::<Vec<_>>());
     let injected = enabled && id == "count/fail_before_write";
     let go_comparison = if core_message.is_some() {
-        assert!(rows.is_empty() && chunks.is_empty(), "{id}/{mode}: binding refusal delivered rows");
+        assert!(
+            rows.is_empty() && chunks.is_empty(),
+            "{id}/{mode}: binding refusal delivered rows"
+        );
         None
     } else if injected {
-        assert_eq!(error, Some(json!({
-            "code":1105, "sqlstate":"HY000", "message":"TiForth injected failure before result write"
-        })));
-        assert!(rows.is_empty() && chunks.is_empty(), "{id}/{mode}: injection delivered rows");
-        assert_eq!(names, go["field_names"], "{id}/{mode}: header before write failure");
+        assert_eq!(
+            error,
+            Some(json!({
+                "code":1105, "sqlstate":"HY000", "message":"TiForth injected failure before result write"
+            }))
+        );
+        assert!(
+            rows.is_empty() && chunks.is_empty(),
+            "{id}/{mode}: injection delivered rows"
+        );
+        assert_eq!(
+            names, go["field_names"],
+            "{id}/{mode}: header before write failure"
+        );
         None
     } else if enabled && route_checks() && spec["receipt_violation"] == true {
         let message = error.as_ref().and_then(|error| error["message"].as_str());
@@ -1188,17 +1250,29 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         // and every successful recovery must balance at Close as well.
         let native_refusal = id == "count/refusal" && mode == "off" && bp_opens == 0;
         if !native_refusal {
-            assert_eq!(stmt_after_close, stmt_before, "{id}/{mode}: unreleased statement memory at close");
+            assert_eq!(
+                stmt_after_close, stmt_before,
+                "{id}/{mode}: unreleased statement memory at close"
+            );
         }
-        assert_eq!(session_after_finish, 0, "{id}/{mode}: unreleased memory after statement finish");
+        assert_eq!(
+            session_after_finish, 0,
+            "{id}/{mode}: unreleased memory after statement finish"
+        );
         resources["stmt_before"] = json!(stmt_before);
         resources["stmt_after_close"] = json!(stmt_after_close);
         resources["session_after_finish"] = json!(session_after_finish);
     }
     if id == "count/reordered" {
         let session_after_finish = ctx.statement_memory().session_tracker().bytes_consumed();
-        assert_eq!(stmt_after_close, stmt_before, "{id}/{mode}: unreleased statement memory at close");
-        assert_eq!(session_after_finish, 0, "{id}/{mode}: unreleased memory after statement finish");
+        assert_eq!(
+            stmt_after_close, stmt_before,
+            "{id}/{mode}: unreleased statement memory at close"
+        );
+        assert_eq!(
+            session_after_finish, 0,
+            "{id}/{mode}: unreleased memory after statement finish"
+        );
         resources = json!({"stmt_before":stmt_before, "stmt_after_close":stmt_after_close,
                            "session_after_finish":session_after_finish});
     }
@@ -1228,7 +1302,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     let handoff_rows: usize = events
         .iter()
         .filter(|event| {
-            output_stage.as_ref().is_some_and(|prefix| event.starts_with(prefix))
+            output_stage
+                .as_ref()
+                .is_some_and(|prefix| event.starts_with(prefix))
                 && event.contains(" page=")
         })
         .filter_map(|event| {
@@ -1238,7 +1314,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         })
         .map(|v| v.parse::<usize>().unwrap())
         .sum();
-    if let (None, Some(wanted), true) = (core_message, spec["handoff_rows"].as_u64(), route_checks()) {
+    if let (None, Some(wanted), true) =
+        (core_message, spec["handoff_rows"].as_u64(), route_checks())
+    {
         assert_eq!(
             handoff_rows as u64,
             if enabled { wanted } else { 0 },
@@ -1258,7 +1336,11 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         .filter_map(|rest| rest.split_whitespace().next())
         .map(|v| v.parse::<usize>().unwrap())
         .sum();
-    if let (None, Some(wanted), true) = (core_message, spec["adapter_handoff_rows"].as_u64(), route_checks()) {
+    if let (None, Some(wanted), true) = (
+        core_message,
+        spec["adapter_handoff_rows"].as_u64(),
+        route_checks(),
+    ) {
         assert_eq!(
             adapter_handoff_rows as u64,
             if enabled { wanted } else { 0 },
@@ -1321,7 +1403,8 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     // The switch-on control inspects the reader's runtime statistics under
     // EXPLAIN ANALYZE, which takes the route ordinary execution takes.
     if let ("on", Some(analyze_sql)) = (mode, spec["analyze_sql"].as_str()) {
-        result["result"]["explain_analyze"] = analyze_count_as_plain_route(fixture, spec, analyze_sql);
+        result["result"]["explain_analyze"] =
+            analyze_count_as_plain_route(fixture, spec, analyze_sql);
     }
     if id == "count/spill" {
         let spill_enabled = ctx.statement_memory().tmp_storage_on_oom();
@@ -1392,11 +1475,17 @@ fn selection_with_two_tasks_requested() {
             "{id}: unexpected push executor: {events:?}"
         );
         assert_eq!(
-            physical_opens().filter(|e| e.contains("::selection::SelectionExec<")).count(),
+            physical_opens()
+                .filter(|e| e.contains("::selection::SelectionExec<"))
+                .count(),
             usize::from(!enabled),
             "{id}: native Selection opens: {events:?}"
         );
-        let expected_shared: &[&str] = if enabled { &["Selection", "Projection"] } else { &[] };
+        let expected_shared: &[&str] = if enabled {
+            &["Selection", "Projection"]
+        } else {
+            &[]
+        };
         check_shared_opens(&events, expected_shared, id);
         let diagnostics: Vec<_> = ctx
             .take_warnings()
@@ -1534,7 +1623,8 @@ fn selection_child_chunk_boundaries() {
                 .map(|event| event.as_str().unwrap())
                 .filter(|event| event.starts_with(prefix))
                 .map(|event| {
-                    event.split_whitespace()
+                    event
+                        .split_whitespace()
                         .find_map(|element| element.strip_prefix("rows="))
                         .unwrap()
                         .parse::<usize>()
@@ -1545,12 +1635,14 @@ fn selection_child_chunk_boundaries() {
         assert_eq!(
             trace_rows("TiForth SQL Selection input "),
             if enabled { inputs } else { &[][..] },
-            "{}: actual reader chunks", spec["id"],
+            "{}: actual reader chunks",
+            spec["id"],
         );
         assert_eq!(
             trace_rows("TiForth SQL Selection output "),
             if enabled { outputs } else { &[][..] },
-            "{}: completed handoffs", spec["id"],
+            "{}: completed handoffs",
+            spec["id"],
         );
         records.push(record);
     }
@@ -1580,7 +1672,11 @@ fn selection_page_validity_switches_between_parked_pages() {
     let w = |id: i64| if id % 5 == 0 { -1 } else { id };
     let values = (1..=ROWS)
         .map(|id| {
-            let v = if NULLS.contains(&id) { "NULL".to_owned() } else { id.to_string() };
+            let v = if NULLS.contains(&id) {
+                "NULL".to_owned()
+            } else {
+                id.to_string()
+            };
             format!("({id},{v},{})", w(id))
         })
         .collect::<Vec<_>>()
@@ -1607,10 +1703,22 @@ fn selection_page_validity_switches_between_parked_pages() {
     let stmt_before = ctx.statement_memory().stmt_tracker().bytes_consumed();
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+    collect_query(
+        sql,
+        &fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     assert_eq!(rows, expected, "{mode}: rows");
-    assert!(chunks.len() > 1, "{mode}: the parent Chunk fills, {chunks:?}");
+    assert!(
+        chunks.len() > 1,
+        "{mode}: the parent Chunk fills, {chunks:?}"
+    );
     assert_eq!(
         ctx.statement_memory().stmt_tracker().bytes_consumed(),
         stmt_before,
@@ -1677,7 +1785,10 @@ fn selection_page_validity_switches_between_parked_pages() {
             }
         }
         assert!(paused.iter().any(|&page| page_has_null(page)), "{chunks:?}");
-        assert!(paused.iter().any(|&page| !page_has_null(page)), "{chunks:?}");
+        assert!(
+            paused.iter().any(|&page| !page_has_null(page)),
+            "{chunks:?}"
+        );
     } else {
         assert!(reads.is_empty() && handoffs.is_empty(), "{events:?}");
     }
@@ -1741,10 +1852,11 @@ fn native_hash_agg_spill() {
         fixture.setup(spec);
         let ctx = fixture.ctx(spec);
         let memory = ctx.statement_memory();
-        let storage = memory.configured_spill_storage().expect("fixture set native temp storage");
-        let mut outcome = statement_replay::observe(
-            &fixture, &ctx, spec["sql"].as_str().unwrap(), None,
-        );
+        let storage = memory
+            .configured_spill_storage()
+            .expect("fixture set native temp storage");
+        let mut outcome =
+            statement_replay::observe(&fixture, &ctx, spec["sql"].as_str().unwrap(), None);
         outcome["id"] = spec["id"].clone();
         outcome["remaining_files"] = json!(storage.path().read_dir().unwrap().count());
         outcome["process_spill_bytes"] = json!(storage.global_tracker().bytes_consumed());
@@ -1769,7 +1881,8 @@ fn native_hash_agg_spill() {
     fs::write(
         env::var("TIFORTH_UNIT_RESULT").unwrap(),
         serde_json::to_vec(&results).unwrap(),
-    ).unwrap();
+    )
+    .unwrap();
 }
 
 #[cfg(feature = "tiforth-product-hash-agg")]
@@ -1803,9 +1916,16 @@ fn native_hash_agg_spill_pending_kill() {
             };
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let mut rs = driver::open_query_meta_stmt_with_physical(
-                &query, None, &fixture.catalog, "test", &ctx
-            ).unwrap();
-            opened.send((memory.sql_killer().clone(), storage.clone(), pause)).unwrap();
+                &query,
+                None,
+                &fixture.catalog,
+                "test",
+                &ctx,
+            )
+            .unwrap();
+            opened
+                .send((memory.sql_killer().clone(), storage.clone(), pause))
+                .unwrap();
             proceed.recv_timeout(DEADLINE).unwrap();
 
             let mut page = rs.new_chunk();
@@ -1813,10 +1933,12 @@ fn native_hash_agg_spill_pending_kill() {
             assert_eq!(page.num_rows(), 0);
             assert_eq!(error.code, 1317);
             assert_eq!(&error.state, b"70100");
-            stopped.send(json!({
-                "code":error.code, "sqlstate":std::str::from_utf8(&error.state).unwrap(),
-                "message":error.message, "rows":page.num_rows(),
-            })).unwrap();
+            stopped
+                .send(json!({
+                    "code":error.code, "sqlstate":std::str::from_utf8(&error.state).unwrap(),
+                    "message":error.message, "rows":page.num_rows(),
+                }))
+                .unwrap();
             rs.finish().unwrap();
             drop(rs);
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
@@ -1832,7 +1954,10 @@ fn native_hash_agg_spill_pending_kill() {
             }
             memory.finish_statement();
             let next = fixture.ctx(spec);
-            assert!(std::sync::Arc::ptr_eq(&storage, &next.statement_memory().configured_spill_storage().unwrap()));
+            assert!(std::sync::Arc::ptr_eq(
+                &storage,
+                &next.statement_memory().configured_spill_storage().unwrap()
+            ));
             let successor = statement_replay::observe(&fixture, &next, sql, None);
             let mut rows = successor["rows"].as_array().unwrap().clone();
             let mut expected = spec["go"]["rows"].as_array().unwrap().clone();
@@ -1848,19 +1973,29 @@ fn native_hash_agg_spill_pending_kill() {
         let (killer, storage, pause) = active.recv_timeout(DEADLINE).unwrap();
         let (error, pending) = if let Some((started, resume)) = pause {
             begin.send(()).unwrap();
-            started.recv_timeout(DEADLINE).expect("real spill seal to reach the worker");
-            let file_bytes = storage.path().read_dir().unwrap().map(|entry| {
-                entry.unwrap().metadata().unwrap().len()
-            }).sum::<u64>();
+            started
+                .recv_timeout(DEADLINE)
+                .expect("real spill seal to reach the worker");
+            let file_bytes = storage
+                .path()
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().metadata().unwrap().len())
+                .sum::<u64>();
             let disk_bytes = storage.global_tracker().bytes_consumed();
             assert!(file_bytes > 0 && disk_bytes > 0);
             killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
             // The worker is still paused. The native kill subscription must
             // wake Next without receiving its storage completion.
-            let error = terminal.recv_timeout(DEADLINE).expect("KILL woke pending spill");
+            let error = terminal
+                .recv_timeout(DEADLINE)
+                .expect("KILL woke pending spill");
             assert_eq!(storage.global_tracker().bytes_consumed(), disk_bytes);
             resume.send(()).unwrap();
-            (error, json!({"physical_bytes":file_bytes, "tracked_bytes":disk_bytes}))
+            (
+                error,
+                json!({"physical_bytes":file_bytes, "tracked_bytes":disk_bytes}),
+            )
         } else {
             // Native control for KILL before the first result can be delivered.
             killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
@@ -1870,7 +2005,11 @@ fn native_hash_agg_spill_pending_kill() {
         let (close, successor) = owner.join().unwrap();
         json!({"error":error, "pending":pending, "before_retirement":close, "next_statement":successor})
     });
-    fs::write(env::var("TIFORTH_UNIT_RESULT").unwrap(), serde_json::to_vec(&outcome).unwrap()).unwrap();
+    fs::write(
+        env::var("TIFORTH_UNIT_RESULT").unwrap(),
+        serde_json::to_vec(&outcome).unwrap(),
+    )
+    .unwrap();
 }
 
 // Use just the original cases that exercise allocator admission and ownership.
@@ -1881,8 +2020,17 @@ fn system_allocator() {
     let specs = read_fixture("TIFORTH_UNIT_FIXTURES");
     let mode = env::var("TIFORTH_UNIT_MODE").unwrap();
     let ids: &[&str] = match mode.as_str() {
-        "off" => &["projection/nested_and", "projection_control/dense", "count/retained_owner", "count/reordered"],
-        "on" => &["projection/nested_and", "projection_control/dense", "count/reordered"],
+        "off" => &[
+            "projection/nested_and",
+            "projection_control/dense",
+            "count/retained_owner",
+            "count/reordered",
+        ],
+        "on" => &[
+            "projection/nested_and",
+            "projection_control/dense",
+            "count/reordered",
+        ],
         "retain" => &["count/retained_owner"],
         _ => panic!("unexpected system allocator mode {mode}"),
     };
@@ -1916,4 +2064,5 @@ const fn site_key(site: tiforth_memory::SiteId) -> [u16; 2] {
     [site.version(), site.site()]
 }
 
-#[path = "host_parity_physical_sql.rs"] pub(crate) mod physical_sql;
+#[path = "host_parity_physical_sql.rs"]
+pub(crate) mod physical_sql;

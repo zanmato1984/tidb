@@ -43,7 +43,14 @@ const KEYS: i64 = 400;
 /// holds the [`OUTER`] values, the outer side of the Apply cases.
 fn setup() -> Vec<String> {
     let t: Vec<_> = (1..=KEYS)
-        .flat_map(|a| (0..=a % 3).map(move |k| format!("({a},{k},{},{k})", if a == 7 && k == 1 { 1i64 << 62 } else { a })))
+        .flat_map(|a| {
+            (0..=a % 3).map(move |k| {
+                format!(
+                    "({a},{k},{},{k})",
+                    if a == 7 && k == 1 { 1i64 << 62 } else { a }
+                )
+            })
+        })
         .collect();
     let o: Vec<_> = OUTER.iter().map(|k| format!("({k})")).collect();
     vec![
@@ -71,7 +78,10 @@ struct Run {
 
 impl Fixture {
     fn new() -> Self {
-        let mut fixture = Self { catalog: tidb_infoschema_perfschema::mock_catalog(), store: Default::default() };
+        let mut fixture = Self {
+            catalog: tidb_infoschema_perfschema::mock_catalog(),
+            store: Default::default(),
+        };
         for sql in setup() {
             if sql.starts_with("CREATE") {
                 crate::run_create_table_on(&sql, &mut fixture.catalog).unwrap();
@@ -100,7 +110,11 @@ impl Fixture {
         // `>` stays off the coprocessor (as in `tiforth_route_edge_tests`), so
         // a data source's `WHERE w > 0` is a root Selection under its Limit.
         let blacklist: HashMap<String, u32> = [("gt".to_owned(), 1)].into();
-        let memory = tidb_variable::mem_quota::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+        let memory = tidb_variable::mem_quota::StatementMemory::new(
+            1 << 30,
+            tidb_vardef::OomAction::Cancel,
+            1,
+        );
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
             .with_projection_push_down(false)
@@ -127,7 +141,8 @@ impl Fixture {
         let apply_concurrency = apply_concurrency(&physical);
         let ((rows, table), events) = crate::host_parity::record_events(|| {
             let state = query_build_state_with(&query, &ctx, grants);
-            let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
+            let (built, table) =
+                record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
@@ -152,7 +167,13 @@ impl Fixture {
         });
         let after_close = ctx.statement_memory().stmt_tracker().bytes_consumed();
         ctx.statement_memory().finish_statement();
-        Run { rows, table, events, after_close, apply_concurrency }
+        Run {
+            rows,
+            table,
+            events,
+            after_close,
+            apply_concurrency,
+        }
     }
 }
 
@@ -187,13 +208,20 @@ fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
         .iter()
-        .filter(|event| event.strip_prefix(&prefix).is_some_and(|kind| kind.contains("::tiforth_")))
+        .filter(|event| {
+            event
+                .strip_prefix(&prefix)
+                .is_some_and(|kind| kind.contains("::tiforth_"))
+        })
         .count()
 }
 
 /// Every TiForth route open in the run.
 fn any_route_opens(events: &[String]) -> Vec<&String> {
-    events.iter().filter(|event| event.starts_with("open_plan ") && event.contains("::tiforth_")).collect()
+    events
+        .iter()
+        .filter(|event| event.starts_with("open_plan ") && event.contains("::tiforth_"))
+        .collect()
 }
 
 const SUM_SQL: &str = "SELECT /*+ STREAM_AGG() */ a, COUNT(w), SUM(w) FROM t GROUP BY a";
@@ -216,13 +244,23 @@ fn stream_agg_route_opens_once_per_shuffle_worker() {
     assert_eq!(off.rows.as_ref().unwrap(), &sum_rows());
     let ids = worker_roots(&off.table, "StreamAgg");
     // One StreamAgg plan, built once per worker copy.
-    assert_eq!(ids.len(), CONCURRENCY, "{:#?}", off.table.iter().map(|e| &e.plan).collect::<Vec<_>>());
+    assert_eq!(
+        ids.len(),
+        CONCURRENCY,
+        "{:#?}",
+        off.table.iter().map(|e| &e.plan).collect::<Vec<_>>()
+    );
     assert!(ids.iter().all(|id| *id == ids[0]));
     assert_eq!(route_opens(&off.events, ids[0]), 0);
     let on = fixture.run(SUM_SQL, ALL_ON);
     assert_eq!(on.rows.as_ref().unwrap(), &sum_rows());
     assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
-    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        on.events
+    );
     assert_eq!(on.after_close, 0);
 }
 
@@ -243,12 +281,21 @@ fn window_roots_and_data_source_routes_stay_native_below_a_shuffle() {
     let on = fixture.run(source, ALL_ON);
     assert_eq!(on.rows, off.rows);
     let selections = below_shuffle(&on.table, "Selection");
-    assert!(!selections.is_empty(), "{:#?}", on.table.iter().map(|e| &e.plan).collect::<Vec<_>>());
+    assert!(
+        !selections.is_empty(),
+        "{:#?}",
+        on.table.iter().map(|e| &e.plan).collect::<Vec<_>>()
+    );
     for id in selections {
         assert_eq!(route_opens(&on.events, id), 0, "{:#?}", on.events);
     }
     let ids = worker_roots(&on.table, "StreamAgg");
-    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        on.events
+    );
     // A StreamAgg in the Shuffle's data source, below the receiver: only
     // the worker roots' StreamAgg takes the route.
     let nested = "SELECT /*+ STREAM_AGG() */ c, COUNT(a) FROM \
@@ -257,12 +304,21 @@ fn window_roots_and_data_source_routes_stay_native_below_a_shuffle() {
     let on = fixture.run(nested, ALL_ON);
     assert_eq!(on.rows, off.rows);
     let inner = below_shuffle(&on.table, "StreamAgg");
-    assert!(!inner.is_empty(), "{:#?}", on.table.iter().map(|e| &e.plan).collect::<Vec<_>>());
+    assert!(
+        !inner.is_empty(),
+        "{:#?}",
+        on.table.iter().map(|e| &e.plan).collect::<Vec<_>>()
+    );
     for id in inner {
         assert_eq!(route_opens(&on.events, id), 0, "{:#?}", on.events);
     }
     let ids = worker_roots(&on.table, "StreamAgg");
-    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        on.events
+    );
 }
 
 #[test]
@@ -275,14 +331,22 @@ fn early_close_and_worker_error_release_everything() {
     assert_eq!(on.rows.as_ref().unwrap().len(), 5);
     assert_eq!(off.rows.as_ref().unwrap().len(), 5);
     let ids = worker_roots(&on.table, "StreamAgg");
-    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        on.events
+    );
     assert_eq!(on.after_close, 0);
     // `v * 4` overflows for key 7 only, in one worker.
     let failing = "SELECT /*+ STREAM_AGG() */ a, SUM(v * 4) FROM t GROUP BY a";
     let off = fixture.run(failing, OFF);
     let on = fixture.run(failing, ALL_ON);
     let error = off.rows.as_ref().unwrap_err();
-    assert!(error.contains("DataOutOfRange") && error.contains("(test.t.v * 4)"), "{error}");
+    assert!(
+        error.contains("DataOutOfRange") && error.contains("(test.t.v * 4)"),
+        "{error}"
+    );
     assert_eq!(on.rows.as_ref().unwrap_err(), error);
     let ids = worker_roots(&on.table, "StreamAgg");
     assert!(route_opens(&on.events, ids[0]) > 0, "{:#?}", on.events);
@@ -310,7 +374,11 @@ const ONCE_SQL: &str = "SELECT SUM(x.c) FROM \
 /// The inner side's value for `o.k` = `k`, from [`setup`]'s data: key `a`
 /// has `c` = `1 + a % 3` rows, and the groups with `a + c <= k` are summed.
 fn inner_sum(k: i64) -> String {
-    let counts: Vec<i64> = (1..=KEYS).map(|a| (a, 1 + a % 3)).filter(|(a, c)| a + c <= k).map(|(_, c)| c).collect();
+    let counts: Vec<i64> = (1..=KEYS)
+        .map(|a| (a, 1 + a % 3))
+        .filter(|(a, c)| a + c <= k)
+        .map(|(_, c)| c)
+        .collect();
     if counts.is_empty() {
         "<nil>".to_owned()
     } else {
@@ -320,7 +388,10 @@ fn inner_sum(k: i64) -> String {
 
 /// The rows of [`APPLY_SQL`], sorted as [`Fixture::run_apply`] sorts them.
 fn apply_rows() -> Vec<String> {
-    let mut rows: Vec<_> = OUTER.iter().map(|k| format!("{k} {}", inner_sum(*k))).collect();
+    let mut rows: Vec<_> = OUTER
+        .iter()
+        .map(|k| format!("{k} {}", inner_sum(*k)))
+        .collect();
     rows.sort();
     rows
 }
@@ -355,7 +426,10 @@ fn plan_text(table: &[record::Entry]) -> String {
 /// Every open of node `id`, native or routed.
 fn plan_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
-    events.iter().filter(|event| event.starts_with(&prefix)).count()
+    events
+        .iter()
+        .filter(|event| event.starts_with(&prefix))
+        .count()
 }
 
 /// The `kind` entries built at the root of a Shuffle's worker inside a
@@ -365,10 +439,24 @@ fn plan_opens(events: &[String], id: i32) -> usize {
 fn reopened_in_shuffle<'a>(table: &'a [record::Entry], kind: &str) -> Vec<&'a record::Entry> {
     use super::tiforth_route_edge::Open;
     let prefix = format!("{kind}_");
-    let entries: Vec<_> = table.iter().filter(|entry| entry.edge.in_shuffle && entry.plan.starts_with(&prefix)).collect();
+    let entries: Vec<_> = table
+        .iter()
+        .filter(|entry| entry.edge.in_shuffle && entry.plan.starts_with(&prefix))
+        .collect();
     for entry in &entries {
-        assert_eq!(entry.edge.open, Open::Reopened, "{}:\n{}", entry.plan, plan_text(table));
-        assert!(!entry.edge.shuffle_worker, "{}:\n{}", entry.plan, plan_text(table));
+        assert_eq!(
+            entry.edge.open,
+            Open::Reopened,
+            "{}:\n{}",
+            entry.plan,
+            plan_text(table)
+        );
+        assert!(
+            !entry.edge.shuffle_worker,
+            "{}:\n{}",
+            entry.plan,
+            plan_text(table)
+        );
     }
     entries
 }
@@ -386,32 +474,78 @@ fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
         // Shuffle, both reopened. Go's `SafeClone` refuses a
         // PhysicalShuffle, so a parallel Apply requested over this inner
         // side runs serially (`enable_parallel_apply`, `build_apply`).
-        let concurrency = off.apply_concurrency.unwrap_or_else(|| panic!("{name}: no Apply:\n{}", plan_text(&off.table)));
-        assert!(concurrency <= 1, "{name}: Apply concurrency {concurrency}:\n{}", plan_text(&off.table));
-        let shuffles: Vec<_> = off.table.iter().filter(|entry| entry.plan.starts_with("Shuffle_")).collect();
-        assert!(!shuffles.is_empty(), "{name}: no Shuffle:\n{}", plan_text(&off.table));
-        assert!(shuffles.iter().all(|entry| entry.edge.open == Open::Reopened), "{name}:\n{}", plan_text(&off.table));
+        let concurrency = off
+            .apply_concurrency
+            .unwrap_or_else(|| panic!("{name}: no Apply:\n{}", plan_text(&off.table)));
+        assert!(
+            concurrency <= 1,
+            "{name}: Apply concurrency {concurrency}:\n{}",
+            plan_text(&off.table)
+        );
+        let shuffles: Vec<_> = off
+            .table
+            .iter()
+            .filter(|entry| entry.plan.starts_with("Shuffle_"))
+            .collect();
+        assert!(
+            !shuffles.is_empty(),
+            "{name}: no Shuffle:\n{}",
+            plan_text(&off.table)
+        );
+        assert!(
+            shuffles
+                .iter()
+                .all(|entry| entry.edge.open == Open::Reopened),
+            "{name}:\n{}",
+            plan_text(&off.table)
+        );
         let workers = reopened_in_shuffle(&off.table, "StreamAgg");
-        assert!(!workers.is_empty(), "{name}: no StreamAgg below the Shuffle:\n{}", plan_text(&off.table));
+        assert!(
+            !workers.is_empty(),
+            "{name}: no StreamAgg below the Shuffle:\n{}",
+            plan_text(&off.table)
+        );
         let id: i32 = workers[0].plan["StreamAgg_".len()..].parse().unwrap();
-        assert!(workers.iter().all(|entry| entry.plan == workers[0].plan), "{name}:\n{}", plan_text(&off.table));
+        assert!(
+            workers.iter().all(|entry| entry.plan == workers[0].plan),
+            "{name}:\n{}",
+            plan_text(&off.table)
+        );
         assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
 
         let on = fixture.run_apply(APPLY_SQL, ALL_ON, parallel);
         assert_eq!(on.rows.as_ref().unwrap(), &expected, "{name}: routes on");
         // No worker root of the reopened Shuffle admits StreamAgg ...
-        assert_eq!(worker_roots(&on.table, "StreamAgg"), Vec::<i32>::new(), "{name}:\n{}", plan_text(&on.table));
+        assert_eq!(
+            worker_roots(&on.table, "StreamAgg"),
+            Vec::<i32>::new(),
+            "{name}:\n{}",
+            plan_text(&on.table)
+        );
         let workers = reopened_in_shuffle(&on.table, "StreamAgg");
-        assert_eq!(workers.len(), reopened_in_shuffle(&off.table, "StreamAgg").len(), "{name}");
+        assert_eq!(
+            workers.len(),
+            reopened_in_shuffle(&off.table, "StreamAgg").len(),
+            "{name}"
+        );
         for entry in &workers {
-            assert!(!entry.allowed.contains(Route::StreamAgg), "{name}: {}:\n{}", entry.plan, plan_text(&on.table));
+            assert!(
+                !entry.allowed.contains(Route::StreamAgg),
+                "{name}: {}:\n{}",
+                entry.plan,
+                plan_text(&on.table)
+            );
         }
         // ... and none opened a route, while the native worker roots were
         // opened (on the caller's thread: the Apply is serial) for the
         // outer rows.
         assert_eq!(route_opens(&on.events, id), 0, "{name}: {:#?}", on.events);
         let native = plan_opens(&on.events, id);
-        assert!(native >= OUTER.len(), "{name}: StreamAgg_{id} opened {native} times: {:#?}", on.events);
+        assert!(
+            native >= OUTER.len(),
+            "{name}: StreamAgg_{id} opened {native} times: {:#?}",
+            on.events
+        );
         assert_eq!(on.after_close, 0, "{name}");
     }
 }
@@ -432,7 +566,12 @@ fn stream_agg_shuffle_opened_once_routes_at_worker_roots() {
     let on = fixture.run(ONCE_SQL, ALL_ON);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
     assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
-    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        on.events
+    );
     assert_eq!(on.after_close, 0);
 }
 
@@ -487,15 +626,37 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
     assert_eq!(off.rows.as_ref().unwrap(), &expected);
     // The Shuffle sits in the recursive part, reopened each round: its
     // worker roots are the MergeJoin, reopened and not `shuffle_worker`.
-    let shuffles: Vec<_> = off.table.iter().filter(|entry| entry.plan.starts_with("Shuffle_")).collect();
-    assert!(!shuffles.is_empty(), "no Shuffle:\n{}", plan_text(&off.table));
-    assert!(shuffles.iter().all(|entry| entry.edge.open == Open::Reopened), "{}", plan_text(&off.table));
+    let shuffles: Vec<_> = off
+        .table
+        .iter()
+        .filter(|entry| entry.plan.starts_with("Shuffle_"))
+        .collect();
+    assert!(
+        !shuffles.is_empty(),
+        "no Shuffle:\n{}",
+        plan_text(&off.table)
+    );
+    assert!(
+        shuffles
+            .iter()
+            .all(|entry| entry.edge.open == Open::Reopened),
+        "{}",
+        plan_text(&off.table)
+    );
     let workers = reopened_in_shuffle(&off.table, "MergeJoin");
-    assert!(!workers.is_empty(), "no MergeJoin below the Shuffle:\n{}", plan_text(&off.table));
+    assert!(
+        !workers.is_empty(),
+        "no MergeJoin below the Shuffle:\n{}",
+        plan_text(&off.table)
+    );
     let shuffle_ids = native_open_ids(&off.events, "::ShuffleExec<");
     assert!(!shuffle_ids.is_empty(), "{:#?}", off.events);
     // Opened once per round that reads a delta, not once per statement.
-    assert!(plan_opens(&off.events, shuffle_ids[0]) > 1, "{:#?}", off.events);
+    assert!(
+        plan_opens(&off.events, shuffle_ids[0]) > 1,
+        "{:#?}",
+        off.events
+    );
 
     let on = fixture.run(CTE_MERGE_JOIN_SQL, ALL_ON);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
@@ -509,7 +670,12 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
         .collect();
     assert!(!below.is_empty(), "{}", plan_text(&on.table));
     for id in below {
-        assert_eq!(route_opens(&on.events, id), 0, "node {id}: {:#?}", on.events);
+        assert_eq!(
+            route_opens(&on.events, id),
+            0,
+            "node {id}: {:#?}",
+            on.events
+        );
     }
     assert_eq!(on.after_close, 0);
 }
@@ -522,13 +688,33 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
     let fixture = Fixture::new();
     let expected = cte_once_rows();
     let off = fixture.run(CTE_ONCE_STREAM_AGG_SQL, OFF);
-    assert_eq!(off.rows.as_ref().unwrap(), &expected, "{}", plan_text(&off.table));
+    assert_eq!(
+        off.rows.as_ref().unwrap(),
+        &expected,
+        "{}",
+        plan_text(&off.table)
+    );
     let ids = native_open_ids(&off.events, "::StreamAggExec<");
     assert_eq!(ids.len(), 1, "{:#?}", off.events);
-    assert_eq!(plan_opens(&off.events, ids[0]), CONCURRENCY, "{:#?}", off.events);
+    assert_eq!(
+        plan_opens(&off.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        off.events
+    );
     let on = fixture.run(CTE_ONCE_STREAM_AGG_SQL, ALL_ON);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
-    assert_eq!(route_opens(&on.events, ids[0]), CONCURRENCY, "{:#?}", on.events);
-    assert_eq!(native_open_ids(&on.events, "::StreamAggExec<"), Vec::<i32>::new(), "{:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, ids[0]),
+        CONCURRENCY,
+        "{:#?}",
+        on.events
+    );
+    assert_eq!(
+        native_open_ids(&on.events, "::StreamAggExec<"),
+        Vec::<i32>::new(),
+        "{:#?}",
+        on.events
+    );
     assert_eq!(on.after_close, 0);
 }

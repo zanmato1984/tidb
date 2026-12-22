@@ -113,7 +113,8 @@ mod tests {
         result.close().unwrap();
     }
 
-    const RECURSIVE_COUNTER: &str = "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM r WHERE n<5) \
+    const RECURSIVE_COUNTER: &str =
+        "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM r WHERE n<5) \
          SELECT n FROM r ORDER BY n";
 
     fn next_error(session: &mut Session, sql: &str) -> tidb_terror::MysqlError {

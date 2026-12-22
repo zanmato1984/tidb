@@ -3,6 +3,9 @@
 //! native reader and both BP terminals.
 
 use super::*;
+use crate::driver::physical_builder::tiforth_routes::{
+    decline_as, note_unknown_expr_type, OrDecline,
+};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, TaskContext, ThreadId};
 use std::cmp::Ordering;
 use tiforth_functions::window::{
@@ -17,12 +20,11 @@ use tiforth_operator::{
     partition_keys::PartitionKey,
     window::{
         BoundRangeCompare, FramedAggregate, FramedAggregateBinding, FramedAggregatePipe,
-        NativeRangeCompare, RangeCompareKind, RangeOrderKey, RangeRow,
-        RankingBinding, RankingFunction, UnsupportedJsonArrayValue,
+        NativeRangeCompare, RangeCompareKind, RangeOrderKey, RangeRow, RankingBinding,
+        RankingFunction, UnsupportedJsonArrayValue,
     },
 };
 use tiforth_types::{binary_json::JsonEncoding, SqlKind, SqlType, TiDbEnumSet};
-use crate::driver::physical_builder::tiforth_routes::{decline_as, note_unknown_expr_type, OrDecline};
 
 enum Function {
     RowNumber(RankingBinding),
@@ -96,12 +98,16 @@ impl WindowBinding {
         if schema.columns.len() != inputs {
             return None;
         }
-        fn visit(expr: &mut Expression, slot: &mut dyn FnMut(&mut Column) -> Option<()>) -> Option<()> {
+        fn visit(
+            expr: &mut Expression,
+            slot: &mut dyn FnMut(&mut Column) -> Option<()>,
+        ) -> Option<()> {
             match expr {
                 Expression::Column(column) => slot(column),
-                Expression::ScalarFunction(call) => {
-                    call.args.iter_mut().try_for_each(|arg| visit(arg, &mut *slot))
-                }
+                Expression::ScalarFunction(call) => call
+                    .args
+                    .iter_mut()
+                    .try_for_each(|arg| visit(arg, &mut *slot)),
                 Expression::Constant(_) => Some(()),
                 _ => None,
             }
@@ -122,7 +128,11 @@ impl WindowBinding {
                     visit(arg, slot)?;
                 }
             }
-            for edge in frame.iter_mut().flat_map(|frame| [&mut frame.start, &mut frame.end]).flatten() {
+            for edge in frame
+                .iter_mut()
+                .flat_map(|frame| [&mut frame.start, &mut frame.end])
+                .flatten()
+            {
                 for expr in edge.calc_funcs.iter_mut().chain(&mut edge.compare_cols) {
                     visit(expr, slot)?;
                 }
@@ -162,7 +172,10 @@ impl WindowBinding {
                 })
                 .collect(),
         );
-        let native: Vec<FieldType> = sent.iter().map(|&slot| native_fields[slot].clone()).collect();
+        let native: Vec<FieldType> = sent
+            .iter()
+            .map(|&slot| native_fields[slot].clone())
+            .collect();
         let output = meta.ret_field_types();
         if output.len() != inputs + 1 || output[..inputs] != *native_fields {
             return None;
@@ -183,7 +196,15 @@ impl WindowBinding {
         ctx: &crate::StmtContext,
         page_rows: NonZeroUsize,
     ) -> Option<Self> {
-        Self::bind_with(plan, schema, native_fields, meta.ret_field_types(), meta, ctx, page_rows)
+        Self::bind_with(
+            plan,
+            schema,
+            native_fields,
+            meta.ret_field_types(),
+            meta,
+            ctx,
+            page_rows,
+        )
     }
 
     /// The binding over `schema`'s columns, whose native output fields are
@@ -235,14 +256,21 @@ impl WindowBinding {
             .iter()
             .map(|expr| match expr {
                 Expression::Column(column) => {
-                    let slot = usize::try_from(column.index).ok().or_decline_as("R46", "window.partition_slot")?;
-                    let native = native_fields.get(slot).or_decline_as("R46", "window.partition_slot")?;
+                    let slot = usize::try_from(column.index)
+                        .ok()
+                        .or_decline_as("R46", "window.partition_slot")?;
+                    let native = native_fields
+                        .get(slot)
+                        .or_decline_as("R46", "window.partition_slot")?;
                     if native.code() == FieldTypeCode::VectorFloat32 {
                         return decline_as("R46", "window.partition_vector");
                     }
                     Some(PartitionKey {
                         slot,
-                        sql_type: fields.get(slot).or_decline_as("R46", "window.partition_slot")?.sql_type,
+                        sql_type: fields
+                            .get(slot)
+                            .or_decline_as("R46", "window.partition_slot")?
+                            .sql_type,
                     })
                 }
                 _ => decline_as("R46", "window.partition_not_column"),
@@ -254,7 +282,13 @@ impl WindowBinding {
             return decline_as("R46", "window.output_fields");
         }
         let result = output.last().or_decline_as("R46", "window.output_fields")?;
-        let result_name = meta.schema().columns.last().or_decline_as("R46", "window.output_fields")?.orig_name.clone();
+        let result_name = meta
+            .schema()
+            .columns
+            .last()
+            .or_decline_as("R46", "window.output_fields")?
+            .orig_name
+            .clone();
         let mut range_texts = None;
         // The column arguments with their bound types; any other argument
         // stays native.
@@ -264,10 +298,19 @@ impl WindowBinding {
             .iter()
             .map(|arg| match arg {
                 Expression::Column(column) => {
-                    let slot = usize::try_from(column.index).ok().or_decline_as("R46", "window.argument_slot")?;
+                    let slot = usize::try_from(column.index)
+                        .ok()
+                        .or_decline_as("R46", "window.argument_slot")?;
                     Some((
-                        tidb_expr::tiforth_binding::wire(native_fields.get(slot).or_decline_as("R46", "window.argument_slot")?),
-                        fields.get(slot).or_decline_as("R46", "window.argument_slot")?.sql_type,
+                        tidb_expr::tiforth_binding::wire(
+                            native_fields
+                                .get(slot)
+                                .or_decline_as("R46", "window.argument_slot")?,
+                        ),
+                        fields
+                            .get(slot)
+                            .or_decline_as("R46", "window.argument_slot")?
+                            .sql_type,
                     ))
                 }
                 _ => decline_as("R46", "window.argument_not_column"),
@@ -309,21 +352,31 @@ impl WindowBinding {
                 // take any collation: ROW_NUMBER's positional needs compare
                 // no peers (tiforth-operator window/framed_aggregate/ranking.rs),
                 // so TiForth never compares them at run time.
-                if partition_keys.iter().any(|key| !binary_collation(&native_fields[key.slot])) {
+                if partition_keys
+                    .iter()
+                    .any(|key| !binary_collation(&native_fields[key.slot]))
+                {
                     return decline_as("R47", "window.row_number.partition_collation");
                 }
                 let order_keys = plan
                     .order_by
                     .iter()
                     .map(|(column, _)| {
-                        let slot = usize::try_from(column.index).ok().or_decline_as("R46", "window.order_slot")?;
-                        let native = native_fields.get(slot).or_decline_as("R46", "window.order_slot")?;
+                        let slot = usize::try_from(column.index)
+                            .ok()
+                            .or_decline_as("R46", "window.order_slot")?;
+                        let native = native_fields
+                            .get(slot)
+                            .or_decline_as("R46", "window.order_slot")?;
                         if native.code() == FieldTypeCode::VectorFloat32 {
                             return decline_as("R46", "window.row_number.order_vector");
                         }
                         Some(PartitionKey {
                             slot,
-                            sql_type: fields.get(slot).or_decline_as("R46", "window.order_slot")?.sql_type,
+                            sql_type: fields
+                                .get(slot)
+                                .or_decline_as("R46", "window.order_slot")?
+                                .sql_type,
                         })
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -343,7 +396,8 @@ impl WindowBinding {
                 let [Expression::Column(column)] = descriptor.base.args.as_slice() else {
                     return decline_as("R48", "window.json_arrayagg.argument");
                 };
-                let value = usize::try_from(column.index).or_decline_as("R48", "window.json_arrayagg.argument")?;
+                let value = usize::try_from(column.index)
+                    .or_decline_as("R48", "window.json_arrayagg.argument")?;
                 let (frame, compares) = json_frame(plan, native_fields, &fields, &input, meta, ctx)
                     .or_decline_as("R48", "window.json_arrayagg.frame")?;
                 let mut binding = FramedAggregateBinding {
@@ -605,7 +659,10 @@ mod tests {
         result.orig_name = "rn".into();
         let plan = tidb_executor_windows::WindowPlan {
             partition_by: partition(&columns),
-            order_by: order.iter().map(|&(slot, desc)| (columns[slot].clone(), desc)).collect(),
+            order_by: order
+                .iter()
+                .map(|&(slot, desc)| (columns[slot].clone(), desc))
+                .collect(),
             window_func_descs: vec![descriptor],
             frame: None,
         };
@@ -618,7 +675,12 @@ mod tests {
     }
 
     fn keys(slots: &'static [usize]) -> impl FnOnce(&[Column]) -> Vec<Expression> {
-        move |columns| slots.iter().map(|&slot| Expression::Column(columns[slot].clone())).collect()
+        move |columns| {
+            slots
+                .iter()
+                .map(|&slot| Expression::Column(columns[slot].clone()))
+                .collect()
+        }
     }
 
     fn binds_row_number(binding: Option<WindowBinding>, case: &str) {
@@ -635,7 +697,10 @@ mod tests {
     fn row_number_binds_the_relaxed_shapes() {
         let bin = declared(FieldTypeCode::Varchar, 8, 0, "utf8mb4_bin");
         let decimal = declared(FieldTypeCode::NewDecimal, 10, 2, "");
-        binds_row_number(bind_row_number(&[bigint(), bigint()], keys(&[0]), &[]), "no ORDER BY");
+        binds_row_number(
+            bind_row_number(&[bigint(), bigint()], keys(&[0]), &[]),
+            "no ORDER BY",
+        );
         binds_row_number(
             bind_row_number(&[bigint(), bigint()], keys(&[]), &[(0, true), (1, true)]),
             "ORDER BY g DESC, id DESC",
@@ -645,11 +710,19 @@ mod tests {
             "PARTITION BY g ORDER BY id DESC",
         );
         binds_row_number(
-            bind_row_number(&[bin.clone(), decimal.clone(), bigint()], keys(&[0, 1]), &[(2, false)]),
+            bind_row_number(
+                &[bin.clone(), decimal.clone(), bigint()],
+                keys(&[0, 1]),
+                &[(2, false)],
+            ),
             "PARTITION BY s, d ORDER BY id",
         );
         binds_row_number(
-            bind_row_number(&[bin, decimal, bigint()], keys(&[0]), &[(1, false), (2, false)]),
+            bind_row_number(
+                &[bin, decimal, bigint()],
+                keys(&[0]),
+                &[(1, false), (2, false)],
+            ),
             "PARTITION BY s ORDER BY d, id",
         );
     }
@@ -680,26 +753,48 @@ mod tests {
             ("binary", binary),
         ];
         for (name, ty) in routed {
-            binds_row_number(bind_row_number(&[ty.clone(), bigint()], keys(&[0]), &[(1, false)]), name);
             binds_row_number(
-                bind_row_number(&[ty.clone(), bigint(), bigint()], keys(&[0, 1]), &[(2, false)]),
+                bind_row_number(&[ty.clone(), bigint()], keys(&[0]), &[(1, false)]),
+                name,
+            );
+            binds_row_number(
+                bind_row_number(
+                    &[ty.clone(), bigint(), bigint()],
+                    keys(&[0, 1]),
+                    &[(2, false)],
+                ),
                 &format!("{name}, BIGINT"),
             );
         }
         let declined = [
-            ("utf8mb4_general_ci", varchar("utf8mb4", "utf8mb4_general_ci")),
-            ("utf8mb4_unicode_ci", varchar("utf8mb4", "utf8mb4_unicode_ci")),
-            ("utf8mb4_0900_ai_ci", varchar("utf8mb4", "utf8mb4_0900_ai_ci")),
+            (
+                "utf8mb4_general_ci",
+                varchar("utf8mb4", "utf8mb4_general_ci"),
+            ),
+            (
+                "utf8mb4_unicode_ci",
+                varchar("utf8mb4", "utf8mb4_unicode_ci"),
+            ),
+            (
+                "utf8mb4_0900_ai_ci",
+                varchar("utf8mb4", "utf8mb4_0900_ai_ci"),
+            ),
             ("gbk_chinese_ci", varchar("gbk", "gbk_chinese_ci")),
         ];
         for (name, ty) in declined {
             let types = [bigint(), ty, bigint()];
-            assert!(bind_row_number(&types, keys(&[1]), &[(2, false)]).is_none(), "{name} partition key");
+            assert!(
+                bind_row_number(&types, keys(&[1]), &[(2, false)]).is_none(),
+                "{name} partition key"
+            );
             assert!(
                 bind_row_number(&types, keys(&[0, 1]), &[(2, false)]).is_none(),
                 "BIGINT, {name} partition keys"
             );
-            binds_row_number(bind_row_number(&types, keys(&[0]), &[(2, false)]), &format!("{name} passed through"));
+            binds_row_number(
+                bind_row_number(&types, keys(&[0]), &[(2, false)]),
+                &format!("{name} passed through"),
+            );
             binds_row_number(
                 bind_row_number(&types, keys(&[0]), &[(1, false), (2, false)]),
                 &format!("PARTITION BY BIGINT ORDER BY {name}"),
@@ -707,17 +802,38 @@ mod tests {
         }
         // The `binary_collation` rule itself, for collations whose charsets
         // the bind tests above do not declare.
-        for collation in ["utf8_bin", "latin1_bin", "ascii_bin", "gbk_bin", "gb18030_bin", "utf8mb4_0900_bin"] {
-            assert!(binary_collation(&varchar("utf8mb4", collation)), "{collation}");
+        for collation in [
+            "utf8_bin",
+            "latin1_bin",
+            "ascii_bin",
+            "gbk_bin",
+            "gb18030_bin",
+            "utf8mb4_0900_bin",
+        ] {
+            assert!(
+                binary_collation(&varchar("utf8mb4", collation)),
+                "{collation}"
+            );
         }
-        for collation in ["utf8_general_ci", "utf8mb4_unicode_520_ci", "gb18030_chinese_ci", "latin1_swedish_ci"] {
-            assert!(!binary_collation(&varchar("utf8mb4", collation)), "{collation}");
+        for collation in [
+            "utf8_general_ci",
+            "utf8mb4_unicode_520_ci",
+            "gb18030_chinese_ci",
+            "latin1_swedish_ci",
+        ] {
+            assert!(
+                !binary_collation(&varchar("utf8mb4", collation)),
+                "{collation}"
+            );
         }
         assert!(binary_collation(&bigint()), "BIGINT");
         let mut ci_enum = members(FieldTypeCode::Enum, false);
         ci_enum.set_collation_name("utf8mb4_general_ci");
         assert!(!binary_collation(&ci_enum), "ENUM under _ci");
-        assert!(binary_collation(&members(FieldTypeCode::Set, false)), "SET under _bin");
+        assert!(
+            binary_collation(&members(FieldTypeCode::Set, false)),
+            "SET under _bin"
+        );
     }
 
     // Each kind the shared field mapping carries passes through a routed
@@ -796,7 +912,9 @@ mod tests {
                 column
             })
             .collect();
-        let descriptor = WindowFuncDesc::new(&ctx, "row_number", vec![], false).unwrap().unwrap();
+        let descriptor = WindowFuncDesc::new(&ctx, "row_number", vec![], false)
+            .unwrap()
+            .unwrap();
         let mut result = Column::new(9, descriptor.base.ret_type.clone());
         result.index = 5;
         result.orig_name = "rn".into();
@@ -811,26 +929,56 @@ mod tests {
         output.push(result);
         let meta = ExecutorMeta::new(Schema::new(output), 2, 32, 32);
         let page_rows = NonZeroUsize::new(32).unwrap();
-        let whole = WindowBinding::bind_input(&plan, &input, &types, &meta, &ctx, page_rows).unwrap();
+        let whole =
+            WindowBinding::bind_input(&plan, &input, &types, &meta, &ctx, page_rows).unwrap();
         assert_eq!(whole.input.fields().len(), 5);
         assert!(whole.sent.is_none());
-        let sent = WindowBinding::without_passthrough(&plan, &input, &types, &meta, &ctx, page_rows).unwrap();
+        let sent =
+            WindowBinding::without_passthrough(&plan, &input, &types, &meta, &ctx, page_rows)
+                .unwrap();
         assert_eq!(sent.sent.as_deref(), Some(&[0, 1, 2][..]));
-        let names = |schema: &SchemaRef| schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>();
+        let names = |schema: &SchemaRef| {
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(names(&sent.input), ["c0", "c1", "c2"]);
         assert_eq!(names(&sent.output), ["c0", "c1", "c2", "rn"]);
-        let Function::RowNumber(ranking) = &sent.function else { panic!("ROW_NUMBER") };
-        assert_eq!(ranking.partition_keys.iter().map(|key| key.slot).collect::<Vec<_>>(), [0]);
-        assert_eq!(ranking.order_keys.iter().map(|key| key.slot).collect::<Vec<_>>(), [1, 2]);
+        let Function::RowNumber(ranking) = &sent.function else {
+            panic!("ROW_NUMBER")
+        };
+        assert_eq!(
+            ranking
+                .partition_keys
+                .iter()
+                .map(|key| key.slot)
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert_eq!(
+            ranking
+                .order_keys
+                .iter()
+                .map(|key| key.slot)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
 
         // JSON_ARRAYAGG(v) OVER (): only `v` goes to TiForth.
         let types = [bigint(), double.clone(), bigint()];
         let mut value = Column::new(3, bigint());
         value.index = 2;
         value.orig_name = "v".into();
-        let descriptor = WindowFuncDesc::new(&ctx, "json_arrayagg", vec![Expression::Column(value.clone())], false)
-            .unwrap()
-            .unwrap();
+        let descriptor = WindowFuncDesc::new(
+            &ctx,
+            "json_arrayagg",
+            vec![Expression::Column(value.clone())],
+            false,
+        )
+        .unwrap()
+        .unwrap();
         let columns: Vec<_> = types
             .iter()
             .enumerate()
@@ -853,12 +1001,22 @@ mod tests {
         let mut output = columns.clone();
         output.push(result);
         let meta = ExecutorMeta::new(Schema::new(output), 2, 32, 32);
-        let sent = WindowBinding::without_passthrough(&plan, &Schema::new(columns), &types, &meta, &ctx, page_rows)
-            .expect("JSON_ARRAYAGG binds on its argument");
+        let sent = WindowBinding::without_passthrough(
+            &plan,
+            &Schema::new(columns),
+            &types,
+            &meta,
+            &ctx,
+            page_rows,
+        )
+        .expect("JSON_ARRAYAGG binds on its argument");
         assert_eq!(sent.sent.as_deref(), Some(&[2][..]));
         assert_eq!(names(&sent.input), ["c2"]);
         let binding = sent.json_binding().unwrap();
-        assert!(matches!(binding.aggregate, FramedAggregate::JsonArrayAgg { value: 0, .. }));
+        assert!(matches!(
+            binding.aggregate,
+            FramedAggregate::JsonArrayAgg { value: 0, .. }
+        ));
     }
 
     // A VECTOR ORDER BY key stays native, as a VECTOR partition key does;
@@ -867,9 +1025,18 @@ mod tests {
     fn row_number_declines_a_vector_key() {
         let vector = declared(FieldTypeCode::VectorFloat32, -1, 0, "");
         let types = [bigint(), bigint(), vector];
-        binds_row_number(bind_row_number(&types, keys(&[0]), &[(1, false)]), "VECTOR passed through");
-        assert!(bind_row_number(&types, keys(&[0]), &[(2, false)]).is_none(), "VECTOR ORDER BY key");
-        assert!(bind_row_number(&types, keys(&[2]), &[(1, false)]).is_none(), "VECTOR partition key");
+        binds_row_number(
+            bind_row_number(&types, keys(&[0]), &[(1, false)]),
+            "VECTOR passed through",
+        );
+        assert!(
+            bind_row_number(&types, keys(&[0]), &[(2, false)]).is_none(),
+            "VECTOR ORDER BY key"
+        );
+        assert!(
+            bind_row_number(&types, keys(&[2]), &[(1, false)]).is_none(),
+            "VECTOR partition key"
+        );
     }
 
     // A partition key that is not a column stays native. (An ORDER BY item
@@ -879,14 +1046,20 @@ mod tests {
     #[test]
     fn row_number_declines_an_expression_partition_key() {
         let types = [bigint(), bigint()];
-        binds_row_number(bind_row_number(&types, keys(&[0]), &[(1, false)]), "column key");
+        binds_row_number(
+            bind_row_number(&types, keys(&[0]), &[(1, false)]),
+            "column key",
+        );
         let constant = |_: &[Column]| {
             vec![Expression::Constant(tidb_expr::constant::Constant::new(
                 tidb_datatype::Datum::Int(1),
                 bigint(),
             ))]
         };
-        assert!(bind_row_number(&types, constant, &[(1, false)]).is_none(), "constant key");
+        assert!(
+            bind_row_number(&types, constant, &[(1, false)]).is_none(),
+            "constant key"
+        );
     }
 }
 

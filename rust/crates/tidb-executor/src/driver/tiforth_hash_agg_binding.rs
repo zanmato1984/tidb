@@ -2,13 +2,15 @@
 
 use super::super::tiforth_sql_projection as columns;
 use super::*;
+use crate::driver::physical_builder::tiforth_routes::{self, decline, OrDecline};
 use arrow_schema::SchemaRef;
 use tidb_datatype::Datum;
 use tidb_expr::tiforth_binding::{field_type, nullable, result_type};
 use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_functions::aggregate::{AggregateCall, GroupConcat};
 use tiforth_host_binding::{
-    bind_aggregate, AggregateArgument, AggregateBinding, AggregateMode, Decline, ExprTypeId, WireAggregate,
+    bind_aggregate, AggregateArgument, AggregateBinding, AggregateMode, Decline, ExprTypeId,
+    WireAggregate,
 };
 use tiforth_operator::{
     hash_agg::{
@@ -20,7 +22,6 @@ use tiforth_operator::{
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
 use tiforth_types::{LogicalSchema, SqlKind, SqlType};
-use crate::driver::physical_builder::tiforth_routes::{self, decline, OrDecline};
 
 pub(super) struct TypedAggregate {
     pub(super) bound: product::BoundAggregate,
@@ -317,7 +318,11 @@ fn group_concat_options(
     {
         return decline("group_concat.separator");
     }
-    let slots = arguments.iter().map(slot).collect::<Option<Vec<_>>>().or_decline("group_concat.argument_not_column")?;
+    let slots = arguments
+        .iter()
+        .map(slot)
+        .collect::<Option<Vec<_>>>()
+        .or_decline("group_concat.argument_not_column")?;
     let widths = match &proof.input {
         GroupConcatInput::Projection(widths) => slots
             .iter()
@@ -337,8 +342,12 @@ fn group_concat_options(
     Some((
         GroupConcat {
             arguments: slots,
-            separator: separator.value.sql_bytes().or_decline("group_concat.separator")?,
-            result: result_type(&descriptor.base.ret_type).or_decline("group_concat.result_type")?,
+            separator: separator
+                .value
+                .sql_bytes()
+                .or_decline("group_concat.separator")?,
+            result: result_type(&descriptor.base.ret_type)
+                .or_decline("group_concat.result_type")?,
             max_len: proof.max_len,
             max_group_rows: Some(proof.max_rows),
         },
@@ -381,7 +390,8 @@ fn resolve_column(
             arguments: &arguments,
             result: tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type),
             ordered: !descriptor.order_by_items.is_empty(),
-            grouping_id: u64::try_from(descriptor.grouping_id).or_decline("aggregate.grouping_id")?,
+            grouping_id: u64::try_from(descriptor.grouping_id)
+                .or_decline("aggregate.grouping_id")?,
         };
         let binding = match bind_aggregate(&aggregate, groups, division_increment) {
             Ok(binding) => binding,
@@ -390,7 +400,10 @@ fn resolve_column(
                 return None;
             }
             Err(_) => {
-                tiforth_routes::note(format!("aggregate.call:{}", descriptor.base.name.to_ascii_lowercase()));
+                tiforth_routes::note(format!(
+                    "aggregate.call:{}",
+                    descriptor.base.name.to_ascii_lowercase()
+                ));
                 return None;
             }
         };
@@ -517,7 +530,11 @@ fn bind_with_input_nullability(
     shape: HashAggShape,
     relax: bool,
 ) -> Option<Result<(TypedAggregate, bool), DriverError>> {
-    let groups = group_items.iter().map(slot).collect::<Option<Vec<_>>>().or_decline("aggregate.group_not_column")?;
+    let groups = group_items
+        .iter()
+        .map(slot)
+        .collect::<Option<Vec<_>>>()
+        .or_decline("aggregate.group_not_column")?;
     let mut fields = columns::input_fields_for(child, field_type)?;
     if stream || groups.is_empty() {
         let mut unsigned_counts = Vec::new();
@@ -529,7 +546,11 @@ fn bind_with_input_nullability(
             };
             let index = slot(count).or_decline("aggregate.final_avg_arguments")?;
             if matches!(
-                fields.get(index).or_decline("aggregate.final_avg_arguments")?.sql_type.kind,
+                fields
+                    .get(index)
+                    .or_decline("aggregate.final_avg_arguments")?
+                    .sql_type
+                    .kind,
                 SqlKind::Unsigned {
                     original_bits: 64,
                     ..
@@ -611,7 +632,10 @@ fn bind_with_input_nullability(
         )
         .or_decline("group_concat.ordered_bind")?;
         let result = bound.result_type();
-        let ty = native_column.ret_type.as_ref().or_decline("aggregate.output_type")?;
+        let ty = native_column
+            .ret_type
+            .as_ref()
+            .or_decline("aggregate.output_type")?;
         if result.sql_type != result_type(ty).or_decline("aggregate.output_type")?
             || result.nullable && !nullable(ty)
         {
@@ -749,7 +773,12 @@ fn bind_with_input_nullability(
     };
     let mut declared = Vec::with_capacity(output.columns.len());
     let mut check_declared = false;
-    for (result, col) in bound.output_types().or_decline("aggregate.output_type")?.iter().zip(&output.columns) {
+    for (result, col) in bound
+        .output_types()
+        .or_decline("aggregate.output_type")?
+        .iter()
+        .zip(&output.columns)
+    {
         let ty = col.ret_type.as_ref().or_decline("aggregate.output_type")?;
         if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
             return decline("aggregate.output_type");

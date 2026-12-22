@@ -510,7 +510,10 @@ impl Column {
         fill: impl FnOnce(&mut [u8]),
     ) {
         let width = self.elem_buffer_len();
-        assert!(self.is_fixed() && width > 0, "append_fixed_cells on a variable-length column");
+        assert!(
+            self.is_fixed() && width > 0,
+            "append_fixed_cells on a variable-length column"
+        );
         if rows == 0 {
             return;
         }
@@ -522,7 +525,9 @@ impl Column {
             elem_buf,
             ..
         } = self;
-        let element = elem_buf.as_mut().expect("a fixed column has an element buffer");
+        let element = elem_buf
+            .as_mut()
+            .expect("a fixed column has an element buffer");
         let mut fill = Some(fill);
         let mut last = Vec::new();
         let appended = data.append_owned(|data| {
@@ -569,7 +574,10 @@ impl Column {
         offsets: &[i32],
         valid: Option<(&[u8], usize)>,
     ) {
-        assert!(!self.is_fixed(), "append_var_cells on a fixed-length column");
+        assert!(
+            !self.is_fixed(),
+            "append_var_cells on a fixed-length column"
+        );
         let rows = offsets.len().saturating_sub(1);
         if rows == 0 {
             return;
@@ -581,7 +589,8 @@ impl Column {
                 ..usize::try_from(end).expect("a nonnegative offset")
         };
         // A NULL's source bytes are not part of the column.
-        let contiguous = valid.is_none() || (0..rows).all(|row| is_valid(row) || cell(row).is_empty());
+        let contiguous =
+            valid.is_none() || (0..rows).all(|row| is_valid(row) || cell(row).is_empty());
         let Self {
             data,
             null_bitmap,
@@ -609,7 +618,9 @@ impl Column {
                         data.extend_from_slice(&values[cell(row)]);
                         i64::try_from(data.len()).expect("column offset overflow")
                     } else {
-                        *ends.last().expect("a variable-length column keeps offset 0")
+                        *ends
+                            .last()
+                            .expect("a variable-length column keeps offset 0")
                     };
                     ends.push(end);
                 }
@@ -1930,7 +1941,10 @@ fn or_validity(bitmap: &mut Vec<u8>, length: usize, rows: usize, valid: Option<(
         Some((bits, at)) if (at + row) & 7 == 0 => {
             let full = (rows - row) / 8;
             let (source, target) = ((at + row) >> 3, (length + row) >> 3);
-            for (target, source) in bitmap[target..target + full].iter_mut().zip(&bits[source..source + full]) {
+            for (target, source) in bitmap[target..target + full]
+                .iter_mut()
+                .zip(&bits[source..source + full])
+            {
                 *target |= source;
             }
             row += full * 8;

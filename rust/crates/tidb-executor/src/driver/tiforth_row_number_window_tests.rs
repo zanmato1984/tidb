@@ -24,29 +24,123 @@ fn kinds() -> Vec<(&'static str, &'static str, fn(usize) -> Option<String>)> {
         (i % step != at).then_some(value)
     }
     vec![
-        ("vs", "VARCHAR(16) COLLATE utf8mb4_general_ci", |i| every(7, 3, i, format!("'{}{}'", ["a", "A", "b", "B "][i % 4], i % 5))),
-        ("vb", "VARCHAR(16) COLLATE utf8mb4_bin", |i| every(7, 4, i, format!("'x{}y'", i % 9))),
-        ("bl", "BLOB", |i| every(6, 1, i, format!("x'{:02x}00{:02x}'", i, 255 - i))),
-        ("bn", "BINARY(4)", |i| every(6, 2, i, format!("x'{:02x}'", i))),
-        ("de", "DECIMAL(12,3)", |i| every(5, 1, i, format!("{}.{:03}", i as i64 - 40, (i * 37) % 1000))),
-        ("dw", "DECIMAL(65,4)", |i| every(5, 2, i, format!("{}12345678901234567890.{:04}", i, i % 10000))),
-        ("db", "DOUBLE", |i| every(4, 1, i, format!("{}", i as f64 * 0.25 - 7.0))),
-        ("fl", "FLOAT", |i| every(4, 2, i, format!("{}", i as f64 * 0.5 - 3.0))),
-        ("da", "DATE", |i| every(9, 1, i, format!("'2026-{:02}-{:02}'", 1 + i % 12, 1 + i % 28))),
-        ("dt", "DATETIME(3)", |i| every(9, 2, i, format!("'2026-03-{:02} {:02}:{:02}:07.{:03}'", 1 + i % 28, i % 24, i % 60, i * 7 % 1000))),
-        ("ts", "TIMESTAMP(2)", |i| every(9, 3, i, format!("'2026-04-{:02} {:02}:30:00.{:02}'", 1 + i % 28, i % 24, i % 100))),
-        ("tm", "TIME(1)", |i| every(8, 1, i, format!("'{}{:02}:{:02}:{:02}.{}'", if i % 3 == 0 { "-" } else { "" }, i % 30, i % 60, i % 59, i % 10))),
-        ("yr", "YEAR", |i| every(8, 2, i, format!("{}", 1990 + i % 40))),
-        ("bt", "BIT(10)", |i| every(8, 3, i, format!("{}", (i * 13) % 1024))),
-        ("en", "ENUM('x','y','z')", |i| every(5, 3, i, format!("'{}'", ["x", "y", "z"][i % 3]))),
-        ("st", "SET('p','q','r')", |i| every(5, 4, i, format!("'{}'", ["p", "q,r", "", "p,r"][i % 4]))),
-        ("ub", "BIGINT UNSIGNED", |i| every(7, 5, i, format!("{}", u64::MAX - i as u64))),
-        ("ui", "INT UNSIGNED", |i| every(7, 6, i, format!("{}", u32::MAX as usize - i))),
-        ("ut", "TINYINT UNSIGNED", |i| every(7, 0, i, format!("{}", 200 + i % 56))),
-        ("ti", "TINYINT", |i| every(6, 4, i, format!("{}", i as i64 % 128 - 64))),
-        ("si", "SMALLINT", |i| every(6, 5, i, format!("{}", i as i64 * 300 - 15000))),
-        ("mi", "MEDIUMINT", |i| every(6, 0, i, format!("{}", i as i64 * 80000 - 4000000))),
-        ("it", "INT", |i| every(5, 0, i, format!("{}", i as i64 * 20000000 - 1000000000))),
+        ("vs", "VARCHAR(16) COLLATE utf8mb4_general_ci", |i| {
+            every(
+                7,
+                3,
+                i,
+                format!("'{}{}'", ["a", "A", "b", "B "][i % 4], i % 5),
+            )
+        }),
+        ("vb", "VARCHAR(16) COLLATE utf8mb4_bin", |i| {
+            every(7, 4, i, format!("'x{}y'", i % 9))
+        }),
+        ("bl", "BLOB", |i| {
+            every(6, 1, i, format!("x'{:02x}00{:02x}'", i, 255 - i))
+        }),
+        ("bn", "BINARY(4)", |i| {
+            every(6, 2, i, format!("x'{:02x}'", i))
+        }),
+        ("de", "DECIMAL(12,3)", |i| {
+            every(5, 1, i, format!("{}.{:03}", i as i64 - 40, (i * 37) % 1000))
+        }),
+        ("dw", "DECIMAL(65,4)", |i| {
+            every(
+                5,
+                2,
+                i,
+                format!("{}12345678901234567890.{:04}", i, i % 10000),
+            )
+        }),
+        ("db", "DOUBLE", |i| {
+            every(4, 1, i, format!("{}", i as f64 * 0.25 - 7.0))
+        }),
+        ("fl", "FLOAT", |i| {
+            every(4, 2, i, format!("{}", i as f64 * 0.5 - 3.0))
+        }),
+        ("da", "DATE", |i| {
+            every(
+                9,
+                1,
+                i,
+                format!("'2026-{:02}-{:02}'", 1 + i % 12, 1 + i % 28),
+            )
+        }),
+        ("dt", "DATETIME(3)", |i| {
+            every(
+                9,
+                2,
+                i,
+                format!(
+                    "'2026-03-{:02} {:02}:{:02}:07.{:03}'",
+                    1 + i % 28,
+                    i % 24,
+                    i % 60,
+                    i * 7 % 1000
+                ),
+            )
+        }),
+        ("ts", "TIMESTAMP(2)", |i| {
+            every(
+                9,
+                3,
+                i,
+                format!(
+                    "'2026-04-{:02} {:02}:30:00.{:02}'",
+                    1 + i % 28,
+                    i % 24,
+                    i % 100
+                ),
+            )
+        }),
+        ("tm", "TIME(1)", |i| {
+            every(
+                8,
+                1,
+                i,
+                format!(
+                    "'{}{:02}:{:02}:{:02}.{}'",
+                    if i % 3 == 0 { "-" } else { "" },
+                    i % 30,
+                    i % 60,
+                    i % 59,
+                    i % 10
+                ),
+            )
+        }),
+        ("yr", "YEAR", |i| {
+            every(8, 2, i, format!("{}", 1990 + i % 40))
+        }),
+        ("bt", "BIT(10)", |i| {
+            every(8, 3, i, format!("{}", (i * 13) % 1024))
+        }),
+        ("en", "ENUM('x','y','z')", |i| {
+            every(5, 3, i, format!("'{}'", ["x", "y", "z"][i % 3]))
+        }),
+        ("st", "SET('p','q','r')", |i| {
+            every(5, 4, i, format!("'{}'", ["p", "q,r", "", "p,r"][i % 4]))
+        }),
+        ("ub", "BIGINT UNSIGNED", |i| {
+            every(7, 5, i, format!("{}", u64::MAX - i as u64))
+        }),
+        ("ui", "INT UNSIGNED", |i| {
+            every(7, 6, i, format!("{}", u32::MAX as usize - i))
+        }),
+        ("ut", "TINYINT UNSIGNED", |i| {
+            every(7, 0, i, format!("{}", 200 + i % 56))
+        }),
+        ("ti", "TINYINT", |i| {
+            every(6, 4, i, format!("{}", i as i64 % 128 - 64))
+        }),
+        ("si", "SMALLINT", |i| {
+            every(6, 5, i, format!("{}", i as i64 * 300 - 15000))
+        }),
+        ("mi", "MEDIUMINT", |i| {
+            every(6, 0, i, format!("{}", i as i64 * 80000 - 4000000))
+        }),
+        ("it", "INT", |i| {
+            every(5, 0, i, format!("{}", i as i64 * 20000000 - 1000000000))
+        }),
     ]
 }
 
@@ -60,11 +154,24 @@ fn kinds() -> Vec<(&'static str, &'static str, fn(usize) -> Option<String>)> {
 fn setup() -> Vec<String> {
     let rg: Vec<_> = (0..ROWS).map(|i| format!("({},{i})", i % 3)).collect();
     let rk: Vec<_> = (0..ROWS)
-        .map(|i| format!("('{}',{}.{:02},{i},{})", ["a", "A", "b", "B", "c "][i % 5], (i / 5) % 4, (i * 25) % 100, i * 3))
+        .map(|i| {
+            format!(
+                "('{}',{}.{:02},{i},{})",
+                ["a", "A", "b", "B", "c "][i % 5],
+                (i / 5) % 4,
+                (i * 25) % 100,
+                i * 3
+            )
+        })
         .collect();
-    let rc: Vec<_> = (0..ROWS).map(|i| format!("({},'{}',{i})", i % 3, ["b", "A", "a", "B", "c "][i % 5])).collect();
+    let rc: Vec<_> = (0..ROWS)
+        .map(|i| format!("({},'{}',{i})", i % 3, ["b", "A", "a", "B", "c "][i % 5]))
+        .collect();
     let kinds = kinds();
-    let columns: Vec<_> = kinds.iter().map(|(name, ty, _)| format!("{name} {ty} NULL")).collect();
+    let columns: Vec<_> = kinds
+        .iter()
+        .map(|(name, ty, _)| format!("{name} {ty} NULL"))
+        .collect();
     let rp: Vec<_> = (0..ROWS)
         .map(|i| {
             let values: Vec<_> = kinds
@@ -76,11 +183,20 @@ fn setup() -> Vec<String> {
         .collect();
     let rl: Vec<_> = (0..ROWS)
         .map(|i| {
-            let value = |at: usize, value: String| if i % 5 == at { "NULL".to_owned() } else { value };
+            let value = |at: usize, value: String| {
+                if i % 5 == at {
+                    "NULL".to_owned()
+                } else {
+                    value
+                }
+            };
             format!(
                 "({},{i},{},{},{},{})",
                 i % 3,
-                value(1, format!("'{{\"k\": {i}, \"a\": [{}, \"s{}\"]}}'", i % 4, i % 3)),
+                value(
+                    1,
+                    format!("'{{\"k\": {i}, \"a\": [{}, \"s{}\"]}}'", i % 4, i % 3)
+                ),
                 value(2, format!("x'{:02x}00{:02x}'", i, 255 - i)),
                 value(3, format!("'t{}'", i % 7)),
                 value(4, format!("{}", i * 3)),
@@ -131,7 +247,9 @@ impl Run {
     fn routed(&self) -> bool {
         let prefix = format!("open_plan {} ", self.window);
         self.events.iter().any(|event| {
-            event.strip_prefix(&prefix).is_some_and(|kind| kind.ends_with("::SqlPush"))
+            event
+                .strip_prefix(&prefix)
+                .is_some_and(|kind| kind.ends_with("::SqlPush"))
         })
     }
 
@@ -156,8 +274,10 @@ fn window_id(plan: &PhysicalPlan) -> Option<i32> {
 
 impl Fixture {
     fn new() -> Self {
-        let mut fixture =
-            Self { catalog: tidb_infoschema_perfschema::mock_catalog(), store: Default::default() };
+        let mut fixture = Self {
+            catalog: tidb_infoschema_perfschema::mock_catalog(),
+            store: Default::default(),
+        };
         for sql in setup() {
             if sql.starts_with("CREATE") {
                 crate::run_create_table_on(&sql, &mut fixture.catalog)
@@ -210,7 +330,9 @@ impl Fixture {
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             loop {
                 let mut chunk = executor.new_chunk();
-                executor.next(&mut chunk).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                executor
+                    .next(&mut chunk)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                 if chunk.num_rows() == 0 {
                     break;
                 }
@@ -222,8 +344,16 @@ impl Fixture {
         });
         let memory = ctx.statement_memory();
         memory.finish_statement();
-        assert_eq!(memory.bytes_consumed(), 0, "{sql}: statement memory after close");
-        Run { rows, events, window }
+        assert_eq!(
+            memory.bytes_consumed(),
+            0,
+            "{sql}: statement memory after close"
+        );
+        Run {
+            rows,
+            events,
+            window,
+        }
     }
 
     /// Runs `sql` native and with the window switch on: the same rows, and
@@ -235,12 +365,19 @@ impl Fixture {
     /// [`Self::compare`] of a statement returning `rows` rows.
     fn compare_rows(&self, case: &str, sql: &str, routed: bool, rows: usize) -> Vec<Vec<Datum>> {
         let native = self.run(sql, OFF);
-        assert!(native.native() && !native.routed(), "{case}: switch off: {:#?}", native.events);
+        assert!(
+            native.native() && !native.routed(),
+            "{case}: switch off: {:#?}",
+            native.events
+        );
         let on = self.run(sql, WINDOW);
         assert_eq!(on.routed(), routed, "{case}: routed: {:#?}", on.events);
         assert_eq!(on.native(), !routed, "{case}: native: {:#?}", on.events);
         assert_eq!(on.rows.len(), rows, "{case}");
-        assert_eq!(on.rows, native.rows, "{case}: rows differ from the native window");
+        assert_eq!(
+            on.rows, native.rows,
+            "{case}: rows differ from the native window"
+        );
         on.rows
     }
 }
@@ -291,9 +428,10 @@ fn row_number_relaxed_shapes_route_and_match_native() {
     // The `_ci` partitions merge strings that differ only in case: `a`/`A`
     // and `b`/`B` are one partition each, `c ` another (PAD SPACE). The
     // `_bin` ones keep each spelling apart.
-    for (case, table, routed, sizes) in
-        [("ci_partitions", "rk", false, vec![40, 40, 20]), ("bin_partitions", "rb", true, vec![20; 5])]
-    {
+    for (case, table, routed, sizes) in [
+        ("ci_partitions", "rk", false, vec![40, 40, 20]),
+        ("bin_partitions", "rb", true, vec![20; 5]),
+    ] {
         let rows = fixture.compare(
             case,
             &format!("SELECT s, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM {table} ORDER BY s, d, id"),
@@ -301,14 +439,24 @@ fn row_number_relaxed_shapes_route_and_match_native() {
         );
         let mut partitions = std::collections::BTreeMap::new();
         for row in &rows {
-            let Datum::String(s) = &row[0] else { panic!("not a string: {row:?}") };
+            let Datum::String(s) = &row[0] else {
+                panic!("not a string: {row:?}")
+            };
             let text = String::from_utf8_lossy(s.bytes()).into_owned();
-            let key = if routed { text } else { text.trim_end().to_lowercase() };
+            let key = if routed {
+                text
+            } else {
+                text.trim_end().to_lowercase()
+            };
             let size = partitions.entry(key).or_insert(0i64);
             *size += 1;
             assert_eq!(row.last(), Some(&Datum::Int(*size)), "{case}: {row:?}");
         }
-        assert_eq!(partitions.into_values().collect::<Vec<_>>(), sizes, "{case}");
+        assert_eq!(
+            partitions.into_values().collect::<Vec<_>>(),
+            sizes,
+            "{case}"
+        );
     }
 }
 
@@ -323,8 +471,14 @@ fn row_number_passes_every_mapped_kind_through() {
             "SELECT g, id, {name}, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rp ORDER BY g, id"
         );
         let rows = fixture.compare(&format!("{name} {ty}"), &sql, true);
-        assert!(rows.iter().any(|row| row[2] == Datum::Null), "{name}: no NULL");
-        assert!(rows.iter().any(|row| row[2] != Datum::Null), "{name}: no value");
+        assert!(
+            rows.iter().any(|row| row[2] == Datum::Null),
+            "{name}: no NULL"
+        );
+        assert!(
+            rows.iter().any(|row| row[2] != Datum::Null),
+            "{name}: no value"
+        );
     }
     // All of them in one page, with the ORDER BY key among them.
     let names: Vec<_> = kinds().iter().map(|(name, _, _)| *name).collect();
@@ -371,8 +525,14 @@ fn row_number_long_columns_route_and_match_native() {
             "SELECT g, id, {name}, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rl ORDER BY g, id"
         );
         let rows = fixture.compare(name, &sql, true);
-        assert!(rows.iter().any(|row| row[2] == Datum::Null), "{name}: no NULL");
-        assert!(rows.iter().any(|row| row[2] != Datum::Null), "{name}: no value");
+        assert!(
+            rows.iter().any(|row| row[2] == Datum::Null),
+            "{name}: no NULL"
+        );
+        assert!(
+            rows.iter().any(|row| row[2] != Datum::Null),
+            "{name}: no value"
+        );
     }
     fixture.compare(
         "without_long_columns",

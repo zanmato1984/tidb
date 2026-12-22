@@ -75,7 +75,10 @@ impl Scope {
         // Only the partition-window fixture records its sort-stop charge; the
         // plain window fixture's receipt keeps its own fields.
         if !partition_fixture() {
-            snapshot.as_object_mut().unwrap().remove("charged_at_partition_stop");
+            snapshot
+                .as_object_mut()
+                .unwrap()
+                .remove("charged_at_partition_stop");
         }
         snapshot
     }
@@ -171,8 +174,10 @@ impl PipeOperator<TiForthTypes> for Observed {
             events.input_owners.push(Arc::downgrade(page.page()));
         }
         if std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on") {
-            eprintln!("TiForth Partition Window pipe_callback task={task} worker={:?}",
-                      std::thread::current().id());
+            eprintln!(
+                "TiForth Partition Window pipe_callback task={task} worker={:?}",
+                std::thread::current().id()
+            );
         }
         let output = self.pipe.pipe(ctx, task, input)?;
         self.observe(&output);
@@ -203,9 +208,9 @@ pub(crate) fn stop_partition(statement: &crate::StatementMemory) -> bool {
         return false;
     }
     let probe = ACTIVE.lock().unwrap().clone();
-    let Some(probe) = probe.filter(|probe| {
-        probe.cancel && Arc::ptr_eq(&probe.session, statement.session_tracker())
-    }) else {
+    let Some(probe) = probe
+        .filter(|probe| probe.cancel && Arc::ptr_eq(&probe.session, statement.session_tracker()))
+    else {
         return false;
     };
     {
@@ -215,7 +220,9 @@ pub(crate) fn stop_partition(statement: &crate::StatementMemory) -> bool {
         }
         events.charged_at_partition_stop = Some(statement.stmt_tracker().bytes_consumed());
     }
-    statement.sql_killer().send_kill_signal(KillSignal::QueryInterrupted);
+    statement
+        .sql_killer()
+        .send_kill_signal(KillSignal::QueryInterrupted);
     true
 }
 

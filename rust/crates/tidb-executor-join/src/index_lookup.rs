@@ -79,5 +79,8 @@ pub trait IndexJoinInnerWorker: Send {
     /// Go `BuildExecutorForIndexJoin`: the inner executor over one task's
     /// lookup contents, already opened; the inner worker reads it to the end
     /// and closes it.
-    fn build_executor_for_index_join(&mut self, probes: IndexJoinProbes) -> Result<Box<dyn Executor>, ExecError>;
+    fn build_executor_for_index_join(
+        &mut self,
+        probes: IndexJoinProbes,
+    ) -> Result<Box<dyn Executor>, ExecError>;
 }

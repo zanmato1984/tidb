@@ -1,9 +1,11 @@
 //! Disposable SQL adapter for the library HashJoin BP operator.
 
-use super::*;
 use super::host_run::{context, HostError, NativeRead, RunOptions, StatementRound};
 use super::inner::ReopenRounds;
+use super::*;
+use crate::driver::physical_builder::tiforth_routes::{self, decline_as, OrDecline};
 use crate::driver::physical_builder::tiforth_sql_count::spill_io::NativeSpill;
+use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use crate::tiforth_hashjoin_tcp_probe::Probe;
 use broken_pipeline::{
     CompileError, Continuation, PipeOperator, Pipeline, PipelineChannel, PipelineTypes,
@@ -15,9 +17,7 @@ use tiforth_operator::hash_join::{
     BuildSide, HashJoin, HashJoinError, HashJoinExecution, HashJoinPlan, HashJoinProbe,
     HashJoinSpill, HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, OutputColumn,
 };
-use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use tiforth_types::RecordBatchLayout;
-use crate::driver::physical_builder::tiforth_routes::{self, decline_as, OrDecline};
 
 #[derive(Debug)]
 enum JoinError {
@@ -88,8 +88,14 @@ fn bind_input(plan: &PhysicalPlan, key: &Column) -> Option<InputBinding> {
         .position(|col| col.unique_id == key.unique_id)
         .or_decline_as("R42", "hashjoin.input.key_not_column")?;
     let id = 1 - key;
-    let key_ty = native.columns[key].ret_type.as_ref().or_decline_as("R42", "hashjoin.input.field_type")?;
-    let id_ty = native.columns[id].ret_type.as_ref().or_decline_as("R42", "hashjoin.input.field_type")?;
+    let key_ty = native.columns[key]
+        .ret_type
+        .as_ref()
+        .or_decline_as("R42", "hashjoin.input.field_type")?;
+    let id_ty = native.columns[id]
+        .ret_type
+        .as_ref()
+        .or_decline_as("R42", "hashjoin.input.field_type")?;
     let signed_bigint = |ty: &FieldType| {
         ty.code() == tidb_datatype::FieldTypeCode::LongLong && !ty.is_unsigned() && !ty.is_array()
     };
@@ -480,7 +486,8 @@ impl Reader {
         scope.outlet.check_producer()?;
         if !self.needs_close {
             self.needs_close = true;
-            self.native.open_accounted(&scope.statement, id, &mut self.chunk_tracker)?;
+            self.native
+                .open_accounted(&scope.statement, id, &mut self.chunk_tracker)?;
             eprintln!("HASHJOIN reader_open id={id}");
         }
         let page = self.native.read(
@@ -547,7 +554,10 @@ impl NativeRead for JoinRead {
                 self.empty_build_ends = None;
             } else {
                 if !std::mem::replace(&mut self.probe_skipped, true) {
-                    eprintln!("HASHJOIN probe_skipped id={} build_rows=0", lock(&self.reader).id);
+                    eprintln!(
+                        "HASHJOIN probe_skipped id={} build_rows=0",
+                        lock(&self.reader).id
+                    );
                 }
                 return Ok(None);
             }
@@ -611,7 +621,11 @@ pub(in crate::driver::physical_builder) fn executor(
     let [left, right] = &binding.inputs;
     let plan = HashJoinPlan {
         mode: JoinMode::Inner,
-        build_side: if binding.build == 0 { BuildSide::Left } else { BuildSide::Right },
+        build_side: if binding.build == 0 {
+            BuildSide::Left
+        } else {
+            BuildSide::Right
+        },
         inputs: [left.schema.clone(), right.schema.clone()],
         keys: Box::new([JoinKey::equal(left.key, right.key)]),
         conditions: JoinConditions::new([left_declared, right_declared]),
@@ -644,7 +658,9 @@ pub(in crate::driver::physical_builder) fn executor(
         join_type,
     } = binding;
     #[cfg(test)]
-    let join_type = JOIN_TYPE_FOR_TEST.with(std::cell::Cell::get).unwrap_or(join_type);
+    let join_type = JOIN_TYPE_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(join_type);
     let [left, right] = readers;
     let [left_id, right_id] = input_ids;
     let [left_binding, right_binding] = inputs;
@@ -673,7 +689,9 @@ pub(in crate::driver::physical_builder) fn executor(
             "HASHJOIN tasks id={id} build_tasks={build_tasks} probe_tasks={probe_tasks} ordered={}",
             tasks.ordered
         );
-        let probe = (probe_tasks > 1).then(|| format!(" tasks={probe_tasks}")).unwrap_or_default();
+        let probe = (probe_tasks > 1)
+            .then(|| format!(" tasks={probe_tasks}"))
+            .unwrap_or_default();
         let build = (build_tasks > 1)
             .then(|| format!(" build_tasks={build_tasks}"))
             .unwrap_or_default();
@@ -761,20 +779,20 @@ impl Executor for SqlHashJoin {
             fail_build: fail_build.clone(),
         };
         let options = RunOptions {
-                on_demand: false,
-                quiet: super::untraced(),
-                report_help: true,
-                step_events: true,
-                // Several probe tasks each flush a page per probe input;
-                // the native join hands its parent chunks it filled (V1
-                // coalesces its workers' outputs into the parent's chunk,
-                // V2's workers send full chunks), so the writer fills the
-                // parent's chunk across the pages. One task keeps its pages.
-                fill: if probe_tasks.get() > 1 {
-                    self.meta.max_chunk_size()
-                } else {
-                    0
-                },
+            on_demand: false,
+            quiet: super::untraced(),
+            report_help: true,
+            step_events: true,
+            // Several probe tasks each flush a page per probe input;
+            // the native join hands its parent chunks it filled (V1
+            // coalesces its workers' outputs into the parent's chunk,
+            // V2's workers send full chunks), so the writer fills the
+            // parent's chunk across the pages. One task keeps its pages.
+            fill: if probe_tasks.get() > 1 {
+                self.meta.max_chunk_size()
+            } else {
+                0
+            },
         };
         let (run, host) = if let Some(reopened) = &mut self.reopened {
             reopened.begin_scoped(&self.statement, id, options)?
@@ -798,7 +816,8 @@ impl Executor for SqlHashJoin {
         // which reads no probe row then. Native V2 reads the probe's first
         // chunk first; the route reads none.
         let built_rows = Arc::new(AtomicUsize::new(0));
-        let empty_build_ends = empty_build_empties_output(self.join_type).then_some(built_rows.clone());
+        let empty_build_ends =
+            empty_build_empties_output(self.join_type).then_some(built_rows.clone());
         let input = |side: usize, published: Option<Arc<AtomicBool>>| {
             let charge_first_only = self.v2 && published.is_some();
             let probe = published.is_some();
@@ -851,18 +870,18 @@ impl Executor for SqlHashJoin {
                         .unwrap_or(target);
                     let statement = statement.clone();
                     HashJoinSpill {
-                            service,
-                            target_build_bytes: NonZeroUsize::new(target).unwrap(),
-                            max_page_rows: output_rows,
-                            max_restore_rounds: 4,
-                            requested: Arc::new(move || {
-                                force || (limit > 0 && tracker.bytes_consumed() > limit / 2)
-                            }),
-                            check_cancel: Arc::new(move || {
-                                check(&statement).map_err(|error| {
-                                    arrow_schema::ArrowError::ComputeError(format!("{error:?}"))
-                                })
-                            }),
+                        service,
+                        target_build_bytes: NonZeroUsize::new(target).unwrap(),
+                        max_page_rows: output_rows,
+                        max_restore_rounds: 4,
+                        requested: Arc::new(move || {
+                            force || (limit > 0 && tracker.bytes_consumed() > limit / 2)
+                        }),
+                        check_cancel: Arc::new(move || {
+                            check(&statement).map_err(|error| {
+                                arrow_schema::ArrowError::ComputeError(format!("{error:?}"))
+                            })
+                        }),
                     }
                 });
                 let join = Arc::new(template.instance(memory, Default::default(), spilling)?);
@@ -944,7 +963,10 @@ impl Executor for SqlHashJoin {
             // The rows the restore after probing delivered after every
             // probe input, out of V1's probe order.
             eprintln!("HASHJOIN ordered_tail id={} rows={rows}", self.id);
-            sql_proof_trace!("TiForth experimental SQL HashJoin ordered_tail id={} rows={rows}", self.id);
+            sql_proof_trace!(
+                "TiForth experimental SQL HashJoin ordered_tail id={} rows={rows}",
+                self.id
+            );
         }
         drop(run);
         let joined = self.reopened.as_ref().map_or(Ok(()), ReopenRounds::wait);
@@ -1031,8 +1053,20 @@ mod tests {
     #[test]
     fn only_an_inner_join_ends_its_probe_on_an_empty_build() {
         use LogicalJoinType::*;
-        for join_type in [Inner, LeftOuter, RightOuter, Semi, AntiSemi, LeftOuterSemi, AntiLeftOuterSemi] {
-            assert_eq!(empty_build_empties_output(join_type), join_type == Inner, "{join_type:?}");
+        for join_type in [
+            Inner,
+            LeftOuter,
+            RightOuter,
+            Semi,
+            AntiSemi,
+            LeftOuterSemi,
+            AntiLeftOuterSemi,
+        ] {
+            assert_eq!(
+                empty_build_empties_output(join_type),
+                join_type == Inner,
+                "{join_type:?}"
+            );
         }
     }
 
@@ -1047,7 +1081,10 @@ mod tests {
         for garbage in ["0", "-1", "", "4k", " 4096", "4096.0", "on"] {
             assert_eq!(spill_target(Ok(garbage.into())), None, "{garbage:?}");
         }
-        assert_eq!(spill_target(Err(VarError::NotUnicode(std::ffi::OsString::from("x")))), None);
+        assert_eq!(
+            spill_target(Err(VarError::NotUnicode(std::ffi::OsString::from("x")))),
+            None
+        );
     }
 }
 

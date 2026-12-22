@@ -172,7 +172,10 @@ impl Drop for KillSubscription {
             .event
             .callback_done
             .wait_while(state, |state| {
-                state.running.get(&self.id).is_some_and(|owner| *owner != current)
+                state
+                    .running
+                    .get(&self.id)
+                    .is_some_and(|owner| *owner != current)
             })
             .unwrap_or_else(PoisonError::into_inner);
         drop(state);
@@ -359,7 +362,10 @@ impl SqlKiller {
         }
         #[cfg(feature = "failpoints")]
         if installed.plain_signal {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal",
+                &mut (),
+            );
         }
         tracing::warn!(
             connection_id = installed.cause.conn_id,
@@ -527,13 +533,17 @@ impl SqlKiller {
         let mut state = lock_unpoison(&self.kill_event.state);
         let previous_signal = self.signal.swap(0, SeqCst);
         #[cfg(feature = "failpoints")]
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap",
+            &mut (),
+        );
         Self::reset_kill_event_locked(&mut state);
         state.cause = None;
         *lock_unpoison(&self.last_check_time) = None;
         // A reentrant Reset must not make callbacks wait for one another.
         let current = thread::current().id();
-        let wait = !state.running.is_empty() && !state.running.values().any(|owner| *owner == current);
+        let wait =
+            !state.running.is_empty() && !state.running.values().any(|owner| *owner == current);
         RetiredKillEvent {
             previous_signal,
             callbacks: std::mem::take(&mut state.callbacks),

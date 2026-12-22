@@ -1,5 +1,5 @@
 //! Compare the effect of native and TiForth-selected projection over fresh SQL sessions.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, fs, path::Path};
 use tidb_datatype::Datum;
 use tidb_executor::StmtOutput;

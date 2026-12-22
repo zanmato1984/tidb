@@ -432,7 +432,10 @@ fn wire_trace_request(data: &[u8], ranges: &[tidb_proto::coprocessor::KeyRange])
 }
 
 // Passive readback immediately after the ordinary coprocessor snapshot commit.
-fn physical_wire_trace_commits(store: &tidb_unistore_tikv::mvcc_store::MvccStore, keys: &[Vec<u8>]) {
+fn physical_wire_trace_commits(
+    store: &tidb_unistore_tikv::mvcc_store::MvccStore,
+    keys: &[Vec<u8>],
+) {
     if std::env::var_os("TIFORTH_WIRE_COP_TRACE").is_some() {
         for key in keys {
             let bytes = store.get(key, 2).unwrap().unwrap();

@@ -1,8 +1,8 @@
 //! Capture the request the SQL planner sent and the key/value pairs visible to that request.
 use prost::Message;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use tidb_unistore_tikv::row_cop_observer::{Registration, ScanReq, observe};
+use tidb_unistore_tikv::row_cop_observer::{observe, Registration, ScanReq};
 
 const TIKV_TEST: &str = "coprocessor::endpoint::tests::tiforth_sql_storage_requests";
 

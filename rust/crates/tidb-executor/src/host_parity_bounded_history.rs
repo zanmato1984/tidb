@@ -1,7 +1,7 @@
 //! Execute both historical sparse-table patterns and interrupt a genuinely parked producer.
-use super::{Fixture, read_fixture, statement_replay::observe};
-use serde_json::{Value, json};
-use std::sync::{Mutex, mpsc};
+use super::{read_fixture, statement_replay::observe, Fixture};
+use serde_json::{json, Value};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 use std::{env, fs};
 

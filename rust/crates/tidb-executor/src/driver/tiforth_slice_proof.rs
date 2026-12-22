@@ -82,7 +82,14 @@ pub(super) fn release_from_next_statement(statement: &StatementMemory) -> Result
         ));
     }
     #[cfg(test)]
-    crate::host_parity::retained(old_before, old_after, new_before, new_after, value, origin != released_by);
+    crate::host_parity::retained(
+        old_before,
+        old_after,
+        new_before,
+        new_after,
+        value,
+        origin != released_by,
+    );
 
     eprintln!(
         "TiForth retained slice old_before={old_before} old_after={old_after} new_before={new_before} new_after={new_after} value={value}"

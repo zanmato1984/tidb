@@ -57,13 +57,12 @@ fn execute(fixture: &Fixture, spec: &Value, cap: i64, selected: bool) -> Value {
         .map(|page| {
             (0..page.num_rows())
                 .map(|idx| {
-                    json!(
-                        page.get_row(idx)
-                            .get_datum_row(&types)
-                            .iter()
-                            .map(cell)
-                            .collect::<Vec<_>>()
-                    )
+                    json!(page
+                        .get_row(idx)
+                        .get_datum_row(&types)
+                        .iter()
+                        .map(cell)
+                        .collect::<Vec<_>>())
                 })
                 .collect()
         })
@@ -88,7 +87,10 @@ fn execute(fixture: &Fixture, spec: &Value, cap: i64, selected: bool) -> Value {
             observed.sort_by_cached_key(Value::to_string);
             expected.sort_by_cached_key(Value::to_string);
             assert_eq!(observed, expected, "{}: Go COUNT rows", spec["id"]);
-            let names = fields.iter().map(|field| &field["name"]).collect::<Vec<_>>();
+            let names = fields
+                .iter()
+                .map(|field| &field["name"])
+                .collect::<Vec<_>>();
             assert_eq!(json!(names), go["field_names"]);
             assert!(go["error"].is_null());
             assert_eq!(json!(warning_count), go["warning_count"]);
@@ -122,14 +124,12 @@ fn original_count_quotas() {
         let scan_rows = values(&scan);
         assert_eq!(
             json!(scan_rows),
-            json!(
-                spec["keys"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|key| json!([key]))
-                    .collect::<Vec<_>>()
-            )
+            json!(spec["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| json!([key]))
+                .collect::<Vec<_>>())
         );
         let probes: Vec<_> = spec["limits"]
             .as_array()
@@ -180,7 +180,10 @@ impl Tasked {
     }
 
     fn event(&self, prefix: &str) -> Option<&str> {
-        self.events.iter().find(|event| event.starts_with(prefix)).map(String::as_str)
+        self.events
+            .iter()
+            .find(|event| event.starts_with(prefix))
+            .map(String::as_str)
     }
 
     /// A `key=value` field of the first event with `prefix`.
@@ -229,7 +232,15 @@ fn tasked_spill(
     let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    let outcome = collect_query(sql, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+    let outcome = collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     let peak = memory.stmt_tracker().max_consumed();
     memory.finish_statement();
@@ -252,9 +263,23 @@ fn tasked_spill(
 fn assert_filled(at: &str, route: &Tasked, native: &Tasked) {
     let rows: usize = route.chunks.iter().sum();
     let (route, native) = (&route.chunks, &native.chunks);
-    assert_eq!(route.len(), rows.div_ceil(TASKED_MAX_CHUNK), "{at}: {route:?} native {native:?}");
-    assert!(route.iter().rev().skip(1).all(|&rows| rows == TASKED_MAX_CHUNK), "{at}: {route:?}");
-    assert!(route.len() <= native.len(), "{at}: {route:?} native {native:?}");
+    assert_eq!(
+        route.len(),
+        rows.div_ceil(TASKED_MAX_CHUNK),
+        "{at}: {route:?} native {native:?}"
+    );
+    assert!(
+        route
+            .iter()
+            .rev()
+            .skip(1)
+            .all(|&rows| rows == TASKED_MAX_CHUNK),
+        "{at}: {route:?}"
+    );
+    assert!(
+        route.len() <= native.len(),
+        "{at}: {route:?} native {native:?}"
+    );
     println!("chunks {at}: route {route:?} native {native:?}");
 }
 
@@ -272,10 +297,16 @@ fn tasked_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
         .unwrap(),
     ));
     // 24000 rows over 6000 keys, each key with four values, two distinct.
-    let mut setup = vec![json!("CREATE TABLE t (k BIGINT NOT NULL, v BIGINT NOT NULL)")];
+    let mut setup = vec![json!(
+        "CREATE TABLE t (k BIGINT NOT NULL, v BIGINT NOT NULL)"
+    )];
     for part in 0..24 {
-        let rows = (part * 1000..(part + 1) * 1000).map(|i| format!("({},{})", (i * 7919) % 6000, i % 2));
-        setup.push(json!(format!("INSERT INTO t VALUES {}", rows.collect::<Vec<_>>().join(","))));
+        let rows =
+            (part * 1000..(part + 1) * 1000).map(|i| format!("({},{})", (i * 7919) % 6000, i % 2));
+        setup.push(json!(format!(
+            "INSERT INTO t VALUES {}",
+            rows.collect::<Vec<_>>().join(",")
+        )));
     }
     fixture.setup(&json!({"id": id, "setup": setup}));
     (fixture, dir)
@@ -284,7 +315,8 @@ fn tasked_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
 #[cfg(feature = "tiforth")]
 const TASKED_COUNT: &str = "SELECT /*+ HASH_AGG() */ k AS k, COUNT(*) AS n FROM t GROUP BY k";
 #[cfg(feature = "tiforth")]
-const TASKED_DISTINCT: &str = "SELECT /*+ HASH_AGG() */ k AS k, COUNT(DISTINCT v) AS n FROM t GROUP BY k";
+const TASKED_DISTINCT: &str =
+    "SELECT /*+ HASH_AGG() */ k AS k, COUNT(DISTINCT v) AS n FROM t GROUP BY k";
 
 /// #refine:#49 B2 PR4: the COUNT/HashAgg route at the native HashAgg's
 /// partial workers, resident and with the native parallel spill
@@ -297,68 +329,222 @@ fn count_route_at_native_partial_workers() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, dir) = tasked_fixture("count_tasks/route");
     let normal = 1 << 30;
-    let native = tasked(&fixture, TASKED_COUNT, (4, 3), normal, OomAction::Cancel, true);
-    assert!(native.error.is_none() && native.rows.len() == 6000, "{:?}", native.message);
+    let native = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (4, 3),
+        normal,
+        OomAction::Cancel,
+        true,
+    );
+    assert!(
+        native.error.is_none() && native.rows.len() == 6000,
+        "{:?}",
+        native.message
+    );
     assert!(!native.opened("TiForth experimental SQL COUNT opened"));
 
     // Resident: no spill action fires below the soft limit.
-    let resident = tasked(&fixture, TASKED_COUNT, (4, 3), normal, OomAction::Cancel, false);
+    let resident = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (4, 3),
+        normal,
+        OomAction::Cancel,
+        false,
+    );
     assert!(resident.error.is_none(), "{:?}", resident.message);
-    assert!(resident.opened("TiForth experimental SQL COUNT opened"), "{:#?}", resident.events);
-    assert!(resident.opened("TiForth BP aggregate="), "{:#?}", resident.events);
-    assert_eq!(resident.field("TiForth BP aggregate=", "tasks"), Some(4), "{:#?}", resident.events);
+    assert!(
+        resident.opened("TiForth experimental SQL COUNT opened"),
+        "{:#?}",
+        resident.events
+    );
+    assert!(
+        resident.opened("TiForth BP aggregate="),
+        "{:#?}",
+        resident.events
+    );
+    assert_eq!(
+        resident.field("TiForth BP aggregate=", "tasks"),
+        Some(4),
+        "{:#?}",
+        resident.events
+    );
     assert_eq!(resident.rows, native.rows);
     let spill_line = "TiForth BP native spill aggregate=";
-    assert!(resident.event(spill_line).unwrap().contains(" kind=spilling "), "{:#?}", resident.events);
+    assert!(
+        resident
+            .event(spill_line)
+            .unwrap()
+            .contains(" kind=spilling "),
+        "{:#?}",
+        resident.events
+    );
     assert_eq!(resident.field(spill_line, "writes"), Some(0));
     assert_filled("resident at (4, 3)", &resident, &native);
 
     // `spilling` at four tasks: the native flag action fires at the soft
     // limit, and every task writes its state.
     let quota = resident.peak * 3 / 5;
-    let spilled = tasked(&fixture, TASKED_COUNT, (4, 3), quota, OomAction::Cancel, false);
-    assert!(spilled.error.is_none(), "quota {quota} of peak {}: {:?}", resident.peak, spilled.message);
-    assert!(spilled.opened("TiForth experimental SQL COUNT opened"), "{:#?}", spilled.events);
-    assert!(spilled.event(spill_line).unwrap().contains(" kind=spilling "), "{:#?}", spilled.events);
-    assert!(spilled.field(spill_line, "requests").unwrap() > 0, "{:#?}", spilled.events);
-    assert!(spilled.field(spill_line, "writes").unwrap() > 0, "{:#?}", spilled.events);
+    let spilled = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (4, 3),
+        quota,
+        OomAction::Cancel,
+        false,
+    );
+    assert!(
+        spilled.error.is_none(),
+        "quota {quota} of peak {}: {:?}",
+        resident.peak,
+        spilled.message
+    );
+    assert!(
+        spilled.opened("TiForth experimental SQL COUNT opened"),
+        "{:#?}",
+        spilled.events
+    );
+    assert!(
+        spilled
+            .event(spill_line)
+            .unwrap()
+            .contains(" kind=spilling "),
+        "{:#?}",
+        spilled.events
+    );
+    assert!(
+        spilled.field(spill_line, "requests").unwrap() > 0,
+        "{:#?}",
+        spilled.events
+    );
+    assert!(
+        spilled.field(spill_line, "writes").unwrap() > 0,
+        "{:#?}",
+        spilled.events
+    );
     assert_eq!(spilled.field(spill_line, "live"), Some(0));
     assert_eq!(spilled.rows, native.rows);
     assert_filled("spilling at (4, 3)", &spilled, &native);
 
     // At partial concurrency 1 and final 3 native runs its parallel
     // path: `spilling` at one task, not `serial_spill`.
-    let one = tasked(&fixture, TASKED_COUNT, (1, 3), normal, OomAction::Cancel, false);
+    let one = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (1, 3),
+        normal,
+        OomAction::Cancel,
+        false,
+    );
     assert!(one.error.is_none(), "{:?}", one.message);
     let quota = one.peak * 3 / 5;
-    let one = tasked(&fixture, TASKED_COUNT, (1, 3), quota, OomAction::Cancel, false);
+    let one = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (1, 3),
+        quota,
+        OomAction::Cancel,
+        false,
+    );
     assert!(one.error.is_none(), "{:?}", one.message);
-    assert!(one.opened("TiForth experimental SQL COUNT opened"), "{:#?}", one.events);
-    assert!(!one.opened("TiForth BP aggregate=") || one.field("TiForth BP aggregate=", "tasks").is_none());
-    assert!(one.event(spill_line).unwrap().contains(" kind=spilling "), "{:#?}", one.events);
-    assert!(one.field(spill_line, "writes").unwrap() > 0, "{:#?}", one.events);
+    assert!(
+        one.opened("TiForth experimental SQL COUNT opened"),
+        "{:#?}",
+        one.events
+    );
+    assert!(
+        !one.opened("TiForth BP aggregate=")
+            || one.field("TiForth BP aggregate=", "tasks").is_none()
+    );
+    assert!(
+        one.event(spill_line).unwrap().contains(" kind=spilling "),
+        "{:#?}",
+        one.events
+    );
+    assert!(
+        one.field(spill_line, "writes").unwrap() > 0,
+        "{:#?}",
+        one.events
+    );
     assert_eq!(one.rows, native.rows);
-    let native_one = tasked(&fixture, TASKED_COUNT, (1, 3), normal, OomAction::Cancel, true);
+    let native_one = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (1, 3),
+        normal,
+        OomAction::Cancel,
+        true,
+    );
     assert_filled("spilling at (1, 3)", &one, &native_one);
 
     // The serial position keeps `serial_spill`, which fills the demand.
-    let serial = tasked(&fixture, TASKED_COUNT, (1, 1), normal, OomAction::Cancel, false);
+    let serial = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (1, 1),
+        normal,
+        OomAction::Cancel,
+        false,
+    );
     assert!(serial.error.is_none(), "{:?}", serial.message);
     let quota = serial.peak * 3 / 5;
-    let serial = tasked(&fixture, TASKED_COUNT, (1, 1), quota, OomAction::Cancel, false);
+    let serial = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (1, 1),
+        quota,
+        OomAction::Cancel,
+        false,
+    );
     assert!(serial.error.is_none(), "{:?}", serial.message);
-    assert!(serial.event(spill_line).unwrap().contains(" kind=serial "), "{:#?}", serial.events);
-    assert!(serial.field(spill_line, "writes").unwrap() > 0, "{:#?}", serial.events);
+    assert!(
+        serial.event(spill_line).unwrap().contains(" kind=serial "),
+        "{:#?}",
+        serial.events
+    );
+    assert!(
+        serial.field(spill_line, "writes").unwrap() > 0,
+        "{:#?}",
+        serial.events
+    );
     assert_eq!(serial.rows, native.rows);
-    let native_serial = tasked(&fixture, TASKED_COUNT, (1, 1), normal, OomAction::Cancel, true);
+    let native_serial = tasked(
+        &fixture,
+        TASKED_COUNT,
+        (1, 1),
+        normal,
+        OomAction::Cancel,
+        true,
+    );
     assert_filled("serial_spill at (1, 1)", &serial, &native_serial);
 
     // Temporary storage off: no spill action, at P tasks and at one.
     for workers in [(4, 3), (1, 1)] {
-        let native = tasked_spill(&fixture, TASKED_COUNT, workers, normal, OomAction::Cancel, true, false);
-        let route = tasked_spill(&fixture, TASKED_COUNT, workers, normal, OomAction::Cancel, false, false);
+        let native = tasked_spill(
+            &fixture,
+            TASKED_COUNT,
+            workers,
+            normal,
+            OomAction::Cancel,
+            true,
+            false,
+        );
+        let route = tasked_spill(
+            &fixture,
+            TASKED_COUNT,
+            workers,
+            normal,
+            OomAction::Cancel,
+            false,
+            false,
+        );
         assert!(route.error.is_none(), "{:?}", route.message);
-        assert!(route.opened("TiForth experimental SQL COUNT opened"), "{:#?}", route.events);
+        assert!(
+            route.opened("TiForth experimental SQL COUNT opened"),
+            "{:#?}",
+            route.events
+        );
         assert!(route.event(spill_line).is_none(), "{:#?}", route.events);
         assert_eq!(route.rows, native.rows);
         assert_filled(&format!("no spill at {workers:?}"), &route, &native);
@@ -379,27 +565,95 @@ fn count_route_parallel_distinct_over_quota() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, _dir) = tasked_fixture("count_tasks/distinct");
     let normal = 1 << 30;
-    let native = tasked(&fixture, TASKED_DISTINCT, (4, 3), normal, OomAction::Cancel, true);
-    assert!(native.error.is_none() && native.rows.len() == 6000, "{:?}", native.message);
-    let resident = tasked(&fixture, TASKED_DISTINCT, (4, 3), normal, OomAction::Cancel, false);
+    let native = tasked(
+        &fixture,
+        TASKED_DISTINCT,
+        (4, 3),
+        normal,
+        OomAction::Cancel,
+        true,
+    );
+    assert!(
+        native.error.is_none() && native.rows.len() == 6000,
+        "{:?}",
+        native.message
+    );
+    let resident = tasked(
+        &fixture,
+        TASKED_DISTINCT,
+        (4, 3),
+        normal,
+        OomAction::Cancel,
+        false,
+    );
     assert!(resident.error.is_none(), "{:?}", resident.message);
-    assert!(resident.opened("TiForth experimental SQL HashAgg opened"), "{:#?}", resident.events);
-    assert_eq!(resident.field("TiForth BP aggregate=", "tasks"), Some(4), "{:#?}", resident.events);
-    assert!(resident.event("TiForth BP native spill").is_none(), "{:#?}", resident.events);
+    assert!(
+        resident.opened("TiForth experimental SQL HashAgg opened"),
+        "{:#?}",
+        resident.events
+    );
+    assert_eq!(
+        resident.field("TiForth BP aggregate=", "tasks"),
+        Some(4),
+        "{:#?}",
+        resident.events
+    );
+    assert!(
+        resident.event("TiForth BP native spill").is_none(),
+        "{:#?}",
+        resident.events
+    );
     assert_eq!(resident.rows, native.rows);
     assert_filled("DISTINCT at (4, 3)", &resident, &native);
 
     let quota = resident.peak.min(native.peak) / 4;
-    let cancelled = tasked(&fixture, TASKED_DISTINCT, (4, 3), quota, OomAction::Cancel, false);
-    assert!(cancelled.opened("TiForth experimental SQL HashAgg opened"), "{:#?}", cancelled.events);
+    let cancelled = tasked(
+        &fixture,
+        TASKED_DISTINCT,
+        (4, 3),
+        quota,
+        OomAction::Cancel,
+        false,
+    );
+    assert!(
+        cancelled.opened("TiForth experimental SQL HashAgg opened"),
+        "{:#?}",
+        cancelled.events
+    );
     assert_eq!(cancelled.error, Some(8175), "quota {quota}");
-    let native_cancelled = tasked(&fixture, TASKED_DISTINCT, (4, 3), quota, OomAction::Cancel, true);
-    assert_eq!(native_cancelled.error, Some(8175), "native at quota {quota}");
+    let native_cancelled = tasked(
+        &fixture,
+        TASKED_DISTINCT,
+        (4, 3),
+        quota,
+        OomAction::Cancel,
+        true,
+    );
+    assert_eq!(
+        native_cancelled.error,
+        Some(8175),
+        "native at quota {quota}"
+    );
 
-    let logged = tasked(&fixture, TASKED_DISTINCT, (4, 3), quota, OomAction::Log, false);
+    let logged = tasked(
+        &fixture,
+        TASKED_DISTINCT,
+        (4, 3),
+        quota,
+        OomAction::Log,
+        false,
+    );
     assert!(logged.error.is_none(), "{:?}", logged.message);
-    assert!(logged.opened("TiForth experimental SQL HashAgg opened"), "{:#?}", logged.events);
-    assert!(logged.peak > quota, "LOG ran over the quota: {} of {quota}", logged.peak);
+    assert!(
+        logged.opened("TiForth experimental SQL HashAgg opened"),
+        "{:#?}",
+        logged.events
+    );
+    assert!(
+        logged.peak > quota,
+        "LOG ran over the quota: {} of {quota}",
+        logged.peak
+    );
     assert_eq!(logged.rows, native.rows);
     assert_filled("DISTINCT LOG at (4, 3)", &logged, &native);
 }

@@ -250,13 +250,27 @@ fn decimal(cents: i64) -> String {
 
 /// The nullable DOUBLE, DATETIME and ENUM values of row `id` (`rm`, `rx`).
 fn passthrough(id: usize) -> String {
-    let x = if id % 7 == 3 { "NULL".to_owned() } else { format!("{}", id as f64 * 0.25 - 100.0) };
+    let x = if id % 7 == 3 {
+        "NULL".to_owned()
+    } else {
+        format!("{}", id as f64 * 0.25 - 100.0)
+    };
     let t = if id % 9 == 4 {
         "NULL".to_owned()
     } else {
-        format!("'2026-{:02}-{:02} {:02}:{:02}:00'", 1 + id % 12, 1 + id % 28, id % 24, id % 60)
+        format!(
+            "'2026-{:02}-{:02} {:02}:{:02}:00'",
+            1 + id % 12,
+            1 + id % 28,
+            id % 24,
+            id % 60
+        )
     };
-    let e = if id % 5 == 2 { "NULL".to_owned() } else { format!("'{}'", ["a", "b", "c"][id % 3]) };
+    let e = if id % 5 == 2 {
+        "NULL".to_owned()
+    } else {
+        format!("'{}'", ["a", "b", "c"][id % 3])
+    };
     format!("{x},{t},{e}")
 }
 
@@ -309,7 +323,12 @@ impl Table {
                     decimal((p % 16) as i64 * 125 - 1000)
                 ),
                 Table::MixedBin => {
-                    format!("('{}',{},{id},{})", word('w', p), decimal(mixed_cents(id)), passthrough(id))
+                    format!(
+                        "('{}',{},{id},{})",
+                        word('w', p),
+                        decimal(mixed_cents(id)),
+                        passthrough(id)
+                    )
                 }
                 Table::BinKey => format!("('{}',{id})", word('b', p)),
                 // -100.00 up, 1.25 a partition.
@@ -337,7 +356,10 @@ impl Shape {
         let mut number_by = |key: fn(usize) -> i64| {
             let mut partitions: BTreeMap<usize, Vec<(i64, usize)>> = BTreeMap::new();
             for id in 0..rows {
-                partitions.entry(id / PARTITION).or_default().push((key(id), id));
+                partitions
+                    .entry(id / PARTITION)
+                    .or_default()
+                    .push((key(id), id));
             }
             for mut members in partitions.into_values() {
                 members.sort_unstable();
@@ -369,7 +391,11 @@ impl Shape {
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
-        .map(|value| value.parse().unwrap_or_else(|_| panic!("{name}={value}: not a count")))
+        .map(|value| {
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("{name}={value}: not a count"))
+        })
         .unwrap_or(default)
 }
 
@@ -454,7 +480,9 @@ impl Fixture {
         let mut numbers = Vec::new();
         let started = Instant::now();
         loop {
-            result.next(&mut chunk).unwrap_or_else(|e| panic!("{}: next: {e:?}", shape.sql));
+            result
+                .next(&mut chunk)
+                .unwrap_or_else(|e| panic!("{}: next: {e:?}", shape.sql));
             let count = chunk.num_rows();
             if count == 0 {
                 break;
@@ -499,10 +527,15 @@ fn fail(fixture: &Fixture, shape: &Shape, round: usize, expected: &[i64], why: &
     let routed = fixture.run(shape, true, true).numbers;
     let mut first = None;
     for (position, (n, r)) in native.iter().zip(&routed).enumerate() {
-        let want = usize::try_from(n.0).ok().and_then(|id| expected.get(id)).copied();
+        let want = usize::try_from(n.0)
+            .ok()
+            .and_then(|id| expected.get(id))
+            .copied();
         if n != r || Some(n.1) != want || Some(r.1) != want {
-            first = Some(json!({"position": position, "native": {"id": n.0, "rn": n.1},
-                                "routed": {"id": r.0, "rn": r.1}, "expected_rn": want}));
+            first = Some(
+                json!({"position": position, "native": {"id": n.0, "rn": n.1},
+                                "routed": {"id": r.0, "rn": r.1}, "expected_rn": want}),
+            );
             break;
         }
     }
@@ -564,7 +597,11 @@ fn row_number_route_timing() {
             .enumerate()
             .fold(0u64, |sum, (id, rn)| sum.wrapping_add(mix(id as i64, *rn)));
         for round in 0..rounds {
-            let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+            let order = if round % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
             for index in 0..warmups + samples {
                 let phase = if index < warmups { "warmup" } else { "sample" };
                 for routed in order {
@@ -574,7 +611,11 @@ fn row_number_route_timing() {
                         None => "native",
                         Some(other) => panic!("{}: unexpected TiForth window {other}", shape.name),
                     };
-                    let (arm, role) = if routed { ("routed", "cand") } else { ("native", "base") };
+                    let (arm, role) = if routed {
+                        ("routed", "cand")
+                    } else {
+                        ("native", "base")
+                    };
                     println!(
                         "ROW_NUMBER_TIMING {}",
                         json!({"shape": shape.name, "arm": arm, "role": role, "round": round,
@@ -587,10 +628,22 @@ fn row_number_route_timing() {
                                "route": route, "output_pages": outcome.output_pages})
                     );
                     if route != if routed { "tiforth" } else { "native" } {
-                        fail(&fixture, shape, round, &expected, &format!("{arm} arm took the {route} window"));
+                        fail(
+                            &fixture,
+                            shape,
+                            round,
+                            &expected,
+                            &format!("{arm} arm took the {route} window"),
+                        );
                     }
                     if outcome.rows != rows || outcome.checksum != closed_form {
-                        fail(&fixture, shape, round, &expected, &format!("{arm} arm checksum or row count"));
+                        fail(
+                            &fixture,
+                            shape,
+                            round,
+                            &expected,
+                            &format!("{arm} arm checksum or row count"),
+                        );
                     }
                 }
             }

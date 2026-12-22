@@ -503,7 +503,10 @@ pub fn get_global_config() -> Arc<Config> {
 /// under the lock without taking a handle to the configuration.
 pub fn global_tiforth_enabled() -> bool {
     matches!(
-        global_config().read().expect("global config lock poisoned").tiforth_enabled,
+        global_config()
+            .read()
+            .expect("global config lock poisoned")
+            .tiforth_enabled,
         Ok(true)
     )
 }

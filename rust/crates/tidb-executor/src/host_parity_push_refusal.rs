@@ -1,6 +1,6 @@
 //! Reproduce the two bounded-push Projection refusals in verify_push.py.
-use super::{EVENTS, Fixture, RUV2Metrics, collect_query, go_case, ru};
-use serde_json::{Value, json};
+use super::{collect_query, go_case, ru, Fixture, RUV2Metrics, EVENTS};
+use serde_json::{json, Value};
 use std::{env, fs, sync::Arc};
 
 fn probe(fixture: &Fixture, sql: &str, quota: i64, prefix: usize) -> Value {

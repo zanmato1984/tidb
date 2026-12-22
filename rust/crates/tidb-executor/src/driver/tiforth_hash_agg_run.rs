@@ -38,7 +38,7 @@ use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
 };
 
-use super::{SpillKind, spill_io};
+use super::{spill_io, SpillKind};
 #[cfg(test)]
 pub(crate) use spill_io::pause_next_spill_seal;
 

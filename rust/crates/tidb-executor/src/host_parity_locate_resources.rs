@@ -64,13 +64,12 @@ fn drain(fixture: &Fixture, spec: &Value, retained: usize, deny: bool, selected:
         .flat_map(|page| {
             let types = &types;
             (0..page.num_rows()).map(move |index| {
-                json!(
-                    page.get_row(index)
-                        .get_datum_row(types)
-                        .iter()
-                        .map(cell)
-                        .collect::<Vec<_>>()
-                )
+                json!(page
+                    .get_row(index)
+                    .get_datum_row(types)
+                    .iter()
+                    .map(cell)
+                    .collect::<Vec<_>>())
             })
         })
         .collect();

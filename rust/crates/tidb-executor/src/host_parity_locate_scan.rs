@@ -1,6 +1,6 @@
 //! Observe the same native datum kinds as the pinned Go bare-table scans.
-use super::{Fixture, context, driver};
-use serde_json::{Value, json};
+use super::{context, driver, Fixture};
+use serde_json::{json, Value};
 use tidb_datatype::Datum;
 use tidb_tablecodec::table_key::hex;
 

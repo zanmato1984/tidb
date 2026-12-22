@@ -1,6 +1,6 @@
 //! Preserve the caller-visible result, route evidence and account of one native statement.
-use super::{EVENTS, Fixture, StmtContext, collect_query_with_fetch_size};
-use serde_json::{Value, json};
+use super::{collect_query_with_fetch_size, Fixture, StmtContext, EVENTS};
+use serde_json::{json, Value};
 
 pub(super) fn observe(
     fixture: &Fixture,

@@ -2,11 +2,11 @@
 //! children. Emit once per instance, after the first successful open.
 use super::*;
 use serde_json::json;
-use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::borrow::Cow;
 #[cfg(feature = "tiforth")]
 use std::cell::RefCell;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::sync::OnceLock;
 
 /// Which check sent an operator native: a stable dotted name from the list in
@@ -89,7 +89,11 @@ pub(super) fn note_refusal(operator: &str, refusal: &tidb_expr::tiforth_binding:
     };
     let cause = match (refusal.catalog_error(), refusal.rule()) {
         (Some(call), _) => format!("{operator}.catalog:{}", call.signature()),
-        (None, Some(rule)) => format!("{operator}.{}:{}", snake(refusal.reason()), snake(&format!("{rule:?}"))),
+        (None, Some(rule)) => format!(
+            "{operator}.{}:{}",
+            snake(refusal.reason()),
+            snake(&format!("{rule:?}"))
+        ),
         (None, None) => format!("{operator}.{}", snake(refusal.reason())),
     };
     note_as(reason, cause);
@@ -138,7 +142,6 @@ fn declined() -> Option<(Option<&'static str>, Cause)> {
 pub(super) fn take_declined() -> Option<(Option<&'static str>, Cause)> {
     declined()
 }
-
 
 #[cfg(feature = "tiforth")]
 /// Notes `cause` where a binding step declines (`None`, or an error it
@@ -285,7 +288,12 @@ impl Decisions {
     }
 
     /// `plan` runs natively for `reason`, at the check named `cause`.
-    pub(super) fn native(&mut self, plan: &PhysicalPlan, reason: &'static str, cause: impl Into<Cause>) {
+    pub(super) fn native(
+        &mut self,
+        plan: &PhysicalPlan,
+        reason: &'static str,
+        cause: impl Into<Cause>,
+    ) {
         if recording() {
             self.plans.insert(
                 plan.id(),
@@ -522,12 +530,22 @@ impl Decision {
     fn rows(&self, plan: &PhysicalPlan, enabled: bool) -> Vec<Row> {
         let id = plan.id().to_string();
         let mut rows = Vec::new();
-        let mut emit = |node: String, operator: &str, engine: &'static str, reason: Option<(&'static str, Cause)>, folded: bool| {
+        let mut emit = |node: String,
+                        operator: &str,
+                        engine: &'static str,
+                        reason: Option<(&'static str, Cause)>,
+                        folded: bool| {
             rows.push(Row {
                 node,
                 operator: operator.to_owned(),
                 engine,
-                reason: reason.map(|(reason, cause)| if enabled { (reason, cause) } else { ("switch_off", Cow::Borrowed("")) }),
+                reason: reason.map(|(reason, cause)| {
+                    if enabled {
+                        (reason, cause)
+                    } else {
+                        ("switch_off", Cow::Borrowed(""))
+                    }
+                }),
                 folded_into: folded.then(|| id.clone()),
             });
         };
@@ -538,10 +556,22 @@ impl Decision {
             }
         } else if let Some(reason) = self.reason {
             let cause = self.cause.clone().unwrap_or(Cow::Borrowed("unrecorded"));
-            emit(id.clone(), name(plan), "native", Some((reason, cause)), false);
+            emit(
+                id.clone(),
+                name(plan),
+                "native",
+                Some((reason, cause)),
+                false,
+            );
         } else if let Some(reason) = native_reason(plan) {
             // No check recorded this native node: a gap in the receipt.
-            emit(id.clone(), name(plan), "native", Some((reason, Cow::Borrowed("unrecorded"))), false);
+            emit(
+                id.clone(),
+                name(plan),
+                "native",
+                Some((reason, Cow::Borrowed("unrecorded"))),
+                false,
+            );
         } else {
             emit(id.clone(), name(plan), "host", None, false);
             // The host driver and its matching computation are distinct work.
@@ -574,7 +604,13 @@ impl Decision {
             };
             if let Some((reason, driver, left, right, other)) = join {
                 let cause = |part: &str| Cow::Owned(format!("{driver}.{part}"));
-                emit(format!("{id}/match"), name(plan), "native", Some((reason, cause("match"))), false);
+                emit(
+                    format!("{id}/match"),
+                    name(plan),
+                    "native",
+                    Some((reason, cause("match"))),
+                    false,
+                );
                 for (side, filters) in [("left", left), ("right", right), ("other", other)] {
                     if !filters.is_empty() {
                         emit(
@@ -662,7 +698,10 @@ mod tests {
         let other_side = Some(("R54", "policy.index_join_other_side"));
         assert_eq!(inner.policy_reason(false), other_side);
         assert_eq!(inner.worker().policy_reason(false), other_side);
-        assert_eq!(root.worker().policy_reason(false), Some(("R10", "policy.standalone_build")));
+        assert_eq!(
+            root.worker().policy_reason(false),
+            Some(("R10", "policy.standalone_build"))
+        );
         assert_eq!(root.policy_reason(true), None);
     }
 
@@ -671,13 +710,30 @@ mod tests {
     fn unknown_ids_are_noted_once_without_opening_an_executor() {
         use tidb_expr::tiforth_binding::{PlanRule, Refusal, Site};
         let ((), rows) = capture::rows(|| {
-            let refuse = |rule| note_refusal("projection", &Refusal::CallNotPlanned(Site::UNLOCATED, rule));
+            let refuse = |rule| {
+                note_refusal(
+                    "projection",
+                    &Refusal::CallNotPlanned(Site::UNLOCATED, rule),
+                )
+            };
             refuse(PlanRule::UnknownScalar(i32::MIN));
-            assert_eq!(declined(), Some((Some("R57"), Cow::Borrowed("unknown_scalar:-2147483648"))));
+            assert_eq!(
+                declined(),
+                Some((Some("R57"), Cow::Borrowed("unknown_scalar:-2147483648")))
+            );
             refuse(PlanRule::UnknownExprType(-1));
-            assert_eq!(declined(), Some((Some("R57"), Cow::Borrowed("unknown_expr_type:-1"))));
+            assert_eq!(
+                declined(),
+                Some((Some("R57"), Cow::Borrowed("unknown_expr_type:-1")))
+            );
             refuse(PlanRule::Unspecified);
-            assert_eq!(declined(), Some((Some("R26"), Cow::Borrowed("projection.call_not_planned:unspecified"))));
+            assert_eq!(
+                declined(),
+                Some((
+                    Some("R26"),
+                    Cow::Borrowed("projection.call_not_planned:unspecified")
+                ))
+            );
             assert_eq!(declined(), None);
         });
         assert!(rows.is_empty());

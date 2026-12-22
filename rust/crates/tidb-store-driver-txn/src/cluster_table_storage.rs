@@ -1088,7 +1088,14 @@ impl<S: StoreClient> SessionTransaction<S> {
         return_values: bool,
         wait: LockWaitTime,
     ) -> Result<LockKeysOutcome, StorageError> {
-        self.lock_keys_with_assertions(keys, BTreeSet::new(), BTreeMap::new(), return_values, wait, None)
+        self.lock_keys_with_assertions(
+            keys,
+            BTreeSet::new(),
+            BTreeMap::new(),
+            return_values,
+            wait,
+            None,
+        )
     }
 
     /// Acquires statement locks with the lazy INSERT assertions selected by

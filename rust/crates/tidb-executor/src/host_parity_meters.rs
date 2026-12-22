@@ -1,9 +1,9 @@
 //! RUv2 accounting at native and TiForth Selection/Projection handoffs.
-use super::{EVENTS, Fixture, collect_query};
-use serde_json::{Value, json};
+use super::{collect_query, Fixture, EVENTS};
+use serde_json::{json, Value};
 use std::{env, fs, sync::Arc};
 use tidb_driver_error::DriverError;
-use tidb_execdetails::ruv2_metrics::{RUV2Metrics, format_ruv_2_metrics};
+use tidb_execdetails::ruv2_metrics::{format_ruv_2_metrics, RUV2Metrics};
 
 #[cfg(feature = "tiforth")]
 use {
@@ -163,7 +163,10 @@ impl Stage {
                 "failed_after_prefix",
                 json!({"TableReaderExecutor":64,"SelectionExec":128,"ProjectionExec":1152}),
             ),
-            Self::Earlier | Self::AfterFirstSelection | Self::GatherAfterReject | Self::BeforeProjection => unreachable!(),
+            Self::Earlier
+            | Self::AfterFirstSelection
+            | Self::GatherAfterReject
+            | Self::BeforeProjection => unreachable!(),
         }
     }
 }
@@ -198,14 +201,20 @@ fn refused_stage(probe: &Attempt, condition: &str, after_prefix: bool) -> Stage 
         assert_eq!(probe.count_event("FilterProjection opened "), 1);
         let even = "PIPE_EVEN output_rows=32";
         let rejected = "PIPE_SINK_NEEDS_MORE output_rows=0";
-        let projection = matches!(site, BOOLEAN_VALUES | BOOLEAN_VALIDITY | PROJECTION_INPUT | PROJECTION_OUTPUT);
+        let projection = matches!(
+            site,
+            BOOLEAN_VALUES | BOOLEAN_VALIDITY | PROJECTION_INPUT | PROJECTION_OUTPUT
+        );
         if after_prefix {
             // The full first chunk primes the next input. Selection parks
             // that page and hands it to Projection on re-entry with None.
             let reached = projection
                 && selection == [even, "BLOCKED output_rows=0"]
-                && probe.count_event("pipe=selection input_rows=0 result=PIPE_EVEN output_rows=32") == 1
-                && probe.count_event("pipe=projection input_rows=32 result=PIPE_EVEN output_rows=32") == 1
+                && probe.count_event("pipe=selection input_rows=0 result=PIPE_EVEN output_rows=32")
+                    == 1
+                && probe
+                    .count_event("pipe=projection input_rows=32 result=PIPE_EVEN output_rows=32")
+                    == 1
                 && probe.count_event(" page=1 rows=32 reads=2 input_eof=false") == 1;
             return if reached {
                 Stage::AfterPrefix
@@ -224,8 +233,12 @@ fn refused_stage(probe: &Attempt, condition: &str, after_prefix: bool) -> Stage 
             (SOURCE_VALUES | SOURCE_VALIDITY, []) => Stage::Source,
             (BOOLEAN_VALUES, []) => Stage::FirstSelection,
             (BOOLEAN_VALIDITY, [first]) if *first == rejected => Stage::SelectionAfterReject,
-            (GATHER_VALUES, [first]) if condition == "v < w" && *first == rejected => Stage::GatherAfterReject,
-            (_, [first, next]) if projection && *first == rejected && *next == emitted => Stage::Projection,
+            (GATHER_VALUES, [first]) if condition == "v < w" && *first == rejected => {
+                Stage::GatherAfterReject
+            }
+            (_, [first, next]) if projection && *first == rejected && *next == emitted => {
+                Stage::Projection
+            }
             _ => panic!("unclassified denial at {site:?}: {:?}", probe.events),
         }
     }
@@ -300,7 +313,10 @@ fn check_denials(
             // before it, `low` the lowest one past it.
             let at = |quota: i64| {
                 let route = Attempt::run(fixture, &sql, quota);
-                let stage = route.error.is_some().then(|| format!("{:?}", refused_stage(&route, condition, after_prefix)));
+                let stage = route
+                    .error
+                    .is_some()
+                    .then(|| format!("{:?}", refused_stage(&route, condition, after_prefix)));
                 let native = Attempt::run_on(fixture, &sql, quota, true);
                 json!({"quota":quota, "route":{"stage":stage, "error":route.error.as_ref().map(|e| e["code"].clone()),
                        "rows":route.rows.len(), "ru":route.ru, "refused_site":route.refusal.map(|v| v.0),
@@ -352,18 +368,35 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
     let native = open_charges(fixture, sql, NORMAL_QUOTA, Arm::Native);
     let route = open_charges(fixture, sql, NORMAL_QUOTA, Arm::Route);
     for arm in [&serial, &native, &route] {
-        assert!(arm["open_error"].is_null() && arm["next_error"].is_null() && arm["rows"].as_u64() > Some(0), "{arm}");
+        assert!(
+            arm["open_error"].is_null()
+                && arm["next_error"].is_null()
+                && arm["rows"].as_u64() > Some(0),
+            "{arm}"
+        );
     }
     // The native serial path's ProjectionExec tracker: its Open charge.
     let pre_charge = serial["projection"].as_array().unwrap();
     assert_eq!(pre_charge.len(), 1, "{serial}");
     let pre_charge = pre_charge[0].as_i64().unwrap();
-    assert!(pre_charge > 0, "the native serial path charged nothing at Open: {serial}");
+    assert!(
+        pre_charge > 0,
+        "the native serial path charged nothing at Open: {serial}"
+    );
     // The route's trackers under the Projection's plan id: its charge (the
     // floor) and the fused Selection's native chunk. The statement holds at
     // Open what the native serial path holds.
-    assert!(route["projection"].as_array().unwrap().contains(&json!(pre_charge)), "{serial} {route}");
-    assert_eq!(route["statement"], serial["statement"], "Open charges: {serial} {route}");
+    assert!(
+        route["projection"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(pre_charge)),
+        "{serial} {route}"
+    );
+    assert_eq!(
+        route["statement"], serial["statement"],
+        "Open charges: {serial} {route}"
+    );
     // The native parallel path of one worker: nothing at Open.
     assert_eq!(native["projection"], json!([0]), "{native}");
     let adapter: Vec<_> = route["grants"]
@@ -373,7 +406,10 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
         .filter(|grant| [json!(SOURCE_VALUES), json!(SOURCE_VALIDITY)].contains(&grant[0]))
         .collect();
     assert!(!adapter.is_empty(), "no source adapter grant: {route}");
-    assert!(adapter.iter().all(|grant| grant[2] == 0), "a source adapter grant charged: {route}");
+    assert!(
+        adapter.iter().all(|grant| grant[2] == 0),
+        "a source adapter grant charged: {route}"
+    );
     let adapter_bytes: i64 = adapter.iter().map(|grant| grant[1].as_i64().unwrap()).sum();
     // The Selection's pipes up to the Projection's first: the grants
     // recorded before the end of each (`stages`).
@@ -382,31 +418,60 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
         .as_array()
         .unwrap()
         .iter()
-        .map(|stage| (stage[0].as_u64().unwrap() as usize, stage[1].as_str().unwrap()))
+        .map(|stage| {
+            (
+                stage[0].as_u64().unwrap() as usize,
+                stage[1].as_str().unwrap(),
+            )
+        })
         .take_while(|(_, stage)| !stage.starts_with("pipe=projection "))
         .filter_map(|(grants, stage)| Some((grants, stage.strip_prefix("pipe=selection ")?)))
         .collect();
     let rejected = "input_rows=32 result=PIPE_SINK_NEEDS_MORE output_rows=0";
-    assert!(selection.len() >= 2 && selection[0].1 == rejected, "{route}");
+    assert!(
+        selection.len() >= 2 && selection[0].1 == rejected,
+        "{route}"
+    );
     let (first, last) = (selection[0].0, selection[selection.len() - 1].0);
     // Before the Projection, separate the predicate from any gather.
     // This four-BIGINT fixture keeps all rows or eleven isolated rows.
     let (inside, gather) = grants[..last].split_at(
-        grants[..last].iter().position(|g| g[0] == json!(SURVIVOR_INDICES)).unwrap_or(last),
+        grants[..last]
+            .iter()
+            .position(|g| g[0] == json!(SURVIVOR_INDICES))
+            .unwrap_or(last),
     );
     let selection_sites = [json!(BOOLEAN_VALUES), json!(BOOLEAN_VALIDITY)];
     let source_sites = [json!(SOURCE_VALUES), json!(SOURCE_VALIDITY)];
     assert!(
-        inside.iter().all(|grant| selection_sites.contains(&grant[0]) || source_sites.contains(&grant[0])),
+        inside
+            .iter()
+            .all(|grant| selection_sites.contains(&grant[0]) || source_sites.contains(&grant[0])),
         "{route}",
     );
-    assert!(inside.iter().all(|grant| grant[2] == 0), "a grant under the Open charge charged: {route}");
-    let selected: Vec<_> = inside.iter().filter(|grant| selection_sites.contains(&grant[0])).collect();
-    let selection_bytes: i64 = selected.iter().map(|grant| grant[1].as_i64().unwrap()).sum();
+    assert!(
+        inside.iter().all(|grant| grant[2] == 0),
+        "a grant under the Open charge charged: {route}"
+    );
+    let selected: Vec<_> = inside
+        .iter()
+        .filter(|grant| selection_sites.contains(&grant[0]))
+        .collect();
+    let selection_bytes: i64 = selected
+        .iter()
+        .map(|grant| grant[1].as_i64().unwrap())
+        .sum();
     // The grant of the handoff no quota reaches: the first chunk's values,
     // or the validity buffer of a chunk after the reject.
-    let (site, at) = if after_reject { (BOOLEAN_VALIDITY, &inside[first..]) } else { (BOOLEAN_VALUES, &inside[..first]) };
-    assert!(at.iter().any(|grant| grant[0] == json!(site)), "no {site:?} grant: {route}");
+    let (site, at) = if after_reject {
+        (BOOLEAN_VALIDITY, &inside[first..])
+    } else {
+        (BOOLEAN_VALUES, &inside[..first])
+    };
+    assert!(
+        at.iter().any(|grant| grant[0] == json!(site)),
+        "no {site:?} grant: {route}"
+    );
     // Below the route's Open charge: the statement fails at Open, as the
     // native serial path's; the native one-worker path, recorded.
     let quota = route["statement"].as_i64().unwrap() - 1;
@@ -417,12 +482,17 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
     // consumes without checking, at the first Next before any read.
     for arm in [&below, &serial_below] {
         let at_open = arm["open_error"] == 8175
-            || (arm["stopped_at_open"] == true && arm["next_error"] == 8175 && arm["grants"] == json!([]));
+            || (arm["stopped_at_open"] == true
+                && arm["next_error"] == 8175
+                && arm["grants"] == json!([]));
         assert!(at_open, "quota {quota}: not stopped at Open: {arm}");
         assert_eq!(arm["rows"], 0, "quota {quota}: {arm}");
         assert_eq!(arm["after_close"], 0, "quota {quota}: {arm}");
     }
-    assert_eq!((&below["open_error"], &below["next_error"]), (&serial_below["open_error"], &serial_below["next_error"]));
+    assert_eq!(
+        (&below["open_error"], &below["next_error"]),
+        (&serial_below["open_error"], &serial_below["next_error"])
+    );
     println!("open pre-charge {pre_charge} (native serial path); route Open statement {}, native one-worker Open \
               statement {} and after its first Next {} (ProjectionExec {}); source adapter grants {} of {adapter_bytes} B and Selection \
               grants {} of {selection_bytes} B charged 0; quota {quota}: route and native serial fail at Open; native \
@@ -435,10 +505,16 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
                             "native_serial":serial, "native":native, "route":route,
                             "below":{"quota":quota, "route":below, "native_serial":serial_below, "native":native_below}});
     if after_reject {
-        assert_eq!(selection[1].1, "input_rows=32 result=SOURCE_PIPE_HAS_MORE output_rows=11");
+        assert_eq!(
+            selection[1].1,
+            "input_rows=32 result=SOURCE_PIPE_HAS_MORE output_rows=11"
+        );
         assert_eq!(gather.len(), 5, "{route}");
         assert_eq!(gather[0][0], json!(SURVIVOR_INDICES));
-        assert!(gather[1..].iter().all(|g| g[0] == json!(GATHER_VALUES)), "{route}");
+        assert!(
+            gather[1..].iter().all(|g| g[0] == json!(GATHER_VALUES)),
+            "{route}"
+        );
         // The rejected page is gone. The second input and predicate are
         // still live while the index and four consecutive columns grow.
         let mut live: i64 = inside[first..].iter().map(|g| g[1].as_i64().unwrap()).sum();
@@ -455,7 +531,10 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
         report["gather_grants"] = json!(gather.len());
         report["gather_bytes"] = json!(gather.iter().map(|g| g[1].as_i64().unwrap()).sum::<i64>());
         report["gather_charged"] = json!(charged);
-        let denied = sweep.as_array().unwrap().iter()
+        let denied = sweep
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|step| step["outcome"]["route"]["site"] == json!(GATHER_VALUES))
             .expect("a quota that refuses the gather");
         let attempt = &denied["outcome"]["route"];
@@ -474,7 +553,10 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
         assert_eq!(refused["session_after_finish"], 0, "{refused}");
         report["gather_refused"] = refused;
     } else {
-        assert!(gather.is_empty(), "a contiguous run must stay a slice: {route}");
+        assert!(
+            gather.is_empty(),
+            "a contiguous run must stay a slice: {route}"
+        );
     }
     report
 }
@@ -510,16 +592,29 @@ fn open_charges(fixture: &Fixture, sql: &str, quota: i64, arm: Arm) -> Value {
         panic!("not a SELECT: {sql}")
     };
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let opened = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx);
+    let opened = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    );
     let projection_id = |events: &[String]| {
-        events.iter().find_map(|event| event.strip_prefix("plan ")?.strip_suffix(" Projection")?.parse::<i64>().ok())
+        events.iter().find_map(|event| {
+            event
+                .strip_prefix("plan ")?
+                .strip_suffix(" Projection")?
+                .parse::<i64>()
+                .ok()
+        })
     };
     let arm_name = match arm {
         Arm::Route => "route",
         Arm::Native => "native",
         Arm::NativeSerial => "native_serial",
     };
-    let mut result = json!({"quota":quota, "arm":arm_name, "open_error":null, "next_error":null, "rows":0});
+    let mut result =
+        json!({"quota":quota, "arm":arm_name, "open_error":null, "next_error":null, "rows":0});
     match opened {
         Err(error) => result["open_error"] = json!(code(error)),
         Ok(mut rs) => {
@@ -550,16 +645,28 @@ fn open_charges(fixture: &Fixture, sql: &str, quota: i64, arm: Arm) -> Value {
             // The stages' pipes, each with the grants recorded before its end.
             let stages: Vec<_> = marks
                 .iter()
-                .filter_map(|(grants, trace)| Some(json!([grants, format!("pipe={}", trace.split_once(" pipe=")?.1)])))
+                .filter_map(|(grants, trace)| {
+                    Some(json!([
+                        grants,
+                        format!("pipe={}", trace.split_once(" pipe=")?.1)
+                    ]))
+                })
                 .collect();
             result["stages"] = json!(stages);
             let trackers: Vec<Value> = memory
                 .stmt_tracker()
                 .get_children_for_test()
                 .iter()
-                .map(|tracker| json!([tracker.label(), tracker.bytes_consumed(), tracker.max_consumed()]))
+                .map(|tracker| {
+                    json!([
+                        tracker.label(),
+                        tracker.bytes_consumed(),
+                        tracker.max_consumed()
+                    ])
+                })
                 .collect();
-            result["after_next"] = json!({"statement":memory.bytes_consumed(), "trackers":trackers});
+            result["after_next"] =
+                json!({"statement":memory.bytes_consumed(), "trackers":trackers});
             let projection: Vec<i64> = memory
                 .stmt_tracker()
                 .get_children_for_test()
@@ -576,7 +683,8 @@ fn open_charges(fixture: &Fixture, sql: &str, quota: i64, arm: Arm) -> Value {
         }
     }
     result["events"] = json!(EVENTS.with_borrow_mut(|events| events.take().unwrap()));
-    result["refusal"] = json!(tidb_tiforth_statement::host_parity_take_refusal(&memory).map(|(site, bytes)| (site_key(site), bytes)));
+    result["refusal"] = json!(tidb_tiforth_statement::host_parity_take_refusal(&memory)
+        .map(|(site, bytes)| (site_key(site), bytes)));
     result["stmt_after_close"] = json!(memory.stmt_tracker().bytes_consumed());
     memory.finish_statement();
     result["session_after_finish"] = json!(memory.session_tracker().bytes_consumed());
@@ -602,16 +710,20 @@ fn meter_fixture() -> Fixture {
         let w = if i % 3 == 2 { "NULL" } else { "7" };
         format!("(1,2,{v},{w})")
     });
-    fixture.setup(&json!({"id":"meters","setup":[format!("CREATE TABLE meter {columns}"),
-        insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned())), insert("meter", nullable_rows)]}));
+    fixture.setup(
+        &json!({"id":"meters","setup":[format!("CREATE TABLE meter {columns}"),
+        insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned())), insert("meter", nullable_rows)]}),
+    );
     let first = (0..32).map(|_| "(1,2,5,8)".to_owned());
     let second = (0..32).map(|i| {
         let v = if i % 3 == 0 { "NULL" } else { "5" };
         let w = if i % 3 == 1 { "NULL" } else { "8" };
         format!("(1,2,{v},{w})")
     });
-    fixture.setup(&json!({"id":"meters/prefix","setup":[format!("CREATE TABLE meter_prefix {columns}"),
-        insert("meter_prefix", first.chain(second))]}));
+    fixture.setup(
+        &json!({"id":"meters/prefix","setup":[format!("CREATE TABLE meter_prefix {columns}"),
+        insert("meter_prefix", first.chain(second))]}),
+    );
     fixture
 }
 
@@ -630,8 +742,14 @@ fn meter_fixture() -> Fixture {
 fn fused_prime_stops_after_the_selection() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let fixture = meter_fixture();
-    let prefix = super::bounded::go_case("meter/prefix_64")["sql"].as_str().unwrap().to_owned();
-    let filter = super::bounded::go_case("meter/filter_64")["sql"].as_str().unwrap().to_owned();
+    let prefix = super::bounded::go_case("meter/prefix_64")["sql"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let filter = super::bounded::go_case("meter/filter_64")["sql"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // The first Next: 32 rows, two reads (the second is the extra read),
     // and the Projection once; the second Next runs it again.
@@ -641,9 +759,21 @@ fn fused_prime_stops_after_the_selection() {
         panic!("not a SELECT")
     };
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
     let mut chunk = rs.new_chunk();
-    let projections = |marks: &[(usize, String)]| marks.iter().filter(|(_, m)| m.contains(" pipe=projection ")).count();
+    let projections = |marks: &[(usize, String)]| {
+        marks
+            .iter()
+            .filter(|(_, m)| m.contains(" pipe=projection "))
+            .count()
+    };
     macro_rules! next {
         () => {{
             tidb_tiforth_statement::host_parity_record_grants(&memory);
@@ -655,15 +785,25 @@ fn fused_prime_stops_after_the_selection() {
     }
     let first = next!();
     assert_eq!(chunk.num_rows(), 32);
-    assert_eq!(projections(&first), 1, "the extra read ran the Projection: {first:?}");
+    assert_eq!(
+        projections(&first),
+        1,
+        "the extra read ran the Projection: {first:?}"
+    );
     let events = EVENTS.with_borrow(|events| events.clone().unwrap());
     assert!(
-        events.iter().any(|e| e.starts_with("TiForth SQL FilterProjection output ") && e.contains(" page=1 rows=32 reads=2 ")),
+        events
+            .iter()
+            .any(|e| e.starts_with("TiForth SQL FilterProjection output ")
+                && e.contains(" page=1 rows=32 reads=2 ")),
         "{events:#?}"
     );
     let second = next!();
     assert!(chunk.num_rows() > 0);
-    assert!(projections(&second) >= 1, "the held page reached the Projection: {second:?}");
+    assert!(
+        projections(&second) >= 1,
+        "the held page reached the Projection: {second:?}"
+    );
     let _ = rs.finish();
     drop(rs);
     EVENTS.with_borrow_mut(|events| events.take());
@@ -673,28 +813,52 @@ fn fused_prime_stops_after_the_selection() {
     // KILL while the Selection holds the extra read's output, then close.
     let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "prepared":true, "blacklist":["lt","gt"]}));
     let memory = ctx.statement_memory();
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
     let mut chunk = rs.new_chunk();
     rs.next(&mut chunk).unwrap();
     assert_eq!(chunk.num_rows(), 32);
-    memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+    memory
+        .sql_killer()
+        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     assert_eq!(rs.next(&mut chunk).unwrap_err().to_mysql_error().code, 1317);
     let _ = rs.finish();
     drop(rs);
     memory.sql_killer().reset();
     memory.finish_statement();
-    assert_eq!(memory.bytes_consumed(), 0, "a KILL while parked left memory charged");
+    assert_eq!(
+        memory.bytes_consumed(),
+        0,
+        "a KILL while parked left memory charged"
+    );
 
     // Close while parked, without another Next.
     let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "prepared":true, "blacklist":["lt","gt"]}));
     let memory = ctx.statement_memory();
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
     let mut chunk = rs.new_chunk();
     rs.next(&mut chunk).unwrap();
     let _ = rs.finish();
     drop(rs);
     memory.finish_statement();
-    assert_eq!(memory.bytes_consumed(), 0, "a close while parked left memory charged");
+    assert_eq!(
+        memory.bytes_consumed(),
+        0,
+        "a close while parked left memory charged"
+    );
 
     // Every quota from 4 KiB to 32 KiB in 32 B steps: the route completes
     // wherever the native default path does.
@@ -716,7 +880,10 @@ fn fused_prime_stops_after_the_selection() {
             }
         }
         thresholds[name] = json!({"route":route_first, "native":native_first});
-        assert!(failed.is_empty(), "{name}: the route failed where native completed: {failed:?}");
+        assert!(
+            failed.is_empty(),
+            "{name}: the route failed where native completed: {failed:?}"
+        );
         assert!(route_first <= native_first, "{name}: {thresholds}");
     }
     println!("fused prime thresholds: {thresholds}");
@@ -849,9 +1016,18 @@ fn selection_handoffs() {
         println!("quota search: {search}");
         // Route and native outcomes over the quotas around the handoffs,
         // as ranges of equal outcome: the record behind the windows.
-        for (reference, condition, operands) in [("meter/filter_64", "a < b", ("v", "w")), ("meter/nullable_64", "v < w", ("a", "b"))] {
-            let sql = super::bounded::go_case(reference)["sql"].as_str().unwrap().to_owned();
-            assert!(sql.ends_with(&format!("WHERE {condition}")) && sql.contains(&format!("{} < {}", operands.0, operands.1)));
+        for (reference, condition, operands) in [
+            ("meter/filter_64", "a < b", ("v", "w")),
+            ("meter/nullable_64", "v < w", ("a", "b")),
+        ] {
+            let sql = super::bounded::go_case(reference)["sql"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                sql.ends_with(&format!("WHERE {condition}"))
+                    && sql.contains(&format!("{} < {}", operands.0, operands.1))
+            );
             search[format!("staircase {reference}")] = staircase(&fixture, &sql);
         }
         #[cfg(feature = "tiforth")]
@@ -860,8 +1036,13 @@ fn selection_handoffs() {
             // the Selection's first chunk (filter_64), and its chunk after a
             // reject (nullable_64).
             let mut pre_charge = json!({});
-            for (reference, after_reject) in [("meter/filter_64", false), ("meter/nullable_64", true)] {
-                let sql = super::bounded::go_case(reference)["sql"].as_str().unwrap().to_owned();
+            for (reference, after_reject) in
+                [("meter/filter_64", false), ("meter/nullable_64", true)]
+            {
+                let sql = super::bounded::go_case(reference)["sql"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
                 let sweep = &search[format!("staircase {reference}")];
                 pre_charge[reference] = open_pre_charge(&fixture, &sql, after_reject, sweep);
             }
@@ -882,7 +1063,11 @@ fn selection_handoffs() {
         // window. The gather uses the independent sweep in open_pre_charge.
         assert_eq!(
             missing,
-            ["source_adapter", "failed_selection", "failed_selection_after_reject"],
+            [
+                "source_adapter",
+                "failed_selection",
+                "failed_selection_after_reject"
+            ],
             "handoffs no quota reaches: {}",
             result["quota_search"]
         );
@@ -992,20 +1177,33 @@ fn pull_route_units() {
                 .with_ruv2_metrics(Some(metrics.clone()));
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-            let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+            let outcome = collect_query(
+                sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
             crate::driver::run_steps_off_writer(false);
             ctx.statement_memory().finish_statement();
             assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
             assert!(
-                events.iter().any(|event| event.starts_with("TiForth experimental SQL ")),
+                events
+                    .iter()
+                    .any(|event| event.starts_with("TiForth experimental SQL ")),
                 "{name} runs on the pull route: {events:?}"
             );
             let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
             sites.push(json!({"rows":rows, "chunks":chunks, "ru":detail,
                               "executor_l2":executor_units(&metrics, "l2"), "events":events}));
         }
-        assert_eq!(sites[0], sites[1], "{name}: inline and off the writer differ");
+        assert_eq!(
+            sites[0], sites[1],
+            "{name}: inline and off the writer differ"
+        );
         assert_eq!(sites[0]["executor_l2"], units, "{name}");
         let events: Vec<String> = serde_json::from_value(sites[0]["events"].clone()).unwrap();
         assert_eq!(page_reads(&events), reads, "{name}");
@@ -1040,22 +1238,37 @@ fn push_route_step_events() {
             let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-            let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+            let outcome = collect_query(
+                sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
             crate::driver::run_steps_off_writer(false);
             ctx.statement_memory().finish_statement();
             assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
             assert!(
-                events.iter().any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlPush")),
+                events
+                    .iter()
+                    .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlPush")),
                 "{name} runs on the push route: {events:?}"
             );
             assert!(
-                !events.iter().any(|event| event.starts_with("TiForth SQL Projection ")),
+                !events
+                    .iter()
+                    .any(|event| event.starts_with("TiForth SQL Projection ")),
                 "{name}: a step's event was recorded: {events:?}"
             );
             sites.push(json!({"rows":rows, "chunks":chunks, "events":events}));
         }
-        assert_eq!(sites[0], sites[1], "{name}: inline and off the writer differ");
+        assert_eq!(
+            sites[0], sites[1],
+            "{name}: inline and off the writer differ"
+        );
     }
 }
 
@@ -1066,7 +1279,13 @@ fn push_route_step_events() {
 /// but its reader's units and the RUv2 detail, and its case lists each
 /// site's reader units (`site_reads`) for the caller to bound.
 #[cfg(feature = "tiforth")]
-fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read_ahead: &[&str], spec: Value) -> Value {
+fn route_units(
+    fixture: &Fixture,
+    route: &str,
+    statements: &[(&str, &str)],
+    read_ahead: &[&str],
+    spec: Value,
+) -> Value {
     let mut cases = json!({});
     for (name, sql) in statements {
         let mut sites = vec![];
@@ -1074,7 +1293,10 @@ fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read
             crate::driver::run_steps_off_writer(off_writer);
             let metrics = Arc::new(RUV2Metrics::new());
             let mut ctx_spec = json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]});
-            ctx_spec.as_object_mut().unwrap().extend(spec.as_object().unwrap().clone());
+            ctx_spec
+                .as_object_mut()
+                .unwrap()
+                .extend(spec.as_object().unwrap().clone());
             let ctx = fixture.ctx(&ctx_spec);
             // The hash join route takes one join worker,
             use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
@@ -1088,14 +1310,24 @@ fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             crate::driver::record_next_rows(true);
-            let outcome = collect_query(sql, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+            let outcome = collect_query(
+                sql,
+                fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
             let route_chunks = route_chunks(crate::driver::record_next_rows(false), route);
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
             crate::driver::run_steps_off_writer(false);
             ctx.statement_memory().finish_statement();
             assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
             assert!(
-                events.iter().any(|event| event.starts_with("open_plan ") && event.ends_with(route)),
+                events
+                    .iter()
+                    .any(|event| event.starts_with("open_plan ") && event.ends_with(route)),
                 "{name} opens {route}: {events:?}"
             );
             let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
@@ -1107,7 +1339,11 @@ fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read
                 .iter_mut()
                 .map(|site| {
                     site.as_object_mut().unwrap().remove("ru");
-                    site["executor_l2"].as_object_mut().unwrap().remove("TableReaderExecutor").unwrap()
+                    site["executor_l2"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("TableReaderExecutor")
+                        .unwrap()
                 })
                 .collect();
             sites[0]["site_reads"] = json!(reads);
@@ -1116,7 +1352,10 @@ fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read
             let windows: Vec<Value> = sites
                 .iter_mut()
                 .filter_map(|site| {
-                    site["executor_l2"].as_object_mut().unwrap().remove("WindowExec")
+                    site["executor_l2"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("WindowExec")
                 })
                 .collect();
             if !windows.is_empty() {
@@ -1124,7 +1363,10 @@ fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read
                 sites[1]["site_window"] = json!(windows);
             }
         }
-        assert_eq!(sites[0], sites[1], "{name}: inline and off the writer differ");
+        assert_eq!(
+            sites[0], sites[1],
+            "{name}: inline and off the writer differ"
+        );
         cases[*name] = sites.swap_remove(0);
     }
     cases
@@ -1133,7 +1375,11 @@ fn route_units(fixture: &Fixture, route: &str, statements: &[(&str, &str)], read
 // The rows of each non-empty `Next` result of the route's executor.
 #[cfg(feature = "tiforth")]
 fn route_chunks(next_rows: Vec<(String, usize)>, route: &str) -> Vec<usize> {
-    next_rows.into_iter().filter(|(kind, _)| kind.ends_with(route)).map(|(_, rows)| rows).collect()
+    next_rows
+        .into_iter()
+        .filter(|(kind, _)| kind.ends_with(route))
+        .map(|(_, rows)| rows)
+        .collect()
 }
 
 #[cfg(feature = "tiforth")]
@@ -1156,12 +1402,24 @@ fn route_fixture(id: &str) -> Fixture {
 #[ignore = "run with the push route switch set"]
 fn push_route_units() {
     let fixture = route_fixture("meters/push-units");
-    let cases = route_units(&fixture, "::SqlPush", &[
-        ("selection", "SELECT v, a < b FROM t WHERE a > 5"),
-        ("limit", "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10"),
-        ("mapped", "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s"),
-        ("mapped_limit", "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s LIMIT 10"),
-    ], &[], json!({}));
+    let cases = route_units(
+        &fixture,
+        "::SqlPush",
+        &[
+            ("selection", "SELECT v, a < b FROM t WHERE a > 5"),
+            ("limit", "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10"),
+            (
+                "mapped",
+                "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s",
+            ),
+            (
+                "mapped_limit",
+                "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s LIMIT 10",
+            ),
+        ],
+        &[],
+        json!({}),
+    );
     if let Ok(path) = env::var("TIFORTH_UNIT_PUSH_UNITS") {
         fs::write(path, serde_json::to_vec_pretty(&cases).unwrap()).unwrap();
     }
@@ -1206,18 +1464,30 @@ fn window_route_units() {
     let relaxed: Vec<(String, String)> = RELAXED_ROW_NUMBERS
         .iter()
         .flat_map(|(shape, sql)| {
-            [("", ""), ("_under_limit", " LIMIT 40"), ("_page_limit", " LIMIT 32")]
-                .map(|(suffix, limit)| (format!("{shape}{suffix}"), format!("{sql}{limit}")))
+            [
+                ("", ""),
+                ("_under_limit", " LIMIT 40"),
+                ("_page_limit", " LIMIT 32"),
+            ]
+            .map(|(suffix, limit)| (format!("{shape}{suffix}"), format!("{sql}{limit}")))
         })
         .collect();
-    let relaxed_statements: Vec<(&str, &str)> =
-        relaxed.iter().map(|(name, sql)| (name.as_str(), sql.as_str())).collect();
+    let relaxed_statements: Vec<(&str, &str)> = relaxed
+        .iter()
+        .map(|(name, sql)| (name.as_str(), sql.as_str()))
+        .collect();
     let limited: Vec<&str> = relaxed_statements
         .iter()
         .map(|(name, _)| *name)
         .filter(|name| name.ends_with("_limit"))
         .collect();
-    let relaxed_cases = route_units(&fixture, "::SqlPush", &relaxed_statements, &limited, json!({}));
+    let relaxed_cases = route_units(
+        &fixture,
+        "::SqlPush",
+        &relaxed_statements,
+        &limited,
+        json!({}),
+    );
     let mut wide_fixture = Fixture::new();
     let rows = (0..10000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
     wide_fixture.setup(&json!({"id":"meters/window-wide-limit","setup":[
@@ -1230,7 +1500,10 @@ fn window_route_units() {
     // window either (2048 rows: two reader chunks), on both sites.
     assert_eq!(wide["wide_limit"]["route_chunks"], json!([40]));
     for reads in wide["wide_limit"]["site_reads"].as_array().unwrap() {
-        assert!(reads.as_u64().unwrap() <= 2048, "wide_limit read {reads} rows");
+        assert!(
+            reads.as_u64().unwrap() <= 2048,
+            "wide_limit read {reads} rows"
+        );
     }
     if let Ok(path) = env::var("TIFORTH_UNIT_WINDOW_UNITS") {
         fs::write(path, serde_json::to_vec_pretty(&cases).unwrap()).unwrap();
@@ -1247,12 +1520,18 @@ fn window_route_units() {
     assert_eq!(cases["json_arrayagg"]["route_chunks"], full);
     assert_eq!(cases["under_limit"]["route_chunks"], json!([32, 8]));
     for reads in cases["under_limit"]["site_reads"].as_array().unwrap() {
-        assert!(reads.as_u64().unwrap() <= NATIVE_UNDER_LIMIT_READS, "under_limit read {reads} rows");
+        assert!(
+            reads.as_u64().unwrap() <= NATIVE_UNDER_LIMIT_READS,
+            "under_limit read {reads} rows"
+        );
     }
     // The native window reads 64 rows for it (TiForth off).
     assert_eq!(cases["page_limit"]["route_chunks"], json!([32]));
     for reads in cases["page_limit"]["site_reads"].as_array().unwrap() {
-        assert!(reads.as_u64().unwrap() <= 64, "page_limit read {reads} rows");
+        assert!(
+            reads.as_u64().unwrap() <= 64,
+            "page_limit read {reads} rows"
+        );
     }
     // Under a LIMIT the window's input is the rows it read by its last
     // Next, on each site: at least the pages of the rows it returned, at
@@ -1261,7 +1540,10 @@ fn window_route_units() {
         let case = &cases[name];
         let sites = case["site_reads"].as_array().unwrap();
         for (reads, window) in sites.iter().zip(case["site_window"].as_array().unwrap()) {
-            let (reads, input) = (reads.as_u64().unwrap(), window.as_u64().unwrap() - delivered);
+            let (reads, input) = (
+                reads.as_u64().unwrap(),
+                window.as_u64().unwrap() - delivered,
+            );
             assert_window_input(name, input, delivered, reads);
         }
     }
@@ -1270,9 +1552,16 @@ fn window_route_units() {
     for (shape, _) in RELAXED_ROW_NUMBERS {
         assert_eq!(relaxed_cases[shape]["route_chunks"], full, "{shape}");
         let under = format!("{shape}_under_limit");
-        assert_eq!(relaxed_cases[&under]["route_chunks"], json!([32, 8]), "{under}");
+        assert_eq!(
+            relaxed_cases[&under]["route_chunks"],
+            json!([32, 8]),
+            "{under}"
+        );
         for reads in relaxed_cases[&under]["site_reads"].as_array().unwrap() {
-            assert!(reads.as_u64().unwrap() <= NATIVE_UNDER_LIMIT_READS, "{under} read {reads} rows");
+            assert!(
+                reads.as_u64().unwrap() <= NATIVE_UNDER_LIMIT_READS,
+                "{under} read {reads} rows"
+            );
         }
         let page = format!("{shape}_page_limit");
         assert_eq!(relaxed_cases[&page]["route_chunks"], json!([32]), "{page}");
@@ -1283,7 +1572,10 @@ fn window_route_units() {
             let case = &relaxed_cases[&name];
             let sites = case["site_reads"].as_array().unwrap();
             for (reads, window) in sites.iter().zip(case["site_window"].as_array().unwrap()) {
-                let (reads, input) = (reads.as_u64().unwrap(), window.as_u64().unwrap() - delivered);
+                let (reads, input) = (
+                    reads.as_u64().unwrap(),
+                    window.as_u64().unwrap() - delivered,
+                );
                 assert_window_input(&name, input, delivered, reads);
             }
         }
@@ -1311,12 +1603,24 @@ const RELAXED_ROW_NUMBERS: [(&str, &str); 4] = [
 fn mixed_table() -> [String; 2] {
     let words = ["a", "A", "b", "B", "c "];
     let rows = (0..1000).map(|i| {
-        let x = if i % 9 == 4 { "NULL".to_owned() } else { format!("{}", f64::from(i) * 0.5) };
-        format!("('{}',{}.{:02},{i},{x})", words[i as usize % 5], (i / 5) % 7, (i * 25) % 100)
+        let x = if i % 9 == 4 {
+            "NULL".to_owned()
+        } else {
+            format!("{}", f64::from(i) * 0.5)
+        };
+        format!(
+            "('{}',{}.{:02},{i},{x})",
+            words[i as usize % 5],
+            (i / 5) % 7,
+            (i * 25) % 100
+        )
     });
     [
-        concat!("CREATE TABLE m (s VARCHAR(8) COLLATE utf8mb4_bin NOT NULL, d DECIMAL(10,2) NOT NULL, ",
-                "id BIGINT NOT NULL, x DOUBLE NULL, PRIMARY KEY (s, d, id) CLUSTERED)").to_owned(),
+        concat!(
+            "CREATE TABLE m (s VARCHAR(8) COLLATE utf8mb4_bin NOT NULL, d DECIMAL(10,2) NOT NULL, ",
+            "id BIGINT NOT NULL, x DOUBLE NULL, PRIMARY KEY (s, d, id) CLUSTERED)"
+        )
+        .to_owned(),
         insert("m", rows),
     ]
 }
@@ -1327,7 +1631,10 @@ fn mixed_table() -> [String; 2] {
 #[cfg(feature = "tiforth")]
 fn assert_window_input(name: &str, input: u64, delivered: u64, reads: u64) {
     let pages = delivered.div_ceil(32) * 32;
-    assert!((pages..=reads).contains(&input), "{name}: input {input} not in {pages}..={reads}");
+    assert!(
+        (pages..=reads).contains(&input),
+        "{name}: input {input} not in {pages}..={reads}"
+    );
 }
 
 // The plain window under a LIMIT charges the rows it read, as the native
@@ -1347,29 +1654,83 @@ fn window_route_reads_against_native() {
         concat!("CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, ",
                 "PRIMARY KEY (g, id) CLUSTERED)"),
         insert("w", rows), mixed_table, mixed_rows]}));
-    let row_number = concat!("SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn ",
-                             "FROM w ORDER BY g, id");
-    let json = concat!("SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY id ",
-                       "ROWS BETWEEN 1 FOLLOWING AND 24 FOLLOWING) AS j FROM w ORDER BY g, id");
+    let row_number = concat!(
+        "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn ",
+        "FROM w ORDER BY g, id"
+    );
+    let json = concat!(
+        "SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY id ",
+        "ROWS BETWEEN 1 FOLLOWING AND 24 FOLLOWING) AS j FROM w ORDER BY g, id"
+    );
     // Name, statement, rows returned, whether its reads are deterministic
     // (every row: the route's input then equals native's).
     let mut cases = vec![
         ("no_limit".to_owned(), row_number.to_string(), 1000, true),
-        ("all_rows".to_owned(), format!("{row_number} LIMIT 1000"), 1000, true),
-        ("past_rows".to_owned(), format!("{row_number} LIMIT 5000"), 1000, true),
-        ("json_all_rows".to_owned(), format!("{json} LIMIT 1000"), 1000, true),
-        ("under_limit".to_owned(), format!("{row_number} LIMIT 40"), 40, false),
-        ("page_limit".to_owned(), format!("{row_number} LIMIT 32"), 32, false),
-        ("mid_page".to_owned(), format!("{row_number} LIMIT 500"), 500, false),
-        ("json_under_limit".to_owned(), format!("{json} LIMIT 40"), 40, false),
+        (
+            "all_rows".to_owned(),
+            format!("{row_number} LIMIT 1000"),
+            1000,
+            true,
+        ),
+        (
+            "past_rows".to_owned(),
+            format!("{row_number} LIMIT 5000"),
+            1000,
+            true,
+        ),
+        (
+            "json_all_rows".to_owned(),
+            format!("{json} LIMIT 1000"),
+            1000,
+            true,
+        ),
+        (
+            "under_limit".to_owned(),
+            format!("{row_number} LIMIT 40"),
+            40,
+            false,
+        ),
+        (
+            "page_limit".to_owned(),
+            format!("{row_number} LIMIT 32"),
+            32,
+            false,
+        ),
+        (
+            "mid_page".to_owned(),
+            format!("{row_number} LIMIT 500"),
+            500,
+            false,
+        ),
+        (
+            "json_under_limit".to_owned(),
+            format!("{json} LIMIT 40"),
+            40,
+            false,
+        ),
     ];
     // The shapes routed since #refine:#36, under the same limits.
     for (shape, sql) in RELAXED_ROW_NUMBERS {
         cases.extend([
             (format!("{shape}_no_limit"), sql.to_string(), 1000, true),
-            (format!("{shape}_under_limit"), format!("{sql} LIMIT 40"), 40, false),
-            (format!("{shape}_page_limit"), format!("{sql} LIMIT 32"), 32, false),
-            (format!("{shape}_mid_page"), format!("{sql} LIMIT 500"), 500, false),
+            (
+                format!("{shape}_under_limit"),
+                format!("{sql} LIMIT 40"),
+                40,
+                false,
+            ),
+            (
+                format!("{shape}_page_limit"),
+                format!("{sql} LIMIT 32"),
+                32,
+                false,
+            ),
+            (
+                format!("{shape}_mid_page"),
+                format!("{sql} LIMIT 500"),
+                500,
+                false,
+            ),
         ]);
     }
     for (name, sql, delivered, all_rows) in cases {
@@ -1381,14 +1742,24 @@ fn window_route_reads_against_native() {
             let mut env = ctx.optimizer_cost_env().clone();
             // A window takes one worker: no Shuffle above the reader.
             env.session.shuffle_options.window_concurrency = 1;
-            let mut ctx = ctx.with_optimizer_cost_env(env).with_ruv2_metrics(Some(metrics.clone()));
+            let mut ctx = ctx
+                .with_optimizer_cost_env(env)
+                .with_ruv2_metrics(Some(metrics.clone()));
             if native {
                 ctx = ctx.with_prepared_params(Arc::from([]));
             }
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-            collect_query(&sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks)
-                .unwrap();
+            collect_query(
+                &sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            )
+            .unwrap();
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
             ctx.statement_memory().finish_statement();
             let routed = events
@@ -1404,7 +1775,10 @@ fn window_route_reads_against_native() {
         assert_eq!(route_rows, native_rows, "{name}");
         let units = |l2: &Value, label: &str| l2[label].as_u64().unwrap();
         let window = |l2: &Value| units(l2, "WindowExec");
-        assert!(window(&route) <= window(&native), "{name}: route {route} native {native}");
+        assert!(
+            window(&route) <= window(&native),
+            "{name}: route {route} native {native}"
+        );
         if all_rows {
             assert_eq!(route, native, "{name}");
         } else {
@@ -1497,7 +1871,15 @@ fn json_arrayagg_range_frames_compare_natively() {
             }
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-            let outcome = collect_query(&sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+            let outcome = collect_query(
+                &sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
             ctx.statement_memory().finish_statement();
             let warnings: Vec<Value> = ctx
@@ -1507,7 +1889,11 @@ fn json_arrayagg_range_frames_compare_natively() {
                 .collect();
             let outcome = outcome.map(|_| rows).map_err(|error| {
                 let error = error.to_mysql_error();
-                json!([error.code, String::from_utf8_lossy(&error.state), error.message])
+                json!([
+                    error.code,
+                    String::from_utf8_lossy(&error.state),
+                    error.message
+                ])
             });
             (outcome, warnings, events)
         };
@@ -1628,7 +2014,18 @@ fn window_routes_at_native_concurrency() {
 #[ignore = "run with the window route switch set"]
 fn partition_window_route_units() {
     let mut fixture = Fixture::new();
-    let rows = (0..1000).map(|i| format!("({i},{},{},{})", i % 5 - 2, (i * 37) % 1000, if i % 7 == 0 { "NULL".to_string() } else { (13 * i - 400).to_string() }));
+    let rows = (0..1000).map(|i| {
+        format!(
+            "({i},{},{},{})",
+            i % 5 - 2,
+            (i * 37) % 1000,
+            if i % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                (13 * i - 400).to_string()
+            }
+        )
+    });
     fixture.setup(&json!({"id":"meters/partition-window-units","setup":[
         "CREATE TABLE pw (handle BIGINT NOT NULL PRIMARY KEY CLUSTERED, g BIGINT NOT NULL, ord BIGINT NOT NULL, v BIGINT NULL)",
         insert("pw", rows)]}));
@@ -1686,7 +2083,11 @@ fn partition_window_route_units() {
         assert_eq!(&cases[name]["executor_l2"], units, "{name}");
         // The window fills each chunk across partitions as the native
         // window does: 31 chunks of 32 rows, then 8.
-        assert_eq!(cases[name]["route_chunks"], json!([[32; 31].as_slice(), &[8]].concat()), "{name}");
+        assert_eq!(
+            cases[name]["route_chunks"],
+            json!([[32; 31].as_slice(), &[8]].concat()),
+            "{name}"
+        );
     }
 }
 
@@ -1704,7 +2105,18 @@ fn shuffle_window_fixture(id: &str) -> Fixture {
     let mut fixture = Fixture::new();
     let mut setup = vec![json!("CREATE TABLE pw (handle BIGINT NOT NULL PRIMARY KEY CLUSTERED, g BIGINT NOT NULL, ord BIGINT NOT NULL, v BIGINT NULL)")];
     for start in (0..count).step_by(4096) {
-        let rows = (start..count.min(start + 4096)).map(|i| format!("({i},{},{},{})", i % 5 - 2, (i * 37) % count, if i % 7 == 0 { "NULL".to_string() } else { (13 * i - 400).to_string() }));
+        let rows = (start..count.min(start + 4096)).map(|i| {
+            format!(
+                "({i},{},{},{})",
+                i % 5 - 2,
+                (i * 37) % count,
+                if i % 7 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (13 * i - 400).to_string()
+                }
+            )
+        });
         setup.push(json!(insert("pw", rows)));
     }
     fixture.setup(&json!({"id":id,"setup":setup}));
@@ -1740,7 +2152,10 @@ struct ShuffleRun {
 #[cfg(feature = "tiforth")]
 impl ShuffleRun {
     fn opened(&self, prefix: &str, name: &str) -> usize {
-        self.events.iter().filter(|event| event.starts_with(prefix) && event.contains(name)).count()
+        self.events
+            .iter()
+            .filter(|event| event.starts_with(prefix) && event.contains(name))
+            .count()
     }
 }
 
@@ -1751,12 +2166,22 @@ impl ShuffleRun {
 /// with temporary storage on, which every window route declines
 /// (`allows_tiforth_serial_budget`).
 #[cfg(feature = "tiforth")]
-fn shuffle_run(fixture: &Fixture, sql: &str, (window, stream_agg): (usize, usize), shuffle: Option<usize>, native: bool) -> ShuffleRun {
+fn shuffle_run(
+    fixture: &Fixture,
+    sql: &str,
+    (window, stream_agg): (usize, usize),
+    shuffle: Option<usize>,
+    native: bool,
+) -> ShuffleRun {
     use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalShuffle};
     fn shuffle_in(plan: &mut PhysicalPlan) -> Option<&mut PhysicalShuffle> {
         match plan {
             PhysicalPlan::Shuffle(shuffle) => Some(shuffle),
-            other => other.base_mut().children_mut().iter_mut().find_map(shuffle_in),
+            other => other
+                .base_mut()
+                .children_mut()
+                .iter_mut()
+                .find_map(shuffle_in),
         }
     }
     fn window_in(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
@@ -1780,7 +2205,8 @@ fn shuffle_run(fixture: &Fixture, sql: &str, (window, stream_agg): (usize, usize
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("not a SELECT: {sql}")
     };
-    let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let mut physical =
+        crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     let (concurrency, shuffle_id, reader, window, inner_sort) = match shuffle_in(&mut physical) {
         Some(plan) => {
             if let Some(concurrency) = shuffle {
@@ -1789,20 +2215,40 @@ fn shuffle_run(fixture: &Fixture, sql: &str, (window, stream_agg): (usize, usize
             let window_id = plan.base.children()[0].id();
             let shuffle_id = Some(i64::from(plan.base.base.id()));
             let reader = i64::from(plan.data_sources[0]);
-            (plan.concurrency, shuffle_id, reader, window_id, plan.tails[0])
+            (
+                plan.concurrency,
+                shuffle_id,
+                reader,
+                window_id,
+                plan.tails[0],
+            )
         }
         None => {
-            assert_eq!((window, shuffle), (1, None), "no Shuffle at {window}/{stream_agg}: {sql}");
+            assert_eq!(
+                (window, shuffle),
+                (1, None),
+                "no Shuffle at {window}/{stream_agg}: {sql}"
+            );
             let window_plan = window_in(&physical).expect("a Window");
-            let [sort] = window_plan.children() else { panic!("the Window's one child") };
-            let [reader] = sort.children() else { panic!("the inner Sort's one child") };
+            let [sort] = window_plan.children() else {
+                panic!("the Window's one child")
+            };
+            let [reader] = sort.children() else {
+                panic!("the inner Sort's one child")
+            };
             (1, None, i64::from(reader.id()), window_plan.id(), sort.id())
         }
     };
     let memory = ctx.statement_memory();
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, Some(&mut physical), &fixture.catalog, "test", &ctx)
-        .unwrap();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        Some(&mut physical),
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
     let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
     let mut batch = rs.new_chunk();
     let mut rows = vec![];
@@ -1812,7 +2258,14 @@ fn shuffle_run(fixture: &Fixture, sql: &str, (window, stream_agg): (usize, usize
             break;
         }
         rows.extend((0..batch.num_rows()).map(|idx| {
-            let row = Value::Array(batch.get_row(idx).get_datum_row(&types).iter().map(super::cell).collect());
+            let row = Value::Array(
+                batch
+                    .get_row(idx)
+                    .get_datum_row(&types)
+                    .iter()
+                    .map(super::cell)
+                    .collect(),
+            );
             format!("{row:?}")
         }));
     }
@@ -1855,18 +2308,51 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
     assert_eq!((route.concurrency, native.concurrency), (1, 1), "{at}");
     assert_eq!((route.shuffle, native.shuffle), (None, None), "{at}");
     // The route: one SqlPush opened as the Window, no ShuffleExec.
-    assert_eq!(route.opened("open_plan ", "::SqlPush"), 1, "{at}: {:#?}", route.events);
-    assert_eq!(route.opened(&format!("open_plan {} ", route.window), "::SqlPush"), 1, "{at}: {:#?}", route.events);
-    assert_eq!(route.opened("open ", "::ShuffleExec"), 0, "{at}: {:#?}", route.events);
-    let group = format!("TiForth SQL Push group projection={} dop=1 ranges=1", route.window);
-    assert_eq!(route.events.iter().filter(|event| **event == group).count(), 1, "{at}: {:#?}", route.events);
+    assert_eq!(
+        route.opened("open_plan ", "::SqlPush"),
+        1,
+        "{at}: {:#?}",
+        route.events
+    );
+    assert_eq!(
+        route.opened(&format!("open_plan {} ", route.window), "::SqlPush"),
+        1,
+        "{at}: {:#?}",
+        route.events
+    );
+    assert_eq!(
+        route.opened("open ", "::ShuffleExec"),
+        0,
+        "{at}: {:#?}",
+        route.events
+    );
+    let group = format!(
+        "TiForth SQL Push group projection={} dop=1 ranges=1",
+        route.window
+    );
+    assert_eq!(
+        route.events.iter().filter(|event| **event == group).count(),
+        1,
+        "{at}: {:#?}",
+        route.events
+    );
     let opened = format!(
         "TiForth SQL Partition Window open window={} reader={} replaced_sort={} ",
         route.window, route.reader, route.inner_sort
     );
     assert_eq!(route.opened(&opened, ""), 1, "{at}: {:#?}", route.events);
-    assert_eq!(native.opened("open_plan ", "::SqlPush"), 0, "{at}: {:#?}", native.events);
-    assert_eq!(native.opened("open ", "::ShuffleExec"), 0, "{at}: {:#?}", native.events);
+    assert_eq!(
+        native.opened("open_plan ", "::SqlPush"),
+        0,
+        "{at}: {:#?}",
+        native.events
+    );
+    assert_eq!(
+        native.opened("open ", "::ShuffleExec"),
+        0,
+        "{at}: {:#?}",
+        native.events
+    );
     // The same l2 units (WindowExec: input + output rows, under its label).
     assert_eq!(route.l2, native.l2, "{at}");
     assert_eq!(route.l2["WindowExec"], json!(2000), "{at}");
@@ -1879,13 +2365,18 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
         assert_eq!(run.act_rows.1, 1000, "{at}");
         assert!(run.peak > 0, "{at}");
         assert!(
-            run.trackers.iter().any(|(label, peak)| *label == run.inner_sort && *peak > 0),
+            run.trackers
+                .iter()
+                .any(|(label, peak)| *label == run.inner_sort && *peak > 0),
             "{at}: {:?}",
             run.trackers
         );
     }
     assert!(
-        route.trackers.iter().any(|(label, peak)| *label == route.window && *peak > 0),
+        route
+            .trackers
+            .iter()
+            .any(|(label, peak)| *label == route.window && *peak > 0),
         "{at}: {:?}",
         route.trackers
     );
@@ -1974,15 +2465,40 @@ fn shuffle_window_and_stream_agg_worker_roots() {
     let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
     fixture.setup(&json!({"id":"meters/shuffle-stream-agg-ordered","setup":[
         "CREATE TABLE p (id BIGINT NULL, k BIGINT NULL, v BIGINT NULL)", insert("p", rows)]}));
-    let sql = "SELECT /*+ STREAM_AGG() */ k, COUNT(v), SUM(v) FROM p GROUP BY k ORDER BY COUNT(v), k";
+    let sql =
+        "SELECT /*+ STREAM_AGG() */ k, COUNT(v), SUM(v) FROM p GROUP BY k ORDER BY COUNT(v), k";
     let declined = shuffle_run(&fixture, sql, (1, 4), None, false);
     assert_eq!(declined.concurrency, 4);
-    assert_eq!(declined.opened("open ", "::ShuffleExec"), 1, "{:#?}", declined.events);
-    assert_eq!(declined.opened("open ", "::StreamAggExec"), 0, "{:#?}", declined.events);
-    assert_eq!(declined.opened("open ", "::SqlCountExec"), 4, "one route per worker: {:#?}", declined.events);
+    assert_eq!(
+        declined.opened("open ", "::ShuffleExec"),
+        1,
+        "{:#?}",
+        declined.events
+    );
+    assert_eq!(
+        declined.opened("open ", "::StreamAggExec"),
+        0,
+        "{:#?}",
+        declined.events
+    );
+    assert_eq!(
+        declined.opened("open ", "::SqlCountExec"),
+        4,
+        "one route per worker: {:#?}",
+        declined.events
+    );
     let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "spill":true}));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+    collect_query(
+        sql,
+        &fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
     ctx.statement_memory().finish_statement();
     let serial: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
     assert_eq!(serial.len(), 37);
@@ -2006,12 +2522,30 @@ fn shuffle_windows_stay_native() {
             assert_eq!(run.concurrency, width, "{at}");
             let id = run.shuffle.expect("planned Shuffle");
             let info = run.shuffle_info.as_deref().unwrap_or_default();
-            assert!(info.contains(&format!("ShuffleConcurrency:{width}")), "{at}: {info}");
+            assert!(
+                info.contains(&format!("ShuffleConcurrency:{width}")),
+                "{at}: {info}"
+            );
             assert_eq!(run.act_rows, (1000, 1000), "{at}");
             assert!(run.trackers.iter().all(|(label, _)| *label != id), "{at}");
-            assert_eq!(run.opened("open ", "::ShuffleExec"), 1, "{at}: {:#?}", run.events);
-            assert_eq!(run.opened("open_plan ", "::SqlPush"), 0, "{at}: {:#?}", run.events);
-            assert_eq!(run.opened("TiForth SQL Push group", ""), 0, "{at}: {:#?}", run.events);
+            assert_eq!(
+                run.opened("open ", "::ShuffleExec"),
+                1,
+                "{at}: {:#?}",
+                run.events
+            );
+            assert_eq!(
+                run.opened("open_plan ", "::SqlPush"),
+                0,
+                "{at}: {:#?}",
+                run.events
+            );
+            assert_eq!(
+                run.opened("TiForth SQL Push group", ""),
+                0,
+                "{at}: {:#?}",
+                run.events
+            );
         }
         assert_eq!(enabled.rows.len(), 1000, "{at}");
         assert_eq!(enabled.rows, native.rows, "{at}");
@@ -2020,7 +2554,12 @@ fn shuffle_windows_stay_native() {
     }
     // Window concurrency 1 plans no Shuffle: the serial route is unaffected.
     let serial = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
-    assert_eq!(serial.opened("open_plan ", "::SqlPush"), 1, "{:#?}", serial.events);
+    assert_eq!(
+        serial.opened("open_plan ", "::SqlPush"),
+        1,
+        "{:#?}",
+        serial.events
+    );
 }
 
 // The old driver's executor units for the same statements (fork 32a8f51c;
@@ -2062,17 +2601,23 @@ fn hashjoin_route_units() {
         "CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
         "CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
         insert("lhs", lhs), insert("rhs", rhs)]}));
-    let cases = route_units(&fixture, "::SqlHashJoin", &[
-        ("reordered", HASHJOIN_REORDERED),
-        ("direct", JOINED),
-    ], &[], json!({}));
+    let cases = route_units(
+        &fixture,
+        "::SqlHashJoin",
+        &[("reordered", HASHJOIN_REORDERED), ("direct", JOINED)],
+        &[],
+        json!({}),
+    );
     if let Ok(path) = env::var("TIFORTH_UNIT_HASHJOIN_UNITS") {
         fs::write(path, serde_json::to_vec_pretty(&cases).unwrap()).unwrap();
     }
     // The same units as the native join, V2 (the fixture's) and V1.
     for (name, sql) in [("reordered", HASHJOIN_REORDERED), ("direct", JOINED)] {
         let native = one_join_units(&fixture, sql, true, true);
-        assert_eq!(cases[name]["executor_l2"], native, "{name}: route V2 against native");
+        assert_eq!(
+            cases[name]["executor_l2"], native,
+            "{name}: route V2 against native"
+        );
         let route = one_join_units(&fixture, sql, false, false);
         let native = one_join_units(&fixture, sql, false, true);
         assert_eq!(route, native, "{name}: route V1 against native");
@@ -2102,11 +2647,21 @@ fn one_join_units(fixture: &Fixture, sql: &str, v2: bool, native: bool) -> Value
     let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    let outcome = collect_query(sql, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+    let outcome = collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     ctx.statement_memory().finish_statement();
     assert!(outcome.is_ok(), "{sql}: {:?}", outcome.err());
-    let routed = events.iter().any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"));
+    let routed = events
+        .iter()
+        .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"));
     assert_eq!(routed, !native, "{sql}: {events:?}");
     executor_units(&metrics, "l2")
 }
@@ -2127,11 +2682,16 @@ struct Joined {
 #[cfg(feature = "tiforth")]
 impl Joined {
     fn routed(&self) -> bool {
-        self.events.iter().any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"))
+        self.events
+            .iter()
+            .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"))
     }
 
     fn event(&self, prefix: &str) -> Option<&str> {
-        self.events.iter().find(|event| event.starts_with(prefix)).map(String::as_str)
+        self.events
+            .iter()
+            .find(|event| event.starts_with(prefix))
+            .map(String::as_str)
     }
 
     /// A `key=value` field of the first event with `prefix`.
@@ -2169,7 +2729,15 @@ fn joined(
     let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    let outcome = collect_query(JOINED, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+    let outcome = collect_query(
+        JOINED,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     let peak = memory.stmt_tracker().max_consumed();
     let disk_peak = memory.stmt_disk_tracker().max_consumed();
@@ -2274,7 +2842,8 @@ fn joined_duplicate_keys_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
         setup.push(json!(insert("lhs", rows)));
     }
     for part in 0..3 {
-        let rows = (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},{})", (i * 7) % 1000));
+        let rows =
+            (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},{})", (i * 7) % 1000));
         setup.push(json!(insert("rhs", rows)));
     }
     joined_tables(id, setup)
@@ -2284,8 +2853,220 @@ fn joined_duplicate_keys_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
 /// 113 rows, ids from 1, keys -6..6 and NULL): every build key repeats.
 #[cfg(feature = "tiforth")]
 fn joined_replay_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
-    const LHS: [Option<i64>; 97] = [Some(-1), Some(4), Some(-4), Some(1), Some(6), Some(-2), Some(3), Some(-5), None, Some(5), Some(-3), Some(2), Some(-6), Some(-1), Some(4), Some(-4), Some(1), None, Some(-2), Some(3), Some(-5), Some(0), Some(5), Some(-3), Some(2), Some(-6), None, Some(4), Some(-4), Some(1), Some(6), Some(-2), Some(3), Some(-5), Some(0), None, Some(-3), Some(2), Some(-6), Some(-1), Some(4), Some(-4), Some(1), Some(6), None, Some(3), Some(-5), Some(0), Some(5), Some(-3), Some(2), Some(-6), Some(-1), None, Some(-4), Some(1), Some(6), Some(-2), Some(3), Some(-5), Some(0), Some(5), None, Some(2), Some(-6), Some(-1), Some(4), Some(-4), Some(1), Some(6), Some(-2), None, Some(-5), Some(0), Some(5), Some(-3), Some(2), Some(-6), Some(-1), Some(4), None, Some(1), Some(6), Some(-2), Some(3), Some(-5), Some(0), Some(5), Some(-3), None, Some(-6), Some(-1), Some(4), Some(-4), Some(1), Some(6), Some(-2)];
-    const RHS: [Option<i64>; 113] = [Some(1), Some(-5), Some(2), Some(-4), Some(3), Some(-3), Some(4), Some(-2), Some(5), Some(-1), None, Some(0), Some(-6), Some(1), Some(-5), Some(2), Some(-4), Some(3), Some(-3), Some(4), Some(-2), None, Some(-1), Some(6), Some(0), Some(-6), Some(1), Some(-5), Some(2), Some(-4), Some(3), Some(-3), None, Some(-2), Some(5), Some(-1), Some(6), Some(0), Some(-6), Some(1), Some(-5), Some(2), Some(-4), None, Some(-3), Some(4), Some(-2), Some(5), Some(-1), Some(6), Some(0), Some(-6), Some(1), Some(-5), None, Some(-4), Some(3), Some(-3), Some(4), Some(-2), Some(5), Some(-1), Some(6), Some(0), Some(-6), None, Some(-5), Some(2), Some(-4), Some(3), Some(-3), Some(4), Some(-2), Some(5), Some(-1), Some(6), None, Some(-6), Some(1), Some(-5), Some(2), Some(-4), Some(3), Some(-3), Some(4), Some(-2), Some(5), None, Some(6), Some(0), Some(-6), Some(1), Some(-5), Some(2), Some(-4), Some(3), Some(-3), Some(4), None, Some(5), Some(-1), Some(6), Some(0), Some(-6), Some(1), Some(-5), Some(2), Some(-4), Some(3), None, Some(4), Some(-2), Some(5)];
+    const LHS: [Option<i64>; 97] = [
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        None,
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        None,
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        None,
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        None,
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        None,
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        None,
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        None,
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        None,
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        None,
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        None,
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+    ];
+    const RHS: [Option<i64>; 113] = [
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        None,
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        None,
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        None,
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        None,
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        None,
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        None,
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        None,
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        None,
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        None,
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        None,
+        Some(4),
+        Some(-2),
+        Some(5),
+    ];
     let rows = |keys: &[Option<i64>]| {
         keys.iter()
             .zip(1..)
@@ -2295,7 +3076,13 @@ fn joined_replay_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
             })
             .collect::<Vec<_>>()
     };
-    joined_tables(id, vec![json!(insert("lhs", rows(&LHS).into_iter())), json!(insert("rhs", rows(&RHS).into_iter()))])
+    joined_tables(
+        id,
+        vec![
+            json!(insert("lhs", rows(&LHS).into_iter())),
+            json!(insert("rhs", rows(&RHS).into_iter())),
+        ],
+    )
 }
 
 /// The side of `JOINED`'s output (`lhs`: columns 0..2, `rhs`: 2..4) whose
@@ -2305,8 +3092,15 @@ fn joined_replay_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
 fn probe_columns(rows: &[Value]) -> std::ops::Range<usize> {
     let contiguous = |side: std::ops::Range<usize>| {
         let key = |row: &Value| side.clone().map(|i| row[i].to_string()).collect::<Vec<_>>();
-        let runs = 1 + rows.windows(2).filter(|pair| key(&pair[0]) != key(&pair[1])).count();
-        let distinct = rows.iter().map(|row| key(row)).collect::<std::collections::HashSet<_>>().len();
+        let runs = 1 + rows
+            .windows(2)
+            .filter(|pair| key(&pair[0]) != key(&pair[1]))
+            .count();
+        let distinct = rows
+            .iter()
+            .map(|row| key(row))
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         runs == distinct
     };
     match (contiguous(0..2), contiguous(2..4)) {
@@ -2314,7 +3108,16 @@ fn probe_columns(rows: &[Value]) -> std::ops::Range<usize> {
         (false, true) => 2..4,
         // One to one (unique keys on both sides): every group is one row,
         // on either side.
-        (true, true) if rows.iter().map(|row| row[0].to_string()).collect::<std::collections::HashSet<_>>().len() == rows.len() => 0..2,
+        (true, true)
+            if rows
+                .iter()
+                .map(|row| row[0].to_string())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == rows.len() =>
+        {
+            0..2
+        }
         sides => panic!("no single probe side {sides:?} in {} rows", rows.len()),
     }
 }
@@ -2325,7 +3128,10 @@ fn probe_columns(rows: &[Value]) -> std::ops::Range<usize> {
 /// probe side's output columns (`probe`); adjacent identical probe rows
 /// merge into one group.
 #[cfg(feature = "tiforth")]
-fn probe_row_groups<'a>(rows: impl IntoIterator<Item = &'a Value>, probe: std::ops::Range<usize>) -> Vec<(Vec<Value>, Vec<String>)> {
+fn probe_row_groups<'a>(
+    rows: impl IntoIterator<Item = &'a Value>,
+    probe: std::ops::Range<usize>,
+) -> Vec<(Vec<Value>, Vec<String>)> {
     let mut groups: Vec<(Vec<Value>, Vec<String>)> = vec![];
     for row in rows {
         let key: Vec<Value> = probe.clone().map(|i| row[i].clone()).collect();
@@ -2373,29 +3179,55 @@ fn v1_duplicate_build_keys(fixture: &Fixture) -> Vec<String> {
         let native = joined(fixture, workers, false, NORMAL_QUOTA, Cancel, true);
         let route = joined(fixture, workers, false, NORMAL_QUOTA, Cancel, false);
         let at = format!("V1 duplicate build keys at {workers}");
-        assert!(native.error.is_none() && route.error.is_none(), "{at}: {:?} {:?}", native.error, route.error);
-        assert!(native.units.get("HashJoinV1Exec").is_some(), "{}", native.units);
+        assert!(
+            native.error.is_none() && route.error.is_none(),
+            "{at}: {:?} {:?}",
+            native.error,
+            route.error
+        );
+        assert!(
+            native.units.get("HashJoinV1Exec").is_some(),
+            "{}",
+            native.units
+        );
         let probe = probe_columns(&native.rows);
         let groups = probe_row_groups(&native.rows, probe.clone());
-        assert!(groups.iter().any(|(_, matches)| matches.len() > 1), "{at}: no probe row with several matches");
+        assert!(
+            groups.iter().any(|(_, matches)| matches.len() > 1),
+            "{at}: no probe row with several matches"
+        );
         assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
-        assert!(probe_row_groups(&route.rows, probe.clone()) == groups, "{at}: not native V1's rows probe row by probe row");
+        assert!(
+            probe_row_groups(&route.rows, probe.clone()) == groups,
+            "{at}: not native V1's rows probe row by probe row"
+        );
         if workers > 1 {
-            assert_eq!(route.field(tasks_line, "tasks"), Some(workers as u64), "{:#?}", route.events);
+            assert_eq!(
+                route.field(tasks_line, "tasks"),
+                Some(workers as u64),
+                "{:#?}",
+                route.events
+            );
         }
-        let first = route.rows.iter().zip(&native.rows).position(|(a, b)| a != b);
+        let first = route
+            .rows
+            .iter()
+            .zip(&native.rows)
+            .position(|(a, b)| a != b);
         if workers == 1 {
             // Expected, not a defect: at one task (no ordered release) the
             // route's row-by-row order already differs from native V1's,
             // inside probe rows only (checked above).
-            assert_ne!(route.rows, native.rows, "{at}: the kernel's within-row order now equals native V1's");
+            assert_ne!(
+                route.rows, native.rows,
+                "{at}: the kernel's within-row order now equals native V1's"
+            );
         }
         observed.push(format!("{at}: probe columns {probe:?}, {} rows in {} probe rows, exact order equal {}, first difference at {first:?}",
             route.rows.len(), groups.len(), first.is_none()));
     }
     observed
 }
-
 
 /// #refine:#49 B2 PR4: the HashJoin route at the native join's workers.
 /// V1 (`tidb_hash_join_version=legacy`) builds in one task and probes in
@@ -2418,18 +3250,44 @@ fn hashjoin_route_at_native_workers() {
         for workers in [4, 3] {
             // V1: probe order across the probe tasks.
             let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
-            assert!(native.error.is_none() && !native.rows.is_empty(), "{:?}", native.error);
+            assert!(
+                native.error.is_none() && !native.rows.is_empty(),
+                "{:?}",
+                native.error
+            );
             let route = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
             let at = format!("V1 at {workers} dense {dense}");
             assert!(route.error.is_none(), "{at}: {:?}", route.error);
             assert_eq!(route.rows.len(), native.rows.len(), "{at}");
-            assert!(route.rows == native.rows, "{at}: the rows are not in native V1's order");
-            assert_eq!(route.field(tasks_line, "tasks"), Some(workers as u64), "{:#?}", route.events);
-            assert_eq!(route.field(tasks_line, "build_tasks"), None, "{:#?}", route.events);
-            assert_eq!(route.field(tail_line, "rows"), Some(0), "{:#?}", route.events);
+            assert!(
+                route.rows == native.rows,
+                "{at}: the rows are not in native V1's order"
+            );
+            assert_eq!(
+                route.field(tasks_line, "tasks"),
+                Some(workers as u64),
+                "{:#?}",
+                route.events
+            );
+            assert_eq!(
+                route.field(tasks_line, "build_tasks"),
+                None,
+                "{:#?}",
+                route.events
+            );
+            assert_eq!(
+                route.field(tail_line, "rows"),
+                Some(0),
+                "{:#?}",
+                route.events
+            );
             // The RU units are native V1's, region and counts: the join
             // charges every build and probe row it read, as native's.
-            assert!(native.units.get("HashJoinV1Exec").is_some(), "{}", native.units);
+            assert!(
+                native.units.get("HashJoinV1Exec").is_some(),
+                "{}",
+                native.units
+            );
             assert_eq!(route.units, native.units, "{at}");
             observed.push((at, route.chunks.clone(), native.chunks.clone()));
 
@@ -2439,13 +3297,27 @@ fn hashjoin_route_at_native_workers() {
             let route = joined(&fixture, workers, true, NORMAL_QUOTA, Cancel, false);
             let at = format!("V2 at {workers} dense {dense}");
             assert!(route.error.is_none(), "{at}: {:?}", route.error);
-            assert_eq!(route.field(tasks_line, "tasks"), Some(workers as u64), "{:#?}", route.events);
-            assert_eq!(route.field(tasks_line, "build_tasks"), Some(workers as u64), "{:#?}", route.events);
+            assert_eq!(
+                route.field(tasks_line, "tasks"),
+                Some(workers as u64),
+                "{:#?}",
+                route.events
+            );
+            assert_eq!(
+                route.field(tasks_line, "build_tasks"),
+                Some(workers as u64),
+                "{:#?}",
+                route.events
+            );
             assert!(route.event(tail_line).is_none(), "{:#?}", route.events);
             assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
             // The RU units are native V2's, region and counts: every build
             // row and the probe's first chunk, as native's.
-            assert!(native.units.get("HashJoinV2Exec").is_some(), "{}", native.units);
+            assert!(
+                native.units.get("HashJoinV2Exec").is_some(),
+                "{}",
+                native.units
+            );
             assert_eq!(route.units, native.units, "{at}");
             observed.push((at, route.chunks.clone(), native.chunks.clone()));
         }
@@ -2460,9 +3332,20 @@ fn hashjoin_route_at_native_workers() {
         let rows: usize = route.iter().sum();
         let full = rows.div_ceil(JOINED_MAX_CHUNK);
         assert_eq!(route.len(), full, "{at}: {route:?} native {native:?}");
-        assert!(route.iter().rev().skip(1).all(|&rows| rows == JOINED_MAX_CHUNK), "{at}: {route:?}");
+        assert!(
+            route
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|&rows| rows == JOINED_MAX_CHUNK),
+            "{at}: {route:?}"
+        );
         if at.contains("dense true") {
-            assert_eq!(route.len(), native.len(), "{at}: {route:?} native {native:?}");
+            assert_eq!(
+                route.len(),
+                native.len(),
+                "{at}: {route:?} native {native:?}"
+            );
         } else {
             assert!(native.len() >= full, "{at}: {route:?} native {native:?}");
         }
@@ -2492,9 +3375,18 @@ fn hashjoin_route_units_at_native_workers() {
                 let at = format!("V{} at {workers} dense {dense}", if v2 { 2 } else { 1 });
                 let native = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, true);
                 let route = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
-                assert!(native.error.is_none() && route.error.is_none(), "{at}: {:?} {:?}", native.error, route.error);
+                assert!(
+                    native.error.is_none() && route.error.is_none(),
+                    "{at}: {:?} {:?}",
+                    native.error,
+                    route.error
+                );
                 assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
-                let region = if v2 { "HashJoinV2Exec" } else { "HashJoinV1Exec" };
+                let region = if v2 {
+                    "HashJoinV2Exec"
+                } else {
+                    "HashJoinV1Exec"
+                };
                 assert!(native.units.get(region).is_some(), "{at}: {}", native.units);
                 assert_eq!(route.units, native.units, "{at}");
                 observed.push((at, route.units));
@@ -2538,7 +3430,8 @@ fn hashjoin_route_empty_build_units() {
     let probe = 24000;
     for part in 0..24 {
         // No NULL probe key: the probe reader's chunks are full.
-        let rows = (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},{})", (i * 7919) % 24000));
+        let rows =
+            (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},{})", (i * 7919) % 24000));
         setup.push(json!(insert("lhs", rows)));
     }
     for part in 0..6 {
@@ -2550,24 +3443,47 @@ fn hashjoin_route_empty_build_units() {
     for workers in [1, 4] {
         for v2 in [false, true] {
             let at = format!("V{} at {workers}", if v2 { 2 } else { 1 });
-            let region = if v2 { "HashJoinV2Exec" } else { "HashJoinV1Exec" };
+            let region = if v2 {
+                "HashJoinV2Exec"
+            } else {
+                "HashJoinV1Exec"
+            };
             let native = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, true);
             let route = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
-            assert!(native.error.is_none() && route.error.is_none(), "{at}: {:?} {:?}", native.error, route.error);
+            assert!(
+                native.error.is_none() && route.error.is_none(),
+                "{at}: {:?} {:?}",
+                native.error,
+                route.error
+            );
             assert!(native.rows.is_empty() && route.rows.is_empty(), "{at}");
-            let units = |joined: &Joined, label: &str| joined.units.get(label).and_then(Value::as_u64).unwrap_or(0);
-            let (native_join, native_reader) = (units(&native, region), units(&native, "TableReaderExecutor"));
-            let (route_join, route_reader) = (units(&route, region), units(&route, "TableReaderExecutor"));
+            let units = |joined: &Joined, label: &str| {
+                joined.units.get(label).and_then(Value::as_u64).unwrap_or(0)
+            };
+            let (native_join, native_reader) = (
+                units(&native, region),
+                units(&native, "TableReaderExecutor"),
+            );
+            let (route_join, route_reader) =
+                (units(&route, region), units(&route, "TableReaderExecutor"));
             let shown = format!("{at}: native {} route {}", native.units, route.units);
             if v2 {
                 // F: native V2's first probe chunk, at most one reader chunk.
                 let f = native_join;
                 assert!((1..=JOINED_MAX_CHUNK as u64).contains(&f), "{shown}");
                 assert_eq!(native_reader, f, "{shown}");
-                assert_eq!((route_join, route_reader), (native_join - f, native_reader - f), "{shown}");
+                assert_eq!(
+                    (route_join, route_reader),
+                    (native_join - f, native_reader - f),
+                    "{shown}"
+                );
             } else {
                 assert_eq!((native_join, native_reader), (0, 0), "{shown}");
-                assert_eq!((route_join, route_reader), (native_join, native_reader), "{shown}");
+                assert_eq!(
+                    (route_join, route_reader),
+                    (native_join, native_reader),
+                    "{shown}"
+                );
             }
             let rest = |joined: &Joined| {
                 let mut units = joined.units.as_object().unwrap().clone();
@@ -2580,11 +3496,22 @@ fn hashjoin_route_empty_build_units() {
             // Any other join type reads the whole probe side: no
             // short-circuit it was not decided for.
             use tidb_planner_core_base::LogicalJoinType::*;
-            for join_type in [LeftOuter, RightOuter, Semi, AntiSemi, LeftOuterSemi, AntiLeftOuterSemi] {
+            for join_type in [
+                LeftOuter,
+                RightOuter,
+                Semi,
+                AntiSemi,
+                LeftOuterSemi,
+                AntiLeftOuterSemi,
+            ] {
                 let _forced = crate::driver::route_join_type_for_test(join_type);
                 let other = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
                 let shown = format!("{at} as {join_type:?}: {}", other.units);
-                assert!(other.error.is_none() && other.rows.is_empty(), "{shown}: {:?}", other.error);
+                assert!(
+                    other.error.is_none() && other.rows.is_empty(),
+                    "{shown}: {:?}",
+                    other.error
+                );
                 assert_eq!(units(&other, "TableReaderExecutor"), probe, "{shown}");
             }
         }
@@ -2596,8 +3523,20 @@ fn hashjoin_route_empty_build_units() {
 /// `JOINED` stopped by a KILL after its first `chunks` chunks: the rows
 /// delivered and the executor units.
 #[cfg(feature = "tiforth")]
-fn joined_killed(fixture: &Fixture, workers: usize, v2: bool, native: bool, chunks: usize) -> (usize, Value) {
-    let (ctx, metrics) = joined_ctx(fixture, workers, v2, NORMAL_QUOTA, tidb_vardef::OomAction::Cancel);
+fn joined_killed(
+    fixture: &Fixture,
+    workers: usize,
+    v2: bool,
+    native: bool,
+    chunks: usize,
+) -> (usize, Value) {
+    let (ctx, metrics) = joined_ctx(
+        fixture,
+        workers,
+        v2,
+        NORMAL_QUOTA,
+        tidb_vardef::OomAction::Cancel,
+    );
     let memory = ctx.statement_memory();
     let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
@@ -2605,7 +3544,14 @@ fn joined_killed(fixture: &Fixture, workers: usize, v2: bool, native: bool, chun
         panic!("not a SELECT");
     };
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx).unwrap();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
     let mut chunk = rs.new_chunk();
     let mut delivered = 0;
     for _ in 0..chunks {
@@ -2613,7 +3559,9 @@ fn joined_killed(fixture: &Fixture, workers: usize, v2: bool, native: bool, chun
         assert!(chunk.num_rows() > 0);
         delivered += chunk.num_rows();
     }
-    memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+    memory
+        .sql_killer()
+        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     let error = rs.next(&mut chunk).unwrap_err().to_mysql_error();
     assert_eq!(error.code, 1317);
     let _ = rs.finish();
@@ -2621,7 +3569,9 @@ fn joined_killed(fixture: &Fixture, workers: usize, v2: bool, native: bool, chun
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     memory.sql_killer().reset();
     memory.finish_statement();
-    let routed = events.iter().any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"));
+    let routed = events
+        .iter()
+        .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"));
     assert_eq!(routed, !native, "{events:#?}");
     (delivered, executor_units(&metrics, "l2"))
 }
@@ -2680,7 +3630,10 @@ fn hashjoin_route_v1_spill_at_native_workers() {
     drop(fixture);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     let (fixture, dir) = joined_duplicate_keys_fixture("hashjoin_tasks/spill_duplicates");
-    println!("duplicate build keys: {}", v1_partial_spill(&fixture, false));
+    println!(
+        "duplicate build keys: {}",
+        v1_partial_spill(&fixture, false)
+    );
     drop(fixture);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
@@ -2702,20 +3655,36 @@ fn v1_partial_spill(fixture: &Fixture, exact: bool) -> String {
         let route = joined(fixture, workers, false, quota, Log, false);
         let tail = route.field(tail_line, "rows");
         tried.push((quota, route.error, tail));
-        if route.error.is_none() && tail.is_some_and(|rows| rows > 0 && rows < route.rows.len() as u64) {
+        if route.error.is_none()
+            && tail.is_some_and(|rows| rows > 0 && rows < route.rows.len() as u64)
+        {
             spilled = Some((quota, route));
             break;
         }
     }
-    let (quota, route) = spilled.unwrap_or_else(|| panic!("no quota spilled part of the build: {tried:?} of peak {}", resident.peak));
+    let (quota, route) = spilled.unwrap_or_else(|| {
+        panic!(
+            "no quota spilled part of the build: {tried:?} of peak {}",
+            resident.peak
+        )
+    });
     let native_spilled = joined(fixture, workers, false, quota, Log, true);
-    assert!(native_spilled.error.is_none(), "native at quota {quota}: {:?}", native_spilled.error);
-    assert!(native_spilled.rows == native.rows, "native V1 keeps its order across its spill");
+    assert!(
+        native_spilled.error.is_none(),
+        "native at quota {quota}: {:?}",
+        native_spilled.error
+    );
+    assert!(
+        native_spilled.rows == native.rows,
+        "native V1 keeps its order across its spill"
+    );
     let (tail, resident_rows) = partial_release(&route, &native, &format!("quota {quota}"));
     if exact {
         let expected = without(&native.rows, &route.rows[resident_rows..]);
         assert!(
-            route.rows[..resident_rows].iter().eq(expected.iter().copied()),
+            route.rows[..resident_rows]
+                .iter()
+                .eq(expected.iter().copied()),
             "quota {quota}: the resident rows are not in native V1's order ({tail} restored of {})",
             route.rows.len()
         );
@@ -2736,7 +3705,10 @@ fn partial_release(route: &Joined, native: &Joined, at: &str) -> (usize, usize) 
     assert!(route.error.is_none(), "{at}: {:?}", route.error);
     let tail = usize::try_from(route.field(tail_line, "rows").expect("an ordered run")).unwrap();
     let resident_rows = route.rows.len() - tail;
-    assert!(resident_rows > 0 && tail > 0, "{at}: resident {resident_rows}, tail {tail}");
+    assert!(
+        resident_rows > 0 && tail > 0,
+        "{at}: resident {resident_rows}, tail {tail}"
+    );
     assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
     let probe = probe_columns(&native.rows);
     let expected = without(&native.rows, &route.rows[resident_rows..]);
@@ -2762,16 +3734,24 @@ fn partial_release(route: &Joined, native: &Joined, at: &str) -> (usize, usize) 
 fn hashjoin_route_v1_spill_target_partial() {
     use tidb_vardef::OomAction::Cancel;
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    assert!(env::var("TIFORTH_HASHJOIN_SPILL_TARGET").is_ok_and(|bytes| bytes.parse::<usize>().is_ok_and(|n| n > 0)));
-    assert_ne!(env::var("TIFORTH_HASHJOIN_FORCE_SPILL").as_deref(), Ok("on"));
+    assert!(env::var("TIFORTH_HASHJOIN_SPILL_TARGET")
+        .is_ok_and(|bytes| bytes.parse::<usize>().is_ok_and(|n| n > 0)));
+    assert_ne!(
+        env::var("TIFORTH_HASHJOIN_FORCE_SPILL").as_deref(),
+        Ok("on")
+    );
     let (fixture, dir) = joined_replay_fixture("hashjoin_tasks/spill_target");
     let workers = 5;
     let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
     assert!(native.error.is_none());
     let route = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
     let (tail, resident) = partial_release(&route, &native, "spill target");
-    println!("spill target {}: resident {resident} + tail {tail} of {} rows, route disk peak {}",
-             env::var("TIFORTH_HASHJOIN_SPILL_TARGET").unwrap(), route.rows.len(), route.disk_peak);
+    println!(
+        "spill target {}: resident {resident} + tail {tail} of {} rows, route disk peak {}",
+        env::var("TIFORTH_HASHJOIN_SPILL_TARGET").unwrap(),
+        route.rows.len(),
+        route.disk_peak
+    );
     drop(fixture);
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
@@ -2789,8 +3769,20 @@ fn hashjoin_route_build_failure_on_both_paths() {
     assert_eq!(env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref(), Ok("on"));
     let (fixture, _dir) = joined_fixture("hashjoin_tasks/fail_build", false);
     for (workers, v2) in [(4, false), (3, true)] {
-        let route = joined(&fixture, workers, v2, NORMAL_QUOTA, tidb_vardef::OomAction::Cancel, false);
-        assert_eq!(route.error, Some(8175), "{workers} tasks v2 {v2}: {:#?}", route.events);
+        let route = joined(
+            &fixture,
+            workers,
+            v2,
+            NORMAL_QUOTA,
+            tidb_vardef::OomAction::Cancel,
+            false,
+        );
+        assert_eq!(
+            route.error,
+            Some(8175),
+            "{workers} tasks v2 {v2}: {:#?}",
+            route.events
+        );
         assert!(route.rows.is_empty());
     }
     // V2 at two tasks without temporary storage.
@@ -2802,9 +3794,21 @@ fn hashjoin_route_build_failure_on_both_paths() {
     env.session.use_hash_join_v2 = true;
     let ctx = ctx.with_optimizer_cost_env(env);
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    let outcome = collect_query(JOINED, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+    let outcome = collect_query(
+        JOINED,
+        &fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
     ctx.statement_memory().finish_statement();
-    assert_eq!(outcome.err().map(|error| error.to_mysql_error().code), Some(8175), "two tasks v2");
+    assert_eq!(
+        outcome.err().map(|error| error.to_mysql_error().code),
+        Some(8175),
+        "two tasks v2"
+    );
 }
 
 /// #refine:#49 B2 PR5 (reviewer note b): a failed join Next charges no
@@ -2822,12 +3826,15 @@ fn hashjoin_route_failed_next_charges_no_join_units() {
     assert_eq!(env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref(), Ok("on"));
     use tidb_vardef::OomAction::Cancel;
     let (fixture, _dir) = joined_fixture("hashjoin_tasks/failed_next_units", false);
-    let units = |joined: &Joined, label: &str| {
-        joined.units.get(label).and_then(Value::as_u64).unwrap_or(0)
-    };
+    let units =
+        |joined: &Joined, label: &str| joined.units.get(label).and_then(Value::as_u64).unwrap_or(0);
     for (workers, v2) in [(1, false), (4, false), (1, true), (3, true)] {
         let at = format!("V{} at {workers}", if v2 { 2 } else { 1 });
-        let region = if v2 { "HashJoinV2Exec" } else { "HashJoinV1Exec" };
+        let region = if v2 {
+            "HashJoinV2Exec"
+        } else {
+            "HashJoinV1Exec"
+        };
         let route = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
         assert_eq!(route.error, Some(8175), "{at}: {:#?}", route.events);
         assert!(route.rows.is_empty(), "{at}");
@@ -2844,7 +3851,12 @@ fn hashjoin_route_failed_next_charges_no_join_units() {
 /// the writer received, the RUv2 executor units, the route's events and
 /// the executors' non-empty Next results on the writer's thread.
 #[cfg(feature = "tiforth")]
-fn at_projection_concurrency(fixture: &Fixture, sql: &str, projection: usize, native: bool) -> Value {
+fn at_projection_concurrency(
+    fixture: &Fixture,
+    sql: &str,
+    projection: usize,
+    native: bool,
+) -> Value {
     let metrics = Arc::new(RUV2Metrics::new());
     let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
@@ -2859,16 +3871,31 @@ fn at_projection_concurrency(fixture: &Fixture, sql: &str, projection: usize, na
         .with_optimizer_cost_env(env)
         .with_ruv2_metrics(Some(metrics.clone()))
         .with_advisory_locks(locks);
-    assert_eq!((ctx.executor_concurrency(), ctx.projection_concurrency()), (1, projection));
+    assert_eq!(
+        (ctx.executor_concurrency(), ctx.projection_concurrency()),
+        (1, projection)
+    );
     let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     crate::driver::record_next_rows(true);
-    let outcome = collect_query(sql, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+    let outcome = collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
     let next_rows = crate::driver::record_next_rows(false);
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     ctx.statement_memory().finish_statement();
-    assert!(outcome.is_ok(), "{sql} at {projection}: {:?}", outcome.err());
+    assert!(
+        outcome.is_ok(),
+        "{sql} at {projection}: {:?}",
+        outcome.err()
+    );
     let warnings: Vec<Value> = ctx
         .take_warnings()
         .iter()
@@ -2917,7 +3944,8 @@ impl tidb_sessionctx::advisory_lock_state::AdvisoryLockService for CancellableLo
 /// results: it reads on the writer's thread, inside its Next.
 #[cfg(feature = "tiforth")]
 fn native_page_reads(site: &Value, child: &str) -> Vec<u64> {
-    let next_rows: Vec<(String, usize)> = serde_json::from_value(site["next_rows"].clone()).unwrap();
+    let next_rows: Vec<(String, usize)> =
+        serde_json::from_value(site["next_rows"].clone()).unwrap();
     let mut reads = 0;
     let mut pages = vec![];
     for (kind, _) in next_rows {
@@ -2940,7 +3968,11 @@ fn route_page_reads(site: &Value, label: &str) -> Vec<u64> {
         .iter()
         .filter_map(Value::as_str)
         .filter(|event| event.starts_with(&output))
-        .filter_map(|event| event.split(' ').find_map(|field| field.strip_prefix("reads=")))
+        .filter_map(|event| {
+            event
+                .split(' ')
+                .find_map(|field| field.strip_prefix("reads="))
+        })
         .map(|reads| reads.parse().unwrap())
         .collect()
 }
@@ -2961,15 +3993,25 @@ fn route_page_reads(site: &Value, label: &str) -> Vec<u64> {
 fn pull_route_at_native_concurrency() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let fixture = route_fixture("meters/pull-concurrency");
-    let events = |site: &Value| -> Vec<String> { serde_json::from_value(site["events"].clone()).unwrap() };
-    let count = |site: &Value, needle: &str| events(site).iter().filter(|event| event.contains(needle)).count();
+    let events =
+        |site: &Value| -> Vec<String> { serde_json::from_value(site["events"].clone()).unwrap() };
+    let count = |site: &Value, needle: &str| {
+        events(site)
+            .iter()
+            .filter(|event| event.contains(needle))
+            .count()
+    };
     // The Selection handoffs of the route's FilterProjection: their count
     // and rows. Several tasks record them in no fixed order.
     let handoffs = |site: &Value| -> Value {
         let rows: Vec<u64> = events(site)
             .iter()
             .filter(|event| event.contains(" stage ") && event.contains("pipe=selection"))
-            .filter_map(|event| event.split(' ').find_map(|field| field.strip_prefix("output_rows=")))
+            .filter_map(|event| {
+                event
+                    .split(' ')
+                    .find_map(|field| field.strip_prefix("output_rows="))
+            })
             .map(|rows| rows.parse::<u64>().unwrap())
             .filter(|rows| *rows > 0)
             .collect();
@@ -2980,14 +4022,19 @@ fn pull_route_at_native_concurrency() {
         events(site)
             .iter()
             .filter(|event| event.starts_with("TiForth SQL ") && event.contains(" output "))
-            .filter_map(|event| event.split(' ').find_map(|field| field.strip_prefix("reads=")))
+            .filter_map(|event| {
+                event
+                    .split(' ')
+                    .find_map(|field| field.strip_prefix("reads="))
+            })
             .map(|reads| reads.parse().unwrap())
             .collect()
     };
     // The native ProjectionExec's child Nexts (non-empty) before each of
     // its results: it reads on the writer's thread, inside its Next.
     let native_page_reads = |site: &Value, child: &str| -> Vec<u64> {
-        let next_rows: Vec<(String, usize)> = serde_json::from_value(site["next_rows"].clone()).unwrap();
+        let next_rows: Vec<(String, usize)> =
+            serde_json::from_value(site["next_rows"].clone()).unwrap();
         let mut reads = 0;
         let mut pages = vec![];
         for (kind, _) in next_rows {
@@ -3004,7 +4051,10 @@ fn pull_route_at_native_concurrency() {
         ("projection", "SELECT v + w, v FROM t"),
         // A Projection that cannot report over a Selection: one FilterProjection.
         ("filter_projection", "SELECT v, a < b FROM t WHERE a > 5"),
-        ("filter_projection_full", "SELECT w, a < b FROM t WHERE a < b"),
+        (
+            "filter_projection_full",
+            "SELECT w, a < b FROM t WHERE a < b",
+        ),
         // An overflow may report: a Selection fragment under the Projection.
         ("selection_projection", "SELECT v + w FROM t WHERE a > 5"),
         ("limit", "SELECT v + w, v FROM t LIMIT 100"),
@@ -3022,7 +4072,8 @@ fn pull_route_at_native_concurrency() {
             assert_eq!(count(&native, "TiForth experimental SQL "), 0, "{at}");
             assert!(
                 count(&routed, &format!(" tasks={projection}")) >= 1,
-                "{at} runs {projection} tasks: {:#?}", events(&routed)
+                "{at} runs {projection} tasks: {:#?}",
+                events(&routed)
             );
             assert_eq!(routed["rows"], native["rows"], "{at}: rows");
             // The native chunks: a Projection over a native child returns
@@ -3036,18 +4087,39 @@ fn pull_route_at_native_concurrency() {
                 // One page per child chunk; each task holds at most one
                 // page the writer has not taken (its end's read included).
                 for (page, reads) in routed_reads.iter().enumerate() {
-                    assert!(*reads as usize <= page + 1 + projection, "{at}: {routed_reads:?}");
+                    assert!(
+                        *reads as usize <= page + 1 + projection,
+                        "{at}: {routed_reads:?}"
+                    );
                 }
             }
             if name == "limit" {
-                let reads = |site: &Value| site["executor_l2"]["TableReaderExecutor"].as_i64().unwrap();
-                assert!(reads(&routed) <= reads(&native), "{at}: read {} rows, native {}", reads(&routed), reads(&native));
-                assert_eq!(routed["executor_l2"]["ProjectionExec"], native["executor_l2"]["ProjectionExec"], "{at}");
+                let reads =
+                    |site: &Value| site["executor_l2"]["TableReaderExecutor"].as_i64().unwrap();
+                assert!(
+                    reads(&routed) <= reads(&native),
+                    "{at}: read {} rows, native {}",
+                    reads(&routed),
+                    reads(&native)
+                );
+                assert_eq!(
+                    routed["executor_l2"]["ProjectionExec"],
+                    native["executor_l2"]["ProjectionExec"],
+                    "{at}"
+                );
             } else {
                 assert_eq!(routed["executor_l2"], native["executor_l2"], "{at}: units");
             }
-            assert_eq!(handoffs(&routed), handoffs(&serial), "{at}: Selection handoffs");
-            let child = if name == "limit" { "::LimitExec" } else { "::CopIndexUsageExec" };
+            assert_eq!(
+                handoffs(&routed),
+                handoffs(&serial),
+                "{at}: Selection handoffs"
+            );
+            let child = if name == "limit" {
+                "::LimitExec"
+            } else {
+                "::CopIndexUsageExec"
+            };
             cases[&at] = json!({"native":{"chunks":native["chunks"], "executor_l2":native["executor_l2"],
                                          "page_reads":native_page_reads(&native, child),
                                          "next_rows":native["next_rows"]},
@@ -3062,7 +4134,11 @@ fn pull_route_at_native_concurrency() {
     let warned = {
         let mut fixture = Fixture::new();
         let rows = (0..1000).map(|i| {
-            let p = if i % 50 == 7 { format!("{i}x") } else { (i % 9).to_string() };
+            let p = if i % 50 == 7 {
+                format!("{i}x")
+            } else {
+                (i % 9).to_string()
+            };
             format!("('a','{}','{p}',{i})", if i % 2 == 0 { "a" } else { "ba" })
         });
         fixture.setup(&json!({"id":"meters/pull-warnings","setup":[
@@ -3076,7 +4152,11 @@ fn pull_route_at_native_concurrency() {
     // (`Projection::requires_ordered_lane`): at several native workers it
     // stays native, with the native results; at one it takes the route.
     for (name, fixture, session) in [
-        ("session", &fixture, "SELECT CAST(v AS DECIMAL(20,2)), w FROM t"),
+        (
+            "session",
+            &fixture,
+            "SELECT CAST(v AS DECIMAL(20,2)), w FROM t",
+        ),
         ("get_lock", &warned, "SELECT GET_LOCK(n, 0), v FROM src"),
     ] {
         for projection in [1usize, 2, 5] {
@@ -3088,7 +4168,12 @@ fn pull_route_at_native_concurrency() {
             assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
             let opened = count(&routed, "TiForth experimental SQL Projection opened ");
             let stays = count(&routed, " stays native: session services at ");
-            assert_eq!((opened, stays), if projection == 1 { (1, 0) } else { (0, 1) }, "{at}: {:#?}", events(&routed));
+            assert_eq!(
+                (opened, stays),
+                if projection == 1 { (1, 0) } else { (0, 1) },
+                "{at}: {:#?}",
+                events(&routed)
+            );
             cases[&at] = json!({"opened":opened, "stays_native":stays, "chunks":routed["chunks"]});
         }
     }
@@ -3099,13 +4184,21 @@ fn pull_route_at_native_concurrency() {
     // report in no fixed order either.
     for (name, sql, capped) in [
         ("warnings", "SELECT LOCATE(n, h, p), v FROM src", false),
-        ("warnings_every_row", "SELECT LOCATE(n, h, h), v FROM src", true),
+        (
+            "warnings_every_row",
+            "SELECT LOCATE(n, h, h), v FROM src",
+            true,
+        ),
     ] {
         for projection in [2usize, 5] {
             let at = format!("{name} at {projection}");
             let native = at_projection_concurrency(&warned, sql, projection, true);
             let routed = at_projection_concurrency(&warned, sql, projection, false);
-            assert!(count(&routed, &format!(" tasks={projection}")) >= 1, "{at}: {:#?}", events(&routed));
+            assert!(
+                count(&routed, &format!(" tasks={projection}")) >= 1,
+                "{at}: {:#?}",
+                events(&routed)
+            );
             assert_eq!(routed["rows"], native["rows"], "{at}: rows");
             let sorted = |site: &Value| {
                 let mut warnings = site["warnings"].as_array().unwrap().clone();
@@ -3114,12 +4207,19 @@ fn pull_route_at_native_concurrency() {
             };
             let (routed_warnings, native_warnings) = (sorted(&routed), sorted(&native));
             assert!(!native_warnings.is_empty(), "{at}");
-            assert_eq!(routed_warnings.len(), native_warnings.len(), "{at}: warning count");
+            assert_eq!(
+                routed_warnings.len(),
+                native_warnings.len(),
+                "{at}: warning count"
+            );
             if capped {
                 // One warning per row: past a cap the warnings kept depend
                 // on their order, the count does not.
                 if native_warnings.len() == 1000 {
-                    assert_eq!(routed_warnings, native_warnings, "{at}: warnings (none dropped)");
+                    assert_eq!(
+                        routed_warnings, native_warnings,
+                        "{at}: warnings (none dropped)"
+                    );
                 }
             } else {
                 assert_eq!(native_warnings.len(), 20, "{at}: under the cap");
@@ -3156,11 +4256,31 @@ fn route_limit_reads_at_native_concurrency() {
     };
     let mut cases = json!({});
     for (name, fixture, sql) in [
-        ("projection_limit_100", &fixture, "SELECT v + w, v FROM t WHERE a > 0 LIMIT 100"),
-        ("projection_limit_40", &fixture, "SELECT v + w, v FROM t WHERE a > 0 LIMIT 40"),
-        ("filter_projection_limit_100", &fixture, "SELECT w, a < b FROM t WHERE a > 0 LIMIT 100"),
-        ("filter10_projection_limit_500", &filtered, "SELECT v + k, v FROM p WHERE v < 100 LIMIT 500"),
-        ("filter10_filter_projection_limit_500", &filtered, "SELECT k, v < k FROM p WHERE v < 100 LIMIT 500"),
+        (
+            "projection_limit_100",
+            &fixture,
+            "SELECT v + w, v FROM t WHERE a > 0 LIMIT 100",
+        ),
+        (
+            "projection_limit_40",
+            &fixture,
+            "SELECT v + w, v FROM t WHERE a > 0 LIMIT 40",
+        ),
+        (
+            "filter_projection_limit_100",
+            &fixture,
+            "SELECT w, a < b FROM t WHERE a > 0 LIMIT 100",
+        ),
+        (
+            "filter10_projection_limit_500",
+            &filtered,
+            "SELECT v + k, v FROM p WHERE v < 100 LIMIT 500",
+        ),
+        (
+            "filter10_filter_projection_limit_500",
+            &filtered,
+            "SELECT k, v < k FROM p WHERE v < 100 LIMIT 500",
+        ),
     ] {
         for projection in [2usize, 5] {
             let at = format!("{name} at {projection}");
@@ -3168,14 +4288,30 @@ fn route_limit_reads_at_native_concurrency() {
             let routed = at_projection_concurrency(fixture, sql, projection, false);
             assert_eq!(routed["rows"], native["rows"], "{at}: rows");
             let events: Vec<String> = serde_json::from_value(routed["events"].clone()).unwrap();
-            let opened: Vec<&String> = events.iter().filter(|event| event.contains(" opened ")).collect();
-            let rows = |site: &Value| site["executor_l2"]["TableReaderExecutor"].as_i64().unwrap_or(0);
+            let opened: Vec<&String> = events
+                .iter()
+                .filter(|event| event.contains(" opened "))
+                .collect();
+            let rows = |site: &Value| {
+                site["executor_l2"]["TableReaderExecutor"]
+                    .as_i64()
+                    .unwrap_or(0)
+            };
             // The native Limit lies under the Projection, and so under the
             // route's read-ahead: it reads no row more than native.
-            assert!(rows(&routed) <= rows(&native), "{at}: read {} rows, native {}", rows(&routed), rows(&native));
+            assert!(
+                rows(&routed) <= rows(&native),
+                "{at}: read {} rows, native {}",
+                rows(&routed),
+                rows(&native)
+            );
             let child = ["::LimitExec", "::SelectionExec", "::CopIndexUsageExec"]
                 .into_iter()
-                .find(|child| !native_page_reads(&native, child).iter().all(|reads| *reads == 0))
+                .find(|child| {
+                    !native_page_reads(&native, child)
+                        .iter()
+                        .all(|reads| *reads == 0)
+                })
                 .unwrap_or("::LimitExec");
             cases[&at] = json!({
                 "native":{"table_reader_rows":rows(&native), "child":child,
@@ -3220,11 +4356,23 @@ fn no_route_below_a_shuffle() {
         let ctx = ctx.with_optimizer_cost_env(env);
         EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
         let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-        collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+        collect_query(
+            sql,
+            &fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        )
+        .unwrap();
         let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
         ctx.statement_memory().finish_statement();
         let opened = |name: &str| {
-            events.iter().filter(|event| event.starts_with("open ") && event.contains(name)).count()
+            events
+                .iter()
+                .filter(|event| event.starts_with("open ") && event.contains(name))
+                .count()
         };
         if concurrency == 1 {
             assert_eq!(opened("::ShuffleExec"), 0, "{events:#?}");
@@ -3263,9 +4411,16 @@ fn no_route_below_a_shuffle() {
                     && !event.ends_with("::tiforth_sql_projection::SqlFragment"))
                     || event.starts_with("TiForth SQL Push group")
             });
-            assert_eq!(routes.count(), 0, "a TiForth route below the worker roots: {events:#?}");
+            assert_eq!(
+                routes.count(),
+                0,
+                "a TiForth route below the worker roots: {events:#?}"
+            );
         }
-        let mut rows = rows.iter().map(|row| format!("{row:?}")).collect::<Vec<_>>();
+        let mut rows = rows
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>();
         rows.sort();
         assert_eq!(rows.len(), 37);
         results.push(rows);
@@ -3286,7 +4441,6 @@ const HASHJOIN_UNITS: &str = r#"{
   "reordered": {"HashJoinV2Exec": 4043, "ProjectionExec": 26488, "TableReaderExecutor": 1700},
   "direct": {"HashJoinV2Exec": 4043, "TableReaderExecutor": 1700}
 }"#;
-
 
 /// Known difference J (#refine:#49, Colvin d68aded0): at the harness's
 /// small quotas, the outcomes of the pull route, native at the harness's
@@ -3329,22 +4483,37 @@ fn small_quota_outcomes_against_the_native_serial_projection() {
         assert_eq!(ctx.statement_memory().quota(), quota);
         EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
         let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-        let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+        let outcome = collect_query(
+            sql,
+            &fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        );
         crate::driver::physical_builder::TEST_SERIAL_PROJECTION.with(|serial| serial.set(false));
         let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        assert_eq!(events.iter().filter(|e| e.contains("TiForth experimental SQL ")).count(), 0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("TiForth experimental SQL "))
+                .count(),
+            0
+        );
         let error = outcome.err().map(|err| err.to_mysql_error().code);
         let ru = executor_units(&metrics, "l2");
         ctx.statement_memory().finish_statement();
         json!({"error":error, "rows":rows.len(), "ru":ru})
     };
-    let outcome = |attempt: &Attempt| {
-        json!({"error":attempt.error.as_ref().map(|e| e["code"].clone()), "rows":attempt.rows.len(), "ru":attempt.ru})
-    };
+    let outcome = |attempt: &Attempt| json!({"error":attempt.error.as_ref().map(|e| e["code"].clone()), "rows":attempt.rows.len(), "ru":attempt.ru});
     let named = [10976, 12288, 12896, 13312];
     let mut report = json!({});
     for reference in ["meter/filter_64", "meter/nullable_64", "meter/prefix_64"] {
-        let sql = super::bounded::go_case(reference)["sql"].as_str().unwrap().to_owned();
+        let sql = super::bounded::go_case(reference)["sql"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let mut ranges: Vec<Value> = vec![];
         let mut points = json!({});
         let (mut same_serial, mut quotas) = (0, 0);
@@ -3354,7 +4523,11 @@ fn small_quota_outcomes_against_the_native_serial_projection() {
                              "native_serial":serial(&sql, quota)});
             quotas += 1;
             for leg in ["route", "native_parallel", "native_serial"] {
-                assert!(matches!(all[leg]["error"].as_i64(), None | Some(8175)), "{reference} {quota} {leg}: {}", all[leg]);
+                assert!(
+                    matches!(all[leg]["error"].as_i64(), None | Some(8175)),
+                    "{reference} {quota} {leg}: {}",
+                    all[leg]
+                );
             }
             let strip = |v: &Value| json!({"error":v["error"], "rows":v["rows"]});
             if strip(&all["route"]) == strip(&all["native_serial"]) {
@@ -3404,8 +4577,16 @@ fn execution_info_keys(info: &str) -> Vec<String> {
             continue;
         }
         keys.push(key.to_owned());
-        if let Some(inner) = value.trim().strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
-            keys.extend(execution_info_keys(inner).into_iter().map(|inner| format!("{key}.{inner}")));
+        if let Some(inner) = value
+            .trim()
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+        {
+            keys.extend(
+                execution_info_keys(inner)
+                    .into_iter()
+                    .map(|inner| format!("{key}.{inner}")),
+            );
         }
     }
     keys
@@ -3475,9 +4656,23 @@ fn slow_log_plans(
         .with_process_plan_info_sink(Arc::clone(&sink));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-    collect_query(sql, fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+    collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-    let source = sink.lock().unwrap().plan_source.clone().expect("no plan source published");
+    let source = sink
+        .lock()
+        .unwrap()
+        .plan_source
+        .clone()
+        .expect("no plan source published");
     let (encoded, binary) = source.render();
     ctx.statement_memory().finish_statement();
     // `row`: id, estRows, actRows, task, access object, execution info,
@@ -3486,13 +4681,18 @@ fn slow_log_plans(
         .unwrap()
         .into_iter()
         .map(|row| {
-            assert_eq!(row.len(), 9, "{sql}: binary plan without runtime stats: {row:?}");
+            assert_eq!(
+                row.len(),
+                9,
+                "{sql}: binary plan without runtime stats: {row:?}"
+            );
             json!({"id":row[0], "task":row[3], "actRows":row[2], "info":row[5], "memory":row[7]})
         })
         .collect();
     // depth, type_id, task, estRows, operator info, actRows, execution
     // info, memory, disk.
-    let encoded = String::from_utf8(tidb_plancodec::decompress(encoded.as_bytes()).unwrap()).unwrap();
+    let encoded =
+        String::from_utf8(tidb_plancodec::decompress(encoded.as_bytes()).unwrap()).unwrap();
     let encoded = encoded
         .lines()
         .map(|line| {
@@ -3516,7 +4716,13 @@ fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
             assert_eq!(routed[column], native[column], "{at}: {column}");
         }
         let keys = |op: &Value| execution_info_keys(op["info"].as_str().unwrap());
-        assert_eq!(keys(routed), keys(native), "{at}: execution info {} / {}", routed["info"], native["info"]);
+        assert_eq!(
+            keys(routed),
+            keys(native),
+            "{at}: execution info {} / {}",
+            routed["info"],
+            native["info"]
+        );
         let concurrency = |op: &Value| {
             op["info"]
                 .as_str()
@@ -3525,8 +4731,18 @@ fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
                 .find(|part| part.starts_with("Concurrency:"))
                 .map(str::to_owned)
         };
-        assert_eq!(concurrency(routed), concurrency(native), "{at}: Concurrency");
-        assert_eq!(routed["memory"] == "N/A", native["memory"] == "N/A", "{at}: memory {} / {}", routed["memory"], native["memory"]);
+        assert_eq!(
+            concurrency(routed),
+            concurrency(native),
+            "{at}: Concurrency"
+        );
+        assert_eq!(
+            routed["memory"] == "N/A",
+            native["memory"] == "N/A",
+            "{at}: memory {} / {}",
+            routed["memory"],
+            native["memory"]
+        );
     }
 }
 
@@ -3570,9 +4786,24 @@ fn route_runtime_stats_match_native() {
     let mut cases = vec![
         ("projection", "SELECT v + w, v FROM t", true, None),
         ("selection", "SELECT v FROM t WHERE a > 5", true, None),
-        ("filter_projection", "SELECT v, a < b FROM t WHERE a > 5", true, None),
-        ("selection_projection", "SELECT v + w FROM t WHERE a > 5", true, None),
-        ("limit", "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10", true, None),
+        (
+            "filter_projection",
+            "SELECT v, a < b FROM t WHERE a > 5",
+            true,
+            None,
+        ),
+        (
+            "selection_projection",
+            "SELECT v + w FROM t WHERE a > 5",
+            true,
+            None,
+        ),
+        (
+            "limit",
+            "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10",
+            true,
+            None,
+        ),
         // A parallel native HashAgg (4 partial and 4 final workers) over
         // the TableScan: the enabled arm routes the COUNT.
         (
@@ -3587,7 +4818,10 @@ fn route_runtime_stats_match_native() {
     for (name, sql) in [
         ("count", "SELECT COUNT(v) FROM t"),
         ("grouped_count", "SELECT COUNT(v) FROM t GROUP BY a"),
-        ("grouped_count_projection", "SELECT COUNT(*), a FROM t GROUP BY a"),
+        (
+            "grouped_count_projection",
+            "SELECT COUNT(*), a FROM t GROUP BY a",
+        ),
     ] {
         cases.push((name, sql, false, None));
     }
@@ -3602,7 +4836,10 @@ fn route_runtime_stats_match_native() {
     for (name, sql, routed_shape, hashagg) in cases {
         let (native, native_events) = analyzed(&fixture, sql, true, hashagg);
         let (routed, routed_events) = analyzed(&fixture, sql, false, hashagg);
-        assert!(!tiforth(&native_events), "{name}: the native control took a route: {native_events:#?}");
+        assert!(
+            !tiforth(&native_events),
+            "{name}: the native control took a route: {native_events:#?}"
+        );
         if !enabled {
             assert!(
                 !tiforth(&routed_events),
@@ -3618,23 +4855,45 @@ fn route_runtime_stats_match_native() {
             // The case is the parallel HashAgg's: native registers its
             // worker stats.
             assert!(
-                native.iter().any(|op| op["info"].as_str().unwrap().contains("partial_worker:{")),
+                native
+                    .iter()
+                    .any(|op| op["info"].as_str().unwrap().contains("partial_worker:{")),
                 "{name}: no parallel native HashAgg: {native:#?}"
             );
         }
         assert_route_stats(&format!("{name} EXPLAIN ANALYZE"), &native, &routed);
         // Ordinary execution in a session collecting execution info: the
         // route EXPLAIN ANALYZE took, and the slow log's plans.
-        let (native_binary, native_plan, native_plain_events) = slow_log_plans(&fixture, sql, true, hashagg);
+        let (native_binary, native_plan, native_plain_events) =
+            slow_log_plans(&fixture, sql, true, hashagg);
         let (binary, plan, plain_events) = slow_log_plans(&fixture, sql, false, hashagg);
-        assert!(!tiforth(&native_plain_events), "{name}: the native slow-log control took a route");
-        assert_eq!(tiforth(&plain_events), tiforth(&routed_events), "{name}: EXPLAIN ANALYZE route");
-        assert_route_stats(&format!("{name} slow-log Binary_plan"), &native_binary, &binary);
+        assert!(
+            !tiforth(&native_plain_events),
+            "{name}: the native slow-log control took a route"
+        );
+        assert_eq!(
+            tiforth(&plain_events),
+            tiforth(&routed_events),
+            "{name}: EXPLAIN ANALYZE route"
+        );
+        assert_route_stats(
+            &format!("{name} slow-log Binary_plan"),
+            &native_binary,
+            &binary,
+        );
         assert_route_stats(&format!("{name} slow-log Plan"), &native_plan, &plan);
         // The slow log's binary plan is EXPLAIN ANALYZE's operators.
-        assert_eq!(binary.len(), routed.len(), "{name}: {binary:#?}\n{routed:#?}");
+        assert_eq!(
+            binary.len(),
+            routed.len(),
+            "{name}: {binary:#?}\n{routed:#?}"
+        );
         for (binary, analyzed) in binary.iter().zip(&routed) {
-            assert_eq!((&binary["id"], &binary["task"]), (&analyzed["id"], &analyzed["task"]), "{name}");
+            assert_eq!(
+                (&binary["id"], &binary["task"]),
+                (&analyzed["id"], &analyzed["task"]),
+                "{name}"
+            );
         }
         observed[format!("{name}/slow_log")] = json!({"native_binary":native_binary, "binary":binary,
                                                       "native_plan":native_plan, "plan":plan});
@@ -3693,12 +4952,18 @@ fn plan_loops(at: &str, operators: &[Value], ids: &[String]) -> Vec<(String, Str
         .filter(|op| ids.iter().any(|id| id == plan_id(op)))
         .map(|op| {
             let info = op["info"].as_str().unwrap();
-            let loops = info.split(", ").find_map(|part| part.strip_prefix("loops:"));
+            let loops = info
+                .split(", ")
+                .find_map(|part| part.strip_prefix("loops:"));
             let loops = loops.unwrap_or_else(|| panic!("{at}: no loops in {op}"));
             (plan_id(op).to_owned(), loops.to_owned())
         })
         .collect();
-    assert_eq!(loops.len(), ids.len(), "{at}: operators {ids:?} in {operators:#?}");
+    assert_eq!(
+        loops.len(),
+        ids.len(),
+        "{at}: operators {ids:?} in {operators:#?}"
+    );
     loops
 }
 
@@ -3729,7 +4994,16 @@ fn fused_filter_projection_fills_chunks_as_native() {
         };
         EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
         let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-        collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+        collect_query(
+            sql,
+            &fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        )
+        .unwrap();
         let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
         ctx.statement_memory().finish_statement();
         (rows, chunks, events)
@@ -3738,7 +5012,9 @@ fn fused_filter_projection_fills_chunks_as_native() {
         let (native_rows, native_chunks, _) = run(true, stats);
         let (rows, chunks, events) = run(false, stats);
         assert!(
-            events.iter().any(|event| event.starts_with("TiForth SQL FilterProjection")),
+            events
+                .iter()
+                .any(|event| event.starts_with("TiForth SQL FilterProjection")),
             "stats={stats}: not the fused pull route: {events:#?}"
         );
         assert_eq!(native_chunks, [32, 32, 6], "stats={stats}: native chunks");
@@ -3748,7 +5024,9 @@ fn fused_filter_projection_fills_chunks_as_native() {
     let (native, _) = analyzed(&fixture, sql, true, None);
     let (routed, routed_events) = analyzed(&fixture, sql, false, None);
     assert!(
-        routed_events.iter().any(|event| event.starts_with("TiForth SQL FilterProjection")),
+        routed_events
+            .iter()
+            .any(|event| event.starts_with("TiForth SQL FilterProjection")),
         "EXPLAIN ANALYZE: not the fused pull route: {routed_events:#?}"
     );
     assert_route_stats("fused sparse EXPLAIN ANALYZE", &native, &routed);
@@ -3763,7 +5041,11 @@ fn fused_filter_projection_fills_chunks_as_native() {
         .collect();
     assert_eq!(ids.len(), 2, "{native:#?}");
     let loops = |at: &str, native: &[Value], routed: &[Value]| {
-        assert_eq!(plan_loops(at, routed, &ids), plan_loops(at, native, &ids), "{at} loops");
+        assert_eq!(
+            plan_loops(at, routed, &ids),
+            plan_loops(at, native, &ids),
+            "{at} loops"
+        );
     };
     loops("EXPLAIN ANALYZE", &native, &routed);
     let (native_binary, native_plan, _) = slow_log_plans(&fixture, sql, true, None);

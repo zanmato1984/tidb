@@ -32,5 +32,5 @@ pub use aes::{
 };
 #[cfg(unix)]
 pub use aes_layer::FileReader;
-pub use aes_layer::{CtrCipher, DEFAULT_ENCRYPT_BLOCK_SIZE, Reader, Writer};
+pub use aes_layer::{CtrCipher, Reader, Writer, DEFAULT_ENCRYPT_BLOCK_SIZE};
 pub use crypt::{sql_decode, sql_encode};

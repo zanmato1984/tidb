@@ -1,6 +1,6 @@
 //! Planner-level replay of the bounded SELECT cases from verify_push.py.
-use super::{EVENTS, Fixture, collect_query, context};
-use serde_json::{Value, json};
+use super::{collect_query, context, Fixture, EVENTS};
+use serde_json::{json, Value};
 use std::{env, fs, sync::Arc};
 use tidb_execdetails::ruv2_metrics::RUV2Metrics;
 
@@ -19,7 +19,9 @@ fn ru(metrics: &RUV2Metrics) -> Value {
 pub(super) fn go_case(id: &str) -> &'static Value {
     static CASES: std::sync::LazyLock<Value> =
         std::sync::LazyLock::new(|| super::read_fixture("TIFORTH_BOUNDED_GO_ROWS"));
-    CASES.get(id).unwrap_or_else(|| panic!("no fixed Go row result for {id}"))
+    CASES
+        .get(id)
+        .unwrap_or_else(|| panic!("no fixed Go row result for {id}"))
 }
 
 #[test]
@@ -219,22 +221,18 @@ fn sql_shapes() {
             // Identify the scan split from the hidden handles actually read.
             observations.last_mut().unwrap()["range_split"] =
                 json!(handles.partition_point(|key| *key < 256));
-            observations.last_mut().unwrap()["selection_mask"] = json!(
-                source
-                    .iter()
-                    .map(|(a, _)| a.is_some_and(|v| v < 0))
-                    .collect::<Vec<_>>()
-            );
+            observations.last_mut().unwrap()["selection_mask"] = json!(source
+                .iter()
+                .map(|(a, _)| a.is_some_and(|v| v < 0))
+                .collect::<Vec<_>>());
         }
         if id == "restricted" {
-            observations.last_mut().unwrap()["selection_mask"] = json!(
-                source
-                    .iter()
-                    .zip(&handles)
-                    .filter(|(_, handle)| (200..=305).contains(*handle))
-                    .map(|((a, _), _)| a.is_some_and(|v| v < 0))
-                    .collect::<Vec<_>>()
-            );
+            observations.last_mut().unwrap()["selection_mask"] = json!(source
+                .iter()
+                .zip(&handles)
+                .filter(|(_, handle)| (200..=305).contains(*handle))
+                .map(|((a, _), _)| a.is_some_and(|v| v < 0))
+                .collect::<Vec<_>>());
         }
     }
     fs::write(

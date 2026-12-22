@@ -9,8 +9,8 @@
 //! settings compare their rows one by one with the same expectation,
 //! computed from the inserted values, so a delegated result equals the
 //! native one row for row. Native, like Go TiDB, returns the stored NULL.
-use super::{EVENTS, Fixture, check_shared_opens, collect_query};
-use serde_json::{Value, json};
+use super::{check_shared_opens, collect_query, Fixture, EVENTS};
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 
@@ -157,7 +157,11 @@ fn push_v(id: i64) -> Option<i64> {
 }
 
 fn push_w(id: i64) -> i64 {
-    if id == 40 { -1 } else { id }
+    if id == 40 {
+        -1
+    } else {
+        id
+    }
 }
 
 /// The push route: Selection, then Projection, over a table whose handle
@@ -398,7 +402,11 @@ fn check_grouped(label: &str, case: &GroupedCase, observed: &Observed, enabled: 
             // In particular, typed ANY_VALUE(v) hands the NULL to write_page.
             // It must not claim that a push Projection rejected its own output.
             assert!(
-                !observed.error.as_deref().unwrap().contains("expression projection:"),
+                !observed
+                    .error
+                    .as_deref()
+                    .unwrap()
+                    .contains("expression projection:"),
                 "{label}: {sql}: misattributed rejection {:?}",
                 observed.error
             );

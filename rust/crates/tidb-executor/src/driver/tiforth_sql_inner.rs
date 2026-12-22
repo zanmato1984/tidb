@@ -72,7 +72,10 @@ impl<T: Template> Worker<T> {
     }
 
     pub(super) fn new_scoped(provide: Provide) -> Self {
-        Self { scoped_child: true, ..Self::new(provide) }
+        Self {
+            scoped_child: true,
+            ..Self::new(provide)
+        }
     }
 
     pub(in crate::driver::physical_builder) fn input(
@@ -125,7 +128,9 @@ pub(in crate::driver::physical_builder) struct ReopenRounds {
 
 impl ReopenRounds {
     pub(in crate::driver::physical_builder) fn check(&self) -> Result<(), ExecError> {
-        self.run.as_ref().map_or(Ok(()), host_run::StatementRun::check)
+        self.run
+            .as_ref()
+            .map_or(Ok(()), host_run::StatementRun::check)
     }
 
     pub(in crate::driver::physical_builder) fn begin(
@@ -188,7 +193,10 @@ impl Template for Expressions {
         INSTANCES.set(INSTANCES.get() + 1);
         Pipes {
             config: ExpressionConfig::default().bindings(values.parameters, values.correlated),
-            projection: self.projection.as_ref().map(|p| p.instance(self.memory.clone(), 0)),
+            projection: self
+                .projection
+                .as_ref()
+                .map(|p| p.instance(self.memory.clone(), 0)),
             selection: self.selection.as_ref().map(|plan| {
                 selection_pipe::SelectionPipe::from_bound(plan.clone(), self.memory.clone(), 1)
             }),
@@ -300,7 +308,8 @@ pub(in crate::driver::physical_builder) struct InnerUnbound {
     pub(in crate::driver::physical_builder) cause: tiforth_routes::Cause,
     /// The inner node whose own binding refused, with that refusal's reason
     /// and cause, as the node would record them outside an index join.
-    pub(in crate::driver::physical_builder) refused: Option<(i32, &'static str, tiforth_routes::Cause)>,
+    pub(in crate::driver::physical_builder) refused:
+        Option<(i32, &'static str, tiforth_routes::Cause)>,
 }
 
 impl InnerUnbound {
@@ -384,8 +393,12 @@ impl IndexJoinShape {
                     candidates.push(shape(last, None));
                 }
             }
-            (_, Some(last @ PhysicalPlan::Selection(_))) if selection => candidates.push(shape(last, None)),
-            (_, Some(last @ PhysicalPlan::Projection(_))) if projection => candidates.push(shape(last, None)),
+            (_, Some(last @ PhysicalPlan::Selection(_))) if selection => {
+                candidates.push(shape(last, None))
+            }
+            (_, Some(last @ PhysicalPlan::Projection(_))) if projection => {
+                candidates.push(shape(last, None))
+            }
             _ => {}
         }
         if candidates.is_empty() {
@@ -411,7 +424,8 @@ impl IndexJoinShape {
                     PhysicalPlan::Selection(_) => "R19",
                     _ => "R18",
                 };
-                refused = noted.map(|(reason, cause)| (candidate.root.id(), reason.unwrap_or(default), cause));
+                refused = noted
+                    .map(|(reason, cause)| (candidate.root.id(), reason.unwrap_or(default), cause));
             }
         }
         Ok(Err(match refused {
@@ -439,29 +453,52 @@ impl IndexJoinShape {
     /// The binding over the reader schema the plan gives every task, as
     /// the native operators would bind over a task's reader. `None`: the
     /// fragment refuses, or could not open again for each task.
-    fn bind(&self, ctx: &crate::StmtContext) -> Result<Option<(Binding, ExecutorMeta)>, DriverError> {
+    fn bind(
+        &self,
+        ctx: &crate::StmtContext,
+    ) -> Result<Option<(Binding, ExecutorMeta)>, DriverError> {
         let mut reader = PlannedReader(meta(ctx, &self.reader, plan_schema(&self.reader)?));
         let bound = match (&self.root, &self.selection) {
-            (PhysicalPlan::Projection(_), Some(selection @ PhysicalPlan::Selection(conditions))) => {
+            (
+                PhysicalPlan::Projection(_),
+                Some(selection @ PhysicalPlan::Selection(conditions)),
+            ) => {
                 let selected = unary_schema(selection, &reader);
                 let mut filters = resolve_expressions(&conditions.conditions, reader.schema())?;
                 match bind_composed(
-                    &self.root, selection, &mut reader, &mut filters, &selected, ctx, &mut false,
-                    false, false, false,
+                    &self.root,
+                    selection,
+                    &mut reader,
+                    &mut filters,
+                    &selected,
+                    ctx,
+                    &mut false,
+                    false,
+                    false,
+                    false,
                 )? {
                     // A reporting expression must see a complete native
                     // Selection Next (as at a recursive CTE's entry).
-                    Some((mut binding, output)) => {
-                        binding.take_selection_boundary(&reader).is_none().then_some((binding, output))
-                    }
+                    Some((mut binding, output)) => binding
+                        .take_selection_boundary(&reader)
+                        .is_none()
+                        .then_some((binding, output)),
                     None => None,
                 }
             }
             (PhysicalPlan::Selection(conditions), None) => {
                 let output = unary_schema(&self.root, &reader);
                 let mut filters = resolve_expressions(&conditions.conditions, reader.schema())?;
-                bind_selection(&self.root, &mut reader, &mut filters, &output, ctx, &mut false, false)?
-                    .map(|binding| (binding, meta(ctx, &self.root, output)))
+                bind_selection(
+                    &self.root,
+                    &mut reader,
+                    &mut filters,
+                    &output,
+                    ctx,
+                    &mut false,
+                    false,
+                )?
+                .map(|binding| (binding, meta(ctx, &self.root, output)))
             }
             (PhysicalPlan::Projection(projection), None) => {
                 let output = meta(ctx, &self.root, plan_schema(&self.root)?);
@@ -535,13 +572,17 @@ impl IndexJoinFragment {
     pub(in crate::driver::physical_builder) fn new(
         shape: &IndexJoinShape,
         ctx: &crate::StmtContext,
-        runtime_stats: Option<&Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+        runtime_stats: Option<
+            &Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        >,
         events: super::super::index_join_events::Events,
     ) -> Result<Self, ExecError> {
         let (mut binding, meta) = shape
             .bind(ctx)
             .map_err(|error| ExecError::internal(error.to_string()))?
-            .ok_or_else(|| ExecError::internal("TiForth index join inner fragment no longer binds"))?;
+            .ok_or_else(|| {
+                ExecError::internal("TiForth index join inner fragment no longer binds")
+            })?;
         let selection_stats = shape
             .selection
             .as_ref()
@@ -601,11 +642,14 @@ impl IndexJoinFragment {
 }
 
 fn lock_supplied(slot: &Supplied) -> std::sync::MutexGuard<'_, Option<Box<dyn Executor>>> {
-    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn lock_fragment(fragment: &Mutex<SqlFragment>) -> std::sync::MutexGuard<'_, SqlFragment> {
-    fragment.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fragment
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// One task's use of its worker's fragment. Dropping it unread (a task the
@@ -619,18 +663,24 @@ struct TaskFragment {
 
 impl Executor for TaskFragment {
     fn open(&mut self) -> Result<(), ExecError> {
-        Err(ExecError::internal("an index join task's inner executor arrives opened"))
+        Err(ExecError::internal(
+            "an index join task's inner executor arrives opened",
+        ))
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        super::super::index_join_events::with(&self.events, || lock_fragment(&self.fragment).next(req))
+        super::super::index_join_events::with(&self.events, || {
+            lock_fragment(&self.fragment).next(req)
+        })
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
         if !std::mem::take(&mut self.open) {
             return Ok(());
         }
-        super::super::index_join_events::with(&self.events, || lock_fragment(&self.fragment).close())
+        super::super::index_join_events::with(&self.events, || {
+            lock_fragment(&self.fragment).close()
+        })
     }
 
     fn schema(&self) -> &Schema {

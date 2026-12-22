@@ -1,13 +1,13 @@
 //! Normal QuerySession entry, with the pinned host's embedded MVCC store.
 use super::QuerySession;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, fs, io::Write};
 use tidb_datatype::Datum;
 use tidb_executor::stmt_ctx_build::StmtCtxSession;
 use tidb_session::{
-    Session,
     domain::{mock_store::MockStoreDomain, resultset_source::ResultSetSource},
+    Session,
 };
 use tidb_sqlkiller::KillSignal;
 use tidb_terror::MysqlError;

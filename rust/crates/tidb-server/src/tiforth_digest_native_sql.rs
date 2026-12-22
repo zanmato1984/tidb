@@ -2,12 +2,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tidb_datatype::Datum;
 use tidb_executor::StmtOutput;
 use tidb_session::{Session, StmtResult};
@@ -17,7 +17,7 @@ use tidb_sqlexec::{ExecutionContext, OptionFuncAlias, RestrictedSqlExecutor};
 #[path = "digest_wire.rs"]
 mod digest_wire;
 
-use digest_wire::{DigestQuery, DigestReply, encode_frame, frame_length};
+use digest_wire::{encode_frame, frame_length, DigestQuery, DigestReply};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const LOCAL: &str = "select digest, digest_text from information_schema.statements_summary union distinct select digest, digest_text from information_schema.statements_summary_history";
@@ -294,12 +294,10 @@ fn native_digest_restricted_queries_cross_loopback_and_keep_original_results() {
             assert_eq!(result["output"]["rows"], json!([[null]]));
             assert_eq!(result["warnings"][0][0], "Warning");
             assert_eq!(result["warnings"][0][1], "1105");
-            assert!(
-                result["warnings"][0][2]
-                    .as_str()
-                    .unwrap()
-                    .ends_with("digest peer read failure")
-            );
+            assert!(result["warnings"][0][2]
+                .as_str()
+                .unwrap()
+                .ends_with("digest peer read failure"));
             assert_eq!(result["warnings"].as_array().unwrap().len(), 1);
         });
         reply(peer.request(LOCAL, &["remote"]), DigestReply::Rows(vec![]));

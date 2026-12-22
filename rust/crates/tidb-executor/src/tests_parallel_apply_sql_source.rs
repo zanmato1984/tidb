@@ -148,7 +148,11 @@ fn apply_empty_outer_aggregate_uses_outer_mismatch() {
                     .iter()
                     .find(|row| row[0].contains("Apply_"))
                     .unwrap_or_else(|| panic!("no Apply: {sql}: {plan:?}"));
-                let concurrency = if parallel { "Concurrency:3" } else { "concurrency:OFF" };
+                let concurrency = if parallel {
+                    "Concurrency:3"
+                } else {
+                    "concurrency:OFF"
+                };
                 assert!(apply.join(" ").contains(concurrency), "{sql}: {plan:?}");
                 assert!(
                     plan.iter()

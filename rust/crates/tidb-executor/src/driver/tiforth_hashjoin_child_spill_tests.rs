@@ -57,7 +57,9 @@ const GROUPS: i64 = 2000;
 /// `key 2 (1 + key % 3)`. `o` holds the [`OUTER`] values, the outer side of
 /// the Apply cases.
 fn setup() -> Vec<String> {
-    let t: Vec<_> = (1..=GROUPS).flat_map(|a| [format!("({a},{a},{a},1)"), format!("({a},{a},{},2)", a + 1)]).collect();
+    let t: Vec<_> = (1..=GROUPS)
+        .flat_map(|a| [format!("({a},{a},{a},1)"), format!("({a},{a},{},2)", a + 1)])
+        .collect();
     let u: Vec<_> = (1..=GROUPS)
         .flat_map(|a| (0..=a % 3).map(move |k| format!("({a},{k},0,{k})")))
         .collect();
@@ -80,7 +82,9 @@ const SQL: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.c, r.c FROM (SELECT a, C
 
 /// The rows of [`SQL`], sorted as [`Fixture::run`] sorts them.
 fn rows() -> Vec<String> {
-    let mut rows: Vec<_> = (1..=GROUPS).map(|a| format!("{a} 2 {}", 1 + a % 3)).collect();
+    let mut rows: Vec<_> = (1..=GROUPS)
+        .map(|a| format!("{a} 2 {}", 1 + a % 3))
+        .collect();
     rows.sort();
     rows
 }
@@ -154,7 +158,10 @@ impl Fixture {
 
     /// The fixture with serial HashAggs (partial and final concurrency 1).
     fn serial_hashagg() -> Self {
-        Self { hashagg: Some((1, 1)), ..Self::new() }
+        Self {
+            hashagg: Some((1, 1)),
+            ..Self::new()
+        }
     }
 
     fn ctx(&self, v2: bool, quota: i64) -> crate::StmtContext {
@@ -357,7 +364,11 @@ fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
         .iter()
-        .filter(|event| event.strip_prefix(&prefix).is_some_and(|kind| kind.contains("::tiforth_")))
+        .filter(|event| {
+            event
+                .strip_prefix(&prefix)
+                .is_some_and(|kind| kind.contains("::tiforth_"))
+        })
         .count()
 }
 
@@ -366,7 +377,10 @@ fn route_opens(events: &[String], id: i32) -> usize {
 fn spill_writes(events: &[String], id: i32) -> Option<u64> {
     let prefix = format!("TiForth BP native spill aggregate={id} ");
     let event = events.iter().find(|event| event.starts_with(&prefix))?;
-    event.split(' ').find_map(|field| field.strip_prefix("writes=")).map(|value| value.parse().unwrap())
+    event
+        .split(' ')
+        .find_map(|field| field.strip_prefix("writes="))
+        .map(|value| value.parse().unwrap())
 }
 
 /// The quota for the spilling runs, as a fraction of the resident peak.
@@ -455,9 +469,14 @@ fn hashjoin_children_take_the_spill_route() {
 fn v2_probe_child_spills_on_one_pool_worker() {
     use super::tiforth_route_edge::Pull;
     use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
-    with_public_workers(module_path!(), "v2_probe_child_spills_on_one_pool_worker", 1, || {
-        check_spill_route(true, [Pull::Pool, Pull::Lane]);
-    });
+    with_public_workers(
+        module_path!(),
+        "v2_probe_child_spills_on_one_pool_worker",
+        1,
+        || {
+            check_spill_route(true, [Pull::Pool, Pull::Lane]);
+        },
+    );
 }
 
 /// R1-spill under CANCEL (#34 PR 2): the quota KILL while the only shared
@@ -471,38 +490,48 @@ fn v2_probe_child_spills_on_one_pool_worker() {
 fn v2_probe_child_spill_under_cancel_on_one_pool_worker() {
     use super::tiforth_route_edge::Pull;
     use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
-    with_public_workers(module_path!(), "v2_probe_child_spill_under_cancel_on_one_pool_worker", 1, || {
-        let fixture = Fixture::new();
-        let expected = rows();
-        let resident = fixture.run(true, 1 << 30, ALL_ON);
-        assert_eq!(resident.rows, expected, "resident");
-        let native = fixture.run(true, 1 << 30, OFF);
-        let probe: Vec<_> = join_aggs(&native.table)
-            .into_iter()
-            .filter(|(_, pull)| *pull == Pull::Pool)
-            .map(|(id, _)| id)
-            .collect();
-        let [probe] = probe[..] else {
-            panic!("one HashAgg on the probe edge: {:#?}", native.table);
-        };
-        let mut killed = 0;
-        for (num, den) in [(7, 8), (1, 2), (1, 4), (1, 8), (1, 16)] {
-            let quota = resident.peak * num / den;
-            let label = format!("CANCEL at {num}/{den} of {} = {quota}", resident.peak);
-            let ctx = fixture.apply_ctx(true, quota, false, OomAction::Cancel);
-            let run = fixture.run_in_context(SQL, &ctx, ALL_ON, Fetch::All);
-            assert_eq!(route_opens(&run.events, probe), 1, "{label}: {:#?}", run.events);
-            match run.error {
-                None => assert_eq!(run.rows, expected, "{label}"),
-                Some(error) => {
-                    assert_eq!(error, (8175, *b"HY000"), "{label}: {:#?}", run.events);
-                    killed += 1;
+    with_public_workers(
+        module_path!(),
+        "v2_probe_child_spill_under_cancel_on_one_pool_worker",
+        1,
+        || {
+            let fixture = Fixture::new();
+            let expected = rows();
+            let resident = fixture.run(true, 1 << 30, ALL_ON);
+            assert_eq!(resident.rows, expected, "resident");
+            let native = fixture.run(true, 1 << 30, OFF);
+            let probe: Vec<_> = join_aggs(&native.table)
+                .into_iter()
+                .filter(|(_, pull)| *pull == Pull::Pool)
+                .map(|(id, _)| id)
+                .collect();
+            let [probe] = probe[..] else {
+                panic!("one HashAgg on the probe edge: {:#?}", native.table);
+            };
+            let mut killed = 0;
+            for (num, den) in [(7, 8), (1, 2), (1, 4), (1, 8), (1, 16)] {
+                let quota = resident.peak * num / den;
+                let label = format!("CANCEL at {num}/{den} of {} = {quota}", resident.peak);
+                let ctx = fixture.apply_ctx(true, quota, false, OomAction::Cancel);
+                let run = fixture.run_in_context(SQL, &ctx, ALL_ON, Fetch::All);
+                assert_eq!(
+                    route_opens(&run.events, probe),
+                    1,
+                    "{label}: {:#?}",
+                    run.events
+                );
+                match run.error {
+                    None => assert_eq!(run.rows, expected, "{label}"),
+                    Some(error) => {
+                        assert_eq!(error, (8175, *b"HY000"), "{label}: {:#?}", run.events);
+                        killed += 1;
+                    }
                 }
+                assert_clean(&fixture, &run, &label);
             }
-            assert_clean(&fixture, &run, &label);
-        }
-        assert!(killed > 0, "no quota reached the KILL");
-    });
+            assert!(killed > 0, "no quota reached the KILL");
+        },
+    );
 }
 
 /// Runs [`SQL`] at [`SPILL_QUOTA`] of its routes-on resident peak with
@@ -531,14 +560,35 @@ fn check_spill_route(v2: bool, pulls: [super::tiforth_route_edge::Pull; 2]) {
     let on = fixture.run(v2, quota, ALL_ON);
     assert_eq!(on.rows, expected, "{name}: routes on at quota {quota}");
     for &(id, pull) in &aggs {
-        assert_eq!(route_opens(&on.events, id), 1, "{name}: HashAgg_{id} on {pull:?}: {:#?}", on.events);
+        assert_eq!(
+            route_opens(&on.events, id),
+            1,
+            "{name}: HashAgg_{id} on {pull:?}: {:#?}",
+            on.events
+        );
         // The route ran its spill mode and wrote at this quota.
         let writes = spill_writes(&on.events, id);
-        assert!(writes.is_some_and(|writes| writes > 0), "{name}: HashAgg_{id} on {pull:?} quota {quota}: {:#?}", on.events);
+        assert!(
+            writes.is_some_and(|writes| writes > 0),
+            "{name}: HashAgg_{id} on {pull:?} quota {quota}: {:#?}",
+            on.events
+        );
     }
-    assert_eq!(on.after_close, (0, 0), "{name}: memory and disk after close");
-    assert_eq!(fixture.dir.path().read_dir().unwrap().count(), 0, "{name}: spill files");
-    assert_eq!(fixture.storage.global_tracker().bytes_consumed(), 0, "{name}");
+    assert_eq!(
+        on.after_close,
+        (0, 0),
+        "{name}: memory and disk after close"
+    );
+    assert_eq!(
+        fixture.dir.path().read_dir().unwrap().count(),
+        0,
+        "{name}: spill files"
+    );
+    assert_eq!(
+        fixture.storage.global_tracker().bytes_consumed(),
+        0,
+        "{name}"
+    );
 }
 
 /// The `o.k` values: the outer rows of the Apply cases, all distinct, so
@@ -567,14 +617,22 @@ const ONCE_SQL: &str = "SELECT /*+ HASH_JOIN(l, r) */ SUM(l.c + r.c) FROM (SELEC
 /// [`ONCE_SQL`]'s value: `l.c` = 2 and `r.c` = `1 + a % 3`, summed where
 /// `r.c <= 2`.
 fn once_sum() -> String {
-    (1..=GROUPS).map(|a| 1 + a % 3).filter(|c| *c <= 2).map(|c| 2 + c).sum::<i64>().to_string()
+    (1..=GROUPS)
+        .map(|a| 1 + a % 3)
+        .filter(|c| *c <= 2)
+        .map(|c| 2 + c)
+        .sum::<i64>()
+        .to_string()
 }
 
 /// The inner side's value for `o.k` = `k`, from [`setup`]'s data: key `a`
 /// joins `l.c` = 2 and `r.c` = `1 + a % 3`, and the keys with
 /// `a + r.c <= k` are summed.
 fn inner_sum(k: i64) -> String {
-    let sums: Vec<i64> = (1..=GROUPS).filter(|a| a + 1 + a % 3 <= k).map(|a| 2 + 1 + a % 3).collect();
+    let sums: Vec<i64> = (1..=GROUPS)
+        .filter(|a| a + 1 + a % 3 <= k)
+        .map(|a| 2 + 1 + a % 3)
+        .collect();
     if sums.is_empty() {
         "<nil>".to_owned()
     } else {
@@ -584,7 +642,10 @@ fn inner_sum(k: i64) -> String {
 
 /// The rows of [`APPLY_SQL`], sorted as [`Fixture::run_sql`] sorts them.
 fn apply_rows() -> Vec<String> {
-    let mut rows: Vec<_> = OUTER.iter().map(|k| format!("{k} {}", inner_sum(*k))).collect();
+    let mut rows: Vec<_> = OUTER
+        .iter()
+        .map(|k| format!("{k} {}", inner_sum(*k)))
+        .collect();
     rows.sort();
     rows
 }
@@ -603,7 +664,9 @@ fn join_child_aggs(plan: &PhysicalPlan) -> Vec<i32> {
     fn agg_below(plan: &PhysicalPlan) -> Option<i32> {
         match plan {
             PhysicalPlan::HashAgg(_) => Some(plan.id()),
-            PhysicalPlan::Projection(_) | PhysicalPlan::Selection(_) => agg_below(plan.children().first()?),
+            PhysicalPlan::Projection(_) | PhysicalPlan::Selection(_) => {
+                agg_below(plan.children().first()?)
+            }
             _ => None,
         }
     }
@@ -619,7 +682,12 @@ fn join_child_aggs(plan: &PhysicalPlan) -> Vec<i32> {
 
 /// The physical tree, for failure messages.
 fn physical_text(plan: &PhysicalPlan, depth: usize) -> String {
-    let mut text = format!("{}{}_{}\n", "  ".repeat(depth), plan.base().base.tp(), plan.id());
+    let mut text = format!(
+        "{}{}_{}\n",
+        "  ".repeat(depth),
+        plan.base().base.tp(),
+        plan.id()
+    );
     for child in plan.children() {
         text += &physical_text(child, depth + 1);
     }
@@ -649,7 +717,11 @@ fn plan_text(table: &[record::Entry]) -> String {
 fn join_children<'a>(table: &'a [record::Entry], kind: &str) -> Vec<&'a record::Entry> {
     let prefix = format!("{kind}_");
     let mut children = vec![];
-    for (i, join) in table.iter().enumerate().filter(|(_, entry)| entry.plan.starts_with("HashJoin_")) {
+    for (i, join) in table
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.plan.starts_with("HashJoin_"))
+    {
         children.extend(
             table[i + 1..]
                 .iter()
@@ -670,13 +742,38 @@ fn join_children<'a>(table: &'a [record::Entry], kind: &str) -> Vec<&'a record::
 fn reopened_join_aggs(table: &[record::Entry], copies: usize, at: &str) -> Vec<i32> {
     use super::tiforth_route_edge::{Open, Pull, Route};
     let aggs = join_children(table, "HashAgg");
-    assert_eq!(aggs.len(), 2 * copies, "{at}: join children:\n{}", plan_text(table));
+    assert_eq!(
+        aggs.len(),
+        2 * copies,
+        "{at}: join children:\n{}",
+        plan_text(table)
+    );
     for entry in &aggs {
-        assert_eq!(entry.edge.open, Open::Reopened, "{at}: {}:\n{}", entry.plan, plan_text(table));
-        assert_eq!(entry.edge.pull, Pull::Caller, "{at}: {} (V1 pulls on the caller):\n{}", entry.plan, plan_text(table));
-        assert!(!entry.allowed.contains(Route::Count), "{at}: {}:\n{}", entry.plan, plan_text(table));
+        assert_eq!(
+            entry.edge.open,
+            Open::Reopened,
+            "{at}: {}:\n{}",
+            entry.plan,
+            plan_text(table)
+        );
+        assert_eq!(
+            entry.edge.pull,
+            Pull::Caller,
+            "{at}: {} (V1 pulls on the caller):\n{}",
+            entry.plan,
+            plan_text(table)
+        );
+        assert!(
+            !entry.allowed.contains(Route::Count),
+            "{at}: {}:\n{}",
+            entry.plan,
+            plan_text(table)
+        );
     }
-    let mut ids: Vec<i32> = aggs.iter().map(|entry| entry.plan["HashAgg_".len()..].parse().unwrap()).collect();
+    let mut ids: Vec<i32> = aggs
+        .iter()
+        .map(|entry| entry.plan["HashAgg_".len()..].parse().unwrap())
+        .collect();
     ids.sort();
     ids.dedup();
     ids
@@ -690,7 +787,8 @@ fn serial_hashagg_reopen_after_partial_read() {
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("expected SELECT");
     };
-    let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let mut plan =
+        crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let plan_text = physical_text(&plan, 0);
     assert!(plan_text.contains("HashAgg"), "{plan_text}");
@@ -714,7 +812,11 @@ fn serial_hashagg_reopen_after_partial_read() {
         }
         executor.close().unwrap();
         keys.sort_unstable();
-        assert_eq!(keys, (1..=expected_rows).collect::<Vec<_>>(), "execution {round}");
+        assert_eq!(
+            keys,
+            (1..=expected_rows).collect::<Vec<_>>(),
+            "execution {round}"
+        );
     }
 }
 
@@ -736,7 +838,12 @@ fn reopened_v1_hashjoin_children_spill_and_refund_under_apply() {
     assert_eq!(once.apply_concurrency, None, "opened once:\n{}", once.plan);
     assert_eq!(once.join_child_aggs.len(), 2, "opened once:\n{}", once.plan);
     for &id in &once.join_child_aggs {
-        assert!(route_opens(&once.events, id) > 0, "opened once: HashAgg_{id}:\n{}{:#?}", once.plan, once.events);
+        assert!(
+            route_opens(&once.events, id) > 0,
+            "opened once: HashAgg_{id}:\n{}{:#?}",
+            once.plan,
+            once.events
+        );
     }
     assert_eq!(fixture.dir.path().read_dir().unwrap().count(), 0);
     assert_eq!(fixture.storage.global_tracker().bytes_consumed(), 0);
@@ -763,7 +870,10 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
         let name = if parallel { "parallel" } else { "serial" };
         let resident = fixture.run_sql(APPLY_SQL, false, 1 << 30, parallel, ALL_ON);
         assert_eq!(resident.rows, expected, "{name}: resident");
-        assert_eq!(resident.disk_peak, 0, "{name}: spilled at the resident quota");
+        assert_eq!(
+            resident.disk_peak, 0,
+            "{name}: spilled at the resident quota"
+        );
         // Plan shape: a serial Apply, or a parallel one at executor
         // concurrency 3.
         let concurrency = resident
@@ -772,7 +882,11 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
         if parallel {
             assert_eq!(concurrency, 3, "{name}:\n{}", plan_text(&resident.table));
         } else {
-            assert!(concurrency <= 1, "{name}: {concurrency}:\n{}", plan_text(&resident.table));
+            assert!(
+                concurrency <= 1,
+                "{name}: {concurrency}:\n{}",
+                plan_text(&resident.table)
+            );
         }
         let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
         for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
@@ -788,9 +902,20 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
             // root's SUM HashAgg may take the Apply inner side's own
             // aggregate route when it runs serially (#37); that is not the
             // join children's route.
-            assert_eq!(run.join_child_aggs.len(), 2, "{at}: {:?}\n{}", run.join_child_aggs, run.plan);
+            assert_eq!(
+                run.join_child_aggs.len(),
+                2,
+                "{at}: {:?}\n{}",
+                run.join_child_aggs,
+                run.plan
+            );
             for &id in &run.join_child_aggs {
-                assert_eq!(route_opens(&run.events, id), 0, "{at}: HashAgg_{id}: {:#?}", run.events);
+                assert_eq!(
+                    route_opens(&run.events, id),
+                    0,
+                    "{at}: HashAgg_{id}: {:#?}",
+                    run.events
+                );
                 assert_eq!(spill_writes(&run.events, id), None, "{at}: HashAgg_{id}");
             }
             // The native HashAggs spilled, and the close refunded it all.
@@ -804,12 +929,29 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
         eprintln!("apply case: {at}");
         let limited = fixture.run_sql(APPLY_LIMIT_SQL, false, quota, parallel, ALL_ON);
         assert_eq!(limited.rows.len(), 1, "{at}: {:?}", limited.rows);
-        assert!(expected.contains(&limited.rows[0]) && !limited.rows[0].ends_with("<nil>"), "{at}: {:?}", limited.rows);
-        assert!(limited.apply_concurrency.is_some(), "{at}: no Apply:\n{}", plan_text(&limited.table));
+        assert!(
+            expected.contains(&limited.rows[0]) && !limited.rows[0].ends_with("<nil>"),
+            "{at}: {:?}",
+            limited.rows
+        );
+        assert!(
+            limited.apply_concurrency.is_some(),
+            "{at}: no Apply:\n{}",
+            plan_text(&limited.table)
+        );
         for &id in &limited.join_child_aggs {
-            assert_eq!(route_opens(&limited.events, id), 0, "{at}: HashAgg_{id}: {:#?}", limited.events);
+            assert_eq!(
+                route_opens(&limited.events, id),
+                0,
+                "{at}: HashAgg_{id}: {:#?}",
+                limited.events
+            );
         }
-        assert_eq!(limited.after_close, (0, 0), "{at}: memory and disk after close");
+        assert_eq!(
+            limited.after_close,
+            (0, 0),
+            "{at}: memory and disk after close"
+        );
         assert_eq!(fixture.dir.path().read_dir().unwrap().count(), 0, "{at}");
         assert_eq!(fixture.storage.global_tracker().bytes_consumed(), 0, "{at}");
     }
@@ -842,20 +984,38 @@ fn reopened_v1_hashjoin_children_refund_after_each_round() {
     eprintln!("off: {off:?}\non: {on:?}");
     for (arm, rounds) in [("off", &off), ("on", &on)] {
         for round in 0..ROUNDS.len() {
-            assert!(rounds.disk[round] <= rounds.disk[0] && rounds.files[round] <= rounds.files[0], "{arm}: disk grows: {rounds:?}");
+            assert!(
+                rounds.disk[round] <= rounds.disk[0] && rounds.files[round] <= rounds.files[0],
+                "{arm}: disk grows: {rounds:?}"
+            );
         }
     }
     for round in 0..ROUNDS.len() {
         assert_eq!(on.disk[round], off.disk[round], "round {round}: disk");
-        assert_eq!(on.storage[round], off.storage[round], "round {round}: spill storage");
-        assert_eq!(on.files[round], off.files[round], "round {round}: spill files");
+        assert_eq!(
+            on.storage[round], off.storage[round],
+            "round {round}: spill storage"
+        );
+        assert_eq!(
+            on.files[round], off.files[round],
+            "round {round}: spill files"
+        );
         if ROUNDS[round] {
-            assert_eq!(on.memory[round], off.memory[round], "round {round}: memory after a full round");
+            assert_eq!(
+                on.memory[round], off.memory[round],
+                "round {round}: memory after a full round"
+            );
         } else {
-            assert!(on.memory[round] <= on.memory[0] + EARLY_CLOSE_SLACK, "round {round}: memory after an early close: {on:?}");
+            assert!(
+                on.memory[round] <= on.memory[0] + EARLY_CLOSE_SLACK,
+                "round {round}: memory after an early close: {on:?}"
+            );
         }
     }
-    assert!(on.after_drop <= EARLY_CLOSE_SLACK, "memory after the drop: {on:?}");
+    assert!(
+        on.after_drop <= EARLY_CLOSE_SLACK,
+        "memory after the drop: {on:?}"
+    );
 }
 
 /// Rounds of [`reopened_v1_hashjoin_children_refund_after_each_round`]:
@@ -900,7 +1060,12 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
         // The Apply's inner edge (`child_edge` grants APPLY_INNER there).
         let edge = RouteEdge {
             open: Open::Reopened,
-            grants: RouteSet::of(&[Route::Count, Route::Projection, Route::Selection, Route::HashJoin]),
+            grants: RouteSet::of(&[
+                Route::Count,
+                Route::Projection,
+                Route::Selection,
+                Route::HashJoin,
+            ]),
             ..RouteEdge::root()
         };
         let (built, table) = record::entries(|| {
@@ -909,13 +1074,23 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
         let mut executor = built.unwrap_or_else(|e| panic!("{SQL}: {e:?}"));
         let ids = reopened_join_aggs(&table, 1, "reopened inner");
         let types: Vec<_> = executor.ret_field_types().to_vec();
-        let mut rounds = Rounds { memory: vec![], disk: vec![], storage: vec![], files: vec![], after_drop: 0 };
+        let mut rounds = Rounds {
+            memory: vec![],
+            disk: vec![],
+            storage: vec![],
+            files: vec![],
+            after_drop: 0,
+        };
         for (round, complete) in ROUNDS.into_iter().enumerate() {
-            executor.open().unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+            executor
+                .open()
+                .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
             let mut rows = vec![];
             loop {
                 let mut chunk = executor.new_chunk();
-                executor.next(&mut chunk).unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+                executor
+                    .next(&mut chunk)
+                    .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
                 if chunk.num_rows() == 0 {
                     break;
                 }
@@ -935,21 +1110,40 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
             }
             executor.close().unwrap();
             rounds.memory.push(memory.stmt_tracker().bytes_consumed());
-            rounds.disk.push(memory.stmt_disk_tracker().bytes_consumed());
-            rounds.storage.push(fixture.storage.global_tracker().bytes_consumed());
+            rounds
+                .disk
+                .push(memory.stmt_disk_tracker().bytes_consumed());
+            rounds
+                .storage
+                .push(fixture.storage.global_tracker().bytes_consumed());
             rounds.files.push(files());
         }
         drop(executor);
-        assert_eq!(memory.stmt_disk_tracker().bytes_consumed(), 0, "{arm} after drop: disk");
-        assert_eq!(fixture.storage.global_tracker().bytes_consumed(), 0, "{arm} after drop: spill storage");
+        assert_eq!(
+            memory.stmt_disk_tracker().bytes_consumed(),
+            0,
+            "{arm} after drop: disk"
+        );
+        assert_eq!(
+            fixture.storage.global_tracker().bytes_consumed(),
+            0,
+            "{arm} after drop: spill storage"
+        );
         assert_eq!(files(), 0, "{arm} after drop: spill files");
         rounds.after_drop = memory.stmt_tracker().bytes_consumed();
         (ids, rounds)
     });
     // The native HashAggs spilled; the route took neither.
-    assert!(memory.stmt_disk_tracker().max_consumed() > 0, "{arm}: no spill at quota {quota}");
+    assert!(
+        memory.stmt_disk_tracker().max_consumed() > 0,
+        "{arm}: no spill at quota {quota}"
+    );
     for &id in &ids {
-        assert_eq!(route_opens(&events, id), 0, "{arm} HashAgg_{id}: {events:#?}");
+        assert_eq!(
+            route_opens(&events, id),
+            0,
+            "{arm} HashAgg_{id}: {events:#?}"
+        );
         assert_eq!(spill_writes(&events, id), None, "{arm} HashAgg_{id}");
     }
     memory.finish_statement();
@@ -966,8 +1160,8 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
 #[test]
 fn v2_probe_count_route_keeps_ru_and_cop_stats() {
     use super::tiforth_route_edge::Pull;
-    use tidb_execdetails::ruv2_metrics::{RUV2Metrics, total_ru};
     use tidb_execdetails::runtime_stats::RuntimeStatsColl;
+    use tidb_execdetails::ruv2_metrics::{total_ru, RUV2Metrics};
     let fixture = Fixture::new();
     let expected = rows();
     let measure = |grants: &[Route]| {
@@ -980,11 +1174,22 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
             .with_executor_runtime_stats_source(Some(coll.clone()));
         let run = fixture.run_with(SQL, &ctx, grants);
         let nodes: Vec<_> = (0..512_i64)
-            .map(|id| (id, coll.get_plan_act_rows(id), coll.get_cop_count_and_rows(id)))
+            .map(|id| {
+                (
+                    id,
+                    coll.get_plan_act_rows(id),
+                    coll.get_cop_count_and_rows(id),
+                )
+            })
             .filter(|(_, rows, (tasks, cop_rows))| *rows != 0 || *tasks != 0 || *cop_rows != 0)
             .collect();
         let ru = (
-            total_ru(Some(&metrics), tidb_variable::slow_log::ruv2_weights(), 0.0, 0.0),
+            total_ru(
+                Some(&metrics),
+                tidb_variable::slow_log::ruv2_weights(),
+                0.0,
+                0.0,
+            ),
             metrics.resource_manager_read_cnt(),
             metrics.tikv_coprocessor_response_bytes(),
             metrics.result_chunk_cells(),
@@ -1002,10 +1207,18 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
         .collect();
     assert_eq!(probe.len(), 1, "{:#?}", off.table);
     assert_eq!(route_opens(&off.events, probe[0]), 0);
-    assert_eq!(route_opens(&on.events, probe[0]), 1, "the probe-side COUNT route: {:#?}", on.events);
+    assert_eq!(
+        route_opens(&on.events, probe[0]),
+        1,
+        "the probe-side COUNT route: {:#?}",
+        on.events
+    );
     assert!(!off_nodes.is_empty());
     assert_eq!(on_nodes, off_nodes, "plan rows and coprocessor tasks");
-    assert_eq!(on_ru, off_ru, "RU, read count, cop response bytes, result cells");
+    assert_eq!(
+        on_ru, off_ru,
+        "RU, read count, cop response bytes, result cells"
+    );
     assert_eq!(on.after_close, (0, 0));
 }
 
@@ -1165,7 +1378,10 @@ fn reopened_v2_hashjoin_build_spill_with_serial_probe_after_early_close() {
     check_reopened_v2_hashjoin_build_spill(SQL, Some(rows()));
 }
 
-fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close: Option<Vec<String>>) {
+fn check_reopened_v2_hashjoin_build_spill(
+    sql: &str,
+    expected_after_early_close: Option<Vec<String>>,
+) {
     use super::tiforth_route_edge::{Open, Pull, Route, RouteSet};
 
     let fixture = Fixture::serial_hashagg();
@@ -1183,7 +1399,9 @@ fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close:
         .unwrap();
     let quota = resident.peak / 4;
     let close_early = expected_after_early_close.is_some();
-    let expected = expected_after_early_close.as_ref().unwrap_or(&resident.rows);
+    let expected = expected_after_early_close
+        .as_ref()
+        .unwrap_or(&resident.rows);
     assert_eq!(&resident.rows, expected, "fully drained resident result");
     for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
         let ctx = crate::explain::explain_analyze_context(&fixture.ctx(true, quota));
@@ -1262,7 +1480,10 @@ fn check_reopened_v2_hashjoin_build_spill(sql: &str, expected_after_early_close:
             }
             assert_eq!(tracker.bytes_consumed(), 0, "{arm} round {round}");
             let peak = tracker.max_consumed();
-            assert!(peak > 0 && peak >= previous_disk_peak, "{arm} round {round}");
+            assert!(
+                peak > 0 && peak >= previous_disk_peak,
+                "{arm} round {round}"
+            );
             previous_disk_peak = peak;
             let rendered = explain_hashagg_disk(&plan, &fixture.catalog, &ctx);
             assert_eq!(
@@ -1322,8 +1543,12 @@ mod probe_pool_routes {
     const PROJECTION_ABOVE: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.v + l.w, r.b + 1 FROM (SELECT a, v, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
 
     fn run(fixture: &Fixture, sql: &str, grants: &[Route]) -> Run {
-        let blacklist: HashMap<String, u32> =
-            [("count".to_owned(), 1), ("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
+        let blacklist: HashMap<String, u32> = [
+            ("count".to_owned(), 1),
+            ("gt".to_owned(), 1),
+            ("lt".to_owned(), 1),
+        ]
+        .into();
         let ctx = fixture
             .ctx(true, 1 << 30)
             .with_tmp_storage_on_oom(false)
@@ -1333,7 +1558,11 @@ mod probe_pool_routes {
 
     /// The probe child: the node the join pulls on the pool.
     fn probe_child(run: &Run) -> i32 {
-        let probe: Vec<_> = run.table.iter().filter(|entry| entry.edge.pull == Pull::Pool).collect();
+        let probe: Vec<_> = run
+            .table
+            .iter()
+            .filter(|entry| entry.edge.pull == Pull::Pool)
+            .collect();
         assert_eq!(probe.len(), 1, "{}\n{:#?}", run.plan, run.table);
         let (_, id) = probe[0].plan.rsplit_once('_').unwrap();
         id.parse().unwrap()
@@ -1347,24 +1576,48 @@ mod probe_pool_routes {
         assert!(!off.rows.is_empty(), "{sql}");
         assert_eq!(on.rows, off.rows, "{sql}");
         let id = probe_child(&on);
-        let plan = &on.table.iter().find(|entry| entry.edge.pull == Pull::Pool).unwrap().plan;
-        assert!(plan.starts_with(kind), "the probe child is {plan}, not a {kind}:\n{}", on.plan);
+        let plan = &on
+            .table
+            .iter()
+            .find(|entry| entry.edge.pull == Pull::Pool)
+            .unwrap()
+            .plan;
+        assert!(
+            plan.starts_with(kind),
+            "the probe child is {plan}, not a {kind}:\n{}",
+            on.plan
+        );
         assert_eq!(route_opens(&off.events, probe_child(&off)), 0, "{sql}");
-        assert_eq!(route_opens(&on.events, id), 1, "the route below the probe: {:#?}", on.events);
+        assert_eq!(
+            route_opens(&on.events, id),
+            1,
+            "the route below the probe: {:#?}",
+            on.events
+        );
         assert_eq!(on.after_close, (0, 0), "{sql}");
     }
 
     #[test]
     fn selection_route_below_the_probe_on_one_pool_worker() {
-        with_public_workers(module_path!(), "selection_route_below_the_probe_on_one_pool_worker", 1, || {
-            check(SELECTION, SELECTION, "Selection_");
-        });
+        with_public_workers(
+            module_path!(),
+            "selection_route_below_the_probe_on_one_pool_worker",
+            1,
+            || {
+                check(SELECTION, SELECTION, "Selection_");
+            },
+        );
     }
 
     #[test]
     fn projection_route_below_the_probe_on_one_pool_worker() {
-        with_public_workers(module_path!(), "projection_route_below_the_probe_on_one_pool_worker", 1, || {
-            check(PROJECTION, PROJECTION_ABOVE, "Projection_");
-        });
+        with_public_workers(
+            module_path!(),
+            "projection_route_below_the_probe_on_one_pool_worker",
+            1,
+            || {
+                check(PROJECTION, PROJECTION_ABOVE, "Projection_");
+            },
+        );
     }
 }

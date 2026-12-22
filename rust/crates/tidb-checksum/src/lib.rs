@@ -261,7 +261,11 @@ where
             }
             let start = CHECKSUM_SIZE + offset_in_payload as usize;
             let Some(available) = buffer.get(start..result.n) else {
-                return if eof { ReadAtResult::eof(total) } else { checksum_failure(total) };
+                return if eof {
+                    ReadAtResult::eof(total)
+                } else {
+                    checksum_failure(total)
+                };
             };
             let copied = available.len().min(destination.len() - total);
             destination[total..total + copied].copy_from_slice(&available[..copied]);
@@ -380,9 +384,13 @@ mod tests {
 
     impl Write for FaultyFrame {
         fn write(&mut self, frame: &[u8]) -> io::Result<usize> {
-            self.attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.interrupt {
-                Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted final frame"))
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted final frame",
+                ))
             } else {
                 Ok(frame.len() - CHECKSUM_SIZE)
             }
@@ -408,7 +416,10 @@ mod tests {
             (true, io::ErrorKind::Interrupted, "interrupted final frame"),
         ] {
             let attempts = Arc::new(AtomicUsize::new(0));
-            let mut writer = Writer::new(FaultyFrame { interrupt, attempts: attempts.clone() });
+            let mut writer = Writer::new(FaultyFrame {
+                interrupt,
+                attempts: attempts.clone(),
+            });
             writer.write_all(b"final").unwrap();
             let flush = writer.flush().unwrap_err();
             assert_eq!(flush.kind(), kind);

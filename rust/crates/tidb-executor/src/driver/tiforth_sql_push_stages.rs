@@ -3,8 +3,7 @@
 
 use super::*;
 use broken_pipeline::{
-    PipeOperator, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator, TaskContext,
-    TaskId,
+    PipeOperator, SharedResumer, SharedSourceOp, SinkOperator, SourceOperator, TaskContext, TaskId,
 };
 
 type Output = Result<OpOutput<Batch>, ArrowError>;
@@ -181,7 +180,8 @@ impl PipeOperator<TiForthTypes> for Limit {
     }
 
     fn pipe(&self, _: &TaskContext<TiForthTypes>, _: TaskId, input: Option<Batch>) -> Output {
-        let page = input.ok_or_else(|| ArrowError::ComputeError("limit needs an input page".into()))?;
+        let page =
+            input.ok_or_else(|| ArrowError::ComputeError("limit needs an input page".into()))?;
         let mut counts = self.progress.counts();
         let emitted = counts.limit_rows.as_mut().expect("configured limit");
         let rows = page.len().min(self.bound.get() - *emitted);

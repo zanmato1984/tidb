@@ -314,10 +314,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     /// Go `initForUnparallelExec`.
     fn init_for_unparallel_exec(&mut self) {
         if self.serial_grouping.is_none() {
-            let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
+            let (group_set, set_size) =
+                StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
             self.group_set = group_set;
             self.partial_result_map = new_agg_partial_result_mapper();
-            self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size);
+            self.mem_tracker
+                .consume(self.partial_result_map.bytes() as i64 + set_size);
         }
         self.group_key_buffer = GroupKeys::new();
         let child_result = self.stmt_child().new_chunk();
@@ -714,8 +716,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                         if self.partial_agg_funcs.is_empty() {
                             chk.set_num_virtual_rows(chk.num_rows() + 1);
                         }
-                        let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
-                        for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
+                        let partial_results = self
+                            .partial_result_map
+                            .get_mut(&group_key)
+                            .expect("the group's results exist");
+                        for (af, partial_result) in self
+                            .partial_agg_funcs
+                            .iter()
+                            .zip(partial_results.iter_mut())
+                        {
                             af.append_final_result_2_chunk(&*self.ctx, partial_result, chk)?;
                         }
                         self.cursor_4_group_key += 1;
@@ -748,7 +757,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             groups.clear();
             self.child_result.memory_usage()
         } else {
-            let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
+            let (group_set, set_size) =
+                StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
             self.group_set = group_set;
             self.partial_result_map = new_agg_partial_result_mapper();
             set_size
@@ -790,12 +800,20 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             let mut all_mem_delta = 0;
             if let Some(groups) = &mut self.serial_grouping {
                 for row_index in 0..num_rows {
-                    if !groups.ingest(self.child_result.get_row(row_index), self.in_spill_mode.load(SeqCst))? {
+                    if !groups.ingest(
+                        self.child_result.get_row(row_index),
+                        self.in_spill_mode.load(SeqCst),
+                    )? {
                         sel.push(row_index);
                     }
                 }
             } else {
-                get_group_key(&*self.ctx, &self.child_result, &mut self.group_key_buffer, &self.group_by_items)?;
+                get_group_key(
+                    &*self.ctx,
+                    &self.child_result,
+                    &mut self.group_key_buffer,
+                    &self.group_by_items,
+                )?;
 
                 for j in 0..num_rows {
                     // A copy: the key buffer is reused.
@@ -810,12 +828,19 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     }
                     self.get_partial_results(&group_key);
                     let rows = [self.child_result.get_row(j)];
-                    let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
-                    for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
-                        all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
+                    let partial_results = self
+                        .partial_result_map
+                        .get_mut(&group_key)
+                        .expect("the group's results exist");
+                    for (af, partial_result) in self
+                        .partial_agg_funcs
+                        .iter()
+                        .zip(partial_results.iter_mut())
+                    {
+                        all_mem_delta +=
+                            af.update_partial_result(&*self.ctx, &rows, partial_result)?;
                     }
                 }
-
             }
 
             // Spill the unprocessed rows.
@@ -921,7 +946,9 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
                 static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let trace = self.spill_action.is_some()
-                    && *TRACE.get_or_init(|| std::env::var_os("TIFORTH_ROW_COUNT_SPILL_TRACE").is_some());
+                    && *TRACE.get_or_init(|| {
+                        std::env::var_os("TIFORTH_ROW_COUNT_SPILL_TRACE").is_some()
+                    });
                 let disk_before = trace.then(|| data_in_disk.disk_tracker().bytes_consumed());
                 let file = trace.then(|| data_in_disk.file_path().cloned()).flatten();
                 data_in_disk.close();

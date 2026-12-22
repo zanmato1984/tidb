@@ -13,7 +13,7 @@ use crate::memtable_reader::{SqlDigestQuery, SqlDigestRead};
 #[path = "digest_wire.rs"]
 mod digest_wire;
 
-use digest_wire::{DigestQuery, DigestReply, encode_frame, frame_length};
+use digest_wire::{encode_frame, frame_length, DigestQuery, DigestReply};
 
 /// A connection factory for the opt-in digest test peer.
 #[derive(Clone, Copy)]

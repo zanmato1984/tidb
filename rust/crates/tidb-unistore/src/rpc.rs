@@ -467,7 +467,10 @@ impl tikv_client::tikv::Client for RpcClient {
             let result = tokio::task::spawn_blocking(move || waiter.wait())
                 .await
                 .map_err(|error| Error::StringError(error.to_string()))?;
-            let wait = waiting.pending.take().expect("pending pessimistic lock wait");
+            let wait = waiting
+                .pending
+                .take()
+                .expect("pending pessimistic lock wait");
             return Ok(Box::new(
                 self.lock()
                     .kv_pessimistic_lock_finish(request, response, wait, result),

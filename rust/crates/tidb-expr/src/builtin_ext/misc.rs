@@ -62,10 +62,7 @@ pub(crate) fn tidb_decode_sql_digests(
         Some(Ok(texts)) => texts,
         // Go `errUnknown.FastGen(...)` (1105), the builtin answering NULL.
         Some(Err(message)) => {
-            ctx.append_warning(
-                1105,
-                &sql_digest_read_warning(&message),
-            );
+            ctx.append_warning(1105, &sql_digest_read_warning(&message));
             return Ok(Datum::Null);
         }
         None => {
@@ -115,7 +112,8 @@ impl PreparedSqlDigests {
                         stmt.truncate(stmt_truncate_length as usize);
                         stmt.extend_from_slice(b"...");
                     }
-                    result.push_str(&tidb_goruntime::GoString::from_bytes(stmt).to_go_json_literal());
+                    result
+                        .push_str(&tidb_goruntime::GoString::from_bytes(stmt).to_go_json_literal());
                 }
                 None => result.push_str("null"),
             }

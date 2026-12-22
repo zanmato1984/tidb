@@ -1104,12 +1104,21 @@ fn coprocessor_mysql_message_preserves_raw_bytes_and_presence() {
     let ctx = tidb_sessionctx::StmtContext::for_query();
     let response = tidb_proto::tipb::SelectResponse {
         warnings: vec![
-            tidb_proto::tipb::Error { code: Some(1292), msg: Some("old display".into()),
-                mysql_message: Some(b"Truncated incorrect INTEGER value: '\xff'".to_vec()) },
-            tidb_proto::tipb::Error { code: Some(1292), msg: Some("old empty".into()),
-                mysql_message: Some(vec![]) },
-            tidb_proto::tipb::Error { code: Some(1292), msg: Some("legacy UTF-8".into()),
-                mysql_message: None },
+            tidb_proto::tipb::Error {
+                code: Some(1292),
+                msg: Some("old display".into()),
+                mysql_message: Some(b"Truncated incorrect INTEGER value: '\xff'".to_vec()),
+            },
+            tidb_proto::tipb::Error {
+                code: Some(1292),
+                msg: Some("old empty".into()),
+                mysql_message: Some(vec![]),
+            },
+            tidb_proto::tipb::Error {
+                code: Some(1292),
+                msg: Some("legacy UTF-8".into()),
+                mysql_message: None,
+            },
         ],
         ..Default::default()
     };
@@ -1123,8 +1132,18 @@ fn coprocessor_mysql_message_preserves_raw_bytes_and_presence() {
     let StmtOutput::Rows { rows, .. } = session.run_with_columns("SHOW WARNINGS").unwrap() else {
         panic!("expected SHOW WARNINGS rows");
     };
-    let messages: Vec<_> = rows.iter().map(|row| row[2].as_raw_bytes().unwrap()).collect();
-    assert_eq!(messages, [b"Truncated incorrect INTEGER value: '\xff'".as_slice(), b"", b"legacy UTF-8"]);
+    let messages: Vec<_> = rows
+        .iter()
+        .map(|row| row[2].as_raw_bytes().unwrap())
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            b"Truncated incorrect INTEGER value: '\xff'".as_slice(),
+            b"",
+            b"legacy UTF-8"
+        ]
+    );
 }
 
 /// Whether a statement inherits the previous statement's warning buffer is a

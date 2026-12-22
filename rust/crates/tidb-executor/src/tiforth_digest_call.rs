@@ -4,8 +4,8 @@ use std::future::ready;
 
 use tidb_datatype::Datum;
 use tidb_expr::{
-    SqlDigestArguments, prepare_sql_digests, sql_digest_read_warning,
-    tiforth_scalar::NativeScalarError,
+    prepare_sql_digests, sql_digest_read_warning, tiforth_scalar::NativeScalarError,
+    SqlDigestArguments,
 };
 use tidb_exprctx::Columns;
 use tiforth_functions::scalar::{

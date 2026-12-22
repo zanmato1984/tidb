@@ -14,11 +14,9 @@ pub fn begin_native_fixture(memory: &crate::SessionMemory) -> impl Drop {
         }
     }
     let identity = std::sync::Arc::as_ptr(memory.session_tracker()) as usize;
-    assert!(
-        FIXTURE_SESSION
-            .compare_exchange(0, identity, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    );
+    assert!(FIXTURE_SESSION
+        .compare_exchange(0, identity, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok());
     Fixture
 }
 
@@ -124,7 +122,9 @@ pub(super) fn test_session_subject(memory: &crate::SessionMemory) -> impl Drop {
     impl<S, G> Drop for Serial<S, G> {
         fn drop(&mut self) {}
     }
-    let serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Serial {
         _subject: begin_subject(memory),
         _serial: serial,
@@ -286,11 +286,13 @@ pub(super) fn before_reader_next(
         *pulls += 1;
         if *pulls == 2 {
             eprintln!("TIFORTH_ROW_READER_FAULT plan={plan} next={pulls}");
-            return Err(crate::ExecError::Mysql(tidb_terror::MysqlError::from_parts(
-                1105,
-                *b"HY000",
-                "injected native reader failure after the first chunk",
-            )));
+            return Err(crate::ExecError::Mysql(
+                tidb_terror::MysqlError::from_parts(
+                    1105,
+                    *b"HY000",
+                    "injected native reader failure after the first chunk",
+                ),
+            ));
         }
     }
     Ok(())
@@ -309,11 +311,12 @@ pub(super) fn capture(
     ctx: Option<&crate::StmtContext>,
     bookmark: (usize, usize),
 ) {
-    use serde_json::{Value, json};
+    use serde_json::{json, Value};
     use tidb_datatype::Datum;
     let tracing_edges = plan_id > 0 && enabled() && capturing_edges();
     #[cfg(test)]
-    let physical_reader = crate::host_parity::physical_sql::is_source_reader(child.host_parity_type());
+    let physical_reader =
+        crate::host_parity::physical_sql::is_source_reader(child.host_parity_type());
     #[cfg(not(test))]
     let physical_reader = false;
     if !tracing_edges && !physical_reader {
@@ -426,7 +429,9 @@ mod tests {
     fn tcp_fixtures_attribute_client_statements_not_internal_sessions() {
         let connection = crate::SessionMemory::new(-1, tidb_vardef::OomAction::Cancel, 7);
         assert!(client_statement(&connection.statement()));
-        assert!(!client_statement(&connection.statement().with_restricted_sql(true)));
+        assert!(!client_statement(
+            &connection.statement().with_restricted_sql(true)
+        ));
         let unconnected = crate::SessionMemory::new(-1, tidb_vardef::OomAction::Cancel, 0);
         assert!(!client_statement(&unconnected.statement()));
     }

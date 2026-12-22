@@ -1,6 +1,7 @@
 //! Opt-in streaming fragment over the native child's resolved SQL output.
 //! Only this adapter knows about TiDB Chunk layout, plan IDs or SQL metadata.
 
+use super::tiforth_routes::{self, OrDecline};
 use super::*;
 use crate::ExecError;
 use arrow_array::{
@@ -17,7 +18,6 @@ use std::sync::{Mutex, Weak};
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
 use tidb_proto::tipb::ScalarFuncSig;
-use super::tiforth_routes::{self, OrDecline};
 #[path = "tiforth_sql_inner.rs"]
 pub(super) mod inner;
 use inner::Template;
@@ -1254,13 +1254,7 @@ impl Binding {
             .iter()
             .map(|field| field.is_nullable())
             .collect();
-        let projection = Projection::build_bound(
-            outputs,
-            input,
-            memory,
-            0,
-            &output_nullable,
-        )?;
+        let projection = Projection::build_bound(outputs, input, memory, 0, &output_nullable)?;
         Ok(projection.with_output_effect_order(self.output_effect_order))
     }
 
@@ -4709,7 +4703,8 @@ mod carried_page_tests {
         let mut input = Chunk::new(&input_types, 2, 2);
         input.append_int64(0, 7);
         input.append_null(0);
-        let input = input_selection_page(&input, &page_schema(logical), &input_types, &memory).unwrap();
+        let input =
+            input_selection_page(&input, &page_schema(logical), &input_types, &memory).unwrap();
 
         for is_nullable in [true, false] {
             let mut column = Column::new(1, bigint.clone());
@@ -4751,21 +4746,32 @@ mod carried_page_tests {
             };
             assert!(!outputs[0].1.result_type().nullable);
             assert_eq!(binding.output_schema.field(0).is_nullable(), is_nullable);
-            let projection = binding.compile_projection(outputs, logical, memory.clone()).unwrap();
+            let projection = binding
+                .compile_projection(outputs, logical, memory.clone())
+                .unwrap();
             let projected = projection.project(&input);
             if is_nullable {
                 let page = projected.unwrap();
                 let native = [result_type];
                 let mut chunk = Chunk::new(&native, 2, 2);
-                write_page(&page, 0..2, binding.page_output(), &native, &mut chunk, &OutputCheck::default())
-                    .unwrap();
+                write_page(
+                    &page,
+                    0..2,
+                    binding.page_output(),
+                    &native,
+                    &mut chunk,
+                    &OutputCheck::default(),
+                )
+                .unwrap();
                 // Go 455ad14a: SELECT c + 1 with stored [7, NULL] and NOT NULL c.
                 assert_eq!(chunk.get_row(0).get_datum_row(&native), vec![Datum::Int(8)]);
                 assert_eq!(chunk.get_row(1).get_datum_row(&native), vec![Datum::Null]);
             } else {
                 assert!(matches!(
                     projected,
-                    Err(ProgramError::Layout(tiforth_types::ErrorCode::NullabilityViolation))
+                    Err(ProgramError::Layout(
+                        tiforth_types::ErrorCode::NullabilityViolation
+                    ))
                 ));
             }
         }

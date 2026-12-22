@@ -1611,7 +1611,8 @@ impl Session {
         tidb_sessionctx::AdvisoryLockFuture,
         tidb_sessionctx::advisory_lock_state::AdvisoryLockError,
     > {
-        self.advisory_locks.start_wait(self.sql_killer(), name, timeout)
+        self.advisory_locks
+            .start_wait(self.sql_killer(), name, timeout)
     }
 
     /// Installs the server/domain advisory-lock authority before this session

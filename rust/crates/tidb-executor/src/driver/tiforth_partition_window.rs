@@ -95,7 +95,8 @@ impl PartitionWindowBinding {
             return decline_as("R51", "window.partition.column_types");
         }
         // The Sort's pages: the reader's chunks.
-        let page_rows = NonZeroUsize::new(reader.max_chunk_size()).or_decline_as("R45", "window.page_rows")?;
+        let page_rows =
+            NonZeroUsize::new(reader.max_chunk_size()).or_decline_as("R45", "window.page_rows")?;
         let window = window::WindowBinding::bind_input(
             native,
             reader.schema(),
@@ -104,7 +105,9 @@ impl PartitionWindowBinding {
             ctx,
             page_rows,
         )?;
-        let json = window.json_binding().or_decline_as("R51", "window.partition.function")?;
+        let json = window
+            .json_binding()
+            .or_decline_as("R51", "window.partition.function")?;
         let WindowFrame::Rows {
             start: FrameBound::Bounded(RowsBound::Following(start)),
             end: FrameBound::Bounded(RowsBound::Following(end)),
@@ -116,10 +119,19 @@ impl PartitionWindowBinding {
             return decline_as("R51", "window.partition.frame");
         }
         let keys = [
-            partition.index.try_into().or_decline_as("R51", "window.partition.key_slot")?,
-            order.index.try_into().or_decline_as("R51", "window.partition.key_slot")?,
+            partition
+                .index
+                .try_into()
+                .or_decline_as("R51", "window.partition.key_slot")?,
+            order
+                .index
+                .try_into()
+                .or_decline_as("R51", "window.partition.key_slot")?,
         ];
-        let partition_key = json.partition_keys.first().or_decline_as("R51", "window.partition.partition_keys")?;
+        let partition_key = json
+            .partition_keys
+            .first()
+            .or_decline_as("R51", "window.partition.partition_keys")?;
         let order_keys = keys.map(|slot| SortKey {
             slot,
             value_type: SortKeyType::Sql(partition_key.sql_type),
@@ -272,9 +284,8 @@ impl SourceOperator<TiForthTypes> for TracedInput {
                     });
                     let unordered = (1..page.num_rows())
                         .filter(|&row| {
-                            let key = |row| {
-                                keys.map(|col| (!col.is_null(row)).then(|| col.value(row)))
-                            };
+                            let key =
+                                |row| keys.map(|col| (!col.is_null(row)).then(|| col.value(row)));
                             key(row) < key(row - 1)
                         })
                         .count();
@@ -359,7 +370,9 @@ impl SinkOperator<TiForthTypes> for SortInput {
                 "phase=sort event=accepted task={task} rows={rows}"
             ));
             if crate::tiforth_window_probe::stop_partition(&self.statement) {
-                self.trace.event(format_args!("phase=sort event=cancel_requested task={task}"));
+                self.trace.event(format_args!(
+                    "phase=sort event=cancel_requested task={task}"
+                ));
             }
         }
         Ok(output)
@@ -531,10 +544,7 @@ impl PartitionRun {
                 vec![PipelineChannel::new(buckets.clone(), vec![])],
                 sink,
             );
-            let result = stage(
-                host.run(&pipeline, dop.get(), &context).await,
-                &scope,
-            );
+            let result = stage(host.run(&pipeline, dop.get(), &context).await, &scope);
             if result.is_err() {
                 for bucket in &buckets.0 {
                     bucket.cancel();

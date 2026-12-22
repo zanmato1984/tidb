@@ -1,6 +1,6 @@
 //! Exercise prepared sessions and the MySQL server's binary FETCH writer in process.
 use super::*;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, fs};
 use tidb_session::domain::{mock_store::MockStoreDomain, resultset_source::TryDetach};
 
@@ -14,7 +14,6 @@ static SERVER_ALLOCATOR: std::alloc::System = std::alloc::System;
 pub(super) fn process_allocator_type() -> &'static str {
     std::any::type_name_of_val(&SERVER_ALLOCATOR)
 }
-
 
 #[derive(Default)]
 struct Packets(Vec<Vec<u8>>);

@@ -377,7 +377,12 @@ impl HostDispatch {
             let [cpu, io_pulls] = self.outlet.queue_step(io, work);
             // Pair with the failure path draining this queue. A concurrent
             // enqueue either precedes that drain or observes the failure.
-            if io && self.failure.as_ref().is_some_and(|f| f.failed.load(Ordering::Acquire)) {
+            if io
+                && self
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.failed.load(Ordering::Acquire))
+            {
                 discard_io(&self.outlet);
                 return Err(());
             }
@@ -660,7 +665,10 @@ impl InputOrderedFailure {
     ) -> SpillFuture<()> {
         let scope = self.0.clone();
         Box::pin(async move {
-            scope.outlet.fail_in_order(&scope.statement, task, error).await;
+            scope
+                .outlet
+                .fail_in_order(&scope.statement, task, error)
+                .await;
             Err(ArrowError::ComputeError("TiDB SQL input failed".into()))
         })
     }
@@ -696,7 +704,9 @@ pub(in crate::driver::physical_builder) fn with_task_errors<R>(
             }
         }
     }
-    let restore = Restore(Some(TASK_ERROR.with(|slot| slot.borrow_mut().replace(None))));
+    let restore = Restore(Some(
+        TASK_ERROR.with(|slot| slot.borrow_mut().replace(None)),
+    ));
     let result = evaluate();
     let error = restore.finish();
     (result, error.flatten())
@@ -804,15 +814,19 @@ impl ReadService {
             // Admission: no native call after a KILL (the statement's kill
             // signal: an atomic read, no lock, stored before any KILL
             // subscription runs), Close or a failure.
-            self.check_stopped().and_then(|()| self.scope.outlet.check_producer()).and_then(|()| {
-                // A panic in the native child is its error, as on the old
-                // HashJoin reader: it must not unwind through a lane, the
-                // waiting thread's help or the driver. The step's scope
-                // already carries the statement's labels.
-                #[cfg(test)]
-                NATIVE_READS_HERE.set(NATIVE_READS_HERE.get() + 1);
-                tidb_driver_error::panic_recovery::recover_worker_panic(|| reader.read_for(task))
-            })
+            self.check_stopped()
+                .and_then(|()| self.scope.outlet.check_producer())
+                .and_then(|()| {
+                    // A panic in the native child is its error, as on the old
+                    // HashJoin reader: it must not unwind through a lane, the
+                    // waiting thread's help or the driver. The step's scope
+                    // already carries the statement's labels.
+                    #[cfg(test)]
+                    NATIVE_READS_HERE.set(NATIVE_READS_HERE.get() + 1);
+                    tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                        reader.read_for(task)
+                    })
+                })
         };
         if !matches!(result, Ok(Some(_))) {
             eof = !ended && matches!(result, Ok(None));
@@ -823,9 +837,8 @@ impl ReadService {
         if let (Ok(Some(page)), Some(pulled)) = (&result, &self.pulled) {
             pulled(page.num_rows());
         }
-        let result = result.map(|page| {
-            page.map(|page| (self.next_seq.fetch_add(1, Ordering::Relaxed), page))
-        });
+        let result = result
+            .map(|page| page.map(|page| (self.next_seq.fetch_add(1, Ordering::Relaxed), page)));
         // The numbers issued in all: none is taken after the end, and every
         // earlier one under an earlier hold of the reader's lock.
         let issued = self.next_seq.load(Ordering::Relaxed);
@@ -1178,7 +1191,10 @@ impl StatementRun {
             scope: Arc::downgrade(&scope),
         };
         let dispatch = HostDispatch::with_io(
-            self.io.clone(), round.step_scope.0.clone(), scope.outlet.clone(), Some(failure),
+            self.io.clone(),
+            round.step_scope.0.clone(),
+            scope.outlet.clone(),
+            Some(failure),
         );
         Ok((round, RunHost { dispatch, scope }))
     }
@@ -1200,7 +1216,10 @@ struct LaneFailure {
 // A failed lane can leave deferred reads holding admissions. Release the
 // captures off the outlet lock: dropping a sender can wake its producer.
 fn discard_io(outlet: &Outlet) {
-    let pending = lock(&outlet.state).help.as_mut().map(|help| std::mem::take(&mut help.io));
+    let pending = lock(&outlet.state)
+        .help
+        .as_mut()
+        .map(|help| std::mem::take(&mut help.io));
     drop(pending);
 }
 
@@ -1216,7 +1235,9 @@ impl Drop for LaneTicket {
             return;
         }
         if let Some(scope) = failure.scope.upgrade() {
-            scope.outlet.interrupt(ExecError::internal("TiForth inner I/O lane failed"));
+            scope
+                .outlet
+                .interrupt(ExecError::internal("TiForth inner I/O lane failed"));
             discard_io(&scope.outlet);
             scope.statement.cancel_coprocessor_workers();
             scope.notify_partition();
@@ -1255,7 +1276,9 @@ fn submit_io(
             io.submit(task)
         }
     };
-    let Some(failure) = failure else { return submit(Box::new(step)) };
+    let Some(failure) = failure else {
+        return submit(Box::new(step));
+    };
     if failure.failed.load(Ordering::Acquire) {
         return Err(());
     }
@@ -1575,7 +1598,10 @@ mod tests {
             });
             outer.flush();
         });
-        assert_eq!(events, ["open outer-before", "open visible", "open outer-after"]);
+        assert_eq!(
+            events,
+            ["open outer-before", "open visible", "open outer-after"]
+        );
     }
 
     /// A native child that counts what the read service's invariants forbid.
@@ -2260,7 +2286,12 @@ mod tests {
                 TaskHintType::Io,
                 move || {
                     let peer: Step = Box::new(move || ran.store(true, Ordering::SeqCst));
-                    lock(&failing.state).help.as_mut().unwrap().io.push_back(peer);
+                    lock(&failing.state)
+                        .help
+                        .as_mut()
+                        .unwrap()
+                        .io
+                        .push_back(peer);
                     failing.fail_producer(
                         &crate::StatementMemory::default(),
                         ExecError::internal("injected native read failure"),
@@ -2516,10 +2547,15 @@ mod tests {
             }
             (n > 1000).then(|| Ok(()))
         }));
-        let ended_at = done.recv_timeout(TIMEOUT).expect("the producer did not end");
+        let ended_at = done
+            .recv_timeout(TIMEOUT)
+            .expect("the producer did not end");
         assert_eq!(ended_at, 6, "the kill was not seen at the next poll");
         assert_eq!(outlet.jobs.carried_polls.load(Ordering::SeqCst), 5);
-        assert!(take_to_end(run).is_err(), "the statement did not end with the kill");
+        assert!(
+            take_to_end(run).is_err(),
+            "the statement did not end with the kill"
+        );
         assert!(statement.check().is_err());
     }
 
@@ -2562,7 +2598,11 @@ mod tests {
             let (taken, after) = done.recv_timeout(TIMEOUT).expect("the run did not end");
             writer.join().unwrap();
             assert!(taken.unwrap(), "the run delivered a page");
-            assert_eq!(outlet.jobs.inline_steps.load(Ordering::SeqCst), 1, "the step was queued");
+            assert_eq!(
+                outlet.jobs.inline_steps.load(Ordering::SeqCst),
+                1,
+                "the step was queued"
+            );
             assert_eq!(*lock(&seen), [subject], "subject {subject}");
             assert_eq!(after, subject, "the writer's subject after the run");
         }
@@ -3694,10 +3734,17 @@ mod tests {
         assert_eq!(value(&first), 1);
         prime(&mut run, &input).unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 2);
-        assert!(lock(&run.run.scope.outlet.state).page.is_some(), "the page waits");
+        assert!(
+            lock(&run.run.scope.outlet.state).page.is_some(),
+            "the page waits"
+        );
         let (second, _) = run.take(1).unwrap().unwrap();
         assert_eq!(value(&second), 2);
-        assert_eq!(reads.load(Ordering::SeqCst), 2, "take delivered the primed page");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "take delivered the primed page"
+        );
     }
 
     // A kill while prime's read is inside the native child: prime returns
@@ -3751,7 +3798,11 @@ mod tests {
         for dest in values.as_mut_bytes().chunks_exact_mut(8) {
             dest.copy_from_slice(&value.to_ne_bytes());
         }
-        let schema = Arc::new(ArrowSchema::new(vec![Field::new("v", DataType::Int64, false)]));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "v",
+            DataType::Int64,
+            false,
+        )]));
         let values = Int64Array::new(values.freeze(), None);
         Arc::new(RecordBatch::try_new(schema, vec![Arc::new(values)]).unwrap())
     }
@@ -3846,13 +3897,17 @@ mod tests {
             while !self.requests(&check) {
                 if Instant::now() > deadline {
                     let state = lock(&self.input.service.state);
-                    let requests = state.requests.iter().map(|request| match request {
-                        Request::Idle => "idle",
-                        Request::Waiting(_) => "waiting",
-                        Request::Ready(Ok(Some(_))) => "page",
-                        Request::Ready(Ok(None)) => "end",
-                        Request::Ready(Err(())) => "failed",
-                    }).collect::<Vec<_>>();
+                    let requests = state
+                        .requests
+                        .iter()
+                        .map(|request| match request {
+                            Request::Idle => "idle",
+                            Request::Waiting(_) => "waiting",
+                            Request::Ready(Ok(Some(_))) => "page",
+                            Request::Ready(Ok(None)) => "end",
+                            Request::Ready(Err(())) => "failed",
+                        })
+                        .collect::<Vec<_>>();
                     panic!("{what}: {requests:?}, queue {:?}", state.queue);
                 }
                 std::thread::sleep(Duration::from_micros(200));
@@ -3888,7 +3943,10 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(state.releasing_inputs, 0, "the release did not finish");
-            assert!(state.pending_releases.is_empty(), "the release did not start");
+            assert!(
+                state.pending_releases.is_empty(),
+                "the release did not start"
+            );
         }
     }
 
@@ -3913,7 +3971,9 @@ mod tests {
         for task in 0..3 {
             assert!(matches!(run.source(task).unwrap(), OpOutput::Blocked(_)));
         }
-        entered.recv_timeout(TIMEOUT).expect("the first read did not start");
+        entered
+            .recv_timeout(TIMEOUT)
+            .expect("the first read did not start");
         let statement = run.statement.clone();
         let killer = std::thread::spawn(move || {
             statement
@@ -3930,26 +3990,39 @@ mod tests {
         // the later ones take its end (the writer receives the KILL).
         run.wait_for("a task did not stop", |requests| {
             requests.len() == 3
-                && requests.iter().all(|request| is_failed(request) || is_end(request))
+                && requests
+                    .iter()
+                    .all(|request| is_failed(request) || is_end(request))
                 && requests.iter().any(is_failed)
         });
         assert!(
             !lock(&run.run.run.scope.outlet.state).closed,
             "the outlet was closed: not the window before the subscription"
         );
-        assert_eq!(run.reads.load(Ordering::SeqCst), 1, "a native read after the KILL");
+        assert_eq!(
+            run.reads.load(Ordering::SeqCst),
+            1,
+            "a native read after the KILL"
+        );
         assert_eq!(run.ready_pages(), 0);
         for task in 0..3 {
             let taken = run.source(task);
             assert!(
-                !matches!(taken, Ok(OpOutput::SourcePipeHasMore(_) | OpOutput::Blocked(_))),
+                !matches!(
+                    taken,
+                    Ok(OpOutput::SourcePipeHasMore(_) | OpOutput::Blocked(_))
+                ),
                 "task {task} did not stop"
             );
         }
         hold.release();
         killer.join().unwrap();
         run.released();
-        assert_eq!(run.reads.load(Ordering::SeqCst), 1, "a native read after the KILL");
+        assert_eq!(
+            run.reads.load(Ordering::SeqCst),
+            1,
+            "a native read after the KILL"
+        );
     }
 
     // Two pages read and not taken wait in their tasks' `Ready` requests. A
@@ -3966,13 +4039,22 @@ mod tests {
         }
         run.wait_for("the reads did not finish", |requests| {
             requests.len() == 2
-                && requests.iter().all(|request| matches!(request, Request::Ready(Ok(Some(_)))))
+                && requests
+                    .iter()
+                    .all(|request| matches!(request, Request::Ready(Ok(Some(_)))))
         });
-        assert!(run.statement.bytes_consumed() > before, "the pages are charged");
+        assert!(
+            run.statement.bytes_consumed() > before,
+            "the pages are charged"
+        );
         run.kill();
         run.released();
         assert_eq!(run.ready_pages(), 0);
-        assert_eq!(run.statement.bytes_consumed(), before, "the read pages were not released");
+        assert_eq!(
+            run.statement.bytes_consumed(),
+            before,
+            "the read pages were not released"
+        );
         assert!(run.source(0).is_err());
     }
 
@@ -4017,12 +4099,16 @@ mod tests {
         let run = direct_input(Some((1, inside, held)));
         let before = run.statement.bytes_consumed();
         assert!(matches!(run.source(0).unwrap(), OpOutput::Blocked(_)));
-        entered.recv_timeout(TIMEOUT).expect("the read did not start");
+        entered
+            .recv_timeout(TIMEOUT)
+            .expect("the read did not start");
         run.kill();
         run.released();
         release.send(()).unwrap();
         run.wait_for("the read did not finish", |requests| {
-            requests.first().is_some_and(|request| !matches!(request, Request::Waiting(_)))
+            requests
+                .first()
+                .is_some_and(|request| !matches!(request, Request::Waiting(_)))
         });
         assert_eq!(run.ready_pages(), 0, "the page waits in Ready");
         // The step releases the page after it leaves the state lock, before
@@ -4050,13 +4136,20 @@ mod tests {
         }));
         let before = run.statement.bytes_consumed();
         assert!(matches!(run.source(0).unwrap(), OpOutput::Blocked(_)));
-        entered.recv_timeout(TIMEOUT).expect("the read did not return");
-        assert!(run.statement.bytes_consumed() > before, "the page is charged");
+        entered
+            .recv_timeout(TIMEOUT)
+            .expect("the read did not return");
+        assert!(
+            run.statement.bytes_consumed() > before,
+            "the page is charged"
+        );
         run.kill();
         run.released();
         release.send(()).unwrap();
         run.wait_for("the read did not finish", |requests| {
-            requests.first().is_some_and(|request| !matches!(request, Request::Waiting(_)))
+            requests
+                .first()
+                .is_some_and(|request| !matches!(request, Request::Waiting(_)))
         });
         assert_eq!(run.ready_pages(), 0, "the page waits in Ready");
         // The step releases the page after it leaves the state lock, before
@@ -4078,20 +4171,33 @@ mod tests {
         }
         run.wait_for("the reads did not finish", |requests| {
             requests.len() == 2
-                && requests.iter().all(|request| matches!(request, Request::Ready(Ok(Some(_)))))
+                && requests
+                    .iter()
+                    .all(|request| matches!(request, Request::Ready(Ok(Some(_)))))
         });
         lock(&run.run.run.scope.outlet.state).pool_releases_stalled = true;
         run.kill();
         assert_eq!(run.ready_pages(), 2, "the release ran without the pool");
         assert!(run.statement.bytes_consumed() > before);
-        let DirectInput { run: statement_run, statement, input, _host, .. } = run;
+        let DirectInput {
+            run: statement_run,
+            statement,
+            input,
+            _host,
+            ..
+        } = run;
         let (dropped, done) = mpsc::channel();
         std::thread::spawn(move || {
             drop(statement_run);
             dropped.send(()).unwrap();
         });
-        done.recv_timeout(TIMEOUT).expect("the run's drop waited for the pool");
-        assert_eq!(statement.bytes_consumed(), before, "the read pages were not released");
+        done.recv_timeout(TIMEOUT)
+            .expect("the run's drop waited for the pool");
+        assert_eq!(
+            statement.bytes_consumed(),
+            before,
+            "the read pages were not released"
+        );
         drop((input, _host));
     }
 
@@ -4215,7 +4321,10 @@ mod tests {
                     return Err(ExecError::internal("injected native read failure"));
                 }
             }
-            Ok(Some(charged_page(&self.memory, i64::try_from(read).unwrap())))
+            Ok(Some(charged_page(
+                &self.memory,
+                i64::try_from(read).unwrap(),
+            )))
         }
     }
 
@@ -4304,7 +4413,9 @@ mod tests {
                 .map(drop)
                 .map_err(|error| ExecError::internal(error.to_string()))
         });
-        entered.recv_timeout(TIMEOUT).expect("the first page was not held");
+        entered
+            .recv_timeout(TIMEOUT)
+            .expect("the first page was not held");
         assert!(
             wait_state(&run, |state| ordered_waiting(state) == waiting),
             "the later pages did not wait"
@@ -4322,10 +4433,9 @@ mod tests {
     }
 
     fn ordered_waiting(state: &OutletState) -> usize {
-        state
-            .order
-            .as_ref()
-            .map_or(0, |order| order.waiting.iter().filter(|w| w.is_some()).count())
+        state.order.as_ref().map_or(0, |order| {
+            order.waiting.iter().filter(|w| w.is_some()).count()
+        })
     }
 
     impl OrderedRun {
@@ -4348,15 +4458,23 @@ mod tests {
             while self.statement.bytes_consumed() != 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_micros(200));
             }
-            assert_eq!(self.statement.bytes_consumed(), 0, "a page was not released");
+            assert_eq!(
+                self.statement.bytes_consumed(),
+                0,
+                "a page was not released"
+            );
             assert_eq!(self.reads.load(Ordering::SeqCst), reads);
-            let error = self.run.take(1).expect_err("the writer did not receive the failure");
+            let error = self
+                .run
+                .take(1)
+                .expect_err("the writer did not receive the failure");
             let (dropped, done) = mpsc::channel();
             std::thread::spawn(move || {
                 drop(self.run);
                 dropped.send(()).unwrap();
             });
-            done.recv_timeout(TIMEOUT).expect("the writer's join did not return");
+            done.recv_timeout(TIMEOUT)
+                .expect("the writer's join did not return");
             error
         }
     }
@@ -4410,7 +4528,10 @@ mod tests {
         // must come back to its caller, not into the panicked task's slot.
         let error = tidb_terror::MysqlError::unknown("after the panic");
         let returned = super::keep_task_error(error);
-        assert!(returned.is_some(), "the panicked task's slot kept the error");
+        assert!(
+            returned.is_some(),
+            "the panicked task's slot kept the error"
+        );
         // And a task's slot still works and is cleared afterwards.
         let ((), kept) = super::with_task_errors(|| {
             assert!(super::keep_task_error(tidb_terror::MysqlError::unknown("kept")).is_none());
@@ -4437,7 +4558,9 @@ mod tests {
             let result = host.run(&pipeline, tasks, &context::<TiForthTypes>()).await;
             drop(pipeline);
             host.join().await;
-            result.map(drop).map_err(|e| ExecError::internal(e.to_string()))
+            result
+                .map(drop)
+                .map_err(|e| ExecError::internal(e.to_string()))
         });
         run
     }
@@ -4446,7 +4569,12 @@ mod tests {
     fn stale_read_returning_across_close_is_refunded_before_reopen() {
         for peer_error in [false, true] {
             let statement = crate::StatementMemory::default().with_coprocessor_worker_scope();
-            let usage = || (statement.stmt_tracker().bytes_consumed(), statement.bytes_consumed());
+            let usage = || {
+                (
+                    statement.stmt_tracker().bytes_consumed(),
+                    statement.bytes_consumed(),
+                )
+            };
             let baseline = usage();
             let (fail, failing) = mpsc::channel();
             let reader = OrderedCharged {
@@ -4463,14 +4591,24 @@ mod tests {
                     held.recv_timeout(TIMEOUT).expect("release the first read");
                 }
             });
-            let old = stale_read_run(&statement, reader, if peer_error { 2 } else { 1 }, Some(stop));
-            entered.recv_timeout(TIMEOUT).expect("first page has been read");
+            let old = stale_read_run(
+                &statement,
+                reader,
+                if peer_error { 2 } else { 1 },
+                Some(stop),
+            );
+            entered
+                .recv_timeout(TIMEOUT)
+                .expect("first page has been read");
             assert!(usage().0 > baseline.0);
             let token = statement.coprocessor_request_cancellation();
             let outlet = old.outlet().clone();
             if peer_error {
                 fail.send(()).unwrap();
-                assert!(wait_state(&old, |state| state.error.is_some()), "peer did not fail");
+                assert!(
+                    wait_state(&old, |state| state.error.is_some()),
+                    "peer did not fail"
+                );
             }
 
             // Keep holding the charged page until Close is under way. Snapshot
@@ -4485,11 +4623,16 @@ mod tests {
                 let early = done.recv_timeout(Duration::from_millis(100));
                 release.send(()).unwrap();
                 let outstanding = match early {
-                    Ok(bytes) => panic!("Close returned with the native read held: {bytes:?} bytes"),
+                    Ok(bytes) => {
+                        panic!("Close returned with the native read held: {bytes:?} bytes")
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => done.recv_timeout(TIMEOUT).unwrap(),
                     Err(error) => panic!("closing thread disconnected: {error}"),
                 };
-                assert_eq!(outstanding, baseline, "Close returned with the old page charged");
+                assert_eq!(
+                    outstanding, baseline,
+                    "Close returned with the old page charged"
+                );
             });
             assert_eq!(lock(&outlet.state).accepted, 0, "old page was published");
             let terminal = outlet.take_rows(256, &mut Proof::Off);
@@ -4497,7 +4640,10 @@ mod tests {
                 let error = terminal.err().expect("missing original error");
                 let mysql = crate::driver::DriverError::from(error).to_mysql_error();
                 let expected = ExecError::internal("injected native read failure");
-                assert_eq!(mysql, crate::driver::DriverError::from(expected).to_mysql_error());
+                assert_eq!(
+                    mysql,
+                    crate::driver::DriverError::from(expected).to_mysql_error()
+                );
             } else {
                 assert!(terminal.unwrap().is_none());
             }
@@ -4513,7 +4659,11 @@ mod tests {
             {
                 let (page, rows) = reopened.take(256).unwrap().expect("reopened page");
                 assert_eq!(rows, 0..256);
-                let values = page.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let values = page
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
                 assert!(values.iter().all(|v| v == Some(2)));
             }
             assert!(reopened.take(256).unwrap().is_none());
@@ -4544,7 +4694,10 @@ mod tests {
 
         let first = blocked();
         entered.recv_timeout(TIMEOUT).unwrap();
-        assert!(Arc::ptr_eq(&first, &blocked()), "repeat poll replaced the first wait");
+        assert!(
+            Arc::ptr_eq(&first, &blocked()),
+            "repeat poll replaced the first wait"
+        );
         release.send(()).unwrap();
         run.wait_for("first read did not resume", |_| first.is_resumed());
         take_value(1);
@@ -4552,7 +4705,10 @@ mod tests {
         let second = blocked();
         entered.recv_timeout(TIMEOUT).unwrap();
         first.resume();
-        assert!(!second.is_resumed(), "the old resumer satisfied the next wait");
+        assert!(
+            !second.is_resumed(),
+            "the old resumer satisfied the next wait"
+        );
         assert!(Arc::ptr_eq(&second, &blocked()));
         release.send(()).unwrap();
         run.wait_for("second read did not resume", |_| second.is_resumed());
@@ -4574,7 +4730,8 @@ mod tests {
     impl NativeRead for FiniteCharged {
         fn read(&mut self) -> Result<Option<Page>, ExecError> {
             let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok((read <= self.pages).then(|| charged_page(&self.memory, i64::try_from(read).unwrap())))
+            Ok((read <= self.pages)
+                .then(|| charged_page(&self.memory, i64::try_from(read).unwrap())))
         }
     }
 
@@ -4680,7 +4837,8 @@ mod tests {
         assert!(pipes[0].has_drain(), "the drain is forwarded");
         let sink = host.statement_outlet::<TiForthTypes>(TASKS);
         run.spawn(async move {
-            let pipeline = Pipeline::new("tail-test", vec![PipelineChannel::new(input, pipes)], sink);
+            let pipeline =
+                Pipeline::new("tail-test", vec![PipelineChannel::new(input, pipes)], sink);
             let result = host.run(&pipeline, TASKS, &context::<TiForthTypes>()).await;
             drop(pipeline);
             host.join().await;
@@ -4688,7 +4846,9 @@ mod tests {
                 .map(drop)
                 .map_err(|error| ExecError::internal(error.to_string()))
         });
-        entered.recv_timeout(TIMEOUT).expect("the first page was not held");
+        entered
+            .recv_timeout(TIMEOUT)
+            .expect("the first page was not held");
         assert!(
             wait_state(&run, |state| {
                 let order = state.order.as_ref().unwrap();
@@ -4732,9 +4892,13 @@ mod tests {
         for (wrapped, fill) in [(false, false), (true, false), (false, true), (true, true)] {
             let at = format!("wrapped {wrapped} fill {fill}");
             let run = tail_run(wrapped, fill, false);
-            assert!(run.statement.bytes_consumed() > 0, "{at}: the pages are charged");
+            assert!(
+                run.statement.bytes_consumed() > 0,
+                "{at}: the pages are charged"
+            );
             run.release.send(()).unwrap();
-            let values = delivered_values(&run.run).unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let values =
+                delivered_values(&run.run).unwrap_or_else(|error| panic!("{at}: {error:?}"));
             assert_eq!(values[..2], [1, 2], "{at}: {values:?}");
             let mut tail = values[2..].to_vec();
             tail.sort_unstable();
@@ -4746,7 +4910,11 @@ mod tests {
             while statement.bytes_consumed() != 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_micros(200));
             }
-            assert_eq!(statement.bytes_consumed(), 0, "{at}: a page was not released");
+            assert_eq!(
+                statement.bytes_consumed(),
+                0,
+                "{at}: a page was not released"
+            );
         }
     }
 
@@ -4790,11 +4958,15 @@ mod tests {
         let token = host.statement().coprocessor_request_cancellation();
         let dispatch = host.dispatch.clone();
         let (peer, seen) = mpsc::channel();
-        host.dispatch.spawn(true, move || {
-            // This admitted read is deferred until the current pull exits.
-            dispatch.spawn(true, move || peer.send(()).unwrap()).unwrap();
-            panic!("injected lane failure");
-        }).unwrap();
+        host.dispatch
+            .spawn(true, move || {
+                // This admitted read is deferred until the current pull exits.
+                dispatch
+                    .spawn(true, move || peer.send(()).unwrap())
+                    .unwrap();
+                panic!("injected lane failure");
+            })
+            .unwrap();
         assert!(token.unary_cancellation().wait_timeout(TIMEOUT));
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(lock(&host.dispatch.drain.state).active, 0);
@@ -4817,7 +4989,9 @@ mod tests {
             let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
             drop(pipeline);
             host.join().await;
-            result.map(drop).map_err(|e| ExecError::internal(e.to_string()))
+            result
+                .map(drop)
+                .map_err(|e| ExecError::internal(e.to_string()))
         });
     }
 
@@ -4834,12 +5008,18 @@ mod tests {
         let (inside, entered) = mpsc::channel();
         let (release, held) = mpsc::channel();
         let baseline = statement.bytes_consumed();
-        start_reader(&round, host, ChargedRead {
-            memory: memory.clone(),
-            reads: reads.clone(),
-            hold: Some((1, inside, held)),
-        });
-        entered.recv_timeout(TIMEOUT).expect("I/O lane entered native next");
+        start_reader(
+            &round,
+            host,
+            ChargedRead {
+                memory: memory.clone(),
+                reads: reads.clone(),
+                hold: Some((1, inside, held)),
+            },
+        );
+        entered
+            .recv_timeout(TIMEOUT)
+            .expect("I/O lane entered native next");
         let (done, closed) = mpsc::channel();
         let join = std::thread::spawn(move || {
             drop(round);
@@ -4849,13 +5029,23 @@ mod tests {
         assert!(request.unary_cancellation().wait_timeout(TIMEOUT));
         assert!(matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty)));
         release.send(()).unwrap();
-        let mut worker = closed.recv_timeout(TIMEOUT).expect("close waited past one read");
+        let mut worker = closed
+            .recv_timeout(TIMEOUT)
+            .expect("close waited past one read");
         join.join().unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(statement.bytes_consumed(), baseline);
         assert!(!parent.is_cancelled());
         let (mut round, host) = worker.begin(&statement, 7, on_demand()).unwrap();
-        start_reader(&round, host, FiniteCharged { memory, reads, pages: 2 });
+        start_reader(
+            &round,
+            host,
+            FiniteCharged {
+                memory,
+                reads,
+                pages: 2,
+            },
+        );
         assert_eq!(value(&round.take(256).unwrap().unwrap().0), 2);
         assert!(round.take(256).unwrap().is_none());
         drop(round);
@@ -4873,7 +5063,11 @@ mod tests {
         let (mut b, hb) = right.begin(&statement, 7, on_demand()).unwrap();
         let request = hb.statement().coprocessor_request_cancellation();
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let reader = || ChargedRead { memory: memory.clone(), reads: Arc::default(), hold: None };
+        let reader = || ChargedRead {
+            memory: memory.clone(),
+            reads: Arc::default(),
+            hold: None,
+        };
         start_reader(&a, ha, reader());
         start_reader(&b, hb, reader());
         drop(a);
@@ -4883,7 +5077,9 @@ mod tests {
         let (mut a, ha) = left.begin(&statement, 7, on_demand()).unwrap();
         let reopened = ha.statement().coprocessor_request_cancellation();
         start_reader(&a, ha, reader());
-        statement.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+        statement
+            .sql_killer()
+            .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
         assert!(a.take(256).is_err());
         assert!(b.take(256).is_err());
         assert!(request.is_cancelled() && reopened.is_cancelled());
@@ -4924,7 +5120,8 @@ mod tests {
                 pool.submit(move || {
                     start.send(()).unwrap();
                     let _ = held.recv_timeout(TIMEOUT);
-                }).unwrap();
+                })
+                .unwrap();
                 started.recv_timeout(TIMEOUT).unwrap();
                 occupied.push((release, pool));
             }
@@ -4935,19 +5132,27 @@ mod tests {
                 let ready = ready.clone();
                 let (release, held) = mpsc::channel();
                 gates.push(release);
-                workers.submit(move || {
-                    let statement = crate::StatementMemory::default();
-                    let mut worker = StatementRun::new();
-                    writer_takes_no_steps(true);
-                    let (mut round, host) = worker.begin(&statement, 7, read_ahead()).unwrap();
-                    writer_takes_no_steps(false);
-                    start_reader(&round, host, Gate {
-                        worker: std::thread::current().id(), ready, held,
-                    });
-                    assert!(round.take(1).unwrap().is_none());
-                    drop(round);
-                    worker.wait().unwrap();
-                }).unwrap();
+                workers
+                    .submit(move || {
+                        let statement = crate::StatementMemory::default();
+                        let mut worker = StatementRun::new();
+                        writer_takes_no_steps(true);
+                        let (mut round, host) = worker.begin(&statement, 7, read_ahead()).unwrap();
+                        writer_takes_no_steps(false);
+                        start_reader(
+                            &round,
+                            host,
+                            Gate {
+                                worker: std::thread::current().id(),
+                                ready,
+                                held,
+                            },
+                        );
+                        assert!(round.take(1).unwrap().is_none());
+                        drop(round);
+                        worker.wait().unwrap();
+                    })
+                    .unwrap();
             }
             drop(ready);
             let mut threads = HashSet::new();
@@ -4955,7 +5160,9 @@ mod tests {
                 let (worker, io) = all.recv_timeout(TIMEOUT / 2).expect("starved inner lane");
                 assert!(threads.insert(worker) && threads.insert(io));
             }
-            for gate in gates { gate.send(()).unwrap(); }
+            for gate in gates {
+                gate.send(()).unwrap();
+            }
             workers.wait();
             for (release, pool) in occupied {
                 release.send(()).unwrap();
@@ -4978,7 +5185,9 @@ mod tests {
             let _ = held.recv();
         })
         .unwrap();
-        started.recv_timeout(TIMEOUT).expect("the lane's task did not start");
+        started
+            .recv_timeout(TIMEOUT)
+            .expect("the lane's task did not start");
         let queued_before = QUEUED_FROM_POOL.load(Ordering::SeqCst);
         let (ran_on, ran) = mpsc::channel();
         let pool_lane = Arc::clone(&lane);
@@ -4997,7 +5206,9 @@ mod tests {
         );
         release.send(()).unwrap();
         assert_eq!(
-            ran.recv_timeout(TIMEOUT).expect("the queued work never ran").as_deref(),
+            ran.recv_timeout(TIMEOUT)
+                .expect("the queued work never ran")
+                .as_deref(),
             Some("tidb-tiforth-full-lane-test")
         );
         lane.wait();
@@ -5029,7 +5240,9 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 panic!("hung: the quota KILL waited for the lane under the action lock")
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("the scenario failed (see its panic above)"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the scenario failed (see its panic above)")
+            }
         }
     }
 
@@ -5040,8 +5253,12 @@ mod tests {
         let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
         let _subscription = scope.subscribe();
         let lane = Arc::new(LanePool::new("tidb-tiforth-quota-kill-test", 1));
-        let _dispatch =
-            HostDispatch::with_io(lane.clone(), StepScope::capture(None, false), outlet.clone(), None);
+        let _dispatch = HostDispatch::with_io(
+            lane.clone(),
+            StepScope::capture(None, false),
+            outlet.clone(),
+            None,
+        );
         // Queued while no writer waits: the gate is closed, so no lane pull
         // yet. The close opens the gate and hands this step to the lane.
         let (queued_ran, queued) = mpsc::channel();
@@ -5067,7 +5284,9 @@ mod tests {
             let _ = read_charged.send(());
         })
         .unwrap();
-        started.recv_timeout(TIMEOUT).expect("the read did not start");
+        started
+            .recv_timeout(TIMEOUT)
+            .expect("the read did not start");
 
         // Another statement thread crosses the quota: CancelOnExceed kills
         // the statement from inside the action lock.
@@ -5082,7 +5301,10 @@ mod tests {
         // whichever of the two comes first.
         let deadline = Instant::now() + TIMEOUT;
         while !lock(&outlet.state).closed {
-            assert!(Instant::now() < deadline, "the quota KILL never closed the run");
+            assert!(
+                Instant::now() < deadline,
+                "the quota KILL never closed the run"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
         rows_ready.send(()).unwrap();
@@ -5090,15 +5312,21 @@ mod tests {
         killed
             .recv_timeout(TIMEOUT)
             .expect("the quota KILL waited for the lane under the action lock");
-        charged.recv_timeout(TIMEOUT).expect("the read's charge never returned");
-        queued.recv_timeout(TIMEOUT).expect("the handed-off I/O step never ran");
+        charged
+            .recv_timeout(TIMEOUT)
+            .expect("the read's charge never returned");
+        queued
+            .recv_timeout(TIMEOUT)
+            .expect("the handed-off I/O step never ran");
         killer.join().unwrap();
         lane.wait();
         let Err(error) = outlet.take(1, &mut Proof::Off) else {
             panic!("the KILL did not fail the writer");
         };
         assert_eq!(
-            crate::driver::DriverError::from(error).to_mysql_error().code,
+            crate::driver::DriverError::from(error)
+                .to_mysql_error()
+                .code,
             8175,
             "the quota KILL is the writer's error"
         );

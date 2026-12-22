@@ -61,7 +61,6 @@ impl AdvisoryLockError {
     }
 }
 
-
 /// One acquired backend lock. Dropping it must release the physical lock.
 pub trait AdvisoryLockLease: Send {
     /// Releases the physical lock now.
@@ -221,9 +220,11 @@ impl AdvisoryLockPermit {
                     lease: self.lease.take().unwrap(),
                 });
             }
-            _ => return Err(AdvisoryLockError::Internal(
-                "advisory lock ownership changed before delivery".to_owned(),
-            )),
+            _ => {
+                return Err(AdvisoryLockError::Internal(
+                    "advisory lock ownership changed before delivery".to_owned(),
+                ))
+            }
         }
         Ok(())
     }
@@ -344,7 +345,11 @@ impl AdvisoryLockSession {
         let lease = service
             .map(|service| service.acquire_cancellable(&name, timeout, cancellation))
             .transpose()?;
-        Ok(AdvisoryLockPermit { session: self.clone(), name, lease })
+        Ok(AdvisoryLockPermit {
+            session: self.clone(),
+            name,
+            lease,
+        })
     }
 
     /// Returns the source-visible owner: this connection's id, `1` for a

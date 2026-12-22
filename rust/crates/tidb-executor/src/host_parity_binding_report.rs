@@ -1,5 +1,5 @@
 //! Finish the statement before persisting its normalized actual object references.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tiforth_functions::scalar::host_parity_binding;
 
 pub(super) fn finish(id: &str, input_rows: usize, output_rows: usize) -> (Value, Vec<String>) {

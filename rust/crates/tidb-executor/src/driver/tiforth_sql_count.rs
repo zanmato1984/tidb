@@ -1,12 +1,12 @@
 //! Private, default-off physical binding for one serial grouped COUNT.
 
+use super::tiforth_routes;
 #[cfg(feature = "tiforth-product-hash-agg")]
 use super::tiforth_sql_projection::{
     inner::ReopenRounds,
     tiforth_sql_push::host_run::{NativeRead, RunOptions, StatementRound},
 };
 use super::tiforth_tasks::SpillKind;
-use super::tiforth_routes;
 use super::*;
 use crate::ExecError;
 use arrow_array::{Int64Array, RecordBatch};
@@ -399,7 +399,9 @@ fn build_count(
         child = if state.untraced {
             executor
         } else {
-            state.decisions.native(input_plan, "R33", "hash_agg.cast_projection");
+            state
+                .decisions
+                .native(input_plan, "R33", "hash_agg.cast_projection");
             state.meter(input_plan, executor, ctx.statement_memory())
         };
     }
@@ -584,7 +586,9 @@ fn build_count(
     if ordinary_reader {
         state.decisions.native_declined(agg_plan, "R38");
     } else {
-        state.decisions.native(agg_plan, "R32", "hash_agg.reader_capability");
+        state
+            .decisions
+            .native(agg_plan, "R32", "hash_agg.reader_capability");
     }
     let native = build_agg_from_child_exec(
         agg_plan,

@@ -343,8 +343,15 @@ macro_rules! row_budget_event {
     ($phase:literal, $bytes:expr, $tracker:ident) => {{
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ENABLED.get_or_init(|| std::env::var_os("TIFORTH_ROW_BUDGET_TRACE").is_some()) {
-            eprintln!("TIFORTH_ROW_ALLOCATION {} {} {} {} {} {}", $phase, $bytes,
-                $tracker.label(), $tracker.bytes_consumed(), $tracker.max_consumed(), $tracker.bytes_released());
+            eprintln!(
+                "TIFORTH_ROW_ALLOCATION {} {} {} {} {} {}",
+                $phase,
+                $bytes,
+                $tracker.label(),
+                $tracker.bytes_consumed(),
+                $tracker.max_consumed(),
+                $tracker.bytes_released()
+            );
         }
     }};
 }
@@ -462,7 +469,11 @@ impl RetainedBytes {
         assert!(self._origin.owner.same(&target._origin.owner));
         let bytes = i64::try_from(bytes).expect("retained object bytes fit the tracker");
         assert!(bytes <= self._origin.bytes);
-        target._origin.bytes = target._origin.bytes.checked_add(bytes).expect("retained owner bytes");
+        target._origin.bytes = target
+            ._origin
+            .bytes
+            .checked_add(bytes)
+            .expect("retained owner bytes");
         self._origin.bytes -= bytes;
     }
 }
@@ -779,8 +790,8 @@ fn charge_bytes(layout: Layout) -> Result<i64, MemoryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering::SeqCst;
     use std::sync::Barrier;
+    use std::sync::atomic::Ordering::SeqCst;
     use tidb_vardef::OomAction;
     use tidb_variable::mem_quota::SessionMemory;
 
@@ -1010,13 +1021,20 @@ mod tests {
         let second = host.try_allocate(request, SITE).unwrap();
         let third = host.try_allocate(request, SITE).unwrap();
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 4 * class);
-        assert!(matches!(host.try_allocate(request, SITE), Err(MemoryError::Denied)));
+        assert!(matches!(
+            host.try_allocate(request, SITE),
+            Err(MemoryError::Denied)
+        ));
         assert_eq!(host_parity_take_refusal(&stmt), Some((SITE, class)));
         assert_eq!(floor.charges(), (4 * class, 4 * class, 4 * class));
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 4 * class);
         drop(first);
         floor.set_floor(class);
-        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 3 * class, "not the live bytes above the floor");
+        assert_eq!(
+            stmt.stmt_tracker().bytes_consumed(),
+            3 * class,
+            "not the live bytes above the floor"
+        );
         floor.set_floor(0);
         drop((second, third, retained));
         assert_eq!(floor.charges(), (0, 0, 0));
@@ -1024,7 +1042,11 @@ mod tests {
         floor.set_floor(class);
         drop(host);
         drop(floor);
-        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0, "a dropped floor stays charged");
+        assert_eq!(
+            stmt.stmt_tracker().bytes_consumed(),
+            0,
+            "a dropped floor stays charged"
+        );
     }
 
     // A recorded grant under a floor charges 0; the one above it, its excess.
@@ -1041,7 +1063,10 @@ mod tests {
         let first = host.try_allocate(request, SITE).unwrap();
         let second = host.try_allocate(request, SITE).unwrap();
         let site = SITE;
-        assert_eq!(host_parity_take_grants(&stmt), [(site, class, 0), (site, class, class / 2)]);
+        assert_eq!(
+            host_parity_take_grants(&stmt),
+            [(site, class, 0), (site, class, class / 2)]
+        );
         drop((first, second, host));
         floor.set_floor(0);
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
@@ -1062,10 +1087,16 @@ mod tests {
         let first = host.try_allocate(request, SITE).unwrap();
         assert_eq!(host_parity_recorded_grants(&stmt), Some(1));
         assert!(stmt.check().is_ok());
-        assert!(matches!(host.try_allocate(request, other), Err(MemoryError::Denied)));
+        assert!(matches!(
+            host.try_allocate(request, other),
+            Err(MemoryError::Denied)
+        ));
         assert_eq!(host_parity_take_refusal(&stmt), Some((other, class)));
         let site = SITE;
-        assert_eq!(host_parity_take_grants(&stmt), [(site, class, class), (other, class, class)]);
+        assert_eq!(
+            host_parity_take_grants(&stmt),
+            [(site, class, class), (other, class, class)]
+        );
         assert_eq!(host_parity_recorded_grants(&stmt), None);
         assert_eq!(stmt.session_tracker().get_bytes_limit(), 1 << 20);
         drop((first, host));
@@ -1086,7 +1117,10 @@ mod tests {
         assert!(stmt.check().is_ok());
         floor.charge_floor(&stmt, 4000);
         assert!(stmt.check().is_err(), "the raised floor was not refused");
-        assert_eq!(host_parity_take_refusal(&stmt), Some((NATIVE_CHARGE_SITE, 3950)));
+        assert_eq!(
+            host_parity_take_refusal(&stmt),
+            Some((NATIVE_CHARGE_SITE, 3950))
+        );
         assert_eq!(stmt.session_tracker().get_bytes_limit(), 1 << 20);
         floor.set_floor(0);
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);

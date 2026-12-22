@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 use tidb_datatype::{Datum, FieldTypeCode};
-use tidb_executor_join::joiner::{JoinType, JoinerChunkSizes, new_joiner};
+use tidb_executor_join::joiner::{new_joiner, JoinType, JoinerChunkSizes};
 use tidb_expr::column::{Column, CorrelatedColumn};
 
 // One-chunk outer fixture; production no longer composes serial lanes.

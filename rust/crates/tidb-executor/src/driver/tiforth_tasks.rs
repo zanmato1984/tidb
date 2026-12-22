@@ -210,12 +210,17 @@ mod tests {
                                 track_aggregate_memory_usage: track,
                                 enable_parallel_hashagg_spill: parallel_spill,
                             };
-                            let expected = match (serial, track && tmp, parallel_spill && !distinct) {
+                            let expected = match (serial, track && tmp, parallel_spill && !distinct)
+                            {
                                 (true, true, _) => NativeAggSpill::Serial,
                                 (false, true, true) => NativeAggSpill::Parallel,
                                 _ => NativeAggSpill::None,
                             };
-                            assert_eq!(gates.soft_limit_spill(tmp), expected, "{gates:?} tmp {tmp}");
+                            assert_eq!(
+                                gates.soft_limit_spill(tmp),
+                                expected,
+                                "{gates:?} tmp {tmp}"
+                            );
                         }
                     }
                 }
@@ -234,8 +239,15 @@ mod tests {
         use tidb_expr::{column::Column, expression::Expression};
         use tidb_expression_aggregation::{names, AggFuncDesc};
         let column = || Expression::Column(Column::new(1, FieldType::new(FieldTypeCode::LongLong)));
-        let count = AggFuncDesc::new(&tidb_exprctx::NoColumns, names::COUNT, vec![column()], false).unwrap();
-        let distinct = AggFuncDesc::new(&tidb_exprctx::NoColumns, names::COUNT, vec![column()], true).unwrap();
+        let count = AggFuncDesc::new(
+            &tidb_exprctx::NoColumns,
+            names::COUNT,
+            vec![column()],
+            false,
+        )
+        .unwrap();
+        let distinct =
+            AggFuncDesc::new(&tidb_exprctx::NoColumns, names::COUNT, vec![column()], true).unwrap();
         use SpillKind::{None as Resident, SerialSpill, Spilling};
         // (partial, final), DISTINCT, temporary storage
         //   -> tasks, spill kind, grouped routes, scalar routes
@@ -260,7 +272,11 @@ mod tests {
             let ctx = crate::StmtContext::for_query()
                 .with_hashagg_concurrency_values(partial, final_)
                 .with_tmp_storage_on_oom(tmp);
-            let descriptors = [if has_distinct { distinct.clone() } else { count.clone() }];
+            let descriptors = [if has_distinct {
+                distinct.clone()
+            } else {
+                count.clone()
+            }];
             let native = super::super::native_hash_agg(&descriptors, &ctx);
             let plan = tiforth_tasks(NativeWorkers::HashAgg {
                 workers: native.workers,
@@ -268,7 +284,11 @@ mod tests {
                 global_group_concat: false,
             });
             let at = format!("({partial},{final_}) distinct {has_distinct} tmp {tmp}");
-            assert_eq!((plan.tasks.get(), plan.spill, plan.ordered), (tasks, spill, tasks == 1), "{at}");
+            assert_eq!(
+                (plan.tasks.get(), plan.spill, plan.ordered),
+                (tasks, spill, tasks == 1),
+                "{at}"
+            );
             assert_eq!(plan.build_tasks, plan.tasks, "{at}");
             assert_eq!(
                 (plan.hash_agg_routes(true), plan.hash_agg_routes(false)),
@@ -310,12 +330,24 @@ mod tests {
         use tidb_expr::{column::Column, expression::Expression};
         use tidb_expression_aggregation::{names, AggFuncDesc, ByItems};
         let column = || Expression::Column(Column::new(1, FieldType::new(FieldTypeCode::LongLong)));
-        let count = AggFuncDesc::new(&tidb_exprctx::NoColumns, names::COUNT, vec![column()], false).unwrap();
-        let mut ordered = AggFuncDesc::new(&tidb_exprctx::NoColumns, names::GROUP_CONCAT, vec![column()], false)
-            .unwrap();
+        let count = AggFuncDesc::new(
+            &tidb_exprctx::NoColumns,
+            names::COUNT,
+            vec![column()],
+            false,
+        )
+        .unwrap();
+        let mut ordered = AggFuncDesc::new(
+            &tidb_exprctx::NoColumns,
+            names::GROUP_CONCAT,
+            vec![column()],
+            false,
+        )
+        .unwrap();
         ordered.order_by_items.push(ByItems::new(column(), false));
         let workers = |descriptors: &[AggFuncDesc], partial, final_| {
-            let ctx = crate::StmtContext::for_query().with_hashagg_concurrency_values(partial, final_);
+            let ctx =
+                crate::StmtContext::for_query().with_hashagg_concurrency_values(partial, final_);
             super::super::native_hash_agg_workers(descriptors, &ctx)
         };
         let unordered = [count.clone()];
@@ -327,7 +359,11 @@ mod tests {
             (1, 4, Some((1, 4))),
             (5, 5, Some((5, 5))),
         ] {
-            assert_eq!(workers(&unordered, partial, final_), expected, "({partial}, {final_})");
+            assert_eq!(
+                workers(&unordered, partial, final_),
+                expected,
+                "({partial}, {final_})"
+            );
         }
         assert_eq!(workers(&[count, ordered], 5, 5), None);
     }

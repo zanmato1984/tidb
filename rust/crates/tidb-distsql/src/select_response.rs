@@ -1025,7 +1025,9 @@ impl SelectResponseIter {
         runtime_stats: Option<&ResponseRuntimeStats>,
     ) -> Result<(), ResponseChannelError> {
         // Go `fetchResp`: release the previous response, charge this one.
-        let bytes = ROW_PARITY_RESPONSE.with_borrow_mut(|slot| slot.take()).unwrap_or(bytes);
+        let bytes = ROW_PARITY_RESPONSE
+            .with_borrow_mut(|slot| slot.take())
+            .unwrap_or(bytes);
         if let Some((tracker, charged)) = self.memory_tracker.as_mut() {
             let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
             tracker.consume(size - *charged);

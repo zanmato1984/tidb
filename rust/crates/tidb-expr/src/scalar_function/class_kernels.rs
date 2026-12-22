@@ -314,7 +314,11 @@ pub(crate) fn get_lock_arguments(
     Ok((lock_name, timeout))
 }
 
-pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn get_lock(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let (lock_name, timeout) = get_lock_arguments(function, values, ctx)?;
     let acquired = ctx.acquire_advisory_lock(&lock_name, timeout)?;
     Ok(Datum::Int(i64::from(acquired)))

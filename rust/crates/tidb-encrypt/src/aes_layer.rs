@@ -386,10 +386,10 @@ impl ReadAt for FileReader<'_> {
         // next read confirms EOF or fails, as the generic reader does.
         let mut total = 0;
         let error = loop {
-            let result = self.0.underlying.read_at(
-                &mut destination[total..],
-                offset.wrapping_add(total as i64),
-            );
+            let result = self
+                .0
+                .underlying
+                .read_at(&mut destination[total..], offset.wrapping_add(total as i64));
             if let Some(error) = result.error {
                 if result.n == 0 || !error.is_eof() {
                     break Some(error);
@@ -401,7 +401,9 @@ impl ReadAt for FileReader<'_> {
             }
         };
         let counter = (offset / DEFAULT_ENCRYPT_BLOCK_SIZE).wrapping_mul(cipher.aes_block_count);
-        cipher.stream(counter as u64).xor_key_stream(&mut destination[..total]);
+        cipher
+            .stream(counter as u64)
+            .xor_key_stream(&mut destination[..total]);
         ReadAtResult { n: total, error }
     }
 }

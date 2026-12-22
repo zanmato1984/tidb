@@ -35,7 +35,9 @@ const SETUP: &[&str] = &[
 /// several response chunks, each `k` one of `s`'s.
 fn o_rows() -> String {
     let keys = [30, 40, 150, 60, 170, 80, 90, 10, 110, 120];
-    let rows: Vec<String> = (1..=O_ROWS).map(|id| format!("({id},{})", keys[id % keys.len()])).collect();
+    let rows: Vec<String> = (1..=O_ROWS)
+        .map(|id| format!("({id},{})", keys[id % keys.len()]))
+        .collect();
     format!("INSERT INTO o VALUES {}", rows.join(","))
 }
 
@@ -57,16 +59,21 @@ impl Run {
     fn routed_tasks(&self, root: Option<i32>) -> usize {
         self.events
             .iter()
-            .filter(|event| match event.strip_prefix("TiForth SQL index join task root=") {
-                Some(id) => root.is_none_or(|root| id == root.to_string()),
-                None => false,
-            })
+            .filter(
+                |event| match event.strip_prefix("TiForth SQL index join task root=") {
+                    Some(id) => root.is_none_or(|root| id == root.to_string()),
+                    None => false,
+                },
+            )
             .count()
     }
 
     /// Task readers the inner workers built.
     fn task_readers(&self) -> usize {
-        self.events.iter().filter(|event| event.starts_with("index join task reader=")).count()
+        self.events
+            .iter()
+            .filter(|event| event.starts_with("index join task reader="))
+            .count()
     }
 
     /// The fragment root the build decided (`IndexJoinShape::decide`).
@@ -84,7 +91,10 @@ struct Tune {
     concurrency: f64,
 }
 
-const SMALL: Tune = Tune { batch: 2.0, concurrency: 2.0 };
+const SMALL: Tune = Tune {
+    batch: 2.0,
+    concurrency: 2.0,
+};
 
 impl Fixture {
     fn new() -> Self {
@@ -95,10 +105,15 @@ impl Fixture {
         let o = o_rows();
         for sql in SETUP.iter().copied().chain([o.as_str()]) {
             if sql.starts_with("CREATE") {
-                crate::run_create_table_on(sql, &mut fixture.catalog).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                crate::run_create_table_on(sql, &mut fixture.catalog)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             } else {
-                let ctx = fixture.ctx(SMALL, crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1));
-                crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                let ctx = fixture.ctx(
+                    SMALL,
+                    crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
+                );
+                crate::run_insert_on(sql, &mut fixture.catalog, &ctx)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             }
         }
         fixture
@@ -120,7 +135,11 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn physical(&self, sql: &str, ctx: &crate::StmtContext) -> (tidb_ast::NodeBox<tidb_ast::QueryStmt>, PhysicalPlan) {
+    fn physical(
+        &self,
+        sql: &str,
+        ctx: &crate::StmtContext,
+    ) -> (tidb_ast::NodeBox<tidb_ast::QueryStmt>, PhysicalPlan) {
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -143,7 +162,10 @@ impl Fixture {
     }
 
     fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        let ctx = self.ctx(SMALL, crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1));
+        let ctx = self.ctx(
+            SMALL,
+            crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
+        );
         self.run_in(sql, grants, &ctx)
     }
 
@@ -155,7 +177,9 @@ impl Fixture {
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             loop {
                 let mut chunk = executor.new_chunk();
-                executor.next(&mut chunk).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+                executor
+                    .next(&mut chunk)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
                 if chunk.num_rows() == 0 {
                     break;
                 }
@@ -169,7 +193,11 @@ impl Fixture {
             ctx.statement_memory().finish_statement();
             (rows, table)
         });
-        Run { rows, table, events }
+        Run {
+            rows,
+            table,
+            events,
+        }
     }
 }
 
@@ -178,7 +206,10 @@ impl Fixture {
 fn inner_filters_stay_at_the_root() -> tidb_expr::infer_pushdown::ExprPushDownBlacklist {
     let mut blacklist = tidb_expr::infer_pushdown::ExprPushDownBlacklist::new();
     for name in ["plus", "gt"] {
-        blacklist.insert(name.to_owned(), tidb_expr::infer_pushdown::blacklist_store_mask("tikv"));
+        blacklist.insert(
+            name.to_owned(),
+            tidb_expr::infer_pushdown::blacklist_store_mask("tikv"),
+        );
     }
     blacklist
 }
@@ -210,7 +241,9 @@ fn plan_id(plan: &PhysicalPlan, kind: &str) -> Option<i32> {
     if plan.base().base.tp() == kind {
         return Some(plan.id());
     }
-    plan.children().iter().find_map(|child| plan_id(child, kind))
+    plan.children()
+        .iter()
+        .find_map(|child| plan_id(child, kind))
 }
 
 /// The id of the reader in an index join's inner plan.
@@ -224,7 +257,9 @@ fn inner_reader(inner: &PhysicalPlan) -> Option<i32> {
 fn index_join_inner(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
     match plan {
         PhysicalPlan::IndexJoin(join) => plan.children().get(join.inner_child_idx),
-        PhysicalPlan::IndexHashJoin(join) => plan.children().get(join.physical_index_join.inner_child_idx),
+        PhysicalPlan::IndexHashJoin(join) => plan
+            .children()
+            .get(join.physical_index_join.inner_child_idx),
         _ => plan.children().iter().find_map(index_join_inner),
     }
 }
@@ -249,25 +284,41 @@ const CASES: &[Case] = &[
     // TableReader on the clustered key, a Selection over it.
     (
         "selection_over_table_reader",
-        concat!("SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ", outer_t!(), " JOIN s ON t.a = s.id WHERE s.v + s.w > 25"),
+        concat!(
+            "SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ",
+            outer_t!(),
+            " JOIN s ON t.a = s.id WHERE s.v + s.w > 25"
+        ),
         Some("Selection"),
     ),
     // IndexLookUp (its extra handle column read by the table side).
     (
         "selection_over_index_lookup",
-        concat!("SELECT /*+ INL_JOIN(s) */ t.a, s.v, s.w FROM ", outer_t!(), " JOIN s ON t.b = s.k WHERE s.v + s.w > 25"),
+        concat!(
+            "SELECT /*+ INL_JOIN(s) */ t.a, s.v, s.w FROM ",
+            outer_t!(),
+            " JOIN s ON t.b = s.k WHERE s.v + s.w > 25"
+        ),
         Some("Selection"),
     ),
     // IndexReader covering the key and the handle.
     (
         "selection_over_index_reader",
-        concat!("SELECT /*+ INL_JOIN(s) */ t.a, s.id FROM ", outer_t!(), " JOIN s ON t.b = s.k WHERE s.id + 1 > 4"),
+        concat!(
+            "SELECT /*+ INL_JOIN(s) */ t.a, s.id FROM ",
+            outer_t!(),
+            " JOIN s ON t.b = s.k WHERE s.id + 1 > 4"
+        ),
         Some("Selection"),
     ),
     // A Projection over a Selection: one fragment.
     (
         "projection_over_selection",
-        concat!("SELECT /*+ INL_JOIN(x) */ t.a, x.vw FROM ", outer_t!(), " JOIN (SELECT id, v > w AS vw FROM s WHERE v > 25) x ON t.a = x.id"),
+        concat!(
+            "SELECT /*+ INL_JOIN(x) */ t.a, x.vw FROM ",
+            outer_t!(),
+            " JOIN (SELECT id, v > w AS vw FROM s WHERE v > 25) x ON t.a = x.id"
+        ),
         Some("Projection"),
     ),
     // Arithmetic may report (overflow), so the Projection cannot take the
@@ -276,7 +327,11 @@ const CASES: &[Case] = &[
     // a recursive CTE's entry.
     (
         "projection_over_reporting_selection",
-        concat!("SELECT /*+ INL_JOIN(x) */ t.a, x.vw FROM ", outer_t!(), " JOIN (SELECT id, v * 2 + w AS vw FROM s WHERE v + w > 25) x ON t.a = x.id"),
+        concat!(
+            "SELECT /*+ INL_JOIN(x) */ t.a, x.vw FROM ",
+            outer_t!(),
+            " JOIN (SELECT id, v * 2 + w AS vw FROM s WHERE v + w > 25) x ON t.a = x.id"
+        ),
         Some("Selection"),
     ),
     // IndexHashJoin, its outer order kept and not kept.
@@ -289,26 +344,42 @@ const CASES: &[Case] = &[
     ),
     (
         "index_hash_join_unordered",
-        concat!("SELECT /*+ INL_HASH_JOIN(s) */ t.a, s.v FROM ", outer_t!(), " JOIN s ON t.b = s.k WHERE s.v + s.w > 25"),
+        concat!(
+            "SELECT /*+ INL_HASH_JOIN(s) */ t.a, s.v FROM ",
+            outer_t!(),
+            " JOIN s ON t.b = s.k WHERE s.v + s.w > 25"
+        ),
         Some("Selection"),
     ),
     // An outer join: unmatched outer rows take the miss path.
     (
         "left_join",
-        concat!("SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ", outer_t!(), " LEFT JOIN s ON t.b = s.k AND s.v + s.w > 25"),
+        concat!(
+            "SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ",
+            outer_t!(),
+            " LEFT JOIN s ON t.b = s.k AND s.v + s.w > 25"
+        ),
         Some("Selection"),
     ),
     // A dynamically pruned partitioned table: the first tasks reach no
     // partition (TableDual), later ones `_tidb_pid`-carrying readers.
     (
         "partition_first_task_dual",
-        concat!("SELECT /*+ INL_JOIN(rp) */ t.a, rp.v FROM ", outer_t!(), " JOIN rp ON t.b = rp.k WHERE rp.v + rp.id > 15"),
+        concat!(
+            "SELECT /*+ INL_JOIN(rp) */ t.a, rp.v FROM ",
+            outer_t!(),
+            " JOIN rp ON t.b = rp.k WHERE rp.v + rp.id > 15"
+        ),
         Some("Selection"),
     ),
     // An aggregate between the chain and the reader keeps the inner side native.
     (
         "aggregate_stays_native",
-        concat!("SELECT /*+ INL_JOIN(x) */ t.a, x.c FROM ", outer_t!(), " JOIN (SELECT k, COUNT(v + w) AS c FROM s GROUP BY k) x ON t.b = x.k"),
+        concat!(
+            "SELECT /*+ INL_JOIN(x) */ t.a, x.c FROM ",
+            outer_t!(),
+            " JOIN (SELECT k, COUNT(v + w) AS c FROM s GROUP BY k) x ON t.b = x.k"
+        ),
         None,
     ),
 ];
@@ -319,7 +390,11 @@ fn index_join_inner_fragments_match_native() {
     for &(name, sql, routed) in CASES {
         let off = fixture.run(sql, OFF);
         assert!(!off.rows.is_empty(), "{name}: no rows");
-        assert_eq!(off.routed_tasks(None), 0, "{name}: routed with the routes off");
+        assert_eq!(
+            off.routed_tasks(None),
+            0,
+            "{name}: routed with the routes off"
+        );
         let on = fixture.run(sql, ON);
         assert_eq!(sorted(on.rows.clone()), sorted(off.rows.clone()), "{name}");
         if sql.contains("ORDER BY") {
@@ -331,15 +406,23 @@ fn index_join_inner_fragments_match_native() {
             .iter()
             .find(|entry| entry.edge.open == super::tiforth_route_edge::Open::Reopened)
             .unwrap_or_else(|| panic!("{name}: no inner edge in {:#?}", on.table));
-        assert_eq!(inner.edge.pull, super::tiforth_route_edge::Pull::Lane, "{name}");
+        assert_eq!(
+            inner.edge.pull,
+            super::tiforth_route_edge::Pull::Lane,
+            "{name}"
+        );
         let tasks = on.task_readers();
         let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
         let (_, physical) = fixture.physical(sql, &ctx);
         assert_eq!(keeps_outer_order(&physical), sql == ORDERED, "{name}");
-        assert!(tasks >= if sql == ORDERED { 3 } else { 2 }, "{name}: {tasks} tasks");
+        assert!(
+            tasks >= if sql == ORDERED { 3 } else { 2 },
+            "{name}: {tasks} tasks"
+        );
         match routed {
             Some(kind) => {
-                let inner_plan = index_join_inner(&physical).unwrap_or_else(|| panic!("{name}: no index join"));
+                let inner_plan =
+                    index_join_inner(&physical).unwrap_or_else(|| panic!("{name}: no index join"));
                 let root = plan_id(inner_plan, kind).unwrap_or_else(|| panic!("{name}: no {kind}"));
                 assert_eq!(on.fragment_root(), Some(root), "{name}: {:#?}", on.events);
                 // Every task runs the fragment.
@@ -408,8 +491,10 @@ fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
     ]);
     let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
     let (_, physical) = fixture.physical(sql, &ctx);
-    let inner = index_join_inner(&physical).unwrap_or_else(|| panic!("no index join in {physical:#?}"));
-    let selection = plan_id(inner, "Selection").unwrap_or_else(|| panic!("no Selection in {inner:#?}"));
+    let inner =
+        index_join_inner(&physical).unwrap_or_else(|| panic!("no index join in {physical:#?}"));
+    let selection =
+        plan_id(inner, "Selection").unwrap_or_else(|| panic!("no Selection in {inner:#?}"));
     // Checks note their causes only while a receipt records.
     let (decided, _) = super::tiforth_routes::capture::rows(|| {
         tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, &ctx).unwrap()
@@ -420,7 +505,11 @@ fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
     assert_eq!(unbound.cause, "index_join.inner_unbound");
     assert_eq!(
         unbound.refused,
-        Some((selection, "R28", std::borrow::Cow::Borrowed("selection.expression_variant")))
+        Some((
+            selection,
+            "R28",
+            std::borrow::Cow::Borrowed("selection.expression_variant")
+        ))
     );
     let off = fixture.run(sql, OFF);
     let on = fixture.run(sql, ON);
@@ -477,7 +566,13 @@ fn inner_runtime_stats_match_native() {
         let stats = |grants: &[Route]| {
             let coll = Arc::new(RuntimeStatsColl::new(None));
             let ctx = fixture
-                .ctx(Tune { batch: 2.0, concurrency: 1.0 }, crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1))
+                .ctx(
+                    Tune {
+                        batch: 2.0,
+                        concurrency: 1.0,
+                    },
+                    crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
+                )
                 .with_executor_runtime_stats_source(Some(coll.clone()));
             fixture.run_in(sql, grants, &ctx);
             let (_, physical) = fixture.physical(sql, &ctx);
@@ -500,8 +595,10 @@ fn inner_runtime_stats_match_native() {
         };
         let (mut on, reader) = stats(ON);
         let (mut off, _) = stats(OFF);
-        let (_, (routed_loops, native_loops)) =
-            READER_LOOPS.iter().find(|(case, _)| *case == name).unwrap_or_else(|| panic!("{name}: no reader loops"));
+        let (_, (routed_loops, native_loops)) = READER_LOOPS
+            .iter()
+            .find(|(case, _)| *case == name)
+            .unwrap_or_else(|| panic!("{name}: no reader loops"));
         for (stats, loops) in [(&mut on, *routed_loops), (&mut off, *native_loops)] {
             let shown = format!("{stats:?}");
             let entry = stats.iter_mut().find(|(id, ..)| *id == reader).unwrap();
@@ -555,7 +652,15 @@ fn memory_run(
     end: End,
 ) -> (Left, Run) {
     let memory = crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
-    let ctx = fixture.ctx(Tune { batch: 1.0, concurrency: 2.0 }, memory.clone()).with_executor_chunk_sizes(1, 1);
+    let ctx = fixture
+        .ctx(
+            Tune {
+                batch: 1.0,
+                concurrency: 2.0,
+            },
+            memory.clone(),
+        )
+        .with_executor_chunk_sizes(1, 1);
     let waits = tidb_executor_join::join::join_chunk_waits::Watch::new(memory.stmt_tracker());
     let ((), events) = crate::host_parity::record_events(|| {
         let (mut executor, _) = fixture.build(sql, grants, &ctx);
@@ -576,23 +681,33 @@ fn memory_run(
             End::Early if sql.contains("INL_HASH_JOIN") => {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 while waits.count() == 0 {
-                    assert!(std::time::Instant::now() < deadline, "{sql}: no inner worker waited for its join chunk");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{sql}: no inner worker waited for its join chunk"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
             End::Early => {}
             End::Kill => {
-                memory.sql_killer().send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                memory
+                    .sql_killer()
+                    .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
                 let error = loop {
                     let mut chunk = executor.new_chunk();
                     match executor.next(&mut chunk) {
                         Err(error) => break error,
-                        Ok(()) if chunk.num_rows() == 0 => panic!("{sql}: the killed statement finished"),
+                        Ok(()) if chunk.num_rows() == 0 => {
+                            panic!("{sql}: the killed statement finished")
+                        }
                         Ok(()) => {}
                     }
                 };
                 let message = format!("{error:?}");
-                assert!(message.contains("1317") || message.contains("nterrupted"), "{sql}: {message}");
+                assert!(
+                    message.contains("1317") || message.contains("nterrupted"),
+                    "{sql}: {message}"
+                );
             }
         }
         // The executor comes back to be dropped here, where its events
@@ -620,20 +735,50 @@ fn memory_run(
         .filter(|child| child.label() == reader)
         .collect();
     let total = tracker.bytes_consumed();
-    let unreleased = total - reader_trackers.iter().map(|child| child.bytes_consumed()).sum::<i64>();
+    let unreleased = total
+        - reader_trackers
+            .iter()
+            .map(|child| child.bytes_consumed())
+            .sum::<i64>();
     let reader_trackers = reader_trackers.len();
     memory.finish_statement();
-    let left = Left { total, unreleased, reader_trackers, finished: memory.session_tracker().bytes_consumed() };
-    (left, Run { rows: vec![], table: vec![], events })
+    let left = Left {
+        total,
+        unreleased,
+        reader_trackers,
+        finished: memory.session_tracker().bytes_consumed(),
+    };
+    (
+        left,
+        Run {
+            rows: vec![],
+            table: vec![],
+            events,
+        },
+    )
 }
 
 /// The statements the memory runs use: each inner task reads an
 /// IndexLookUp, which leaves its tracker attached to the statement after
 /// Close (as native), until the statement ends.
 const MEMORY_CASES: &[(&str, &str)] = &[
-    ("index_lookup_join", concat!("SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ", outer_t!(), " JOIN s ON t.b = s.k WHERE s.v + s.w > 5")),
+    (
+        "index_lookup_join",
+        concat!(
+            "SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ",
+            outer_t!(),
+            " JOIN s ON t.b = s.k WHERE s.v + s.w > 5"
+        ),
+    ),
     ("index_hash_join_ordered", ORDERED),
-    ("index_hash_join_unordered", concat!("SELECT /*+ INL_HASH_JOIN(s) */ t.a, s.v FROM ", outer_t!(), " JOIN s ON t.b = s.k WHERE s.v + s.w > 5")),
+    (
+        "index_hash_join_unordered",
+        concat!(
+            "SELECT /*+ INL_HASH_JOIN(s) */ t.a, s.v FROM ",
+            outer_t!(),
+            " JOIN s ON t.b = s.k WHERE s.v + s.w > 5"
+        ),
+    ),
 ];
 
 /// Read to the end, the routed statement leaves exactly what the native one
@@ -668,9 +813,20 @@ fn early_close_and_kill_return_every_instance() {
             let (on, run_on) = memory_run(&fixture, sql, ON, end);
             let (off, run_off) = memory_run(&fixture, sql, OFF, end);
             assert!(run_on.routed_tasks(None) > 0, "{name} {end:?}: not routed");
-            assert_eq!(on.unreleased, off.unreleased, "{name} {end:?}: {on:?} {off:?}");
-            assert_eq!(on.reader_trackers, run_on.task_readers(), "{name} {end:?}: {on:?}");
-            assert_eq!(off.reader_trackers, run_off.task_readers(), "{name} {end:?}: {off:?}");
+            assert_eq!(
+                on.unreleased, off.unreleased,
+                "{name} {end:?}: {on:?} {off:?}"
+            );
+            assert_eq!(
+                on.reader_trackers,
+                run_on.task_readers(),
+                "{name} {end:?}: {on:?}"
+            );
+            assert_eq!(
+                off.reader_trackers,
+                run_off.task_readers(),
+                "{name} {end:?}: {off:?}"
+            );
             assert_eq!((on.finished, off.finished), (0, 0), "{name} {end:?}");
         }
     }
@@ -690,10 +846,19 @@ fn index_join_inner_probe() {
         let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
         if let Ok(tidb_ast::Stmt::Query(query)) = ctx.parse(&sql) {
             if let tidb_ast::QueryStmt::Select(select) = &*query {
-                match crate::explain_select_stmt(select, &fixture.catalog, "test", &ctx, ExplainFormat::Brief) {
+                match crate::explain_select_stmt(
+                    select,
+                    &fixture.catalog,
+                    "test",
+                    &ctx,
+                    ExplainFormat::Brief,
+                ) {
                     Ok((_, plan)) => {
                         for row in plan {
-                            println!("plan| {}", row.iter().map(text).collect::<Vec<_>>().join(" | "));
+                            println!(
+                                "plan| {}",
+                                row.iter().map(text).collect::<Vec<_>>().join(" | ")
+                            );
                         }
                     }
                     Err(error) => println!("explain error: {error:?}"),
@@ -708,14 +873,22 @@ fn index_join_inner_probe() {
                 println!("[{arm}] panicked");
                 continue;
             };
-            println!("[{arm}] rows={:?} tasks={} routed={}", run.rows, run.task_readers(), run.routed_tasks(None));
-            for event in run.events.iter().filter(|event| event.starts_with("TiForth SQL index join")) {
+            println!(
+                "[{arm}] rows={:?} tasks={} routed={}",
+                run.rows,
+                run.task_readers(),
+                run.routed_tasks(None)
+            );
+            for event in run
+                .events
+                .iter()
+                .filter(|event| event.starts_with("TiForth SQL index join"))
+            {
                 println!("[{arm}] event| {event}");
             }
         }
     }
 }
-
 
 /// A task reader's rows, all in one page.
 struct PlannedRows {
@@ -764,7 +937,11 @@ fn index_join_inner_mut(plan: &mut PhysicalPlan) -> Option<&mut PhysicalPlan> {
     };
     match inner {
         Some(at) => plan.base_mut().children_mut().get_mut(at),
-        None => plan.base_mut().children_mut().iter_mut().find_map(index_join_inner_mut),
+        None => plan
+            .base_mut()
+            .children_mut()
+            .iter_mut()
+            .find_map(index_join_inner_mut),
     }
 }
 
@@ -781,16 +958,25 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     let fixture = Fixture::new();
     let (name, sql, _) = CASES[1];
     assert_eq!(name, "selection_over_index_lookup");
-    let ctx = fixture.ctx(SMALL, crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1));
+    let ctx = fixture.ctx(
+        SMALL,
+        crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
+    );
     let (_, mut physical) = fixture.physical(sql, &ctx);
     let inner = index_join_inner_mut(&mut physical).unwrap();
-    let PhysicalPlan::Selection(_) = inner else { panic!("{name}: the inner root is not a Selection") };
-    let mut handle =
-        tidb_expr::column::Column::new(9_000, FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+    let PhysicalPlan::Selection(_) = inner else {
+        panic!("{name}: the inner root is not a Selection")
+    };
+    let mut handle = tidb_expr::column::Column::new(
+        9_000,
+        FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+    );
     handle.id = tidb_model::column::EXTRA_HANDLE_ID;
     handle.orig_name = "test.s._tidb_rowid".to_owned();
     let reader = &mut inner.base_mut().children_mut()[0];
-    let PhysicalPlan::IndexLookUpReader(lookup) = reader else { panic!("{name}: no IndexLookUp") };
+    let PhysicalPlan::IndexLookUpReader(lookup) = reader else {
+        panic!("{name}: no IndexLookUp")
+    };
     lookup.keep_order = true;
     lookup.extra_handle_col = Some(handle.clone());
     let mut schema = reader.schema().cloned().unwrap();
@@ -810,10 +996,17 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
         .expect("the Selection over the keep-order reader binds");
     let reader_plan = &inner.children()[0];
     let rows: Vec<Vec<Datum>> = (0..8i64)
-        .map(|n| (0..schema.columns.len() as i64).map(|c| Datum::Int(n * 10 + c)).collect())
+        .map(|n| {
+            (0..schema.columns.len() as i64)
+                .map(|c| Datum::Int(n * 10 + c))
+                .collect()
+        })
         .collect();
     let task_reader = |rows: Vec<Vec<Datum>>| {
-        Box::new(PlannedRows { meta: meta(&ctx, reader_plan, plan_schema(reader_plan).unwrap()), rows }) as Box<dyn Executor>
+        Box::new(PlannedRows {
+            meta: meta(&ctx, reader_plan, plan_schema(reader_plan).unwrap()),
+            rows,
+        }) as Box<dyn Executor>
     };
     let read = |executor: &mut dyn Executor| {
         let types = executor.ret_field_types().to_vec();
@@ -825,15 +1018,33 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
                 return out;
             }
             for i in 0..chunk.num_rows() {
-                out.push(chunk.get_row(i).get_datum_row(&types).iter().map(text).collect::<Vec<_>>().join(" "));
+                out.push(
+                    chunk
+                        .get_row(i)
+                        .get_datum_row(&types)
+                        .iter()
+                        .map(text)
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
             }
         }
     };
-    let fragment = tiforth_sql_projection::inner::IndexJoinFragment::new(&shape, &ctx, None, Default::default()).unwrap();
-    let mut routed = fragment.task(task_reader(rows.clone())).expect("the planned reader passes the field check");
+    let fragment = tiforth_sql_projection::inner::IndexJoinFragment::new(
+        &shape,
+        &ctx,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let mut routed = fragment
+        .task(task_reader(rows.clone()))
+        .expect("the planned reader passes the field check");
     let routed_rows = read(routed.as_mut());
     routed.close().unwrap();
-    let PhysicalPlan::Selection(selection) = inner else { unreachable!() };
+    let PhysicalPlan::Selection(selection) = inner else {
+        unreachable!()
+    };
     let child = task_reader(rows);
     let filters = resolve_expressions(&selection.conditions, child.schema()).unwrap();
     let mut native = SelectionExec::new(
@@ -846,7 +1057,10 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     native.open().unwrap();
     let native_rows = read(&mut native);
     native.close().unwrap();
-    assert!(!native_rows.is_empty() && native_rows.len() < 8, "{native_rows:?}");
+    assert!(
+        !native_rows.is_empty() && native_rows.len() < 8,
+        "{native_rows:?}"
+    );
     assert_eq!(routed_rows, native_rows);
     // The handle column comes through, last.
     assert_eq!(routed.schema().columns.len(), schema.columns.len());
@@ -855,6 +1069,9 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     // task's from the plan, so none does.
     let mut planned = schema.clone();
     planned.columns.pop();
-    let narrower = Box::new(PlannedRows { meta: meta(&ctx, reader_plan, planned), rows: vec![] });
+    let narrower = Box::new(PlannedRows {
+        meta: meta(&ctx, reader_plan, planned),
+        rows: vec![],
+    });
     assert!(fragment.task(narrower).is_err());
 }

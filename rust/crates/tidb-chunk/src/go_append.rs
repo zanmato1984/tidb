@@ -194,7 +194,11 @@ mod tests {
                 let (mut reserved, mut appended) = (start(capacity), start(capacity));
                 go_reserve_pushes(&mut reserved, count);
                 (0..count).for_each(|_| appended.go_push(1));
-                assert_eq!(reserved.capacity(), appended.capacity(), "pushes {len}/{capacity} {count}");
+                assert_eq!(
+                    reserved.capacity(),
+                    appended.capacity(),
+                    "pushes {len}/{capacity} {count}"
+                );
                 let offsets_from = || {
                     let mut offsets: Vec<i64> = Vec::with_capacity(capacity);
                     offsets.resize(len, 0);
@@ -203,18 +207,30 @@ mod tests {
                 let (mut offsets, mut pushed) = (offsets_from(), offsets_from());
                 go_reserve_pushes(&mut offsets, count);
                 (0..count).for_each(|_| pushed.go_push(1));
-                assert_eq!(offsets.capacity(), pushed.capacity(), "i64 pushes {len}/{capacity} {count}");
+                assert_eq!(
+                    offsets.capacity(),
+                    pushed.capacity(),
+                    "i64 pushes {len}/{capacity} {count}"
+                );
                 for width in [1, 4, 8, 40] {
                     let (mut reserved, mut appended) = (start(capacity), start(capacity));
                     go_reserve_fixed_extends(&mut reserved, width, count);
                     (0..count).for_each(|_| appended.go_extend_from_slice(&[7; 40][..width]));
-                    assert_eq!(reserved.capacity(), appended.capacity(), "fixed {len}/{capacity} {width}x{count}");
+                    assert_eq!(
+                        reserved.capacity(),
+                        appended.capacity(),
+                        "fixed {len}/{capacity} {width}x{count}"
+                    );
                 }
                 let sizes = (0..count).map(|i| (i * 7919) % 37);
                 let (mut reserved, mut appended) = (start(capacity), start(capacity));
                 go_reserve_extends(&mut reserved, sizes.clone());
                 sizes.for_each(|size| appended.go_extend_from_slice(&vec![3; size]));
-                assert_eq!(reserved.capacity(), appended.capacity(), "runs {len}/{capacity} {count}");
+                assert_eq!(
+                    reserved.capacity(),
+                    appended.capacity(),
+                    "runs {len}/{capacity} {count}"
+                );
             }
         }
     }

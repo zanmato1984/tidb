@@ -1,5 +1,5 @@
 //! Exercise both native children across Close/Open of the same SQL HashJoin.
-use super::super::tests::{CopSnapshot, GrantRecording, is_adapter, native_projection};
+use super::super::tests::{is_adapter, native_projection, CopSnapshot, GrantRecording};
 use super::*;
 use std::time::Duration;
 use tidb_datatype::Datum;
@@ -144,7 +144,12 @@ fn stale_read_hashjoin_retires_late_build_and_probe_pages_before_reopen() {
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone())
             .with_txn_store(Box::new(store));
         let mut join = inner_join(&ctx);
-        let usage = || (statement.stmt_tracker().bytes_consumed(), statement.bytes_consumed());
+        let usage = || {
+            (
+                statement.stmt_tracker().bytes_consumed(),
+                statement.bytes_consumed(),
+            )
+        };
         let baseline = usage();
 
         join.open().unwrap();

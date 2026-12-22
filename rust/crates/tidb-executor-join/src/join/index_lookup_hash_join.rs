@@ -193,12 +193,18 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
         let unordered_errors = (!self.keep_outer_order).then(|| result_tx.clone());
         let span = tidb_tracing::current_span();
         let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-        self.workers.start_outer("IndexHashJoinOuterWorker", move || {
-            let _span = tidb_tracing::with_thread_span(span);
-            let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-            outer.run(child.as_mut(), &inner_tx, &task_tx, unordered_errors.as_ref());
-            child
-        })?;
+        self.workers
+            .start_outer("IndexHashJoinOuterWorker", move || {
+                let _span = tidb_tracing::with_thread_span(span);
+                let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+                outer.run(
+                    child.as_mut(),
+                    &inner_tx,
+                    &task_tx,
+                    unordered_errors.as_ref(),
+                );
+                child
+            })?;
         self.workers.start_inner(concurrency);
         let max_fetch_rows = self.support_incremental_look_up().then_some(MAX_ROWS_PER_FETCH);
         let held = if self.keep_outer_order { NUM_RES_CHK_HOLD } else { 1 };
@@ -230,11 +236,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
             let inner_rx = inner_rx.clone();
             let span = tidb_tracing::current_span();
             let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-            self.workers.submit_inner("IndexHashJoinInnerWorker", move || {
-                let _span = tidb_tracing::with_thread_span(span);
-                let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                worker.run(&inner_rx);
-            })?;
+            self.workers
+                .submit_inner("IndexHashJoinInnerWorker", move || {
+                    let _span = tidb_tracing::with_thread_span(span);
+                    let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+                    worker.run(&inner_rx);
+                })?;
         }
         Ok(())
     }
@@ -728,7 +735,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexNestedLoopHas
         self.result_ch = None;
         self.task_ch = None;
         self.cur_task = None;
-        if let Some(child) = self.workers.stop("the index hash join outer worker panicked")? {
+        if let Some(child) = self
+            .workers
+            .stop("the index hash join outer worker panicked")?
+        {
             self.outer_child = Some(child);
         }
         self.prepared = false;

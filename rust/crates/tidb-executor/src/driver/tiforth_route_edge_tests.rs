@@ -73,20 +73,32 @@ impl Fixture {
         ] {
             crate::run_create_table_on(ddl, &mut catalog).unwrap();
         }
-        Self { catalog, store: Default::default() }
+        Self {
+            catalog,
+            store: Default::default(),
+        }
     }
 
     fn ctx(&self, tune: Tune) -> crate::StmtContext {
-        let memory = tidb_variable::mem_quota::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+        let memory = tidb_variable::mem_quota::StatementMemory::new(
+            1 << 30,
+            tidb_vardef::OomAction::Cancel,
+            1,
+        );
         self.ctx_with(tune, memory)
     }
 
-    fn ctx_with(&self, tune: Tune, memory: tidb_variable::mem_quota::StatementMemory) -> crate::StmtContext {
+    fn ctx_with(
+        &self,
+        tune: Tune,
+        memory: tidb_variable::mem_quota::StatementMemory,
+    ) -> crate::StmtContext {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = tune.executor_concurrency.max(1) as f64;
         env.session.projection_concurrency = 1.0;
-        env.session.use_hash_join_v2 = tune.v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
+        env.session.use_hash_join_v2 =
+            tune.v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
         env.session.shuffle_options.window_concurrency = tune.window_concurrency.max(1);
         env.session.shuffle_options.stream_agg_concurrency = tune.stream_agg_concurrency.max(1);
         let blacklist: HashMap<String, u32> = [("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
@@ -130,7 +142,10 @@ impl Fixture {
         while let Some(first) = routes.first() {
             let id = first.node.split('/').next().unwrap().to_owned();
             let operator = first.operator.clone();
-            table.push(format!("+ {operator}_{id} route={}", take_route(&mut routes, &id)));
+            table.push(format!(
+                "+ {operator}_{id} route={}",
+                take_route(&mut routes, &id)
+            ));
         }
         table
     }
@@ -142,7 +157,10 @@ const HASHJOIN_AGG_CHILDREN: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.c, r.c
 
 fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
     let v1 = Tune::default();
-    let v2 = Tune { v2: true, ..Tune::default() };
+    let v2 = Tune {
+        v2: true,
+        ..Tune::default()
+    };
     vec![
         ("scalar_projection_selection", "SELECT v + w FROM t WHERE a > 5", ALL_ON, v1),
         ("scalar_projection_selection_pull", "SELECT v + w FROM t WHERE a > 5", NO_PUSH, v1),
@@ -263,7 +281,10 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
 
     impl Response for ReadError {
         fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-            Err(QueryResponseError::Sql { code: 1205, message: "shuffle reader timeout".into() })
+            Err(QueryResponseError::Sql {
+                code: 1205,
+                message: "shuffle reader timeout".into(),
+            })
         }
 
         fn close(&mut self) -> Result<(), QueryResponseError> {
@@ -277,26 +298,46 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         .map(|i| format!("({},0,{i},{})", i % 5, i * 3))
         .collect::<Vec<_>>()
         .join(",");
-    crate::run_insert_on(&format!("INSERT INTO t VALUES {values}"), &mut fixture.catalog, &ctx).unwrap();
+    crate::run_insert_on(
+        &format!("INSERT INTO t VALUES {values}"),
+        &mut fixture.catalog,
+        &ctx,
+    )
+    .unwrap();
     let window_only: &[Route] = &[Route::Window];
     let run = |grants: &[Route], fail_read: bool| {
-        let mut ctx = fixture.ctx(Tune { window_concurrency: 4, ..Tune::default() });
+        let mut ctx = fixture.ctx(Tune {
+            window_concurrency: 4,
+            ..Tune::default()
+        });
         if fail_read {
-            ctx = ctx.with_txn_store(Box::new(fixture.store.clone().with_client(Arc::new(ReadError))));
+            ctx = ctx.with_txn_store(Box::new(
+                fixture.store.clone().with_client(Arc::new(ReadError)),
+            ));
         }
         let tidb_ast::Stmt::Query(query) = ctx.parse(SHUFFLE_WINDOW).unwrap() else {
             panic!("expected SELECT")
         };
-        let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+        let mut plan =
+            crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
         let state = query_build_state_with(&query, &ctx, grants);
         let (built, entries) = record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state));
         let mut executor = built.unwrap();
-        let readers: Vec<_> = entries.iter().filter(|e| e.plan.starts_with("TableReader_")).collect();
+        let readers: Vec<_> = entries
+            .iter()
+            .filter(|e| e.plan.starts_with("TableReader_"))
+            .collect();
         assert_eq!(readers.len(), 1, "{entries:#?}");
         assert!(readers[0].edge.in_shuffle);
         assert_eq!(readers[0].edge.pull, Pull::Thread);
-        assert_eq!(entries.iter().filter(|e| e.edge.shuffle_worker && e.plan.starts_with("Window_")).count(), 4);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.edge.shuffle_worker && e.plan.starts_with("Window_"))
+                .count(),
+            4
+        );
         let (result, events) = crate::host_parity::record_events(|| {
             executor.open().unwrap();
             let mut rows = Vec::new();
@@ -308,7 +349,10 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
                 if chunk.num_rows() == 0 {
                     break None;
                 }
-                rows.extend((0..chunk.num_rows()).map(|i| chunk.get_row(i).get_datum_row(executor.ret_field_types())));
+                rows.extend(
+                    (0..chunk.num_rows())
+                        .map(|i| chunk.get_row(i).get_datum_row(executor.ret_field_types())),
+                );
             };
             executor.close().unwrap();
             (rows, error)
@@ -317,18 +361,38 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         let memory = ctx.statement_memory();
         memory.finish_statement();
         assert_eq!(memory.bytes_consumed(), 0);
-        assert_eq!(events.iter().filter(|e| e.starts_with("open ") && e.contains("::ShuffleExec")).count(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.starts_with("open ") && e.contains("::ShuffleExec"))
+                .count(),
+            1
+        );
         // The root Projection above the outer Sort has its own grant. Only
         // the all-routes control may use it. Nothing inside Shuffle may route.
-        let routes: Vec<_> = events.iter().filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_")).collect();
+        let routes: Vec<_> = events
+            .iter()
+            .filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_"))
+            .collect();
         if grants == ALL_ON {
             assert_eq!(routes.len(), 1, "{events:#?}");
-            assert!(routes[0].starts_with(&format!("open_plan {} ", plan.id())), "{events:#?}");
-            assert!(routes[0].ends_with("::tiforth_sql_projection::SqlFragment"), "{events:#?}");
+            assert!(
+                routes[0].starts_with(&format!("open_plan {} ", plan.id())),
+                "{events:#?}"
+            );
+            assert!(
+                routes[0].ends_with("::tiforth_sql_projection::SqlFragment"),
+                "{events:#?}"
+            );
         } else {
             assert!(routes.is_empty(), "{events:#?}");
         }
-        assert!(!events.iter().any(|e| e.starts_with("TiForth SQL Push group")), "{events:#?}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.starts_with("TiForth SQL Push group")),
+            "{events:#?}"
+        );
         result
     };
     let native = run(&[], false);
@@ -371,7 +435,10 @@ fn io_lanes_do_not_admit_count() {
         ] {
             let edge = child_edge(parent, child, role, incoming, here);
             assert_eq!(edge.pull, Pull::Lane, "{role:?}");
-            assert!(!edge.admitted().contains(Route::Count), "{role:?} admits COUNT");
+            assert!(
+                !edge.admitted().contains(Route::Count),
+                "{role:?} admits COUNT"
+            );
         }
     }
 }
@@ -404,23 +471,64 @@ fn route_causes() {
     let cases: &[(&str, &[Route], Tune, &[(&str, &str)])] = &[
         (
             "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l LEFT JOIN u r ON l.a = r.a",
-            ALL_ON, v1, &[("HashJoin_", "native:R41:hashjoin.join_type")],
+            ALL_ON,
+            v1,
+            &[("HashJoin_", "native:R41:hashjoin.join_type")],
         ),
         (
             "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a AND l.v > r.v",
-            ALL_ON, v1, &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
+            ALL_ON,
+            v1,
+            &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
         ),
-        (hash_join, ALL_ON, v1, &[("HashJoin_", "native:R42:hashjoin.input.column_count")]),
+        (
+            hash_join,
+            ALL_ON,
+            v1,
+            &[("HashJoin_", "native:R42:hashjoin.input.column_count")],
+        ),
         (
             &locked,
-            ALL_ON, v1, &[("HashJoin_", "native:R09:policy.select_lock")],
+            ALL_ON,
+            v1,
+            &[("HashJoin_", "native:R09:policy.select_lock")],
         ),
-        ("SELECT v + w FROM t WHERE a > 5", SELECTION_ONLY, v1, &[("Projection_", "native:R55:policy.test_restriction")]),
-        ("SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk", ALL_ON, v1, &[("Window_", "native:R46:window.function_signature")]),
-        ("SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1, &[("MergeJoin_", "native:R52:merge_join.no_route")]),
-        ("SELECT * FROM t ORDER BY v LIMIT 3", ALL_ON, v1, &[("TopN_", "native:R44:top_n.no_route")]),
-        ("SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v", ALL_ON, v1, &[("Window_", "native:R45:window.source")]),
-        ("SELECT a FROM t UNION ALL SELECT b FROM u", ALL_ON, v1, &[("Union", "native:R52:union.no_route")]),
+        (
+            "SELECT v + w FROM t WHERE a > 5",
+            SELECTION_ONLY,
+            v1,
+            &[("Projection_", "native:R55:policy.test_restriction")],
+        ),
+        (
+            "SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk",
+            ALL_ON,
+            v1,
+            &[("Window_", "native:R46:window.function_signature")],
+        ),
+        (
+            "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a",
+            ALL_ON,
+            v1,
+            &[("MergeJoin_", "native:R52:merge_join.no_route")],
+        ),
+        (
+            "SELECT * FROM t ORDER BY v LIMIT 3",
+            ALL_ON,
+            v1,
+            &[("TopN_", "native:R44:top_n.no_route")],
+        ),
+        (
+            "SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v",
+            ALL_ON,
+            v1,
+            &[("Window_", "native:R45:window.source")],
+        ),
+        (
+            "SELECT a FROM t UNION ALL SELECT b FROM u",
+            ALL_ON,
+            v1,
+            &[("Union", "native:R52:union.no_route")],
+        ),
     ];
     let fixture = Fixture::new();
     for (sql, grants, tune, expected) in cases {
@@ -430,9 +538,17 @@ fn route_causes() {
                 line.trim_start().trim_start_matches("+ ").starts_with(plan)
                     && line.contains(&format!(" route={route}"))
             });
-            assert!(found, "{sql}: no {plan} with route={route} in\n{}", table.join("\n"));
+            assert!(
+                found,
+                "{sql}: no {plan} with route={route} in\n{}",
+                table.join("\n")
+            );
         }
-        assert!(!table.iter().any(|line| line.contains(":unrecorded")), "{sql}:\n{}", table.join("\n"));
+        assert!(
+            !table.iter().any(|line| line.contains(":unrecorded")),
+            "{sql}:\n{}",
+            table.join("\n")
+        );
     }
 }
 
@@ -847,7 +963,14 @@ fn a_cached_prepared_plan_follows_each_executions_switch() {
         session.set_tiforth_enabled(on);
         let ctx = fixture.ctx_with(Tune::default(), session.statement());
         let execution = plan
-            .bind(cache, &[Datum::Int(2)], &fixture.catalog, "test", &ctx, &environment)
+            .bind(
+                cache,
+                &[Datum::Int(2)],
+                &fixture.catalog,
+                "test",
+                &ctx,
+                &environment,
+            )
             .unwrap();
         assert_eq!(execution.cache_hit(), hit, "switch on: {on}");
         let ((meta, events), routes) = capture::rows(|| {
@@ -867,7 +990,9 @@ fn a_cached_prepared_plan_follows_each_executions_switch() {
         );
         if !on {
             let switch_off = |row: &Row| {
-                row.reason.as_ref().is_none_or(|(reason, _)| *reason == "switch_off")
+                row.reason
+                    .as_ref()
+                    .is_none_or(|(reason, _)| *reason == "switch_off")
             };
             assert!(routes.iter().all(switch_off), "{receipts:?}");
         }

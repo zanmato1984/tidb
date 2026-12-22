@@ -78,7 +78,10 @@ impl RouteSet {
     pub(super) const STATEMENT_WIDE: RouteSet = RouteSet::of(&[Route::Window, Route::StreamAgg]);
     /// The routes that can bind once and reopen with the current outer row.
     const APPLY_INNER: RouteSet = RouteSet::of(&[
-        Route::Count, Route::Projection, Route::Selection, Route::HashJoin,
+        Route::Count,
+        Route::Projection,
+        Route::Selection,
+        Route::HashJoin,
     ]);
     const APPLY_WORKER_WIDE: RouteSet = RouteSet::of(&[Route::StreamAgg]);
     /// The routes an index join's inner side takes: one fragment over each
@@ -102,7 +105,11 @@ impl RouteSet {
     /// `self` with `route` added when `on`.
     #[must_use]
     pub(super) const fn with_if(self, route: Route, on: bool) -> RouteSet {
-        if on { RouteSet(self.0 | route.bit()) } else { self }
+        if on {
+            RouteSet(self.0 | route.bit())
+        } else {
+            self
+        }
     }
 
     #[must_use]
@@ -132,7 +139,11 @@ impl std::fmt::Debug for RouteSet {
     /// `CPSUJWA`, one letter per route, `.` for a route not in the set.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for route in Route::ALL {
-            let code = if self.contains(route) { route.code() } else { '.' };
+            let code = if self.contains(route) {
+                route.code()
+            } else {
+                '.'
+            };
             std::fmt::Write::write_char(f, code)?;
         }
         Ok(())
@@ -238,7 +249,8 @@ impl RouteEdge {
     /// StreamAgg.
     pub(super) const fn admitted(&self) -> RouteSet {
         if self.shuffle_worker {
-            self.statement_wide.intersection(RouteSet::of(&[Route::StreamAgg]))
+            self.statement_wide
+                .intersection(RouteSet::of(&[Route::StreamAgg]))
         } else if self.in_shuffle {
             RouteSet::EMPTY
         } else {
@@ -368,7 +380,9 @@ pub(super) fn child_edge(
         worker.under_pool = incoming.under_pool;
         if !worker.in_shuffle && !worker.under_pool {
             worker.grants = RouteSet::APPLY_INNER;
-            worker.statement_wide = incoming.statement_wide.intersection(RouteSet::APPLY_WORKER_WIDE);
+            worker.statement_wide = incoming
+                .statement_wide
+                .intersection(RouteSet::APPLY_WORKER_WIDE);
         }
         return worker;
     }
@@ -386,23 +400,34 @@ pub(super) fn child_edge(
         }
         (_, Role::Child) if incoming.reopen_cte => {}
         (PhysicalPlan::Projection(projection), Role::Child) => {
-            let direct = projection
-                .exprs
-                .iter()
-                .all(|expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()));
+            let direct = projection.exprs.iter().all(
+                |expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()),
+            );
             let to_selection = matches!(child, PhysicalPlan::Selection(_));
             let to_projection = matches!(child, PhysicalPlan::Projection(_));
             let to_join = matches!(child, PhysicalPlan::HashJoin(_));
             grants = grants
-                .with_if(Route::Selection, granted(Route::Selection) && direct && (to_selection || to_projection))
-                .with_if(Route::Projection, granted(Route::Projection) && direct && to_projection)
+                .with_if(
+                    Route::Selection,
+                    granted(Route::Selection) && direct && (to_selection || to_projection),
+                )
+                .with_if(
+                    Route::Projection,
+                    granted(Route::Projection) && direct && to_projection,
+                )
                 .with_if(Route::Push, granted(Route::Push) && direct && to_projection)
-                .with_if(Route::HashJoin, granted(Route::HashJoin) && direct && (to_projection || to_join))
+                .with_if(
+                    Route::HashJoin,
+                    granted(Route::HashJoin) && direct && (to_projection || to_join),
+                )
                 .with_if(Route::Count, granted(Route::Count) && direct && to_join);
         }
         (PhysicalPlan::Projection(_), Role::ProjectionChild) => {
             let pull = granted(Route::Projection) && granted(Route::Selection);
-            grants = grants.with_if(Route::Selection, pull && matches!(child, PhysicalPlan::Limit(_)));
+            grants = grants.with_if(
+                Route::Selection,
+                pull && matches!(child, PhysicalPlan::Limit(_)),
+            );
         }
         (PhysicalPlan::Projection(_), Role::ComposedSelection) => {
             reopen_cte = incoming.reopen_cte;
@@ -421,8 +446,13 @@ pub(super) fn child_edge(
         _ => {}
     }
     let (local_open, pull) = drive(parent, role);
-    let open = if incoming.open == Open::Reopened { Open::Reopened } else { local_open };
-    let in_shuffle = incoming.in_shuffle || matches!(role, Role::ShuffleSource | Role::ShuffleWorker);
+    let open = if incoming.open == Open::Reopened {
+        Open::Reopened
+    } else {
+        local_open
+    };
+    let in_shuffle =
+        incoming.in_shuffle || matches!(role, Role::ShuffleSource | Role::ShuffleWorker);
     // A Shuffle inside a reopened subtree (an Apply's inner) keeps its
     // workers native: item 2 opens the worker root of a Shuffle built and
     // opened once.
@@ -435,11 +465,19 @@ pub(super) fn child_edge(
     // leaf reader or pulls on its own thread: a lane thread then never
     // waits for pool work while the pool thread waits for the lane.
     // Everything below this edge stays `under_pool`.
-    let pool_leaf = !incoming.under_pool && pull == Pull::Pool && open == Open::Once && reads_only_leaf_readers(child);
+    let pool_leaf = !incoming.under_pool
+        && pull == Pull::Pool
+        && open == Open::Once
+        && reads_only_leaf_readers(child);
     let eligible = matches!(
         (parent, role),
-        (PhysicalPlan::Sort(_) | PhysicalPlan::TopN(_) | PhysicalPlan::Limit(_) | PhysicalPlan::StreamAgg(_), Role::Child)
-            | (PhysicalPlan::Apply(_), Role::Apply { .. })
+        (
+            PhysicalPlan::Sort(_)
+                | PhysicalPlan::TopN(_)
+                | PhysicalPlan::Limit(_)
+                | PhysicalPlan::StreamAgg(_),
+            Role::Child
+        ) | (PhysicalPlan::Apply(_), Role::Apply { .. })
             | (_, Role::IndexJoinOuter)
             | (PhysicalPlan::HashJoin(_), Role::HashJoin { .. })
     );
@@ -452,12 +490,21 @@ pub(super) fn child_edge(
         ) {
             grants = RouteSet::APPLY_INNER;
         } else if open == Open::Reopened
-            && matches!((parent, role), (PhysicalPlan::MaxOneRow(_) | PhysicalPlan::Limit(_), Role::Child))
+            && matches!(
+                (parent, role),
+                (
+                    PhysicalPlan::MaxOneRow(_) | PhysicalPlan::Limit(_),
+                    Role::Child
+                )
+            )
         {
             grants = grants.union(here.intersection(RouteSet::APPLY_INNER));
         } else if open == Open::Reopened
             && matches!((parent, role), (PhysicalPlan::StreamAgg(_), Role::Child))
-            && matches!(child, PhysicalPlan::Projection(_) | PhysicalPlan::Selection(_))
+            && matches!(
+                child,
+                PhysicalPlan::Projection(_) | PhysicalPlan::Selection(_)
+            )
         {
             // Aggregate arguments computed by a child can use the worker's
             // correlated slots as that child reopens.
@@ -468,7 +515,11 @@ pub(super) fn child_edge(
         grants = RouteSet::EMPTY;
     }
     if role == Role::IndexJoinInner {
-        grants = if in_shuffle || under_pool { RouteSet::EMPTY } else { RouteSet::INDEX_JOIN_INNER };
+        grants = if in_shuffle || under_pool {
+            RouteSet::EMPTY
+        } else {
+            RouteSet::INDEX_JOIN_INNER
+        };
     }
     RouteEdge {
         grants,
@@ -489,7 +540,9 @@ pub(super) fn child_edge(
 pub(super) fn is_leaf_reader(plan: &PhysicalPlan) -> bool {
     matches!(
         plan,
-        PhysicalPlan::TableReader(_) | PhysicalPlan::IndexReader(_) | PhysicalPlan::IndexLookUpReader(_)
+        PhysicalPlan::TableReader(_)
+            | PhysicalPlan::IndexReader(_)
+            | PhysicalPlan::IndexLookUpReader(_)
     )
 }
 
@@ -508,7 +561,10 @@ fn reads_only_leaf_readers(plan: &PhysicalPlan) -> bool {
         match node {
             node if is_leaf_reader(node) => return true,
             PhysicalPlan::Projection(_) if top => {}
-            PhysicalPlan::Selection(_) | PhysicalPlan::Limit(_) | PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) => {}
+            PhysicalPlan::Selection(_)
+            | PhysicalPlan::Limit(_)
+            | PhysicalPlan::HashAgg(_)
+            | PhysicalPlan::StreamAgg(_) => {}
             _ => return false,
         }
         let [child] = node.children() else {
@@ -526,7 +582,10 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
         Role::Child | Role::ProjectionChild | Role::ComposedSelection | Role::MergeJoin { .. } => {
             (Open::Once, Pull::Caller)
         }
-        Role::HashAggChild { parallel } => (Open::Once, if parallel { Pull::Thread } else { Pull::Caller }),
+        Role::HashAggChild { parallel } => (
+            Open::Once,
+            if parallel { Pull::Thread } else { Pull::Caller },
+        ),
         Role::RouteReader | Role::HashJoinRoute { .. } => (Open::Once, Pull::Lane),
         Role::HashJoin { index, v2 } => {
             let PhysicalPlan::HashJoin(join) = parent else {
@@ -558,7 +617,11 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
             // A parallel Apply pulls its outer side on an outer worker. Its
             // inner tree built here is the serial fallback's (the workers
             // build their own).
-            let pull = if !inner && apply.concurrency > 1 { Pull::Thread } else { Pull::Caller };
+            let pull = if !inner && apply.concurrency > 1 {
+                Pull::Thread
+            } else {
+                Pull::Caller
+            };
             (if inner { Open::Reopened } else { Open::Once }, pull)
         }
         Role::ApplyWorkerInner => (Open::Reopened, Pull::Thread),
@@ -609,7 +672,8 @@ impl RoutePolicy {
         enabled: bool,
     ) -> Self {
         let select = enabled && matches!(query, tidb_ast::QueryStmt::Select(_));
-        let select_lock = matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_some());
+        let select_lock =
+            matches!(query, tidb_ast::QueryStmt::Select(select) if select.lock.is_some());
         let prepared = ctx.is_prepared_execution();
         let unlocked = select && !select_lock && !prepared;
         RoutePolicy {
@@ -660,7 +724,9 @@ impl RoutePolicy {
     pub(super) fn for_apply_worker(self) -> Self {
         Self {
             enabled: self.enabled,
-            routes: self.routes.intersection(RouteSet::APPLY_INNER.union(RouteSet::APPLY_WORKER_WIDE)),
+            routes: self
+                .routes
+                .intersection(RouteSet::APPLY_INNER.union(RouteSet::APPLY_WORKER_WIDE)),
             count_mode: self.count_mode,
             narrowed: Narrowed {
                 apply_worker: true,
@@ -745,7 +811,12 @@ pub(super) mod record {
     }
 
     /// Records the entry into `plan` on `edge`, if this thread records.
-    pub(in super::super) fn enter(plan: &PhysicalPlan, edge: RouteEdge, policy: RouteSet, allowed: RouteSet) -> Entered {
+    pub(in super::super) fn enter(
+        plan: &PhysicalPlan,
+        edge: RouteEdge,
+        policy: RouteSet,
+        allowed: RouteSet,
+    ) -> Entered {
         let recording = ENTRIES.with_borrow_mut(|entries| {
             let Some(entries) = entries else {
                 return false;
@@ -779,7 +850,11 @@ mod missing_tests {
     use super::*;
 
     fn narrowed(n: Narrowed) -> RoutePolicy {
-        RoutePolicy { enabled: true, narrowed: n, ..RoutePolicy::default() }
+        RoutePolicy {
+            enabled: true,
+            narrowed: n,
+            ..RoutePolicy::default()
+        }
     }
 
     /// Each statement restriction names its own reason and cause; the first
@@ -788,14 +863,75 @@ mod missing_tests {
     fn each_restriction_reports_its_reason_and_cause() {
         let all = Narrowed::default();
         let cases = [
-            (Narrowed { restricted: RouteSet::of(&[Route::Projection]), dml_source: true, ..all }, Route::Projection, ("R55", "policy.test_restriction")),
-            (Narrowed { dml_source: true, set_operation: true, ..all }, Route::Count, ("R10", "policy.dml_source")),
-            (Narrowed { set_operation: true, select_lock: true, ..all }, Route::HashJoin, ("R09", "policy.set_operation")),
-            (Narrowed { select_lock: true, prepared: true, ..all }, Route::Window, ("R09", "policy.select_lock")),
-            (Narrowed { select_lock: true, apply_worker: true, ..all }, Route::Count, ("R13", "policy.apply_worker")),
-            (Narrowed { prepared: true, ..all }, Route::HashJoin, ("R09", "policy.prepared_execution")),
-            (Narrowed { prepared: true, ..all }, Route::Projection, ("R09", "policy.unlisted")),
-            (Narrowed { apply_worker: true, ..all }, Route::HashJoin, ("R13", "policy.apply_worker")),
+            (
+                Narrowed {
+                    restricted: RouteSet::of(&[Route::Projection]),
+                    dml_source: true,
+                    ..all
+                },
+                Route::Projection,
+                ("R55", "policy.test_restriction"),
+            ),
+            (
+                Narrowed {
+                    dml_source: true,
+                    set_operation: true,
+                    ..all
+                },
+                Route::Count,
+                ("R10", "policy.dml_source"),
+            ),
+            (
+                Narrowed {
+                    set_operation: true,
+                    select_lock: true,
+                    ..all
+                },
+                Route::HashJoin,
+                ("R09", "policy.set_operation"),
+            ),
+            (
+                Narrowed {
+                    select_lock: true,
+                    prepared: true,
+                    ..all
+                },
+                Route::Window,
+                ("R09", "policy.select_lock"),
+            ),
+            (
+                Narrowed {
+                    select_lock: true,
+                    apply_worker: true,
+                    ..all
+                },
+                Route::Count,
+                ("R13", "policy.apply_worker"),
+            ),
+            (
+                Narrowed {
+                    prepared: true,
+                    ..all
+                },
+                Route::HashJoin,
+                ("R09", "policy.prepared_execution"),
+            ),
+            (
+                Narrowed {
+                    prepared: true,
+                    ..all
+                },
+                Route::Projection,
+                ("R09", "policy.unlisted"),
+            ),
+            (
+                Narrowed {
+                    apply_worker: true,
+                    ..all
+                },
+                Route::HashJoin,
+                ("R13", "policy.apply_worker"),
+            ),
             (all, Route::Push, ("R09", "policy.unlisted")),
         ];
         for (n, route, expected) in cases {
@@ -805,11 +941,24 @@ mod missing_tests {
 
     #[test]
     fn the_constructors_record_their_restriction() {
-        assert_eq!(RoutePolicy::for_dml_source(true).missing(Route::Count), ("R10", "policy.dml_source"));
+        assert_eq!(
+            RoutePolicy::for_dml_source(true).missing(Route::Count),
+            ("R10", "policy.dml_source")
+        );
         let worker = narrowed(Narrowed::default()).for_apply_worker();
-        assert_eq!(worker.missing(Route::HashJoin), ("R13", "policy.apply_worker"));
-        let restricted = RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
-        assert_eq!(restricted.missing(Route::Projection), ("R55", "policy.test_restriction"));
-        assert_eq!(restricted.missing(Route::Count), ("R10", "policy.dml_source"));
+        assert_eq!(
+            worker.missing(Route::HashJoin),
+            ("R13", "policy.apply_worker")
+        );
+        let restricted =
+            RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
+        assert_eq!(
+            restricted.missing(Route::Projection),
+            ("R55", "policy.test_restriction")
+        );
+        assert_eq!(
+            restricted.missing(Route::Count),
+            ("R10", "policy.dml_source")
+        );
     }
 }

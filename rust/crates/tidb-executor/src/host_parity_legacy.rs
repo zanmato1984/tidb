@@ -1,9 +1,9 @@
 //! Replay the two original Projection sources at the SQL driver's physical entry.
 use super::{
-    EVENTS, Fixture, cell, collect_query, context, field, meters::executor_units, read_fixture,
-    values,
+    cell, collect_query, context, field, meters::executor_units, read_fixture, values, Fixture,
+    EVENTS,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{env, fs, sync::Arc};
 use tidb_execdetails::ruv2_metrics::RUV2Metrics;
 

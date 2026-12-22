@@ -27,7 +27,10 @@ fn consume_tikv_diagnostics() {
             .iter()
             .enumerate()
             .map(|(index, ty)| {
-                assert!(matches!(ty.as_str(), "BIGINT" | "BIGINT UNSIGNED" | "VARBINARY(20)"));
+                assert!(matches!(
+                    ty.as_str(),
+                    "BIGINT" | "BIGINT UNSIGNED" | "VARBINARY(20)"
+                ));
                 format!("c{index} {ty}")
             })
             .collect::<Vec<_>>()

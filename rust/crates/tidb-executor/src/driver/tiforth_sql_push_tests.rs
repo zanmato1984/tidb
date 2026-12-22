@@ -150,7 +150,12 @@ fn push_with_native_readers(ctx: &crate::StmtContext, split: bool) -> Box<SqlPus
 pub(super) fn native_projection(
     ctx: &crate::StmtContext,
     split: bool,
-) -> (Binding, Box<dyn Executor>, Option<Box<dyn Executor>>, ExecutorMeta) {
+) -> (
+    Binding,
+    Box<dyn Executor>,
+    Option<Box<dyn Executor>>,
+    ExecutorMeta,
+) {
     let schema = Schema::new(
         (1..=2)
             .map(|id| {
@@ -427,7 +432,7 @@ fn overlapping_ranges(reads: &mpsc::Receiver<ReadStarted>) -> [ReadStarted; 2] {
             .expect("overlapping native range read"),
     ];
     pair.sort_by(|a, b| a.range.start_key.cmp(&b.range.start_key));
-    use tidb_distsql::{SignedHandleRange, signed_handle_ranges_to_kv_ranges};
+    use tidb_distsql::{signed_handle_ranges_to_kv_ranges, SignedHandleRange};
     let expected = signed_handle_ranges_to_kv_ranges(
         7,
         &[
@@ -552,7 +557,12 @@ fn stale_read_push_drops_both_late_range_pages_before_reopen() {
         reads,
         ..
     } = blocking_reader();
-    let charges = || (parent.stmt_tracker().bytes_consumed(), parent.bytes_consumed());
+    let charges = || {
+        (
+            parent.stmt_tracker().bytes_consumed(),
+            parent.bytes_consumed(),
+        )
+    };
     let baseline = charges();
     executor.open().unwrap();
     let old = overlapping_ranges(&reads);
@@ -565,7 +575,9 @@ fn stale_read_push_drops_both_late_range_pages_before_reopen() {
         threads.spawn(move || {
             for (read, start) in old.into_iter().zip([0, 256]) {
                 assert!(read.request.unary_cancellation().wait_timeout(TIMEOUT));
-                read.end.send(ReadEnd::Page(rows_from(start, true))).unwrap();
+                read.end
+                    .send(ReadEnd::Page(rows_from(start, true)))
+                    .unwrap();
             }
         });
         executor.close().unwrap();
@@ -597,7 +609,10 @@ fn stale_read_push_drops_both_late_range_pages_before_reopen() {
     executor.next(&mut output).unwrap();
     assert_eq!(output.num_rows(), 0);
     let new_grants = recording.finish();
-    assert!(new_grants.iter().any(is_adapter), "live range pages must charge the adapter");
+    assert!(
+        new_grants.iter().any(is_adapter),
+        "live range pages must charge the adapter"
+    );
     executor.close().unwrap();
     assert_eq!(charges(), baseline);
 }
@@ -625,11 +640,9 @@ fn push_kill_cancels_outstanding_read_before_record_set_next() {
         .sql_killer()
         .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     for read in pair {
-        assert!(
-            stopped
-                .recv_timeout(TIMEOUT)
-                .expect("KILL must reach both reads before writer Next/Close")
-        );
+        assert!(stopped
+            .recv_timeout(TIMEOUT)
+            .expect("KILL must reach both reads before writer Next/Close"));
         assert!(read.request.is_cancelled());
     }
     assert!(!sibling.is_cancelled());
@@ -712,12 +725,10 @@ fn push_range_partial_open_cleans_up_and_drop_retires_reopened_readers() {
     closes
         .recv_timeout(TIMEOUT)
         .expect("first native response still open");
-    assert!(
-        executor
-            .sources
-            .iter()
-            .all(|source| lock(source).input.is_none())
-    );
+    assert!(executor
+        .sources
+        .iter()
+        .all(|source| lock(source).input.is_none()));
     executor.open().unwrap();
     let reopened = [
         requests.recv_timeout(TIMEOUT).unwrap(),
@@ -809,10 +820,7 @@ fn push_two_publishers_recheck_capacity_and_both_wake_on_close() {
     wakes_b
         .try_recv()
         .expect("second publisher missed capacity");
-    assert!(matches!(
-        b.as_mut().poll(&mut cx_b),
-        Poll::Ready(Ok(()))
-    ));
+    assert!(matches!(b.as_mut().poll(&mut cx_b), Poll::Ready(Ok(()))));
     assert!(a.as_mut().poll(&mut cx_a).is_pending());
     let mut next_b = Box::pin(outlet.publish(page(3), &statement));
     assert!(next_b.as_mut().poll(&mut cx_b).is_pending());
@@ -846,7 +854,12 @@ fn filled_rows(pages: &[(OutputPage, std::ops::Range<usize>)]) -> Vec<i64> {
     pages
         .iter()
         .flat_map(|(page, rows)| {
-            let values = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let values = page
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
             rows.clone().map(move |row| values.value(row))
         })
         .collect()
@@ -869,7 +882,10 @@ fn publish_now(outlet: &Outlet, page: Page, statement: &crate::StatementMemory) 
 fn filled_writer(
     outlet: &Arc<Outlet>,
     rows: usize,
-) -> (std::thread::JoinHandle<()>, mpsc::Receiver<Result<Option<Vec<i64>>, ExecError>>) {
+) -> (
+    std::thread::JoinHandle<()>,
+    mpsc::Receiver<Result<Option<Vec<i64>>, ExecError>>,
+) {
     let (sender, taken) = mpsc::channel();
     let outlet = outlet.clone();
     let writer = std::thread::spawn(move || {
@@ -887,7 +903,10 @@ fn filled_writer(
 fn until_writer_waits(outlet: &Outlet, rows: usize) {
     let deadline = std::time::Instant::now() + TIMEOUT;
     while lock(&outlet.state).wanted != rows {
-        assert!(std::time::Instant::now() < deadline, "the writer never waited");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the writer never waited"
+        );
         std::thread::yield_now();
     }
 }
@@ -904,7 +923,11 @@ fn a_filled_outlet_fills_the_writers_chunk_across_pages() {
     for start in [0, 3, 6] {
         publish_now(&outlet, filled_page(start, 3), &statement);
     }
-    let rows = taken.recv_timeout(TIMEOUT).expect("the writer was not woken").unwrap().unwrap();
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken")
+        .unwrap()
+        .unwrap();
     assert_eq!(rows, (0..8).collect::<Vec<_>>());
     writer.join().unwrap();
     let pages = {
@@ -916,8 +939,16 @@ fn a_filled_outlet_fills_the_writers_chunk_across_pages() {
     let (writer, taken) = filled_writer(&outlet, 3);
     until_writer_waits(&outlet, 3);
     publish_now(&outlet, filled_page(9, 3), &statement);
-    let rows = taken.recv_timeout(TIMEOUT).expect("the writer was not woken").unwrap().unwrap();
-    assert_eq!(rows, [8, 9, 10], "a chunk short of the writer's rows before the end");
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [8, 9, 10],
+        "a chunk short of the writer's rows before the end"
+    );
     writer.join().unwrap();
     outlet.finish(1, StageCounts::default());
     let last = outlet.take_rows(8, &mut Proof::Off).unwrap().unwrap();
@@ -938,28 +969,47 @@ fn a_filled_outlet_accepts_no_page_while_no_writer_waits() {
     let mut cx = Context::from_waker(&waker);
     // Before any writer: the first page waits.
     let mut first = Box::pin(outlet.publish(filled_page(0, 3), &statement));
-    assert!(first.as_mut().poll(&mut cx).is_pending(), "a page was accepted before the writer");
+    assert!(
+        first.as_mut().poll(&mut cx).is_pending(),
+        "a page was accepted before the writer"
+    );
     // A writer asks for two rows: the page goes in, the writer takes two.
     let (writer, taken) = filled_writer(&outlet, 2);
-    wakes.recv_timeout(TIMEOUT).expect("the waiting publisher missed the writer");
+    wakes
+        .recv_timeout(TIMEOUT)
+        .expect("the waiting publisher missed the writer");
     assert!(matches!(first.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-    assert_eq!(taken.recv_timeout(TIMEOUT).unwrap().unwrap().unwrap(), [0, 1]);
+    assert_eq!(
+        taken.recv_timeout(TIMEOUT).unwrap().unwrap().unwrap(),
+        [0, 1]
+    );
     writer.join().unwrap();
     // The writer left the rest of the page and its demand: the next page waits.
     assert_eq!(lock(&outlet.state).wanted, 0);
     let mut second = Box::pin(outlet.publish(filled_page(3, 3), &statement));
-    assert!(second.as_mut().poll(&mut cx).is_pending(), "a page was accepted past the rest of a page");
+    assert!(
+        second.as_mut().poll(&mut cx).is_pending(),
+        "a page was accepted past the rest of a page"
+    );
     // The writer takes the rest, the page's last row, and leaves the queue empty.
     let rest = outlet.take_rows(1, &mut Proof::Off).unwrap().unwrap();
     assert_eq!(filled_rows(&rest), [2]);
     assert_eq!(lock(&outlet.state).queued_rows, 0);
     let _ = wakes.try_recv();
-    assert!(second.as_mut().poll(&mut cx).is_pending(), "a page was accepted after a whole page was taken");
+    assert!(
+        second.as_mut().poll(&mut cx).is_pending(),
+        "a page was accepted after a whole page was taken"
+    );
     // The next writer lets it in.
     let (writer, taken) = filled_writer(&outlet, 3);
-    wakes.recv_timeout(TIMEOUT).expect("the waiting publisher missed the writer");
+    wakes
+        .recv_timeout(TIMEOUT)
+        .expect("the waiting publisher missed the writer");
     assert!(matches!(second.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-    assert_eq!(taken.recv_timeout(TIMEOUT).unwrap().unwrap().unwrap(), [3, 4, 5]);
+    assert_eq!(
+        taken.recv_timeout(TIMEOUT).unwrap().unwrap().unwrap(),
+        [3, 4, 5]
+    );
     writer.join().unwrap();
 }
 
@@ -980,7 +1030,10 @@ fn a_filled_outlet_stops_at_the_waiting_writers_rows() {
     let waker = futures::task::waker(Arc::new(PollWake(wake)));
     let mut cx = Context::from_waker(&waker);
     let mut third = Box::pin(outlet.publish(filled_page(6, 3), &statement));
-    assert!(third.as_mut().poll(&mut cx).is_pending(), "a page was accepted past the writer's rows");
+    assert!(
+        third.as_mut().poll(&mut cx).is_pending(),
+        "a page was accepted past the writer's rows"
+    );
     let taken = outlet.take_rows(4, &mut Proof::Off).unwrap().unwrap();
     assert_eq!(filled_rows(&taken), [0, 1, 2, 3]);
     assert_eq!(lock(&outlet.state).wanted, 0);
@@ -1005,7 +1058,10 @@ fn a_filled_outlet_wakes_its_writer_when_its_rows_are_there() {
     }
     assert_eq!(lock(&outlet.state).wanted, 4);
     publish_now(&outlet, filled_page(3, 1), &statement);
-    let rows = taken.recv_timeout(TIMEOUT).expect("the writer was not woken").unwrap();
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken")
+        .unwrap();
     assert_eq!(rows.unwrap(), [0, 1, 2, 3]);
     writer.join().unwrap();
 }
@@ -1020,7 +1076,9 @@ fn a_filled_outlet_delivers_accepted_rows_before_a_failure() {
     until_writer_waits(&outlet, 8);
     publish_now(&outlet, filled_page(0, 3), &statement);
     outlet.fail_producer(&statement, ExecError::internal("injected filled failure"));
-    let rows = taken.recv_timeout(TIMEOUT).expect("the accepted rows waited for the end");
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the accepted rows waited for the end");
     assert_eq!(rows.unwrap().unwrap(), [0, 1, 2]);
     writer.join().unwrap();
     outlet.finish(1, StageCounts::default());
@@ -1028,7 +1086,11 @@ fn a_filled_outlet_delivers_accepted_rows_before_a_failure() {
         panic!("the writer received rows");
     };
     let error = crate::driver::DriverError::from(error).to_mysql_error();
-    assert!(error.message.contains("injected filled failure"), "{}", error.message);
+    assert!(
+        error.message.contains("injected filled failure"),
+        "{}",
+        error.message
+    );
 }
 
 // A KILL (or a stop) does not deliver the queued rows: the close takes
@@ -1042,7 +1104,10 @@ fn a_filled_outlet_kill_does_not_deliver_its_queued_rows() {
         publish_now(&outlet, filled_page(start, 3), &statement);
     }
     lock(&outlet.state).wanted = 0;
-    assert!(statement.bytes_consumed() > 0, "the queued pages are charged");
+    assert!(
+        statement.bytes_consumed() > 0,
+        "the queued pages are charged"
+    );
     let pages = outlet.close(Some(ExecError::internal("injected filled kill")));
     assert_eq!(pages.len(), 2);
     assert_eq!(lock(&outlet.state).queued_rows, 0);
@@ -1050,9 +1115,17 @@ fn a_filled_outlet_kill_does_not_deliver_its_queued_rows() {
         panic!("the writer received rows");
     };
     let error = crate::driver::DriverError::from(error).to_mysql_error();
-    assert!(error.message.contains("injected filled kill"), "{}", error.message);
+    assert!(
+        error.message.contains("injected filled kill"),
+        "{}",
+        error.message
+    );
     drop(pages);
-    assert_eq!(statement.bytes_consumed(), 0, "the queued pages were refunded");
+    assert_eq!(
+        statement.bytes_consumed(),
+        0,
+        "the queued pages were refunded"
+    );
 }
 
 // A KILL wakes the filled outlet's writer blocked in `take` with fewer rows
@@ -1076,22 +1149,36 @@ fn a_kill_wakes_a_filled_writer_waiting_for_its_rows() {
     }
     assert_eq!(lock(&outlet.state).queued_rows, 6);
     assert_eq!(lock(&outlet.state).wanted, 8, "the writer returned");
-    assert!(statement.bytes_consumed() > 0, "the queued pages are charged");
+    assert!(
+        statement.bytes_consumed() > 0,
+        "the queued pages are charged"
+    );
 
     statement
         .sql_killer()
         .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-    let result = taken.recv_timeout(TIMEOUT).expect("the KILL did not wake the writer");
+    let result = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the KILL did not wake the writer");
     writer.join().unwrap();
     let Err(error) = result else {
         panic!("the writer received rows: {result:?}");
     };
-    assert_eq!(crate::driver::DriverError::from(error).to_mysql_error().code, 1317);
+    assert_eq!(
+        crate::driver::DriverError::from(error)
+            .to_mysql_error()
+            .code,
+        1317
+    );
     outlet.join_killed_page_release();
     let state = lock(&outlet.state);
     assert!(state.killed_pages.is_none() && state.queue.is_empty() && state.queued_rows == 0);
     drop(state);
-    assert_eq!(statement.bytes_consumed(), 0, "the queued pages were not released");
+    assert_eq!(
+        statement.bytes_consumed(),
+        0,
+        "the queued pages were not released"
+    );
 }
 
 #[test]
@@ -1164,12 +1251,13 @@ fn push_range_error_waits_for_peer_read_in_its_read_step() {
             })
             .unwrap();
         pair[failed_range].end.send(ReadEnd::StorageError).unwrap();
+        assert!(stopped
+            .recv_timeout(TIMEOUT)
+            .expect("failed range did not cancel its peer"));
         assert!(
-            stopped
-                .recv_timeout(TIMEOUT)
-                .expect("failed range did not cancel its peer")
+            outlet.check_producer().is_err(),
+            "the failure retired the run"
         );
-        assert!(outlet.check_producer().is_err(), "the failure retired the run");
         // This thread holds the peer's cleanup. The step returns only after
         // every read it admitted has, so the run's join cannot pass a live
         // native read.
@@ -1181,8 +1269,9 @@ fn push_range_error_waits_for_peer_read_in_its_read_step() {
         );
         release.send(()).unwrap();
         let (result, read) = step.join().unwrap();
-        let error = crate::driver::DriverError::from(result.err().expect("the failed range's error"))
-            .to_mysql_error();
+        let error =
+            crate::driver::DriverError::from(result.err().expect("the failed range's error"))
+                .to_mysql_error();
         assert_eq!(
             (error.code, error.message.as_str()),
             (1205, "injected storage lock wait timeout")
@@ -1635,12 +1724,19 @@ fn assert_writer_rows(executor: &mut SqlPush, wanted: RangeInclusive<i64>, requi
     assert_eq!(observed, wanted.map(|b| (b, 1)).collect::<Vec<_>>());
 }
 
-fn assert_writer_values(executor: &mut SqlPush, wanted: impl IntoIterator<Item = i64>, required: isize) {
+fn assert_writer_values(
+    executor: &mut SqlPush,
+    wanted: impl IntoIterator<Item = i64>,
+    required: isize,
+) {
     let mut req = executor.new_chunk();
     req.set_required_rows(required, executor.max_chunk_size());
     executor.next(&mut req).unwrap();
     let observed: Vec<_> = writer_rows(&req).collect();
-    assert_eq!(observed, wanted.into_iter().map(|b| (b, 1)).collect::<Vec<_>>());
+    assert_eq!(
+        observed,
+        wanted.into_iter().map(|b| (b, 1)).collect::<Vec<_>>()
+    );
 }
 
 // A filled push outlet accepts a page only while its writer waits for more
@@ -1792,7 +1888,10 @@ fn push_two_tasks_kill_full_outlet_joins_native_pending_read() {
     // has stopped, and the run must still wait for its reading peer.
     wait_for_outlet(&executor, |state| state.closed && state.blocked.is_empty());
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(!lock(&outlet.state).finished, "the run ended during a native read");
+    assert!(
+        !lock(&outlet.state).finished,
+        "the run ended during a native read"
+    );
     {
         let state = lock(&outlet.state);
         assert_eq!(state.accepted, 1);
@@ -2040,7 +2139,9 @@ impl broken_pipeline::PipeOperator<TiForthTypes> for HoldFirstPage {
         let release = lock(&self.release).take();
         if let Some(release) = release {
             lock(&self.entered).take().unwrap().send(()).unwrap();
-            release.recv_timeout(TIMEOUT).expect("release the running task");
+            release
+                .recv_timeout(TIMEOUT)
+                .expect("release the running task");
         }
         Ok(match input {
             Some(page) => OpOutput::PipeEven(page),
@@ -2117,7 +2218,9 @@ fn push_two_tasks_native_read_error_wins_over_running_peer_cancellation() {
                 .map(drop)
                 .map_err(|error| window::diagnostic_error(&scope, error))
         });
-        running.recv_timeout(TIMEOUT).expect("a task runs the first page");
+        running
+            .recv_timeout(TIMEOUT)
+            .expect("a task runs the first page");
         reading.recv_timeout(TIMEOUT).expect("the other task reads");
         fail.send(()).unwrap();
         let outlet = run.outlet().clone();
@@ -2127,13 +2230,20 @@ fn push_two_tasks_native_read_error_wins_over_running_peer_cancellation() {
                 .wait_timeout_while(lock(&outlet.state), TIMEOUT, |state| state.error.is_none())
                 .unwrap();
             assert!(state.error.is_some(), "the native error was not recorded");
-            assert!(!state.finished, "the run ended while a task was still running");
+            assert!(
+                !state.finished,
+                "the run ended while a task was still running"
+            );
         }
         release.send(()).unwrap();
         let actual = crate::driver::DriverError::from(run.take(1).err().expect("the native error"))
             .to_mysql_error();
         assert_eq!(actual, expected);
-        assert_eq!(reads.load(Ordering::SeqCst), 2, "the native child was called after its failure");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "the native child was called after its failure"
+        );
     }
 }
 
@@ -2275,12 +2385,20 @@ fn push_limit_filled_inside_an_input_ends_the_task_without_its_next_run() {
     });
     let mut pages = Vec::new();
     while let Some((page, rows)) = run.take(1024).unwrap() {
-        let column = page.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let column = page
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
         pages.push(rows.map(|row| column.value(row)).collect::<Vec<_>>());
     }
     assert_eq!(pages, [vec![0, 1], vec![2, 3], vec![4]]);
     // The push driver read the input that filled the LIMIT and no more.
-    assert_eq!(reads.load(Ordering::SeqCst), 2, "a native read after the LIMIT was filled");
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        2,
+        "a native read after the LIMIT was filled"
+    );
     assert_eq!(
         progress.snapshot(),
         (
@@ -2306,7 +2424,13 @@ fn proof_run(proof: Proof) -> Result<Vec<Vec<i64>>, ExecError> {
     let (executor, _, _) = scripted_reader();
     let statement = executor.statement.clone();
     let progress = PushProgress::default();
-    let pipes = stages::pipes(Arc::new(PassThrough), Arc::new(PassThrough), None, &progress, 1);
+    let pipes = stages::pipes(
+        Arc::new(PassThrough),
+        Arc::new(PassThrough),
+        None,
+        &progress,
+        1,
+    );
     let mut run = host_run::StatementRound::open_with(
         &statement,
         3,
@@ -2346,7 +2470,11 @@ fn proof_run(proof: Proof) -> Result<Vec<Vec<i64>>, ExecError> {
     });
     let mut pages = Vec::new();
     while let Some((page, rows)) = run.take(1024)? {
-        let column = page.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let column = page
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
         pages.push(rows.map(|row| column.value(row)).collect::<Vec<_>>());
     }
     Ok(pages)
@@ -2366,7 +2494,10 @@ fn proof_run_in_time(proof: Proof) -> Result<Vec<Vec<i64>>, ExecError> {
 fn a_pause_first_run_parks_its_producer_and_delivers_every_page() {
     for _ in 0..10 {
         let pages = proof_run_in_time(Proof::PauseFirst).unwrap();
-        assert_eq!(pages, [vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]]);
+        assert_eq!(
+            pages,
+            [vec![0, 1, 2, 3], vec![4, 5, 6, 7], vec![8, 9, 10, 11]]
+        );
     }
 }
 
@@ -2417,9 +2548,12 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         assert_eq!(missing, [0, 0]);
         // The close opens the gate and the first step runs on a lane.
         let _ = outlet.close(None);
-        first.recv_timeout(TIMEOUT).expect("the first step did not start");
+        first
+            .recv_timeout(TIMEOUT)
+            .expect("the first step did not start");
         let writer_outlet = outlet.clone();
-        let writer = std::thread::spawn(move || matches!(writer_outlet.take(1, &mut Proof::Off), Ok(None)));
+        let writer =
+            std::thread::spawn(move || matches!(writer_outlet.take(1, &mut Proof::Off), Ok(None)));
         while lock(&outlet.state).help.as_ref().unwrap().waiting == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -2430,7 +2564,13 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
                 let _ = second_started.send(());
             }),
         );
-        let repost = lock(&outlet.state).help.as_ref().unwrap().repost.clone().unwrap();
+        let repost = lock(&outlet.state)
+            .help
+            .as_ref()
+            .unwrap()
+            .repost
+            .clone()
+            .unwrap();
         for _ in 0..missing[0] {
             repost(false, false);
         }
@@ -2522,7 +2662,11 @@ fn rows_around_an_empty_page(on_demand: bool) -> Vec<i64> {
         if range.is_empty() {
             break;
         }
-        let column = page.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let column = page
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
         rows.extend(range.map(|row| column.value(row)));
     }
     // The run ended as done before the writer closed it: finished, not
@@ -2545,7 +2689,10 @@ fn an_on_demand_run_does_not_deliver_an_empty_page() {
 
 #[test]
 fn a_read_ahead_run_does_not_deliver_an_empty_page() {
-    assert_eq!(rows_around_an_empty_page(false), (0..12).collect::<Vec<_>>());
+    assert_eq!(
+        rows_around_an_empty_page(false),
+        (0..12).collect::<Vec<_>>()
+    );
 }
 
 /// Six native pages that log each delivery, as `RangeRead` traces its
@@ -3218,10 +3365,9 @@ fn first_a(page: &Batch) -> Option<i64> {
 }
 
 fn ordered_waiters(state: &OutletState) -> usize {
-    state
-        .order
-        .as_ref()
-        .map_or(0, |order| order.waiting.iter().filter(|w| w.is_some()).count())
+    state.order.as_ref().map_or(0, |order| {
+        order.waiting.iter().filter(|w| w.is_some()).count()
+    })
 }
 
 /// Waits, at most `limit`, for `ready` on the outlet once it is open.
@@ -3270,10 +3416,14 @@ fn writer_chunks(executor: &mut SqlPush, required: isize) -> Vec<Vec<i64>> {
         if req.num_rows() == 0 {
             return chunks;
         }
-        chunks.push(writer_rows(&req).map(|(b, kept)| {
-            assert_eq!(kept, 1);
-            b
-        }).collect());
+        chunks.push(
+            writer_rows(&req)
+                .map(|(b, kept)| {
+                    assert_eq!(kept, 1);
+                    b
+                })
+                .collect(),
+        );
     }
 }
 
@@ -3336,7 +3486,13 @@ fn push_ordered_tasks_deliver_in_read_order_past_a_slow_first_input() {
         // the two waiting pages are not in the queue.
         assert_eq!(
             *lock(&view),
-            Some(HeldView { waiters: 2, reads: 4, accepted: 0, queued_rows: 0, queued_pages: 0 }),
+            Some(HeldView {
+                waiters: 2,
+                reads: 4,
+                accepted: 0,
+                queued_rows: 0,
+                queued_pages: 0
+            }),
         );
         let (tasks, counts) = push.executor.test_runner().tasks_and_counts();
         assert_eq!(tasks, 3);
@@ -3367,7 +3523,10 @@ fn push_ordered_tasks_complete_on_one_thread_with_the_first_input_slowest() {
         push.end_input();
         push.open();
         host_run::run_steps_on_writer(false);
-        let rows: Vec<i64> = writer_chunks(&mut push.executor, 1).into_iter().flatten().collect();
+        let rows: Vec<i64> = writer_chunks(&mut push.executor, 1)
+            .into_iter()
+            .flatten()
+            .collect();
         let expected: Vec<i64> = (1..=32).chain(65..=128).collect();
         assert_eq!(rows, expected);
         push.executor.close().unwrap();
@@ -3408,7 +3567,8 @@ fn push_ordered_kill_releases_the_pages_waiting_for_their_turn() {
         push.parent
             .sql_killer()
             .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-        assert!(wait_on(&push.outlet, TIMEOUT, |state| state.closed && ordered_waiters(state) == 0));
+        assert!(wait_on(&push.outlet, TIMEOUT, |state| state.closed
+            && ordered_waiters(state) == 0));
         release.send(()).unwrap();
         wait_for_outlet(&push.executor, |state| state.finished);
         let mut req = push.executor.new_chunk();
@@ -3416,7 +3576,11 @@ fn push_ordered_kill_releases_the_pages_waiting_for_their_turn() {
             .to_mysql_error();
         assert_eq!(error.code, 1317);
         assert_eq!(req.num_rows(), 0);
-        assert_eq!(lock(&push.executor.test_outlet().state).accepted, 0, "a page after the KILL");
+        assert_eq!(
+            lock(&push.executor.test_outlet().state).accepted,
+            0,
+            "a page after the KILL"
+        );
         assert_eq!(push.reads.load(Ordering::SeqCst), 3);
         push.executor.close().unwrap();
     });
@@ -3443,7 +3607,11 @@ fn push_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
         assert_writer_storage_error(&mut push.executor);
         release.send(()).unwrap();
         wait_for_outlet(&push.executor, |state| state.finished);
-        assert_eq!(lock(&push.executor.test_outlet().state).accepted, 0, "a page after the error");
+        assert_eq!(
+            lock(&push.executor.test_outlet().state).accepted,
+            0,
+            "a page after the error"
+        );
         assert_writer_storage_error(&mut push.executor);
         push.executor.close().unwrap();
     });
@@ -3481,13 +3649,17 @@ fn limited_push(tasks: usize) -> (Vec<Vec<i64>>, usize, usize) {
 fn push_limit_at_several_tasks_reads_as_the_serial_limit() {
     in_time(Duration::from_secs(60), || {
         let (serial, serial_reads, serial_tasks) = limited_push(1);
-        let expected: Vec<Vec<i64>> = vec![(1..=32).collect(), (33..=64).collect(), (65..=70).collect()];
+        let expected: Vec<Vec<i64>> =
+            vec![(1..=32).collect(), (33..=64).collect(), (65..=70).collect()];
         assert_eq!(serial, expected);
         assert_eq!(serial_tasks, 1);
         for tasks in [2, 3] {
             let (chunks, reads, run_tasks) = limited_push(tasks);
             assert_eq!(chunks, expected, "{tasks} tasks");
-            assert!(reads <= serial_reads, "{tasks} tasks read {reads}, the serial LIMIT {serial_reads}");
+            assert!(
+                reads <= serial_reads,
+                "{tasks} tasks read {reads}, the serial LIMIT {serial_reads}"
+            );
             assert_eq!(run_tasks, tasks);
         }
     });
@@ -3526,8 +3698,14 @@ fn push_tasks_read_nothing_before_the_first_next() {
             let first: Vec<i64> = writer_rows(&req).map(|(b, _)| b).collect();
             assert_eq!(first, (1..=32).collect::<Vec<_>>(), "{at}");
             let reads = push.reads.clone();
-            assert!(settled(|| reads.load(Ordering::SeqCst)) > 1, "{at}: no read ahead after the first Next");
-            let rest: usize = writer_chunks(&mut push.executor, 32).iter().map(Vec::len).sum();
+            assert!(
+                settled(|| reads.load(Ordering::SeqCst)) > 1,
+                "{at}: no read ahead after the first Next"
+            );
+            let rest: usize = writer_chunks(&mut push.executor, 32)
+                .iter()
+                .map(Vec::len)
+                .sum();
             assert_eq!(rest, limit.map_or(256, |rows| rows) - 32, "{at}");
             push.executor.close().unwrap();
         }
@@ -3549,7 +3727,10 @@ fn push_one_task_reads_ahead_from_open() {
             let (mut push, before) = push_reads_before_the_first_next(1, limit);
             assert!(before > 0, "limit {limit:?}: no read before the first Next");
             println!("one task, limit {limit:?}: {before} reads before the first Next");
-            let rows: usize = writer_chunks(&mut push.executor, 32).iter().map(Vec::len).sum();
+            let rows: usize = writer_chunks(&mut push.executor, 32)
+                .iter()
+                .map(Vec::len)
+                .sum();
             assert_eq!(rows, limit.map_or(256, |rows| rows));
             push.executor.close().unwrap();
         }
@@ -3575,7 +3756,10 @@ fn ordered_pull(tasks: usize) -> OrderedPull {
 
 /// As [`ordered_pull`], with `rebind` changing the binding over the
 /// reader's input.
-fn ordered_pull_with(tasks: usize, rebind: impl FnOnce(&mut Binding, LogicalSchema<'_>)) -> OrderedPull {
+fn ordered_pull_with(
+    tasks: usize,
+    rebind: impl FnOnce(&mut Binding, LogicalSchema<'_>),
+) -> OrderedPull {
     let (steps, script) = mpsc::channel();
     let cop = CountedCop(ScriptedCop(Arc::new(Mutex::new(script))), Arc::default());
     let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
@@ -3606,7 +3790,9 @@ impl OrderedPull {
     fn open(&mut self) {
         self.fragment.open().unwrap();
         let run = self.fragment.run.as_ref().expect("an open fragment");
-        let _ = self.outlet.set(run.run.as_ref().expect("an open run").outlet().clone());
+        let _ = self
+            .outlet
+            .set(run.run.as_ref().expect("an open run").outlet().clone());
     }
 
     /// Lets the tasks read as the first Next does, without a Next: for
@@ -3621,7 +3807,12 @@ impl OrderedPull {
     /// The fragment's child reads so far.
     fn reads(&self) -> impl Fn() -> usize + Send + Sync + 'static {
         let reader = self.fragment.reader.clone();
-        move || lock_read(&reader).input.as_ref().map_or(0, |input| input.reads)
+        move || {
+            lock_read(&reader)
+                .input
+                .as_ref()
+                .map_or(0, |input| input.reads)
+        }
     }
 
     /// The writer's chunks of `b` until the end, `required` rows each.
@@ -3656,7 +3847,10 @@ impl OrderedPull {
 }
 
 fn pages_from(firsts: impl IntoIterator<Item = i64>) -> Vec<Vec<i64>> {
-    firsts.into_iter().map(|first| (first..first + 32).collect()).collect()
+    firsts
+        .into_iter()
+        .map(|first| (first..first + 32).collect())
+        .collect()
 }
 
 // Three tasks. The input read first is slow in its Projection, the second
@@ -3693,12 +3887,22 @@ fn pull_ordered_tasks_deliver_in_read_order_past_a_slow_first_input() {
         }
         pull.end_input();
         pull.open();
-        assert_eq!(pull.chunks(32), pages_from([1, 65, 97, 129]), "not in the native read order");
+        assert_eq!(
+            pull.chunks(32),
+            pages_from([1, 65, 97, 129]),
+            "not in the native read order"
+        );
         // The held input's task, the emptied input's task now on its next
         // input, and the third task each hold one input.
         assert_eq!(
             *lock(&view),
-            Some(HeldView { waiters: 2, reads: 4, accepted: 0, queued_rows: 0, queued_pages: 0 }),
+            Some(HeldView {
+                waiters: 2,
+                reads: 4,
+                accepted: 0,
+                queued_rows: 0,
+                queued_pages: 0
+            }),
         );
         pull.fragment.close().unwrap();
     });
@@ -3732,7 +3936,10 @@ fn pull_tasks_read_ahead_one_page_per_task() {
         assert_eq!(settled(4), 4, "reads ahead after the first Next");
         assert_eq!(pull.chunk(32), Some((33..=64).collect()));
         assert_eq!(settled(5), 5, "reads ahead after the second Next");
-        assert_eq!(pull.chunks(32), pages_from((2..8).map(|page| 32 * page + 1)));
+        assert_eq!(
+            pull.chunks(32),
+            pages_from((2..8).map(|page| 32 * page + 1))
+        );
         pull.fragment.close().unwrap();
     });
 }
@@ -3803,14 +4010,19 @@ fn pull_tasks_resume_their_own_projection_input() {
             let mut count = lock(count);
             *count += 1;
             all.notify_all();
-            let _ = all.wait_timeout_while(count, TIMEOUT, |count| *count < TASKS).unwrap();
+            let _ = all
+                .wait_timeout_while(count, TIMEOUT, |count| *count < TASKS)
+                .unwrap();
         }));
         for page in 0..6 {
             pull.steps.send(Ok(rows_from(32 * page, true))).unwrap();
         }
         pull.end_input();
         pull.open();
-        assert_eq!(pull.chunks(32), pages_from((0..6).map(|page| 32 * page + 1)));
+        assert_eq!(
+            pull.chunks(32),
+            pages_from((0..6).map(|page| 32 * page + 1))
+        );
         pull.fragment.close().unwrap();
     });
 }
@@ -3848,11 +4060,16 @@ fn pull_ordered_kill_releases_the_pages_waiting_for_their_turn() {
         pull.parent
             .sql_killer()
             .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-        assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.closed && ordered_waiters(state) == 0));
+        assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.closed
+            && ordered_waiters(state) == 0));
         release.send(()).unwrap();
         assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.finished));
         assert_eq!(pull.writer_error().code, 1317);
-        assert_eq!(lock(&pull.outlet.get().unwrap().state).accepted, 0, "a page after the KILL");
+        assert_eq!(
+            lock(&pull.outlet.get().unwrap().state).accepted,
+            0,
+            "a page after the KILL"
+        );
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(pull.parent.bytes_consumed(), 0);
@@ -3880,8 +4097,15 @@ fn pull_ordered_read_error_releases_the_pages_waiting_for_their_turn() {
         release.send(()).unwrap();
         assert!(wait_on(&pull.outlet, TIMEOUT, |state| state.finished));
         let error = pull.writer_error();
-        assert_eq!((error.code, error.message.as_str()), (1205, "injected storage lock wait timeout"));
-        assert_eq!(lock(&pull.outlet.get().unwrap().state).accepted, 0, "a page after the error");
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (1205, "injected storage lock wait timeout")
+        );
+        assert_eq!(
+            lock(&pull.outlet.get().unwrap().state).accepted,
+            0,
+            "a page after the error"
+        );
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(pull.parent.bytes_consumed(), 0);
@@ -3916,7 +4140,9 @@ fn overflowing_pull(tasks: usize) -> OrderedPull {
 /// 32 rows of (a, b): `a` from `a`, `b` from `b`, each indexed by row.
 fn pairs(a: impl Fn(i64) -> i64, b: impl Fn(i64) -> i64) -> QueryResultSubset {
     use tidb_datatype::Datum;
-    let rows: Vec<_> = (0..32).map(|row| vec![Datum::Int(a(row)), Datum::Int(b(row))]).collect();
+    let rows: Vec<_> = (0..32)
+        .map(|row| vec![Datum::Int(a(row)), Datum::Int(b(row))])
+        .collect();
     crate::test_region::canned_rows(&rows)
 }
 
@@ -3947,7 +4173,10 @@ fn pull_ordered_tasks_return_the_earliest_inputs_error() {
         }));
         // The earlier input: `a + a` is out of range at its last row only.
         pull.steps
-            .send(Ok(pairs(|row| if row == 31 { OUT_OF_RANGE } else { row + 1 }, |_| 0)))
+            .send(Ok(pairs(
+                |row| if row == 31 { OUT_OF_RANGE } else { row + 1 },
+                |_| 0,
+            )))
             .unwrap();
         // The later input: `b * b` is out of range at its first row.
         pull.steps.send(Ok(pairs(|_| 0, |_| OUT_OF_RANGE))).unwrap();
@@ -4003,13 +4232,19 @@ fn pull_held_pages_are_released_when_the_writer_stops_taking() {
             "the publishers do not wait for the writer"
         );
         assert_eq!(pull.reads()(), 4);
-        assert!(pull.parent.bytes_consumed() > before, "the held pages hold no memory");
+        assert!(
+            pull.parent.bytes_consumed() > before,
+            "the held pages hold no memory"
+        );
         let outlet = pull.outlet.get().unwrap().clone();
         pull.fragment.close().unwrap();
         {
             let state = lock(&outlet.state);
             assert!(state.closed, "the close did not close the outlet");
-            assert!(state.blocked.is_empty() && ordered_waiters(&state) == 0, "a publisher still waits");
+            assert!(
+                state.blocked.is_empty() && ordered_waiters(&state) == 0,
+                "a publisher still waits"
+            );
             assert!(state.finished, "the close did not join the run");
         }
         drop(pull.fragment);
@@ -4029,7 +4264,9 @@ fn push_returns_the_earliest_inputs_error(limit: Option<usize>) {
         let outlet = push.outlet.clone();
         push.executor.hooks.projection_failure = Some(Arc::new(move |page: &Batch| {
             if first_a(page) != Some(0) {
-                return Err(ArrowError::ComputeError("injected failure of the later input".into()));
+                return Err(ArrowError::ComputeError(
+                    "injected failure of the later input".into(),
+                ));
             }
             // The later input failed (it waits for its turn; a run that
             // does not order its failures has failed already).
@@ -4037,17 +4274,24 @@ fn push_returns_the_earliest_inputs_error(limit: Option<usize>) {
                 ordered_waiters(state) == 1 || state.error.is_some()
             });
             assert!(failed, "the later input did not fail");
-            Err(ArrowError::ComputeError("injected failure of the earlier input".into()))
+            Err(ArrowError::ComputeError(
+                "injected failure of the earlier input".into(),
+            ))
         }));
         push.steps.send(Ok(rows_from(0, true))).unwrap();
         push.steps.send(Ok(rows_from(32, true))).unwrap();
         push.end_input();
         push.open();
         let mut req = push.executor.new_chunk();
-        let error =
-            crate::driver::DriverError::from(push.executor.next(&mut req).unwrap_err()).to_mysql_error();
+        let error = crate::driver::DriverError::from(push.executor.next(&mut req).unwrap_err())
+            .to_mysql_error();
         assert_eq!(req.num_rows(), 0);
-        assert!(error.message.contains("injected failure of the earlier input"), "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("injected failure of the earlier input"),
+            "{error:?}"
+        );
         push.executor.close().unwrap();
         drop(push.executor);
         assert_eq!(push.parent.bytes_consumed(), 0);
@@ -4270,16 +4514,29 @@ fn settled<T: PartialEq + Copy>(observe: impl Fn() -> T) -> T {
 
 impl OrderedPull {
     fn floor(&self) -> Arc<ChargeFloor> {
-        self.fragment.run.as_ref().expect("an open fragment").floor.clone().expect("a Projection's charge")
+        self.fragment
+            .run
+            .as_ref()
+            .expect("an open fragment")
+            .floor
+            .clone()
+            .expect("a Projection's charge")
     }
 
     fn native_parallel_charge(&self, workers: i64) -> i64 {
-        native_parallel_charge(workers, lock_read(&self.fragment.reader).child(), &self.fragment.meta)
+        native_parallel_charge(
+            workers,
+            lock_read(&self.fragment.reader).child(),
+            &self.fragment.meta,
+        )
     }
 
     /// The child's chunk as the native serial path opens it.
     fn native_serial_charge(&self) -> i64 {
-        lock_read(&self.fragment.reader).child().new_chunk().memory_usage()
+        lock_read(&self.fragment.reader)
+            .child()
+            .new_chunk()
+            .memory_usage()
     }
 }
 
@@ -4310,7 +4567,10 @@ fn pull_projection_charges_as_the_native_parallel_path() {
         assert_eq!(at, pre, "the first Next's charge");
         assert!(live > 0, "nothing live while the tasks read ahead");
         assert_eq!(charged, pre.max(live));
-        assert_eq!(tracked, charged, "the tracker holds more than the one charge");
+        assert_eq!(
+            tracked, charged,
+            "the tracker holds more than the one charge"
+        );
         assert_eq!(pull.chunks(32).len(), 7);
         let ((at, live, charged), tracked) = settled(observe);
         assert_eq!((at, charged, tracked), (pre, pre.max(live), pre.max(live)));
@@ -4340,13 +4600,19 @@ fn pull_projection_charges_the_maximum_not_the_sum() {
         let ((_, live, _), tracked) = settled(|| (floor.charges(), tracker.bytes_consumed()));
         assert!(live > 0);
         assert_eq!(tracked, pre.max(live), "not max(native chunks, live)");
-        assert!(tracked < pre + live, "the native chunks and the live bytes are summed");
+        assert!(
+            tracked < pre + live,
+            "the native chunks and the live bytes are summed"
+        );
         // A floor above everything live absorbs it; one below it charges
         // what is live.
         let statement = pull.parent.bytes_consumed();
         floor.set_floor(live + 1000);
         assert_eq!(tracker.bytes_consumed(), live + 1000);
-        assert_eq!(pull.parent.bytes_consumed(), statement - tracked + live + 1000);
+        assert_eq!(
+            pull.parent.bytes_consumed(),
+            statement - tracked + live + 1000
+        );
         floor.set_floor(1);
         assert_eq!(tracker.bytes_consumed(), live);
         pull.fragment.close().unwrap();
@@ -4395,12 +4661,24 @@ fn pull_projection_charges_as_the_native_serial_path() {
         let floor = pull.floor();
         let opened = pull.native_serial_charge();
         assert!(opened > 0);
-        assert_eq!(floor.charges(), (0, opened, opened), "not the native Open's charge");
+        assert_eq!(
+            floor.charges(),
+            (0, opened, opened),
+            "not the native Open's charge"
+        );
         assert_eq!(pull.parent.bytes_consumed(), opened);
         let reader = pull.fragment.reader.clone();
         while pull.chunk(32).is_some() {
-            let ((at, live, charged), statement) = settled(|| (floor.charges(), floor.tracker().bytes_consumed()));
-            let chunk = lock_read(&reader).input.as_ref().unwrap().chunk.as_ref().unwrap().memory_usage();
+            let ((at, live, charged), statement) =
+                settled(|| (floor.charges(), floor.tracker().bytes_consumed()));
+            let chunk = lock_read(&reader)
+                .input
+                .as_ref()
+                .unwrap()
+                .chunk
+                .as_ref()
+                .unwrap()
+                .memory_usage();
             assert_eq!(at, 0);
             assert!(live >= chunk && chunk > 0, "the child chunk is not live");
             assert_eq!((charged, statement), (live, live));
@@ -4426,7 +4704,8 @@ fn pull_filter_projection_charges_the_selection_at_open_and_the_projection_at_ne
         let selection = pull.native_serial_charge();
         // The fused input belongs to Selection 2. Projection 3 charges
         // its native parallel floor only when the writer asks for rows.
-        let mut covered: Vec<_> = pull.parent
+        let mut covered: Vec<_> = pull
+            .parent
             .stmt_tracker()
             .get_children_for_test()
             .iter()
@@ -4439,7 +4718,8 @@ fn pull_filter_projection_charges_the_selection_at_open_and_the_projection_at_ne
         assert_eq!(pull.parent.bytes_consumed(), selection);
         let pre = pull.native_parallel_charge(3);
         assert!(pull.chunk(32).is_some());
-        let ((at, live, charged), tracked) = settled(|| (floor.charges(), floor.tracker().bytes_consumed()));
+        let ((at, live, charged), tracked) =
+            settled(|| (floor.charges(), floor.tracker().bytes_consumed()));
         assert_eq!((at, charged, tracked), (pre, pre.max(live), pre.max(live)));
         assert!(pull.parent.bytes_consumed() >= selection + charged);
         pull.fragment.close().unwrap();
@@ -4453,7 +4733,14 @@ fn pull_filter_projection_charges_the_selection_at_open_and_the_projection_at_ne
 /// Projection's charge once it opens, the Projection's live bytes at the
 /// Selection's first input, and the bytes of the Projection's own child
 /// chunk.
-fn linked_pull(tasks: usize) -> (OrderedPull, Arc<std::sync::OnceLock<Arc<ChargeFloor>>>, Arc<Mutex<Option<i64>>>, i64) {
+fn linked_pull(
+    tasks: usize,
+) -> (
+    OrderedPull,
+    Arc<std::sync::OnceLock<Arc<ChargeFloor>>>,
+    Arc<Mutex<Option<i64>>>,
+    i64,
+) {
     let (steps, script) = mpsc::channel();
     let cop = CountedCop(ScriptedCop(Arc::new(Mutex::new(script))), Arc::default());
     let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
@@ -4466,13 +4753,20 @@ fn linked_pull(tasks: usize) -> (OrderedPull, Arc<std::sync::OnceLock<Arc<Charge
         crate::StmtContext::for_query_with_memory(parent.clone()).with_txn_store(Box::new(store));
     let (binding, reader, _, meta) = native_projection(&ctx, false);
     let fields = input_fields(reader.as_ref()).unwrap();
-    let BoundOperator::Projection { outputs, selection: Some(selected) } = binding.operator else {
+    let BoundOperator::Projection {
+        outputs,
+        selection: Some(selected),
+    } = binding.operator
+    else {
         unreachable!("a Selection and Projection binding");
     };
     let selection = Binding {
         computed_outputs: Vec::new(),
         requirements: Default::default(),
-        operator: BoundOperator::Selection { predicate: selected.predicate, batched: true },
+        operator: BoundOperator::Selection {
+            predicate: selected.predicate,
+            batched: true,
+        },
         output_schema: Arc::new(input_schema(&fields)),
         statement_policy: binding.statement_policy.clone(),
         signatures: vec![],
@@ -4481,7 +4775,10 @@ fn linked_pull(tasks: usize) -> (OrderedPull, Arc<std::sync::OnceLock<Arc<Charge
         correlated: None,
     };
     let projection = Binding {
-        operator: BoundOperator::Projection { outputs, selection: None },
+        operator: BoundOperator::Projection {
+            outputs,
+            selection: None,
+        },
         ..binding
     };
     let link = Arc::new(SelectionCharge::default());
@@ -4495,9 +4792,21 @@ fn linked_pull(tasks: usize) -> (OrderedPull, Arc<std::sync::OnceLock<Arc<Charge
         lock(&seen).get_or_insert(live);
     }));
     let chunk = selected.new_chunk().memory_usage();
-    let mut fragment = projection.fragment(Box::new(selected), meta, ctx.statement_memory(), 2, 3, tasks);
+    let mut fragment = projection.fragment(
+        Box::new(selected),
+        meta,
+        ctx.statement_memory(),
+        2,
+        3,
+        tasks,
+    );
     fragment.link = Some(link);
-    let pull = OrderedPull { fragment, parent, steps, outlet: Arc::default() };
+    let pull = OrderedPull {
+        fragment,
+        parent,
+        steps,
+        outlet: Arc::default(),
+    };
     (pull, floor, first, chunk)
 }
 
@@ -4520,7 +4829,10 @@ fn pull_projection_charges_the_pages_of_the_selection_below_it() {
         assert_eq!(charge.charges(), (0, 0, 0));
         assert_eq!(pull.chunk(32), Some((1..=32).collect()));
         let live = lock(&first).expect("the Selection's first input");
-        assert!(live > chunk, "the Selection's page is not the Projection's: {live} <= {chunk}");
+        assert!(
+            live > chunk,
+            "the Selection's page is not the Projection's: {live} <= {chunk}"
+        );
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(pull.parent.bytes_consumed(), 0);
@@ -4534,11 +4846,20 @@ impl OrderedPush {
     }
 
     fn source_chunk(&self) -> i64 {
-        lock(&self.executor.sources[0]).input.as_ref().unwrap().chunk.memory_usage()
+        lock(&self.executor.sources[0])
+            .input
+            .as_ref()
+            .unwrap()
+            .chunk
+            .memory_usage()
     }
 
     fn native_parallel_charge(&self, workers: i64) -> i64 {
-        native_parallel_charge(workers, lock(&self.executor.sources[0]).reader.as_ref(), &self.executor.meta)
+        native_parallel_charge(
+            workers,
+            lock(&self.executor.sources[0]).reader.as_ref(),
+            &self.executor.meta,
+        )
     }
 }
 
@@ -4588,10 +4909,16 @@ fn push_projection_charges_as_the_native_serial_path() {
         let opened = push.source_chunk();
         let observe = || (floor.charges(), floor.tracker().bytes_consumed());
         let ((at, live, charged), tracked) = settled(observe);
-        assert_eq!((at, charged, tracked), (opened, opened.max(live), opened.max(live)));
+        assert_eq!(
+            (at, charged, tracked),
+            (opened, opened.max(live), opened.max(live))
+        );
         writer_chunks(&mut push.executor, 32);
         let ((at, live, charged), tracked) = settled(observe);
-        assert_eq!((at, charged, tracked), (opened, opened.max(live), opened.max(live)));
+        assert_eq!(
+            (at, charged, tracked),
+            (opened, opened.max(live), opened.max(live))
+        );
         push.executor.close().unwrap();
         drop(push.executor);
         assert_eq!(push.parent.bytes_consumed(), 0);
@@ -4662,10 +4989,12 @@ fn refused_later(
     let error = crate::driver::DriverError::from(error).to_mysql_error();
     assert_eq!(error.code, 8175, "{error:?}");
     let (result, rows) = next();
-    let error = crate::driver::DriverError::from(result.expect_err("a Next after the failure")).to_mysql_error();
+    let error = crate::driver::DriverError::from(result.expect_err("a Next after the failure"))
+        .to_mysql_error();
     assert_eq!(error.code, 8175, "{error:?}");
     assert_eq!(rows, 0, "rows delivered after a refused charge");
-    let refused = tidb_tiforth_statement::host_parity_take_refusal(parent).expect("no refusal recorded");
+    let refused =
+        tidb_tiforth_statement::host_parity_take_refusal(parent).expect("no refusal recorded");
     (delivered, refused)
 }
 
@@ -4680,7 +5009,10 @@ const ROWS: i64 = 4096;
 fn below_the_pages(floor: &ChargeFloor, next: impl FnOnce()) {
     next();
     let (at, live, _) = settled(|| floor.charges());
-    assert!(at > 0 && live > 1, "no native chunks' charge or no page: {at} {live}");
+    assert!(
+        at > 0 && live > 1,
+        "no native chunks' charge or no page: {at} {live}"
+    );
     floor.set_floor(1);
 }
 
@@ -4737,7 +5069,10 @@ fn pull_projection_fails_on_a_refused_charge_at_several_tasks() {
         assert!(taken + delivered < ROWS as usize, "every row delivered");
         // A grant under the native chunks' charge charges nothing: the
         // refused one grew the charge above it.
-        assert!(refused.0 != tidb_tiforth_statement::NATIVE_CHARGE_SITE && refused.1 > 0, "not a page grant: {refused:?}");
+        assert!(
+            refused.0 != tidb_tiforth_statement::NATIVE_CHARGE_SITE && refused.1 > 0,
+            "not a page grant: {refused:?}"
+        );
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(parent.bytes_consumed(), 0);
@@ -4779,7 +5114,10 @@ fn push_projection_fails_on_a_refused_charge_at_several_tasks() {
         assert!(taken + delivered < ROWS as usize, "every row delivered");
         // A grant under the native chunks' charge charges nothing: the
         // refused one grew the charge above it.
-        assert!(refused.0 != tidb_tiforth_statement::NATIVE_CHARGE_SITE && refused.1 > 0, "not a page grant: {refused:?}");
+        assert!(
+            refused.0 != tidb_tiforth_statement::NATIVE_CHARGE_SITE && refused.1 > 0,
+            "not a page grant: {refused:?}"
+        );
         push.executor.close().unwrap();
         drop(push.executor);
         assert_eq!(parent.bytes_consumed(), 0);
@@ -4814,8 +5152,10 @@ fn push_next_failing_after_its_pages_delivers_no_row() {
         super::after_write::HOOK.set(Some(hook));
         let (failed, rows) = push.next_of(32);
         assert_eq!(fired.load(Ordering::SeqCst), 1, "the Next wrote no page");
-        let error = crate::driver::DriverError::from(failed.expect_err("the failed check did not fail the Next"))
-            .to_mysql_error();
+        let error = crate::driver::DriverError::from(
+            failed.expect_err("the failed check did not fail the Next"),
+        )
+        .to_mysql_error();
         assert_eq!(error.code, 8175, "{error:?}");
         assert_eq!(rows, 0, "rows left in the chunk of a failed Next");
         for _ in 0..2 {
@@ -4850,7 +5190,11 @@ fn row_number_window(
     let mut columns = input.columns.clone();
     columns.push(result);
     let meta = ExecutorMeta::new(Schema::new(columns), 4, 32, 32);
-    let native: Vec<_> = input.columns.iter().map(|c| c.ret_type.clone().unwrap()).collect();
+    let native: Vec<_> = input
+        .columns
+        .iter()
+        .map(|c| c.ret_type.clone().unwrap())
+        .collect();
     // The scripted reader's chunks: the meta's 32 rows.
     let page_rows = NonZeroUsize::new(meta.max_chunk_size()).unwrap();
     let binding = window::WindowBinding::bind_input(&plan, input, &native, &meta, ctx, page_rows)
@@ -4882,7 +5226,10 @@ fn window_tcp_hold_failing_delivers_no_row() {
             std::thread::spawn(move || {
                 let deadline = std::time::Instant::now() + TIMEOUT;
                 while !probe.writer_holds() {
-                    assert!(std::time::Instant::now() < deadline, "the writer never held");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the writer never held"
+                    );
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 parent
@@ -4901,7 +5248,11 @@ fn window_tcp_hold_failing_delivers_no_row() {
         // The writer alone owned the pages it took: they (their buffers and
         // delivery charge) are released when the failed Next returns.
         let pages = probe.output_pages();
-        assert_eq!(pages.first(), Some(&(32, false)), "a taken page outlived the Next: {pages:?}");
+        assert_eq!(
+            pages.first(),
+            Some(&(32, false)),
+            "a taken page outlived the Next: {pages:?}"
+        );
         executor.close().unwrap();
         drop(executor);
         assert_eq!(parent.bytes_consumed(), 0);
@@ -4924,12 +5275,19 @@ fn the_source_adapter_refuses_a_grant_above_a_lowered_floor() {
         pull.open();
         let floor = pull.floor();
         let (at, _, charged) = floor.charges();
-        assert_eq!(at, pull.native_serial_charge(), "not the native serial path's Open charge");
+        assert_eq!(
+            at,
+            pull.native_serial_charge(),
+            "not the native serial path's Open charge"
+        );
         assert_eq!(charged, at);
         floor.set_floor(0);
         let parent = pull.parent.clone();
         let refused = refused_next(&parent, || {}, || pull.next_of(1024));
-        assert!(matches!(refused.0, SOURCE_VALUES_SITE | SOURCE_VALIDITY_SITE) && refused.1 > 0, "not a source adapter grant: {refused:?}");
+        assert!(
+            matches!(refused.0, SOURCE_VALUES_SITE | SOURCE_VALIDITY_SITE) && refused.1 > 0,
+            "not a source adapter grant: {refused:?}"
+        );
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(parent.bytes_consumed(), 0);
@@ -4962,7 +5320,11 @@ fn refused_under_a_lowered_floor(
     pull.open();
     let floor = pull.floor();
     let (at, _, charged) = floor.charges();
-    assert_eq!(at, pull.native_serial_charge(), "not the native serial path's Open charge");
+    assert_eq!(
+        at,
+        pull.native_serial_charge(),
+        "not the native serial path's Open charge"
+    );
     assert_eq!(charged, at);
     floor.set_floor(0);
     let parent = pull.parent.clone();
@@ -4976,7 +5338,11 @@ fn refused_under_a_lowered_floor(
     assert_eq!(parent.bytes_consumed(), 0);
     assert_eq!(floor.charges(), (0, 0, 0));
     assert!(refused.1 > 0);
-    assert_eq!(grants.last().map(|grant| (grant.0, grant.1)), Some(refused), "not the last grant: {grants:?}");
+    assert_eq!(
+        grants.last().map(|grant| (grant.0, grant.1)),
+        Some(refused),
+        "not the last grant: {grants:?}"
+    );
     (refused, grants, reads)
 }
 
@@ -4989,10 +5355,14 @@ pub(super) fn is_adapter(grant: &(SiteId, i64, i64)) -> bool {
 #[test]
 fn the_selection_refuses_its_first_chunk_above_a_lowered_floor() {
     in_time(Duration::from_secs(30), || {
-        let (refused, grants, reads) = refused_under_a_lowered_floor(vec![rows_from(0, true)], BOOLEAN_VALUES_SITE);
+        let (refused, grants, reads) =
+            refused_under_a_lowered_floor(vec![rows_from(0, true)], BOOLEAN_VALUES_SITE);
         assert_eq!(refused.0, BOOLEAN_VALUES_SITE);
         let (_, before) = grants.split_last().unwrap();
-        assert!(!before.is_empty() && before.iter().all(is_adapter), "{grants:?}");
+        assert!(
+            !before.is_empty() && before.iter().all(is_adapter),
+            "{grants:?}"
+        );
         assert_eq!(reads, 1);
     });
 }
@@ -5024,9 +5394,23 @@ fn the_selection_refuses_a_chunk_after_a_reject_above_a_lowered_floor() {
         // only), the second page's adapter grants and the values of its
         // chunk; no validity buffer before the refused one.
         let (_, before) = grants.split_last().unwrap();
-        let runs: Vec<bool> = before.chunk_by(|a, b| is_adapter(a) == is_adapter(b)).map(|run| is_adapter(&run[0])).collect();
-        assert!(matches!(runs.as_slice(), [true, false, true] | [true, false, true, false]), "{grants:?}");
-        assert!(before.iter().all(|grant| is_adapter(grant) || grant.0 == BOOLEAN_VALUES_SITE), "{grants:?}");
+        let runs: Vec<bool> = before
+            .chunk_by(|a, b| is_adapter(a) == is_adapter(b))
+            .map(|run| is_adapter(&run[0]))
+            .collect();
+        assert!(
+            matches!(
+                runs.as_slice(),
+                [true, false, true] | [true, false, true, false]
+            ),
+            "{grants:?}"
+        );
+        assert!(
+            before
+                .iter()
+                .all(|grant| is_adapter(grant) || grant.0 == BOOLEAN_VALUES_SITE),
+            "{grants:?}"
+        );
     });
 }
 
@@ -5257,7 +5641,9 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
 
     impl std::fmt::Debug for ThreadCop {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("ThreadCop").field("killable", &self.killed.is_some()).finish()
+            f.debug_struct("ThreadCop")
+                .field("killable", &self.killed.is_some())
+                .finish()
         }
     }
 
@@ -5291,7 +5677,9 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
                     return Err(QueryResponseError::Source("cancelled by KILL".into()));
                 }
                 if Instant::now() > deadline {
-                    return Err(QueryResponseError::Source("test cop response timed out".into()));
+                    return Err(QueryResponseError::Source(
+                        "test cop response timed out".into(),
+                    ));
                 }
             }
         }
@@ -5331,7 +5719,11 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
 
     /// Sends one page of rows from each of `starts`, `gap` apart, then the
     /// input's end: reads wait for pages that are not there yet.
-    fn feed_late(pull: &mut OrderedPull, starts: Vec<i64>, gap: Duration) -> thread::JoinHandle<()> {
+    fn feed_late(
+        pull: &mut OrderedPull,
+        starts: Vec<i64>,
+        gap: Duration,
+    ) -> thread::JoinHandle<()> {
         let steps = std::mem::replace(&mut pull.steps, mpsc::channel().0);
         thread::spawn(move || {
             for start in starts {
@@ -5388,7 +5780,9 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
     }
 
     /// The join's rows to the end, sorted, or its first error.
-    fn join_rows(join: &mut HashJoinV2Executor<crate::StmtContext>) -> Result<Vec<(i64, i64)>, ExecError> {
+    fn join_rows(
+        join: &mut HashJoinV2Executor<crate::StmtContext>,
+    ) -> Result<Vec<(i64, i64)>, ExecError> {
         join.open()?;
         let mut chunk = join.new_chunk();
         let mut rows = Vec::new();
@@ -5446,25 +5840,31 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
     /// `a_shared_pool_thread_queues_io_on_a_full_lane` forces it.
     #[test]
     fn probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row() {
-        with_one_public_worker("probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row", || {
-            let (mut pull, threads) = recorded_pull(2, false);
-            let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
-            let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(15));
-            let parent = pull.parent.clone();
-            let probe = Probe {
-                fragment: pull.fragment,
-                pool_rows: Arc::default(),
-            };
-            let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
-            let mut join = v2_join(probe, &keys, parent.clone());
-            let rows = join_rows(&mut join).unwrap();
-            join.close().unwrap();
-            feeder.join().unwrap();
-            assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>());
-            let threads = lock(&threads);
-            assert!(threads.iter().all(|name| name != "tidb-exec-pool"), "{threads:?}");
-            assert_eq!(parent.bytes_consumed(), 0);
-        });
+        with_one_public_worker(
+            "probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row",
+            || {
+                let (mut pull, threads) = recorded_pull(2, false);
+                let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
+                let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(15));
+                let parent = pull.parent.clone();
+                let probe = Probe {
+                    fragment: pull.fragment,
+                    pool_rows: Arc::default(),
+                };
+                let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
+                let mut join = v2_join(probe, &keys, parent.clone());
+                let rows = join_rows(&mut join).unwrap();
+                join.close().unwrap();
+                feeder.join().unwrap();
+                assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>());
+                let threads = lock(&threads);
+                assert!(
+                    threads.iter().all(|name| name != "tidb-exec-pool"),
+                    "{threads:?}"
+                );
+                assert_eq!(parent.bytes_consumed(), 0);
+            },
+        );
     }
 
     /// A step that panics while the pool thread helps it is caught where
@@ -5530,53 +5930,62 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
     /// statement returns the kill error at once, and its memory returns to 0.
     #[test]
     fn kill_wakes_the_probe_pool_thread_waiting_for_the_lane() {
-        with_one_public_worker("kill_wakes_the_probe_pool_thread_waiting_for_the_lane", || {
-            let (mut pull, threads) = recorded_pull(2, true);
-            // The first page answers the probe's first chunk on the caller;
-            // the rest never comes, so the pool thread waits for the lane.
-            pull.steps.send(Ok(rows_from(0, true))).unwrap();
-            let parent = pull.parent.clone();
-            let pool_waiting = Arc::new(AtomicUsize::new(0));
-            let probe = Probe {
-                fragment: pull.fragment,
-                pool_rows: Arc::clone(&pool_waiting),
-            };
-            let mut join = v2_join(probe, &[1, 35], parent.clone());
-            let killer = {
-                let parent = parent.clone();
-                let threads = Arc::clone(&threads);
-                thread::spawn(move || {
-                    // Kill once the lane is inside its second read.
-                    let deadline = Instant::now() + TIMEOUT;
-                    while lock(&threads).len() < 2 && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                    let killed = Instant::now();
-                    parent
-                        .sql_killer()
-                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-                    killed
-                })
-            };
-            let error = join_rows(&mut join).expect_err("KILL fails the statement");
-            let returned = Instant::now();
-            let killed = killer.join().unwrap();
-            assert!(
-                returned.duration_since(killed) < Duration::from_secs(2),
-                "the statement returned {:?} after KILL",
-                returned.duration_since(killed)
-            );
-            assert_eq!(crate::driver::DriverError::from(error.clone()).to_mysql_error().code, 1317, "{error:?}");
-            let _ = join.close();
-            drop(pull.steps);
-            assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"));
-            let deadline = Instant::now() + TIMEOUT;
-            while parent.bytes_consumed() != 0 && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(parent.bytes_consumed(), 0, "memory after KILL and close");
-        });
+        with_one_public_worker(
+            "kill_wakes_the_probe_pool_thread_waiting_for_the_lane",
+            || {
+                let (mut pull, threads) = recorded_pull(2, true);
+                // The first page answers the probe's first chunk on the caller;
+                // the rest never comes, so the pool thread waits for the lane.
+                pull.steps.send(Ok(rows_from(0, true))).unwrap();
+                let parent = pull.parent.clone();
+                let pool_waiting = Arc::new(AtomicUsize::new(0));
+                let probe = Probe {
+                    fragment: pull.fragment,
+                    pool_rows: Arc::clone(&pool_waiting),
+                };
+                let mut join = v2_join(probe, &[1, 35], parent.clone());
+                let killer = {
+                    let parent = parent.clone();
+                    let threads = Arc::clone(&threads);
+                    thread::spawn(move || {
+                        // Kill once the lane is inside its second read.
+                        let deadline = Instant::now() + TIMEOUT;
+                        while lock(&threads).len() < 2 && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                        let killed = Instant::now();
+                        parent
+                            .sql_killer()
+                            .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                        killed
+                    })
+                };
+                let error = join_rows(&mut join).expect_err("KILL fails the statement");
+                let returned = Instant::now();
+                let killed = killer.join().unwrap();
+                assert!(
+                    returned.duration_since(killed) < Duration::from_secs(2),
+                    "the statement returned {:?} after KILL",
+                    returned.duration_since(killed)
+                );
+                assert_eq!(
+                    crate::driver::DriverError::from(error.clone())
+                        .to_mysql_error()
+                        .code,
+                    1317,
+                    "{error:?}"
+                );
+                let _ = join.close();
+                drop(pull.steps);
+                assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"));
+                let deadline = Instant::now() + TIMEOUT;
+                while parent.bytes_consumed() != 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(parent.bytes_consumed(), 0, "memory after KILL and close");
+            },
+        );
     }
 
     /// A probe child that records the thread and the help marks left after
@@ -5653,7 +6062,9 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
             parked_tx.send(()).unwrap();
             let _ = released.recv_timeout(TIMEOUT);
         }));
-        parked.recv_timeout(TIMEOUT).expect("the other pool worker parks");
+        parked
+            .recv_timeout(TIMEOUT)
+            .expect("the other pool worker parks");
         let moved = Arc::clone(moved);
         worker_pool::enqueue_public(Box::new(move || {
             drop(release);
@@ -5671,34 +6082,54 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
     /// tasks, pages arriving late.
     #[test]
     fn probe_calls_on_two_pool_threads_keep_the_run() {
-        with_public_workers(module_path!(), "probe_calls_on_two_pool_threads_keep_the_run", 2, || {
-            for tasks in [1, 2] {
-                let (mut pull, threads) = recorded_pull(tasks, false);
-                let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
-                let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(5));
-                let parent = pull.parent.clone();
-                let calls = Arc::new(Mutex::new(Vec::new()));
-                let probe = MovingProbe {
-                    fragment: pull.fragment,
-                    calls: Arc::clone(&calls),
-                    first: None,
-                    triggered: false,
-                    moved: Arc::default(),
-                };
-                let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
-                let mut join = v2_join(probe, &keys, parent.clone());
-                let rows = join_rows(&mut join).unwrap();
-                join.close().unwrap();
-                feeder.join().unwrap();
-                assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>(), "tasks {tasks}");
-                let calls = lock(&calls);
-                let pool_threads: std::collections::HashSet<_> = calls.iter().map(|(thread, _)| *thread).collect();
-                assert!(pool_threads.len() >= 2, "tasks {tasks}: the probe ran on {} pool thread(s)", pool_threads.len());
-                assert!(calls.iter().all(|(_, marks)| *marks == (0, 0)), "tasks {tasks}: marks left after a call: {calls:?}");
-                assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"), "tasks {tasks}");
-                assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
-            }
-        });
+        with_public_workers(
+            module_path!(),
+            "probe_calls_on_two_pool_threads_keep_the_run",
+            2,
+            || {
+                for tasks in [1, 2] {
+                    let (mut pull, threads) = recorded_pull(tasks, false);
+                    let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
+                    let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(5));
+                    let parent = pull.parent.clone();
+                    let calls = Arc::new(Mutex::new(Vec::new()));
+                    let probe = MovingProbe {
+                        fragment: pull.fragment,
+                        calls: Arc::clone(&calls),
+                        first: None,
+                        triggered: false,
+                        moved: Arc::default(),
+                    };
+                    let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
+                    let mut join = v2_join(probe, &keys, parent.clone());
+                    let rows = join_rows(&mut join).unwrap();
+                    join.close().unwrap();
+                    feeder.join().unwrap();
+                    assert_eq!(
+                        rows,
+                        keys.iter().map(|&key| (key, key)).collect::<Vec<_>>(),
+                        "tasks {tasks}"
+                    );
+                    let calls = lock(&calls);
+                    let pool_threads: std::collections::HashSet<_> =
+                        calls.iter().map(|(thread, _)| *thread).collect();
+                    assert!(
+                        pool_threads.len() >= 2,
+                        "tasks {tasks}: the probe ran on {} pool thread(s)",
+                        pool_threads.len()
+                    );
+                    assert!(
+                        calls.iter().all(|(_, marks)| *marks == (0, 0)),
+                        "tasks {tasks}: marks left after a call: {calls:?}"
+                    );
+                    assert!(
+                        lock(&threads).iter().all(|name| name != "tidb-exec-pool"),
+                        "tasks {tasks}"
+                    );
+                    assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
+                }
+            },
+        );
     }
 }
 
@@ -5710,7 +6141,8 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
 fn a_step_of_another_run_does_not_open_the_carried_runs_wakes() {
     let x = Outlet::new(3, Proof::Off, Arc::default());
     let y = Outlet::new(3, Proof::Off, Arc::default());
-    let open = || super::CARRIED.with(|carried| carried.borrow().as_ref().map(|(_, _, open)| *open));
+    let open =
+        || super::CARRIED.with(|carried| carried.borrow().as_ref().map(|(_, _, open)| *open));
     super::carrying(&x, false, || {
         assert_eq!(open(), Some(false));
         super::carry_from_here(&y);

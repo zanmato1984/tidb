@@ -1128,13 +1128,22 @@ fn a_statements_memory_carries_restricted_sql() {
     let mut session = Session::new();
     session.set_connection_id(42);
     session.run("SELECT 1").unwrap();
-    assert!(!session.statement_context(false).statement_memory().in_restricted_sql());
+    assert!(!session
+        .statement_context(false)
+        .statement_memory()
+        .in_restricted_sql());
     session.set_restricted_sql(true);
     session.run("SELECT 2").unwrap();
-    assert!(session.statement_context(false).statement_memory().in_restricted_sql());
+    assert!(session
+        .statement_context(false)
+        .statement_memory()
+        .in_restricted_sql());
     session.set_restricted_sql(false);
     session.run("SELECT 3").unwrap();
-    assert!(!session.statement_context(false).statement_memory().in_restricted_sql());
+    assert!(!session
+        .statement_context(false)
+        .statement_memory()
+        .in_restricted_sql());
 }
 
 /// Go `session.setRequestSource` and `SetTxnOption`: a user statement's

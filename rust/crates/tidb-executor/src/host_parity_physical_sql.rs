@@ -1,6 +1,6 @@
 // Run the archived keys through the existing SQL executor's empty native fixture.
-use super::{Fixture, statement_replay};
-use serde_json::{Value, json};
+use super::{statement_replay, Fixture};
+use serde_json::{json, Value};
 use std::{env, fs};
 use tidb_kv::storage::TableStorage;
 use tidb_txnkv::Key;
@@ -67,7 +67,10 @@ pub(crate) fn is_source_reader(owner: &str) -> bool {
 }
 
 pub(crate) fn reader_page(owner: &str, page: &Value) {
-    READER_PAGES.lock().unwrap().push(json!({"owner":owner,"page":page}));
+    READER_PAGES
+        .lock()
+        .unwrap()
+        .push(json!({"owner":owner,"page":page}));
 }
 
 #[test]
@@ -120,7 +123,8 @@ fn archived_selection() {
         )
         .unwrap();
         ddl_ctx.statement_memory().finish_statement();
-        let Some(crate::TableEntry::Kv(table)) = fixture.catalog.table_mut_in("test", "predicates") else {
+        let Some(crate::TableEntry::Kv(table)) = fixture.catalog.table_mut_in("test", "predicates")
+        else {
             panic!("missing typed native table")
         };
         let table = std::sync::Arc::make_mut(table);
@@ -128,7 +132,14 @@ fn archived_selection() {
             assert_eq!(table.columns()[0].read().name.original(), name);
             table.drop_column(0);
         }
-        assert_eq!(table.columns().iter().map(|col| col.read().id).collect::<Vec<_>>(), source_ids);
+        assert_eq!(
+            table
+                .columns()
+                .iter()
+                .map(|col| col.read().id)
+                .collect::<Vec<_>>(),
+            source_ids
+        );
 
         let (db_name, table) = fixture.catalog.table_by_id(table_id).unwrap();
         let observed_db = db_name.to_owned();
@@ -142,7 +153,8 @@ fn archived_selection() {
         for rec in input["records"].as_array().unwrap() {
             let key_hex = rec["key_hex"].as_str().unwrap();
             let key = Key::from_bytes(bytes(key_hex));
-            let value = go_unistore_row_value(key.as_bytes(), bytes(rec["value_hex"].as_str().unwrap()));
+            let value =
+                go_unistore_row_value(key.as_bytes(), bytes(rec["value_hex"].as_str().unwrap()));
             fixture.store.set(key.clone(), value).unwrap();
             let actual = fixture.store.get(&key).unwrap();
             readback.push(json!({"key_hex":hex(key.as_bytes()), "value_hex":hex(&actual)}));

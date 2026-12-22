@@ -127,7 +127,9 @@ fn window_session() {
             continue;
         }
         for sql in &query.before {
-            session.run(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            session
+                .run(sql)
+                .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
         }
         session
             .session_memory_ref()

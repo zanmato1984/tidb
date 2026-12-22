@@ -683,10 +683,15 @@ mod tests {
             .collect();
         assert_eq!(packet.len(), 54);
         let mut source = tidb_copr::response_channel::ResponseChannel::new();
-        source.push_result(prost::bytes::Bytes::from(packet)).unwrap();
+        source
+            .push_result(prost::bytes::Bytes::from(packet))
+            .unwrap();
         source.finish().unwrap();
-        let mut rows =
-            source.into_select_iter(Vec::new(), Vec::new(), tidb_context::WarningCollector::new());
+        let mut rows = source.into_select_iter(
+            Vec::new(),
+            Vec::new(),
+            tidb_context::WarningCollector::new(),
+        );
         let StorageError::Sql(error) = select_response_error(rows.next_row().unwrap_err()) else {
             panic!("a SelectResponse error is a SQL error");
         };
@@ -698,8 +703,6 @@ mod tests {
         assert_eq!(error.error_string(), format!("[tikv:3854]{message}"));
         rows.close().unwrap();
     }
-
 }
 
-
-pub use tidb_distsql::select_response::{row_parity_replay_response, row_parity_replay_consumed};
+pub use tidb_distsql::select_response::{row_parity_replay_consumed, row_parity_replay_response};

@@ -124,13 +124,11 @@ impl Input {
                     tiforth_sql_projection::CarriedPage::Fits(page) => Ok(page),
                     // A NULL in a field the carrier keeps NOT NULL
                     // (`TypedAggregate::carrier`).
-                    tiforth_sql_projection::CarriedPage::Widened => {
-                        Err(HashAggError::Operator(
-                            tiforth_operator::aggregate::AggregateError::Input(
-                                tiforth_types::ErrorCode::NullabilityViolation,
-                            ),
-                        ))
-                    }
+                    tiforth_sql_projection::CarriedPage::Widened => Err(HashAggError::Operator(
+                        tiforth_operator::aggregate::AggregateError::Input(
+                            tiforth_types::ErrorCode::NullabilityViolation,
+                        ),
+                    )),
                 }
             }
         }
@@ -144,10 +142,8 @@ impl Input {
         argument: Option<usize>,
     ) -> Result<Arc<RecordBatch>, HashAggError> {
         let rows = chunk.num_rows();
-        let mut keys = ScalarLayout::<i64>::try_new(rows, 0)?.try_allocate(
-            &self.memory,
-            SiteId::host(0x4903),
-        )?;
+        let mut keys = ScalarLayout::<i64>::try_new(rows, 0)?
+            .try_allocate(&self.memory, SiteId::host(0x4903))?;
         // A NOT NULL key allocates no bitmap unless this chunk stores a NULL,
         // so a NULL-free page is charged exactly as before.
         let mut validity =
@@ -203,10 +199,7 @@ impl Input {
     }
 
     fn bitmap(&self, rows: usize) -> Result<tiforth_memory::AdmittedBitmap, HashAggError> {
-        Ok(BitmapLayout::try_new(rows, 0)?.try_allocate(
-            &self.memory,
-            SiteId::host(0x4905),
-        )?)
+        Ok(BitmapLayout::try_new(rows, 0)?.try_allocate(&self.memory, SiteId::host(0x4905))?)
     }
 }
 

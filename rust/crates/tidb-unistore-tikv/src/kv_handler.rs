@@ -2161,8 +2161,13 @@ mod tests {
         let (finished, result) = std::sync::mpsc::sync_channel(1);
         let task = std::thread::spawn(move || finished.send(waiter.wait()).unwrap());
         handler.kv_pessimistic_lock_cancel(abandoned.start_version, wait);
-        let result = result.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
-        assert_eq!(result.wakeup_sleep_time, tidb_unistore_lockwaiter::WAIT_TIMEOUT);
+        let result = result
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            result.wakeup_sleep_time,
+            tidb_unistore_lockwaiter::WAIT_TIMEOUT
+        );
         task.join().unwrap();
 
         let retry = pessimistic_lock_request(

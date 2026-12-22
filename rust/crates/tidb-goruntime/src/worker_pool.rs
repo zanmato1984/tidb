@@ -930,7 +930,9 @@ mod tests {
             .submit_or_queue(move || queued_ran.send(lane_thread_name()).unwrap())
             .unwrap());
         assert_eq!(lanes.activity.state.lock().unwrap().pending.len(), 1);
-        assert!(runs.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        assert!(runs
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
         // The slot that frees starts it, on a lane thread.
         release.send(()).unwrap();
         assert_eq!(runs.recv().unwrap(), "test-queue-handover");
@@ -950,9 +952,14 @@ mod tests {
         let inner = Arc::clone(&lanes);
         lanes
             .submit_or_queue(move || {
-                assert!(inner.activity.state.try_lock().is_ok(), "ran under the view lock");
+                assert!(
+                    inner.activity.state.try_lock().is_ok(),
+                    "ran under the view lock"
+                );
                 let done = done.clone();
-                inner.submit_or_queue(move || done.send(()).unwrap()).unwrap();
+                inner
+                    .submit_or_queue(move || done.send(()).unwrap())
+                    .unwrap();
             })
             .unwrap();
         release.send(()).unwrap();
@@ -982,7 +989,9 @@ mod tests {
             // The inner guard restores the outer mark, not a cleared one.
             assert!(IN_MEMORY_ACTION.get());
             let (ran, runs) = std::sync::mpsc::channel();
-            assert!(!lanes.submit_or_queue(move || ran.send(()).unwrap()).unwrap());
+            assert!(!lanes
+                .submit_or_queue(move || ran.send(()).unwrap())
+                .unwrap());
             runs.recv().unwrap();
         }
         assert!(!IN_MEMORY_ACTION.get());
@@ -1015,7 +1024,10 @@ mod tests {
         // its slot.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !dropped.load(Ordering::Acquire) {
-            assert!(std::time::Instant::now() < deadline, "queued capture kept after close");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued capture kept after close"
+            );
             std::thread::yield_now();
         }
         assert!(activity.state.lock().unwrap().closed);
@@ -1030,8 +1042,12 @@ mod tests {
         assert!(submit(on_shared_pool), "a public pool worker is marked");
         let lanes = LanePool::new("test-not-shared", 1);
         let (tx, rx) = std::sync::mpsc::channel();
-        lanes.submit(move || tx.send(on_shared_pool()).unwrap()).unwrap();
+        lanes
+            .submit(move || tx.send(on_shared_pool()).unwrap())
+            .unwrap();
         assert!(!rx.recv().unwrap(), "a lane is not a shared pool");
-        assert!(!spawn_lane("test-not-shared-lane", on_shared_pool).recv().unwrap());
+        assert!(!spawn_lane("test-not-shared-lane", on_shared_pool)
+            .recv()
+            .unwrap());
     }
 }

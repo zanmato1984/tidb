@@ -261,12 +261,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         };
         let span = tidb_tracing::current_span();
         let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-        self.workers.start_outer("IndexLookupJoinOuterWorker", move || {
-            let _span = tidb_tracing::with_thread_span(span);
-            let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-            outer.run(child.as_mut(), &inner_tx, &result_tx);
-            child
-        })?;
+        self.workers
+            .start_outer("IndexLookupJoinOuterWorker", move || {
+                let _span = tidb_tracing::with_thread_span(span);
+                let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+                outer.run(child.as_mut(), &inner_tx, &result_tx);
+                child
+            })?;
         self.workers.start_inner(concurrency);
         for _ in 0..concurrency {
             // Go `newInnerWorker`: each worker's copy of the ranges is
@@ -281,11 +282,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             let finished = Arc::clone(&self.finished);
             let span = tidb_tracing::current_span();
             let acc = tidb_executor_internal_exec::ruv2::current_next_io_acc();
-            self.workers.submit_inner("IndexLookupJoinInnerWorker", move || {
-                let _span = tidb_tracing::with_thread_span(span);
-                let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
-                inner_worker_run(&shared, &source, &finished, &inner_rx);
-            })?;
+            self.workers
+                .submit_inner("IndexLookupJoinInnerWorker", move || {
+                    let _span = tidb_tracing::with_thread_span(span);
+                    let _acc = tidb_executor_internal_exec::ruv2::with_next_io_acc(acc);
+                    inner_worker_run(&shared, &source, &finished, &inner_rx);
+                })?;
         }
         Ok(())
     }
@@ -580,7 +582,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         self.result_ch = None;
         self.task = None;
         self.inner_iter = None;
-        if let Some(child) = self.workers.stop("the index lookup join outer worker panicked")? {
+        if let Some(child) = self
+            .workers
+            .stop("the index lookup join outer worker panicked")?
+        {
             self.outer_child = Some(child);
         }
         self.prepared = false;

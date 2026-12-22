@@ -922,8 +922,11 @@ impl tidb_executor_internal_exec::table_access::TableAccess for TableReaderExecu
 impl TableReaderExecutor {
     /// Native post-processing or merged/key-ordered ranges cannot be bypassed.
     pub(crate) fn supports_tiforth_input(&self) -> bool {
-        !self.dummy && self.virtual_column_index.is_empty() && !self.keep_order
-            && self.partitions.is_none() && self.grouped_ranges.is_empty()
+        !self.dummy
+            && self.virtual_column_index.is_empty()
+            && !self.keep_order
+            && self.partitions.is_none()
+            && self.grouped_ranges.is_empty()
             && self.range_rebuild.is_none()
     }
 

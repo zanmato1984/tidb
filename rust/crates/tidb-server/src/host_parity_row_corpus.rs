@@ -2,14 +2,14 @@
 use super::{GeneralExecuteOutcome, QueryResult, QuerySession};
 use prost::Message;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, fs, io::Write};
 use tidb_datatype::{Datum, FieldType};
-use tidb_expr::EvalErrorSql;
 use tidb_executor::stmt_ctx_build::StmtCtxSession;
+use tidb_expr::EvalErrorSql;
 use tidb_session::{
-    Session,
     domain::{mock_store::MockStoreDomain, resultset_source::ResultSetSource},
+    Session,
 };
 use tidb_terror::MysqlError;
 
@@ -273,7 +273,13 @@ fn bound_rows(session: &mut Session, spec: &Input, chunk: usize) -> Result<Value
             ));
             if enabled {
                 tidb_executor::driver::row_bound_projection(
-                    expr, &names, &field_types, input_rows, chunk, &ctx, &mut emit,
+                    expr,
+                    &names,
+                    &field_types,
+                    input_rows,
+                    chunk,
+                    &ctx,
+                    &mut emit,
                 )
                 .err()
             } else {
@@ -294,10 +300,17 @@ fn bound_rows(session: &mut Session, spec: &Input, chunk: usize) -> Result<Value
         }
         Err(error) => Some(MysqlError::from(error)),
     };
-    let conditions: Vec<_> = ctx.row_parity_local_warnings(0).iter().map(|entry| {
-        diagnostic_message(json!({"code":entry.code(),"level":entry.level,
-            "sqlstate":tidb_mysql::errors::mysql_state(entry.code())}), entry.message())
-    }).collect();
+    let conditions: Vec<_> = ctx
+        .row_parity_local_warnings(0)
+        .iter()
+        .map(|entry| {
+            diagnostic_message(
+                json!({"code":entry.code(),"level":entry.level,
+            "sqlstate":tidb_mysql::errors::mysql_state(entry.code())}),
+                entry.message(),
+            )
+        })
+        .collect();
     let codec = if enabled {
         "tidb_expr::distsql_builtin::row_bound_locate"
     } else {
@@ -369,12 +382,13 @@ fn run_session_subject(
         .map(|_| tempfile::tempdir().expect("isolated SQL spill directory"));
     let mut session = domain.new_session().unwrap();
     if let Some(directory) = &spill_directory {
-        let storage = tidb_spill_storage::SpillStorage::open(tidb_spill_storage::SpillStorageSpec {
-            path: directory.path().to_path_buf(),
-            quota_bytes: -1,
-            encryption: "plaintext".parse().expect("native spill encryption"),
-        })
-        .expect("the SQL spill case has a native temporary store");
+        let storage =
+            tidb_spill_storage::SpillStorage::open(tidb_spill_storage::SpillStorageSpec {
+                path: directory.path().to_path_buf(),
+                quota_bytes: -1,
+                encryption: "plaintext".parse().expect("native spill encryption"),
+            })
+            .expect("the SQL spill case has a native temporary store");
         session.set_spill_storage(std::sync::Arc::new(storage));
     }
     let db = if spec.database.is_empty() {
@@ -416,11 +430,9 @@ fn run_session_subject(
     let mut prior_spill = None;
     let observation = (|| {
         for function in &spec.blacklist {
-            assert!(
-                function
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            );
+            assert!(function
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
             command(
                 &mut session,
                 &format!(
@@ -433,7 +445,8 @@ fn run_session_subject(
         }
         {
             // Load the fixture through the native host before the subject.
-            let _fixture = tidb_executor::driver::begin_native_fixture(session.session_memory_ref());
+            let _fixture =
+                tidb_executor::driver::begin_native_fixture(session.session_memory_ref());
             for sql in &spec.setup {
                 command(&mut session, sql)?;
             }
@@ -509,7 +522,11 @@ fn run_session_subject(
                 };
                 ids.push(id);
             }
-            Some(cop_capture::Capture::for_subject(&spec.id, session.connection_id(), ids))
+            Some(cop_capture::Capture::for_subject(
+                &spec.id,
+                session.connection_id(),
+                ids,
+            ))
         } else {
             None
         };
@@ -673,8 +690,14 @@ fn selection_catalog_decline_uses_native_predicate() {
         command(&mut session, sql).unwrap();
     }
     for (sql, expected) in [
-        ("SELECT * FROM declined_filter WHERE id - 3 > 0", json!([[5, "five"]])),
-        ("SELECT id + 7 AS v FROM declined_filter WHERE id - 3 > 0", json!([[12]])),
+        (
+            "SELECT * FROM declined_filter WHERE id - 3 > 0",
+            json!([[5, "five"]]),
+        ),
+        (
+            "SELECT id + 7 AS v FROM declined_filter WHERE id - 3 > 0",
+            json!([[12]]),
+        ),
     ] {
         let _subject = tidb_executor::driver::begin_subject(session.session_memory_ref());
         let result = observe(&mut session, sql, false, 32);
@@ -706,7 +729,11 @@ fn advisory_wait_observes_the_native_selection_delivery_boundary() {
         .map(|id| format!("({id},'selection-boundary','x','x',1)"))
         .collect::<Vec<_>>()
         .join(",");
-    command(&mut subject, &format!("INSERT INTO input_rows VALUES {inserts}")).unwrap();
+    command(
+        &mut subject,
+        &format!("INSERT INTO input_rows VALUES {inserts}"),
+    )
+    .unwrap();
 
     let query = "SELECT GET_LOCK(lock_name,0) AS acquired FROM input_rows WHERE LOCATE(n,h,p)>0";
     let plan = observe(&mut subject, &format!("EXPLAIN {query}"), false, 32);
@@ -721,8 +748,7 @@ fn advisory_wait_observes_the_native_selection_delivery_boundary() {
     if fault {
         assert_eq!(observed["error"]["code"], 1105, "{observed}");
         assert_eq!(
-            observed["error"]["message"],
-            "injected native reader failure after the first chunk",
+            observed["error"]["message"], "injected native reader failure after the first chunk",
             "{observed}"
         );
         assert_eq!(observed["rows"], json!([]), "{observed}");
@@ -734,7 +760,8 @@ fn advisory_wait_observes_the_native_selection_delivery_boundary() {
     let peer_sql = "SELECT GET_LOCK('selection-boundary',0)";
     let peer_initial = observe(&mut peer, peer_sql, false, 32);
     assert_eq!(
-        peer_initial["rows"], json!([[i64::from(fault)]]),
+        peer_initial["rows"],
+        json!([[i64::from(fault)]]),
         "{peer_initial}"
     );
     let peer_after_release = if fault {
@@ -744,7 +771,11 @@ fn advisory_wait_observes_the_native_selection_delivery_boundary() {
         assert!(released["error"].is_null(), "{released}");
         observe(&mut peer, peer_sql, false, 32)
     };
-    assert_eq!(peer_after_release["rows"], json!([[1]]), "{peer_after_release}");
+    assert_eq!(
+        peer_after_release["rows"],
+        json!([[1]]),
+        "{peer_after_release}"
+    );
     eprintln!(
         "TIFORTH_SESSION_BOUNDARY {}",
         json!({

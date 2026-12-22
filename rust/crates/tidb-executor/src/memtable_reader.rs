@@ -930,7 +930,10 @@ impl SqlDigestQuery {
             statement.push_str(&vec!["%?"; arguments.len()].join(","));
             statement.push(')');
         }
-        Self { statement, arguments }
+        Self {
+            statement,
+            arguments,
+        }
     }
 }
 

@@ -3879,7 +3879,8 @@ impl StmtContext {
         name: String,
         timeout: std::time::Duration,
     ) -> Result<crate::AdvisoryLockFuture, crate::advisory_lock_state::AdvisoryLockError> {
-        self.advisory_locks.start_wait(Arc::clone(self.memory.sql_killer()), name, timeout)
+        self.advisory_locks
+            .start_wait(Arc::clone(self.memory.sql_killer()), name, timeout)
     }
 
     /// The locking-query collector, absent outside a locking-capable session.
@@ -8199,7 +8200,10 @@ pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode 
 
 impl StmtContext {
     pub fn row_parity_local_warnings(&self, offset: usize) -> Vec<SqlWarn> {
-        let warnings = self.warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let warnings = self
+            .warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         warnings.iter().skip(offset).cloned().collect()
     }
 }

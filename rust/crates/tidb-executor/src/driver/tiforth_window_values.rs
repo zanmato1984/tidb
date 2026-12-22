@@ -98,7 +98,10 @@ fn packed_of_cell(raw: u64) -> u64 {
 #[inline]
 fn cell_of_packed(packed: u64) -> u64 {
     let year_month = packed >> 46;
-    ((year_month / 13) << 50) | ((year_month % 13) << 46) | (packed & CIVIL_IN_PLACE) | ((packed & 0x0f_ffff) << 4)
+    ((year_month / 13) << 50)
+        | ((year_month % 13) << 46)
+        | (packed & CIVIL_IN_PLACE)
+        | ((packed & 0x0f_ffff) << 4)
 }
 
 /// Whether `Time::from_packed_uint` accepts `packed`: its year (the packed
@@ -170,7 +173,11 @@ fn civil_array(
         Arc::new(arrow_array::UInt64Array::new(packed.freeze(), None)),
         Arc::new(arrow_array::UInt8Array::new(status.freeze(), None)),
     ];
-    Ok(Arc::new(arrow_array::StructArray::try_new(fields.clone(), children, valid)?))
+    Ok(Arc::new(arrow_array::StructArray::try_new(
+        fields.clone(),
+        children,
+        valid,
+    )?))
 }
 
 /// The former civil input loop: each row's `Time`, its packed value and
@@ -241,11 +248,16 @@ pub(super) fn write_civil(
         (0..natives.len()).find(|&i| !values.is_null(rows.start + i) && !packed_fits(natives[i]))
     };
     let accepted = refused.unwrap_or(natives.len());
-    output.append_fixed_cells(slot, accepted, super::batch_validity(values, rows.start), |cells| {
-        for (cell, &value) in cells.chunks_exact_mut(8).zip(&natives[..accepted]) {
-            cell.copy_from_slice(&(cell_of_packed(value) | metadata).to_ne_bytes());
-        }
-    });
+    output.append_fixed_cells(
+        slot,
+        accepted,
+        super::batch_validity(values, rows.start),
+        |cells| {
+            for (cell, &value) in cells.chunks_exact_mut(8).zip(&natives[..accepted]) {
+                cell.copy_from_slice(&(cell_of_packed(value) | metadata).to_ne_bytes());
+            }
+        },
+    );
     match refused {
         None => Ok(()),
         Some(i) => {
@@ -375,7 +387,8 @@ impl Magnitude for u128 {
     const ZERO: Self = 0;
     #[inline]
     fn shift_add(self, digits: usize, add: u32) -> Option<Self> {
-        self.checked_mul(u128::from(POWERS10[digits]))?.checked_add(u128::from(add))
+        self.checked_mul(u128::from(POWERS10[digits]))?
+            .checked_add(u128::from(add))
     }
 }
 
@@ -480,7 +493,9 @@ fn word(cell: &[u8], index: usize) -> i32 {
 /// magnitude and then required an `i128`.
 fn signed_i128(negative: bool, magnitude: u128) -> Result<i128, ArrowError> {
     if negative {
-        0i128.checked_sub_unsigned(magnitude).ok_or_else(invalid_decimal)
+        0i128
+            .checked_sub_unsigned(magnitude)
+            .ok_or_else(invalid_decimal)
     } else {
         i128::try_from(magnitude).map_err(|_| invalid_decimal())
     }
@@ -661,7 +676,8 @@ pub(super) fn write_decimal(
         decimals.push(decimal.unwrap_or_default());
         Ok::<(), ExecError>(())
     };
-    let array: &dyn Array = if let Some(values) = column.as_any().downcast_ref::<Decimal128Array>() {
+    let array: &dyn Array = if let Some(values) = column.as_any().downcast_ref::<Decimal128Array>()
+    {
         for value in values.iter().skip(rows.start).take(rows.len()) {
             if let Err(error) = convert(value.map(i256::from_i128), values.scale()) {
                 failed = Some(error);
@@ -739,7 +755,9 @@ fn text_decimal(value: i256, scale: i8) -> Result<MyDecimal, ExecError> {
     }
     let (decimal, error) = MyDecimal::from_string(&scratch);
     if let Some(error) = error {
-        return Err(ExecError::internal(format!("invalid DECIMAL output: {error:?}")));
+        return Err(ExecError::internal(format!(
+            "invalid DECIMAL output: {error:?}"
+        )));
     }
     Ok(decimal)
 }
@@ -867,7 +885,11 @@ mod decimal_oracle_tests {
         fn digits(&mut self, len: usize) -> String {
             (0..len)
                 .map(|i| {
-                    let digit = if i == 0 && len > 1 { 1 + self.below(9) } else { self.below(10) };
+                    let digit = if i == 0 && len > 1 {
+                        1 + self.below(9)
+                    } else {
+                        self.below(10)
+                    };
                     char::from(b'0' + digit as u8)
                 })
                 .collect()
@@ -887,9 +909,17 @@ mod decimal_oracle_tests {
     /// all, and a first integer word holding more digits than its count.
     fn cells(rng: &mut Rng) -> Vec<[u8; MYDECIMAL_STRUCT_SIZE]> {
         let mut texts = vec![
-            "0".to_owned(), "0.0".to_owned(), "0.00".to_owned(), "-0".to_owned(), "1".to_owned(),
-            "-1".to_owned(), "0.5".to_owned(), "-0.000000001".to_owned(), "999999999".to_owned(),
-            "1000000000".to_owned(), "123456789.987654321".to_owned(),
+            "0".to_owned(),
+            "0.0".to_owned(),
+            "0.00".to_owned(),
+            "-0".to_owned(),
+            "1".to_owned(),
+            "-1".to_owned(),
+            "0.5".to_owned(),
+            "-0.000000001".to_owned(),
+            "999999999".to_owned(),
+            "1000000000".to_owned(),
+            "123456789.987654321".to_owned(),
             "170141183460469231731687303715884105727".to_owned(),
             "170141183460469231731687303715884105728".to_owned(),
             "-170141183460469231731687303715884105728".to_owned(),
@@ -902,13 +932,24 @@ mod decimal_oracle_tests {
             "1.7014118346046923173168730371588410572".to_owned(),
         ];
         for total in 1..=65 {
-            for frac in [0, 1, 2, 4, 9, 10, 18, 29, 30].into_iter().filter(|frac| *frac <= total) {
+            for frac in [0, 1, 2, 4, 9, 10, 18, 29, 30]
+                .into_iter()
+                .filter(|frac| *frac <= total)
+            {
                 for nines in [false, true] {
-                    let digits = if nines { "9".repeat(total) } else { rng.digits(total) };
+                    let digits = if nines {
+                        "9".repeat(total)
+                    } else {
+                        rng.digits(total)
+                    };
                     let (int, fraction) = digits.split_at(total - frac);
                     let int = if int.is_empty() { "0" } else { int };
                     let sign = if rng.below(2) == 0 { "-" } else { "" };
-                    texts.push(if frac == 0 { format!("{sign}{int}") } else { format!("{sign}{int}.{fraction}") });
+                    texts.push(if frac == 0 {
+                        format!("{sign}{int}")
+                    } else {
+                        format!("{sign}{int}.{fraction}")
+                    });
                 }
             }
         }
@@ -921,12 +962,21 @@ mod decimal_oracle_tests {
             // Trailing zeros in the fraction, so a narrower scale fits.
             let zeros = "0".repeat(rng.below(4) as usize);
             let sign = if rng.below(2) == 0 { "-" } else { "" };
-            texts.push(if frac == 0 { format!("{sign}{int}") } else { format!("{sign}{int}.{fraction}{zeros}") });
+            texts.push(if frac == 0 {
+                format!("{sign}{int}")
+            } else {
+                format!("{sign}{int}.{fraction}{zeros}")
+            });
         }
-        let mut cells: Vec<_> = texts.iter().map(|text| parsed(text).to_raw_bytes()).collect();
+        let mut cells: Vec<_> = texts
+            .iter()
+            .map(|text| parsed(text).to_raw_bytes())
+            .collect();
         for text in ["2.675", "-123.456789", "0.000999", "99.995"] {
             let mut rounded = parsed(text);
-            assert!(rounded.round_in_place(2, tidb_datatype::RoundMode::HalfUp).is_none());
+            assert!(rounded
+                .round_in_place(2, tidb_datatype::RoundMode::HalfUp)
+                .is_none());
             cells.push(rounded.to_raw_bytes());
         }
         let raw = |head: [u8; 4], words: &[i32]| {
@@ -938,12 +988,12 @@ mod decimal_oracle_tests {
             cell
         };
         cells.extend([
-            raw([1, 2, 2, 1], &[0, 0]),          // -0.00
-            raw([0, 0, 0, 1], &[]),              // no digits, negative
-            raw([0, 0, 0, 0], &[7]),             // no digits; Go prints the word's last digit
-            raw([3, 0, 0, 0], &[123_456]),       // three digits counted, six stored
+            raw([1, 2, 2, 1], &[0, 0]),    // -0.00
+            raw([0, 0, 0, 1], &[]),        // no digits, negative
+            raw([0, 0, 0, 0], &[7]),       // no digits; Go prints the word's last digit
+            raw([3, 0, 0, 0], &[123_456]), // three digits counted, six stored
             raw([12, 3, 3, 1], &[0, 5, 120_000_000]),
-            raw([10, 0, 0, 0], &[0, 0]),         // integer words all zero
+            raw([10, 0, 0, 0], &[0, 0]), // integer words all zero
         ]);
         cells
     }
@@ -951,7 +1001,9 @@ mod decimal_oracle_tests {
     /// The Decimal128 value of the former path: its i256 coefficient,
     /// which then had to fit an `i128`.
     fn former_i128(decimal: &MyDecimal, scale: i8) -> Option<i128> {
-        text_coefficient(decimal, scale, &mut Vec::new()).ok()?.to_i128()
+        text_coefficient(decimal, scale, &mut Vec::new())
+            .ok()?
+            .to_i128()
     }
 
     /// `cell_magnitude` (the direct read of the words) gives each cell the
@@ -967,13 +1019,25 @@ mod decimal_oracle_tests {
             for scale in (-2..=38).chain([45, 60, 76]) {
                 let direct = usize::try_from(scale).map_err(|_| invalid_decimal());
                 let narrow = direct.as_ref().ok().and_then(|&scale| {
-                    cell_magnitude::<u128>(&cell, scale).ok().and_then(|(negative, magnitude)| signed_i128(negative, magnitude).ok())
+                    cell_magnitude::<u128>(&cell, scale)
+                        .ok()
+                        .and_then(|(negative, magnitude)| signed_i128(negative, magnitude).ok())
                 });
-                assert_eq!(narrow, former_i128(&decimal, scale), "Decimal128 {cell:?} scale {scale}");
+                assert_eq!(
+                    narrow,
+                    former_i128(&decimal, scale),
+                    "Decimal128 {cell:?} scale {scale}"
+                );
                 let wide = direct.as_ref().ok().and_then(|&scale| {
-                    cell_magnitude::<i256>(&cell, scale).ok().map(|(negative, magnitude)| if negative { -magnitude } else { magnitude })
+                    cell_magnitude::<i256>(&cell, scale)
+                        .ok()
+                        .map(|(negative, magnitude)| if negative { -magnitude } else { magnitude })
                 });
-                assert_eq!(wide, text_coefficient(&decimal, scale, &mut Vec::new()).ok(), "Decimal256 {cell:?} scale {scale}");
+                assert_eq!(
+                    wide,
+                    text_coefficient(&decimal, scale, &mut Vec::new()).ok(),
+                    "Decimal256 {cell:?} scale {scale}"
+                );
                 compared += 1;
             }
         }
@@ -988,9 +1052,15 @@ mod decimal_oracle_tests {
     fn direct_write_matches_the_text_path() {
         let mut rng = Rng(0xdec1_3a1e);
         let mut values = vec![
-            i256::ZERO, i256::ONE, i256::MINUS_ONE, i256::from_i128(i128::MAX), i256::from_i128(i128::MIN),
-            i256::from_i128(i128::MAX) + i256::ONE, i256::from_i128(i128::MIN) - i256::ONE,
-            i256::MAX, i256::MIN + i256::ONE,
+            i256::ZERO,
+            i256::ONE,
+            i256::MINUS_ONE,
+            i256::from_i128(i128::MAX),
+            i256::from_i128(i128::MIN),
+            i256::from_i128(i128::MAX) + i256::ONE,
+            i256::from_i128(i128::MIN) - i256::ONE,
+            i256::MAX,
+            i256::MIN + i256::ONE,
         ];
         for digits in 1..=76 {
             for _ in 0..6 {
@@ -1012,7 +1082,11 @@ mod decimal_oracle_tests {
                         former.to_raw_bytes(),
                         "{value} scale {scale}"
                     ),
-                    _ => assert_eq!(format!("{direct:?}"), format!("{former:?}"), "{value} scale {scale}"),
+                    _ => assert_eq!(
+                        format!("{direct:?}"),
+                        format!("{former:?}"),
+                        "{value} scale {scale}"
+                    ),
                 }
                 compared += 1;
             }
@@ -1068,7 +1142,15 @@ mod civil_oracle_tests {
             0 => [0, 0, 0, 0, 0, 0, 0],
             1 => [9999, 12, 31, 23, 59, 59, 999_999],
             2 => [2026, 2, 30, 1, 2, 3, 4],
-            3 => [rng.below(10_000) as i32, 0, rng.below(32) as i32, 12, 0, 0, 0],
+            3 => [
+                rng.below(10_000) as i32,
+                0,
+                rng.below(32) as i32,
+                12,
+                0,
+                0,
+                0,
+            ],
             _ => [
                 rng.below(10_000) as i32,
                 rng.below(13) as i32,
@@ -1103,7 +1185,11 @@ mod civil_oracle_tests {
 
     /// Asserts two civil conversions agree: the same arrays (packed values,
     /// statuses, validity, buffer for buffer) or the same error.
-    fn same_arrays(direct: Result<ArrayRef, ArrowError>, rows: Result<ArrayRef, ArrowError>, case: &str) {
+    fn same_arrays(
+        direct: Result<ArrayRef, ArrowError>,
+        rows: Result<ArrayRef, ArrowError>,
+        case: &str,
+    ) {
         match (direct, rows) {
             (Ok(direct), Ok(rows)) => {
                 let (direct, rows) = (direct.to_data(), rows.to_data());
@@ -1138,7 +1224,11 @@ mod civil_oracle_tests {
                     }
                 }
                 let case = format!("{kind:?} fsp {fsp} rows {rows}");
-                let valid = Some(NullBuffer::from((0..rows).map(|row| !null(row, fsp as usize)).collect::<Vec<_>>()));
+                let valid = Some(NullBuffer::from(
+                    (0..rows)
+                        .map(|row| !null(row, fsp as usize))
+                        .collect::<Vec<_>>(),
+                ));
                 let direct = read_civil(&chunk, 0, &ty, &fields(), valid.clone(), &memory);
                 let by_row = read_civil_rows(&chunk, 0, &ty, &fields(), valid, &memory);
                 if fsp <= 6 {
@@ -1188,7 +1278,11 @@ mod civil_oracle_tests {
                         // Mostly accepted values; a refused one in some rounds.
                         (0..=29, _) | (_, 0..=95) => {
                             civil(&mut rng, kind, fsp.min(6)).to_packed_uint().unwrap()
-                                | if rng.below(4) == 0 { rng.next() & 0x00ff_ffff & !(0xf << 20) } else { 0 }
+                                | if rng.below(4) == 0 {
+                                    rng.next() & 0x00ff_ffff & !(0xf << 20)
+                                } else {
+                                    0
+                                }
                         }
                         _ => match rng.below(3) {
                             0 => (16384 * 13 + rng.below(1000)) << 46,
@@ -1206,20 +1300,35 @@ mod civil_oracle_tests {
                 )
                 .unwrap();
                 let values = full.slice(5, rows);
-                let packed = values.column(0).as_any().downcast_ref::<UInt64Array>().unwrap();
+                let packed = values
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap();
                 let mut direct = Chunk::new(std::slice::from_ref(&ty), 32, 1024);
                 let mut by_row = Chunk::new(std::slice::from_ref(&ty), 32, 1024);
                 let fsp = fsp.max(0);
                 for page in [0..37, 37..203, 203..rows] {
                     let one = write_civil(&values, packed, page.clone(), kind, fsp, 0, &mut direct);
                     let other = write_civil_rows(&values, packed, page, kind, fsp, 0, &mut by_row);
-                    assert_eq!(format!("{one:?}"), format!("{other:?}"), "{kind:?} fsp {fsp} round {round}");
+                    assert_eq!(
+                        format!("{one:?}"),
+                        format!("{other:?}"),
+                        "{kind:?} fsp {fsp} round {round}"
+                    );
                     if one.is_err() {
                         break;
                     }
                 }
-                assert_eq!(*direct.column(0), *by_row.column(0), "{kind:?} fsp {fsp} round {round}");
-                assert_eq!(direct.column(0).memory_usage(), by_row.column(0).memory_usage());
+                assert_eq!(
+                    *direct.column(0),
+                    *by_row.column(0),
+                    "{kind:?} fsp {fsp} round {round}"
+                );
+                assert_eq!(
+                    direct.column(0).memory_usage(),
+                    by_row.column(0).memory_usage()
+                );
                 compared += 1;
             }
         }
@@ -1234,9 +1343,17 @@ mod civil_oracle_tests {
     fn civil_bit_transforms_are_times() {
         let mut rng = Rng(0xb17_5);
         for index in 0..200_000u64 {
-            let raw = if index < 64 { u64::MAX >> index } else { rng.next() };
+            let raw = if index < 64 {
+                u64::MAX >> index
+            } else {
+                rng.next()
+            };
             let time = Time::from_go_raw(raw).expect("every cell decodes");
-            assert_eq!(packed_of_cell(raw), time.to_packed_uint().unwrap(), "{raw:#x}");
+            assert_eq!(
+                packed_of_cell(raw),
+                time.to_packed_uint().unwrap(),
+                "{raw:#x}"
+            );
             for kind in [TimeType::Date, TimeType::DateTime, TimeType::Timestamp] {
                 let built = Time::from_packed_uint(raw, kind, 3);
                 assert_eq!(built.is_ok(), packed_fits(raw), "{raw:#x}");

@@ -18,11 +18,11 @@
 
 use super::native::{ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
 use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select_biased};
+use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
     atomic::{AtomicU64, Ordering},
+    Arc, Mutex, MutexGuard,
 };
 use tidb_chunk::{
     chunk::Chunk,

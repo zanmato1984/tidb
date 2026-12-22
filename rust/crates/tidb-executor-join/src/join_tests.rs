@@ -1182,7 +1182,10 @@ fn close_after_a_failed_parallel_probe_returns_the_build_charge() {
     let mut req = join.new_chunk();
     let error = loop {
         match join.next(&mut req) {
-            Ok(()) => assert!(req.num_rows() > 0, "the probe ended before its child failed"),
+            Ok(()) => assert!(
+                req.num_rows() > 0,
+                "the probe ended before its child failed"
+            ),
             Err(error) => break error,
         }
     };

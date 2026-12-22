@@ -672,7 +672,13 @@ impl OpenClusterTransaction for MockSessionTransaction {
         // This fixture serves rows from its in-memory snapshot, but must
         // still exercise the same lock/retry outcome as its ordinary lock
         // entry point when a point write asks for lock return values.
-        self.lock_staged_keys_with_assertions(keys, Default::default(), Default::default(), wait, None)
+        self.lock_staged_keys_with_assertions(
+            keys,
+            Default::default(),
+            Default::default(),
+            wait,
+            None,
+        )
     }
 
     fn lock_staged_keys_with_values_if_exist(
