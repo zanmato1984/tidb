@@ -17,10 +17,62 @@
 //! [`tidb_executor::compiler::plan_cacheable_checker`] for what is and is not modelled.
 
 use tidb_executor::compiler::PreparedAstCompile;
-use tidb_datatype::Datum;
+use tidb_datatype::{Datum, FieldTypeCode};
 
 use crate::tests_support::row_text;
 use crate::Session;
+
+#[test]
+fn prepared_unsigned_range_subtraction_follows_each_execute_sql_mode() {
+    for modes in [
+        ["", "NO_UNSIGNED_SUBTRACTION"],
+        ["NO_UNSIGNED_SUBTRACTION", ""],
+    ] {
+        let mut session = Session::new();
+        for sql in [
+            "USE test",
+            "CREATE TABLE rup (g BIGINT NOT NULL, k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g,k,id) CLUSTERED)",
+            "INSERT INTO rup VALUES (1,0,1,1),(1,3,2,2),(1,7,3,3)",
+            "SET tidb_window_concurrency=1",
+            "SET tidb_enable_prepared_plan_cache=ON",
+        ] {
+            session.run(sql).unwrap();
+        }
+        session
+            .run(&format!("SET sql_mode='{}'", modes[0]))
+            .unwrap();
+        session
+            .run("PREPARE rp FROM 'SELECT id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY k RANGE BETWEEN 5 PRECEDING AND CURRENT ROW) AS j FROM rup ORDER BY id'")
+            .unwrap();
+        // Execute in both modes, then revisit the first mode, with the
+        // same prepared statement and plan cache throughout.
+        for (mode, cached) in [
+            (modes[0], "0"),
+            (modes[0], "1"),
+            (modes[1], "0"),
+            (modes[1], "1"),
+            (modes[0], "1"),
+        ] {
+            session.run(&format!("SET sql_mode='{mode}'")).unwrap();
+            let result = session.run("EXECUTE rp");
+            if mode.is_empty() {
+                let error = result.unwrap_err().to_mysql_error();
+                assert_eq!(error.code, 1690);
+                assert_eq!(&error.state, b"22003");
+                assert_eq!(
+                    error.message,
+                    "BIGINT UNSIGNED value is out of range in '(test.rup.k - 5)'"
+                );
+            } else {
+                assert_eq!(
+                    row_text(result),
+                    [["1", "[1]"], ["2", "[1, 2]"], ["3", "[2, 3]"]]
+                );
+            }
+            assert_eq!(cache_flag(&mut session), cached, "EXECUTE under {mode:?}");
+        }
+    }
+}
 
 #[test]
 fn binary_prepared_execution_reuses_select_plan() {
@@ -2991,4 +3043,478 @@ fn test_table_mode_resolve_context() {
         .to_mysql_error();
     assert_eq!(error.code, 8258);
     assert_eq!(error.message, "Table t is in mode Restore");
+}
+
+/// #refine:#172, against Go 455ad14a with the prepared plan cache on: an
+/// overflow over a parameter names the parameter's value and one over a
+/// deferred constant (`unix_timestamp()`) names its expression, on the
+/// first execute and on the cache hit alike. With TiForth on, each
+/// execution plans these calls over its own values. Native evaluation names
+/// the deferred constant's value instead (#refine:#215).
+#[test]
+fn prepared_overflow_text_names_each_parameter_as_go_does() {
+    let mut session = Session::new();
+    for sql in [
+        "USE test",
+        "CREATE TABLE t (a BIGINT, d DECIMAL(10,2))",
+        "INSERT INTO t VALUES (2, 1.50)",
+        "SET @@tidb_enable_prepared_plan_cache = 1",
+        "PREPARE p1 FROM 'SELECT a + ? FROM t'",
+        "SET @x = 9223372036854775807",
+        "PREPARE p2 FROM 'SELECT a * unix_timestamp() * 99999999999 FROM t'",
+        "PREPARE p3 FROM 'SELECT a * ? * 9999999999 FROM t'",
+        "SET @z = 9999999999",
+        "PREPARE p4 FROM 'SELECT ? - a FROM t'",
+        "SET @w = -9223372036854775807",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let error = |session: &mut Session, sql: &str| {
+        let error = session.run(sql).unwrap_err().to_mysql_error();
+        (error.code, error.message)
+    };
+    // Go's captured `@@last_plan_from_cache` after the second execute, where
+    // it was read.
+    for (execute, text, hit) in [
+        (
+            "EXECUTE p1 USING @x",
+            "BIGINT value is out of range in '(test.t.a + 9223372036854775807)'",
+            Some("1"),
+        ),
+        (
+            "EXECUTE p2",
+            "BIGINT value is out of range in '(mul(test.t.a, unix_timestamp()) * 99999999999)'",
+            Some("1"),
+        ),
+        (
+            "EXECUTE p3 USING @z",
+            "BIGINT value is out of range in '(mul(test.t.a, 9999999999) * 9999999999)'",
+            None,
+        ),
+        (
+            "EXECUTE p4 USING @w",
+            "BIGINT value is out of range in '(-9223372036854775807 - test.t.a)'",
+            None,
+        ),
+    ] {
+        for attempt in 1..=2 {
+            let (code, message) = error(&mut session, execute);
+            assert_eq!(code, 1690, "{execute} #{attempt}");
+            if !tidb_expr::plans_tiforth_calls() && execute == "EXECUTE p2" {
+                // #refine:#215: `(mul(test.t.a, <the value>) * 99999999999)`.
+                assert!(
+                    message.starts_with("BIGINT value is out of range in '(mul(test.t.a, "),
+                    "{message}"
+                );
+                assert!(!message.contains("unix_timestamp()"), "{message}");
+                continue;
+            }
+            assert_eq!(message, text, "{execute} #{attempt}");
+        }
+        if let Some(hit) = hit {
+            assert_eq!(cache_flag(&mut session), hit, "{execute}");
+        }
+    }
+    session.run("SET @y = 1").unwrap();
+    assert_eq!(row_text(session.run("EXECUTE p1 USING @y")), [["3"]]);
+}
+
+/// #refine:#172, against Go 455ad14a with the prepared plan cache on: a plan
+/// cached for a DECIMAL parameter serves a narrower one and a wider one
+/// misses the cache (`checkTypesCompatibility4PC`); an integer misses it
+/// too, and the next narrower DECIMAL hits the first plan again. Go computes
+/// each hit with the value's own scale, through a call over the parameter
+/// as well (`d * ? * ?`, `d * (? + a)`). With TiForth on, each execution
+/// binds its parameters at their own types.
+///
+/// Where a narrower hit gives another result, the task that owns the gap:
+/// native evaluation computes it at the cached scale (#refine:#214), and
+/// TiForth has no PlusDecimal signature (refusal inventory R-ADD,
+/// #refine:#205), so a statement with a DECIMAL addition stays native with
+/// TiForth on too.
+#[test]
+fn prepared_decimal_parameters_compute_with_each_value_scale_as_go_does() {
+    let mut session = Session::new();
+    for sql in [
+        "USE test",
+        "CREATE TABLE t (a BIGINT, d DECIMAL(10,2))",
+        "INSERT INTO t VALUES (2, 1.50)",
+        "SET @@tidb_enable_prepared_plan_cache = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let tiforth = tidb_expr::plans_tiforth_calls();
+    let values = ["1.25", "1.5", "1.25", "2", "1.5"];
+    let hits = ["0", "1", "1", "0", "1"];
+    let narrower = [false, true, false, false, true];
+    // Go's results, the native result of a narrower hit, and whether the
+    // statement adds DECIMALs.
+    for (name, (text, results, native, addition)) in [
+        (
+            "d * ?",
+            ["1.8750", "2.250", "1.8750", "3.00", "2.250"],
+            "2.2500",
+            false,
+        ),
+        (
+            "d / ?",
+            ["1.200000", "1.000000", "1.200000", "0.750000", "1.000000"],
+            "1.000000",
+            false,
+        ),
+        (
+            "d * (? + 1)",
+            ["3.3750", "3.750", "3.3750", "4.50", "3.750"],
+            "3.7500",
+            true,
+        ),
+        (
+            "d * ? * ?",
+            ["2.343750", "3.3750", "2.343750", "6.00", "3.3750"],
+            "3.375000",
+            false,
+        ),
+        (
+            "d * (? + a)",
+            ["4.8750", "5.250", "4.8750", "6.00", "5.250"],
+            "5.2500",
+            true,
+        ),
+        (
+            "a + d * ?",
+            ["3.8750", "4.250", "3.8750", "5.00", "4.250"],
+            "4.2500",
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        session
+            .run(&format!("PREPARE s{name} FROM 'SELECT {text} FROM t'"))
+            .unwrap();
+        let using = vec!["@v"; text.matches('?').count()].join(", ");
+        for (((value, go), hit), narrower) in values.iter().zip(results).zip(hits).zip(narrower) {
+            let result = if narrower && (!tiforth || addition) {
+                native
+            } else {
+                go
+            };
+            session.run(&format!("SET @v = {value}")).unwrap();
+            assert_eq!(
+                row_text(session.run(&format!("EXECUTE s{name} USING {using}"))),
+                [[result]],
+                "{text} with {value}"
+            );
+            assert_eq!(cache_flag(&mut session), hit, "{text} with {value}");
+        }
+    }
+}
+
+/// #refine:#172, against Go 455ad14a with the prepared plan cache on: a hit
+/// describes its result by the cached plan, and each value keeps its own
+/// scale. `d * ?` planned for 1.25 is a DECIMAL column of length 17 with 4
+/// decimals (Go `ConvertColumnInfo`: the width, a byte for the sign and one
+/// for the point; a type's default width for an unspecified one), and 1.5
+/// gives `2.250` in it; the integer 2 misses the cache and plans length 32
+/// with 2 decimals. A bare parameter is
+/// described by its cached type too, and its value keeps its own scale.
+/// Native evaluation computes a narrower hit at the cached scale
+/// (#refine:#214).
+#[test]
+fn prepared_decimal_results_keep_the_cached_column_definition_as_go_does() {
+    let mut session = Session::new();
+    for sql in [
+        "USE test",
+        "CREATE TABLE t (a BIGINT, d DECIMAL(10,2))",
+        "INSERT INTO t VALUES (2, 1.50)",
+        "SET @@tidb_enable_prepared_plan_cache = 1",
+        "PREPARE dp FROM 'SELECT d, d * ? AS x, ? AS p FROM t'",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let tiforth = tidb_expr::plans_tiforth_calls();
+    let decimal = |length, decimals| (FieldTypeCode::NewDecimal, length, decimals);
+    // Go's (type, length, decimals) of each column, its row, its
+    // `@@last_plan_from_cache`, and the native `x` and `p` of a narrower hit.
+    for (value, columns, row, hit, native) in [
+        (
+            "1.25",
+            [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
+            ["1.50", "1.8750", "1.25"],
+            "0",
+            None,
+        ),
+        (
+            "1.5",
+            [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
+            ["1.50", "2.250", "1.5"],
+            "1",
+            Some(["2.2500", "1.50"]),
+        ),
+        (
+            "1.25",
+            [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
+            ["1.50", "1.8750", "1.25"],
+            "1",
+            None,
+        ),
+        (
+            "2",
+            [
+                decimal(12, 2),
+                decimal(32, 2),
+                (FieldTypeCode::LongLong, 20, 0),
+            ],
+            ["1.50", "3.00", "2"],
+            "0",
+            None,
+        ),
+        (
+            "1.5",
+            [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
+            ["1.50", "2.250", "1.5"],
+            "1",
+            Some(["2.2500", "1.50"]),
+        ),
+        (
+            "0.5",
+            [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
+            ["1.50", "0.750", "0.5"],
+            "1",
+            Some(["0.7500", "0.50"]),
+        ),
+    ] {
+        session.run(&format!("SET @v = {value}")).unwrap();
+        let crate::StmtOutput::Rows {
+            columns: described,
+            rows,
+        } = session.run_with_columns("EXECUTE dp USING @v, @v").unwrap()
+        else {
+            panic!("EXECUTE returns rows");
+        };
+        let described = described
+            .iter()
+            .map(|(_, ty)| {
+                let length = match (ty.code(), ty.flen()) {
+                    (FieldTypeCode::NewDecimal, flen) => flen + 1 + i64::from(ty.decimal() > 0),
+                    // An unspecified width is sent as the type's default.
+                    (FieldTypeCode::LongLong, -1) => 20,
+                    (_, flen) => flen,
+                };
+                (ty.code(), length, ty.decimal())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(described, columns, "{value}");
+        let mut row = row.map(str::to_owned);
+        if let (false, Some([x, p])) = (tiforth, native) {
+            row[1] = x.to_owned();
+            row[2] = p.to_owned();
+        }
+        assert_eq!(
+            rows.iter()
+                .map(|row| row
+                    .iter()
+                    .map(crate::tests_support::cell_text)
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [row],
+            "{value}"
+        );
+        assert_eq!(cache_flag(&mut session), hit, "{value}");
+    }
+}
+
+/// #refine:#172, against Go 455ad14a with the prepared plan cache on: only a
+/// parameter is typed by its value. Any other constant keeps its declared
+/// type, to which Go pads a DECIMAL value: `CAST(1.5 AS DECIMAL(10,2))`
+/// gives `1.50`, and so does `CAST(? AS DECIMAL(10,2))` for 1.5, beside
+/// `d * ?`, whose parameter keeps its own scale on a hit. Native evaluation
+/// computes `d * ?` for a narrower hit at the cached scale (#refine:#214).
+#[test]
+fn prepared_decimal_constants_keep_their_declared_scale_as_go_does() {
+    let mut session = Session::new();
+    for sql in [
+        "USE test",
+        "CREATE TABLE t (a BIGINT, d DECIMAL(10,2))",
+        "INSERT INTO t VALUES (2, 1.50)",
+        "SET @@tidb_enable_prepared_plan_cache = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (sql, row) in [
+        ("SELECT CAST(1.5 AS DECIMAL(10,2))", &["1.50"][..]),
+        (
+            "SELECT d * 2 AS x, CAST(1.5 AS DECIMAL(10,2)) AS c FROM t",
+            &["3.00", "1.50"],
+        ),
+    ] {
+        assert_eq!(row_text(session.run(sql)), [row], "{sql}");
+    }
+    let tiforth = tidb_expr::plans_tiforth_calls();
+    let values = ["1.25", "1.5", "1.25", "2", "1.5", "0.5"];
+    // Go's `d * ?`, the native one of a narrower hit, and `CAST(? AS
+    // DECIMAL(10,2))`, for each value.
+    let products = ["1.8750", "2.250", "1.8750", "3.00", "2.250", "0.750"];
+    let native = [
+        None,
+        Some("2.2500"),
+        None,
+        None,
+        Some("2.2500"),
+        Some("0.7500"),
+    ];
+    let casts = ["1.25", "1.50", "1.25", "2.00", "1.50", "0.50"];
+    let hits = ["0", "1", "1", "0", "1", "1"];
+    for (name, text) in [
+        ("c1", "SELECT CAST(? AS DECIMAL(10,2))"),
+        (
+            "c2",
+            "SELECT d, d * ? AS x, CAST(? AS DECIMAL(10,2)) AS c FROM t",
+        ),
+        (
+            "c3",
+            "SELECT d * ? AS x, CAST(1.5 AS DECIMAL(10,2)) AS c FROM t",
+        ),
+    ] {
+        session
+            .run(&format!("PREPARE {name} FROM '{text}'"))
+            .unwrap();
+        let using = vec!["@v"; text.matches('?').count()].join(", ");
+        for (index, value) in values.iter().enumerate() {
+            let product = match (tiforth, native[index]) {
+                (false, Some(native)) => native,
+                _ => products[index],
+            };
+            let row = match name {
+                "c1" => vec![casts[index]],
+                "c2" => vec!["1.50", product, casts[index]],
+                _ => vec![product, "1.50"],
+            };
+            session.run(&format!("SET @v = {value}")).unwrap();
+            assert_eq!(
+                row_text(session.run(&format!("EXECUTE {name} USING {using}"))),
+                [row],
+                "{text} with {value}"
+            );
+            // `c1` plans a TableDual, which Go does not cache for a
+            // statement with parameters (`get a TableDual plan`).
+            let hit = if name == "c1" { "0" } else { hits[index] };
+            assert_eq!(cache_flag(&mut session), hit, "{text} with {value}");
+        }
+    }
+}
+
+/// #refine:#172, against Go 455ad14a with the prepared plan cache on (cap8,
+/// cap9): a cached call keeps its signature and type when a value would
+/// build others. Go's plan cache compares a DATETIME parameter's type
+/// without its fraction digits and a string's without its value, so
+/// `UNIX_TIMESTAMP(?)` cached for a value without a fraction stays an
+/// integer, truncated, for one with a fraction, and cached for a value with
+/// one fraction digit stays a DECIMAL with one, truncating a value with two.
+/// `FLOOR(d * ?)` cached for a product wider than BIGINT stays a DECIMAL for
+/// a narrow parameter, and the product keeps the parameter's own scale.
+/// TiForth binds neither function: planning each execution leaves them with
+/// the catalog's refusal they had when the plan was cached, never fails the
+/// execution, and the results are Go's.
+#[test]
+fn prepared_calls_keep_their_cached_signature_as_go_does() {
+    let mut session = Session::new();
+    for sql in [
+        "USE test",
+        "CREATE TABLE t (a BIGINT, d DECIMAL(10,2))",
+        "INSERT INTO t VALUES (2, 1.50)",
+        "SET @@tidb_enable_prepared_plan_cache = 1",
+        "SET time_zone = '+00:00'",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let unix = "SELECT a, UNIX_TIMESTAMP(?) AS u FROM t";
+    let cases: [(&str, &str, &[(&str, &str, &str)]); 5] = [
+        (
+            "u1",
+            unix,
+            &[
+                ("'2024-01-01 00:00:00'", "1704067200", "0"),
+                ("'2024-01-01 00:00:00.5'", "1704067200", "1"),
+                ("'2024-01-01 00:00:00.25'", "1704067200", "1"),
+                ("'2024-01-01 00:00:00'", "1704067200", "1"),
+            ],
+        ),
+        (
+            "u2",
+            unix,
+            &[
+                ("CAST('2024-01-01 00:00:00' AS DATETIME)", "1704067200", "0"),
+                (
+                    "CAST('2024-01-01 00:00:00.5' AS DATETIME(1))",
+                    "1704067200",
+                    "1",
+                ),
+                (
+                    "CAST('2024-01-01 00:00:00.25' AS DATETIME(2))",
+                    "1704067200",
+                    "1",
+                ),
+            ],
+        ),
+        (
+            "u3",
+            "SELECT a, UNIX_TIMESTAMP(?) AS v FROM t",
+            &[
+                (
+                    "CAST('2024-01-01 00:00:00.5' AS DATETIME(1))",
+                    "1704067200.5",
+                    "0",
+                ),
+                (
+                    "CAST('2024-01-01 00:00:00.25' AS DATETIME(2))",
+                    "1704067200.2",
+                    "1",
+                ),
+                (
+                    "CAST('2024-01-01 00:00:00' AS DATETIME)",
+                    "1704067200.0",
+                    "1",
+                ),
+                (
+                    "CAST('2024-01-01 00:00:00.75' AS DATETIME(2))",
+                    "1704067200.7",
+                    "1",
+                ),
+            ],
+        ),
+        (
+            "u4",
+            "SELECT a, UNIX_TIMESTAMP(?) AS w FROM t",
+            &[
+                ("'2024-01-01 00:00:00.5'", "1704067200.5", "0"),
+                ("'2024-01-01 00:00:00.25'", "1704067200.2", "1"),
+                ("'2024-01-01 00:00:00'", "1704067200.0", "1"),
+                ("'2024-01-01 00:00:00.75'", "1704067200.7", "1"),
+            ],
+        ),
+        (
+            "f3",
+            "SELECT a, FLOOR(d * ?) AS f FROM t",
+            &[
+                ("1234567890123456.78", "1851851835185185", "0"),
+                ("1.5", "2", "1"),
+            ],
+        ),
+    ];
+    for (name, text, executions) in cases {
+        session
+            .run(&format!("PREPARE {name} FROM '{text}'"))
+            .unwrap();
+        for &(value, result, hit) in executions {
+            session.run(&format!("SET @v = {value}")).unwrap();
+            assert_eq!(
+                row_text(session.run(&format!("EXECUTE {name} USING @v"))),
+                [["2", result]],
+                "{name} {value}"
+            );
+            assert_eq!(cache_flag(&mut session), hit, "{name} {value}");
+        }
+    }
 }

@@ -47,7 +47,7 @@ use tikv_client::{Error, Result};
 
 use crate::cluster::Cluster;
 use tidb_unistore_cophandler::mpp_task::{MppCtx, MppRpcClient, MppTaskHandler};
-use tidb_unistore_tikv::kv_handler::{KvHandler, SharedDbReader};
+use tidb_unistore_tikv::kv_handler::{KvHandler, PessimisticLockWait, SharedDbReader};
 
 /// Client-go `tikvrpc.GenRegionErrorResp`: the response of `req`'s command
 /// carrying only `e`; a command outside its switch is an error.
@@ -97,6 +97,12 @@ fn gen_region_error_resp(
 /// store serves it.
 pub type UnistoreRPCClientSendHook = Arc<dyn Fn(&dyn Request) + Send + Sync>;
 
+/// A test's hook on each coprocessor response before the client receives
+/// it, as a Go test's hijacking client sees it (#refine:#172: a test zeroes
+/// the response's durations so its memory does not depend on the machine's
+/// speed).
+pub type UnistoreCopResponseHook = Arc<dyn Fn(&mut coprocessor::Response) + Send + Sync>;
+
 /// Go `RPCClient`, addressed to one store (client-rust hands out a client
 /// per store address; Go checks the address per request).
 #[derive(Clone)]
@@ -106,6 +112,29 @@ pub struct RpcClient {
     addr: String,
     closed: Arc<AtomicBool>,
     send_hook: Arc<Mutex<Option<UnistoreRPCClientSendHook>>>,
+    cop_response_hook: Arc<Mutex<Option<UnistoreCopResponseHook>>>,
+}
+
+/// Withdraws an abandoned cancellable wait's waiter. Other abandoned waits
+/// keep upstream behavior: the waiter stays until its own timeout or wake-up.
+struct PessimisticWaitGuard<'a> {
+    client: &'a RpcClient,
+    start_ts: u64,
+    cancel_on_drop: bool,
+    pending: Option<PessimisticLockWait>,
+}
+
+impl Drop for PessimisticWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.cancel_on_drop {
+            return;
+        }
+        if let Some(wait) = self.pending.take() {
+            self.client
+                .lock()
+                .kv_pessimistic_lock_cancel(self.start_ts, wait);
+        }
+    }
 }
 
 /// Go `RPCClient` as the connector client-rust's PD client opens store
@@ -158,6 +187,7 @@ impl RpcClient {
             addr: String::new(),
             closed: Arc::new(AtomicBool::new(false)),
             send_hook: Arc::new(Mutex::new(None)),
+            cop_response_hook: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -167,6 +197,15 @@ impl RpcClient {
     pub fn set_send_hook(&self, hook: Option<UnistoreRPCClientSendHook>) {
         *self
             .send_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Every client sharing this store calls `hook` on each coprocessor
+    /// response before returning it; `None` removes it.
+    pub fn set_cop_response_hook(&self, hook: Option<UnistoreCopResponseHook>) {
+        *self
+            .cop_response_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
@@ -436,9 +475,19 @@ impl tikv_client::tikv::Client for RpcClient {
                 return Ok(Box::new(response));
             };
             let waiter = Arc::clone(wait.waiter());
+            let mut waiting = PessimisticWaitGuard {
+                client: self,
+                start_ts: request.start_version,
+                cancel_on_drop: tidb_txnkv::rpc::in_cancellable_pessimistic_wait(),
+                pending: Some(wait),
+            };
             let result = tokio::task::spawn_blocking(move || waiter.wait())
                 .await
                 .map_err(|error| Error::StringError(error.to_string()))?;
+            let wait = waiting
+                .pending
+                .take()
+                .expect("pending pessimistic lock wait");
             return Ok(Box::new(
                 self.lock()
                     .kv_pessimistic_lock_finish(request, response, wait, result),
@@ -459,7 +508,18 @@ impl tikv_client::tikv::Client for RpcClient {
         serve!(kvrpcpb::ResolveLockRequest, kv_resolve_lock);
         serve!(kvrpcpb::GcRequest, kv_gc);
         serve!(kvrpcpb::DeleteRangeRequest, kv_delete_range);
-        serve!(coprocessor::Request, coprocessor);
+        if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
+            let mut response = self.lock().coprocessor(request);
+            let hook = self
+                .cop_response_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(&mut response);
+            }
+            return Ok(Box::new(response));
+        }
         serve!(kvrpcpb::MvccGetByKeyRequest, mvcc_get_by_key);
         serve!(kvrpcpb::MvccGetByStartTsRequest, mvcc_get_by_start_ts);
         serve!(kvrpcpb::SplitRegionRequest, split_region);
