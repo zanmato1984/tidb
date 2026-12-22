@@ -27,10 +27,8 @@ pub(super) struct TypedAggregate {
     /// The declared input schema native chunks convert under.
     pub(super) schema: SchemaRef,
     pub(super) native: Arc<[FieldType]>,
-    /// The bound Arrow input when the aggregate takes some NOT NULL columns'
-    /// NULLs from the page: those fields are nullable. Without it a page
-    /// binds under `schema`, and a NULL in a field the bound input declares
-    /// NOT NULL fails at input (`Input::page`).
+    /// The Arrow carrier for NULLs in evaluated aggregate inputs. The
+    /// execution keeps the result declaration separately for host receipt.
     pub(super) carrier: Option<SchemaRef>,
     /// The result schema the host receives, with the declared nullability
     /// of each output (docs/requirements.md#declared-not-null-at-host-receipt).
@@ -635,8 +633,7 @@ fn bind_with_input_nullability(
     // declared nullable, so the NULL is aggregated as the native operator
     // aggregates it. The host checks the declared result on the rows it
     // receives (`declared_output`;
-    // docs/requirements.md#declared-not-null-at-host-receipt). HashAgg keys
-    // follow the layout choice below.
+    // docs/requirements.md#declared-not-null-at-host-receipt).
     let relaxed: Vec<usize> = (0..fields.len())
         .filter(|slot| {
             relax
@@ -697,59 +694,24 @@ fn bind_with_input_nullability(
             .or_decline("aggregate.scalar_bind")?,
         )
     } else if !stream {
-        // A grouping column declared NOT NULL takes its NULLs from the page
-        // when the result does not output it: they form one NULL group, whose
-        // row the host receives without that key. Pages keep the declared
-        // conversion, so a NULL-free page carries no extra bitmap. Binding
-        // these keys' NULL flags can widen the key layout (two one-word keys
-        // leave Words2), so only such a key binds them; the other keys then
-        // share the physical layout and take their NULLs from the page too.
-        //
-        // When every NOT NULL key is output, the keys keep the declared
-        // layout and a NULL key fails at input (`Input::page`). That is the
-        // exit check's outcome: the NULL row forms a NULL group, which the
-        // result outputs with that key, and the host rejects a NULL in a
-        // declared NOT NULL output. HashAgg emits no row before it has
-        // consumed all its input, so no row reaches the host first either
-        // way; only the error text differs
-        // (docs/requirements.md#declared-not-null-at-host-receipt).
-        let output_groups: Vec<usize> = outputs
-            .iter()
-            .filter_map(|output| match output.column {
-                HashAggColumn::Group(index) => Some(groups[index]),
-                _ => None,
-            })
-            .collect();
-        let physical = groups
-            .iter()
-            .any(|slot| !schema.field(*slot).is_nullable() && !output_groups.contains(slot));
-        if physical {
-            carried.extend(
-                groups
-                    .iter()
-                    .filter(|slot| !schema.field(**slot).is_nullable()),
-            );
-        }
+        // Let the reader carry physical NULLs in every grouping column.
+        // HashAgg groups them and the host checks the declared result.
+        carried.extend(
+            groups
+                .iter()
+                .copied()
+                .filter(|&slot| !schema.field(slot).is_nullable()),
+        );
         let input = carrier(&schema, &carried);
         let plan = HashAggPlan {
             groups,
             calls,
             outputs,
         };
-        product::BoundAggregate::Single(if physical {
-            HashAgg::bind_with_native_source_validity(
-                input,
-                logical,
-                plan,
-                settings.time_zone,
-                shape,
-                page_rows,
-            )
-            .or_decline("aggregate.hash_bind")?
-        } else {
+        product::BoundAggregate::Single(
             HashAgg::bind(input, logical, plan, settings.time_zone, shape, page_rows)
-                .or_decline("aggregate.hash_bind")?
-        })
+                .or_decline("aggregate.hash_bind")?,
+        )
     } else {
         // The original StreamAgg physical plan supplies contiguous SQL key
         // classes. Use the group expression's native comparison declaration;
