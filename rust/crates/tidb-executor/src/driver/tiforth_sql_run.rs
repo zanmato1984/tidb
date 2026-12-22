@@ -1586,14 +1586,19 @@ impl StatementRound {
         primed
     }
 
+    /// Writes the next delivered rows into `req`, counted in the route's
+    /// `boundary`.
     pub(in crate::driver::physical_builder) fn write_next(
         &mut self,
         output: PageOutput<'_>,
         types: &[FieldType],
         req: &mut Chunk,
+        boundary: &Boundary,
     ) -> Result<(), ExecError> {
         let statement = self.run.scope.statement.clone();
-        let written = self.run.write_next(&statement, output, types, req);
+        let written = self
+            .run
+            .write_next(&statement, output, types, req, boundary);
         self.step_scope.0.flush();
         written
     }

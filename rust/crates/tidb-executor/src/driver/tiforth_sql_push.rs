@@ -2209,6 +2209,8 @@ impl tidb_txnkv::Response for ScopedResponse {
 struct Source {
     reader: Box<dyn Executor>,
     input: Option<ChargedChunk>,
+    // The route's conversions, its reads' pages counted in.
+    boundary: Arc<Boundary>,
     // The partition-window fixture's per-read line, switched when the source
     // opens rather than on every read.
     read_trace: bool,
@@ -2309,8 +2311,15 @@ impl Source {
         let Some(passthrough) = passthrough else {
             let native = self.reader.ret_field_types();
             return match carrier {
-                Some(carrier) => input_page_under(&input.chunk, schema, native, memory, carrier),
-                None => input_page(&input.chunk, schema, native, memory),
+                Some(carrier) => input_page_under(
+                    &input.chunk,
+                    schema,
+                    native,
+                    memory,
+                    carrier,
+                    &self.boundary,
+                ),
+                None => input_page(&input.chunk, schema, native, memory, &self.boundary),
             }
             .map(|page| Some((page, None)))
             .map_err(|e| diagnostic(statement, e));
@@ -2329,6 +2338,7 @@ impl Source {
             &passthrough.sent,
             memory,
             carrier,
+            &self.boundary,
         )
         .map_err(|e| diagnostic(statement, e))?;
         // The read Chunk's bytes move from the reader chunk's tracker to the
@@ -2636,6 +2646,9 @@ pub(super) struct SqlPush {
     charged_reads: usize,
     // The route's run, on the adapter's runner.
     runner: Option<host_run::StatementRound>,
+    // The route's conversions in and out, which its root reports
+    // (`RouteStats::boundary`).
+    boundary: Arc<Boundary>,
     // Tests: called on each input of the Selection and of the Projection.
     #[cfg(test)]
     hooks: TestHooks,
@@ -2681,6 +2694,7 @@ pub(super) fn executor(
     reader_id: i32,
     projection_id: i32,
     limit: Option<(i32, NonZeroUsize)>,
+    boundary: &Arc<Boundary>,
 ) -> Box<SqlPush> {
     let split = second.is_some();
     let scoped = ctx.clone().with_coprocessor_worker_scope();
@@ -2695,6 +2709,7 @@ pub(super) fn executor(
         sources.push(Arc::new(Mutex::new(Source {
             reader,
             input: None,
+            boundary: boundary.clone(),
             read_trace: false,
             rows_read: Arc::clone(&rows_read),
         })));
@@ -2735,6 +2750,7 @@ pub(super) fn executor(
         charged_reads: 0,
         sources,
         runner: None,
+        boundary: boundary.clone(),
         #[cfg(test)]
         hooks: TestHooks::default(),
     })
@@ -2754,6 +2770,7 @@ impl SqlPush {
 }
 
 /// A single ordered child chunk stream feeds one Window pipe.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::driver::physical_builder) fn window_executor(
     binding: window::WindowBinding,
     reader: Box<dyn Executor>,
@@ -2762,6 +2779,7 @@ pub(in crate::driver::physical_builder) fn window_executor(
     reader_id: i32,
     window_id: i32,
     tasks: NonZeroUsize,
+    boundary: &Arc<Boundary>,
 ) -> Box<dyn Executor> {
     make_window_executor(
         PushBinding::Window(binding),
@@ -2772,9 +2790,11 @@ pub(in crate::driver::physical_builder) fn window_executor(
         window_id,
         tasks,
         None,
+        boundary,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::driver::physical_builder) fn partition_window_executor(
     binding: partition_window::PartitionWindowBinding,
     reader: Box<dyn Executor>,
@@ -2783,6 +2803,7 @@ pub(in crate::driver::physical_builder) fn partition_window_executor(
     reader_id: i32,
     window_id: i32,
     sort_meter: Option<Ruv2NextCache>,
+    boundary: &Arc<Boundary>,
 ) -> Box<dyn Executor> {
     // Its buckets are its tasks: the run takes them from the binding.
     make_window_executor(
@@ -2794,6 +2815,7 @@ pub(in crate::driver::physical_builder) fn partition_window_executor(
         window_id,
         NonZeroUsize::MIN,
         sort_meter,
+        boundary,
     )
 }
 
@@ -2807,6 +2829,7 @@ fn make_window_executor(
     window_id: i32,
     tasks: NonZeroUsize,
     sort_meter: Option<Ruv2NextCache>,
+    boundary: &Arc<Boundary>,
 ) -> Box<dyn Executor> {
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     native_reader(&mut reader)
@@ -2821,6 +2844,7 @@ fn make_window_executor(
         sources: vec![Arc::new(Mutex::new(Source {
             reader,
             input: None,
+            boundary: boundary.clone(),
             read_trace: false,
             rows_read: Arc::clone(&rows_read),
         }))],
@@ -2839,6 +2863,7 @@ fn make_window_executor(
         rows_read,
         charged_reads: 0,
         runner: None,
+        boundary: boundary.clone(),
         #[cfg(test)]
         hooks: TestHooks::default(),
     })
@@ -3026,6 +3051,7 @@ impl Run {
         output: PageOutput<'_>,
         types: &[FieldType],
         req: &mut Chunk,
+        boundary: &Boundary,
     ) -> Result<(), ExecError> {
         check(statement)?;
         let taken = self
@@ -3051,7 +3077,15 @@ impl Run {
             };
             for (page, rows) in taken {
                 let Some(passthrough) = &self.passthrough else {
-                    write_page(&page.batch, rows, output, types, req, &self.output_check)?;
+                    write_page(
+                        &page.batch,
+                        rows,
+                        output,
+                        types,
+                        req,
+                        &self.output_check,
+                        boundary,
+                    )?;
                     continue;
                 };
                 let count = rows.len();
@@ -3063,6 +3097,7 @@ impl Run {
                     req,
                     &self.output_check,
                     &passthrough.page_slots,
+                    boundary,
                 )?;
                 passthrough.write(count, req)?;
             }
@@ -3907,7 +3942,12 @@ impl Executor for SqlPush {
             .as_mut()
             .ok_or_else(|| ExecError::internal("TiForth push is not open"))
             .and_then(|runner| {
-                runner.write_next(self.binding.page_output(), self.meta.ret_field_types(), req)
+                runner.write_next(
+                    self.binding.page_output(),
+                    self.meta.ret_field_types(),
+                    req,
+                    &self.boundary,
+                )
             });
         if let Err(error) = &result {
             // The client may delay Close after seeing an error. Free capacity
