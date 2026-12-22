@@ -29,6 +29,8 @@ pub(super) struct TypedAggregate {
     pub(super) native: Arc<[FieldType]>,
     /// The Arrow carrier for NULLs in evaluated aggregate inputs. The
     /// execution keeps the result declaration separately for host receipt.
+    /// Without it a page binds under `schema`. Either way a page converts as
+    /// every input page does (`tiforth_sql_projection::input_page_under`).
     pub(super) carrier: Option<SchemaRef>,
     /// The result schema the host receives, with the declared nullability
     /// of each output (docs/requirements.md#declared-not-null-at-host-receipt).

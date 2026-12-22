@@ -1976,27 +1976,64 @@ fn vector_column(
     .map(|array| Arc::new(array) as ArrayRef)
 }
 
-/// A native page converted for a bound input `carrier`
-/// ([`input_page_under`]).
-pub(super) enum CarriedPage {
-    /// The page under the carrier itself.
-    Fits(Arc<RecordBatch>),
-    /// A NULL in a field the carrier keeps NOT NULL; the page was not
-    /// converted.
-    Widened,
+/// The input nullability of a page TiForth reads inside the fragment:
+/// `base` with each NOT NULL field `i` for which `stores_null(i)` holds
+/// made nullable, or `base` itself when there is none.
+///
+/// Inside the fragment an operator binds each page's physical validity, so
+/// a NULL stored under a NOT NULL declaration is SQL NULL there. Only the
+/// host applies the declaration, to the rows it receives (`write_page`;
+/// docs/requirements.md#declared-not-null-at-host-receipt). Every input
+/// conversion takes its page's nullability from here: native Chunks
+/// ([`stamped_input_page`]) and the window RANGE comparator's operands
+/// (`tiforth_sql_window::json_frame`). With every field asked, it is also
+/// the window's bound input (`WindowBinding::carrier`).
+///
+/// `stores_null` is asked only for NOT NULL fields. Callers decide it from
+/// the column's null count first, so a page whose physical data matches its
+/// declaration does no per-row work and keeps `base`'s `Arc`.
+pub(super) fn physical_validity_schema(
+    base: &SchemaRef,
+    stores_null: impl Fn(usize) -> bool,
+) -> SchemaRef {
+    let relaxes = |index: usize, field: &Arc<Field>| !field.is_nullable() && stores_null(index);
+    if !base
+        .fields()
+        .iter()
+        .enumerate()
+        .any(|(index, field)| relaxes(index, field))
+    {
+        return base.clone();
+    }
+    Arc::new(ArrowSchema::new_with_metadata(
+        base.fields()
+            .iter()
+            .enumerate()
+            .map(|(index, field)| {
+                if relaxes(index, field) {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>(),
+        base.metadata().clone(),
+    ))
 }
 
 /// [`input_page`] under the bound `carrier`, a schema built once at bind
 /// time that differs from `schema` only by nullable fields. A page whose
 /// NULLs the carrier admits takes `carrier` itself, so the per-page cost
-/// is one reference count and no `Schema` or `Field` is built.
+/// is one reference count and no `Schema` or `Field` is built. A page that
+/// stores a NULL in a field the carrier keeps NOT NULL relaxes that field,
+/// as every input page does ([`physical_validity_schema`]).
 pub(super) fn input_page_under(
     chunk: &Chunk,
     schema: &SchemaRef,
     native: &[FieldType],
     memory: &HostMemory,
     carrier: &SchemaRef,
-) -> Result<CarriedPage, ArrowError> {
+) -> Result<Arc<RecordBatch>, ArrowError> {
     stamped_input_page(chunk, schema, native, memory, Some(carrier), None)
 }
 
@@ -2010,12 +2047,7 @@ pub(super) fn input_page_of(
     slots: &[usize],
     memory: &HostMemory,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    match stamped_input_page(chunk, schema, native, memory, None, Some(slots))? {
-        CarriedPage::Fits(page) => Ok(page),
-        CarriedPage::Widened => Err(ArrowError::SchemaError(
-            "native input page widened without a carrier".into(),
-        )),
-    }
+    stamped_input_page(chunk, schema, native, memory, None, Some(slots))
 }
 
 fn input_selection_page(
@@ -2024,13 +2056,7 @@ fn input_selection_page(
     native: &[FieldType],
     memory: &HostMemory,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    match stamped_input_page(chunk, schema, native, memory, None, None)? {
-        CarriedPage::Fits(page) => Ok(page),
-        // Without a carrier every NULL relaxes its field.
-        CarriedPage::Widened => Err(ArrowError::SchemaError(
-            "native input page widened without a carrier".into(),
-        )),
-    }
+    stamped_input_page(chunk, schema, native, memory, None, None)
 }
 
 fn stamped_input_page(
@@ -2042,18 +2068,24 @@ fn stamped_input_page(
     // The Chunk column of each field (`input_page_of`); None: field `i`
     // is column `i`.
     slots: Option<&[usize]>,
-) -> Result<CarriedPage, ArrowError> {
+) -> Result<Arc<RecordBatch>, ArrowError> {
     let rows = chunk.num_rows();
     let at = |index: usize| slots.map_or(index, |slots| slots[index]);
     let columns = slots.map_or(chunk.num_cols(), <[usize]>::len);
+    // The page's nullability starts from the bound carrier, else the
+    // declaration.
+    let base = carrier.unwrap_or(schema);
     if columns != schema.fields().len()
         || native.len() != columns
+        || base.fields().len() != columns
         || slots.is_some_and(|slots| slots.iter().any(|&slot| slot >= chunk.num_cols()))
     {
         return Err(ArrowError::SchemaError(
             "native input schema mismatch".into(),
         ));
     }
+    // Whether a selected row stores a NULL. The null count decides first, so
+    // a column without a NULL costs no row loop.
     let source_has_null = |slot| {
         let column = chunk.column(slot);
         column.null_count() != 0
@@ -2061,27 +2093,17 @@ fn stamped_input_page(
                 .sel()
                 .is_none_or(|sel| sel.iter().any(|&i| column.is_null(i)))
     };
-    // Storage can hold a NULL under a NOT NULL declaration. Relax only those
-    // fields of this page instead of failing the conversion. TiForth binds
-    // the page's physical validity, and the host applies the declaration to
-    // the rows it receives (docs/requirements.md#declared-not-null-at-host-receipt).
-    // With a bound carrier the page is refused before conversion when a
-    // field the carrier keeps NOT NULL stores a NULL; otherwise it takes the
-    // carrier and no relaxed `Schema` is built.
-    if let Some(carrier) = carrier {
-        if (0..schema.fields().len())
-            .any(|index| !carrier.field(index).is_nullable() && source_has_null(at(index)))
-        {
-            return Ok(CarriedPage::Widened);
-        }
-    }
+    // Storage can hold a NULL under a NOT NULL declaration. Such a column
+    // keeps its validity bitmap, and the page relaxes the field when its
+    // base keeps it NOT NULL (`physical_validity_schema`). A page whose NULLs
+    // the base admits takes the base itself, so no `Schema` is built.
     let mut relaxed = false;
     let mut columns = Vec::with_capacity(native.len());
     for (index, (field, ty)) in schema.fields().iter().zip(native).enumerate() {
         let slot = at(index);
-        let relax = !field.is_nullable() && source_has_null(slot);
-        relaxed |= relax;
-        let valid = validity(chunk, slot, field.is_nullable() || relax, memory)?;
+        let stores_null = !field.is_nullable() && source_has_null(slot);
+        relaxed |= stores_null && !base.field(index).is_nullable();
+        let valid = validity(chunk, slot, field.is_nullable() || stores_null, memory)?;
         macro_rules! primitive {
             ($t:ty,$array:ty) => {{
                 let mut values = admitted::<$t>(rows, memory, 0x4904)?;
@@ -2240,30 +2262,17 @@ fn stamped_input_page(
         }
         columns.push(column);
     }
-    let stamp = match carrier {
-        Some(carrier) => carrier.clone(),
-        None if relaxed => Arc::new(ArrowSchema::new(
-            schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(i, field)| {
-                    if !field.is_nullable() && source_has_null(at(i)) {
-                        Arc::new(field.as_ref().clone().with_nullable(true))
-                    } else {
-                        field.clone()
-                    }
-                })
-                .collect::<Vec<_>>(),
-        )),
-        _ => schema.clone(),
+    let stamp = if relaxed {
+        physical_validity_schema(base, |index| source_has_null(at(index)))
+    } else {
+        base.clone()
     };
     RecordBatch::try_new_with_options(
         stamp,
         columns,
         &RecordBatchOptions::new().with_row_count(Some(rows)),
     )
-    .map(|page| CarriedPage::Fits(Arc::new(page)))
+    .map(Arc::new)
 }
 
 fn append_ints(req: &mut Chunk, slot: usize, values: impl IntoIterator<Item = Option<i64>>) {
@@ -4854,56 +4863,116 @@ mod carried_page_tests {
         ]))
     }
 
-    #[test]
-    fn grouping_key_carrier_keeps_only_the_page_validity() {
-        let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
-        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+    /// `k, v` BIGINT NOT NULL chunk rows; a None `k` is a stored NULL.
+    fn bigint_chunk(rows: &[(Option<i64>, i64)]) -> (Chunk, Vec<FieldType>) {
         let mut bigint = FieldType::new(FieldTypeCode::LongLong);
         bigint.add_flags(FieldTypeFlags::NOT_NULL);
-        let native = [bigint.clone(), bigint];
+        let native = vec![bigint.clone(), bigint];
         let mut chunk = Chunk::new(&native, 4, 4);
-        for (k, v) in [(Some(1), 10), (None, 20), (Some(3), 30)] {
+        for &(k, v) in rows {
             match k {
                 Some(k) => chunk.append_int64(0, k),
                 None => chunk.append_null(0),
             }
             chunk.append_int64(1, v);
         }
+        (chunk, native)
+    }
+
+    /// Declared `k, v` BIGINT NOT NULL; storage holds a NULL `k` in row 1.
+    /// Every input conversion, with or without a bound carrier, accepts the
+    /// page and relaxes `k` unless its base already admits the NULL
+    /// (docs/requirements.md#declared-not-null-at-host-receipt).
+    ///
+    /// Before the shared conversion a carrier that kept `k` NOT NULL (the
+    /// declaration itself: an ordered GROUP_CONCAT, or a HashAgg that outputs
+    /// `k`) refused the page (`CarriedPage::Widened`), which `Input::page`
+    /// reported as an input `NullabilityViolation`.
+    #[test]
+    fn every_input_page_relaxes_a_stored_null_under_its_base() {
+        let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let (chunk, native) = bigint_chunk(&[(Some(1), 10), (None, 20), (Some(3), 30)]);
         let declared = bigints([false, false]);
 
-        // A carrier that cannot hold the page's validity requests widening.
-        let output = input_page_under(&chunk, &declared, &native, &memory, &declared).unwrap();
-        assert!(matches!(output, CarriedPage::Widened));
+        // A carrier that keeps `k` NOT NULL: the page relaxes `k` only.
+        let page = input_page_under(&chunk, &declared, &native, &memory, &declared).unwrap();
+        assert!(page.schema().field(0).is_nullable());
+        assert!(!page.schema().field(1).is_nullable());
+        assert!(page.column(0).is_null(1));
 
+        // A carrier that admits the NULL: a clean page takes the carrier
+        // itself without a validity bitmap.
         let carrier = bigints([true, false]);
-        let mut clean = Chunk::new(&native, 2, 2);
-        clean.append_int64(0, 7);
-        clean.append_int64(1, 70);
-        let CarriedPage::Fits(clean) =
-            input_page_under(&clean, &declared, &native, &memory, &carrier).unwrap()
-        else {
-            panic!("the grouping carrier refused a clean page");
-        };
+        let (clean, _) = bigint_chunk(&[(Some(7), 70)]);
+        let clean = input_page_under(&clean, &declared, &native, &memory, &carrier).unwrap();
         assert!(Arc::ptr_eq(clean.schema_ref(), &carrier));
         assert!(clean.column(0).nulls().is_none());
 
-        let CarriedPage::Fits(page) =
-            input_page_under(&chunk, &declared, &native, &memory, &carrier).unwrap()
-        else {
-            panic!("a carrier that admits the NULL key refused the page");
-        };
+        // So does the page that stores the NULL.
+        let page = input_page_under(&chunk, &declared, &native, &memory, &carrier).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
         assert_eq!(page.num_rows(), 3);
         assert_eq!(page.column(0).null_count(), 1);
         assert!(page.column(0).is_null(1));
         assert_eq!(page.column(1).null_count(), 0);
 
-        // Without a carrier (Projection and Selection input) the page
-        // relaxes only `k`.
+        // Without a carrier (Projection and Selection input) the same.
         let relaxed = input_selection_page(&chunk, &declared, &native, &memory).unwrap();
         assert!(relaxed.schema().field(0).is_nullable());
         assert!(!relaxed.schema().field(1).is_nullable());
         assert!(relaxed.column(0).is_null(1));
+    }
+
+    /// A page whose physical data matches its declaration keeps its base's
+    /// `Arc` and gets no validity bitmap: the decision reads only each
+    /// column's null count, and a stored NULL outside the selection does
+    /// not relax the field.
+    #[test]
+    fn a_page_without_a_selected_null_keeps_its_base() {
+        let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let declared = bigints([false, false]);
+        let carrier = bigints([true, false]);
+        let (clean, native) = bigint_chunk(&[(Some(1), 10), (Some(2), 20)]);
+        let page = input_selection_page(&clean, &declared, &native, &memory).unwrap();
+        assert!(Arc::ptr_eq(page.schema_ref(), &declared));
+        assert!(page.column(0).nulls().is_none());
+        let page = input_page_under(&clean, &declared, &native, &memory, &declared).unwrap();
+        assert!(Arc::ptr_eq(page.schema_ref(), &declared));
+        let page = input_page_under(&clean, &declared, &native, &memory, &carrier).unwrap();
+        assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
+        assert!(page.column(0).nulls().is_none());
+
+        // Row 1's NULL is not selected: the page is rows 0 and 2.
+        let (mut filtered, _) = bigint_chunk(&[(Some(1), 10), (None, 20), (Some(3), 30)]);
+        filtered.set_sel(Some(vec![0, 2]));
+        let page = input_selection_page(&filtered, &declared, &native, &memory).unwrap();
+        assert!(Arc::ptr_eq(page.schema_ref(), &declared));
+        assert_eq!(page.num_rows(), 2);
+        assert_eq!(page.column(0).null_count(), 0);
+        let page = input_page_under(&filtered, &declared, &native, &memory, &declared).unwrap();
+        assert!(Arc::ptr_eq(page.schema_ref(), &declared));
+    }
+
+    #[test]
+    fn physical_validity_schema_relaxes_only_not_null_fields_that_store_a_null() {
+        let declared = Arc::new(ArrowSchema::new_with_metadata(
+            bigints([false, true]).fields().clone(),
+            HashMap::from([("schema".to_owned(), "declared".to_owned())]),
+        ));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let kept = physical_validity_schema(&declared, |index| {
+            asked.borrow_mut().push(index);
+            false
+        });
+        assert!(Arc::ptr_eq(&kept, &declared));
+        // A nullable field is never asked.
+        assert_eq!(asked.take(), [0]);
+        let relaxed = physical_validity_schema(&declared, |_| true);
+        assert!(relaxed.field(0).is_nullable());
+        assert!(relaxed.field(1).is_nullable());
+        assert_eq!(relaxed.metadata(), declared.metadata());
     }
 }
 
