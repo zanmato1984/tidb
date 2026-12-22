@@ -8,6 +8,7 @@ use arrow_buffer::{i256, NullBuffer};
 use arrow_schema::{DataType, Field};
 use std::{ops::Range, sync::Arc};
 use tidb_datatype::{Decimal, MyDecimal, TimeType, MYDECIMAL_STRUCT_SIZE};
+use tidb_tiforth_statement::input_sites;
 use tiforth_memory::HostMemory;
 use tiforth_types::{
     DecimalIntermediate, DecimalIntermediateLayout, SqlKind, SqlType, TiDbEnumSet,
@@ -134,8 +135,8 @@ pub(super) fn read_civil(
     let rows = chunk.num_rows();
     let fsp = u8::try_from(ty.decimal().max(0))
         .map_err(|_| ArrowError::ArithmeticOverflow("native Arrow input exceeds layout".into()))?;
-    let mut packed = admitted::<u64>(rows, memory, 0x4908)?;
-    let mut status = admitted::<u8>(rows, memory, 0x4909)?;
+    let mut packed = admitted::<u64>(rows, memory, input_sites::PACKED_CIVIL)?;
+    let mut status = admitted::<u8>(rows, memory, input_sites::CIVIL_STATUS)?;
     column.with_buffers(|data, nulls, _| {
         let cells = data
             .get(..rows * 8)
@@ -194,8 +195,8 @@ pub(super) fn read_civil_rows(
     let rows = chunk.num_rows();
     let fsp = u8::try_from(ty.decimal().max(0))
         .map_err(|_| ArrowError::ArithmeticOverflow("native Arrow input exceeds layout".into()))?;
-    let mut packed = admitted::<u64>(rows, memory, 0x4908)?;
-    let mut status = admitted::<u8>(rows, memory, 0x4909)?;
+    let mut packed = admitted::<u64>(rows, memory, input_sites::PACKED_CIVIL)?;
+    let mut status = admitted::<u8>(rows, memory, input_sites::CIVIL_STATUS)?;
     for (i, dst) in packed.as_mut_bytes().chunks_exact_mut(8).enumerate() {
         let row = chunk.get_row(i);
         if !row.is_null(slot) {
@@ -530,7 +531,7 @@ pub(super) fn read_decimal(
         let at_scale = |scale: i8| usize::try_from(scale).map_err(|_| invalid_decimal());
         match *data_type {
             DataType::Decimal128(precision, scale) => {
-                let mut values = admitted::<i128>(rows, memory, 0x4904)?;
+                let mut values = admitted::<i128>(rows, memory, input_sites::VALUES)?;
                 for (index, dest) in values.as_mut_bytes().chunks_exact_mut(16).enumerate() {
                     cells(index, &mut |cell| {
                         let (negative, magnitude) = cell_magnitude::<u128>(cell, at_scale(scale)?)?;
@@ -544,7 +545,7 @@ pub(super) fn read_decimal(
                 ) as ArrayRef)
             }
             DataType::Decimal256(precision, scale) => {
-                let mut values = admitted::<i256>(rows, memory, 0x4904)?;
+                let mut values = admitted::<i256>(rows, memory, input_sites::VALUES)?;
                 for (index, dest) in values.as_mut_bytes().chunks_exact_mut(32).enumerate() {
                     cells(index, &mut |cell| {
                         let (negative, magnitude) = cell_magnitude::<i256>(cell, at_scale(scale)?)?;
@@ -581,7 +582,7 @@ pub(super) fn read_words(
         .num_rows()
         .checked_mul(DecimalIntermediate::WIDTH)
         .ok_or_else(invalid_decimal)?;
-    let mut data = admitted::<u8>(size, memory, 0x4904)?;
+    let mut data = admitted::<u8>(size, memory, input_sites::VALUES)?;
     for (index, cell) in data
         .as_mut_bytes()
         .as_chunks_mut::<{ DecimalIntermediate::WIDTH }>()

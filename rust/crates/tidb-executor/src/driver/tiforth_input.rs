@@ -15,6 +15,7 @@ use grouped_count_probe::hashagg::HashAggError;
 use tidb_chunk::chunk::Chunk;
 #[cfg(feature = "tiforth-product-hash-agg")]
 use tidb_datatype::FieldType;
+use tidb_tiforth_statement::input_sites;
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
 
 enum Layout {
@@ -140,7 +141,7 @@ impl Input {
     ) -> Result<Arc<RecordBatch>, HashAggError> {
         let rows = chunk.num_rows();
         let mut keys = ScalarLayout::<i64>::try_new(rows, 0)?
-            .try_allocate(&self.memory, SiteId::host(0x4903))?;
+            .try_allocate(&self.memory, SiteId::host(input_sites::COUNT_KEYS))?;
         // A NOT NULL key allocates no bitmap unless this chunk stores a NULL,
         // so a NULL-free page is charged exactly as before.
         let mut validity =
@@ -196,7 +197,8 @@ impl Input {
     }
 
     fn bitmap(&self, rows: usize) -> Result<tiforth_memory::AdmittedBitmap, HashAggError> {
-        Ok(BitmapLayout::try_new(rows, 0)?.try_allocate(&self.memory, SiteId::host(0x4905))?)
+        Ok(BitmapLayout::try_new(rows, 0)?
+            .try_allocate(&self.memory, SiteId::host(input_sites::VALIDITY))?)
     }
 }
 
