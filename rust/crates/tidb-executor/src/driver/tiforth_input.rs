@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::super::tiforth_sql_projection;
 #[cfg(feature = "tiforth-product-hash-agg")]
 use super::product::Error as HashAggError;
+use super::super::tiforth_route_stats::Boundary;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
@@ -98,14 +99,19 @@ impl Input {
         self.schema.clone()
     }
 
-    /// One nonempty native chunk as an input page.
-    pub(super) fn page(&self, chunk: &Chunk) -> Result<Arc<RecordBatch>, HashAggError> {
+    /// One nonempty native chunk as an input page, counted in the route's
+    /// `boundary`.
+    pub(super) fn page(
+        &self,
+        chunk: &Chunk,
+        boundary: &Boundary,
+    ) -> Result<Arc<RecordBatch>, HashAggError> {
         match &self.layout {
             Layout::Key {
                 slot,
                 bitmap,
                 argument,
-            } => self.key_page(chunk, *slot, *bitmap, *argument),
+            } => boundary.convert_in(|| self.key_page(chunk, *slot, *bitmap, *argument)),
             #[cfg(feature = "tiforth-product-hash-agg")]
             Layout::Native(native, carrier) => {
                 // The carrier is built once at bind time; each page is
@@ -118,6 +124,7 @@ impl Input {
                     native,
                     &self.memory,
                     carrier,
+                    boundary,
                 )
                 .map_err(HashAggError::Arrow)
             }

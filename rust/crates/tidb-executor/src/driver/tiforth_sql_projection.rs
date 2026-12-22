@@ -17,6 +17,7 @@ use std::sync::{Mutex, Weak};
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
 use tidb_proto::tipb::ScalarFuncSig;
+use super::tiforth_route_stats::Boundary;
 use super::tiforth_routes::{self, OrDecline};
 #[path = "tiforth_sql_inner.rs"]
 pub(super) mod inner;
@@ -970,6 +971,7 @@ impl ComposedRoot<'_> {
             } else {
                 None
             };
+            let boundary = Arc::<Boundary>::default();
             let mut executor = tiforth_sql_push::executor(
                 binding,
                 reader,
@@ -982,6 +984,7 @@ impl ComposedRoot<'_> {
                 reader_id,
                 projection_id,
                 self.limit.map(|(plan, rows)| (plan.id(), rows)),
+                &boundary,
             );
             // The Selection's and the LIMIT's basic stats: the pages each
             // stage hands up, counted with its RU (#17).
@@ -994,6 +997,7 @@ impl ComposedRoot<'_> {
                 .segment(selection_stats)
                 .segment(limit_stats)
                 .projection_concurrency(state, projection_id, native_workers)
+                .boundary(state, projection_id, &boundary)
                 .wrap(executor);
             // The producer records stage RU during execution. Preserve the
             // host's panic/killer boundary around the result handoff, with
@@ -1040,15 +1044,18 @@ impl ComposedRoot<'_> {
                     return Ok(BuiltSelection::Child(reader));
                 }
                 binding.cover_selection(state.segment_stats(selection.id()));
+                let boundary = Arc::<Boundary>::default();
                 let stats = super::tiforth_route_stats::RouteStats::default()
                     .segment(binding.selection_stats())
-                    .projection_concurrency(state, projection_id, native_workers);
+                    .projection_concurrency(state, projection_id, native_workers)
+                    .boundary(state, projection_id, &boundary);
                 let executor = binding.retained_executor(
                     reader,
                     output,
                     ctx.statement_memory(),
                     reader_id,
                     projection_id,
+                    &boundary,
                 );
                 state.decisions.delegated(self.projection, &[selection]);
                 return Ok(BuiltSelection::Projected(state.meter(
@@ -1063,6 +1070,7 @@ impl ComposedRoot<'_> {
                 if let Some(boundary) = binding.take_selection_boundary(reader.as_ref()) {
                     // The native Selection is serial: one task.
                     let link = Arc::new(SelectionCharge::default());
+                    let conversions = Arc::<Boundary>::default();
                     let selected = boundary.executor_at(
                         reader,
                         meta(ctx, selection, selected_schema.clone()),
@@ -1072,7 +1080,11 @@ impl ComposedRoot<'_> {
                         1,
                         0,
                         Some(link.clone()),
+                        &conversions,
                     );
+                    let selected = super::tiforth_route_stats::RouteStats::default()
+                        .boundary(state, selection.id(), &conversions)
+                        .wrap(selected);
                     state.decisions.delegated(selection, &[]);
                     state.decisions.delegated(self.projection, &[]);
                     (
@@ -1088,6 +1100,7 @@ impl ComposedRoot<'_> {
                     (reader, reader_id, None)
                 };
             let covered = binding.selection_stats();
+            let boundary = Arc::<Boundary>::default();
             let executor = binding.executor_at(
                 reader,
                 output,
@@ -1097,10 +1110,12 @@ impl ComposedRoot<'_> {
                 tasks,
                 native_workers,
                 link,
+                &boundary,
             );
             let executor = super::tiforth_route_stats::RouteStats::default()
                 .segment(covered)
                 .projection_concurrency(state, projection_id, native_workers)
+                .boundary(state, projection_id, &boundary)
                 .wrap(executor);
             return Ok(BuiltSelection::Projected(state.meter(
                 self.projection,
@@ -1328,7 +1343,7 @@ impl Binding {
     /// As [`Self::executor`], a Projection standing for a native
     /// ProjectionExec of `native_workers` workers (`NativeCharge`); `link`:
     /// between a TiForth Selection and the TiForth Projection directly
-    /// above it (`SelectionCharge`).
+    /// above it (`SelectionCharge`). Its conversions count in `boundary`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn executor_at(
         mut self,
@@ -1340,6 +1355,7 @@ impl Binding {
         tasks: usize,
         native_workers: usize,
         link: Option<Arc<SelectionCharge>>,
+        boundary: &Arc<Boundary>,
     ) -> Box<dyn Executor> {
         let correlated = self.correlated.take();
         let mut fragment = self.fragment(reader, meta, statement, reader_id, operator_id, tasks);
@@ -1361,6 +1377,7 @@ impl Binding {
         }
         fragment.native_workers = native_workers;
         fragment.link = link;
+        fragment.boundary = boundary.clone();
         Box::new(fragment)
     }
 
@@ -1428,6 +1445,7 @@ impl Binding {
             sql_error: Default::default(),
             run: None,
             output_check: OutputCheck::default(),
+            boundary: Arc::default(),
             tasks: tasks.max(1),
             native_workers: NativeCharge::workers_of(tasks),
             link: None,
@@ -1893,8 +1911,9 @@ pub(super) fn input_page(
     schema: &SchemaRef,
     native: &[FieldType],
     memory: &HostMemory,
+    boundary: &Boundary,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    input_selection_page(chunk, schema, native, memory)
+    input_selection_page(chunk, schema, native, memory, boundary)
 }
 
 fn checked_average_subtotal_count(count: u64) -> Result<i64, ArrowError> {
@@ -2033,8 +2052,9 @@ pub(super) fn input_page_under(
     native: &[FieldType],
     memory: &HostMemory,
     carrier: &SchemaRef,
+    boundary: &Boundary,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, Some(carrier), None)
+    stamped_input_page(chunk, schema, native, memory, Some(carrier), None, boundary)
 }
 
 /// [`input_page_under`] of the Chunk columns `slots` only: field `i` of
@@ -2047,8 +2067,9 @@ pub(super) fn input_page_of(
     slots: &[usize],
     memory: &HostMemory,
     carrier: &SchemaRef,
+    boundary: &Boundary,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, Some(carrier), Some(slots))
+    stamped_input_page(chunk, schema, native, memory, Some(carrier), Some(slots), boundary)
 }
 
 fn input_selection_page(
@@ -2056,11 +2077,27 @@ fn input_selection_page(
     schema: &SchemaRef,
     native: &[FieldType],
     memory: &HostMemory,
+    boundary: &Boundary,
 ) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, None, None)
+    stamped_input_page(chunk, schema, native, memory, None, None, boundary)
 }
 
+/// Every native page's conversion into an input page, its date and
+/// DECIMAL columns' (`read_*`) included, counted in the route's
+/// `boundary`.
 fn stamped_input_page(
+    chunk: &Chunk,
+    schema: &SchemaRef,
+    native: &[FieldType],
+    memory: &HostMemory,
+    carrier: Option<&SchemaRef>,
+    slots: Option<&[usize]>,
+    boundary: &Boundary,
+) -> Result<Arc<RecordBatch>, ArrowError> {
+    boundary.convert_in(|| convert_input_page(chunk, schema, native, memory, carrier, slots))
+}
+
+fn convert_input_page(
     chunk: &Chunk,
     schema: &SchemaRef,
     native: &[FieldType],
@@ -2291,6 +2328,9 @@ fn append_ints(req: &mut Chunk, slot: usize, values: impl IntoIterator<Item = Op
 #[derive(Default)]
 pub(super) struct OutputCheck(std::sync::atomic::AtomicBool);
 
+/// The rows `rows` of `page` received into `req`, the date and DECIMAL
+/// columns' writes (`write_civil*`, `write_decimal`) included, counted in
+/// the route's `boundary`.
 pub(super) fn write_page(
     page: &RecordBatch,
     rows: std::ops::Range<usize>,
@@ -2298,14 +2338,18 @@ pub(super) fn write_page(
     native: &[FieldType],
     req: &mut Chunk,
     checked: &OutputCheck,
+    boundary: &Boundary,
 ) -> Result<(), ExecError> {
-    write_selection_page(page, rows, output, native, req, checked, None, Receipt::Host)
+    boundary.convert_out(req, |req| {
+        write_selection_page(page, rows, output, native, req, checked, None, Receipt::Host)
+    })
 }
 
 /// [`write_page`] into the Chunk columns `slots`: page column `i` (field `i`
 /// of `schema`) is `req` column `slots[i]`, of native type
 /// `native[slots[i]]`; the other columns of `req` are not written (the
 /// window route's passthrough columns, `tiforth_sql_push::Passthrough`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_page_into(
     page: &RecordBatch,
     rows: std::ops::Range<usize>,
@@ -2314,17 +2358,20 @@ pub(super) fn write_page_into(
     req: &mut Chunk,
     checked: &OutputCheck,
     slots: &[usize],
+    boundary: &Boundary,
 ) -> Result<(), ExecError> {
-    write_selection_page(
-        page,
-        rows,
-        output,
-        native,
-        req,
-        checked,
-        Some(slots),
-        Receipt::Host,
-    )
+    boundary.convert_out(req, |req| {
+        write_selection_page(
+            page,
+            rows,
+            output,
+            native,
+            req,
+            checked,
+            Some(slots),
+            Receipt::Host,
+        )
+    })
 }
 
 /// [`write_page`] of rows a host callback reads inside the fragment, such as
@@ -2936,6 +2983,7 @@ pub(crate) fn check_first_row_product(raw: [u8; 40]) -> [u8; 40] {
         &types,
         &mut result,
         &OutputCheck::default(),
+        &Boundary::default(),
     )
     .unwrap();
     assert_eq!(result.num_rows(), 1);
@@ -3371,6 +3419,8 @@ struct FragmentInput {
     cte_projection_floor: Option<Arc<ChargeFloor>>,
     schema: SchemaRef,
     memory: HostMemory,
+    // The fragment's conversions (`SqlFragment::boundary`).
+    boundary: Arc<Boundary>,
     selection: Option<Arc<SelectionMeter>>,
     standalone_selection: bool,
     max_chunk_size: usize,
@@ -3485,6 +3535,7 @@ impl NativeRead for FragmentRead {
                     .expect("an open child")
                     .ret_field_types(),
                 &input.memory,
+                &input.boundary,
             )
             .map(Some)
             .map_err(|e| diagnostic(&self.statement, e))
@@ -3505,6 +3556,9 @@ struct SqlFragment {
     sql_error: Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
     run: Option<Run>,
     output_check: OutputCheck,
+    // The fragment's conversions in and out, which its root reports
+    // (`RouteStats::boundary`).
+    boundary: Arc<Boundary>,
     // BP tasks (`Binding::pull_tasks`).
     tasks: usize,
     // The native ProjectionExec's workers, whose charge a Projection takes
@@ -4242,6 +4296,7 @@ impl SqlFragment {
             cte_projection_floor,
             schema: schema.clone(),
             memory: memory.clone(),
+            boundary: self.boundary.clone(),
             selection: selection_meter.clone(),
             standalone_selection: matches!(&self.binding.operator, BoundOperator::Selection { .. }),
             max_chunk_size: self.meta.max_chunk_size(),
@@ -4489,6 +4544,7 @@ impl SqlFragment {
                 self.meta.ret_field_types(),
                 req,
                 &self.output_check,
+                &self.boundary,
             )?;
             // The rows are in the parent's chunk: release the page before
             // reading on, as native holds no other copy of them.
@@ -4775,7 +4831,14 @@ mod carried_page_tests {
         let mut input = Chunk::new(&input_types, 2, 2);
         input.append_int64(0, 7);
         input.append_null(0);
-        let input = input_selection_page(&input, &page_schema(logical), &input_types, &memory).unwrap();
+        let input = input_selection_page(
+            &input,
+            &page_schema(logical),
+            &input_types,
+            &memory,
+            &Boundary::default(),
+        )
+        .unwrap();
 
         for is_nullable in [true, false] {
             let mut column = Column::new(1, bigint.clone());
@@ -4823,8 +4886,16 @@ mod carried_page_tests {
                 let page = projected.unwrap();
                 let native = [result_type];
                 let mut chunk = Chunk::new(&native, 2, 2);
-                write_page(&page, 0..2, binding.page_output(), &native, &mut chunk, &OutputCheck::default())
-                    .unwrap();
+                write_page(
+                    &page,
+                    0..2,
+                    binding.page_output(),
+                    &native,
+                    &mut chunk,
+                    &OutputCheck::default(),
+                    &Boundary::default(),
+                )
+                .unwrap();
                 // Go 455ad14a: SELECT c + 1 with stored [7, NULL] and NOT NULL c.
                 assert_eq!(chunk.get_row(0).get_datum_row(&native), vec![Datum::Int(8)]);
                 assert_eq!(chunk.get_row(1).get_datum_row(&native), vec![Datum::Null]);
@@ -4953,7 +5024,7 @@ mod carried_page_tests {
         let declared = bigints([false, false]);
 
         // A carrier that keeps `k` NOT NULL: the page relaxes `k` only.
-        let page = input_page_under(&chunk, &declared, &native, &memory, &declared).unwrap();
+        let page = input_page_under(&chunk, &declared, &native, &memory, &declared, &Boundary::default()).unwrap();
         assert!(page.schema().field(0).is_nullable());
         assert!(!page.schema().field(1).is_nullable());
         assert!(page.column(0).is_null(1));
@@ -4962,12 +5033,12 @@ mod carried_page_tests {
         // itself without a validity bitmap.
         let carrier = bigints([true, false]);
         let (clean, _) = bigint_chunk(&[(Some(7), 70)]);
-        let clean = input_page_under(&clean, &declared, &native, &memory, &carrier).unwrap();
+        let clean = input_page_under(&clean, &declared, &native, &memory, &carrier, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(clean.schema_ref(), &carrier));
         assert!(clean.column(0).nulls().is_none());
 
         // So does the page that stores the NULL.
-        let page = input_page_under(&chunk, &declared, &native, &memory, &carrier).unwrap();
+        let page = input_page_under(&chunk, &declared, &native, &memory, &carrier, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
         assert_eq!(page.num_rows(), 3);
         assert_eq!(page.column(0).null_count(), 1);
@@ -4975,7 +5046,7 @@ mod carried_page_tests {
         assert_eq!(page.column(1).null_count(), 0);
 
         // Without a carrier (Projection and Selection input) the same.
-        let relaxed = input_selection_page(&chunk, &declared, &native, &memory).unwrap();
+        let relaxed = input_selection_page(&chunk, &declared, &native, &memory, &Boundary::default()).unwrap();
         assert!(relaxed.schema().field(0).is_nullable());
         assert!(!relaxed.schema().field(1).is_nullable());
         assert!(relaxed.column(0).is_null(1));
@@ -4992,23 +5063,23 @@ mod carried_page_tests {
         let declared = bigints([false, false]);
         let carrier = bigints([true, false]);
         let (clean, native) = bigint_chunk(&[(Some(1), 10), (Some(2), 20)]);
-        let page = input_selection_page(&clean, &declared, &native, &memory).unwrap();
+        let page = input_selection_page(&clean, &declared, &native, &memory, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
         assert!(page.column(0).nulls().is_none());
-        let page = input_page_under(&clean, &declared, &native, &memory, &declared).unwrap();
+        let page = input_page_under(&clean, &declared, &native, &memory, &declared, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
-        let page = input_page_under(&clean, &declared, &native, &memory, &carrier).unwrap();
+        let page = input_page_under(&clean, &declared, &native, &memory, &carrier, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &carrier));
         assert!(page.column(0).nulls().is_none());
 
         // Row 1's NULL is not selected: the page is rows 0 and 2.
         let (mut filtered, _) = bigint_chunk(&[(Some(1), 10), (None, 20), (Some(3), 30)]);
         filtered.set_sel(Some(vec![0, 2]));
-        let page = input_selection_page(&filtered, &declared, &native, &memory).unwrap();
+        let page = input_selection_page(&filtered, &declared, &native, &memory, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
         assert_eq!(page.num_rows(), 2);
         assert_eq!(page.column(0).null_count(), 0);
-        let page = input_page_under(&filtered, &declared, &native, &memory, &declared).unwrap();
+        let page = input_page_under(&filtered, &declared, &native, &memory, &declared, &Boundary::default()).unwrap();
         assert!(Arc::ptr_eq(page.schema_ref(), &declared));
     }
 
@@ -5235,10 +5306,10 @@ mod batch_page_tests {
 
         // Into Arrow: the page without a selection (whole buffers) against
         // the same rows under an identity selection (the row loops).
-        let page = input_selection_page(&native, &schema, &types, &memory).unwrap();
+        let page = input_selection_page(&native, &schema, &types, &memory, &Boundary::default()).unwrap();
         let mut selected = native_chunk(&types, &appends);
         selected.set_sel(Some((0..ROWS).collect()));
-        let by_row = input_selection_page(&selected, &schema, &types, &memory).unwrap();
+        let by_row = input_selection_page(&selected, &schema, &types, &memory, &Boundary::default()).unwrap();
         for (slot, (name, _, _)) in kinds.iter().enumerate() {
             let (bulk, rows) = (page.column(slot).to_data(), by_row.column(slot).to_data());
             assert_eq!(bulk, rows, "{name}");
@@ -5259,6 +5330,7 @@ mod batch_page_tests {
                 &types,
                 &mut written,
                 &checked,
+                &Boundary::default(),
             )
             .unwrap();
         }
@@ -5303,6 +5375,7 @@ mod batch_page_tests {
                 &types,
                 &mut written,
                 &checked,
+                &Boundary::default(),
             )
             .unwrap();
         }

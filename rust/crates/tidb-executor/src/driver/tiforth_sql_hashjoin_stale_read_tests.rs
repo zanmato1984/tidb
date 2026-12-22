@@ -119,7 +119,7 @@ fn inner_join(ctx: &crate::StmtContext) -> Box<dyn Executor> {
         join_type: LogicalJoinType::Inner,
     };
     let BuiltJoin::Delegated(join) =
-        executor(binding, [left, right.unwrap()], meta, ctx, 3, false).unwrap()
+        executor(binding, [left, right.unwrap()], meta, ctx, 3, false, &Arc::default()).unwrap()
     else {
         panic!("expected delegated HashJoin over the native table readers")
     };

@@ -3515,7 +3515,13 @@ fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
         for column in ["id", "task", "actRows"] {
             assert_eq!(routed[column], native[column], "{at}: {column}");
         }
-        let keys = |op: &Value| execution_info_keys(op["info"].as_str().unwrap());
+        // A route root's `boundary` (its conversions) has no native counterpart.
+        let keys = |op: &Value| {
+            let mut keys = execution_info_keys(op["info"].as_str().unwrap());
+            keys.retain(|key| key != "boundary" && !key.starts_with("boundary."));
+            keys
+        };
+        assert!(!native["info"].as_str().unwrap().contains("boundary:"), "{at}: native {}", native["info"]);
         assert_eq!(keys(routed), keys(native), "{at}: execution info {} / {}", routed["info"], native["info"]);
         let concurrency = |op: &Value| {
             op["info"]
