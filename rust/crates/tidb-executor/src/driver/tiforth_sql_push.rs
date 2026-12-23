@@ -2810,16 +2810,17 @@ impl WindowResults {
 
     /// Calls `see` on each kept result chunk after the first `skip`, oldest
     /// first: the window route's reads, whose columns its result chunks
-    /// are (`WindowResult::of`).
+    /// are (`WindowResult::of`). Mutable so that `see` may alias those
+    /// columns (`NativeFetches::see`); it changes no value.
     pub(super) fn each_from(
         &self,
         skip: usize,
-        mut see: impl FnMut(&Chunk) -> Result<(), ExecError>,
+        mut see: impl FnMut(&mut Chunk) -> Result<(), ExecError>,
     ) -> Result<(), ExecError> {
         lock(&self.0)
-            .iter()
+            .iter_mut()
             .skip(skip)
-            .try_for_each(|result| see(&result.chunk))
+            .try_for_each(|result| see(&mut result.chunk))
     }
 }
 
@@ -2881,10 +2882,10 @@ pub(super) enum FetchRule {
     /// produced (`produce`'s `extend`), or its partition ends (`reset`).
     Rows { start: RowsEdge, end: RowsEdge },
     /// The PipelinedWindowExec over a RANGE frame of bounded edges, whose
-    /// edges compare ORDER BY values: not mirrored. One fetch past the
-    /// chunk, as for most frames (the read-after barrier of
-    /// `Outlet::take_rows`).
-    NextOnly,
+    /// edges compare ORDER BY values: its Nexts are replayed over the pages
+    /// seen (`RangeFetches`), each edge by native's own RANGE code
+    /// (`tidb_executor_windows::RangeFrameWindowProcessor`).
+    Range,
 }
 
 impl FetchRule {
@@ -2914,7 +2915,7 @@ impl FetchRule {
             (Some(start), Some(end)) if frame.frame_type == FrameType::Rows => {
                 Self::Rows { start, end }
             }
-            (Some(_), Some(_)) if ordered => Self::NextOnly,
+            (Some(_), Some(_)) if ordered => Self::Range,
             _ => Self::Partitions,
         }
     }
@@ -2923,39 +2924,60 @@ impl FetchRule {
 /// What a window route mirrors of its native window's fetches: the native
 /// window's PARTITION BY over its child's columns, compared by native's own
 /// group checker under the statement's context (so collation and NULL
-/// equality are native's), and its `FetchRule`.
+/// equality are native's), and its `FetchRule`; for `FetchRule::Range` its
+/// ORDER BY and frame, of which native sets up the RANGE edges
+/// (`tidb_executor_windows::range_frame_processor`).
 #[derive(Clone)]
 pub(super) struct NativeFetchPlan {
     partition_by: Vec<tidb_expr::expression::Expression>,
     rule: FetchRule,
     ctx: crate::StmtContext,
+    range: Option<(
+        Vec<(tidb_expr::column::Column, bool)>,
+        tidb_planner_core_operator_logicalop::window::WindowFrame,
+    )>,
 }
 
 impl NativeFetchPlan {
     /// The native window `plan` builds under `ctx`, its expressions over
     /// the window's child (the route's reads, or the Sort's rows).
-    pub(super) fn new(plan: &tidb_executor_windows::WindowPlan, ctx: &crate::StmtContext) -> Self {
+    pub(super) fn new(
+        plan: &tidb_executor_windows::WindowPlan,
+        ctx: &crate::StmtContext,
+    ) -> Result<Self, ExecError> {
         Self::of(
             plan.partition_by.clone(),
+            plan.order_by.clone(),
             plan.frame.as_ref(),
-            !plan.order_by.is_empty(),
             ctx.enable_pipelined_window_exec(),
             ctx,
         )
     }
 
+    /// A RANGE frame's edges are set up here once, as native's builder
+    /// sets them up (`range_frame_processor`): a frame native refuses
+    /// fails here, and the route is not bound.
     pub(super) fn of(
         partition_by: Vec<tidb_expr::expression::Expression>,
+        order_by: Vec<(tidb_expr::column::Column, bool)>,
         frame: Option<&tidb_planner_core_operator_logicalop::window::WindowFrame>,
-        ordered: bool,
         pipelined: bool,
         ctx: &crate::StmtContext,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, ExecError> {
+        let rule = FetchRule::of(frame, !order_by.is_empty(), pipelined);
+        let range = match (rule, frame) {
+            (FetchRule::Range, Some(frame)) => {
+                tidb_executor_windows::range_frame_processor(ctx, &order_by, frame.clone())?;
+                Some((order_by, frame.clone()))
+            }
+            _ => None,
+        };
+        Ok(Self {
             partition_by,
-            rule: FetchRule::of(frame, ordered, pipelined),
+            rule,
             ctx: ctx.clone(),
-        }
+            range,
+        })
     }
 }
 
@@ -2994,6 +3016,8 @@ pub(super) struct NativeFetches {
     first_row: usize,
     // The rows seen.
     rows: usize,
+    // The pages seen.
+    seen: usize,
     // The first row of each partition seen, from the one holding the last
     // row of the page last asked about on.
     starts: VecDeque<usize>,
@@ -3002,11 +3026,28 @@ pub(super) struct NativeFetches {
     // The rows of the pages after those seen, known before they are seen
     // (`NativeFetches::unseen`).
     unseen: VecDeque<usize>,
+    // `FetchRule::Range`: the native window's Nexts replayed; `pages` and
+    // `starts` stay empty.
+    range: Option<RangeFetches>,
 }
 
 impl NativeFetches {
-    pub(super) fn new(plan: &NativeFetchPlan) -> Self {
-        Self {
+    pub(super) fn new(plan: &NativeFetchPlan) -> Result<Self, ExecError> {
+        let range = match &plan.range {
+            Some((order_by, frame)) => Some(RangeFetches::new(
+                tidb_executor_windows::range_frame_processor(&plan.ctx, order_by, frame.clone())?,
+                // Native's evaluation, its warnings apart: the route's are
+                // TiForth's comparison's, as before.
+                plan.ctx.with_isolated_warnings(),
+                order_by
+                    .iter()
+                    .filter_map(|(column, _)| usize::try_from(column.index).ok())
+                    .max()
+                    .map_or(0, |last| last + 1),
+            )),
+            None => None,
+        };
+        Ok(Self {
             rule: plan.rule,
             checker: tidb_executor_internal_vecgroupchecker::VecGroupChecker::new(
                 plan.partition_by.clone(),
@@ -3016,38 +3057,51 @@ impl NativeFetches {
             first_page: 1,
             first_row: 0,
             rows: 0,
+            seen: 0,
             starts: VecDeque::new(),
             total: None,
             unseen: VecDeque::new(),
-        }
+            range,
+        })
     }
 
     /// The pages seen.
     pub(super) fn seen(&self) -> usize {
-        self.first_page - 1 + self.pages.len()
+        self.seen
     }
 
     /// The next page, `chunk`: where its partitions start, by the native
     /// window's group checker (Go `splitIntoGroups`: its first group
     /// continues the page before's when their boundary keys are equal).
-    pub(super) fn see(&mut self, chunk: &Chunk) -> Result<(), ExecError> {
+    /// `FetchRule::Range` keeps the split for its replay, and the page's
+    /// input columns, aliased (`RangeFetches::see`).
+    pub(super) fn see(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
         let rows = chunk.num_rows();
         if rows == 0 {
             return Ok(());
         }
         let first = self.rows;
         let same = self.checker.split_into_groups(&self.ctx, chunk)?;
-        if first == 0 || !same {
-            self.starts.push_back(first);
-        }
-        while !self.checker.is_exhausted() {
-            let (begin, _) = self.checker.get_next_group();
-            if begin > 0 {
-                self.starts.push_back(first + begin);
+        if let Some(range) = &mut self.range {
+            let mut groups = VecDeque::new();
+            while !self.checker.is_exhausted() {
+                groups.push_back(self.checker.get_next_group());
             }
+            range.see(chunk, same, groups);
+        } else {
+            if first == 0 || !same {
+                self.starts.push_back(first);
+            }
+            while !self.checker.is_exhausted() {
+                let (begin, _) = self.checker.get_next_group();
+                if begin > 0 {
+                    self.starts.push_back(first + begin);
+                }
+            }
+            self.pages.push_back(rows);
         }
-        self.pages.push_back(rows);
         self.rows += rows;
+        self.seen += 1;
         self.unseen.pop_front();
         Ok(())
     }
@@ -3069,13 +3123,29 @@ impl NativeFetches {
     /// included), what the Next that returns page `page`'s result chunk
     /// does next: the native window's Next fetches through `target`'s
     /// fetch before it returns; it looks at one more page while the target
-    /// is not known.
-    pub(super) fn step(&mut self, page: usize, fetched: usize) -> FetchStep {
-        match self.target(page) {
+    /// is not known. `FetchRule::Range` replays native's Nexts instead
+    /// (`RangeFetches::target`), whose RANGE edges may fail (an overflow in
+    /// an edge's `plus` or `minus`): that fails this Next, as native's Next
+    /// fails at that edge.
+    pub(super) fn step(&mut self, page: usize, fetched: usize) -> Result<FetchStep, ExecError> {
+        let target = match self.range.as_mut() {
+            Some(range) => range.target(page, self.total)?,
+            None => self.target(page),
+        };
+        Ok(match target {
             Some(target) if fetched < target => FetchStep::Fetch,
             Some(_) => FetchStep::Done,
             None if fetched <= self.seen() => FetchStep::Fetch,
             None => FetchStep::See,
+        })
+    }
+
+    /// Charges what the RANGE replay holds past the route's own pages
+    /// (`RangeFetches::charge`).
+    pub(super) fn charge(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
+        match self.range.as_mut() {
+            Some(range) => range.charge(statement),
+            None => Ok(()),
         }
     }
 
@@ -3102,9 +3172,9 @@ impl NativeFetches {
     ///   current row cannot be produced (`get_rows_in_partition`, one page
     ///   at a time). While the partition's end is not seen, that row is on
     ///   the page after those seen if the row needed is (`unseen`);
-    /// - `NextOnly`: the page after it.
+    /// - `Range`: none here (`RangeFetches::target`).
     pub(super) fn target(&mut self, page: usize) -> Option<usize> {
-        if page < self.first_page || page > self.seen() {
+        if page < self.first_page || page > self.seen() || self.rule == FetchRule::Range {
             return None;
         }
         while self.first_page < page {
@@ -3124,7 +3194,7 @@ impl NativeFetches {
             .copied()
             .or_else(|| all_seen.then_some(self.rows));
         let row = match self.rule {
-            FetchRule::NextOnly => return Some(page + 1),
+            FetchRule::Range => return None,
             FetchRule::Partitions => end?,
             FetchRule::Rows { start, end: edge } => {
                 let freed = match start {
@@ -3175,6 +3245,413 @@ impl NativeFetches {
     }
 }
 
+/// A page of the window route's input the RANGE replay saw
+/// (`RangeFetches::see`).
+struct RangePage {
+    // Its input columns through the last ORDER BY key, aliased from its
+    // result chunk (`Chunk::prune`): no value is copied.
+    chunk: Arc<Chunk>,
+    rows: usize,
+    // As native's group checker splits it (Go `splitIntoGroups`): whether
+    // its first group continues the page before's, and its groups not yet
+    // consumed (`get_next_group`).
+    same: bool,
+    groups: VecDeque<(usize, usize)>,
+    // Go `dataInfo.accumulated`: the input's rows through this page, once
+    // fetched.
+    accumulated: u64,
+    // The bytes it holds past its result chunk's (the alias, its handles,
+    // its groups), charged at `WINDOW_LOOK_AHEAD` until it is dropped.
+    bytes: usize,
+    _charge: Option<tidb_tiforth_statement::RetainedBytes>,
+}
+
+/// The native PipelinedWindowExec's Nexts over a RANGE frame of bounded
+/// edges (`FetchRule::Range`), replayed over the pages seen to count their
+/// fetches (`pipelined_window.rs` `next`, `get_rows_in_partition`,
+/// `enough_to_produce`, `produce`, `reset`). Its state is native's; each
+/// frame edge is native's own RANGE code
+/// (`RangeFrameWindowProcessor::get_start_offset` / `get_end_offset`, the
+/// comparisons native's `get_start` / `get_end` make, over the rows of the
+/// partition from `row_start` to `row_cnt`, resumed from native's
+/// `max(last_*_row, staged_*_row)`). Only the window functions are not
+/// evaluated: the route's are TiForth's. It holds the rows native holds,
+/// from the oldest not dropped through the last consumed, as `RowRef`s into
+/// its pages, and drops them where native's `produce` and `reset` do.
+pub(super) struct RangeFetches {
+    processor: Mutex<tidb_executor_windows::RangeFrameWindowProcessor>,
+    ctx: crate::StmtContext,
+    // The input columns a page keeps: through the last ORDER BY key.
+    inputs: usize,
+    // The pages seen and not dropped, page `first` first: those fetched,
+    // then those not yet.
+    pages: VecDeque<RangePage>,
+    first: usize,
+    // The pages fetched, and the fetches made (with the one that found the
+    // input's end).
+    fetched_pages: usize,
+    fetches: usize,
+    // The Nexts replayed, and the fetches made when the last returned.
+    nexts: usize,
+    returned: usize,
+    // A replay that failed fails every later Next.
+    failed: bool,
+    // Native's.
+    done: bool,
+    // `data`: each fetched page's `remaining` and `accumulated`.
+    data: VecDeque<(u64, u64)>,
+    data_idx: usize,
+    accumulated: u64,
+    dropped: u64,
+    row_to_consume: u64,
+    new_partition: bool,
+    cur_row_idx: u64,
+    last_start_row: u64,
+    last_end_row: u64,
+    staged_start_row: u64,
+    staged_end_row: u64,
+    row_start: u64,
+    rows: VecDeque<tidb_executor_windows::RowRef>,
+    row_cnt: u64,
+    whole: bool,
+    // The bytes of `rows`', `data`'s and `pages`' buffers charged (their
+    // capacities only grow), held until the replay is dropped.
+    buffers_charged: usize,
+    buffer_charge: Option<tidb_tiforth_statement::RetainedBytes>,
+}
+
+impl RangeFetches {
+    fn new(
+        processor: tidb_executor_windows::RangeFrameWindowProcessor,
+        ctx: crate::StmtContext,
+        inputs: usize,
+    ) -> Self {
+        Self {
+            processor: Mutex::new(processor),
+            ctx,
+            inputs,
+            pages: VecDeque::new(),
+            first: 1,
+            fetched_pages: 0,
+            fetches: 0,
+            nexts: 0,
+            returned: 0,
+            failed: false,
+            done: false,
+            data: VecDeque::new(),
+            data_idx: 0,
+            accumulated: 0,
+            dropped: 0,
+            row_to_consume: 0,
+            new_partition: false,
+            cur_row_idx: 0,
+            last_start_row: 0,
+            last_end_row: 0,
+            staged_start_row: 0,
+            staged_end_row: 0,
+            row_start: 0,
+            rows: VecDeque::new(),
+            row_cnt: 0,
+            whole: false,
+            buffers_charged: 0,
+            buffer_charge: None,
+        }
+    }
+
+    /// The next page, `chunk`, as native's group checker split it (`same`,
+    /// `groups`). Its input columns are aliased, not copied: they are the
+    /// route's kept result chunk's (`WindowResult`), charged with it, and
+    /// the replay drops a page's rows before the Next that returns the page
+    /// ends (native returns a page once `produce` or `reset` dropped all its
+    /// rows: `first_result_chunk_not_ready`), so no alias outlives the
+    /// chunk's columns' charge.
+    fn see(&mut self, chunk: &mut Chunk, same: bool, groups: VecDeque<(usize, usize)>) {
+        let columns: Vec<usize> = (0..self.inputs.min(chunk.num_cols())).collect();
+        let rows = chunk.num_rows();
+        let alias = chunk.prune(&columns);
+        let bytes = std::mem::size_of::<Chunk>()
+            + 2 * std::mem::size_of::<usize>()
+            + columns.len() * std::mem::size_of::<tidb_chunk::ColumnHandle>()
+            + alias
+                .sel()
+                .map_or(0, |sel| sel.len() * std::mem::size_of::<usize>())
+            + groups.capacity() * std::mem::size_of::<(usize, usize)>();
+        self.pages.push_back(RangePage {
+            chunk: Arc::new(alias),
+            rows,
+            same,
+            groups,
+            accumulated: 0,
+            bytes,
+            _charge: None,
+        });
+    }
+
+    /// The fetches native has made when its Next returns page `page`
+    /// (`NativeFetches::target`), every page there is being `total` once
+    /// known: its Nexts replayed through that one. None while a Next needs
+    /// the fetch of a page not seen: the replay stops before it changes
+    /// anything, and runs again from there once the page is seen. A Next
+    /// that fails (a RANGE edge's `plus` or `minus` overflows, as native's
+    /// does at that edge) fails here; the rows held are dropped then.
+    fn target(&mut self, page: usize, total: Option<usize>) -> Result<Option<usize>, ExecError> {
+        if self.failed {
+            return Err(ExecError::internal(
+                "TiForth window route: the native RANGE frame's replay failed",
+            ));
+        }
+        while self.nexts < page {
+            match self.next(total) {
+                Ok(true) => {
+                    self.nexts += 1;
+                    self.returned = self.fetches;
+                }
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    self.failed = true;
+                    self.rows.clear();
+                    self.pages.clear();
+                    return Err(error);
+                }
+            }
+        }
+        Ok((self.nexts == page).then_some(self.returned))
+    }
+
+    /// Native's Next (`PipelinedWindowExec::next`), but for its window
+    /// functions: whether it returned (false: it needs a page not seen).
+    fn next(&mut self, total: Option<usize>) -> Result<bool, ExecError> {
+        while self.first_result_chunk_not_ready() {
+            let mut enough = self.enough_to_produce()?;
+            if !enough {
+                if !self.done && self.row_to_consume == 0 && !self.get_rows_in_partition(total) {
+                    return Ok(false);
+                }
+                if self.done || self.new_partition {
+                    // Go `finish`.
+                    self.whole = true;
+                    enough = self.enough_to_produce()?;
+                    if enough {
+                        continue;
+                    }
+                    self.new_partition = false;
+                    self.reset();
+                    if self.row_to_consume == 0 {
+                        break;
+                    }
+                }
+                self.row_cnt += self.row_to_consume;
+                self.row_to_consume = 0;
+            }
+            if self.data.len() > self.data_idx && self.data[self.data_idx].0 != 0 {
+                let remaining = self.data[self.data_idx].0;
+                let produced = self.produce(remaining)?;
+                self.data[self.data_idx].0 -= produced;
+                if self.data[self.data_idx].0 == 0 {
+                    self.data_idx += 1;
+                }
+            }
+        }
+        if self.data.pop_front().is_some() {
+            self.data_idx = self.data_idx.saturating_sub(1);
+        }
+        Ok(true)
+    }
+
+    fn first_result_chunk_not_ready(&self) -> bool {
+        if !self.done && self.data.is_empty() {
+            return true;
+        }
+        self.data
+            .front()
+            .is_some_and(|&(remaining, accumulated)| remaining != 0 || accumulated > self.dropped)
+    }
+
+    /// The page native's group checker splits now, its last fetched.
+    fn current(&mut self) -> Option<&mut RangePage> {
+        let index = self.fetched_pages.checked_sub(self.first)?;
+        self.pages.get_mut(index)
+    }
+
+    /// Go `getRowsInPartition`; false, before any change, when its fetch is
+    /// of a page not seen and the input's end is not known.
+    fn get_rows_in_partition(&mut self, total: Option<usize>) -> bool {
+        let exhausted = self.current().is_none_or(|page| page.groups.is_empty());
+        let seen = self.first - 1 + self.pages.len();
+        // The fetch is past the pages seen: the input's end once every page
+        // is seen, else not known yet.
+        let past = exhausted && self.fetched_pages == seen;
+        if past && total.is_none_or(|total| total > seen) {
+            return false;
+        }
+        self.new_partition = !self.rows.is_empty();
+        if exhausted {
+            // Go `fetchChild`.
+            self.fetches += 1;
+            if past {
+                self.done = true;
+                return true;
+            }
+            self.fetched_pages += 1;
+            let index = self.fetched_pages - self.first;
+            let rows = self.pages[index].rows as u64;
+            self.accumulated += rows;
+            self.pages[index].accumulated = self.accumulated;
+            self.data.push_back((rows, self.accumulated));
+            if self.pages[index].same {
+                self.new_partition = false;
+            }
+        }
+        let Some(page) = self.current() else {
+            return true;
+        };
+        let Some((begin, end)) = page.groups.pop_front() else {
+            return true;
+        };
+        let chunk = Arc::clone(&page.chunk);
+        self.row_to_consume += (end - begin) as u64;
+        self.rows
+            .extend((begin..end).map(|row| (Arc::clone(&chunk), row)));
+        true
+    }
+
+    fn enough_to_produce(&mut self) -> Result<bool, ExecError> {
+        if self.cur_row_idx >= self.row_cnt {
+            return Ok(false);
+        }
+        if self.whole {
+            return Ok(true);
+        }
+        let start = self.edge(true)?;
+        let end = self.edge(false)?;
+        Ok(end < self.row_cnt && start < self.row_cnt)
+    }
+
+    /// Go `getStart` (`start`) or `getEnd` of a RANGE frame: native's
+    /// processor over the rows `row_start .. row_cnt`, the current row and
+    /// the scan's resumption relative to `row_start` (never below it:
+    /// `produce` drops below the last frame's start).
+    fn edge(&mut self, start: bool) -> Result<u64, ExecError> {
+        let base = self.row_start;
+        let resume = if start {
+            self.last_start_row.max(self.staged_start_row)
+        } else {
+            self.last_end_row.max(self.staged_end_row)
+        };
+        let rows = self.rows.make_contiguous();
+        let len = usize::try_from(self.row_cnt - base)
+            .unwrap_or(usize::MAX)
+            .min(rows.len());
+        let rows = &rows[..len];
+        let processor = self
+            .processor
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The replay sets these fields rather than reading them: the
+        // processor's offset methods scan from them, and the pipelined
+        // window keeps that state itself (`cur_row_idx`, and its resume
+        // point `max(last_*_row, staged_*_row)`) relative to `row_start`,
+        // so each call positions the processor at the pipelined window's
+        // own state, rebased to the rows it is asked over.
+        processor.cur_row_idx = self.cur_row_idx - base;
+        let row = base
+            + if start {
+                processor.last_start_offset = resume - base;
+                processor.get_start_offset(&self.ctx, rows)?
+            } else {
+                processor.last_end_offset = resume - base;
+                processor.get_end_offset(&self.ctx, rows)?
+            };
+        if start {
+            self.staged_start_row = row;
+        } else {
+            self.staged_end_row = row;
+        }
+        Ok(row)
+    }
+
+    /// Go `produce`, its rows' frames only.
+    fn produce(&mut self, mut remained: u64) -> Result<u64, ExecError> {
+        let mut produced = 0;
+        while remained > 0 {
+            if !self.enough_to_produce()? {
+                break;
+            }
+            let start = self.edge(true)?.min(self.row_cnt);
+            let end = self.edge(false)?.min(self.row_cnt);
+            self.cur_row_idx += 1;
+            (self.last_start_row, self.last_end_row) = (start, end);
+            produced += 1;
+            remained -= 1;
+        }
+        let extend = self
+            .cur_row_idx
+            .min(self.last_end_row)
+            .min(self.last_start_row);
+        if extend > self.row_start {
+            self.drop_rows(extend - self.row_start);
+            self.row_start = extend;
+        }
+        Ok(produced)
+    }
+
+    /// Go `reset`.
+    fn reset(&mut self) {
+        (self.last_start_row, self.last_end_row) = (0, 0);
+        (self.staged_start_row, self.staged_end_row) = (0, 0);
+        self.cur_row_idx = 0;
+        self.whole = false;
+        self.drop_rows(self.row_cnt - self.row_start);
+        self.row_start = 0;
+        self.row_cnt = 0;
+    }
+
+    /// Drops the oldest `rows` rows held, as native drops them, and the
+    /// pages fetched none of whose rows is held any more.
+    fn drop_rows(&mut self, rows: u64) {
+        self.dropped += rows;
+        self.rows.drain(
+            ..usize::try_from(rows)
+                .unwrap_or(usize::MAX)
+                .min(self.rows.len()),
+        );
+        while self.fetched_pages >= self.first
+            && self
+                .pages
+                .front()
+                .is_some_and(|page| page.groups.is_empty() && page.accumulated <= self.dropped)
+        {
+            self.pages.pop_front();
+            self.first += 1;
+        }
+    }
+
+    /// Charges the pages seen since, and the growth of its buffers, at
+    /// `WINDOW_LOOK_AHEAD`; a page's charge goes with the page.
+    fn charge(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
+        let retain = |bytes: usize| {
+            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_LOOK_AHEAD, None)
+                .map_err(|error| diagnostic(statement, error))
+        };
+        for page in self.pages.iter_mut().filter(|page| page._charge.is_none()) {
+            page._charge = Some(retain(page.bytes)?);
+        }
+        let buffers = self.rows.capacity() * std::mem::size_of::<tidb_executor_windows::RowRef>()
+            + self.data.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.pages.capacity() * std::mem::size_of::<RangePage>();
+        if buffers > self.buffers_charged {
+            let grown = buffers - self.buffers_charged;
+            let mut charge = retain(grown)?;
+            match self.buffer_charge.as_mut() {
+                Some(held) => charge.transfer_to(held, grown),
+                None => self.buffer_charge = Some(charge),
+            }
+            self.buffers_charged = buffers;
+        }
+        Ok(())
+    }
+}
+
 /// A window route's mirror of its native window's fetches within each Next
 /// (`Run::look_ahead`): the pages it took from its outlet, the result
 /// chunks a Next returned, the partition window's fetches of the sorted
@@ -3195,9 +3672,9 @@ pub(super) struct LookAhead {
 }
 
 impl LookAhead {
-    pub(super) fn new(plan: &NativeFetchPlan, sorted: bool) -> Self {
-        Self {
-            fetches: NativeFetches::new(plan),
+    pub(super) fn new(plan: &NativeFetchPlan, sorted: bool) -> Result<Self, ExecError> {
+        Ok(Self {
+            fetches: NativeFetches::new(plan)?,
             sorted,
             taken: 0,
             delivered: 0,
@@ -3205,7 +3682,7 @@ impl LookAhead {
             // when its child ends (`Source::read_kept`).
             fetched: usize::from(sorted),
             filled: VecDeque::new(),
-        }
+        })
     }
 
     /// The window route's reads not seen yet, kept in `results` (its pages
@@ -3305,7 +3782,7 @@ impl WindowDelivery {
             }
         }
         if self.ahead.sorted {
-            self.ahead.fetches.see(&result.chunk)?;
+            self.ahead.fetches.see(&mut result.chunk)?;
         }
         self.ahead.taken += 1;
         Ok(result)
@@ -4091,7 +4568,11 @@ impl Run {
             window.ahead.see_reads(&window.results)?;
             let ahead = &mut window.ahead;
             let (page, fetched) = (ahead.delivered, ahead.fetched);
-            match (ahead.fetches.step(page, fetched), ahead.sorted) {
+            let step = ahead.fetches.step(page, fetched)?;
+            // What a RANGE replay holds past the route's pages, before it
+            // fetches on (`RangeFetches::charge`).
+            ahead.fetches.charge(statement)?;
+            match (step, ahead.sorted) {
                 (FetchStep::Done, _) => return Ok(()),
                 (FetchStep::Fetch, true) => {
                     if !fetch()? {
@@ -4516,7 +4997,7 @@ impl SqlPush {
             run.set_window(Some(WindowDelivery {
                 results,
                 result_column: Some((Arc::new(field), inputs)),
-                ahead: LookAhead::new(&binding.fetches, false),
+                ahead: LookAhead::new(&binding.fetches, false)?,
             }));
             run.per_read();
         }
@@ -4812,7 +5293,7 @@ impl SqlPush {
         run.set_window(Some(WindowDelivery {
             results,
             result_column: None,
-            ahead: LookAhead::new(&binding.window.fetches, true),
+            ahead: LookAhead::new(&binding.window.fetches, true)?,
         }));
         run.per_read();
         let host = run.host("tidb-tiforth-window-resume", partition.io_lanes());

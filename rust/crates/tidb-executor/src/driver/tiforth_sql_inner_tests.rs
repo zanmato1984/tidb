@@ -25,6 +25,8 @@ struct ChildRows {
     meta: ExecutorMeta,
     counts: Arc<Counts>,
     first: i64,
+    // Each row's `a` after the row before's.
+    step: i64,
     at: usize,
     fail_on_read: Option<usize>,
 }
@@ -35,9 +37,17 @@ impl ChildRows {
             meta: meta.clone(),
             counts: counts.clone(),
             first,
+            step: 1,
             at: 0,
             fail_on_read: None,
         }
+    }
+
+    /// Its 64 rows in reverse: `a` from `first + 63` down to `first`.
+    fn descending(mut self) -> Self {
+        self.first += 63;
+        self.step = -1;
+        self
     }
 }
 
@@ -65,7 +75,7 @@ impl Executor for ChildRows {
             return Err(ExecError::internal("inner input data error"));
         }
         while self.at < 64 && req.num_rows() < req.required_rows() {
-            let n = self.first + self.at as i64;
+            let n = self.first + self.step * self.at as i64;
             req.append_int64(0, n);
             req.append_int64(1, n + 1);
             self.at += 1;
@@ -1007,10 +1017,18 @@ mod child_chunk_draws {
         statement: &crate::StatementMemory,
         pipelined: bool,
     ) -> Box<dyn Executor> {
-        native_window_framed(pool, child_meta, child, statement, pipelined, None)
+        native_window_framed(
+            pool,
+            child_meta,
+            child,
+            statement,
+            pipelined,
+            None,
+            Vec::new(),
+        )
     }
 
-    /// [`native_window`] over `frame`.
+    /// [`native_window`] over `frame`, ordered by `order_by`.
     fn native_window_framed(
         pool: &Arc<DrawnPool>,
         child_meta: &ExecutorMeta,
@@ -1018,6 +1036,7 @@ mod child_chunk_draws {
         statement: &crate::StatementMemory,
         pipelined: bool,
         frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
+        order_by: Vec<(Column, bool)>,
     ) -> Box<dyn Executor> {
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
         let row_number =
@@ -1026,7 +1045,7 @@ mod child_chunk_draws {
                 .unwrap();
         let plan = tidb_executor_windows::WindowPlan {
             partition_by: Vec::new(),
-            order_by: Vec::new(),
+            order_by,
             window_func_descs: vec![row_number],
             frame,
         };
@@ -1137,15 +1156,24 @@ mod child_chunk_draws {
         }
     }
 
-    /// A sorted page of `rows` rows, as the partition window route's writer
-    /// writes it: the replays' windows have no PARTITION BY, so the values
-    /// do not matter.
-    fn sorted_page(rows: usize) -> Chunk {
-        let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], rows, rows);
-        for row in 0..rows {
-            page.append_int64(0, row as i64);
-        }
-        page
+    /// The sorted pages of `pages` rows each, as the partition window
+    /// route's writer writes them: column `a` of the fixture's rows in
+    /// order (`ChildRows`, `descending` or not), the replays' windows'
+    /// ORDER BY key, if any (they have no PARTITION BY).
+    fn sorted_pages(pages: &[usize], descending: bool) -> Vec<Chunk> {
+        let (first, step) = if descending { (63, -1) } else { (0, 1) };
+        let mut at = 0;
+        pages
+            .iter()
+            .map(|&rows| {
+                let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], rows, rows);
+                for _ in 0..rows {
+                    page.append_int64(0, first + step * at);
+                    at += 1;
+                }
+                page
+            })
+            .collect()
     }
 
     /// The partition window route's Next that returned sorted page `page`
@@ -1161,14 +1189,14 @@ mod child_chunk_draws {
         fetches: &mut NativeFetches,
         fetched: &mut usize,
         page: usize,
-        pages: &[usize],
+        pages: &mut [Chunk],
     ) {
         if fetches.seen() < page {
-            fetches.see(&sorted_page(pages[page - 1])).unwrap();
+            fetches.see(&mut pages[page - 1]).unwrap();
         }
         loop {
-            fetches.unseen(pages[fetches.seen()..].iter().copied());
-            match fetches.step(page, *fetched) {
+            fetches.unseen(pages[fetches.seen()..].iter().map(Chunk::num_rows));
+            match fetches.step(page, *fetched).unwrap() {
                 FetchStep::Done => return,
                 FetchStep::Fetch => {
                     if !source.fetch_after_delivery().unwrap() {
@@ -1177,10 +1205,10 @@ mod child_chunk_draws {
                     *fetched += 1;
                 }
                 FetchStep::See => {
-                    let Some(&rows) = pages.get(fetches.seen()) else {
+                    let Some(next) = pages.get_mut(fetches.seen()) else {
                         return;
                     };
-                    fetches.see(&sorted_page(rows)).unwrap();
+                    fetches.see(next).unwrap();
                 }
             }
         }
@@ -1198,14 +1226,39 @@ mod child_chunk_draws {
         pipelined: bool,
         frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
     ) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+        partition_window_draws(pipelined, frame, false, false)
+    }
+
+    /// [`partition_longer_than_a_page`], the windows ordered by the
+    /// fixture's `a` (`ordered`), `descending` or not, its rows in that
+    /// order (`ChildRows::descending`): `frame` builds over that key.
+    fn partition_window_draws(
+        pipelined: bool,
+        frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
+        ordered: bool,
+        descending: bool,
+    ) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
         let statement = crate::StatementMemory::default();
         let (_, meta) = fixture(&statement);
+        let order_by = if ordered {
+            vec![(meta.schema().columns[0].clone(), descending)]
+        } else {
+            Vec::new()
+        };
+        let child_rows = |meta: &ExecutorMeta, counts: &Arc<Counts>| {
+            let child = ChildRows::new(meta, counts, 0);
+            if descending {
+                child.descending()
+            } else {
+                child
+            }
+        };
         let counts = Arc::new(Counts::default());
         let output = window_meta(&meta);
         // The parent's chunk of the window's output, from the pool.
         let parent = |pool: &Arc<DrawnPool>| drop(pooled_meta(pool, &output).new_chunk());
         let routed = Arc::new(DrawnPool::default());
-        let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+        let child = child_rows(&pooled_meta(&routed, &meta), &counts);
         let window = pooled_meta(&routed, &output);
         let mut source = Source::new(
             Box::new(child),
@@ -1215,26 +1268,33 @@ mod child_chunk_draws {
             Arc::default(),
         );
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
-        let plan = NativeFetchPlan::of(Vec::new(), frame.as_ref(), false, pipelined, &ctx);
-        let mut fetches = NativeFetches::new(&plan);
+        let plan = NativeFetchPlan::of(
+            Vec::new(),
+            order_by.clone(),
+            frame.as_ref(),
+            pipelined,
+            &ctx,
+        )
+        .unwrap();
+        let mut fetches = NativeFetches::new(&plan).unwrap();
         // Before Next 1; then its reads, held until it.
         parent(&routed);
         assert_eq!(read_source(&mut source), 64);
         // Every sorted page is known once the child ended
         // (`Outlet::reads_ended`), and the first fetch was taken then.
-        let pages = [32, 32];
+        let mut pages = sorted_pages(&[32, 32], descending);
         fetches.end(pages.len());
         let mut fetched = 1;
         // Nexts 1 and 2 return the two pages, each followed by the parent's
         // next chunk; Next 3 returns nothing, every fetch taken.
         for page in 1..=pages.len() {
-            replay_next(&mut source, &mut fetches, &mut fetched, page, &pages);
+            replay_next(&mut source, &mut fetches, &mut fetched, page, &mut pages);
             parent(&routed);
         }
         assert!(!source.fetch_after_delivery().unwrap());
         drop(source);
         let native = Arc::new(DrawnPool::default());
-        let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+        let child = child_rows(&pooled_meta(&native, &meta), &counts);
         let sort = tidb_executor_sortexec::SortExec::new(
             pooled_meta(&native, &meta),
             Vec::new(),
@@ -1242,8 +1302,15 @@ mod child_chunk_draws {
             crate::StmtContext::for_query_with_memory(statement.clone()),
             statement.clone(),
         );
-        let mut window =
-            native_window_framed(&native, &meta, Box::new(sort), &statement, pipelined, frame);
+        let mut window = native_window_framed(
+            &native,
+            &meta,
+            Box::new(sort),
+            &statement,
+            pipelined,
+            frame,
+            order_by,
+        );
         window.open().unwrap();
         let mut req = Chunk::new(window.ret_field_types(), 32, 32);
         let mut rows = 0;
@@ -1327,6 +1394,37 @@ mod child_chunk_draws {
         // S1, f1, T1, T2, T3, r1, f2, r2, f3, S2, S3.
         assert_eq!(native.len(), 12, "{native:?}");
         assert_eq!(routed, native);
+    }
+
+    // The pipelined window over `RANGE BETWEEN 1 PRECEDING AND 40
+    // FOLLOWING`, ordered by `a` (0..63 ascending, or 63..0 descending), whose
+    // frame reaches past the page end: page 1 is ready once a row whose frame
+    // starts past row 31 is produced and drops it (`produce`'s `extend`):
+    // row 33 (its frame starts at `a` 32, row 32), whose frame ends past the
+    // partition's 64 rows, so its production needs the whole partition
+    // (`enough_to_produce` holds only once `whole`): Next 1 fetches page 2
+    // and the fetch that ends the sorted rows before it returns, before the
+    // parent's chunk, as its RANGE replay finds with native's own edges
+    // (`RangeFetches`). The route's one fetch ahead for RANGE before this
+    // (`FetchRule::NextOnly`) took f3 in Next 2, after S2.
+    #[test]
+    fn a_pipelined_partition_window_route_whose_range_frame_reaches_past_the_page_end() {
+        use tidb_planner_core_operator_logicalop::window::BoundType;
+        let statement = crate::StatementMemory::default();
+        let (_, meta) = fixture(&statement);
+        let key = meta.schema().columns[0].clone();
+        for descending in [false, true] {
+            let frame = tidb_planner_core_operator_logicalop::window::WindowFrame {
+                frame_type: tidb_planner_core_operator_logicalop::window::FrameType::Ranges,
+                start: Some(range_edge(&key, BoundType::Preceding, 1, descending)),
+                end: Some(range_edge(&key, BoundType::Following, 40, descending)),
+            };
+            let (routed, native) = partition_window_draws(true, Some(frame), true, descending);
+            // The chunk the PipelinedWindowExec takes when it is built, then
+            // S1, f1, T1, T2, T3, r1, f2, r2, f3, S2, S3.
+            assert_eq!(native.len(), 12, "descending {descending}: {native:?}");
+            assert_eq!(routed, native, "descending {descending}");
+        }
     }
 
     // The window routes take nothing from the pool, and read nothing, before

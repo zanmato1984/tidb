@@ -1154,13 +1154,14 @@ fn native_fetch_targets(
     let mut key = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
     key.index = 0;
     let plan = NativeFetchPlan::of(
-        vec![Expression::Column(key)],
+        vec![Expression::Column(key.clone())],
+        vec![(key, false)],
         frame.as_ref(),
-        true,
         pipelined,
         &ctx,
-    );
-    let mut fetches = NativeFetches::new(&plan);
+    )
+    .unwrap();
+    let mut fetches = NativeFetches::new(&plan).unwrap();
     let page = |keys: &[i64]| {
         let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], keys.len(), 32);
         for &key in keys {
@@ -1169,15 +1170,15 @@ fn native_fetch_targets(
         page
     };
     let mut fetched = 1;
-    fetches.see(&page(keys[0])).unwrap();
+    fetches.see(&mut page(keys[0])).unwrap();
     (1..=keys.len())
         .map(|delivered| loop {
-            match fetches.step(delivered, fetched) {
+            match fetches.step(delivered, fetched).unwrap() {
                 FetchStep::Done => break fetched,
                 FetchStep::Fetch => {
                     fetched += 1;
                     match keys.get(fetched - 1) {
-                        Some(keys) => fetches.see(&page(*keys)).unwrap(),
+                        Some(keys) => fetches.see(&mut page(*keys)).unwrap(),
                         None => fetches.end(keys.len()),
                     }
                 }
@@ -1197,6 +1198,8 @@ fn native_fetch_targets(
 // end: `1 FOLLOWING .. 5 FOLLOWING` for row 7 needs row 12, past page 3;
 // `CURRENT ROW` and `2 PRECEDING .. CURRENT ROW` the page after only. A
 // partition that ends with the input ends at the fetch that ends it (5).
+// A RANGE frame of bounded edges is not here: its fetches turn on the
+// ORDER BY values (`native_fetches_follow_the_native_pipelined_window_over_a_range_frame`).
 #[test]
 fn native_fetches_follow_the_native_windows_condition() {
     use tidb_planner_core_operator_logicalop::window::{
@@ -1253,16 +1256,6 @@ fn native_fetches_follow_the_native_windows_condition() {
             true,
             vec![2, 3, 4, 5],
         ),
-        (
-            "pipelined, RANGE (one fetch ahead, not mirrored)",
-            Some(WindowFrame {
-                frame_type: FrameType::Ranges,
-                start: Some(current()),
-                end: Some(bound(BoundType::Following, 5, false)),
-            }),
-            true,
-            vec![2, 3, 4, 5],
-        ),
     ];
     for (name, frame, pipelined, expected) in cases {
         assert_eq!(
@@ -1290,18 +1283,25 @@ fn native_fetches_need_not_see_a_page_whose_keys_do_not_matter() {
         start: Some(following(1)),
         end: Some(following(2)),
     };
-    let plan = NativeFetchPlan::of(Vec::new(), Some(&frame), true, true, &ctx);
+    let mut key = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
+    key.index = 0;
+    let plan =
+        NativeFetchPlan::of(Vec::new(), vec![(key, false)], Some(&frame), true, &ctx).unwrap();
     let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], 4, 32);
     for row in 0..4 {
         page.append_int64(0, row);
     }
     for known in [false, true] {
-        let mut fetches = NativeFetches::new(&plan);
-        fetches.see(&page).unwrap();
+        let mut fetches = NativeFetches::new(&plan).unwrap();
+        fetches.see(&mut page).unwrap();
         if known {
             fetches.unseen([4, 4]);
         }
-        assert_eq!(fetches.step(1, 1), FetchStep::Fetch, "known {known}");
+        assert_eq!(
+            fetches.step(1, 1).unwrap(),
+            FetchStep::Fetch,
+            "known {known}"
+        );
         // Row 3's frame ends at row 5: on page 2 whatever its keys, or past
         // a partition that ends there.
         let next = if known {
@@ -1309,7 +1309,328 @@ fn native_fetches_need_not_see_a_page_whose_keys_do_not_matter() {
         } else {
             FetchStep::See
         };
-        assert_eq!(fetches.step(1, 2), next, "known {known}");
+        assert_eq!(fetches.step(1, 2).unwrap(), next, "known {known}");
+    }
+}
+
+/// A RANGE frame edge over the BIGINT ORDER BY key `key`, `descending` or
+/// not, as the planner builds it: the current row's key plus or minus
+/// `num` (`plan_builder/window.rs`: a PRECEDING edge subtracts over an
+/// ascending key, a FOLLOWING edge adds; a descending key flips them).
+pub(super) fn range_edge(
+    key: &Column,
+    bound_type: tidb_planner_core_operator_logicalop::window::BoundType,
+    num: i64,
+    descending: bool,
+) -> tidb_planner_core_operator_logicalop::window::FrameBound {
+    use tidb_expr::expression::Expression;
+    use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound};
+    let adds = (bound_type == BoundType::Following) != descending;
+    let calc = tidb_expr::new_function_base(
+        &tidb_exprctx::NoColumns,
+        if adds { "plus" } else { "minus" },
+        FieldType::new(FieldTypeCode::LongLong),
+        vec![
+            Expression::Column(key.clone()),
+            Expression::Constant(tidb_expr::constant::Constant::new(
+                tidb_datatype::Datum::Int(num),
+                FieldType::new(FieldTypeCode::LongLong),
+            )),
+        ],
+    )
+    .unwrap();
+    FrameBound {
+        bound_type,
+        num: num as u64,
+        calc_funcs: vec![calc],
+        is_explicit_range: true,
+        ..FrameBound::default()
+    }
+}
+
+/// `RANGE BETWEEN preceding PRECEDING AND following FOLLOWING` over `key`.
+pub(super) fn range_frame(
+    key: &Column,
+    preceding: i64,
+    following: i64,
+    descending: bool,
+) -> tidb_planner_core_operator_logicalop::window::WindowFrame {
+    use tidb_planner_core_operator_logicalop::window::{BoundType, FrameType, WindowFrame};
+    WindowFrame {
+        frame_type: FrameType::Ranges,
+        start: Some(range_edge(key, BoundType::Preceding, preceding, descending)),
+        end: Some(range_edge(key, BoundType::Following, following, descending)),
+    }
+}
+
+/// The RANGE tests' input columns: BIGINT `p` (the PARTITION BY key) and
+/// `v` (the ORDER BY key).
+fn range_input() -> (Column, Column) {
+    let column = |slot: i64| {
+        let mut column = Column::new(slot + 1, FieldType::new(FieldTypeCode::LongLong));
+        column.index = slot;
+        column
+    };
+    (column(0), column(1))
+}
+
+/// A page of `(p, v)` rows.
+fn range_page(rows: &[(i64, i64)]) -> Chunk {
+    let types = [
+        FieldType::new(FieldTypeCode::LongLong),
+        FieldType::new(FieldTypeCode::LongLong),
+    ];
+    let mut page = Chunk::new(&types, rows.len(), 32);
+    for &(p, v) in rows {
+        page.append_int64(0, p);
+        page.append_int64(1, v);
+    }
+    page
+}
+
+/// A child returning `pages` of `(p, v)` rows in turn, then none, counting
+/// its Nexts (the window's fetches).
+struct RangePages {
+    meta: ExecutorMeta,
+    pages: VecDeque<Vec<(i64, i64)>>,
+    fetches: Arc<AtomicUsize>,
+}
+
+impl Executor for RangePages {
+    fn open(&mut self) -> Result<(), ExecError> {
+        Ok(())
+    }
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        req.reset();
+        for (p, v) in self.pages.pop_front().unwrap_or_default() {
+            req.append_int64(0, p);
+            req.append_int64(1, v);
+        }
+        Ok(())
+    }
+    fn close(&mut self) -> Result<(), ExecError> {
+        Ok(())
+    }
+    fn schema(&self) -> &Schema {
+        self.meta.schema()
+    }
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.meta.ret_field_types()
+    }
+    fn init_cap(&self) -> usize {
+        self.meta.init_cap()
+    }
+    fn max_chunk_size(&self) -> usize {
+        self.meta.max_chunk_size()
+    }
+    fn new_chunk(&self) -> Chunk {
+        self.meta.new_chunk()
+    }
+}
+
+/// The MySQL code of a Next's failure.
+fn range_failure(error: ExecError) -> u16 {
+    crate::driver::DriverError::from(error)
+        .to_mysql_error()
+        .code
+}
+
+/// The fetches the native PipelinedWindowExec over `frame` (a ROW_NUMBER,
+/// PARTITION BY `p` ORDER BY `v`, `descending` or not) has made when each
+/// of its Nexts over `pages` returns a page, or the code of the Next that
+/// failed (the last).
+fn native_range_nexts(
+    pages: &[&[(i64, i64)]],
+    frame: &tidb_planner_core_operator_logicalop::window::WindowFrame,
+    descending: bool,
+) -> Vec<Result<usize, u16>> {
+    use tidb_expr::expression::Expression;
+    let ctx = crate::StmtContext::for_query();
+    let (p, v) = range_input();
+    let child_meta = ExecutorMeta::new(Schema::new(vec![p.clone(), v.clone()]), 1, 32, 32);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let child = RangePages {
+        meta: child_meta,
+        pages: pages.iter().map(|page| page.to_vec()).collect(),
+        fetches: fetches.clone(),
+    };
+    let mut result = Column::new(3, FieldType::new(FieldTypeCode::LongLong));
+    result.index = 2;
+    let meta = ExecutorMeta::new(Schema::new(vec![p.clone(), v.clone(), result]), 2, 32, 32);
+    let row_number =
+        tidb_expression_aggregation::WindowFuncDesc::new(&ctx, "row_number", Vec::new(), false)
+            .unwrap()
+            .unwrap();
+    let plan = tidb_executor_windows::WindowPlan {
+        partition_by: vec![Expression::Column(p)],
+        order_by: vec![(v, descending)],
+        window_func_descs: vec![row_number],
+        frame: Some(frame.clone()),
+    };
+    let mut window =
+        tidb_executor_windows::build(meta, ctx, plan, Box::new(child), false, true).unwrap();
+    window.open().unwrap();
+    let mut req = window.new_chunk();
+    let mut nexts = Vec::new();
+    loop {
+        match window.next(&mut req) {
+            Ok(()) if req.num_rows() == 0 => break,
+            Ok(()) => nexts.push(Ok(fetches.load(Ordering::SeqCst))),
+            Err(error) => {
+                nexts.push(Err(range_failure(error)));
+                break;
+            }
+        }
+    }
+    window.close().unwrap();
+    nexts
+}
+
+/// The window route's mirror of [`native_range_nexts`] (`NativeFetches`,
+/// `FetchRule::Range`), its fetches made as `Run::look_ahead` makes them:
+/// each page seen once fetched (`upfront`: every page seen, and the input's
+/// end known, before the first Next asks).
+fn mirrored_range_nexts(
+    pages: &[&[(i64, i64)]],
+    frame: &tidb_planner_core_operator_logicalop::window::WindowFrame,
+    descending: bool,
+    upfront: bool,
+) -> Vec<Result<usize, u16>> {
+    use tidb_expr::expression::Expression;
+    let ctx = crate::StmtContext::for_query();
+    let (p, v) = range_input();
+    let plan = NativeFetchPlan::of(
+        vec![Expression::Column(p)],
+        vec![(v, descending)],
+        Some(frame),
+        true,
+        &ctx,
+    )
+    .unwrap();
+    let mut fetches = NativeFetches::new(&plan).unwrap();
+    let statement = crate::StatementMemory::default();
+    let seen = if upfront { pages.len() } else { 1 };
+    for page in &pages[..seen] {
+        fetches.see(&mut range_page(page)).unwrap();
+    }
+    if upfront {
+        fetches.end(pages.len());
+    }
+    let mut fetched = 1;
+    let mut nexts = Vec::new();
+    for delivered in 1..=pages.len() {
+        let next = loop {
+            let step = fetches.step(delivered, fetched);
+            fetches.charge(&statement).unwrap();
+            match step {
+                Ok(FetchStep::Done) => break Ok(fetched),
+                Ok(FetchStep::Fetch) => {
+                    fetched += 1;
+                    if fetches.seen() < fetched {
+                        match pages.get(fetched - 1) {
+                            Some(page) => fetches.see(&mut range_page(page)).unwrap(),
+                            None => fetches.end(pages.len()),
+                        }
+                    }
+                }
+                Ok(FetchStep::See) => panic!("page {delivered}: a fetched page not seen"),
+                Err(error) => break Err(range_failure(error)),
+            }
+        };
+        let failed = next.is_err();
+        nexts.push(next);
+        if failed {
+            break;
+        }
+    }
+    nexts
+}
+
+// #229: the native PipelinedWindowExec over a RANGE frame of bounded edges
+// fetches, before each Next returns, as far as its own RANGE edges over
+// the ORDER BY values need (`pipelined_window.rs` `get_start` / `get_end`
+// in `enough_to_produce`), and its Nexts produce on past the row that frees
+// the page (`produce`'s batch runs to the page end while rows are enough):
+// the route replays those Nexts with native's RANGE code
+// (`RangeFrameWindowProcessor::get_start_offset` / `get_end_offset`), so it
+// fetches exactly as native, whether it sees each page as it fetches it or
+// every page before. `RANGE 1 PRECEDING .. 2 FOLLOWING` over 4-row pages
+// whose run of equal keys spans pages 2 and 3: page 1 is ready once a row
+// whose frame starts past it is produced (`produce`'s `extend`), and row 4
+// (key 4) needs the row past the run, on page 4, so Next 1 fetches all
+// four pages and the fetch that ends the input (one fetch ahead, as before
+// this, was 2), ascending and descending alike, and with partitions.
+#[test]
+fn native_fetches_follow_the_native_pipelined_window_over_a_range_frame() {
+    let (_, v) = range_input();
+    let ascending: [&[(i64, i64)]; 4] = [
+        &[(0, 0), (0, 1), (0, 2), (0, 3)],
+        &[(0, 4), (0, 4), (0, 4), (0, 4)],
+        &[(0, 4), (0, 4), (0, 4), (0, 4)],
+        &[(0, 5), (0, 9)],
+    ];
+    let negated: Vec<Vec<(i64, i64)>> = ascending
+        .iter()
+        .map(|page| page.iter().map(|&(p, v)| (p, -v)).collect())
+        .collect();
+    let negated: Vec<&[(i64, i64)]> = negated.iter().map(Vec::as_slice).collect();
+    let partitions: [&[(i64, i64)]; 4] = [
+        &[(1, 0), (1, 1), (1, 2), (1, 3)],
+        &[(1, 4), (1, 4), (2, 0), (2, 0)],
+        &[(2, 1), (2, 5), (2, 6), (2, 7)],
+        &[(3, 0), (3, 1)],
+    ];
+    let cases: [(&str, &[&[(i64, i64)]], bool, bool); 3] = [
+        ("ascending", &ascending, false, true),
+        ("descending", &negated, true, true),
+        ("partitions", &partitions, false, false),
+    ];
+    for (name, pages, descending, crosses) in cases {
+        let frame = range_frame(&v, 1, 2, descending);
+        let native = native_range_nexts(pages, &frame, descending);
+        assert_eq!(native.len(), pages.len(), "{name}: {native:?}");
+        if crosses {
+            // Past the one fetch ahead the route made before.
+            assert!(native[0] > Ok(2), "{name}: {native:?}");
+        }
+        for upfront in [false, true] {
+            assert_eq!(
+                mirrored_range_nexts(pages, &frame, descending, upfront),
+                native,
+                "{name}, upfront {upfront}"
+            );
+        }
+    }
+}
+
+// The route's RANGE replay fails the Next whose native Next fails: native's
+// own edge (`plus`, BIGINT 1690) overflows at the same row, in the same
+// Next. Under `RANGE 1 PRECEDING .. 2 FOLLOWING` page 2 (rows 4..7) is
+// ready once row 9 is produced (its frame starts at row 8), and Next 2's
+// batch produces on to row 10 (its page's rows are enough), whose frame end
+// `X + 2` overflows: native fails Next 2 there, not Next 1, and not at the
+// row that freed the page. The replay asks native's code for the same
+// edges, so its Next 2 fails with native's error.
+#[test]
+fn native_fetches_fail_at_the_next_the_native_range_frame_fails() {
+    let (_, v) = range_input();
+    let x = i64::MAX - 1;
+    let pages: [&[(i64, i64)]; 4] = [
+        &[(0, 0), (0, 1), (0, 2), (0, 3)],
+        &[(0, 4), (0, 5), (0, 6), (0, 7)],
+        &[(0, 8), (0, 9), (0, x), (0, x)],
+        &[(0, x), (0, x)],
+    ];
+    let frame = range_frame(&v, 1, 2, false);
+    let native = native_range_nexts(&pages, &frame, false);
+    assert_eq!(native, [Ok(3), Err(1690)]);
+    for upfront in [false, true] {
+        assert_eq!(
+            mirrored_range_nexts(&pages, &frame, false, upfront),
+            native,
+            "upfront {upfront}"
+        );
     }
 }
 

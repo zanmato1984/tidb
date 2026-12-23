@@ -123,8 +123,9 @@ impl WindowBinding {
             return None;
         }
         // The native window's, over every input column: its result chunks
-        // keep all of them (`WindowResult::of`).
-        let fetches = NativeFetchPlan::new(plan, ctx);
+        // keep all of them (`WindowResult::of`). A RANGE frame native's
+        // builder refuses binds no route (`bind_with` declines it).
+        let fetches = NativeFetchPlan::new(plan, ctx).ok()?;
         fn visit(
             expr: &mut Expression,
             slot: &mut dyn FnMut(&mut Column) -> Option<()>,
@@ -502,7 +503,8 @@ impl WindowBinding {
             page_rows,
             range_texts,
             sent: None,
-            fetches: NativeFetchPlan::new(plan, ctx),
+            fetches: NativeFetchPlan::new(plan, ctx)
+                .or_decline_as("R46", "window.native_fetches")?,
         })
     }
 

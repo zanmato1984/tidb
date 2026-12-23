@@ -75,6 +75,18 @@ native order, with the same capacities, except in the case below.
   chunk returns unwritten and the next statement's first 8-byte column has no
   capacity. The test `tests_window_pool` pins this difference
   (`LIMIT_PIPELINED`) and measures the next statement's memory against native.
+- For a pipelined window over a RANGE frame with both edges bounded, the
+  route makes native's fetches by asking native's own RANGE edge code
+  (`RangeFrameWindowProcessor`) at the points where native's Next asks it,
+  so an edge error such as a 1690 overflow fails the same Next as natively.
+  TiForth evaluates the same edges with its own comparator, which can fail
+  on an earlier Next than native does; the route then fails no later than
+  native, but possibly sooner.
+- For a RANGE frame with one unbounded edge, the route fetches by the
+  partition rule (the page holding the next partition's first row), which
+  makes native's fetches but does not evaluate the bounded edge while
+  fetching. An error in that edge is raised only by TiForth's own
+  evaluation, not at the Next where native raises it.
 
 ## Fallback reasons
 

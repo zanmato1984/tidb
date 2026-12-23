@@ -30,7 +30,7 @@ use tidb_exprctx::Columns;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound};
 
 /// Go `chunk.Row`: a row of a retained child chunk.
-pub(crate) type RowRef = (Arc<Chunk>, usize);
+pub type RowRef = (Arc<Chunk>, usize);
 
 /// The `chunk.Row` a retained row names.
 pub(crate) fn row(row: &RowRef) -> Row<'_> {
@@ -374,14 +374,18 @@ impl WindowProcessor for RowFrameWindowProcessor {
 }
 
 /// Go `rangeFrameWindowProcessor`.
-pub(crate) struct RangeFrameWindowProcessor {
+pub struct RangeFrameWindowProcessor {
     pub(crate) window_funcs: Vec<Box<dyn AggFunc>>,
     pub(crate) partial_results: Vec<PartialResult>,
     pub(crate) start: FrameBound,
     pub(crate) end: FrameBound,
-    pub(crate) cur_row_idx: u64,
-    pub(crate) last_start_offset: u64,
-    pub(crate) last_end_offset: u64,
+    /// Go `curRowIdx`: the current row's index in the rows the edges are
+    /// asked over.
+    pub cur_row_idx: u64,
+    /// Go `lastStartOffset`: where `get_start_offset` resumes its scan.
+    pub last_start_offset: u64,
+    /// Go `lastEndOffset`: where `get_end_offset` resumes its scan.
+    pub last_end_offset: u64,
     pub(crate) order_by_cols: Vec<Column>,
     /// Go `expectedCmpResult`: decides if one value is included in the
     /// frame.
@@ -389,7 +393,26 @@ pub(crate) struct RangeFrameWindowProcessor {
 }
 
 impl RangeFrameWindowProcessor {
-    fn get_start_offset(&mut self, ctx: &AggFuncUpdateContext, rows: &[RowRef]) -> Result<u64, ExecError> {
+    /// A processor of the RANGE frame `start` .. `end` over
+    /// `order_by_cols`, at the first row, with no window function
+    /// (`builder::range_frame_processor` sets it up).
+    pub fn new(start: FrameBound, end: FrameBound, order_by_cols: Vec<Column>, expected_cmp_result: i64) -> Self {
+        Self {
+            window_funcs: Vec::new(),
+            partial_results: Vec::new(),
+            start,
+            end,
+            cur_row_idx: 0,
+            last_start_offset: 0,
+            last_end_offset: 0,
+            order_by_cols,
+            expected_cmp_result,
+        }
+    }
+
+    /// Go `getStartOffset`: the frame's first row of row `cur_row_idx` of
+    /// `rows`, scanning on from `last_start_offset`.
+    pub fn get_start_offset(&mut self, ctx: &AggFuncUpdateContext, rows: &[RowRef]) -> Result<u64, ExecError> {
         if self.start.unbounded {
             return Ok(0);
         }
@@ -419,7 +442,9 @@ impl RangeFrameWindowProcessor {
         Ok(self.last_start_offset)
     }
 
-    fn get_end_offset(&mut self, ctx: &AggFuncUpdateContext, rows: &[RowRef]) -> Result<u64, ExecError> {
+    /// Go `getEndOffset`: the row after the frame's last of row
+    /// `cur_row_idx` of `rows`, scanning on from `last_end_offset`.
+    pub fn get_end_offset(&mut self, ctx: &AggFuncUpdateContext, rows: &[RowRef]) -> Result<u64, ExecError> {
         let num_rows = rows.len() as u64;
         if self.end.unbounded {
             return Ok(num_rows);
