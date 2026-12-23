@@ -2613,7 +2613,7 @@ impl Source {
             None => usize::try_from(input.chunk.memory_usage()).unwrap_or(0),
         };
         kept._charge = Some(
-            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_PASSTHROUGH, None)
+            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_KEPT_READ, None)
                 .map_err(|error| diagnostic(statement, error))?,
         );
         kept.charged = bytes;
@@ -2677,8 +2677,9 @@ impl Source {
 
 /// The statement-memory site of the native input pages the window route
 /// keeps in its result chunks (`WindowResult`), from the read until the
-/// Next that returns them.
-const WINDOW_PASSTHROUGH: SiteId = SiteId::host(0x4914);
+/// Next that returns them, with or without passthrough columns, as native
+/// `fetch_child` holds each fetched child chunk through its result chunk.
+const WINDOW_KEPT_READ: SiteId = SiteId::host(0x4914);
 
 /// The statement-memory site of the result chunks a window route's Next
 /// filled for later Nexts, as the native window fills its result chunks
@@ -2687,7 +2688,7 @@ const WINDOW_PASSTHROUGH: SiteId = SiteId::host(0x4914);
 const WINDOW_LOOK_AHEAD: SiteId = SiteId::host(0x4915);
 
 /// The bytes the window route charges for a read Chunk it keeps for its
-/// passthrough columns `kept` (`WINDOW_PASSTHROUGH`): the Chunk's, its
+/// passthrough columns `kept` (`WINDOW_KEPT_READ`): the Chunk's, its
 /// other columns but column 0 (which carries its physical row count)
 /// counted as empty. Those are the columns TiForth reads; the result chunk
 /// that keeps the read holds them too, uncharged.
@@ -2838,7 +2839,8 @@ impl RowsEdge {
         match self {
             Self::Preceding(rows) => row.saturating_sub(rows),
             Self::CurrentRow => row,
-            Self::Following(rows) => row.saturating_add(rows),
+            // Native `get_start` adds with `wrapping_add`.
+            Self::Following(rows) => row.wrapping_add(rows),
         }
     }
 
@@ -2848,7 +2850,8 @@ impl RowsEdge {
             Self::Preceding(rows) if row >= rows => row - rows + 1,
             Self::Preceding(_) => 0,
             Self::CurrentRow => row.saturating_add(1),
-            Self::Following(rows) => row.saturating_add(rows).saturating_add(1),
+            // Native `get_end` adds with `wrapping_add`.
+            Self::Following(rows) => row.wrapping_add(rows).wrapping_add(1),
         }
     }
 }
@@ -5215,7 +5218,7 @@ mod passthrough_tests {
                 tidb_tiforth_statement::retain_bytes_on(
                     &statement,
                     bytes,
-                    WINDOW_PASSTHROUGH,
+                    WINDOW_KEPT_READ,
                     None,
                 )
                 .unwrap(),
