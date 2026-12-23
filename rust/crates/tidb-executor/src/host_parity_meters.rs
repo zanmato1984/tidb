@@ -2454,18 +2454,24 @@ fn partition_window_route_at_one_task() {
     // 177172 since TiForth #589 changed four window files: 568 B below
     // 177740, which returns when only those files are reverted on this host
     // (#refine:#114, msg c8b80d43).
-    // #229 r4 and design A, re-derived, unchanged: the barrier waits on no
-    // read here (every sorted page is known, and the reads ended, before
-    // the first output page), its reads keep no result chunk (no read-time
-    // charge), and its `1 FOLLOWING .. 2 FOLLOWING` frame makes each Next
-    // fetch the next page only, whose row count is known
-    // (`NativeFetches::unseen`), so no Next fills a page ahead (no
-    // `WINDOW_LOOK_AHEAD` charge): the same takes and fetches, at the same
-    // Nexts, as before.
-    // TODO(#229): r4's read hold (no read before the first Next) moved the
-    // run's start, which this re-derivation assumes does not move the peak;
-    // a run decides.
-    assert_eq!(route.peak, 177172);
+    // 177740 since #229's base (0b08bca8c4) took the window's reader chunks as
+    // the native Sort it replaces: a new pooled chunk for every fetch, the EOF
+    // fetch's included, so the reader chunk held at the peak is 3 BIGINT columns
+    // at capacity 32 (3 x 380 = 1140) where the reused chunk had shrunk to the
+    // last 8-row page (192 + 192 + 188 = 572): +568.
+    // 180696 since #229 returned the native window's result chunks (eeb096888f):
+    // the peak is in the window's 30th Next, while the outer Sort holds the
+    // first 29 result chunks. Their JSON column is now the result chunk's own,
+    // taken at capacity 0 (null bitmap 8, offsets 64 x 8, data 1152 or 1408:
+    // 1784 or 2040 B) rather than written into the Sort's capacity-32 chunk
+    // (4 + 264 + 1408: 1788 B). 12 of those 29 chunks are +252 and 17 are -4:
+    // +2956. The outer Sort then ends at the native run's 112000 B.
+    // #229 r4, design A and RANGE, re-derived, unchanged (a run agrees): the
+    // read hold is the plain window's (this route held its reads since
+    // eeb096888f), the barrier waits on no read (the reads ended before the
+    // first output page), no read keeps a result chunk and no Next fills a
+    // page ahead.
+    assert_eq!(route.peak, 180696);
 }
 
 // The Shuffle and its window workers stay native across frame and spill
