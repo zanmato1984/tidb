@@ -55,6 +55,17 @@
 //!   `utf8mb4_general_ci` VARCHAR(8) word distinct within its 257-row
 //!   partition and out of `id` order there (ROW_NUMBER compares no ORDER BY
 //!   key, so a `_ci` one routes).
+//! - `range_json` (#229): `JSON_ARRAYAGG(id) OVER (PARTITION BY g ORDER BY
+//!   o RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING)` over BIGINT, 257-row
+//!   partitions, [`RANGE_PEERS`] rows sharing each `o`
+//!   (`o = id % 257 / RANGE_PEERS`), so a frame spans up to 16 rows over
+//!   four peer groups; with `tidb_enable_pipelined_window_function` forced
+//!   on (`with_pipelined_window_exec(true)`), so the route mirrors the
+//!   PipelinedWindowExec's RANGE fetches (`FetchRule::Range`). Its value is
+//!   the JSON array, not a number: the checksum term of a row is
+//!   [`cell_hash`] of the JSON cell's bytes (type code and binary value), and
+//!   the generator's is the same hash of the array native's JSON_ARRAYAGG
+//!   encodes (`BinaryJSON::from_typed_value` of the frame's ids, in id order).
 //!
 //! No statement has an outer ORDER BY, so the Window is the plan's root
 //! over the ordered TableReader in both arms. The session's chunk size is
@@ -90,7 +101,8 @@
 //! three. The routed arm runs with `tiforth_window_probe` active, which
 //! costs one mutex lock per input and per output page (256 per sample at
 //! the defaults); the probe proves the route each sample took: TiForth's
-//! ROW_NUMBER pipe in the routed arm, no TiForth window in the native arm.
+//! ROW_NUMBER pipe (`range_json`: its JSON_ARRAYAGG pipe) in the routed arm,
+//! no TiForth window in the native arm.
 //!
 //! # Rounds
 //!
@@ -134,6 +146,8 @@ const PARTITION: usize = 257;
 const CHUNK: usize = 512;
 /// Rows per INSERT statement of the setup.
 const INSERT_BATCH: usize = 2048;
+/// Rows sharing each ORDER BY value `o` of `range_json`'s partitions.
+const RANGE_PEERS: usize = 4;
 const TRACE_CONTROLS: [&str; 2] = [
     "TIFORTH_EXPERIMENT_SQL_UDF",
     "TIFORTH_EXPERIMENT_SQL_SESSION_TRACE",
@@ -149,13 +163,54 @@ fn mix(id: i64, rn: i64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A row's checksum value of a JSON cell: its bytes (type code, then the
+/// binary value) folded eight at a time, with their length.
+#[inline(always)]
+fn cell_hash(bytes: &[u8]) -> i64 {
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut hash = 0xCBF2_9CE4_8422_2325u64 ^ bytes.len() as u64;
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        hash = (hash ^ word).wrapping_mul(PRIME).rotate_left(29);
+    }
+    for &byte in words.remainder() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(PRIME);
+    }
+    hash as i64
+}
+
+/// The window function a shape times, and the value its checksum folds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Function {
+    /// ROW_NUMBER: the number.
+    RowNumber,
+    /// JSON_ARRAYAGG: [`cell_hash`] of the JSON cell.
+    JsonArrayAgg,
+}
+
+impl Function {
+    /// The name of the TiForth window pipe the routed arm runs.
+    fn operator(self) -> &'static str {
+        match self {
+            Function::RowNumber => "ROW_NUMBER",
+            Function::JsonArrayAgg => "JSON_ARRAYAGG",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Shape {
     name: &'static str,
     table: Table,
     sql: &'static str,
-    /// The `id` column's position in the result; ROW_NUMBER is the last.
+    /// The `id` column's position in the result; the window function's
+    /// value is the last.
     id_column: usize,
+    function: Function,
+    /// `tidb_enable_pipelined_window_function` for this shape; None keeps
+    /// the statement context's default (on, as Go's).
+    pipelined: Option<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -177,62 +232,92 @@ enum Table {
     /// `rc (g, s, id)`: `g = id / 257`, `s` a `utf8mb4_general_ci` word
     /// distinct within `g` ([`ci_order_word`]).
     CiOrder,
+    /// `rr (g, o, id)`: `g = id / 257`, `o` [`range_order`], shared by
+    /// [`RANGE_PEERS`] rows.
+    RangePeers,
 }
 
-const SHAPES: [Shape; 9] = [
+const SHAPES: [Shape; 10] = [
     Shape {
         name: "reference",
         table: Table::Bigint,
         sql: "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rg",
         id_column: 1,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "no_order",
         table: Table::Bigint,
         sql: "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g) AS rn FROM rg",
         id_column: 1,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "desc",
         table: Table::Bigint,
         sql: "SELECT g, id, ROW_NUMBER() OVER (ORDER BY g DESC, id DESC) AS rn FROM rg",
         id_column: 1,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "two_keys_bin",
         table: Table::TwoKeysBin,
         sql: "SELECT s, d, id, ROW_NUMBER() OVER (PARTITION BY s, d ORDER BY id) AS rn FROM rk",
         id_column: 2,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "mixed_bin",
         table: Table::MixedBin,
         sql: "SELECT s, d, id, x, t, e, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM rm",
         id_column: 2,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "bin_key",
         table: Table::BinKey,
         sql: "SELECT s, id, ROW_NUMBER() OVER (PARTITION BY s ORDER BY id) AS rn FROM rb",
         id_column: 1,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "dec_key",
         table: Table::DecKey,
         sql: "SELECT d, id, ROW_NUMBER() OVER (PARTITION BY d ORDER BY id) AS rn FROM rd",
         id_column: 1,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "ref_pass",
         table: Table::RefPass,
         sql: "SELECT g, id, x, t, e, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rx",
         id_column: 1,
+        function: Function::RowNumber,
+        pipelined: None,
     },
     Shape {
         name: "ci_order",
         table: Table::CiOrder,
         sql: "SELECT g, s, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY s, id) AS rn FROM rc",
         id_column: 2,
+        function: Function::RowNumber,
+        pipelined: None,
+    },
+    Shape {
+        name: "range_json",
+        table: Table::RangePeers,
+        sql: "SELECT g, o, id, JSON_ARRAYAGG(id) OVER (PARTITION BY g ORDER BY o \
+              RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) AS j FROM rr",
+        id_column: 2,
+        function: Function::JsonArrayAgg,
+        pipelined: Some(true),
     },
 ];
 
@@ -247,6 +332,12 @@ fn word(prefix: char, p: usize) -> String {
 /// order, so ORDER BY s, id is not the `id` order.
 fn ci_order_word(id: usize) -> usize {
     (id % PARTITION) * 131 % PARTITION
+}
+
+/// `rr`'s `o` for row `id`: [`RANGE_PEERS`] consecutive ids of a 257-row
+/// partition share it, in `id` order.
+fn range_order(id: usize) -> usize {
+    id % PARTITION / RANGE_PEERS
 }
 
 /// `rm`'s `d` in cents: varies inside a partition, so ORDER BY d, id is not
@@ -323,6 +414,11 @@ impl Table {
                  id BIGINT NOT NULL, PRIMARY KEY (g, s, id) CLUSTERED)",
                 "rc",
             ),
+            Table::RangePeers => (
+                "CREATE TABLE rr (g BIGINT NOT NULL, o BIGINT NOT NULL, id BIGINT NOT NULL, \
+                 PRIMARY KEY (g, o, id) CLUSTERED)",
+                "rr",
+            ),
         };
         let row = |id: usize| {
             let p = id / PARTITION;
@@ -347,6 +443,7 @@ impl Table {
                 Table::DecKey => format!("({},{id})", decimal(p as i64 * 125 - 10_000)),
                 Table::RefPass => format!("({p},{id},{})", passthrough(id)),
                 Table::CiOrder => format!("({p},'{}',{id})", word('s', ci_order_word(id))),
+                Table::RangePeers => format!("({p},{},{id})", range_order(id)),
             }
         };
         let mut statements = vec![create.to_owned()];
@@ -360,8 +457,9 @@ impl Table {
 }
 
 impl Shape {
-    /// The ROW_NUMBER each `id` must get, from the data generator. Each
-    /// partition holds 257 ids but the last, which holds what is left.
+    /// The value each `id` must get, from the data generator: its
+    /// ROW_NUMBER, or for `range_json` the [`cell_hash`] of its JSON array.
+    /// Each partition holds 257 ids but the last, which holds what is left.
     fn expected(&self, rows: usize) -> Vec<i64> {
         let mut numbers = vec![0; rows];
         // Numbers each partition's ids in the order of `key(id)`, then `id`.
@@ -392,6 +490,29 @@ impl Shape {
             "desc" => {
                 for (id, number) in numbers.iter_mut().enumerate() {
                     *number = (rows - id) as i64;
+                }
+            }
+            // RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING over `o`: the rows of
+            // the partition whose `o` is within [o - 1, o + 2], in the order
+            // the reader delivers them (ascending id, which `o` follows),
+            // each a JSON integer, as native's JSON_ARRAYAGG encodes them
+            // (`create_binary_json_with_check`).
+            "range_json" => {
+                use tidb_datatype::{BinaryJSON, BinaryJSONValue};
+                for (id, value) in numbers.iter_mut().enumerate() {
+                    let first = id / PARTITION * PARTITION;
+                    let last = rows.min(first + PARTITION);
+                    let o = range_order(id) as i64;
+                    let frame = (first..last)
+                        .filter(|&member| {
+                            let k = range_order(member) as i64;
+                            o - 1 <= k && k <= o + 2
+                        })
+                        .map(|member| BinaryJSONValue::Int64(member as i64))
+                        .collect();
+                    let json = BinaryJSON::from_typed_value(&BinaryJSONValue::Array(frame))
+                        .unwrap_or_else(|e| panic!("range_json id {id}: {e:?}"));
+                    *value = cell_hash(&json.encoded());
                 }
             }
             other => unreachable!("shape {other}"),
@@ -466,9 +587,12 @@ impl Fixture {
     fn run(&self, shape: &Shape, routed: bool, record: bool) -> Outcome {
         self.session.set_tiforth_enabled(routed);
         let coll = Arc::new(RuntimeStatsColl::new(None));
-        let ctx = self
+        let mut ctx = self
             .ctx()
             .with_executor_runtime_stats_source(Some(coll.clone()));
+        if let Some(pipelined) = shape.pipelined {
+            ctx = ctx.with_pipelined_window_exec(pipelined);
+        }
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
             panic!("not a query: {}", shape.sql)
         };
@@ -488,8 +612,9 @@ impl Fixture {
         .unwrap_or_else(|e| panic!("{}: open: {e:?}", shape.sql));
         let open_ns = u64::try_from(started.elapsed().as_nanos()).unwrap();
 
-        // ROW_NUMBER is the result's last column.
+        // The window function's value is the result's last column.
         let rn_column = result.columns().len() - 1;
+        let json = shape.function == Function::JsonArrayAgg;
         let mut chunk = result.new_chunk();
         let mut checksum = 0u64;
         let mut rows = 0usize;
@@ -505,7 +630,12 @@ impl Fixture {
             }
             for index in 0..count {
                 let row = chunk.get_row(index);
-                let (id, rn) = (row.get_int64(id_column), row.get_int64(rn_column));
+                let id = row.get_int64(id_column);
+                let rn = if json {
+                    cell_hash(&row.get_bytes(rn_column))
+                } else {
+                    row.get_int64(rn_column)
+                };
                 checksum = checksum.wrapping_add(mix(id, rn));
                 if record {
                     numbers.push((id, rn));
@@ -637,7 +767,7 @@ fn row_number_route_timing() {
                 for routed in order {
                     let outcome = fixture.run(shape, routed, false);
                     let route = match outcome.operator.as_deref() {
-                        Some("ROW_NUMBER") => "tiforth",
+                        Some(operator) if operator == shape.function.operator() => "tiforth",
                         None => "native",
                         Some(other) => panic!("{}: unexpected TiForth window {other}", shape.name),
                     };
