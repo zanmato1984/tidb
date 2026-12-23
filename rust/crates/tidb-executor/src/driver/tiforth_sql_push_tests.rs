@@ -1098,6 +1098,221 @@ fn a_per_read_outlet_returns_a_result_chunk_once_the_read_after_it_ran() {
     writer.join().unwrap();
 }
 
+// A window route's Next fails, its result chunk's rows undelivered, when
+// the read after that chunk failed (#229 design A, ruling 4): the native
+// window's Next fails when a fetch past the chunk it would return fails
+// (`window.rs` `next`: `consume_one_group`'s error; `pipelined_window.rs`
+// `next`: `get_rows_in_partition`'s), its prepared chunks unreturned. A
+// chunk whose read after it ran goes first. Before design A the failure
+// let the chunk go as if the read after it had run.
+#[test]
+fn a_per_read_outlet_fails_the_take_whose_read_after_failed() {
+    let outlet = Arc::new(Outlet::new(3, Proof::Off, Arc::default()).filled(8));
+    outlet.per_read();
+    let statement = crate::StatementMemory::default();
+    outlet.result_rows(3);
+    outlet.result_rows(2);
+    let (writer, taken) = filled_writer(&outlet, 8);
+    until_writer_waits(&outlet, 3);
+    publish_now(&outlet, filled_page(0, 3), &statement);
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken by its chunk's rows")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, [0, 1, 2], "the chunk whose read after it ran");
+    writer.join().unwrap();
+    // The last chunk's rows are queued; the read after it fails.
+    let (writer, taken) = filled_writer(&outlet, 8);
+    until_writer_waits(&outlet, 2);
+    publish_now(&outlet, filled_page(3, 2), &statement);
+    outlet.fail_producer(&statement, ExecError::internal("injected read failure"));
+    let error = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken by the failure")
+        .expect_err("the chunk went out though the read after it failed");
+    writer.join().unwrap();
+    let error = crate::driver::DriverError::from(error).to_mysql_error();
+    assert!(
+        error.message.contains("injected read failure"),
+        "{}",
+        error.message
+    );
+}
+
+/// The last fetch `NativeFetches` answers for each of `keys`' pages (one
+/// BIGINT partition key per row), the window over `frame`, `pipelined` or
+/// not, partitioned by that key: each page is seen once fetched, and the
+/// fetch after the last ends the input, as the window route's reads.
+fn native_fetch_targets(
+    keys: &[&[i64]],
+    frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
+    pipelined: bool,
+) -> Vec<usize> {
+    use tidb_expr::expression::Expression;
+    let ctx = crate::StmtContext::for_query();
+    let mut key = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
+    key.index = 0;
+    let plan = NativeFetchPlan::of(
+        vec![Expression::Column(key)],
+        frame.as_ref(),
+        true,
+        pipelined,
+        &ctx,
+    );
+    let mut fetches = NativeFetches::new(&plan);
+    let page = |keys: &[i64]| {
+        let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], keys.len(), 32);
+        for &key in keys {
+            page.append_int64(0, key);
+        }
+        page
+    };
+    let mut fetched = 1;
+    fetches.see(&page(keys[0])).unwrap();
+    (1..=keys.len())
+        .map(|delivered| loop {
+            match fetches.step(delivered, fetched) {
+                FetchStep::Done => break fetched,
+                FetchStep::Fetch => {
+                    fetched += 1;
+                    match keys.get(fetched - 1) {
+                        Some(keys) => fetches.see(&page(*keys)).unwrap(),
+                        None => fetches.end(keys.len()),
+                    }
+                }
+                FetchStep::See => panic!("page {delivered}: a fetched page not seen"),
+            }
+        })
+        .collect()
+}
+
+// #229 design A: the native window's fetches, by its own condition, over
+// pages of 4, 4, 4 and 2 rows whose partitions are rows 0..6, 6..12 and
+// 12..14 (native's group checker, `VecGroupChecker`). The WindowExec (and
+// the PipelinedWindowExec over an unbounded frame) fetches to the end of
+// the partition of each page's last row (`window.rs` `consume_one_group`):
+// page 2's partition ends in page 4. The PipelinedWindowExec over a ROWS
+// frame fetches to the row its last row's frame needs, or the partition's
+// end: `1 FOLLOWING .. 5 FOLLOWING` for row 7 needs row 12, past page 3;
+// `CURRENT ROW` and `2 PRECEDING .. CURRENT ROW` the page after only. A
+// partition that ends with the input ends at the fetch that ends it (5).
+#[test]
+fn native_fetches_follow_the_native_windows_condition() {
+    use tidb_planner_core_operator_logicalop::window::{
+        BoundType, FrameBound, FrameType, WindowFrame,
+    };
+    let keys: [&[i64]; 4] = [&[1, 1, 1, 1], &[1, 1, 2, 2], &[2, 2, 2, 2], &[3, 3]];
+    let bound = |bound_type, num, unbounded| FrameBound {
+        bound_type,
+        num,
+        unbounded,
+        ..FrameBound::default()
+    };
+    let rows = |start, end| {
+        Some(WindowFrame {
+            frame_type: FrameType::Rows,
+            start: Some(start),
+            end: Some(end),
+        })
+    };
+    let current = || bound(BoundType::CurrentRow, 0, false);
+    let cases = [
+        ("WindowExec", None, false, vec![2, 4, 4, 5]),
+        (
+            "WindowExec over a bounded frame",
+            rows(current(), current()),
+            false,
+            vec![2, 4, 4, 5],
+        ),
+        ("pipelined, no frame", None, true, vec![2, 4, 4, 5]),
+        (
+            "pipelined, UNBOUNDED PRECEDING .. CURRENT ROW",
+            rows(bound(BoundType::Preceding, 0, true), current()),
+            true,
+            vec![2, 4, 4, 5],
+        ),
+        (
+            "pipelined, CURRENT ROW",
+            rows(current(), current()),
+            true,
+            vec![2, 3, 4, 5],
+        ),
+        (
+            "pipelined, 1 FOLLOWING .. 5 FOLLOWING",
+            rows(
+                bound(BoundType::Following, 1, false),
+                bound(BoundType::Following, 5, false),
+            ),
+            true,
+            vec![2, 4, 4, 5],
+        ),
+        (
+            "pipelined, 2 PRECEDING .. CURRENT ROW",
+            rows(bound(BoundType::Preceding, 2, false), current()),
+            true,
+            vec![2, 3, 4, 5],
+        ),
+        (
+            "pipelined, RANGE (one fetch ahead, not mirrored)",
+            Some(WindowFrame {
+                frame_type: FrameType::Ranges,
+                start: Some(current()),
+                end: Some(bound(BoundType::Following, 5, false)),
+            }),
+            true,
+            vec![2, 3, 4, 5],
+        ),
+    ];
+    for (name, frame, pipelined, expected) in cases {
+        assert_eq!(
+            native_fetch_targets(&keys, frame, pipelined),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+// The partition window knows the row counts of its sorted pages before it
+// sees their rows (`NativeFetches::unseen`): a target that turns on no key
+// of the next page is known without looking at it, so its Next takes no
+// page ahead.
+#[test]
+fn native_fetches_need_not_see_a_page_whose_keys_do_not_matter() {
+    let ctx = crate::StmtContext::for_query();
+    let following = |num| tidb_planner_core_operator_logicalop::window::FrameBound {
+        bound_type: tidb_planner_core_operator_logicalop::window::BoundType::Following,
+        num,
+        ..Default::default()
+    };
+    let frame = tidb_planner_core_operator_logicalop::window::WindowFrame {
+        frame_type: tidb_planner_core_operator_logicalop::window::FrameType::Rows,
+        start: Some(following(1)),
+        end: Some(following(2)),
+    };
+    let plan = NativeFetchPlan::of(Vec::new(), Some(&frame), true, true, &ctx);
+    let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], 4, 32);
+    for row in 0..4 {
+        page.append_int64(0, row);
+    }
+    for known in [false, true] {
+        let mut fetches = NativeFetches::new(&plan);
+        fetches.see(&page).unwrap();
+        if known {
+            fetches.unseen([4, 4]);
+        }
+        assert_eq!(fetches.step(1, 1), FetchStep::Fetch, "known {known}");
+        // Row 3's frame ends at row 5: on page 2 whatever its keys, or past
+        // a partition that ends there.
+        let next = if known {
+            FetchStep::Done
+        } else {
+            FetchStep::See
+        };
+        assert_eq!(fetches.step(1, 2), next, "known {known}");
+    }
+}
+
 // The run reads ahead of the writer by at most the one page a sink task
 // holds: no page is accepted while no writer waits, whether the writer left
 // the rest of a page queued or took its last page whole.
@@ -5625,6 +5840,41 @@ fn window_tcp_hold_failing_delivers_no_row() {
             Some(&(32, false)),
             "a taken page outlived the Next: {pages:?}"
         );
+        executor.close().unwrap();
+        drop(executor);
+        assert_eq!(parent.bytes_consumed(), 0);
+    });
+}
+
+// #229 design A, ruling 4: an error on a page the route reads ahead fails
+// the Next that reads it. `ROW_NUMBER() OVER (ORDER BY a)`, one partition
+// of 64 rows (reads of 32 and 32, then a storage failure where the read
+// that ends the input would run): the native WindowExec's first Next
+// consumes the whole partition (`window.rs` `consume_one_group`,
+// `meet_last_group`), so it fetches through that third read and fails,
+// returning no row. The route's first Next takes the second read's rows
+// ahead (`Run::look_ahead`), which wait for the read after them, and fails
+// with it, its chunk empty; no later Next returns a row. Fetching one read
+// ahead (#229 r4), the first Next returned the first read's 32 rows.
+#[test]
+fn window_route_fails_the_next_whose_read_ahead_fails() {
+    in_time(Duration::from_secs(30), || {
+        let (mut executor, parent, steps) = scripted_reader();
+        let ctx = crate::StmtContext::for_query();
+        let (binding, meta) = row_number_window(executor.meta.schema(), &ctx);
+        into_window_route(&mut executor, binding, meta);
+        steps.send(Ok(rows_in(0..64, true))).unwrap();
+        steps.send(Err(storage_failure())).unwrap();
+        drop(steps);
+        executor.open().unwrap();
+        let mut req = executor.new_chunk();
+        req.set_required_rows(32, executor.max_chunk_size());
+        let failed = executor
+            .next(&mut req)
+            .expect_err("the first Next returned a chunk though a read it makes failed");
+        let error = crate::driver::DriverError::from(failed).to_mysql_error();
+        assert_eq!(error.code, 1205, "{error:?}");
+        assert_eq!(req.num_rows(), 0, "rows left in the chunk of a failed Next");
         executor.close().unwrap();
         drop(executor);
         assert_eq!(parent.bytes_consumed(), 0);

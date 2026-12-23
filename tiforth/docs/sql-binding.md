@@ -62,6 +62,20 @@ worker counts and the elapsed time of the route. Individual worker times and
 task counts are zero because the route does not measure them separately.
 With collection disabled, the adapter leaves the executor unwrapped.
 
+## Window routes: known differences from the native window
+
+The window routes return result chunks to the session's chunk pool in the
+native order, with the same capacities, except in the case below.
+
+- Under a LIMIT that closes after a Next of the pipelined window, the native
+  PipelinedWindowExec has already written the rows it could compute from the
+  page it fetched ahead into that page's result chunk (`produce` in `next`),
+  so that chunk returns to the pool written. The window route writes a result
+  chunk only from TiForth's rows at the Next that returns it, so the same
+  chunk returns unwritten and the next statement's first 8-byte column has no
+  capacity. The test `tests_window_pool` pins this difference
+  (`LIMIT_PIPELINED`) and measures the next statement's memory against native.
+
 ## Fallback reasons
 
 Every binder refusal is one `tiforth_binding::Refusal`. It names the reason,

@@ -1794,6 +1794,19 @@ fn window_route_reads_against_native() {
         } else {
             let input = window(&route) - window_output(delivered);
             assert_window_input(name, input, delivered, units(&route, "TableReaderExecutor"));
+            // #229 design A: each Next makes the native window's fetches,
+            // and no read runs past them (the outlet takes no page while the
+            // writer does not wait). ROW_NUMBER's pipelined frame (ROWS
+            // CURRENT ROW .. CURRENT ROW) needs the page after the one a Next
+            // returns, as TiForth's ROW_NUMBER, which emits each page as it
+            // reads it, so the window reads native's rows.
+            // TODO(#229): JSON_ARRAYAGG over `1 FOLLOWING .. 24 FOLLOWING`
+            // needs the page after too, natively, but the route's Next also
+            // waits for TiForth's framed pipe to emit its page, which may
+            // read further first: not derived here, so only bounded above.
+            if !name.starts_with("json") {
+                assert_eq!(window(&route), window(&native), "{name}");
+            }
         }
     }
 }
@@ -2090,6 +2103,9 @@ fn partition_window_route_units() {
     }
     let expected: Value = serde_json::from_str(PARTITION_WINDOW_UNITS).unwrap();
     for (name, units) in expected.as_object().unwrap() {
+        // #229 design A, re-derived, unchanged: `wide_frame`'s Next 31
+        // also takes the fetch that ends the sorted rows (row 991's frame
+        // reaches past the last), which returns no row.
         assert_eq!(&cases[name]["executor_l2"], units, "{name}");
         // The window fills each chunk across partitions as the native
         // window does: 31 chunks of 32 rows, then 8.
@@ -2438,6 +2454,17 @@ fn partition_window_route_at_one_task() {
     // 177172 since TiForth #589 changed four window files: 568 B below
     // 177740, which returns when only those files are reverted on this host
     // (#refine:#114, msg c8b80d43).
+    // #229 r4 and design A, re-derived, unchanged: the barrier waits on no
+    // read here (every sorted page is known, and the reads ended, before
+    // the first output page), its reads keep no result chunk (no read-time
+    // charge), and its `1 FOLLOWING .. 2 FOLLOWING` frame makes each Next
+    // fetch the next page only, whose row count is known
+    // (`NativeFetches::unseen`), so no Next fills a page ahead (no
+    // `WINDOW_LOOK_AHEAD` charge): the same takes and fetches, at the same
+    // Nexts, as before.
+    // TODO(#229): r4's read hold (no read before the first Next) moved the
+    // run's start, which this re-derivation assumes does not move the peak;
+    // a run decides.
     assert_eq!(route.peak, 177172);
 }
 
@@ -2590,8 +2617,12 @@ const WINDOW_UNITS: &str = r#"{
   "under_limit": {}
 }"#;
 // The native window's reads under the LIMIT (TiForth off). A TiForth run
-// reads 64 or 96, on A3.1 as well: whether its producer read one more page
-// before the writer's last take.
+// read 64 or 96 before #229 r4 (whether its producer read one more page
+// before the writer's last take); since the read-after barrier it reads 96,
+// as native: its second Next returns once the third read ran. #229 design A
+// (re-derived, unchanged): ROW_NUMBER's frame under the pipelined window,
+// ROWS CURRENT ROW .. CURRENT ROW, needs the page after each returned page
+// and no more (`NativeFetches::target`), so no Next takes a page ahead.
 #[cfg(feature = "tiforth")]
 const NATIVE_UNDER_LIMIT_READS: u64 = 96;
 

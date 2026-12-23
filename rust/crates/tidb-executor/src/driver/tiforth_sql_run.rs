@@ -1605,6 +1605,24 @@ impl StatementRound {
         written
     }
 
+    /// A window run's Next returned a result chunk: the fetches its native
+    /// window makes past it before that Next returns (`Run::look_ahead`),
+    /// the partition window's through `fetch`.
+    pub(in crate::driver::physical_builder) fn look_ahead(
+        &mut self,
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        boundary: &Boundary,
+        fetch: &mut dyn FnMut() -> Result<bool, ExecError>,
+    ) -> Result<(), ExecError> {
+        let statement = self.run.scope.statement.clone();
+        let fetched = self
+            .run
+            .look_ahead(&statement, output, types, boundary, fetch);
+        self.step_scope.0.flush();
+        fetched
+    }
+
     /// The writer stopped: no further steps start, and native transport
     /// is cancelled before the producer is joined.
     pub(in crate::driver::physical_builder) fn stop(&self, error: Option<ExecError>) {

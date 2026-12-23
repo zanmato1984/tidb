@@ -1137,105 +1137,196 @@ mod child_chunk_draws {
         }
     }
 
-    // A partition longer than a sorted page (the fixture's 64 rows are one
-    // partition of two 32-row pages) under a parent that takes a chunk of
-    // the window's output from the pool before each Next, as an outer Sort
-    // does (`SortExec::fetch_and_sort`). The route's Next that returns a
-    // result chunk takes one fetch of the sorted rows
-    // (`Source::fetch_after_delivery`, replayed here, its reads held until
-    // the first Next).
-    //
-    // - Pipelined, over a bounded frame (ROW_NUMBER's own, ROWS CURRENT ROW
-    //   .. CURRENT ROW; the route binds `n FOLLOWING .. m FOLLOWING`): a
-    //   result chunk is ready once the rows after it fill its frames, one
-    //   fetch ahead (`pipelined_window.rs` `first_result_chunk_not_ready`),
-    //   and the route takes the same chunks in the same order.
-    // - Not pipelined (the residual, #229 r4): the last group of a fetch
-    //   fetches the next one while the partition goes on to that fetch's end
-    //   (`window.rs` `consume_one_group`, `meet_last_group`), so the first
-    //   Next takes every page of the partition and the fetch that ends it;
-    //   the route takes that last fetch in the second Next, after the
-    //   parent's chunk. The same draws, two swapped: pinned, so a route that
-    //   mirrors native fails here first.
-    #[test]
-    fn a_partition_window_route_over_a_partition_longer_than_a_page_under_a_drawing_parent() {
-        use tidb_planner_core_operator_logicalop::window::{
-            BoundType, FrameBound, FrameType, WindowFrame,
-        };
-        for pipelined in [false, true] {
-            let statement = crate::StatementMemory::default();
-            let (_, meta) = fixture(&statement);
-            let counts = Arc::new(Counts::default());
-            let output = window_meta(&meta);
-            // The parent's chunk of the window's output, from the pool.
-            let parent = |pool: &Arc<DrawnPool>| drop(pooled_meta(pool, &output).new_chunk());
-            let routed = Arc::new(DrawnPool::default());
-            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
-            let window = pooled_meta(&routed, &output);
-            let mut source = Source::new(
-                Box::new(child),
-                window_chunks(pipelined, &window, true),
-                &Arc::default(),
-                0,
-                Arc::default(),
-            );
-            // Before Next 1; then its reads, held until it.
-            parent(&routed);
-            assert_eq!(read_source(&mut source), 64);
-            // Nexts 1 and 2 return the two pages, each followed by the
-            // parent's next chunk; Next 3 returns nothing.
-            for _ in 0..2 {
-                assert!(source.fetch_after_delivery().unwrap());
-                parent(&routed);
-            }
-            assert!(!source.fetch_after_delivery().unwrap());
-            drop(source);
-            let native = Arc::new(DrawnPool::default());
-            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
-            let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
-            let sort = tidb_executor_sortexec::SortExec::new(
-                pooled_meta(&native, &meta),
-                Vec::new(),
-                Box::new(child),
-                ctx,
-                statement.clone(),
-            );
-            let current_row = || FrameBound {
-                bound_type: BoundType::CurrentRow,
-                ..FrameBound::default()
-            };
-            let frame = pipelined.then(|| WindowFrame {
-                frame_type: FrameType::Rows,
-                start: Some(current_row()),
-                end: Some(current_row()),
-            });
-            let mut window =
-                native_window_framed(&native, &meta, Box::new(sort), &statement, pipelined, frame);
-            window.open().unwrap();
-            let mut req = Chunk::new(window.ret_field_types(), 32, 32);
-            let mut rows = 0;
-            loop {
-                parent(&native);
-                window.next(&mut req).unwrap();
-                if req.num_rows() == 0 {
-                    break;
+    /// A sorted page of `rows` rows, as the partition window route's writer
+    /// writes it: the replays' windows have no PARTITION BY, so the values
+    /// do not matter.
+    fn sorted_page(rows: usize) -> Chunk {
+        let mut page = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], rows, rows);
+        for row in 0..rows {
+            page.append_int64(0, row as i64);
+        }
+        page
+    }
+
+    /// The partition window route's Next that returned sorted page `page`
+    /// (of `pages`, the rows of each), replayed over `source` as
+    /// `Run::look_ahead` runs it: the page is seen once written, then the
+    /// fetches its native window makes before that Next returns
+    /// (`NativeFetches::step`), each fetch a `Source::fetch_after_delivery`,
+    /// each page looked at ahead written and seen. The rows of the pages not
+    /// seen are known (`LookAhead::note_end`). `fetched`: the fetches of the
+    /// sorted rows taken so far.
+    fn replay_next(
+        source: &mut Source,
+        fetches: &mut NativeFetches,
+        fetched: &mut usize,
+        page: usize,
+        pages: &[usize],
+    ) {
+        if fetches.seen() < page {
+            fetches.see(&sorted_page(pages[page - 1])).unwrap();
+        }
+        loop {
+            fetches.unseen(pages[fetches.seen()..].iter().copied());
+            match fetches.step(page, *fetched) {
+                FetchStep::Done => return,
+                FetchStep::Fetch => {
+                    if !source.fetch_after_delivery().unwrap() {
+                        return;
+                    }
+                    *fetched += 1;
                 }
-                rows += req.num_rows();
-            }
-            window.close().unwrap();
-            assert_eq!(rows, 64, "pipelined {pipelined}");
-            let native = native.draws();
-            if pipelined {
-                assert_eq!(routed.draws(), native, "pipelined");
-            } else {
-                // S1, f1, T1, T2, T3, r1, f2, r2, f3, S2, S3 natively: the
-                // route takes f3 after S2.
-                assert_eq!(native.len(), 11, "not pipelined: {native:?}");
-                let mut predicted = native.clone();
-                predicted.swap(8, 9);
-                assert_eq!(routed.draws(), predicted, "not pipelined: the residual");
+                FetchStep::See => {
+                    let Some(&rows) = pages.get(fetches.seen()) else {
+                        return;
+                    };
+                    fetches.see(&sorted_page(rows)).unwrap();
+                }
             }
         }
+    }
+
+    /// The pool draws of the partition window route over the fixture's 64
+    /// rows (one partition of two 32-row sorted pages) under a parent that
+    /// takes a chunk of the window's output from the pool before each Next,
+    /// as an outer Sort does (`SortExec::fetch_and_sort`), then those of the
+    /// native window over `frame`, `pipelined` or not, over a Sort under the
+    /// same parent. The route's reads are held until its first Next; each
+    /// Next that returns a page makes its native window's fetches
+    /// (`replay_next`).
+    fn partition_longer_than_a_page(
+        pipelined: bool,
+        frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
+    ) -> (Vec<(String, usize)>, Vec<(String, usize)>) {
+        let statement = crate::StatementMemory::default();
+        let (_, meta) = fixture(&statement);
+        let counts = Arc::new(Counts::default());
+        let output = window_meta(&meta);
+        // The parent's chunk of the window's output, from the pool.
+        let parent = |pool: &Arc<DrawnPool>| drop(pooled_meta(pool, &output).new_chunk());
+        let routed = Arc::new(DrawnPool::default());
+        let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+        let window = pooled_meta(&routed, &output);
+        let mut source = Source::new(
+            Box::new(child),
+            window_chunks(pipelined, &window, true),
+            &Arc::default(),
+            0,
+            Arc::default(),
+        );
+        let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
+        let plan = NativeFetchPlan::of(Vec::new(), frame.as_ref(), false, pipelined, &ctx);
+        let mut fetches = NativeFetches::new(&plan);
+        // Before Next 1; then its reads, held until it.
+        parent(&routed);
+        assert_eq!(read_source(&mut source), 64);
+        // Every sorted page is known once the child ended
+        // (`Outlet::reads_ended`), and the first fetch was taken then.
+        let pages = [32, 32];
+        fetches.end(pages.len());
+        let mut fetched = 1;
+        // Nexts 1 and 2 return the two pages, each followed by the parent's
+        // next chunk; Next 3 returns nothing, every fetch taken.
+        for page in 1..=pages.len() {
+            replay_next(&mut source, &mut fetches, &mut fetched, page, &pages);
+            parent(&routed);
+        }
+        assert!(!source.fetch_after_delivery().unwrap());
+        drop(source);
+        let native = Arc::new(DrawnPool::default());
+        let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+        let sort = tidb_executor_sortexec::SortExec::new(
+            pooled_meta(&native, &meta),
+            Vec::new(),
+            Box::new(child),
+            crate::StmtContext::for_query_with_memory(statement.clone()),
+            statement.clone(),
+        );
+        let mut window =
+            native_window_framed(&native, &meta, Box::new(sort), &statement, pipelined, frame);
+        window.open().unwrap();
+        let mut req = Chunk::new(window.ret_field_types(), 32, 32);
+        let mut rows = 0;
+        loop {
+            parent(&native);
+            window.next(&mut req).unwrap();
+            if req.num_rows() == 0 {
+                break;
+            }
+            rows += req.num_rows();
+        }
+        window.close().unwrap();
+        assert_eq!(rows, 64, "pipelined {pipelined}");
+        (routed.draws(), native.draws())
+    }
+
+    /// A ROWS frame bound `start` .. `end`.
+    fn rows_frame(
+        start: tidb_planner_core_operator_logicalop::window::FrameBound,
+        end: tidb_planner_core_operator_logicalop::window::FrameBound,
+    ) -> tidb_planner_core_operator_logicalop::window::WindowFrame {
+        tidb_planner_core_operator_logicalop::window::WindowFrame {
+            frame_type: tidb_planner_core_operator_logicalop::window::FrameType::Rows,
+            start: Some(start),
+            end: Some(end),
+        }
+    }
+
+    // A partition longer than a sorted page under a drawing parent: the
+    // route's Nexts make their native window's fetches, in native's order
+    // (#229 design A, `Run::look_ahead`).
+    //
+    // - Not pipelined: the WindowExec's Next consumes whole partitions: the
+    //   last group of a fetch fetches the next one while the partition goes
+    //   on to that fetch's end (`window.rs` `consume_one_group`,
+    //   `meet_last_group`), so Next 1 takes every page of the partition and
+    //   the fetch that ends it, before the parent's chunk: S1, f1, T1, T2,
+    //   T3, r1, f2, r2, f3, S2, S3. Before design A the route took f3 in
+    //   Next 2, after S2 (pinned as a swap of two draws, #229 r4).
+    // - Pipelined, over ROW_NUMBER's own frame (ROWS CURRENT ROW .. CURRENT
+    //   ROW): page 1 is ready once row 32 is produced, which needs page 2
+    //   only (`pipelined_window.rs` `first_result_chunk_not_ready`,
+    //   `enough_to_produce`): f3 comes in Next 2, after S2.
+    #[test]
+    fn a_partition_window_route_over_a_partition_longer_than_a_page_under_a_drawing_parent() {
+        use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound};
+        let current_row = || FrameBound {
+            bound_type: BoundType::CurrentRow,
+            ..FrameBound::default()
+        };
+        for pipelined in [false, true] {
+            let frame = pipelined.then(|| rows_frame(current_row(), current_row()));
+            let (routed, native) = partition_longer_than_a_page(pipelined, frame);
+            // And the chunk the PipelinedWindowExec takes when it is built.
+            let draws = 11 + usize::from(pipelined);
+            assert_eq!(native.len(), draws, "pipelined {pipelined}: {native:?}");
+            assert_eq!(routed, native, "pipelined {pipelined}");
+        }
+    }
+
+    // The pipelined window over `ROWS BETWEEN 1 FOLLOWING AND 40 FOLLOWING`
+    // (the partition window route binds `n FOLLOWING .. m FOLLOWING`), whose
+    // frame reaches past the page end: page 1 is ready once its row 31 is
+    // produced and dropped (`produce`'s `extend`: row 31's frame starts at
+    // 32), and row 31's frame ends past the partition's 64 rows, so its
+    // production needs the whole partition (`enough_to_produce` holds only
+    // once `whole`): Next 1 fetches page 2 and the fetch that ends the
+    // sorted rows before it returns, before the parent's chunk. A route
+    // that fetches one page ahead takes f3 in Next 2, after S2.
+    #[test]
+    fn a_pipelined_partition_window_route_whose_frame_reaches_past_the_page_end() {
+        use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound};
+        let following = |num| FrameBound {
+            bound_type: BoundType::Following,
+            num,
+            ..FrameBound::default()
+        };
+        let frame = rows_frame(following(1), following(40));
+        let (routed, native) = partition_longer_than_a_page(true, Some(frame));
+        // The chunk the PipelinedWindowExec takes when it is built, then
+        // S1, f1, T1, T2, T3, r1, f2, r2, f3, S2, S3.
+        assert_eq!(native.len(), 12, "{native:?}");
+        assert_eq!(routed, native);
     }
 
     // The window routes take nothing from the pool, and read nothing, before

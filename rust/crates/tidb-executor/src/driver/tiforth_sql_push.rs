@@ -863,6 +863,20 @@ impl Outlet {
         }
     }
 
+    /// A window route's reads registered and not yet taken (their result
+    /// chunks' rows, oldest first, `OutletState::per_read`), and whether its
+    /// reads ended: once they did, the pages taken and these are every page
+    /// there is.
+    fn read_state(&self) -> (Vec<usize>, bool) {
+        let state = lock(&self.state);
+        let pending = state
+            .per_read
+            .as_ref()
+            .map(|reads| reads.iter().copied().collect())
+            .unwrap_or_default();
+        (pending, state.reads_ended)
+    }
+
     /// Deliver pages without the SQL Push lines or a delivery charge.
     fn quiet(mut self) -> Self {
         self.quiet = true;
@@ -1902,11 +1916,22 @@ impl Outlet {
                 // sink accepts no page while the rows are queued, so no read
                 // runs further ahead.
                 let read_after = match (&state.per_read, read) {
-                    (Some(reads), Some(_)) => {
-                        reads.len() > 1 || state.reads_ended || state.error.is_some()
-                    }
+                    (Some(reads), Some(_)) => reads.len() > 1 || state.reads_ended,
                     _ => true,
                 };
+                // The native window fails the Next whose fetch failed, the
+                // fetch after its result chunk included (`window.rs`
+                // `next`: `consume_one_group`'s error fails the Next, its
+                // prepared chunks unreturned): a run that failed before the
+                // read after this chunk ran fails this Next, its rows
+                // undelivered.
+                if !read_after {
+                    if let Some(error) = state.error.clone() {
+                        state.wanted = 0;
+                        drop(state);
+                        return Err(Arc::unwrap_or_clone(error));
+                    }
+                }
                 let ready = (state.queued_rows >= need && (read_after || terminal))
                     || (!short
                         && state.queued_rows > 0
@@ -2573,28 +2598,34 @@ impl Source {
         // as native's do; TiForth's window column is written into its last
         // (`Run::write_next`), and the chunk is swapped into its Next.
         let mut kept = WindowResult::of(result, &mut input.chunk, rows)?;
-        if let Some(passthrough) = passthrough {
-            // The read Chunk's bytes move from the reader chunk's tracker to
-            // the kept result chunk's charge (charged first, so the
-            // statement never holds less), as many as before its sent
-            // columns were kept too (`kept_bytes`); the new Chunk, if one is
-            // taken here, is charged as the reader's. Taken for every read,
-            // the next read takes it.
-            let bytes = kept_bytes(&input.chunk, &passthrough.kept, types);
-            kept._charge = Some(
-                tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_PASSTHROUGH, None)
-                    .map_err(|error| diagnostic(statement, error))?,
-            );
-            let replacement = if self.chunks.reads_anew() {
-                Chunk::default()
-            } else {
-                self.chunks.take_read(self.reader.as_ref())
-            };
-            let read = std::mem::replace(&mut input.chunk, replacement);
-            input
-                .tracker
-                .consume(input.chunk.memory_usage() - read.memory_usage());
-        }
+        // The read Chunk's bytes move from the reader chunk's tracker to the
+        // kept result chunk's charge (charged first, so the statement never
+        // holds less), from this read until the Next that returns the chunk:
+        // with passthrough as many as before its sent columns were kept too
+        // (`kept_bytes`), else all of them. A native window holds its
+        // fetches in its result chunks until it returns them, and its Next
+        // may fetch several (`Run::look_ahead`): each stays charged, not
+        // only the reader's latest. The new Chunk, if one is taken here, is
+        // charged as the reader's. Taken for every read, the next read takes
+        // it.
+        let bytes = match passthrough {
+            Some(passthrough) => kept_bytes(&input.chunk, &passthrough.kept, types),
+            None => usize::try_from(input.chunk.memory_usage()).unwrap_or(0),
+        };
+        kept._charge = Some(
+            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_PASSTHROUGH, None)
+                .map_err(|error| diagnostic(statement, error))?,
+        );
+        kept.charged = bytes;
+        let replacement = if self.chunks.reads_anew() {
+            Chunk::default()
+        } else {
+            self.chunks.take_read(self.reader.as_ref())
+        };
+        let read = std::mem::replace(&mut input.chunk, replacement);
+        input
+            .tracker
+            .consume(input.chunk.memory_usage() - read.memory_usage());
         // Kept before the page reaches TiForth: no output row of it comes
         // before its chunk, and the writer's Next takes its rows.
         results.push(kept);
@@ -2616,15 +2647,17 @@ impl Source {
         Ok(())
     }
 
-    /// A partition window's Next returned the result chunk of a sorted
-    /// page. The native window completes a result chunk only after it
-    /// fetched the next page: the last group of a fetch always fetches the
-    /// next one (`window.rs` `consume_one_group`, `pipelined_window.rs`
-    /// `get_rows_in_partition`). So that Next took the next fetch and, if
-    /// it returned rows, its result chunk: taken here, on the Next's thread
-    /// after the chunk its parent took for it, in native's order. The fetch
-    /// after the last page ends the sorted rows and drops unwritten.
-    /// Whether a fetch was taken.
+    /// A partition window's next fetch of the sorted rows. The native
+    /// window completes a result chunk only after it fetched the next page
+    /// at least (the last group of a fetch always fetches the next one:
+    /// `window.rs` `consume_one_group`, `pipelined_window.rs`
+    /// `get_rows_in_partition`), and further while its condition needs
+    /// (`NativeFetches::target`). So the Next that returns a result chunk
+    /// takes each such fetch and, if it returns rows, its result chunk:
+    /// taken here, on the Next's thread after the chunk its parent took for
+    /// it, in native's order (`Run::look_ahead`). The fetch after the last
+    /// page ends the sorted rows and drops unwritten. Whether a fetch was
+    /// taken.
     fn fetch_after_delivery(&mut self) -> Result<bool, ExecError> {
         let Some(pages) = self.sorted.as_mut() else {
             return Ok(false);
@@ -2643,8 +2676,15 @@ impl Source {
 }
 
 /// The statement-memory site of the native input pages the window route
-/// keeps for their passthrough columns.
+/// keeps in its result chunks (`WindowResult`), from the read until the
+/// Next that returns them.
 const WINDOW_PASSTHROUGH: SiteId = SiteId::host(0x4914);
+
+/// The statement-memory site of the result chunks a window route's Next
+/// filled for later Nexts, as the native window fills its result chunks
+/// ahead (`Run::look_ahead`): what each holds past its read's charge
+/// (`WindowResult::charged`), until the Next that returns it.
+const WINDOW_LOOK_AHEAD: SiteId = SiteId::host(0x4915);
 
 /// The bytes the window route charges for a read Chunk it keeps for its
 /// passthrough columns `kept` (`WINDOW_PASSTHROUGH`): the Chunk's, its
@@ -2677,8 +2717,13 @@ fn kept_bytes(chunk: &Chunk, kept: &[usize], types: &[FieldType]) -> usize {
 pub(super) struct WindowResult {
     chunk: Chunk,
     rows: usize,
-    // A kept read's passthrough charge (`kept_bytes`), released with it.
+    // A kept read's charge (`kept_bytes`, or the whole read without
+    // passthrough), released with it, and its bytes.
     _charge: Option<tidb_tiforth_statement::RetainedBytes>,
+    charged: usize,
+    // Filled ahead of its Next (`Run::look_ahead`): the rest of its bytes,
+    // released with it.
+    _ahead: Option<tidb_tiforth_statement::RetainedBytes>,
 }
 
 impl WindowResult {
@@ -2694,6 +2739,8 @@ impl WindowResult {
             chunk: result,
             rows,
             _charge: None,
+            charged: 0,
+            _ahead: None,
         })
     }
 }
@@ -2759,10 +2806,443 @@ impl WindowResults {
     pub(super) fn pending_rows(&self) -> usize {
         lock(&self.0).iter().map(|result| result.rows).sum()
     }
+
+    /// Calls `see` on each kept result chunk after the first `skip`, oldest
+    /// first: the window route's reads, whose columns its result chunks
+    /// are (`WindowResult::of`).
+    pub(super) fn each_from(
+        &self,
+        skip: usize,
+        mut see: impl FnMut(&Chunk) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        lock(&self.0)
+            .iter()
+            .skip(skip)
+            .try_for_each(|result| see(&result.chunk))
+    }
+}
+
+/// An edge of a ROWS frame as the native PipelinedWindowExec computes it
+/// from the current row's index in its partition (`pipelined_window.rs`
+/// `get_start` / `get_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowsEdge {
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+}
+
+impl RowsEdge {
+    /// Go `getStart`: the frame's first row of row `row`.
+    fn start(self, row: usize) -> usize {
+        match self {
+            Self::Preceding(rows) => row.saturating_sub(rows),
+            Self::CurrentRow => row,
+            Self::Following(rows) => row.saturating_add(rows),
+        }
+    }
+
+    /// Go `getEnd`: the row after the frame's last of row `row`.
+    fn end(self, row: usize) -> usize {
+        match self {
+            Self::Preceding(rows) if row >= rows => row - rows + 1,
+            Self::Preceding(_) => 0,
+            Self::CurrentRow => row.saturating_add(1),
+            Self::Following(rows) => row.saturating_add(rows).saturating_add(1),
+        }
+    }
+}
+
+/// How far the native window the route replaces fetches before its Next
+/// returns a result chunk (`NativeFetches::target`), by the executor it
+/// builds (`tidb_executor_windows::build`, pipelined as the statement's
+/// `tidb_enable_pipelined_window_function`) and its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FetchRule {
+    /// Through the fetch that shows where the partition of the chunk's last
+    /// row ends: the WindowExec, whose Next consumes whole partitions
+    /// (`window.rs` `consume_one_group`: `meet_last_group` fetches while the
+    /// partition reaches the fetched chunk's end); and the
+    /// PipelinedWindowExec over a frame with an unbounded edge, which
+    /// produces no row of a partition before its end (an unbounded end:
+    /// `get_end` is `row_cnt`, `enough_to_produce` needs `whole`) or drops
+    /// none before then (an unbounded start: `produce` drops below
+    /// `last_start_row`, 0, so `first_result_chunk_not_ready` holds until
+    /// `reset`), or a RANGE frame without ORDER BY (every row a peer).
+    Partitions,
+    /// The PipelinedWindowExec over a ROWS frame of bounded edges: a chunk
+    /// is ready once its last row is produced and dropped
+    /// (`first_result_chunk_not_ready`), a row is produced once the row past
+    /// its frame is fetched or its partition ended (`enough_to_produce`),
+    /// and a row is dropped once a row whose frame starts past it is
+    /// produced (`produce`'s `extend`), or its partition ends (`reset`).
+    Rows { start: RowsEdge, end: RowsEdge },
+    /// The PipelinedWindowExec over a RANGE frame of bounded edges, whose
+    /// edges compare ORDER BY values: not mirrored. One fetch past the
+    /// chunk, as for most frames (the read-after barrier of
+    /// `Outlet::take_rows`).
+    NextOnly,
+}
+
+impl FetchRule {
+    /// The rule of the native window over `frame` (`ordered`: with ORDER BY
+    /// keys), `pipelined` or not.
+    pub(super) fn of(
+        frame: Option<&tidb_planner_core_operator_logicalop::window::WindowFrame>,
+        ordered: bool,
+        pipelined: bool,
+    ) -> Self {
+        use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType};
+        // `build_window`: no frame is the whole partition.
+        let Some(frame) = frame.filter(|_| pipelined) else {
+            return Self::Partitions;
+        };
+        // `frame_bound`: an absent edge is unbounded on its side.
+        let edge = |bound: Option<&FrameBound>| {
+            let bound = bound.filter(|bound| !bound.unbounded)?;
+            let rows = usize::try_from(bound.num).unwrap_or(usize::MAX);
+            Some(match bound.bound_type {
+                BoundType::Preceding => RowsEdge::Preceding(rows),
+                BoundType::CurrentRow => RowsEdge::CurrentRow,
+                BoundType::Following => RowsEdge::Following(rows),
+            })
+        };
+        match (edge(frame.start.as_ref()), edge(frame.end.as_ref())) {
+            (Some(start), Some(end)) if frame.frame_type == FrameType::Rows => {
+                Self::Rows { start, end }
+            }
+            (Some(_), Some(_)) if ordered => Self::NextOnly,
+            _ => Self::Partitions,
+        }
+    }
+}
+
+/// What a window route mirrors of its native window's fetches: the native
+/// window's PARTITION BY over its child's columns, compared by native's own
+/// group checker under the statement's context (so collation and NULL
+/// equality are native's), and its `FetchRule`.
+#[derive(Clone)]
+pub(super) struct NativeFetchPlan {
+    partition_by: Vec<tidb_expr::expression::Expression>,
+    rule: FetchRule,
+    ctx: crate::StmtContext,
+}
+
+impl NativeFetchPlan {
+    /// The native window `plan` builds under `ctx`, its expressions over
+    /// the window's child (the route's reads, or the Sort's rows).
+    pub(super) fn new(plan: &tidb_executor_windows::WindowPlan, ctx: &crate::StmtContext) -> Self {
+        Self::of(
+            plan.partition_by.clone(),
+            plan.frame.as_ref(),
+            !plan.order_by.is_empty(),
+            ctx.enable_pipelined_window_exec(),
+            ctx,
+        )
+    }
+
+    pub(super) fn of(
+        partition_by: Vec<tidb_expr::expression::Expression>,
+        frame: Option<&tidb_planner_core_operator_logicalop::window::WindowFrame>,
+        ordered: bool,
+        pipelined: bool,
+        ctx: &crate::StmtContext,
+    ) -> Self {
+        Self {
+            partition_by,
+            rule: FetchRule::of(frame, ordered, pipelined),
+            ctx: ctx.clone(),
+        }
+    }
+}
+
+/// What a window route's writer does next in a Next that returned a result
+/// chunk (`NativeFetches::step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FetchStep {
+    /// The native window's Next made all its fetches: it returns.
+    Done,
+    /// It makes the next fetch.
+    Fetch,
+    /// It looks at the rows of the fetch after the pages seen, which it
+    /// made.
+    See,
+}
+
+/// The native window's fetches over the pages a window route delivers,
+/// each page one native result chunk (a read, or a sorted page), numbered
+/// from 1; the fetch after the last page, which ends the input, is the
+/// last page's number plus one. It sees each page's rows in order, splits
+/// them by native's group checker (`VecGroupChecker`, as `window.rs` and
+/// `pipelined_window.rs` do), and answers which fetch the native window's
+/// Next has made by the time it returns a page's result chunk. It keeps
+/// the pages from the last one asked about on, and the partition starts
+/// from that page's last row's on: one page's at most, past the pages it
+/// must see (each answer needs at most the page holding the partition end
+/// or the frame's row after the last asked about).
+pub(super) struct NativeFetches {
+    rule: FetchRule,
+    checker: tidb_executor_internal_vecgroupchecker::VecGroupChecker,
+    ctx: crate::StmtContext,
+    // The rows of each page seen from page `first_page` on, its first row
+    // the input's row `first_row`.
+    pages: VecDeque<usize>,
+    first_page: usize,
+    first_row: usize,
+    // The rows seen.
+    rows: usize,
+    // The first row of each partition seen, from the one holding the last
+    // row of the page last asked about on.
+    starts: VecDeque<usize>,
+    // Every page there is, once the input ended.
+    total: Option<usize>,
+    // The rows of the pages after those seen, known before they are seen
+    // (`NativeFetches::unseen`).
+    unseen: VecDeque<usize>,
+}
+
+impl NativeFetches {
+    pub(super) fn new(plan: &NativeFetchPlan) -> Self {
+        Self {
+            rule: plan.rule,
+            checker: tidb_executor_internal_vecgroupchecker::VecGroupChecker::new(
+                plan.partition_by.clone(),
+            ),
+            ctx: plan.ctx.clone(),
+            pages: VecDeque::new(),
+            first_page: 1,
+            first_row: 0,
+            rows: 0,
+            starts: VecDeque::new(),
+            total: None,
+            unseen: VecDeque::new(),
+        }
+    }
+
+    /// The pages seen.
+    pub(super) fn seen(&self) -> usize {
+        self.first_page - 1 + self.pages.len()
+    }
+
+    /// The next page, `chunk`: where its partitions start, by the native
+    /// window's group checker (Go `splitIntoGroups`: its first group
+    /// continues the page before's when their boundary keys are equal).
+    pub(super) fn see(&mut self, chunk: &Chunk) -> Result<(), ExecError> {
+        let rows = chunk.num_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+        let first = self.rows;
+        let same = self.checker.split_into_groups(&self.ctx, chunk)?;
+        if first == 0 || !same {
+            self.starts.push_back(first);
+        }
+        while !self.checker.is_exhausted() {
+            let (begin, _) = self.checker.get_next_group();
+            if begin > 0 {
+                self.starts.push_back(first + begin);
+            }
+        }
+        self.pages.push_back(rows);
+        self.rows += rows;
+        self.unseen.pop_front();
+        Ok(())
+    }
+
+    /// The input ended after `pages` pages.
+    pub(super) fn end(&mut self, pages: usize) {
+        self.total = Some(pages);
+    }
+
+    /// The rows of the pages after those seen, oldest first, known before
+    /// their rows are: the partition window's sorted pages, every one known
+    /// once its child ended (`Source::read_kept`). With them a target that
+    /// turns on no key of those pages is known without looking at them.
+    pub(super) fn unseen(&mut self, rows: impl IntoIterator<Item = usize>) {
+        self.unseen = rows.into_iter().collect();
+    }
+
+    /// Given the fetches made so far (`fetched`, the first page's
+    /// included), what the Next that returns page `page`'s result chunk
+    /// does next: the native window's Next fetches through `target`'s
+    /// fetch before it returns; it looks at one more page while the target
+    /// is not known.
+    pub(super) fn step(&mut self, page: usize, fetched: usize) -> FetchStep {
+        match self.target(page) {
+            Some(target) if fetched < target => FetchStep::Fetch,
+            Some(_) => FetchStep::Done,
+            None if fetched <= self.seen() => FetchStep::Fetch,
+            None => FetchStep::See,
+        }
+    }
+
+    /// The last fetch the native window has made when its Next returns
+    /// page `page`'s result chunk; None while that turns on a page not seen
+    /// yet. Asked for each page in order: the pages before it are forgotten.
+    ///
+    /// Let `last` be the page's last row and `[begin, end)` its partition
+    /// (`end` the input's row count when the partition is the input's
+    /// last). The fetch made last is the one of the page holding:
+    /// - `Partitions`: row `end` (WindowExec: the partition is consumed and
+    ///   `meet_last_group` fetches once more when it ends at a fetch's end,
+    ///   whose first group then differs; the fetch that ends the input when
+    ///   it is the last);
+    /// - `Rows`: row `end` if the row whose production drops `last`
+    ///   (`freed`: `last` itself for a FOLLOWING start, the row after it
+    ///   for CURRENT ROW, `last + n + 1` for `n PRECEDING`) is past the
+    ///   partition (`reset` drops it once the next partition shows); else
+    ///   the row that row's production needs (`enough_to_produce`: its
+    ///   index in the partition, its frame's start and its frame's end
+    ///   below the rows fetched of the partition), or row `end` if that is
+    ///   past the partition (`whole`). The rows before `freed` need no more
+    ///   (the edges grow with the row), and a Next fetches only while its
+    ///   current row cannot be produced (`get_rows_in_partition`, one page
+    ///   at a time). While the partition's end is not seen, that row is on
+    ///   the page after those seen if the row needed is (`unseen`);
+    /// - `NextOnly`: the page after it.
+    pub(super) fn target(&mut self, page: usize) -> Option<usize> {
+        if page < self.first_page || page > self.seen() {
+            return None;
+        }
+        while self.first_page < page {
+            let rows = self.pages.pop_front().expect("a seen page");
+            self.first_page += 1;
+            self.first_row += rows;
+        }
+        let last = self.first_row + self.pages[0] - 1;
+        while self.starts.get(1).is_some_and(|&start| start <= last) {
+            self.starts.pop_front();
+        }
+        let begin = *self.starts.front()?;
+        let all_seen = self.total.is_some_and(|total| total <= self.seen());
+        let end = self
+            .starts
+            .get(1)
+            .copied()
+            .or_else(|| all_seen.then_some(self.rows));
+        let row = match self.rule {
+            FetchRule::NextOnly => return Some(page + 1),
+            FetchRule::Partitions => end?,
+            FetchRule::Rows { start, end: edge } => {
+                let freed = match start {
+                    RowsEdge::Following(_) => last,
+                    RowsEdge::CurrentRow => last + 1,
+                    RowsEdge::Preceding(rows) => last.saturating_add(rows).saturating_add(1),
+                };
+                match end {
+                    Some(end) if freed >= end => end,
+                    _ => {
+                        let at = freed - begin;
+                        let needed =
+                            begin.saturating_add(at.max(edge.end(at)).max(start.start(at)));
+                        match end {
+                            Some(end) => needed.min(end),
+                            None if needed < self.rows => needed,
+                            // The partition goes on past the rows seen, so
+                            // the row is at least the first unseen one, and
+                            // at most `needed`: if both are on the next page,
+                            // that page holds it, whatever its keys.
+                            None if self
+                                .unseen
+                                .front()
+                                .is_some_and(|&rows| needed < self.rows + rows) =>
+                            {
+                                self.rows
+                            }
+                            None => return None,
+                        }
+                    }
+                }
+            }
+        };
+        Some(self.page_of(row))
+    }
+
+    /// The page holding row `row`; past the rows seen, the fetch that ends
+    /// the input.
+    fn page_of(&self, row: usize) -> usize {
+        let mut first = self.first_row;
+        for (index, rows) in self.pages.iter().enumerate() {
+            if row < first + rows {
+                return self.first_page + index;
+            }
+            first += rows;
+        }
+        self.seen() + 1
+    }
+}
+
+/// A window route's mirror of its native window's fetches within each Next
+/// (`Run::look_ahead`): the pages it took from its outlet, the result
+/// chunks a Next returned, the partition window's fetches of the sorted
+/// rows, and the result chunks a Next filled for later Nexts, oldest first.
+pub(super) struct LookAhead {
+    fetches: NativeFetches,
+    // The partition window: its fetches are of the sorted rows
+    // (`Source::fetch_after_delivery`), whose rows it sees once written.
+    // Else the fetches are the reads, seen at the read.
+    sorted: bool,
+    taken: usize,
+    delivered: usize,
+    // The native window's fetches made by now: the partition window's
+    // fetches of the sorted rows, counted as taken; the window's reads that
+    // ran, the one that ended them included (`LookAhead::note_end`).
+    fetched: usize,
+    filled: VecDeque<WindowResult>,
+}
+
+impl LookAhead {
+    pub(super) fn new(plan: &NativeFetchPlan, sorted: bool) -> Self {
+        Self {
+            fetches: NativeFetches::new(plan),
+            sorted,
+            taken: 0,
+            delivered: 0,
+            // The partition window takes its first fetch of the sorted rows
+            // when its child ends (`Source::read_kept`).
+            fetched: usize::from(sorted),
+            filled: VecDeque::new(),
+        }
+    }
+
+    /// The window route's reads not seen yet, kept in `results` (its pages
+    /// not taken), oldest first.
+    fn see_reads(&mut self, results: &WindowResults) -> Result<(), ExecError> {
+        if self.sorted {
+            return Ok(());
+        }
+        let skip = self.fetches.seen().saturating_sub(self.taken);
+        let fetches = &mut self.fetches;
+        results.each_from(skip, |chunk| fetches.see(chunk))
+    }
+
+    /// What the outlet knows of the pages not taken (`Outlet::read_state`).
+    /// Once the reads ended, every page there is: those taken and those
+    /// registered after them. The partition window's pages registered and
+    /// not taken are those not seen (it sees each page as it is written),
+    /// whose rows are known. The window's reads that ran: the pages taken,
+    /// those registered after them, and the one that ended them (the one
+    /// after the last page taken among them, which a page waits for,
+    /// `Outlet::take_rows`). A read registers after its result chunk is
+    /// kept (`Source::read_kept`), so the reads seen after this are at least
+    /// those registered now.
+    fn note_end(&mut self, outlet: &Outlet) {
+        let (pending, ended) = outlet.read_state();
+        let ran = self.taken + pending.len();
+        if ended {
+            self.fetches.end(ran);
+        }
+        if self.sorted {
+            self.fetches.unseen(pending);
+        } else {
+            self.fetched = ran + usize::from(ended);
+        }
+    }
 }
 
 /// A window run's delivery (`Run::write_next`): each Next returns the
-/// oldest of `results`, into which it writes the TiForth rows it took.
+/// oldest of `results`, into which it writes the TiForth rows it took, or
+/// the oldest result chunk an earlier Next filled (`ahead`).
 pub(super) struct WindowDelivery {
     pub(super) results: Arc<WindowResults>,
     /// The window route: only its pages' last column, the window
@@ -2777,6 +3257,90 @@ pub(super) struct WindowDelivery {
     /// every page before any LIMIT above it, so each page's rows reached
     /// the check before #229 too.
     pub(super) result_column: Option<(SchemaRef, usize)>,
+    /// The native window's fetches within each Next (`Run::look_ahead`).
+    pub(super) ahead: LookAhead,
+}
+
+impl WindowDelivery {
+    /// The result chunk of the TiForth rows `taken`, which are its rows:
+    /// the oldest kept one, its rows written into it (only the window
+    /// column, or every column: `result_column`). The window route's
+    /// native group checker sees each read before its chunk goes; the
+    /// partition window's sees the sorted rows once written.
+    fn write(
+        &mut self,
+        taken: &[(OutputPage, std::ops::Range<usize>)],
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        output_check: &OutputCheck,
+        boundary: &Boundary,
+    ) -> Result<WindowResult, ExecError> {
+        let rows = taken.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+        self.ahead.see_reads(&self.results)?;
+        let mut result = self.results.pop(rows)?;
+        for (page, rows) in taken {
+            match &self.result_column {
+                Some((field, slot)) => write_page_column(
+                    &page.batch,
+                    rows.clone(),
+                    field,
+                    types,
+                    &mut result.chunk,
+                    output_check,
+                    *slot,
+                    boundary,
+                )?,
+                None => write_page(
+                    &page.batch,
+                    rows.clone(),
+                    output,
+                    types,
+                    &mut result.chunk,
+                    output_check,
+                    boundary,
+                )?,
+            }
+        }
+        if self.ahead.sorted {
+            self.ahead.fetches.see(&result.chunk)?;
+        }
+        self.ahead.taken += 1;
+        Ok(result)
+    }
+
+    /// Takes the next result chunk's rows from `outlet` and writes them
+    /// into it, for a later Next, as the native window's Next fills the
+    /// result chunks of the fetches it made (`Run::look_ahead`). The chunk
+    /// is charged from here until the Next that returns it
+    /// (`WINDOW_LOOK_AHEAD`: its bytes past its read's charge; all of them
+    /// for the partition window's), before TiForth's pages go. Whether
+    /// there were rows to take.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_next(
+        &mut self,
+        outlet: &Outlet,
+        proof: &mut Proof,
+        statement: &crate::StatementMemory,
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        output_check: &OutputCheck,
+        boundary: &Boundary,
+    ) -> Result<bool, ExecError> {
+        let Some(taken) = outlet.take_rows(0, proof)? else {
+            return Ok(false);
+        };
+        let mut result = self.write(&taken, output, types, output_check, boundary)?;
+        let bytes = usize::try_from(result.chunk.memory_usage())
+            .unwrap_or(0)
+            .saturating_sub(result.charged);
+        result._ahead = Some(
+            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_LOOK_AHEAD, None)
+                .map_err(|error| diagnostic(statement, error))?,
+        );
+        self.ahead.filled.push_back(result);
+        drop(taken);
+        Ok(true)
+    }
 }
 
 /// The window route's passthrough columns (Joe 9d19e00e): the input
@@ -3399,6 +3963,27 @@ impl Run {
         boundary: &Boundary,
     ) -> Result<(), ExecError> {
         check(statement)?;
+        // A result chunk an earlier Next filled (`Run::look_ahead`), as the
+        // native window's prepared chunk: this Next returns it and takes
+        // nothing.
+        if let Some(window) = self.window.as_mut() {
+            if let Some(mut result) = window.ahead.filled.pop_front() {
+                window.ahead.delivered += 1;
+                req.swap_columns(&mut result.chunk);
+                #[cfg(test)]
+                if req.num_rows() > 0 {
+                    after_write::run();
+                }
+                let returned =
+                    check(statement).and_then(|()| lock(&self.scope.outlet.state).check_open());
+                if returned.is_err() {
+                    // As a failed write: no row (`req` holds the chunk's
+                    // columns now, the chunk `req`'s).
+                    req.reset();
+                }
+                return returned;
+            }
+        }
         let taken = self
             .scope
             .outlet
@@ -3420,7 +4005,7 @@ impl Run {
                     .as_ref()
                     .map_or(Ok(()), |window| window.results.finish());
             };
-            match &self.window {
+            match self.window.as_mut() {
                 None => {
                     for (page, rows) in taken {
                         write_page(
@@ -3441,31 +4026,9 @@ impl Run {
                 // (`SqlPush::next`). `req`'s columns go to the result
                 // chunk, dropped with it (Go `SwapColumns`).
                 Some(window) => {
-                    let rows = taken.iter().map(|(_, rows)| rows.len()).sum();
-                    let mut result = window.results.pop(rows)?;
-                    for (page, rows) in taken {
-                        match &window.result_column {
-                            Some((field, slot)) => write_page_column(
-                                &page.batch,
-                                rows,
-                                field,
-                                types,
-                                &mut result.chunk,
-                                &self.output_check,
-                                *slot,
-                                boundary,
-                            )?,
-                            None => write_page(
-                                &page.batch,
-                                rows,
-                                output,
-                                types,
-                                &mut result.chunk,
-                                &self.output_check,
-                                boundary,
-                            )?,
-                        }
-                    }
+                    let mut result =
+                        window.write(&taken, output, types, &self.output_check, boundary)?;
+                    window.ahead.delivered += 1;
                     req.swap_columns(&mut result.chunk);
                 }
             }
@@ -3483,6 +4046,78 @@ impl Run {
             req.reset();
         }
         written
+    }
+}
+
+impl Run {
+    /// A window run's Next returned a result chunk: before the native
+    /// window's Next returns it, it fetches past it as far as its own
+    /// condition needs (`NativeFetches::target`: WindowExec to the end of
+    /// the chunk's last partition, PipelinedWindowExec to the row its frame
+    /// needs), so this Next makes the same fetches, in native's order, on
+    /// the Next's thread: the partition window's next fetches of the sorted
+    /// rows and their result chunks (`fetch`, `Source::fetch_after_delivery`),
+    /// the window's next reads. A fetch whose page must be looked at, or
+    /// whose read must run, takes that page's rows from the outlet and
+    /// fills its result chunk now (`WindowDelivery::fill_next`): a window's
+    /// read runs once the page before it is taken (`Outlet::take_rows`).
+    /// Any failure on the way fails this Next, as native's fetch failure
+    /// fails its Next.
+    fn look_ahead(
+        &mut self,
+        statement: &crate::StatementMemory,
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        boundary: &Boundary,
+        fetch: &mut dyn FnMut() -> Result<bool, ExecError>,
+    ) -> Result<(), ExecError> {
+        let Run {
+            scope,
+            proof,
+            output_check,
+            window,
+            ..
+        } = self;
+        let Some(window) = window.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            check(statement)?;
+            // The outlet first: every read it registered is kept by then.
+            window.ahead.note_end(&scope.outlet);
+            window.ahead.see_reads(&window.results)?;
+            let ahead = &mut window.ahead;
+            let (page, fetched) = (ahead.delivered, ahead.fetched);
+            match (ahead.fetches.step(page, fetched), ahead.sorted) {
+                (FetchStep::Done, _) => return Ok(()),
+                (FetchStep::Fetch, true) => {
+                    if !fetch()? {
+                        return Ok(());
+                    }
+                    ahead.fetched += 1;
+                }
+                // A window's reads are seen as they run: a page it has
+                // read but not seen is none.
+                (FetchStep::See, false) => {
+                    return Err(ExecError::internal(
+                        "TiForth window route: a read past its result chunk was not kept",
+                    ))
+                }
+                (FetchStep::See, true) | (FetchStep::Fetch, false) => {
+                    if !window.fill_next(
+                        &scope.outlet,
+                        proof,
+                        statement,
+                        output,
+                        types,
+                        output_check,
+                        boundary,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3878,6 +4513,7 @@ impl SqlPush {
             run.set_window(Some(WindowDelivery {
                 results,
                 result_column: Some((Arc::new(field), inputs)),
+                ahead: LookAhead::new(&binding.fetches, false),
             }));
             run.per_read();
         }
@@ -4173,6 +4809,7 @@ impl SqlPush {
         run.set_window(Some(WindowDelivery {
             results,
             result_column: None,
+            ahead: LookAhead::new(&binding.window.fetches, true),
         }));
         run.per_read();
         let host = run.host("tidb-tiforth-window-resume", partition.io_lanes());
@@ -4368,13 +5005,31 @@ impl Executor for SqlPush {
                     &self.boundary,
                 )
             });
-        // The native window over the Sort took its next fetch of the
-        // sorted rows, and that fetch's result chunk, in this Next.
+        // The native window made its fetches past the result chunk before
+        // its Next returned it (`Run::look_ahead`): the window over the
+        // Sort its next fetches of the sorted rows and their result chunks
+        // (`Source::fetch_after_delivery`), the window its next reads. A
+        // failure fails this Next, its chunk unreturned.
         if result.is_ok()
             && req.num_rows() > 0
-            && matches!(self.binding, PushBinding::PartitionWindow(_))
+            && matches!(
+                self.binding,
+                PushBinding::Window(_) | PushBinding::PartitionWindow(_)
+            )
         {
-            result = lock(&self.sources[0]).fetch_after_delivery().map(drop);
+            let source = Arc::clone(&self.sources[0]);
+            result = self
+                .runner
+                .as_mut()
+                .ok_or_else(|| ExecError::internal("TiForth push is not open"))
+                .and_then(|runner| {
+                    runner.look_ahead(
+                        self.binding.page_output(),
+                        self.meta.ret_field_types(),
+                        &self.boundary,
+                        &mut || lock(&source).fetch_after_delivery(),
+                    )
+                });
             if result.is_err() {
                 req.reset();
             }

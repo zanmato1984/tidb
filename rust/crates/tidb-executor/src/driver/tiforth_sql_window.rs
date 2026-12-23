@@ -63,6 +63,11 @@ pub(in crate::driver::physical_builder) struct WindowBinding {
     /// ([`Self::without_passthrough`]): `input` holds these columns only,
     /// `output` these and the result.
     pub(super) sent: Option<Arc<[usize]>>,
+    /// The native window's fetches the route mirrors within each Next
+    /// (`NativeFetchPlan`, `Run::look_ahead`): its PARTITION BY over every
+    /// input column (the reads', or the Sort's rows'), whatever TiForth
+    /// reads of them, and its frame.
+    pub(super) fetches: NativeFetchPlan,
 }
 
 pub(in crate::driver::physical_builder) fn supports_source(
@@ -117,6 +122,9 @@ impl WindowBinding {
         if schema.columns.len() != inputs {
             return None;
         }
+        // The native window's, over every input column: its result chunks
+        // keep all of them (`WindowResult::of`).
+        let fetches = NativeFetchPlan::new(plan, ctx);
         fn visit(
             expr: &mut Expression,
             slot: &mut dyn FnMut(&mut Column) -> Option<()>,
@@ -204,6 +212,7 @@ impl WindowBinding {
         let mut binding =
             Self::bind_with(&plan, &schema, &native, &sent_output, meta, ctx, page_rows)?;
         binding.sent = Some(sent.into());
+        binding.fetches = fetches;
         Some(binding)
     }
 
@@ -493,6 +502,7 @@ impl WindowBinding {
             page_rows,
             range_texts,
             sent: None,
+            fetches: NativeFetchPlan::new(plan, ctx),
         })
     }
 
