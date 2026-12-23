@@ -159,7 +159,8 @@ pub(crate) use tiforth_sql_projection::check_first_row_product;
 pub(crate) use tiforth_sql_projection::hashjoin::route_join_type_for_test;
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_projection::{
-    native_reads_here, run_steps_off_writer, writer_takes_no_steps,
+    kept_read_probe, native_reads_here, run_steps_off_writer, run_steps_on_writer,
+    writer_takes_no_steps,
 };
 
 struct CteBuildSlot {
@@ -10627,6 +10628,14 @@ pub(crate) use tiforth_sql_count::pause_next_spill_seal;
 
 #[path = "host_parity_row_executor_trace.rs"]
 mod row_executor_trace;
+
+/// Host-parity tests: whether a route opened now on this thread runs
+/// untraced, its outlet quiet (outside a host parity subject, and
+/// `TIFORTH_EXPERIMENT_SQL_ROUTE_TRACE` not on).
+#[cfg(all(test, feature = "tiforth"))]
+pub(crate) fn route_runs_untraced() -> bool {
+    !(row_executor_trace::enabled() || row_executor_trace::route_trace())
+}
 #[path = "tiforth_routes.rs"]
 mod tiforth_routes;
 pub(crate) use row_executor_trace::storage_plan;

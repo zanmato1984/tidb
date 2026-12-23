@@ -5185,8 +5185,10 @@ mod row_bound;
 pub use row_bound::row_bound_projection;
 #[cfg(test)]
 pub(crate) use tiforth_sql_push::host_run::{
-    native_reads_here, run_steps_off_writer, writer_takes_no_steps,
+    native_reads_here, run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,
 };
+#[cfg(test)]
+pub(crate) use tiforth_sql_push::kept_read_probe;
 
 pub(super) use tiforth_sql_push::hashjoin;
 

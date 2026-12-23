@@ -2092,6 +2092,13 @@ fn partition_window_route_units() {
                 assert!(on_writer > 0, "{name}: the writer ran no read");
             }
             let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
+            // The receipt's evidence that the comparison is not empty: the
+            // route's Next results recorded on each side.
+            println!(
+                "ROUTE_CHUNKS {name} lanes_only={lanes_only} chunks={} rows={}",
+                route_chunks.len(),
+                route_chunks.iter().sum::<usize>()
+            );
             sites.push(json!({"rows":rows, "chunks":chunks, "ru":detail,
                               "executor_l2":executor_units(&metrics, "l2"), "route_chunks":route_chunks}));
         }
@@ -2462,16 +2469,399 @@ fn partition_window_route_at_one_task() {
     // 180696 since #229 returned the native window's result chunks (eeb096888f):
     // the peak is in the window's 30th Next, while the outer Sort holds the
     // first 29 result chunks. Their JSON column is now the result chunk's own,
-    // taken at capacity 0 (null bitmap 8, offsets 64 x 8, data 1152 or 1408:
-    // 1784 or 2040 B) rather than written into the Sort's capacity-32 chunk
-    // (4 + 264 + 1408: 1788 B). 12 of those 29 chunks are +252 and 17 are -4:
-    // +2956. The outer Sort then ends at the native run's 112000 B.
+    // taken at capacity 0 (payload 112 + null bitmap 8 + offsets 64 x 8 + data
+    // 1152 or 1408: 1784 or 2040 B) rather than written into the Sort's
+    // capacity-32 chunk (payload 112 + 4 + 264 + 1408: 1788 B). 12 of those
+    // 29 chunks are +252 and 17 are -4: +2956. The outer Sort then ends at
+    // the native run's 112000 B.
     // #229 r4, design A and RANGE, re-derived, unchanged (a run agrees): the
     // read hold is the plain window's (this route held its reads since
     // eeb096888f), the barrier waits on no read (the reads ended before the
     // first output page), no read keeps a result chunk and no Next fills a
     // page ahead.
+    // The native run's peak for the same statement (switch off), and the
+    // routed/native ratio, for the #229 memory comparison (not asserted).
+    println!(
+        "PEAK_RATIO partition_window_route_at_one_task routed={} native={} ratio={:.3}",
+        route.peak,
+        native.peak,
+        route.peak as f64 / native.peak as f64
+    );
     assert_eq!(route.peak, 180696);
+}
+
+/// One run of a plain window route's statement, or of the same statement
+/// with the switch off (`routed` false), its pipelined window set: its
+/// rows, chunks and events, the statement-memory peak, the statement
+/// tracker's children (label, peak) and the route's kept reads.
+#[cfg(feature = "tiforth")]
+struct WindowPeakRun {
+    rows: Vec<String>,
+    chunks: Vec<usize>,
+    events: Vec<String>,
+    window: i64,
+    reader: i64,
+    trackers: Vec<(i64, i64)>,
+    peak: i64,
+    kept: crate::driver::kept_read_probe::KeptReads,
+}
+
+#[cfg(feature = "tiforth")]
+fn window_peak_run(
+    fixture: &Fixture,
+    sql: &str,
+    pipelined: bool,
+    routed: bool,
+    on_writer: bool,
+) -> WindowPeakRun {
+    use tidb_planner_core_operator_physicalop::PhysicalPlan;
+    fn window_in(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+        match plan {
+            PhysicalPlan::Window(_) => Some(plan),
+            other => other.children().iter().find_map(window_in),
+        }
+    }
+    fixture.session.set_tiforth_enabled(routed);
+    crate::driver::run_steps_off_writer(false);
+    // Every queued step on this (the writer's) thread, or the default pool
+    // and lanes (`window_route_without_passthrough_peaks`).
+    crate::driver::run_steps_on_writer(on_writer);
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"],
+                                  "chunk_rows":NOPASS_PAGE_ROWS}));
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let mut env = ctx.optimizer_cost_env().clone();
+    // A window takes one worker: no Shuffle above the reader.
+    env.session.shuffle_options.window_concurrency = 1;
+    let ctx = ctx
+        .with_optimizer_cost_env(env)
+        .with_pipelined_window_exec(pipelined);
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("not a SELECT: {sql}")
+    };
+    let mut physical =
+        crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let (window, reader) = {
+        let window_plan = window_in(&physical).expect("a Window");
+        // The plain window: directly over its reader (no Sort to replace).
+        let [reader @ PhysicalPlan::TableReader(_)] = window_plan.children() else {
+            panic!("the Window's one child, its TableReader: {sql}")
+        };
+        (i64::from(window_plan.id()), i64::from(reader.id()))
+    };
+    let memory = ctx.statement_memory();
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    crate::driver::kept_read_probe::start();
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        Some(&mut physical),
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
+    let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
+    let mut batch = rs.new_chunk();
+    let (mut rows, mut chunks) = (vec![], vec![]);
+    loop {
+        rs.next(&mut batch).unwrap();
+        if batch.num_rows() == 0 {
+            break;
+        }
+        chunks.push(batch.num_rows());
+        rows.extend((0..batch.num_rows()).map(|idx| {
+            let row = Value::Array(
+                batch
+                    .get_row(idx)
+                    .get_datum_row(&types)
+                    .iter()
+                    .map(super::cell)
+                    .collect(),
+            );
+            format!("{row:?}")
+        }));
+    }
+    let trackers = memory
+        .stmt_tracker()
+        .get_children_for_test()
+        .iter()
+        .map(|tracker| (tracker.label(), tracker.max_consumed()))
+        .collect();
+    let peak = memory.stmt_tracker().max_consumed();
+    rs.finish().unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let kept = crate::driver::kept_read_probe::take();
+    memory.finish_statement();
+    WindowPeakRun {
+        rows,
+        chunks,
+        events,
+        window,
+        reader,
+        trackers,
+        peak,
+        kept,
+    }
+}
+
+#[cfg(feature = "tiforth")]
+const NOPASS_PAGE_ROWS: usize = 1024;
+
+// The window reads g (PARTITION BY) and id (ORDER BY), the reader's only
+// columns: `WindowBinding::without_passthrough` returns None (every input
+// column is read), so the route runs on the whole-input binding, its
+// `sent` None.
+#[cfg(feature = "tiforth")]
+const NOPASS_SQL: &str =
+    "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM nw ORDER BY g, id";
+
+// (case, pipelined window, the routed statement's peak with every step on
+// the writer, what a pool thread's TiForth step can add to it when the
+// steps run on the pool), derived in
+// `window_route_without_passthrough_peaks`.
+#[cfg(feature = "tiforth")]
+const NOPASS_PEAKS: [(&str, bool, i64, &[i64]); 2] = [
+    ("pipelined", true, 229618, &[0, 176, 176 + 8192]),
+    (
+        "whole_partition",
+        false,
+        265938,
+        &[0, 176, 8192, 176 + 8192],
+    ),
+];
+
+// A plain window route whose window reads every reader column (no
+// passthrough) charges each read it keeps, whole, at WINDOW_KEPT_READ
+// (0x4914) from the read until the Next that returns its result chunk
+// (`Source::read_kept`, #229 design A): every unreturned read, not only the
+// reader's latest. Pinned by the statement's peak in two modes, with the
+// native run's peak beside it.
+//
+// Table `nw`: 9216 rows in (g, id) order, three partitions (g = 0, 1, 2) of
+// 3072 rows, read in 1024-row chunks: nine full pages, three per
+// partition, each partition ending on a page end, then the read that ends
+// the input (the eof read, page 10).
+//
+// R, one read's bytes (`Chunk::memory_usage`): two BIGINT columns of 1024
+// rows, each 112 + 128 null bitmap + 8192 data + 8 elem_buf = 8440:
+// R = 16880. The eof read's chunk is a fresh 1024-row chunk of the same
+// columns: E = R. rn, a filled result chunk's window column (grown from
+// capacity 0 to 1024 rows by Go append, the pool test's 1184-row column):
+// 112 + 128 + 9472 + 8 = 9720.
+//
+// At each read the route takes a new chunk on the reader's tracker (+R),
+// reads into it, refunds the tracker (-R) and then charges the read at
+// WINDOW_KEPT_READ (+R): the read is never counted twice (charged first, it
+// was, by R at the peak; ablation k). The read k+1 that lets page k go (the
+// read-after barrier) runs inside the take for page k, while read k is
+// unreturned; no read runs further (the sink takes no page while rows are
+// queued), TiForth's ROW_NUMBER emitting a page's rows once it read the
+// page. So each kept read is charged R, and the reader-chunk tracker (the
+// Window's label) holds R only while a read is in flight.
+//
+// pipelined (PipelinedWindowExec; ROW_NUMBER's frame ROWS CURRENT ROW ..
+// CURRENT ROW, `FetchRule::Rows`, T(k) = k+1): no Next fills a page ahead.
+// At read k+1, inside Next k: KEPT r_k + r_{k+1} = 2R = 33760
+// (kept_read_charge_max).
+//
+// whole_partition (WindowExec, `FetchRule::Partitions`): Next 1 fetches
+// through page 4 (row 3072, the start of g = 1, ends partition 0): it
+// takes page 1 (reads 1, 2), returns it (r1 released), fills page 2
+// (read 3) and page 3 (read 4): it learns where partition 0 ends only at
+// read 4. When page 3's result chunk is filled, right after read 4: KEPT
+// r2 + r3 + r4 = 3R = 50640 (kept_read_charge_max) and the window columns
+// of pages 2 and 3 at WINDOW_LOOK_AHEAD, 2rn = 19440, held until Nexts 2 and
+// 3 return them. The same in Next 4 (reads 6, 7); Next 7 stays lower, its
+// read 10 being the eof read, which releases the reader's response.
+//
+// The rest of the peak is what no read-time rule touches, the same at both
+// moments: the TableReader's one response of all 9216 rows, on its tracker
+// as native's, 153794 from the first read to the eof read; and TiForth's
+// pages bound on the statement (`bind_page`), 42064: two converted input
+// pages, 2 x 16384 (the read's, and the page before's, alive one read
+// longer under the read-after barrier), ROW_NUMBER's output buffer 8192,
+// the driver state 1000, the output queue 96 and the input ids 8.
+// pipelined = 153794 + 2R + 42064 = 229618 (at read k+1 in Next k; also
+// just before, while read k+1's page converts: tracker R, KEPT r_k only);
+// whole_partition = 153794 + 3R + 2rn + 42064 = 265938.
+// Runs printing every statement holder at the peak (temporary
+// instrumentation, 2026-12-23, #refine:#229 msgs 6e6e389c, c37a7fc3)
+// attributed every byte to these holders, at these moments.
+// Charged before the refund (ablation k), the read in flight counted twice:
+// pipelined 229618 + R = 246498; whole_partition's read-4 instant
+// 3R + R + rn = 77240 over the rest, above the fill (3R + 2rn): 273098,
+// so the refund-first order lowers it by R - rn = 7160 only.
+//
+// Those pins hold with every queued step on the writer
+// (`run_steps_on_writer`). With the steps on the pool (the default), a pool
+// thread runs TiForth's step for the next page while the writer is inside
+// the peak moment, and what that step holds then adds to the peak. Only
+// one step: the route runs one BP task (Serial) and the driver gives a
+// task its next step only after the last returned. Page k+1 reaches it
+// only once read k+1 returned (after `read_kept`'s KEPT charge), and step
+// k is done then: it asked for read k+1 only after the sink took page k.
+// Step k+1 parks at the sink (no page is accepted while the writer is not
+// waiting), so it asks for no read and no step follows until the writer's
+// next take. Its grants, in code order: the retained page's descriptor
+// (0x5709, 176, `Pages::append`, before `progress`), the page's ROW_NUMBER
+// values (0x5701, 8192, staged from that page), then the descriptor's
+// release (the page retires before its output goes out): it holds 0, 176,
+// 8368, then 8192. Nothing else: ids and stream state are bound at open,
+// the page ring at page 1, no start bits (partitions end on page ends), no
+// validity (NOT NULL), no delivery charge (a quiet outlet: no route trace,
+// not a host-parity subject). It frees nothing it did not grant, so the pin
+// is a floor. pipelined: the step starts after the moment opens (KEPT
+// r_{k+1}) and the writer only releases until it closes, so the step adds
+// its running max: 0, 176 or 8368. whole_partition: the step for page 4
+// (7) is handed off when page 3's take returns, before the writer writes
+// page 3 and charges its look-ahead, so it may be past its release by
+// then: 8192 too (not seen in 76 runs, not excluded by the code).
+// (20 runs each: on the writer 20/20 the pins; default pipelined 229618
+// x14, 229794 x5, 237986 x1, whole_partition 265938 x19, 274306 x1.)
+// These bounds hold for this fixture only: one response for the whole
+// read (the reader's tracker constant), partitions on page ends, one
+// partition key, one task and one range.
+//
+// Charging only the reader's latest read (ablation j, A's charge
+// reverted): nothing at WINDOW_KEPT_READ (kept_read_charge_max 0), the
+// tracker holds the latest read; both peaks drop.
+//
+// The native window holds its fetches in its result chunks too, but
+// charges none of them (tidb-executor-windows `fetch_child`): its tracked
+// peak is the reader's. So the tracked routed/native ratio (1.493 and
+// 1.729 here) is not TiForth's 1.5x memory line, and is printed, not
+// asserted: the exact pins are the stricter check. Measured real memory
+// after the statement opens (2026-12-23; temporary instrumentation, not
+// committed: an exact counting wrapper of the global allocator and
+// TiForth's direct jemalloc calls, and jemalloc `stats.allocated` sampled
+// every ~0.45 ms with thread caches off): routed/native exact heap 1.092
+// (pipelined) and 0.886 (whole_partition), jemalloc 1.043 and 0.949.
+// Native's window really holds 320K and 419K there, against its 153794
+// tracked.
+#[cfg(feature = "tiforth")]
+#[test]
+#[ignore = "run with the window route switch set"]
+fn window_route_without_passthrough_peaks() {
+    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
+    // Preconditions of the pool-step bounds: a quiet outlet (no delivery
+    // charge after the step's release).
+    assert_ne!(
+        env::var("TIFORTH_EXPERIMENT_SQL_ROUTE_TRACE").as_deref(),
+        Ok("on"),
+        "precondition: TIFORTH_EXPERIMENT_SQL_ROUTE_TRACE=on charges the outlet's delivery"
+    );
+    assert!(
+        crate::driver::route_runs_untraced(),
+        "precondition: under a host parity subject the outlet is traced and charges its delivery"
+    );
+    let mut fixture = Fixture::new();
+    let partition = 3 * NOPASS_PAGE_ROWS;
+    let rows = (0..3 * partition).map(|i| format!("({},{i})", i / partition));
+    fixture.setup(&json!({"id":"meters/window-nopass-peak","setup":[
+        "CREATE TABLE nw (g BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (g, id) CLUSTERED)",
+        insert("nw", rows)]}));
+    // Every number first, then the checks: one run gives them all.
+    let runs: Vec<_> = NOPASS_PEAKS
+        .iter()
+        .map(|&(case, pipelined, pin, pool_steps)| {
+            let routed = window_peak_run(&fixture, NOPASS_SQL, pipelined, true, true);
+            let native = window_peak_run(&fixture, NOPASS_SQL, pipelined, false, true);
+            let pooled = window_peak_run(&fixture, NOPASS_SQL, pipelined, true, false);
+            let ratio = routed.peak as f64 / native.peak as f64;
+            let reads: Vec<(usize, usize)> = routed
+                .kept
+                .reads
+                .iter()
+                .map(|read| (read.charged, read.read_bytes))
+                .collect();
+            println!(
+                "NOPASS_PEAK case={case} routed={} native={} ratio={ratio:.3} kept_read_charge_max={} pooled={}",
+                routed.peak, native.peak, routed.kept.max_live, pooled.peak
+            );
+            println!(
+                "NOPASS_DETAIL case={case} window={} reader={} kept_reads(charged,read_bytes)={reads:?} routed_trackers={:?} native_trackers={:?}",
+                routed.window, routed.reader, routed.trackers, native.trackers
+            );
+            (case, pin, pool_steps, routed, native, pooled)
+        })
+        .collect();
+    fixture.session.set_tiforth_enabled(true);
+    crate::driver::run_steps_on_writer(false);
+    for (case, _, _, on_writer, native, pooled) in &runs {
+        for routed in [on_writer, pooled] {
+            // The plain window route opened as the Window (planned directly
+            // over its TableReader, `window_peak_run`), not the partition
+            // window; the switch-off run opened none.
+            let plan = format!("open_plan {} ", routed.window);
+            assert_eq!(
+                routed
+                    .events
+                    .iter()
+                    .filter(|event| event.starts_with(&plan) && event.contains("::SqlPush"))
+                    .count(),
+                1,
+                "{case}: {:#?}",
+                routed.events
+            );
+            assert!(
+                !routed
+                    .events
+                    .iter()
+                    .any(|event| event.starts_with("TiForth SQL Partition Window open ")),
+                "{case}: {:#?}",
+                routed.events
+            );
+            // No passthrough: each of the nine reads was kept by a window
+            // without passthrough columns (`read_kept`'s `passthrough` None).
+            assert_eq!(routed.kept.reads.len(), 9, "{case}: {:?}", routed.kept);
+            assert!(
+                routed.kept.reads.iter().all(|read| !read.passthrough),
+                "{case}: {:?}",
+                routed.kept
+            );
+            assert_eq!(routed.kept.live, 0, "{case}: {:?}", routed.kept);
+            assert_eq!(routed.rows.len(), 9 * NOPASS_PAGE_ROWS, "{case}");
+            assert_eq!(routed.rows, native.rows, "{case}");
+            assert_eq!(routed.chunks, vec![NOPASS_PAGE_ROWS; 9], "{case}");
+        }
+        assert!(
+            !native
+                .events
+                .iter()
+                .any(|event| event.starts_with("open_plan ") && event.contains("::SqlPush")),
+            "{case}: {:#?}",
+            native.events
+        );
+        assert!(native.kept.reads.is_empty(), "{case}: {:?}", native.kept);
+        assert_eq!(native.chunks, on_writer.chunks, "{case}");
+    }
+    // Both modes checked before any assert, so a failing run shows each.
+    let checks: Vec<_> = runs
+        .iter()
+        .map(|(case, pin, pool_steps, on_writer, _, pooled)| {
+            let exact = on_writer.peak == *pin;
+            let pool_step = pool_steps.iter().any(|step| pooled.peak == pin + step);
+            println!(
+                "NOPASS_CHECK case={case} on_writer={} ok={exact} pooled={} ok={pool_step}",
+                on_writer.peak, pooled.peak
+            );
+            (
+                case,
+                *pin,
+                *pool_steps,
+                on_writer.peak,
+                exact,
+                pooled.peak,
+                pool_step,
+            )
+        })
+        .collect();
+    for (case, pin, pool_steps, on_writer, exact, pooled, pool_step) in checks {
+        assert!(exact, "{case}: peak {on_writer}, not {pin}");
+        assert!(
+            pool_step,
+            "{case}: pooled peak {pooled} is not {pin} + one of {pool_steps:?}"
+        );
+    }
 }
 
 // The Shuffle and its window workers stay native across frame and spill

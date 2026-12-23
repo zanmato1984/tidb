@@ -64,6 +64,76 @@ mod delivery_probe {
     }
 }
 
+/// Test probe (host parity meters): the window route's kept reads
+/// (`Source::read_kept`), on whichever thread reads, while started: for
+/// each, whether its window had passthrough columns, the bytes charged for
+/// it at `WINDOW_KEPT_READ` (0 when none are) and the read Chunk's
+/// `memory_usage()`; and the most bytes charged at that site at once.
+#[cfg(test)]
+pub(crate) mod kept_read_probe {
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct KeptRead {
+        pub(crate) passthrough: bool,
+        pub(crate) charged: usize,
+        pub(crate) read_bytes: usize,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct KeptReads {
+        /// Oldest first.
+        pub(crate) reads: Vec<KeptRead>,
+        /// Charged at `WINDOW_KEPT_READ` now: 0 once every kept read's
+        /// result chunk dropped.
+        pub(crate) live: usize,
+        pub(crate) max_live: usize,
+    }
+
+    static PROBE: Mutex<Option<KeptReads>> = Mutex::new(None);
+
+    fn with<R>(f: impl FnOnce(&mut Option<KeptReads>) -> R) -> R {
+        f(&mut PROBE.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Records the kept reads of the statements run from here.
+    pub(crate) fn start() {
+        with(|probe| *probe = Some(KeptReads::default()));
+    }
+
+    /// Stops recording; what was recorded.
+    pub(crate) fn take() -> KeptReads {
+        with(Option::take).unwrap_or_default()
+    }
+
+    /// A kept read's charge, released with its result chunk.
+    pub(crate) struct Held(usize);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            with(|probe| {
+                if let Some(probe) = probe {
+                    probe.live = probe.live.saturating_sub(self.0);
+                }
+            });
+        }
+    }
+
+    pub(super) fn kept(passthrough: bool, charged: usize, read_bytes: usize) -> Option<Held> {
+        with(|probe| {
+            let probe = probe.as_mut()?;
+            probe.reads.push(KeptRead {
+                passthrough,
+                charged,
+                read_bytes,
+            });
+            probe.live += charged;
+            probe.max_live = probe.max_live.max(probe.live);
+            Some(Held(charged))
+        })
+    }
+}
+
 /// Test hook: runs once, on the writer's thread, after a Next wrote rows
 /// and before it checks the statement.
 #[cfg(test)]
@@ -2598,6 +2668,8 @@ impl Source {
         // as native's do; TiForth's window column is written into its last
         // (`Run::write_next`), and the chunk is swapped into its Next.
         let mut kept = WindowResult::of(result, &mut input.chunk, rows)?;
+        #[cfg(test)]
+        let read_bytes = usize::try_from(input.chunk.memory_usage()).unwrap_or(0);
         // The read Chunk's bytes move from the reader chunk's tracker to the
         // kept result chunk's charge, from this read until the Next that
         // returns the chunk: with passthrough as many as before its sent
@@ -2634,6 +2706,11 @@ impl Source {
                 .map_err(|error| diagnostic(statement, error))?,
         );
         kept.charged = bytes;
+        #[cfg(test)]
+        {
+            let charged = kept._charge.as_ref().map_or(0, |_| kept.charged);
+            kept._probe = kept_read_probe::kept(passthrough.is_some(), charged, read_bytes);
+        }
         // Kept before the page reaches TiForth: no output row of it comes
         // before its chunk, and the writer's Next takes its rows.
         results.push(kept);
@@ -2733,6 +2810,9 @@ pub(super) struct WindowResult {
     // Filled ahead of its Next (`Run::look_ahead`): the rest of its bytes,
     // released with it.
     _ahead: Option<tidb_tiforth_statement::RetainedBytes>,
+    // The kept read's charge as the meters' probe saw it, released with it.
+    #[cfg(test)]
+    _probe: Option<kept_read_probe::Held>,
 }
 
 impl WindowResult {
@@ -2750,6 +2830,8 @@ impl WindowResult {
             _charge: None,
             charged: 0,
             _ahead: None,
+            #[cfg(test)]
+            _probe: None,
         })
     }
 }
