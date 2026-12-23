@@ -3890,7 +3890,8 @@ fn hashjoin_route_failed_next_charges_no_join_units() {
 /// One statement at projection concurrency `projection` (the executor's
 /// stays 1), on the pull route or (`native`) on the native executors: what
 /// the writer received, the RUv2 executor units, the route's events and
-/// the executors' non-empty Next results on the writer's thread.
+/// the executors' non-empty Next results on the writer's thread and in the
+/// route's steps, wherever they run.
 #[cfg(feature = "tiforth")]
 fn at_projection_concurrency(
     fixture: &Fixture,

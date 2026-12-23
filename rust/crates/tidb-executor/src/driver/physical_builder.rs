@@ -563,10 +563,18 @@ impl BuildState {
     }
 }
 
+/// Host-parity tests: a recording of executors' non-empty `Next` results,
+/// as (executor type, rows).
+#[cfg(test)]
+pub(crate) type NextRows = Arc<Mutex<Vec<(String, usize)>>>;
+
 #[cfg(test)]
 thread_local! {
-    // Host-parity tests: each executor's non-empty `Next` results on this thread.
-    static NEXT_ROWS: std::cell::RefCell<Option<Vec<(String, usize)>>> = const { std::cell::RefCell::new(None) };
+    // Host-parity tests: the recording each executor's non-empty `Next`
+    // results on this thread go to. A host worker running a step of a
+    // statement opened while its thread recorded takes that recording for
+    // the step (`StepScope`), as it takes the statement's events.
+    static NEXT_ROWS: std::cell::RefCell<Option<NextRows>> = const { std::cell::RefCell::new(None) };
 }
 // Whether any thread records them: a `Next` touches the thread-local only
 // then, so timing runs of the test build pay one relaxed load.
@@ -574,7 +582,9 @@ thread_local! {
 static NEXT_ROWS_RECORDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Host-parity tests: records the executors' non-empty `Next` results on
-/// this thread (`on`), or stops and returns them, as (executor type, rows).
+/// this thread and on the host workers running the steps of the
+/// statements it opens (`on`), or stops and returns them, as (executor
+/// type, rows).
 #[cfg(test)]
 pub(crate) fn record_next_rows(on: bool) -> Vec<(String, usize)> {
     NEXT_ROWS.with_borrow_mut(|rows| {
@@ -584,8 +594,36 @@ pub(crate) fn record_next_rows(on: bool) -> Vec<(String, usize)> {
             (true, false) => _ = NEXT_ROWS_RECORDING.fetch_sub(1, Relaxed),
             _ => {}
         }
-        std::mem::replace(rows, on.then(Vec::new)).unwrap_or_default()
+        std::mem::replace(rows, on.then(NextRows::default))
+            .map(|rows| std::mem::take(&mut *rows.lock().unwrap()))
+            .unwrap_or_default()
     })
+}
+
+/// Host-parity tests: the recording of this thread's `Next` results, for
+/// a run's steps to take to their host workers.
+#[cfg(test)]
+pub(crate) fn next_rows_recording() -> Option<NextRows> {
+    NEXT_ROWS.with_borrow(Clone::clone)
+}
+
+/// Host-parity tests: runs `f` with this thread's `Next` results going to
+/// `recording`, if any.
+#[cfg(test)]
+pub(crate) fn with_next_rows_recording<R>(
+    recording: Option<&NextRows>,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Option<NextRows>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                NEXT_ROWS.set(previous);
+            }
+        }
+    }
+    let _restore = Restore(recording.map(|recording| NEXT_ROWS.replace(Some(recording.clone()))));
+    f()
 }
 
 /// Applies Go `exec.Next`'s before/after SQL-killer checks to every operator
@@ -875,9 +913,10 @@ impl Executor for SqlKillerCheckExec {
         #[cfg(test)]
         if req.num_rows() > 0 && NEXT_ROWS_RECORDING.load(std::sync::atomic::Ordering::Relaxed) > 0
         {
-            NEXT_ROWS.with_borrow_mut(|rows| {
+            NEXT_ROWS.with_borrow(|rows| {
                 if let Some(rows) = rows {
-                    rows.push((self.child.host_parity_type().to_string(), req.num_rows()));
+                    let row = (self.child.host_parity_type().to_string(), req.num_rows());
+                    rows.lock().unwrap().push(row);
                 }
             });
         }

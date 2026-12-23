@@ -160,6 +160,10 @@ pub(in crate::driver::physical_builder) struct StepScope {
     // The steps' events are dropped rather than handed over.
     #[cfg(test)]
     drop_events: bool,
+    // The opening thread's recording of `Next` results, which the steps'
+    // native calls add to wherever they run.
+    #[cfg(test)]
+    next_rows: Option<crate::driver::physical_builder::NextRows>,
 }
 
 impl StepScope {
@@ -174,6 +178,8 @@ impl StepScope {
             forward: crate::host_parity::forward(events),
             #[cfg(test)]
             drop_events: !events,
+            #[cfg(test)]
+            next_rows: crate::driver::physical_builder::next_rows_recording(),
         }
     }
 
@@ -181,7 +187,10 @@ impl StepScope {
         with_worker_labels(self.labels.as_ref(), || {
             let _subject = super::row_executor_trace::join(self.joins);
             #[cfg(test)]
-            return crate::host_parity::with_forward(self.forward.as_ref(), f);
+            return crate::driver::physical_builder::with_next_rows_recording(
+                self.next_rows.as_ref(),
+                || crate::host_parity::with_forward(self.forward.as_ref(), f),
+            );
             #[cfg(not(test))]
             f()
         })
