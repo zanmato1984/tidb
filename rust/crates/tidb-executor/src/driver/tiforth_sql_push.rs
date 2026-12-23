@@ -2599,24 +2599,27 @@ impl Source {
         // (`Run::write_next`), and the chunk is swapped into its Next.
         let mut kept = WindowResult::of(result, &mut input.chunk, rows)?;
         // The read Chunk's bytes move from the reader chunk's tracker to the
-        // kept result chunk's charge (charged first, so the statement never
-        // holds less), from this read until the Next that returns the chunk:
-        // with passthrough as many as before its sent columns were kept too
-        // (`kept_bytes`), else all of them. A native window holds its
-        // fetches in its result chunks until it returns them, and its Next
-        // may fetch several (`Run::look_ahead`): each stays charged, not
-        // only the reader's latest. The new Chunk, if one is taken here, is
-        // charged as the reader's. Taken for every read, the next read takes
-        // it.
+        // kept result chunk's charge, from this read until the Next that
+        // returns the chunk: with passthrough as many as before its sent
+        // columns were kept too (`kept_bytes`), else all of them. A native
+        // window holds its fetches in its result chunks until it returns
+        // them, and its Next may fetch several (`Run::look_ahead`): each
+        // stays charged, not only the reader's latest. The new Chunk, if one
+        // is taken here, is charged as the reader's. Taken for every read,
+        // the next read takes it.
+        //
+        // Refunded first, then charged. Charged first, the retain's own quota
+        // check would count this read twice (on the reader's tracker and on
+        // `WINDOW_KEPT_READ`, the same buffers), every time, at the peak: a
+        // false refusal. Refunded first, that check counts it once; the cost
+        // is that for the few instructions between the two updates another
+        // thread charging the statement (the reader's cop workers, other
+        // lanes) can check against a statement one read low. An undercount
+        // of one read in that race window is the lesser error.
         let bytes = match passthrough {
             Some(passthrough) => kept_bytes(&input.chunk, &passthrough.kept, types),
             None => usize::try_from(input.chunk.memory_usage()).unwrap_or(0),
         };
-        kept._charge = Some(
-            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_KEPT_READ, None)
-                .map_err(|error| diagnostic(statement, error))?,
-        );
-        kept.charged = bytes;
         let replacement = if self.chunks.reads_anew() {
             Chunk::default()
         } else {
@@ -2626,6 +2629,11 @@ impl Source {
         input
             .tracker
             .consume(input.chunk.memory_usage() - read.memory_usage());
+        kept._charge = Some(
+            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_KEPT_READ, None)
+                .map_err(|error| diagnostic(statement, error))?,
+        );
+        kept.charged = bytes;
         // Kept before the page reaches TiForth: no output row of it comes
         // before its chunk, and the writer's Next takes its rows.
         results.push(kept);
