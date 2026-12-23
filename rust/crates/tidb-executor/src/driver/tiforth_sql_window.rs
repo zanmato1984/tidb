@@ -45,8 +45,11 @@ pub(in crate::driver::physical_builder) struct WindowBinding {
     pub(super) carrier: SchemaRef,
     /// The result schema the host receives, bound over `input`: each output
     /// keeps its declared nullability, which the host checks on the rows it
-    /// receives (`slice_as_declared`), while TiForth's pages carry the
-    /// carrier's.
+    /// receives from TiForth (`slice_as_declared`), while TiForth's pages
+    /// carry the carrier's. The plain window route receives only the result
+    /// column from TiForth, so it checks only that field
+    /// (`write_page_column`); its input columns are the read's own cells, as
+    /// native's and Go's. The partition route checks every field.
     pub(super) output: SchemaRef,
     function: Function,
     /// The rows of each page the window reads: its reader's chunks
@@ -94,9 +97,11 @@ impl WindowBinding {
     /// PARTITION BY and ORDER BY columns, its function's arguments and its
     /// frame's expressions, renumbered in input order (`sent`). Every other
     /// input column passes around TiForth (Joe 9d19e00e): the route keeps its
-    /// native cells and copies them beside TiForth's result, row for row,
-    /// since a window's output rows are its input rows in input order
-    /// (`tiforth_sql_push::Passthrough`). The window itself (partition and
+    /// native cells, the read's own columns in the native window's result
+    /// chunk beside TiForth's result, since a window's output rows are its
+    /// input rows in input order (`tiforth_sql_push::WindowResult`). The
+    /// route keeps every input column so, sent or not; TiForth's result
+    /// column alone converts back. The window itself (partition and
     /// order rules, frame, function) binds as it binds over the whole input.
     /// None when the window reads every column, or none, or an expression
     /// this does not renumber.
@@ -268,7 +273,7 @@ impl WindowBinding {
         // Any column declared NOT NULL may store a NULL, as for the
         // aggregate's relaxed inputs (`tiforth_hash_agg_binding`): the
         // window binds over the carrier that admits it, and the host checks
-        // the declaration on the rows it receives (`output`).
+        // the declaration on the columns it receives from TiForth (`output`).
         let carrier = physical_validity_schema(&input, |_| true);
         let partition_keys = plan
             .partition_by

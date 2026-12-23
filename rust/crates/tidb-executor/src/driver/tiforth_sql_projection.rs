@@ -1721,7 +1721,8 @@ impl ChildChunks {
     /// every fetch that returned rows (`window.rs` / `pipelined_window.rs`
     /// `fetch_child`, Go `fetchChild`). `over_sort`: the window reads the
     /// Sort the route replaces, so its fetches of the sorted rows and their
-    /// results are taken once the child ends ([`Self::take_after_end`]).
+    /// results are taken from the child's end on, one fetch ahead of the
+    /// Next that returns its result ([`Self::sorted_pages`]).
     pub(super) fn with_window_results(mut self, window: &ExecutorMeta, over_sort: bool) -> Self {
         self.window_result = Some(window.ret_field_types().to_vec());
         self.over_sort = over_sort;
@@ -1794,35 +1795,44 @@ impl ChildChunks {
         Some(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, rows))
     }
 
-    /// Before the first read of the child, when the native window reads the
-    /// Sort the route replaces: the window's first fetch of the sorted rows,
-    /// which it takes before the Sort reads its child (`SortExec::next`
-    /// fetches and sorts at the first Next it is asked for).
-    pub(super) fn take_before_first_read(&self, child: &dyn Executor) -> Option<Chunk> {
+    /// When the native window reads the Sort the route replaces: one of the
+    /// window's fetches of the sorted rows (Go `fetchChild`), of the
+    /// child's types and sizes, the Sort's own. The first is taken before
+    /// the first read of the child (`SortExec::next` fetches and sorts at
+    /// the first Next it is asked for), each later one at the Next that
+    /// returns the result chunk before it (`Source::fetch_after_delivery`).
+    pub(super) fn take_sorted_fetch(&self, child: &dyn Executor) -> Option<Chunk> {
         (self.window_result.is_some() && self.over_sort).then(|| ChildChunk::Pooled.take(child))
     }
 
     /// Once the child ended after `rows` rows in all, when the native window
-    /// reads the Sort the route replaces: after its first fetch
-    /// ([`Self::take_before_first_read`]), each fetch that returned rows
-    /// (the Sort fills each to the max chunk size, `SortExec::next`) is
-    /// followed by its result chunk and the next fetch, the last of them
-    /// the one that ends the sorted rows. A fetch is of the child's types
-    /// and sizes, the Sort's own.
-    pub(super) fn take_after_end(&self, child: &dyn Executor, rows: usize) -> Vec<Chunk> {
-        let Some(fields) = self.window_result.as_ref().filter(|_| self.over_sort) else {
+    /// reads the Sort the route replaces: the rows of each of its fetches
+    /// that return rows, oldest first (the Sort fills each to the max chunk
+    /// size, `SortExec::next`). Each such fetch is followed by its result
+    /// chunk ([`Self::take_sorted_result`]); the fetch after the last ends
+    /// the sorted rows.
+    pub(super) fn sorted_pages(&self, rows: usize) -> Vec<usize> {
+        if self.window_result.is_none() || !self.over_sort {
             return Vec::new();
-        };
+        }
         let page = self.max_chunk_size.max(1);
-        let mut chunks = Vec::new();
+        let mut pages = Vec::new();
         let mut left = rows;
         while left > 0 {
             let read = left.min(page);
-            chunks.push(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, read));
-            chunks.push(ChildChunk::Pooled.take(child));
+            pages.push(read);
             left -= read;
         }
-        chunks
+        pages
+    }
+
+    /// When the native window reads the Sort the route replaces: its result
+    /// chunk of a fetch that returned `rows` sorted rows (Go
+    /// `AllocPool.Alloc(RetFieldTypes, 0, numRows)`), taken right after
+    /// that fetch.
+    pub(super) fn take_sorted_result(&self, rows: usize) -> Option<Chunk> {
+        let fields = self.window_result.as_ref().filter(|_| self.over_sort)?;
+        Some(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, rows))
     }
 
     /// A read returned `rows` rows: Go `fetchBuildSideRows` grows the next
@@ -2679,30 +2689,40 @@ pub(super) fn write_page(
     })
 }
 
-/// [`write_page`] into the Chunk columns `slots`: page column `i` (field `i`
-/// of `schema`) is `req` column `slots[i]`, of native type
-/// `native[slots[i]]`; the other columns of `req` are not written (the
-/// window route's passthrough columns, `tiforth_sql_push::Passthrough`).
+/// [`write_page`] of `page`'s last column alone, the window function's, of
+/// the one field of `field`, into the Chunk column `slot`, of native type
+/// `native[slot]`; the page's other columns are not converted and the other
+/// columns of `req` are not written (the window route's input columns, the
+/// read's own: `tiforth_sql_push::WindowResult`). Only this column is
+/// TiForth's delivery, so only its declared NOT NULL field is checked at
+/// receipt (docs/requirements.md#declared-not-null-at-host-receipt): the
+/// input columns are the native read's cells, which the host publishes as
+/// native and Go do, reading a stored NULL from the null bitmap.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn write_page_into(
+pub(super) fn write_page_column(
     page: &RecordBatch,
     rows: std::ops::Range<usize>,
-    output: PageOutput<'_>,
+    field: &SchemaRef,
     native: &[FieldType],
     req: &mut Chunk,
     checked: &OutputCheck,
-    slots: &[usize],
+    slot: usize,
     boundary: &Boundary,
 ) -> Result<(), ExecError> {
+    let column = page
+        .num_columns()
+        .checked_sub(1)
+        .and_then(|last| page.project(&[last]).ok())
+        .ok_or_else(|| ExecError::internal("TiForth SQL fragment output schema mismatch"))?;
     boundary.convert_out(req, |req| {
         write_selection_page(
-            page,
+            &column,
             rows,
-            output,
+            PageOutput::original(field),
             native,
             req,
             checked,
-            Some(slots),
+            Some(&[slot]),
             Receipt::Host,
         )
     })

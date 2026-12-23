@@ -1200,7 +1200,9 @@ pub(in crate::driver::physical_builder) struct RunOptions {
     pub(in crate::driver::physical_builder) step_events: bool,
     /// Above 0: the outlet queues accepted pages up to this many rows and
     /// the writer takes the rows it asks for across them (`Outlet::filled`),
-    /// as the native window fills its chunk across partitions.
+    /// as a native operator fills its chunk across its input's batches. A
+    /// window route's writer takes one result chunk's rows per Next instead
+    /// (`StatementRound::per_read`).
     pub(in crate::driver::physical_builder) fill: usize,
 }
 
@@ -1516,7 +1518,7 @@ impl StatementRound {
                 done,
                 proof: report.proof,
                 output_check: OutputCheck::default(),
-                passthrough: None,
+                window: None,
             },
             group,
             step_scope: FlushOnDrop(StepScope::capture(Some(statement), options.step_events)),
@@ -1626,9 +1628,16 @@ impl StatementRound {
         (self.group.tasks, self.group.progress.snapshot().0)
     }
 
-    /// A window run's passthrough columns, written beside each page.
-    pub(super) fn set_passthrough(&mut self, passthrough: Option<Arc<Passthrough>>) {
-        self.run.passthrough = passthrough;
+    /// A window run's result chunks, one returned per Next.
+    pub(super) fn set_window(&mut self, window: Option<WindowDelivery>) {
+        self.run.window = window;
+    }
+
+    /// Each Next takes the rows of one native window result chunk
+    /// (`Outlet::per_read`), whatever its parent asks for. Before the run
+    /// reads.
+    pub(super) fn per_read(&self) {
+        self.run.scope.outlet.per_read();
     }
 
     /// The Window TCP fixture's probe, disarmed when the writer stops.

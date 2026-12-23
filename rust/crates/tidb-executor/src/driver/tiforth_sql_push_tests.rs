@@ -953,7 +953,7 @@ fn until_writer_waits(outlet: &Outlet, rows: usize) {
 }
 
 // A filled outlet hands the waiting writer the rows it asks for across
-// pages, in order, as the native window fills its chunk across partitions;
+// pages, in order, as a native operator fills its chunk across its input;
 // a short chunk only at the end.
 #[test]
 fn a_filled_outlet_fills_the_writers_chunk_across_pages() {
@@ -996,6 +996,49 @@ fn a_filled_outlet_fills_the_writers_chunk_across_pages() {
     assert_eq!(filled_rows(&last), [11], "the end delivers a short chunk");
     assert!(outlet.take_rows(8, &mut Proof::Off).unwrap().is_none());
     assert_eq!(lock(&outlet.state).accepted, 4);
+}
+
+// A window route's outlet (`Outlet::per_read`) hands each take exactly the
+// oldest native window result chunk's rows, across pages, whatever the
+// writer asks for (a LIMIT's two rows here), as the native window returns
+// one result chunk per Next. Before a chunk's read the writer waits for the
+// fill; a chunk added while it waits becomes its bound. A chunk short of
+// its rows at the end is not delivered.
+#[test]
+fn a_per_read_outlet_delivers_one_result_chunk_per_take() {
+    let outlet = Arc::new(Outlet::new(3, Proof::Off, Arc::default()).filled(8));
+    outlet.per_read();
+    let statement = crate::StatementMemory::default();
+    let (writer, taken) = filled_writer(&outlet, 2);
+    until_writer_waits(&outlet, 8);
+    outlet.result_rows(5);
+    until_writer_waits(&outlet, 5);
+    outlet.result_rows(3);
+    publish_now(&outlet, filled_page(0, 3), &statement);
+    publish_now(&outlet, filled_page(3, 3), &statement);
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, [0, 1, 2, 3, 4], "the first chunk's rows, not two");
+    writer.join().unwrap();
+    // The next chunk's three rows: one queued, the rest to come.
+    let (writer, taken) = filled_writer(&outlet, 8);
+    until_writer_waits(&outlet, 3);
+    publish_now(&outlet, filled_page(6, 3), &statement);
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, [5, 6, 7], "the second chunk's rows, not eight");
+    writer.join().unwrap();
+    // A chunk of two rows of which one came: at the end, none is delivered.
+    outlet.result_rows(2);
+    outlet.finish(1, StageCounts::default());
+    assert!(outlet.take_rows(8, &mut Proof::Off).unwrap().is_none());
+    assert_eq!(lock(&outlet.state).queued_rows, 1);
 }
 
 // The run reads ahead of the writer by at most the one page a sink task
@@ -5373,6 +5416,23 @@ fn row_number_window(
     (binding, meta)
 }
 
+/// The scripted reader's push made the plain window route of `binding`
+/// over `meta`, its source as `make_window_executor` builds a window's: a
+/// chunk for every read and the native window's result chunk after each
+/// (`window_chunks`), kept for the route's writer (`WindowResults`), which
+/// returns them one per Next as the native window does.
+fn into_window_route(executor: &mut SqlPush, binding: window::WindowBinding, meta: ExecutorMeta) {
+    {
+        let mut source = lock(&executor.sources[0]);
+        source.chunks = window_chunks(false, &meta, false);
+        source.results = Some(Arc::default());
+    }
+    executor.binding = PushBinding::Window(binding);
+    executor.meta = meta;
+    executor.meters = StageMeters::default();
+    executor.native_workers = None;
+}
+
 // #refine:#49 B2 PR5 (reviewer note a): the Window TCP fixture's hold runs
 // between the writer's take and its write. A hold that fails (the KILL it
 // waits for) fails the Next with no row in its chunk, as any failed Next.
@@ -5382,10 +5442,7 @@ fn window_tcp_hold_failing_delivers_no_row() {
         let (mut executor, parent, steps) = scripted_reader();
         let ctx = crate::StmtContext::for_query();
         let (binding, meta) = row_number_window(executor.meta.schema(), &ctx);
-        executor.binding = PushBinding::Window(binding);
-        executor.meta = meta;
-        executor.meters = StageMeters::default();
-        executor.native_workers = None;
+        into_window_route(&mut executor, binding, meta);
         executor.hooks.window_tcp_cancel = true;
         // 40 rows: the first Next takes a full chunk of 32.
         steps.send(Ok(rows_in(0..40, true))).unwrap();
@@ -5433,11 +5490,16 @@ fn window_tcp_hold_failing_delivers_no_row() {
 /// I4: a window's input page may store a NULL in a column declared NOT
 /// NULL (docs/requirements.md#declared-not-null-at-host-receipt). The
 /// window binds over its carrier (`WindowBinding::carrier`), so TiForth's
-/// window admits the page; the host checks the declaration only on the
-/// rows it receives. `ROW_NUMBER() OVER (ORDER BY a)` over the scripted
-/// reader's `(a, b)`, both declared NOT NULL, whose row 2 stores a NULL
-/// `b`: a Next that receives rows 0 and 1 returns them, and the Next that
-/// receives row 2 fails with NullabilityViolation.
+/// window admits the page. `ROW_NUMBER() OVER (ORDER BY a)` over the
+/// scripted reader's `(a, b)`, both declared NOT NULL, whose row 2 stores a
+/// NULL `b`: as the native window, the Next returns the whole read, though
+/// its parent asks for 2 rows, and `b` is the read's own cells (the result
+/// chunk aliases them, `WindowResult`), so row 2 comes back with its NULL
+/// `b` as Go returns it. Only the window column is TiForth's delivery, and
+/// only its declaration is checked at receipt (`write_page_column`).
+///
+/// Before #229 the route converted `b` out of TiForth and the Next that
+/// received row 2 failed with NullabilityViolation, where Go returns it.
 ///
 /// Before the fix the window bound the declared input, and the read page,
 /// whose `b` the input conversion relaxed, failed the run at the window's
@@ -5477,10 +5539,7 @@ fn window_input_admits_a_stored_null_in_a_not_null_column() {
             .fields()
             .iter()
             .all(|field| field.is_nullable()));
-        executor.binding = PushBinding::Window(binding);
-        executor.meta = meta;
-        executor.meters = StageMeters::default();
-        executor.native_workers = None;
+        into_window_route(&mut executor, binding, meta);
         let rows: Vec<_> = (0..4)
             .map(|a| {
                 vec![
@@ -5498,31 +5557,32 @@ fn window_input_admits_a_stored_null_in_a_not_null_column() {
             .unwrap();
         drop(steps);
         executor.open().unwrap();
-        // Rows 0 and 1, `(a, b, rn)`: the stored NULL is in their page,
-        // not in them.
+        // The read's four rows, `(a, b, rn)`, row 2 with its NULL `b`.
         let mut req = executor.new_chunk();
         req.set_required_rows(2, executor.max_chunk_size());
         executor
             .next(&mut req)
-            .expect("the rows before the stored NULL");
+            .expect("the read, its stored NULL as Go returns it");
         let received: Vec<_> = (0..req.num_rows())
             .map(|index| {
                 let row = req.get_row(index);
-                (row.get_int64(0), row.get_int64(1), row.get_int64(2))
+                let b = (!row.is_null(1)).then(|| row.get_int64(1));
+                (row.get_int64(0), b, row.get_int64(2))
             })
             .collect();
-        assert_eq!(received, [(0, 1, 1), (1, 2, 2)]);
-        // Row 2 reaches the host with its NULL `b`.
-        let mut req = executor.new_chunk();
-        req.set_required_rows(2, executor.max_chunk_size());
-        let error = executor
-            .next(&mut req)
-            .expect_err("the stored NULL reached the host");
-        assert!(
-            format!("{error:?}").contains("TiForth SQL fragment output: NullabilityViolation"),
-            "{error:?}"
+        assert_eq!(
+            received,
+            [
+                (0, Some(1), 1),
+                (1, Some(2), 2),
+                (2, None, 3),
+                (3, Some(4), 4)
+            ]
         );
-        assert_eq!(req.num_rows(), 0, "rows left in the chunk of a failed Next");
+        // The end.
+        let mut req = executor.new_chunk();
+        executor.next(&mut req).expect("the window's end");
+        assert_eq!(req.num_rows(), 0);
         executor.close().unwrap();
         drop(executor);
         assert_eq!(parent.bytes_consumed(), 0);

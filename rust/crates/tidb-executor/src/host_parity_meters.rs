@@ -1497,8 +1497,9 @@ fn window_route_units() {
         ("wide_limit", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id LIMIT 40"),
     ], &["wide_limit"], json!({"chunk_rows":1024}));
     // With chunks of 1024 rows the same LIMIT reads no more than the native
-    // window either (2048 rows: two reader chunks), on both sites.
-    assert_eq!(wide["wide_limit"]["route_chunks"], json!([40]));
+    // window either (2048 rows: two reader chunks), on both sites. As the
+    // native window, its one Next returns the first read's whole chunk.
+    assert_eq!(wide["wide_limit"]["route_chunks"], json!([1024]));
     for reads in wide["wide_limit"]["site_reads"].as_array().unwrap() {
         assert!(
             reads.as_u64().unwrap() <= 2048,
@@ -1512,13 +1513,13 @@ fn window_route_units() {
     for (name, units) in expected.as_object().unwrap() {
         assert_eq!(&cases[name]["executor_l2"], units, "{name}");
     }
-    // The window fills each chunk across partitions as the native window
-    // does (its chunks for these statements: 31 of 32 rows, then 8); under
-    // a LIMIT it returns the rows asked for.
+    // The window returns one read's chunk per Next as the native window
+    // does (its chunks for these statements: 31 of 32 rows, then 8), under
+    // a LIMIT too, whatever rows the LIMIT asks for.
     let full = json!([[32; 31].as_slice(), &[8]].concat());
     assert_eq!(cases["row_number"]["route_chunks"], full);
     assert_eq!(cases["json_arrayagg"]["route_chunks"], full);
-    assert_eq!(cases["under_limit"]["route_chunks"], json!([32, 8]));
+    assert_eq!(cases["under_limit"]["route_chunks"], json!([32, 32]));
     for reads in cases["under_limit"]["site_reads"].as_array().unwrap() {
         assert!(
             reads.as_u64().unwrap() <= NATIVE_UNDER_LIMIT_READS,
@@ -1535,14 +1536,15 @@ fn window_route_units() {
     }
     // Under a LIMIT the window's input is the rows it read by its last
     // Next, on each site: at least the pages of the rows it returned, at
-    // most what the reader read in all.
+    // most what the reader read in all. Its output is those pages' rows
+    // (`window_output`), whatever the LIMIT keeps.
     for (name, delivered) in [("under_limit", 40), ("page_limit", 32)] {
         let case = &cases[name];
         let sites = case["site_reads"].as_array().unwrap();
         for (reads, window) in sites.iter().zip(case["site_window"].as_array().unwrap()) {
             let (reads, input) = (
                 reads.as_u64().unwrap(),
-                window.as_u64().unwrap() - delivered,
+                window.as_u64().unwrap() - window_output(delivered),
             );
             assert_window_input(name, input, delivered, reads);
         }
@@ -1554,7 +1556,7 @@ fn window_route_units() {
         let under = format!("{shape}_under_limit");
         assert_eq!(
             relaxed_cases[&under]["route_chunks"],
-            json!([32, 8]),
+            json!([32, 32]),
             "{under}"
         );
         for reads in relaxed_cases[&under]["site_reads"].as_array().unwrap() {
@@ -1574,7 +1576,7 @@ fn window_route_units() {
             for (reads, window) in sites.iter().zip(case["site_window"].as_array().unwrap()) {
                 let (reads, input) = (
                     reads.as_u64().unwrap(),
-                    window.as_u64().unwrap() - delivered,
+                    window.as_u64().unwrap() - window_output(delivered),
                 );
                 assert_window_input(&name, input, delivered, reads);
             }
@@ -1623,6 +1625,14 @@ fn mixed_table() -> [String; 2] {
         .to_owned(),
         insert("m", rows),
     ]
+}
+
+/// The rows the plain window returns before a LIMIT of `delivered` rows
+/// stops: whole 32-row reads, one per Next, as the native window returns
+/// them, whatever rows the LIMIT asks for.
+#[cfg(feature = "tiforth")]
+fn window_output(delivered: u64) -> u64 {
+    delivered.div_ceil(32) * 32
 }
 
 /// Asserts a window that returned `delivered` rows of 32-row chunks under
@@ -1782,7 +1792,7 @@ fn window_route_reads_against_native() {
         if all_rows {
             assert_eq!(route, native, "{name}");
         } else {
-            let input = window(&route) - delivered;
+            let input = window(&route) - window_output(delivered);
             assert_window_input(name, input, delivered, units(&route, "TableReaderExecutor"));
         }
     }

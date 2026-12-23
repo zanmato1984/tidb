@@ -201,6 +201,13 @@ struct OutletState {
     // across these pages; a publisher waits unless the writer waits for more
     // rows than are queued.
     fill: usize,
+    // A window route's filled outlet (`Outlet::per_read`): the rows of each
+    // native window result chunk not yet delivered, oldest first. A Next
+    // takes exactly the oldest one's rows, whatever its parent asks for,
+    // as the native window returns one result chunk per Next. A chunk's
+    // rows are known only once its read ran (`Outlet::result_rows`), so
+    // the writer reads them again under this lock on every turn.
+    per_read: Option<VecDeque<usize>>,
     queue: VecDeque<OutputPage>,
     // The queued rows the writer has not taken. The first page's rows
     // before `queue_taken` are already taken.
@@ -815,6 +822,29 @@ impl Outlet {
     fn filled(self, rows: usize) -> Self {
         lock(&self.state).fill = rows.max(1);
         self
+    }
+
+    /// A window route's filled outlet: each Next takes the rows of one
+    /// native window result chunk (`OutletState::per_read`), not the rows
+    /// its parent asks for. Set before the run reads.
+    fn per_read(&self) {
+        let mut state = lock(&self.state);
+        debug_assert!(state.fill > 0, "a per-read outlet is a filled one");
+        state.per_read = Some(VecDeque::new());
+    }
+
+    /// A native window result chunk of `rows` rows was taken, after the
+    /// result chunks before it: a writer waiting for its rows learns how
+    /// many it takes.
+    fn result_rows(&self, rows: usize) {
+        let mut state = lock(&self.state);
+        let Some(reads) = state.per_read.as_mut() else {
+            return;
+        };
+        reads.push_back(rows);
+        if state.wanted > 0 {
+            self.changed.notify_all();
+        }
     }
 
     /// Deliver pages without the SQL Push lines or a delivery charge.
@@ -1730,7 +1760,9 @@ impl Outlet {
 
     /// The writer's next rows: one page's (or the rest of one) from a
     /// one-page outlet; from a filled outlet, `required_rows` rows across
-    /// its queued pages, fewer only at the run's end or after a failure.
+    /// its queued pages, fewer only at the run's end or after a failure;
+    /// from a per-read one (`Outlet::per_read`), the oldest native window
+    /// result chunk's rows, whatever `required_rows` is.
     fn take_rows(
         &self,
         required_rows: usize,
@@ -1806,13 +1838,31 @@ impl Outlet {
                 // failure the accepted rows go first. A close (KILL or
                 // stop) took the queue: its rows are not delivered. With
                 // none queued at the run's end the writer asks for nothing.
-                if terminal && state.queued_rows == 0 {
+                // A window route's Next takes the oldest result chunk's
+                // rows, re-read here on every turn: a read the writer runs
+                // itself (`help`) or another thread runs adds its chunk
+                // meanwhile. Before it is there, nothing is queued and the
+                // writer waits for the fill.
+                let read = state
+                    .per_read
+                    .as_ref()
+                    .and_then(|reads| reads.front().copied());
+                let need = match (&state.per_read, read) {
+                    (_, Some(rows)) => rows,
+                    (Some(_), None) => state.fill,
+                    (None, None) => required_rows.max(1).min(state.fill),
+                };
+                // It delivers whole result chunks only: after a failure, or
+                // at the end, a chunk's rows short of all of them are not
+                // delivered, as the native window fails or ends before it
+                // returns a chunk it has not filled.
+                let short = read.is_some_and(|rows| state.queued_rows < rows);
+                if terminal && (state.queued_rows == 0 || short) {
                     state.wanted = 0;
                     let error = state.error.clone();
                     drop(state);
                     return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
                 }
-                let need = required_rows.max(1).min(state.fill);
                 // A writer a proof holds asks for one row: its producer then
                 // parks once a page is queued, whatever the statement's size
                 // (a LIMIT below the fill would otherwise never park). It
@@ -1826,10 +1876,17 @@ impl Outlet {
                 }
                 traced_want = want;
                 let ready = state.queued_rows >= need
-                    || (state.queued_rows > 0 && (state.finished || state.error.is_some()));
+                    || (!short
+                        && state.queued_rows > 0
+                        && (state.finished || state.error.is_some()));
                 if ready && !hold {
                     state.wanted = 0;
                     let (pages, wake) = self.take_queued(&mut state, need);
+                    // The oldest result chunk's rows were all queued and
+                    // are taken.
+                    if let (Some(reads), Some(_)) = (state.per_read.as_mut(), read) {
+                        reads.pop_front();
+                    }
                     let handoff = demand.withdraw(&mut state);
                     drop(state);
                     if let Some(handoff) = handoff {
@@ -2219,11 +2276,23 @@ struct Source {
     // the first read replaces it.
     _built: Option<Chunk>,
     // The rows its reads returned since Open, and whether a read ended
-    // them: a partition window's native window takes its chunks then
-    // (`ChildChunks::take_after_end`), once.
+    // them: a partition window's native window takes its first result
+    // chunk then (`ChildChunks::sorted_pages`), once.
     read_since_open: usize,
     started: bool,
     ended: bool,
+    // A window route's: the native window's result chunks, kept for its
+    // writer (`WindowResults`); and a partition window's first fetch of
+    // the sorted rows (`ChildChunks::take_sorted_fetch`), which its
+    // first result chunk's input columns are, until the child ends.
+    results: Option<Arc<WindowResults>>,
+    first_fetch: Option<Chunk>,
+    // A partition window's sorted pages after the child ended whose fetch
+    // the native window has not taken yet, oldest first: it takes the next
+    // fetch, and its result chunk, at the Next that returns the result
+    // chunk before it (`Self::fetch_after_delivery`). None before the end,
+    // and once the fetch that ends the sorted rows is taken.
+    sorted: Option<VecDeque<usize>>,
     // The route's conversions, its reads' pages counted in on input edge
     // `edge` (`Boundary::inlet`).
     boundary: Arc<Boundary>,
@@ -2257,11 +2326,21 @@ impl Source {
             read_since_open: 0,
             started: false,
             ended: false,
+            results: None,
+            first_fetch: None,
+            sorted: None,
             boundary: boundary.clone(),
             edge,
             read_trace: false,
             rows_read,
         }
+    }
+
+    /// A window route's source: it keeps the native window's result
+    /// chunks in `results` for the route's writer (`WindowDelivery`).
+    fn with_window_results(mut self, results: Arc<WindowResults>) -> Self {
+        self.results = Some(results);
+        self
     }
 
     fn open(
@@ -2300,6 +2379,8 @@ impl Source {
         self.read_since_open = 0;
         self.started = false;
         self.ended = false;
+        self.first_fetch = None;
+        self.sorted = None;
         check(statement)?;
         self.input = Some(input);
         self.read_trace = std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on");
@@ -2313,16 +2394,16 @@ impl Source {
         statement: &crate::StatementMemory,
         outlet: &Outlet,
     ) -> Result<Option<Page>, ExecError> {
-        Ok(self
-            .read_kept(schema, None, memory, statement, outlet, None)?
-            .map(|(page, _)| page))
+        self.read_kept(schema, None, memory, statement, outlet, None)
     }
 
     /// [`Self::read`]; with a window's passthrough, the page of its sent
-    /// columns and the read Chunk kept for the others (the reader reads on
-    /// into a new Chunk, as the native window fetches each child chunk).
-    /// A window's page converts under its bound `carrier`
-    /// (`WindowBinding::carrier`), else under `schema` as every input page.
+    /// columns only. A window route keeps the native window's result chunk
+    /// of each read ([`WindowResult`]): its input columns are the read
+    /// Chunk's (the reader reads on into a new Chunk, as the native window
+    /// fetches each child chunk). A window's page converts under its bound
+    /// `carrier` (`WindowBinding::carrier`), else under `schema` as every
+    /// input page.
     fn read_kept(
         &mut self,
         schema: &SchemaRef,
@@ -2331,7 +2412,7 @@ impl Source {
         statement: &crate::StatementMemory,
         outlet: &Outlet,
         passthrough: Option<&Passthrough>,
-    ) -> Result<Option<(Page, Option<KeptPage>)>, ExecError> {
+    ) -> Result<Option<Page>, ExecError> {
         check(statement)?;
         let input = self.input.as_mut().expect("opened reader");
         // The source mutex is held. This is the admission point even for a
@@ -2340,12 +2421,14 @@ impl Source {
         outlet.check_producer()?;
         if !self.started {
             self.started = true;
-            drop(self.chunks.take_before_first_read(self.reader.as_ref()));
+            // A partition window's first fetch of the sorted rows: the
+            // Sort fills it, so it is kept until the child ends.
+            self.first_fetch = self.chunks.take_sorted_fetch(self.reader.as_ref());
         }
         if self.chunks.reads_anew() {
             // A new chunk for every read, as native fetches each child
             // chunk (Go `fetchChild`, `fetchBuildSideRows`); the one before
-            // is converted, or kept by its page.
+            // is converted, or its columns are a kept result chunk's.
             let read = self.chunks.take_read(self.reader.as_ref());
             let replaced = std::mem::replace(&mut input.chunk, read);
             input
@@ -2378,78 +2461,150 @@ impl Source {
         if rows == 0 {
             if !self.ended {
                 self.ended = true;
-                drop(
-                    self.chunks
-                        .take_after_end(self.reader.as_ref(), self.read_since_open),
-                );
+                // The native window's fetches of the sorted rows and their
+                // result chunks: each result chunk's input columns are the
+                // fetch before it (Go `copyChk`), which the Sort filled; the
+                // writer writes the sorted rows through them. Its first
+                // fetch returned the first page: that page's result chunk
+                // is taken now, each later fetch and its result chunk at
+                // the Next that returns the result chunk before it
+                // (`Self::fetch_after_delivery`), as native takes them. A
+                // fetch that ends the sorted rows is never filled.
+                let mut pages: VecDeque<usize> =
+                    self.chunks.sorted_pages(self.read_since_open).into();
+                let each: Vec<usize> = pages.iter().copied().collect();
+                if let (Some(fetch), Some(rows)) = (self.first_fetch.take(), pages.pop_front()) {
+                    self.keep_sorted(fetch, rows)?;
+                    self.sorted = Some(pages);
+                }
+                // Each sorted page is one Next's result chunk.
+                if self.results.is_some() {
+                    for rows in each {
+                        outlet.result_rows(rows);
+                    }
+                }
             }
             return Ok(None);
         }
         self.read_since_open += rows;
-        // The native window's result chunk for this fetch. A pooled chunk's
-        // columns go back to the pool only when it resets, so dropping it
-        // here leaves the pool as native's holding it does.
-        drop(self.chunks.take_after_read(rows));
+        // The native window's result chunk for this fetch.
+        let result = self.chunks.take_after_read(rows);
         self.rows_read
             .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
         // An already-admitted Next may return rows after retirement.
         // Recheck before charging the statement for a frozen Arrow page.
         outlet.check_producer()?;
-        let Some(passthrough) = passthrough else {
-            let native = self.reader.ret_field_types();
-            return match carrier {
-                Some(carrier) => input_page_under(
-                    &input.chunk,
-                    schema,
-                    native,
-                    memory,
-                    carrier,
-                    self.boundary.inlet(self.edge),
-                ),
-                None => input_page(
-                    &input.chunk,
-                    schema,
-                    native,
-                    memory,
-                    self.boundary.inlet(self.edge),
-                ),
-            }
-            .map(|page| Some((page, None)))
-            .map_err(|e| diagnostic(statement, e));
-        };
         let types = self.reader.ret_field_types();
-        let sent: Vec<FieldType> = passthrough
-            .sent
-            .iter()
-            .map(|&slot| types[slot].clone())
-            .collect();
-        let carrier = carrier.unwrap_or(schema);
-        let page = input_page_of(
-            &input.chunk,
-            schema,
-            &sent,
-            &passthrough.sent,
-            memory,
-            carrier,
-            self.boundary.inlet(self.edge),
-        )
+        let page = match (passthrough, carrier) {
+            (None, Some(carrier)) => input_page_under(
+                &input.chunk,
+                schema,
+                types,
+                memory,
+                carrier,
+                self.boundary.inlet(self.edge),
+            ),
+            (None, None) => input_page(
+                &input.chunk,
+                schema,
+                types,
+                memory,
+                self.boundary.inlet(self.edge),
+            ),
+            (Some(passthrough), carrier) => {
+                let sent: Vec<FieldType> = passthrough
+                    .sent
+                    .iter()
+                    .map(|&slot| types[slot].clone())
+                    .collect();
+                input_page_of(
+                    &input.chunk,
+                    schema,
+                    &sent,
+                    &passthrough.sent,
+                    memory,
+                    carrier.unwrap_or(schema),
+                    self.boundary.inlet(self.edge),
+                )
+            }
+        }
         .map_err(|e| diagnostic(statement, e))?;
-        // The read Chunk's bytes move from the reader chunk's tracker to the
-        // kept page's charge (charged first, so the statement never holds
-        // less); the new Chunk, if one is taken here, is charged as the
-        // reader's. Taken for every read, the next read takes it.
-        let replacement = if self.chunks.reads_anew() {
-            Chunk::default()
-        } else {
-            self.chunks.take_read(self.reader.as_ref())
+        let (Some(results), Some(result)) = (&self.results, result) else {
+            // No writer takes it: the pool gets its columns back as they
+            // were taken.
+            return Ok(Some(page));
         };
-        let read = std::mem::replace(&mut input.chunk, replacement);
-        let read_bytes = read.memory_usage();
-        let kept = KeptPage::keep(read, &passthrough.kept, types, statement)?;
-        input
-            .tracker
-            .consume(input.chunk.memory_usage() - read_bytes);
-        Ok(Some((page, Some(kept))))
+        // The native window's result chunk: its input columns are the read
+        // Chunk's (Go `copyChk`). Its own input columns go back to the pool
+        // as native's do; TiForth's window column is written into its last
+        // (`Run::write_next`), and the chunk is swapped into its Next.
+        let mut kept = WindowResult::of(result, &mut input.chunk, rows)?;
+        if let Some(passthrough) = passthrough {
+            // The read Chunk's bytes move from the reader chunk's tracker to
+            // the kept result chunk's charge (charged first, so the
+            // statement never holds less), as many as before its sent
+            // columns were kept too (`kept_bytes`); the new Chunk, if one is
+            // taken here, is charged as the reader's. Taken for every read,
+            // the next read takes it.
+            let bytes = kept_bytes(&input.chunk, &passthrough.kept, types);
+            kept._charge = Some(
+                tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_PASSTHROUGH, None)
+                    .map_err(|error| diagnostic(statement, error))?,
+            );
+            let replacement = if self.chunks.reads_anew() {
+                Chunk::default()
+            } else {
+                self.chunks.take_read(self.reader.as_ref())
+            };
+            let read = std::mem::replace(&mut input.chunk, replacement);
+            input
+                .tracker
+                .consume(input.chunk.memory_usage() - read.memory_usage());
+        }
+        // Kept before the page reaches TiForth: no output row of it comes
+        // before its chunk, and the writer's Next takes its rows.
+        results.push(kept);
+        outlet.result_rows(rows);
+        Ok(Some(page))
+    }
+
+    /// A partition window's: the native window's result chunk of its fetch
+    /// `fetch`, which returned `rows` sorted rows, taken now. Its input
+    /// columns are the fetch's (Go `copyChk`), which the writer fills with
+    /// TiForth's sorted rows, as the Sort fills the fetch.
+    fn keep_sorted(&mut self, mut fetch: Chunk, rows: usize) -> Result<(), ExecError> {
+        let Some(result) = self.chunks.take_sorted_result(rows) else {
+            return Ok(());
+        };
+        if let Some(results) = &self.results {
+            results.push(WindowResult::of(result, &mut fetch, rows)?);
+        }
+        Ok(())
+    }
+
+    /// A partition window's Next returned the result chunk of a sorted
+    /// page. The native window completes a result chunk only after it
+    /// fetched the next page: the last group of a fetch always fetches the
+    /// next one (`window.rs` `consume_one_group`, `pipelined_window.rs`
+    /// `get_rows_in_partition`). So that Next took the next fetch and, if
+    /// it returned rows, its result chunk: taken here, on the Next's thread
+    /// after the chunk its parent took for it, in native's order. The fetch
+    /// after the last page ends the sorted rows and drops unwritten.
+    /// Whether a fetch was taken.
+    fn fetch_after_delivery(&mut self) -> Result<bool, ExecError> {
+        let Some(pages) = self.sorted.as_mut() else {
+            return Ok(false);
+        };
+        let next = pages.pop_front();
+        let Some(fetch) = self.chunks.take_sorted_fetch(self.reader.as_ref()) else {
+            self.sorted = None;
+            return Ok(false);
+        };
+        match next {
+            Some(rows) => self.keep_sorted(fetch, rows)?,
+            None => self.sorted = None,
+        }
+        Ok(true)
     }
 }
 
@@ -2457,129 +2612,101 @@ impl Source {
 /// keeps for their passthrough columns.
 const WINDOW_PASSTHROUGH: SiteId = SiteId::host(0x4914);
 
-/// A read Chunk whose passthrough columns the window route keeps until
-/// TiForth has returned all its rows. Its bytes move from the reader
-/// chunk's tracker to a statement retention ([`KeptPage::keep`]), held
-/// while the page is: the statement's peak keeps them.
-pub(super) struct KeptPage {
-    chunk: Chunk,
-    rows: usize,
-    // The rows already written.
-    next: usize,
-    _charge: tidb_tiforth_statement::RetainedBytes,
+/// The bytes the window route charges for a read Chunk it keeps for its
+/// passthrough columns `kept` (`WINDOW_PASSTHROUGH`): the Chunk's, its
+/// other columns but column 0 (which carries its physical row count)
+/// counted as empty. Those are the columns TiForth reads; the result chunk
+/// that keeps the read holds them too, uncharged.
+fn kept_bytes(chunk: &Chunk, kept: &[usize], types: &[FieldType]) -> usize {
+    let bytes: i64 = types
+        .iter()
+        .enumerate()
+        .map(|(slot, ty)| {
+            if slot == 0 || kept.contains(&slot) {
+                chunk.column(slot).memory_usage()
+            } else {
+                tidb_chunk::column::Column::new_empty_column(ty).memory_usage()
+            }
+        })
+        .sum();
+    usize::try_from(bytes).unwrap_or(0)
 }
 
-impl KeptPage {
-    /// Keeps `chunk`'s columns at `kept`, charged to the statement; its
-    /// other columns are dropped first, but column 0, which carries the
-    /// Chunk's physical row count.
-    pub(super) fn keep(
-        mut chunk: Chunk,
-        kept: &[usize],
-        types: &[FieldType],
-        statement: &crate::StatementMemory,
-    ) -> Result<Self, ExecError> {
-        let rows = chunk.num_rows();
-        for (slot, ty) in types.iter().enumerate().skip(1) {
-            if !kept.contains(&slot) {
-                chunk.set_col(
-                    slot,
-                    tidb_chunk::ColumnHandle::new(tidb_chunk::column::Column::new_empty_column(ty)),
-                );
-            }
+/// A native window's result chunk (Go `fetchChild`'s `resultChk`), kept
+/// from its fetch until the Next that returns it: from the pool at
+/// capacity 0 (`ChildChunks::take_after_read` / `take_sorted_result`), its
+/// input columns the fetch's (Go `copyChk`, `Chunk::make_ref_to`), so its
+/// own input columns go back to the pool unwritten, as native's. The
+/// writer converts TiForth's window column into its last column and swaps
+/// its columns into the Next's chunk (`Run::write_next`), as the native
+/// window's Next does (`chk.swap_columns`).
+pub(super) struct WindowResult {
+    chunk: Chunk,
+    rows: usize,
+    // A kept read's passthrough charge (`kept_bytes`), released with it.
+    _charge: Option<tidb_tiforth_statement::RetainedBytes>,
+}
+
+impl WindowResult {
+    /// `result`, a result chunk of the `rows` rows of `fetch`, whose
+    /// columns become its input columns.
+    pub(super) fn of(mut result: Chunk, fetch: &mut Chunk, rows: usize) -> Result<Self, ExecError> {
+        for slot in 0..fetch.num_cols() {
+            result
+                .make_ref_to(slot, fetch, slot)
+                .map_err(ExecError::internal)?;
         }
-        let bytes = usize::try_from(chunk.memory_usage()).unwrap_or(0);
-        let charge =
-            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_PASSTHROUGH, None)
-                .map_err(|error| diagnostic(statement, error))?;
         Ok(Self {
+            chunk: result,
             rows,
-            chunk,
-            next: 0,
-            _charge: charge,
+            _charge: None,
         })
     }
 }
 
-/// The window route's passthrough columns (Joe 9d19e00e): the input
-/// columns the window does not read stay native and skip TiForth. Each
-/// read page's Chunk is kept, in read order, as TiForth receives the page
-/// ([`RangeRead`]); the writer copies the kept columns of exactly as many
-/// rows as each TiForth output range holds beside it, oldest first, and
-/// releases a page once all its rows are written. This holds because a
-/// window's output rows are its input rows, one for one and in input order
-/// -- TiForth's contract for every window it runs here (ROW_NUMBER and the
-/// framed JSON_ARRAYAGG: "each row answered once, in input order",
-/// tiforth-operator tests/window/differential/ranking_paths.rs:564,
-/// `check_finished`) on the route's one serial task. A count that does not
-/// match (TiForth returns rows past the kept input, or ends with kept rows
-/// unreturned) fails the statement: nothing is truncated, padded or
-/// skipped.
-pub(super) struct Passthrough {
-    /// The input slots TiForth reads (`WindowBinding::sent`).
-    sent: Arc<[usize]>,
-    /// The output slot of each column of TiForth's pages: the sent input
-    /// slots, then the result's.
-    page_slots: Vec<usize>,
-    /// The input slots copied around TiForth.
-    kept: Vec<usize>,
-    pages: Mutex<VecDeque<KeptPage>>,
-}
+/// The native window's result chunks the route keeps (Go `resultChunks`),
+/// oldest first: one per read that returned rows (the window route) or per
+/// sorted page (the partition window). Each Next returns the oldest, with
+/// exactly its rows (`OutletState::per_read`). This holds because a
+/// window's output rows are its input rows, one for one: in input order
+/// for the window route -- TiForth's contract for every window it runs
+/// here (ROW_NUMBER and the framed JSON_ARRAYAGG: "each row answered once,
+/// in input order", tiforth-operator
+/// tests/window/differential/ranking_paths.rs:564, `check_finished`) on
+/// the route's one serial task -- and in TiForth's sorted order for the
+/// partition window, whose input columns TiForth returns too. A count
+/// that does not match (TiForth returns rows past the kept input, or ends
+/// with kept rows unreturned) fails the statement: nothing is truncated,
+/// padded or skipped.
+#[derive(Default)]
+pub(super) struct WindowResults(Mutex<VecDeque<WindowResult>>);
 
-impl Passthrough {
-    pub(super) fn new(sent: Arc<[usize]>, inputs: usize) -> Self {
-        let kept = (0..inputs).filter(|slot| !sent.contains(slot)).collect();
-        let mut page_slots = sent.to_vec();
-        page_slots.push(inputs);
-        Self {
-            sent,
-            page_slots,
-            kept,
-            pages: Mutex::default(),
-        }
+impl WindowResults {
+    /// The result chunk of the rows TiForth receives next.
+    pub(super) fn push(&self, result: WindowResult) {
+        lock(&self.0).push_back(result);
     }
 
-    /// The kept page of the page TiForth receives next.
-    pub(super) fn push(&self, page: KeptPage) {
-        lock(&self.pages).push_back(page);
-    }
-
-    /// Copies the passthrough columns of the next `rows` kept rows into
-    /// `req`, the rows of a TiForth output range of `rows` rows.
-    pub(super) fn write(&self, rows: usize, req: &mut Chunk) -> Result<(), ExecError> {
-        let mut pages = lock(&self.pages);
-        let mut left = rows;
-        while left > 0 {
-            let Some(page) = pages.front_mut() else {
-                return Err(ExecError::internal(format!(
-                    "TiForth window returned {left} rows past its input"
-                )));
-            };
-            let take = left.min(page.rows - page.next);
-            let (start, end) = (page.next, page.next + take);
-            for &slot in &self.kept {
-                match page.chunk.sel() {
-                    None => req.append_column_range_from(slot, &page.chunk, slot, start, end),
-                    Some(sel) => {
-                        for &row in &sel[start..end] {
-                            req.append_column_range_from(slot, &page.chunk, slot, row, row + 1);
-                        }
-                    }
-                }
-            }
-            page.next = end;
-            left -= take;
-            if page.next == page.rows {
-                pages.pop_front();
-            }
+    /// The oldest result chunk, for a Next of `rows` TiForth rows.
+    pub(super) fn pop(&self, rows: usize) -> Result<WindowResult, ExecError> {
+        let mut results = lock(&self.0);
+        let Some(oldest) = results.front() else {
+            return Err(ExecError::internal(format!(
+                "TiForth window returned {rows} rows past its input"
+            )));
+        };
+        if oldest.rows != rows {
+            return Err(ExecError::internal(format!(
+                "TiForth window returned {rows} rows for a result chunk of {}",
+                oldest.rows
+            )));
         }
-        Ok(())
+        Ok(results.pop_front().expect("the oldest result chunk"))
     }
 
     /// At the window's end: every kept row was returned.
     pub(super) fn finish(&self) -> Result<(), ExecError> {
-        let pages = lock(&self.pages);
-        let left: usize = pages.iter().map(|page| page.rows - page.next).sum();
+        let left = self.pending_rows();
         if left > 0 {
             return Err(ExecError::internal(format!(
                 "TiForth window ended with {left} of its input rows unreturned"
@@ -2588,18 +2715,50 @@ impl Passthrough {
         Ok(())
     }
 
-    /// Drops the kept pages (Close, or a run that stopped early).
+    /// Drops the kept result chunks (Open, Close, or a run that stopped
+    /// early).
     pub(super) fn clear(&self) {
-        lock(&self.pages).clear();
+        lock(&self.0).clear();
     }
 
-    /// The rows kept and not yet written.
-    #[cfg(test)]
+    /// The rows kept and not yet returned.
     pub(super) fn pending_rows(&self) -> usize {
-        lock(&self.pages)
-            .iter()
-            .map(|page| page.rows - page.next)
-            .sum()
+        lock(&self.0).iter().map(|result| result.rows).sum()
+    }
+}
+
+/// A window run's delivery (`Run::write_next`): each Next returns the
+/// oldest of `results`, into which it writes the TiForth rows it took.
+pub(super) struct WindowDelivery {
+    pub(super) results: Arc<WindowResults>,
+    /// The window route: only its pages' last column, the window
+    /// function's (of the one field here), converts, into the result
+    /// chunk's column `slot`; the input columns are the read's own, so only
+    /// the window column's declared NOT NULL field is checked at receipt
+    /// (`write_page_column`). None: the partition window, whose pages carry
+    /// every output column in TiForth's order, all converted and all
+    /// checked (its input columns are the fetches' the native Sort fills,
+    /// with TiForth's values). Its parent is always a full Sort
+    /// (`physical_builder` marks the route only under one), which reads
+    /// every page before any LIMIT above it, so each page's rows reached
+    /// the check before #229 too.
+    pub(super) result_column: Option<(SchemaRef, usize)>,
+}
+
+/// The window route's passthrough columns (Joe 9d19e00e): the input
+/// columns the window does not read stay native and skip TiForth. They are
+/// the kept read's own columns in its result chunk ([`WindowResult`]).
+pub(super) struct Passthrough {
+    /// The input slots TiForth reads (`WindowBinding::sent`).
+    sent: Arc<[usize]>,
+    /// The input slots that pass around TiForth.
+    kept: Vec<usize>,
+}
+
+impl Passthrough {
+    pub(super) fn new(sent: Arc<[usize]>, inputs: usize) -> Self {
+        let kept = (0..inputs).filter(|slot| !sent.contains(slot)).collect();
+        Self { sent, kept }
     }
 }
 
@@ -2995,13 +3154,10 @@ fn make_window_executor(
         meta,
         statement: scoped.statement_memory(),
         joins_subject: None,
-        sources: vec![Arc::new(Mutex::new(Source::new(
-            reader,
-            chunks,
-            boundary,
-            0,
-            Arc::clone(&rows_read),
-        )))],
+        sources: vec![Arc::new(Mutex::new(
+            Source::new(reader, chunks, boundary, 0, Arc::clone(&rows_read))
+                .with_window_results(Arc::default()),
+        ))],
         dop: tasks.get(),
         // The window keeps its own order (its partitions).
         ordered: false,
@@ -3183,8 +3339,9 @@ struct Run {
     done: mpsc::Receiver<()>,
     proof: Proof,
     output_check: OutputCheck,
-    // A window run's passthrough columns, copied beside each written page.
-    passthrough: Option<Arc<Passthrough>>,
+    // A window run's result chunks: each Next returns one, with exactly its
+    // rows (`WindowDelivery`).
+    window: Option<WindowDelivery>,
 }
 
 impl Run {
@@ -3225,35 +3382,58 @@ impl Run {
                 lock(&self.scope.outlet.state).check_open()?;
                 // The window's end: every kept input row was returned.
                 return self
-                    .passthrough
+                    .window
                     .as_ref()
-                    .map_or(Ok(()), |passthrough| passthrough.finish());
+                    .map_or(Ok(()), |window| window.results.finish());
             };
-            for (page, rows) in taken {
-                let Some(passthrough) = &self.passthrough else {
-                    write_page(
-                        &page.batch,
-                        rows,
-                        output,
-                        types,
-                        req,
-                        &self.output_check,
-                        boundary,
-                    )?;
-                    continue;
-                };
-                let count = rows.len();
-                write_page_into(
-                    &page.batch,
-                    rows,
-                    output,
-                    types,
-                    req,
-                    &self.output_check,
-                    &passthrough.page_slots,
-                    boundary,
-                )?;
-                passthrough.write(count, req)?;
+            match &self.window {
+                None => {
+                    for (page, rows) in taken {
+                        write_page(
+                            &page.batch,
+                            rows,
+                            output,
+                            types,
+                            req,
+                            &self.output_check,
+                            boundary,
+                        )?;
+                    }
+                }
+                // The native window's Next: its oldest result chunk, the
+                // taken rows its window column (or, for the partition
+                // window, all its columns, the input ones through the
+                // fetch's), swapped into `req`, which the Next reset
+                // (`SqlPush::next`). `req`'s columns go to the result
+                // chunk, dropped with it (Go `SwapColumns`).
+                Some(window) => {
+                    let rows = taken.iter().map(|(_, rows)| rows.len()).sum();
+                    let mut result = window.results.pop(rows)?;
+                    for (page, rows) in taken {
+                        match &window.result_column {
+                            Some((field, slot)) => write_page_column(
+                                &page.batch,
+                                rows,
+                                field,
+                                types,
+                                &mut result.chunk,
+                                &self.output_check,
+                                *slot,
+                                boundary,
+                            )?,
+                            None => write_page(
+                                &page.batch,
+                                rows,
+                                output,
+                                types,
+                                &mut result.chunk,
+                                &self.output_check,
+                                boundary,
+                            )?,
+                        }
+                    }
+                    req.swap_columns(&mut result.chunk);
+                }
             }
             #[cfg(test)]
             if req.num_rows() > 0 {
@@ -3281,10 +3461,10 @@ impl Drop for Run {
         self.scope.outlet.join_killed_page_release();
         // No producer or queued read can outlive the originating statement.
         self.scope.outlet.join_producers(&self.done);
-        // Nor a kept passthrough page: a run closed early (a LIMIT, a
-        // failure) releases those TiForth never returned.
-        if let Some(passthrough) = &self.passthrough {
-            passthrough.clear();
+        // Nor a kept result chunk: a run closed early (a LIMIT, a failure)
+        // releases those TiForth never returned.
+        if let Some(window) = &self.window {
+            window.results.clear();
         }
         // Nor the charge of an output page the writer never took back: the
         // page is gone by now, and the run's last prune may have come
@@ -3389,9 +3569,8 @@ impl SqlPush {
 struct RangeRead {
     readers: Vec<Arc<Mutex<Source>>>,
     exhausted: Vec<bool>,
-    ready: VecDeque<(usize, (Page, Option<KeptPage>))>,
-    // A window's passthrough: each delivered page's kept Chunk joins it as
-    // TiForth receives the page.
+    ready: VecDeque<(usize, Page)>,
+    // A window's passthrough: its pages carry the sent columns only.
     passthrough: Option<Arc<Passthrough>>,
     // The lanes reading two ranges at once.
     lanes: Option<LanePool>,
@@ -3465,7 +3644,7 @@ impl RangeRead {
                         outlet.fail_producer(&scope, error);
                         None
                     });
-                    if let Some((page, _)) = &page {
+                    if let Some(page) = &page {
                         eprintln!(
                             "TiForth Source refill range={index} rows={}",
                             page.num_rows()
@@ -3512,12 +3691,7 @@ impl host_run::NativeRead for RangeRead {
         if self.ready.is_empty() && self.exhausted.contains(&false) {
             self.refill()?;
         }
-        let page = self.ready.pop_front().map(|(index, (page, kept))| {
-            if let (Some(passthrough), Some(kept)) = (&self.passthrough, kept) {
-                passthrough.push(kept);
-            }
-            (index, page)
-        });
+        let page = self.ready.pop_front();
         if self.readers.len() == 2 {
             if let Some((index, page)) = &page {
                 eprintln!(
@@ -3608,12 +3782,14 @@ impl SqlPush {
                 unreachable!("the partition window runs its own stages")
             }
         };
-        // Every push hands its parent full chunks, filled across its pages,
-        // as the native plan it replaces does: the window fills its chunk
-        // across partitions, and a projection push always replaces a native
-        // Selection (`executor` requires one), which fills the chunk its
-        // parent asks for across child chunks and keeps the rows past it for
-        // the next call (selection.rs `next`).
+        // A projection push hands its parent full chunks, filled across its
+        // pages, as the native plan it replaces does: it always replaces a
+        // native Selection (`executor` requires one), which fills the chunk
+        // its parent asks for across child chunks and keeps the rows past it
+        // for the next call (selection.rs `next`). The window does not fill
+        // across its reads: as the native window, each Next returns one
+        // read's result chunk, whatever its parent asks for (`per_read`
+        // below); its reads are at most this many rows.
         let fill = self.meta.max_chunk_size();
         #[cfg(test)]
         tiforth_functions::scalar::host_parity_binding::graph();
@@ -3643,16 +3819,34 @@ impl SqlPush {
             },
         );
         run.set_tcp_probe(self.tcp_probe.clone());
+        let inputs = self.meta.ret_field_types().len() - 1;
         let passthrough = match &self.binding {
-            PushBinding::Window(binding) => binding.sent.as_ref().map(|sent| {
-                Arc::new(Passthrough::new(
-                    sent.clone(),
-                    self.meta.ret_field_types().len() - 1,
-                ))
-            }),
+            PushBinding::Window(binding) => binding
+                .sent
+                .as_ref()
+                .map(|sent| Arc::new(Passthrough::new(sent.clone(), inputs))),
             _ => None,
         };
-        run.set_passthrough(passthrough.clone());
+        // The window returns the native window's result chunks, one per
+        // Next: their input columns are the reads' own, TiForth's window
+        // column (its pages' last) converts into their last.
+        if let PushBinding::Window(binding) = &self.binding {
+            let results = lock(&self.sources[0])
+                .results
+                .clone()
+                .expect("a window source keeps its result chunks");
+            results.clear();
+            let last = binding.output.fields().len() - 1;
+            let field = binding
+                .output
+                .project(&[last])
+                .map_err(|e| diagnostic(&statement, e))?;
+            run.set_window(Some(WindowDelivery {
+                results,
+                result_column: Some((Arc::new(field), inputs)),
+            }));
+            run.per_read();
+        }
         // The window's pages convert under the input it binds.
         let carrier = match &self.binding {
             PushBinding::Window(binding) => Some(binding.carrier.clone()),
@@ -3903,7 +4097,7 @@ impl SqlPush {
         };
         let id = self.projection_id;
         let partition = binding.prepare(&memory, &statement, id)?;
-        let run = host_run::StatementRound::open_with(
+        let mut run = host_run::StatementRound::open_with(
             &statement,
             id,
             host_run::RunOptions {
@@ -3912,7 +4106,8 @@ impl SqlPush {
                 // Its outlet printed the line before it ran here.
                 report_help: true,
                 step_events: true,
-                // The native window fills its chunk across partitions.
+                // The sorted rows' pages, each a native window result
+                // chunk (`per_read` below).
                 fill: self.meta.max_chunk_size(),
             },
             host_run::RunReport {
@@ -3923,6 +4118,18 @@ impl SqlPush {
                 ..Default::default()
             },
         );
+        // As the native window over the Sort: one result chunk of the
+        // sorted rows per Next, its input columns the Sort's fetch's.
+        let results = lock(&self.sources[0])
+            .results
+            .clone()
+            .expect("a window source keeps its result chunks");
+        results.clear();
+        run.set_window(Some(WindowDelivery {
+            results,
+            result_column: None,
+        }));
+        run.per_read();
         let host = run.host("tidb-tiforth-window-resume", partition.io_lanes());
         let outlet = host.reader_scope().outlet.clone();
         for (index, source) in self.sources.iter().enumerate() {
@@ -3985,6 +4192,14 @@ impl SqlPush {
             }))),
             Some(pulled),
         );
+        // The native window and the Sort below it read nothing before the
+        // first Next (`SortExec::next` fetches at its first call), and its
+        // parent takes its own chunk from the pool before that Next: the
+        // reads, and the chunks they take (`ChildChunks`), are held from
+        // here (before the run starts, so no task's request starts one)
+        // until then (`SqlPush::next`).
+        input.limit_reads(0);
+        self.reads_held_until_next = Some(input.clone());
         let sink = host.outlet::<TiForthTypes>(partition.tasks(), &memory, None);
         run.spawn(async move {
             let result = partition.run(&host, input, sink).await;
@@ -4078,7 +4293,12 @@ impl Executor for SqlPush {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         let _subject = self.subject();
-        req.grow_and_reset(self.meta.max_chunk_size());
+        match self.binding {
+            PushBinding::Projection(_) => req.grow_and_reset(self.meta.max_chunk_size()),
+            // As the native window's Next (`chk.reset()`): its result
+            // chunk's columns are then swapped in (`Run::write_next`).
+            PushBinding::Window(_) | PushBinding::PartitionWindow(_) => req.reset(),
+        }
         // The native parallel path's first Next charges its chunks before
         // it fetches (`parallel_next`).
         if let (Some(floor), Some(first)) = (&self.floor, self.first_next_floor.take()) {
@@ -4091,7 +4311,7 @@ impl Executor for SqlPush {
                 input.unlimit_reads();
             }
         }
-        let result = self
+        let mut result = self
             .runner
             .as_mut()
             .ok_or_else(|| ExecError::internal("TiForth push is not open"))
@@ -4103,6 +4323,17 @@ impl Executor for SqlPush {
                     &self.boundary,
                 )
             });
+        // The native window over the Sort took its next fetch of the
+        // sorted rows, and that fetch's result chunk, in this Next.
+        if result.is_ok()
+            && req.num_rows() > 0
+            && matches!(self.binding, PushBinding::PartitionWindow(_))
+        {
+            result = lock(&self.sources[0]).fetch_after_delivery().map(drop);
+            if result.is_err() {
+                req.reset();
+            }
+        }
         if let Err(error) = &result {
             // The client may delay Close after seeing an error. Free capacity
             // and wake the active transport as soon as the writer stops.
@@ -4212,10 +4443,10 @@ impl Drop for SqlPush {
 #[path = "tiforth_sql_hashjoin.rs"]
 pub(crate) mod hashjoin;
 
-/// The passthrough columns' row bookkeeping and charge (`Passthrough`):
-/// output ranges offset from the kept pages copy exactly their rows, NULLs
-/// and all; a page stays charged to the statement until its last row is
-/// written; a count that does not match fails.
+/// The window route's result chunks (`WindowResults`): each keeps its read's
+/// columns, NULLs and all, and the passthrough charge (`kept_bytes`), until
+/// a Next returns it with exactly its rows; a count that does not match
+/// fails.
 #[cfg(test)]
 mod passthrough_tests {
     use super::*;
@@ -4256,80 +4487,97 @@ mod passthrough_tests {
     }
 
     #[test]
-    fn passthrough_writes_exact_rows_and_holds_its_charge() {
+    fn window_results_keep_the_reads_and_hold_their_charge() {
         let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
         let types = types();
-        let passthrough = Passthrough::new(Arc::from([0usize]), 3);
-        assert_eq!(passthrough.kept, [1, 2]);
-        assert_eq!(passthrough.page_slots, [0, 3]);
-        // The rows every write must reproduce, in order.
-        let mut expected = Chunk::new(&types, 32, 1024);
+        // TiForth reads `g` and the string; the DOUBLE passes around it.
+        let passthrough = Passthrough::new(Arc::from([0usize, 2]), 3);
+        assert_eq!(passthrough.kept, [1]);
+        let results = WindowResults::default();
         let sizes = [32, 32, 7];
         let mut charges = vec![];
         for (index, &rows) in sizes.iter().enumerate() {
-            let chunk = page(index, rows);
-            for slot in [1, 2] {
-                expected.append_column_range_from(slot, &chunk, slot, 0, rows);
-            }
+            let mut read = page(index, rows);
+            // The charge is the read's with its sent columns but column 0
+            // emptied, as before the result chunk kept them too.
+            let mut emptied = page(index, rows);
+            emptied.set_col(
+                2,
+                tidb_chunk::ColumnHandle::new(tidb_chunk::column::Column::new_empty_column(
+                    &types[2],
+                )),
+            );
+            let bytes = kept_bytes(&read, &passthrough.kept, &types[..3]);
+            assert_eq!(i64::try_from(bytes).unwrap(), emptied.memory_usage());
             let before = statement.bytes_consumed();
-            let kept = KeptPage::keep(chunk, &passthrough.kept, &types[..3], &statement).unwrap();
+            let mut kept = WindowResult::of(Chunk::new(&types, 0, rows), &mut read, rows).unwrap();
+            kept._charge = Some(
+                tidb_tiforth_statement::retain_bytes_on(
+                    &statement,
+                    bytes,
+                    WINDOW_PASSTHROUGH,
+                    None,
+                )
+                .unwrap(),
+            );
             let charged = statement.bytes_consumed() - before;
-            // The kept columns are charged to the statement.
             assert!(
-                charged > 0 && charged == kept.chunk.memory_usage(),
+                charged > 0 && charged == emptied.memory_usage(),
                 "{charged}"
             );
             charges.push(charged);
-            passthrough.push(kept);
+            // The read Chunk goes; its columns stay the result chunk's.
+            drop(read);
+            results.push(kept);
         }
         let total: i64 = charges.iter().sum();
         assert_eq!(statement.bytes_consumed(), total);
-        let mut written = Chunk::new(&types, 32, 1024);
-        // TiForth's ranges, offset from the kept pages: an empty one, one
-        // inside page 0, one across pages 0 and 1, one inside page 1, one
-        // across 1 and 2 to the end.
-        for (rows, released) in [
-            (0, 0),
-            (20, 0),
-            (30, charges[0]),
-            (13, charges[0]),
-            (8, total),
-        ] {
-            passthrough.write(rows, &mut written).unwrap();
-            // A page stays charged until its last row is written.
-            assert_eq!(statement.bytes_consumed(), total - released, "after {rows}");
+        assert_eq!(results.pending_rows(), 71);
+        // A Next of other rows than the oldest chunk's takes none.
+        let error = results.pop(20).err().expect("a short Next");
+        assert!(
+            format!("{error:?}").contains("20 rows for a result chunk of 32"),
+            "{error:?}"
+        );
+        let mut released = 0;
+        for (index, &rows) in sizes.iter().enumerate() {
+            let result = results.pop(rows).unwrap();
+            // Its input columns are the read's own; its window column is
+            // the writer's to fill.
+            let expected = page(index, rows);
+            for slot in 0..3 {
+                assert_eq!(
+                    *result.chunk.column(slot),
+                    *expected.column(slot),
+                    "slot {slot}"
+                );
+            }
+            assert_eq!(result.chunk.num_rows(), rows);
+            assert_eq!(result.chunk.column(3).rows(), 0);
+            // It stays charged until it is returned.
+            assert_eq!(statement.bytes_consumed(), total - released);
+            drop(result);
+            released += charges[index];
+            assert_eq!(statement.bytes_consumed(), total - released);
         }
-        assert_eq!(passthrough.pending_rows(), 0);
-        passthrough.finish().unwrap();
-        for slot in [1, 2] {
-            assert_eq!(*written.column(slot), *expected.column(slot), "slot {slot}");
-        }
-        assert_eq!(written.column(0).rows(), 0);
+        results.finish().unwrap();
         assert_eq!(statement.bytes_consumed(), 0);
 
         // More rows than kept: an error, nothing padded.
-        passthrough
-            .push(KeptPage::keep(page(9, 5), &passthrough.kept, &types[..3], &statement).unwrap());
-        let error = passthrough
-            .write(6, &mut Chunk::new(&types, 32, 1024))
-            .unwrap_err();
+        let error = results.pop(6).err().expect("rows past the input");
         assert!(
-            format!("{error:?}").contains("1 rows past its input"),
+            format!("{error:?}").contains("6 rows past its input"),
             "{error:?}"
         );
         // Kept rows left at the end: an error, nothing dropped silently.
-        passthrough
-            .push(KeptPage::keep(page(10, 4), &passthrough.kept, &types[..3], &statement).unwrap());
-        let mut short = Chunk::new(&types, 32, 1024);
-        passthrough.write(3, &mut short).unwrap();
-        let error = passthrough.finish().unwrap_err();
+        results.push(WindowResult::of(Chunk::new(&types, 0, 4), &mut page(10, 4), 4).unwrap());
+        let error = results.finish().unwrap_err();
         assert!(
-            format!("{error:?}").contains("1 of its input rows unreturned"),
+            format!("{error:?}").contains("4 of its input rows unreturned"),
             "{error:?}"
         );
         // An early close releases what is kept.
-        assert!(statement.bytes_consumed() > 0);
-        passthrough.clear();
-        assert_eq!(statement.bytes_consumed(), 0);
+        results.clear();
+        assert_eq!(results.pending_rows(), 0);
     }
 }

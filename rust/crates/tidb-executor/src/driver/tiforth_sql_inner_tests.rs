@@ -1080,7 +1080,10 @@ mod child_chunk_draws {
     // The partition window route replaces a native window over a Sort: the
     // Sort's fetches of the child, then the window's fetches of the sorted
     // rows, each that returned rows followed by its result chunk, and the
-    // fetch that ends them.
+    // fetch that ends them. After the first page's result chunk, which the
+    // route takes when the child ends, each Next that returns a result
+    // chunk takes the next fetch and its result chunk, as the native
+    // window's Next does (`Source::fetch_after_delivery`, replayed here).
     #[test]
     fn a_partition_window_route_takes_the_chunks_of_the_native_window_over_its_sort() {
         for pipelined in [false, true] {
@@ -1098,6 +1101,13 @@ mod child_chunk_draws {
                 Arc::default(),
             );
             assert_eq!(read_source(&mut source), 64);
+            // Two pages of 32: the Nexts that return them take the second
+            // fetch and its result chunk, then the fetch that ends them.
+            let mut nexts = 0;
+            while source.fetch_after_delivery().unwrap() {
+                nexts += 1;
+            }
+            assert_eq!(nexts, 2, "pipelined {pipelined}");
             drop(source);
             let native = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);

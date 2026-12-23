@@ -915,16 +915,20 @@ fn window_v(id: i64) -> Option<i64> {
 /// reader, whose argument `v`, declared NOT NULL, stores a NULL at id 30.
 /// TiForth's window admits only pages of its bound input; it binds over
 /// the carrier that admits a stored NULL (`WindowBinding::carrier`), so the
-/// NULL is SQL NULL inside the fragment, and the host checks `v`'s
-/// declaration on the rows it receives
-/// (docs/requirements.md#declared-not-null-at-host-receipt). A LIMIT that
-/// stops before id 30 returns Go's rows with no error; the statement that
-/// delivers id 30's NULL `v` is rejected with NullabilityViolation, after
-/// at most the rows before it (Go and native return the NULL).
+/// NULL is SQL NULL inside the fragment. The host receives only the window
+/// column from TiForth and checks only its declaration
+/// (docs/requirements.md#declared-not-null-at-host-receipt,
+/// `write_page_column`); `g`, `id` and `v` are the native read's own cells,
+/// as the native window aliases them (#229), so id 30's NULL `v` comes back
+/// as Go returns it. As the native window, each Next returns one reader
+/// page, whatever the LIMIT above asks for: a LIMIT that stops before id
+/// 30, in its page, returns Go's rows too.
 ///
 /// Before the window bound the carrier, the first reader page, which holds
 /// id 30, was refused at the window's input ("input schema differs from
-/// bound schema"), so the LIMIT statement failed too.
+/// bound schema"). Before #229 the route converted `v` out of TiForth, and
+/// the statement that delivered id 30 failed with NullabilityViolation,
+/// where Go returns it.
 #[test]
 fn window_range_frame_checks_declared_not_null_at_receipt() {
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
@@ -962,18 +966,16 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
         let n = if id == 1 || id == WINDOW_ROWS { 2 } else { 3 };
         json!([1, id, window_v(id), n])
     };
-    // (SQL, expected rows, whether id 30's NULL reaches the declared v)
+    // (SQL, expected rows): Go's, id 30's NULL `v` included where returned.
     let cases = [
-        // The LIMIT stops at id 20, before the NULL row.
-        (
-            sql(" LIMIT 20"),
-            (1..=20).map(row).collect::<Vec<_>>(),
-            false,
-        ),
-        // Every row: id 30 reaches the host with its NULL v.
-        (sql(""), (1..=WINDOW_ROWS).map(row).collect(), true),
+        // The LIMIT stops at id 20, before the NULL row, in its page.
+        (sql(" LIMIT 20"), (1..=20).map(row).collect::<Vec<_>>()),
+        // The LIMIT stops at id 35, past the NULL row.
+        (sql(" LIMIT 35"), (1..=35).map(row).collect()),
+        // Every row.
+        (sql(""), (1..=WINDOW_ROWS).map(row).collect()),
     ];
-    for (sql, expected, survives) in cases {
+    for (sql, expected) in cases {
         // One window task, as the window route takes it.
         let ctx = fixture.ctx(&spec);
         let mut env = ctx.optimizer_cost_env().clone();
@@ -990,24 +992,7 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
             "{sql}: the RANGE frame was not bound on the window route: {:?}",
             observed.events
         );
-        if enabled && survives {
-            assert!(
-                observed.error.as_deref().is_some_and(
-                    |text| text.contains("TiForth SQL fragment output: NullabilityViolation")
-                ),
-                "{sql}: unexpected rejection {:?}",
-                observed.error
-            );
-            // Rows in order before id 30, possibly none: the Next that
-            // would receive id 30 delivers no row.
-            assert!(
-                observed.rows.len() < 30 && expected.starts_with(&observed.rows),
-                "{sql}: delivered {:?}",
-                observed.rows
-            );
-        } else {
-            assert_eq!(observed.error, None, "{sql}: terminal");
-            assert_eq!(observed.rows, expected, "{sql}: rows");
-        }
+        assert_eq!(observed.error, None, "{sql}: terminal");
+        assert_eq!(observed.rows, expected, "{sql}: rows");
     }
 }
