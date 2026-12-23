@@ -290,7 +290,44 @@ fn acceptance_cases() -> Vec<Case> {
             "SELECT a, b, JSON_ARRAYAGG(v) OVER (PARTITION BY b ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM q ORDER BY a",
         ));
     }
+    cases.extend(parent_cases(true));
     cases
+}
+
+/// The window under a parent that takes its own chunk from the pool: a
+/// Selection and a serial Projection (at their Open), a LIMIT (at its Open,
+/// after the window's; its required rows below a chunk) and an outer Sort
+/// (before each Next of the window). The Projection's estimate (`BETWEEN` on
+/// the handle: a pseudo 250 rows) keeps it serial while it reads all 3000
+/// rows (its plan row shows `Concurrency`). Its label starts with `parent`.
+fn parent_cases(on: bool) -> Vec<Case> {
+    [
+        (
+            "selection",
+            "SELECT * FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p) x WHERE rn > 0",
+        ),
+        (
+            "limit",
+            "SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p LIMIT 2000",
+        ),
+        (
+            "outer sort",
+            "SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p ORDER BY rn DESC",
+        ),
+        (
+            "serial projection",
+            "SELECT rn + 1, a FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p WHERE a BETWEEN 1 AND 3000) x",
+        ),
+    ]
+    .into_iter()
+    .map(|(parent, sql)| {
+        (
+            format!("parent {parent} pipelined={on}"),
+            vec![pipelined(on)],
+            sql,
+        )
+    })
+    .collect()
 }
 
 /// A window route takes the native window's result chunks from the session
@@ -298,8 +335,10 @@ fn acceptance_cases() -> Vec<Case> {
 /// partition window), and must give them back as native does: the same
 /// draws in the same order, the same columns reusable, so a later
 /// IndexLookUp, which pops them, is charged as after native (equal Memory,
-/// ratio 1.0). Exact capacities are printed, not asserted. Not vacuous: with
-/// TiForth built, the Window must take the route.
+/// ratio 1.0). Exact capacities are asserted for the partition window and
+/// for the pipelined window under a parent that draws from the pool too
+/// ([`parent_cases`]), printed for the rest. Not vacuous: with TiForth
+/// built, the Window must take the route.
 ///
 /// The #229 window fill: before it, the routes returned every result
 /// chunk's window column with no capacity (WINDOW-GAP.md), and this failed
@@ -344,7 +383,11 @@ fn a_window_route_returns_its_result_chunks_to_the_pool_as_the_native_window() {
         // A partition window's draws hold BIGINT columns only, so their
         // capacities are natural: the route draws them in native's order,
         // one fetch and result chunk per Next, none before the first Next.
-        if label.starts_with("partition window") {
+        // Under a parent that draws too, the window's draws interleave with
+        // the parent's as native's do: none before its first Next (a LIMIT
+        // draws at its Open), and each Next returns only once the read after
+        // its result chunk ran (an outer Sort draws before each Next).
+        if label.starts_with("partition window") || label.starts_with("parent ") {
             assert_eq!(
                 routed.pool, native.pool,
                 "{label}: draw order\nnative {:?}\nrouted {:?}",
@@ -358,48 +401,29 @@ fn a_window_route_returns_its_result_chunks_to_the_pool_as_the_native_window() {
     }
 }
 
-/// PROBE (prints only; asserts nothing but that the runs completed): a
-/// window under a parent that takes its chunk from the pool. Native Next
-/// swaps the result chunk's columns into the parent's chunk, so the parent's
-/// own columns go back to the pool at the capacity it gave them; the routes
-/// now do the same (`chk.reset()`, then the swap; before #229 they wrote into
-/// the parent's chunk after `grow_and_reset`). This shows whether a residual
-/// is left, and each Window's `loops` (its Nexts) on and off: native and
-/// the routes deliver one child read (or sorted page) per Next, whatever
-/// rows the parent asks for (before #229 the plain window route filled each
-/// Next across reads and honoured the parent's required rows).
+/// PROBE (prints only; asserts nothing but that the runs completed): the
+/// window under the parents of [`parent_cases`] with the pipelined window
+/// off, whose pipelined counterparts the acceptance test asserts. Native
+/// Next swaps the result chunk's columns into the parent's chunk, so the
+/// parent's own columns go back to the pool at the capacity it gave them;
+/// the routes do the same (`chk.reset()`, then the swap). It prints each
+/// Window's `loops` (its Nexts) on and off: native and the routes deliver
+/// one child read per Next, whatever rows the parent asks for.
 ///
-/// Parents: a Selection, a LIMIT (required rows below a chunk), an outer
-/// Sort, and a Projection whose estimate (`BETWEEN` on the handle: a pseudo
-/// 250 rows) keeps it serial while it reads all 3000 rows (its plan row
-/// shows `Concurrency`).
+/// The residual it shows (#229 r4): `ROW_NUMBER() OVER (ORDER BY a)` is one
+/// partition of every row, and the non-pipelined WindowExec fetches a whole
+/// partition, and the fetch after it, before it returns its first result
+/// chunk (`window.rs` `consume_one_group`), so its first Next takes every
+/// read's chunks; the route takes them one read ahead of each Next. Under a
+/// LIMIT (fewer reads) and an outer Sort (a draw before each Next) the pools
+/// then differ (`equal_pool=false`); under the Selection and the serial
+/// Projection, which draw only at their Open, they do not.
 #[test]
 fn probe_window_parent_returns_its_chunks_to_the_pool_as_native() {
     const NAME: &str =
         "tests_window_pool::probe_window_parent_returns_its_chunks_to_the_pool_as_native";
     let window = "SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p";
-    let cases: Vec<Case> = vec![
-        (
-            "selection".into(),
-            Vec::new(),
-            "SELECT * FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p) x WHERE rn > 0",
-        ),
-        (
-            "limit".into(),
-            Vec::new(),
-            "SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p LIMIT 2000",
-        ),
-        (
-            "outer sort".into(),
-            Vec::new(),
-            "SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p ORDER BY rn DESC",
-        ),
-        (
-            "serial projection".into(),
-            Vec::new(),
-            "SELECT rn + 1, a FROM (SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS rn FROM p WHERE a BETWEEN 1 AND 3000) x",
-        ),
-    ];
+    let cases = parent_cases(false);
     if std::env::var_os(CHILD).is_some() {
         print_measures(&cases);
         return;

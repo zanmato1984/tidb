@@ -208,6 +208,9 @@ struct OutletState {
     // rows are known only once its read ran (`Outlet::result_rows`), so
     // the writer reads them again under this lock on every turn.
     per_read: Option<VecDeque<usize>>,
+    // A window route's reads ended (`Outlet::reads_ended`): no read follows
+    // the last result chunk, whose Next then waits for none.
+    reads_ended: bool,
     queue: VecDeque<OutputPage>,
     // The queued rows the writer has not taken. The first page's rows
     // before `queue_taken` are already taken.
@@ -842,6 +845,19 @@ impl Outlet {
             return;
         };
         reads.push_back(rows);
+        if state.wanted > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// A window route's reads ended (its read that returned no row ran): the
+    /// Next of its last result chunk waits for no read after it.
+    fn reads_ended(&self) {
+        let mut state = lock(&self.state);
+        if state.per_read.is_none() {
+            return;
+        }
+        state.reads_ended = true;
         if state.wanted > 0 {
             self.changed.notify_all();
         }
@@ -1875,7 +1891,23 @@ impl Outlet {
                     );
                 }
                 traced_want = want;
-                let ready = state.queued_rows >= need
+                // The native window fetches the child chunk after the one
+                // whose result chunk a Next returns before that Next returns
+                // (the last group of a fetch fetches the next one:
+                // `window.rs` `consume_one_group`, `pipelined_window.rs`
+                // `get_rows_in_partition`). So a window route's chunk goes
+                // out once the read after it ran (its chunk is known), or
+                // the reads ended: that read's pool chunks come before the
+                // chunk its parent takes after this Next, as native's. The
+                // sink accepts no page while the rows are queued, so no read
+                // runs further ahead.
+                let read_after = match (&state.per_read, read) {
+                    (Some(reads), Some(_)) => {
+                        reads.len() > 1 || state.reads_ended || state.error.is_some()
+                    }
+                    _ => true,
+                };
+                let ready = (state.queued_rows >= need && (read_after || terminal))
                     || (!short
                         && state.queued_rows > 0
                         && (state.finished || state.error.is_some()));
@@ -2482,6 +2514,8 @@ impl Source {
                     for rows in each {
                         outlet.result_rows(rows);
                     }
+                    // No read follows the last result chunk.
+                    outlet.reads_ended();
                 }
             }
             return Ok(None);
@@ -3962,8 +3996,19 @@ impl SqlPush {
         // run starts, so no task's request starts one) until then
         // (`SqlPush::next`). A read in flight when the first Next's charge
         // (`NativeCharge`) crossed the quota would otherwise complete
-        // outside it. One task reads ahead from Open, as before.
+        // outside it. A projection of one task reads ahead from Open, as
+        // before.
         if tasks > 1 && matches!(self.binding, PushBinding::Projection(_)) {
+            input.limit_reads(0);
+            self.reads_held_until_next = Some(input.clone());
+        }
+        // The native window reads nothing before its first Next (its
+        // `fetch_child` runs in Next), and its parent may take its own chunk
+        // from the pool before that Next (a LIMIT at its Open, an outer Sort
+        // before each Next): as the partition window's
+        // (`open_partition_window`), the window's reads, and the chunks they
+        // take (`ChildChunks`), are held from here until then.
+        if matches!(self.binding, PushBinding::Window(_)) {
             input.limit_reads(0);
             self.reads_held_until_next = Some(input.clone());
         }

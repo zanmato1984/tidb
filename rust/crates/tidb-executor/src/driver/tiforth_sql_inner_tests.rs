@@ -1007,6 +1007,18 @@ mod child_chunk_draws {
         statement: &crate::StatementMemory,
         pipelined: bool,
     ) -> Box<dyn Executor> {
+        native_window_framed(pool, child_meta, child, statement, pipelined, None)
+    }
+
+    /// [`native_window`] over `frame`.
+    fn native_window_framed(
+        pool: &Arc<DrawnPool>,
+        child_meta: &ExecutorMeta,
+        child: Box<dyn Executor>,
+        statement: &crate::StatementMemory,
+        pipelined: bool,
+        frame: Option<tidb_planner_core_operator_logicalop::window::WindowFrame>,
+    ) -> Box<dyn Executor> {
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
         let row_number =
             tidb_expression_aggregation::WindowFuncDesc::new(&ctx, "row_number", Vec::new(), false)
@@ -1016,7 +1028,7 @@ mod child_chunk_draws {
             partition_by: Vec::new(),
             order_by: Vec::new(),
             window_func_descs: vec![row_number],
-            frame: None,
+            frame,
         };
         tidb_executor_windows::build(
             pooled_meta(pool, &window_meta(child_meta)),
@@ -1123,6 +1135,177 @@ mod child_chunk_draws {
             assert_eq!(run(window.as_mut()), 64, "pipelined {pipelined}");
             assert_eq!(routed.draws(), native.draws(), "pipelined {pipelined}");
         }
+    }
+
+    // A partition longer than a sorted page (the fixture's 64 rows are one
+    // partition of two 32-row pages) under a parent that takes a chunk of
+    // the window's output from the pool before each Next, as an outer Sort
+    // does (`SortExec::fetch_and_sort`). The route's Next that returns a
+    // result chunk takes one fetch of the sorted rows
+    // (`Source::fetch_after_delivery`, replayed here, its reads held until
+    // the first Next).
+    //
+    // - Pipelined, over a bounded frame (ROW_NUMBER's own, ROWS CURRENT ROW
+    //   .. CURRENT ROW; the route binds `n FOLLOWING .. m FOLLOWING`): a
+    //   result chunk is ready once the rows after it fill its frames, one
+    //   fetch ahead (`pipelined_window.rs` `first_result_chunk_not_ready`),
+    //   and the route takes the same chunks in the same order.
+    // - Not pipelined (the residual, #229 r4): the last group of a fetch
+    //   fetches the next one while the partition goes on to that fetch's end
+    //   (`window.rs` `consume_one_group`, `meet_last_group`), so the first
+    //   Next takes every page of the partition and the fetch that ends it;
+    //   the route takes that last fetch in the second Next, after the
+    //   parent's chunk. The same draws, two swapped: pinned, so a route that
+    //   mirrors native fails here first.
+    #[test]
+    fn a_partition_window_route_over_a_partition_longer_than_a_page_under_a_drawing_parent() {
+        use tidb_planner_core_operator_logicalop::window::{
+            BoundType, FrameBound, FrameType, WindowFrame,
+        };
+        for pipelined in [false, true] {
+            let statement = crate::StatementMemory::default();
+            let (_, meta) = fixture(&statement);
+            let counts = Arc::new(Counts::default());
+            let output = window_meta(&meta);
+            // The parent's chunk of the window's output, from the pool.
+            let parent = |pool: &Arc<DrawnPool>| drop(pooled_meta(pool, &output).new_chunk());
+            let routed = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
+            let window = pooled_meta(&routed, &output);
+            let mut source = Source::new(
+                Box::new(child),
+                window_chunks(pipelined, &window, true),
+                &Arc::default(),
+                0,
+                Arc::default(),
+            );
+            // Before Next 1; then its reads, held until it.
+            parent(&routed);
+            assert_eq!(read_source(&mut source), 64);
+            // Nexts 1 and 2 return the two pages, each followed by the
+            // parent's next chunk; Next 3 returns nothing.
+            for _ in 0..2 {
+                assert!(source.fetch_after_delivery().unwrap());
+                parent(&routed);
+            }
+            assert!(!source.fetch_after_delivery().unwrap());
+            drop(source);
+            let native = Arc::new(DrawnPool::default());
+            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
+            let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
+            let sort = tidb_executor_sortexec::SortExec::new(
+                pooled_meta(&native, &meta),
+                Vec::new(),
+                Box::new(child),
+                ctx,
+                statement.clone(),
+            );
+            let current_row = || FrameBound {
+                bound_type: BoundType::CurrentRow,
+                ..FrameBound::default()
+            };
+            let frame = pipelined.then(|| WindowFrame {
+                frame_type: FrameType::Rows,
+                start: Some(current_row()),
+                end: Some(current_row()),
+            });
+            let mut window =
+                native_window_framed(&native, &meta, Box::new(sort), &statement, pipelined, frame);
+            window.open().unwrap();
+            let mut req = Chunk::new(window.ret_field_types(), 32, 32);
+            let mut rows = 0;
+            loop {
+                parent(&native);
+                window.next(&mut req).unwrap();
+                if req.num_rows() == 0 {
+                    break;
+                }
+                rows += req.num_rows();
+            }
+            window.close().unwrap();
+            assert_eq!(rows, 64, "pipelined {pipelined}");
+            let native = native.draws();
+            if pipelined {
+                assert_eq!(routed.draws(), native, "pipelined");
+            } else {
+                // S1, f1, T1, T2, T3, r1, f2, r2, f3, S2, S3 natively: the
+                // route takes f3 after S2.
+                assert_eq!(native.len(), 11, "not pipelined: {native:?}");
+                let mut predicted = native.clone();
+                predicted.swap(8, 9);
+                assert_eq!(routed.draws(), predicted, "not pipelined: the residual");
+            }
+        }
+    }
+
+    // The window routes take nothing from the pool, and read nothing, before
+    // their first Next: the native window (and the Sort a partition window
+    // replaces) fetches at its first Next, and its parent may take its own
+    // chunk from the pool before it (a LIMIT at its Open, an outer Sort
+    // before each Next). The run started at Open settles with its task's
+    // read held back (`NativeInput::reads_held`); with no hold it reads at
+    // once, and takes its result chunk (the partition window: at the end of
+    // its input) from the pool.
+    fn takes_nothing_before_its_first_next(partition: bool) {
+        in_time(Duration::from_secs(60), move || {
+            let (mut executor, _parent, steps) = scripted_reader();
+            let ctx = crate::StmtContext::for_query();
+            let pool = Arc::new(DrawnPool::default());
+            let schema = executor.meta.schema().clone();
+            if partition {
+                let (binding, meta) = partition_json_window(&schema, &ctx);
+                into_partition_window_route(&mut executor, binding, pooled_meta(&pool, &meta));
+            } else {
+                let (binding, meta) = row_number_window(&schema, &ctx);
+                into_window_route(&mut executor, binding, pooled_meta(&pool, &meta));
+            }
+            // 40 rows: reads of 32 and 8, then the end.
+            steps.send(Ok(rows_in(0..40, true))).unwrap();
+            drop(steps);
+            executor.open().unwrap();
+            let deadline = std::time::Instant::now() + STATE_WAIT;
+            loop {
+                let held = executor
+                    .reads_held_until_next
+                    .as_ref()
+                    .is_some_and(|input| input.reads_held());
+                if held || !pool.draws().is_empty() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "partition {partition}: the run neither read nor asked for a read"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                pool.draws(),
+                Vec::<(String, usize)>::new(),
+                "partition {partition}: taken from the pool before the first Next"
+            );
+            // The first Next reads, and takes its result chunk.
+            let mut req = Chunk::new(executor.ret_field_types(), 32, 32);
+            executor.next(&mut req).unwrap();
+            assert_eq!(req.num_rows(), 32, "partition {partition}");
+            assert!(!pool.draws().is_empty(), "partition {partition}");
+            loop {
+                executor.next(&mut req).unwrap();
+                if req.num_rows() == 0 {
+                    break;
+                }
+            }
+            executor.close().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_window_route_takes_nothing_from_the_pool_before_its_first_next() {
+        takes_nothing_before_its_first_next(false);
+    }
+
+    #[test]
+    fn a_partition_window_route_takes_nothing_from_the_pool_before_its_first_next() {
+        takes_nothing_before_its_first_next(true);
     }
 
     // The HashJoin route's sides. The probe side takes nothing from the

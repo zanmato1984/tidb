@@ -1023,9 +1023,11 @@ fn a_per_read_outlet_delivers_one_result_chunk_per_take() {
         .unwrap();
     assert_eq!(rows, [0, 1, 2, 3, 4], "the first chunk's rows, not two");
     writer.join().unwrap();
-    // The next chunk's three rows: one queued, the rest to come.
+    // The next chunk's three rows: one queued, the rest to come; the read
+    // after it took its chunk (two rows).
     let (writer, taken) = filled_writer(&outlet, 8);
     until_writer_waits(&outlet, 3);
+    outlet.result_rows(2);
     publish_now(&outlet, filled_page(6, 3), &statement);
     let rows = taken
         .recv_timeout(TIMEOUT)
@@ -1034,11 +1036,66 @@ fn a_per_read_outlet_delivers_one_result_chunk_per_take() {
         .unwrap();
     assert_eq!(rows, [5, 6, 7], "the second chunk's rows, not eight");
     writer.join().unwrap();
-    // A chunk of two rows of which one came: at the end, none is delivered.
-    outlet.result_rows(2);
+    // That chunk of two rows, of which one came: at the end, none is
+    // delivered.
     outlet.finish(1, StageCounts::default());
     assert!(outlet.take_rows(8, &mut Proof::Off).unwrap().is_none());
     assert_eq!(lock(&outlet.state).queued_rows, 1);
+}
+
+// A window route's Next returns its result chunk only once the read after
+// it ran (`Outlet::result_rows`) or the reads ended (`Outlet::reads_ended`),
+// as the native window fetches the next child chunk before it returns the
+// one before it: that read's pool chunks then come before the chunk its
+// parent takes after the Next (an outer Sort's), as native's. Meanwhile the
+// sink accepts no page, so no read runs further ahead.
+#[test]
+fn a_per_read_outlet_returns_a_result_chunk_once_the_read_after_it_ran() {
+    let outlet = Arc::new(Outlet::new(3, Proof::Off, Arc::default()).filled(8));
+    outlet.per_read();
+    let statement = crate::StatementMemory::default();
+    outlet.result_rows(3);
+    let (writer, taken) = filled_writer(&outlet, 8);
+    until_writer_waits(&outlet, 3);
+    publish_now(&outlet, filled_page(0, 3), &statement);
+    // Every row of the chunk is queued; the read after it has not run.
+    assert!(
+        taken.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the chunk went out before the read after it"
+    );
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut ahead = Box::pin(outlet.publish(filled_page(3, 2), &statement));
+    assert!(
+        ahead.as_mut().poll(&mut cx).is_pending(),
+        "a page was accepted past the queued chunk"
+    );
+    // The read after it: its chunk of two rows.
+    outlet.result_rows(2);
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken by the read after its chunk")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, [0, 1, 2]);
+    writer.join().unwrap();
+    // The last chunk: its rows are let in and queued; it goes out once the
+    // read that ends the input ran.
+    let (writer, taken) = filled_writer(&outlet, 8);
+    until_writer_waits(&outlet, 2);
+    assert!(matches!(ahead.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    assert!(
+        taken.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the last chunk went out before the reads ended"
+    );
+    outlet.reads_ended();
+    let rows = taken
+        .recv_timeout(TIMEOUT)
+        .expect("the writer was not woken by the end of the reads")
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows, [3, 4]);
+    writer.join().unwrap();
 }
 
 // The run reads ahead of the writer by at most the one page a sink task
@@ -5428,6 +5485,93 @@ fn into_window_route(executor: &mut SqlPush, binding: window::WindowBinding, met
         source.results = Some(Arc::default());
     }
     executor.binding = PushBinding::Window(binding);
+    executor.meta = meta;
+    executor.meters = StageMeters::default();
+    executor.native_workers = None;
+}
+
+/// `JSON_ARRAYAGG(b) OVER (PARTITION BY a ORDER BY b ROWS BETWEEN 1
+/// FOLLOWING AND 2 FOLLOWING)` over the scripted reader's `(a, b)` (`input`),
+/// under the Sort by `(a, b)` it replaces: the partition window route's
+/// binding, as `partition_window_route` binds it (one bucket), and the
+/// window's meta, its result `j` last.
+fn partition_json_window(
+    input: &Schema,
+    ctx: &crate::StmtContext,
+) -> (partition_window::PartitionWindowBinding, ExecutorMeta) {
+    use tidb_expr::expression::Expression;
+    use tidb_planner_core_operator_logicalop::window::{
+        BoundType, FrameBound, FrameType, WindowFrame,
+    };
+    let [a, b] = [0, 1].map(|slot| input.columns[slot].clone());
+    let descriptor = tidb_expression_aggregation::WindowFuncDesc::new(
+        ctx,
+        "json_arrayagg",
+        vec![Expression::Column(b.clone())],
+        false,
+    )
+    .expect("JSON_ARRAYAGG type inference")
+    .expect("JSON_ARRAYAGG descriptor");
+    let mut result = Column::new(3, descriptor.base.ret_type.clone());
+    result.index = 2;
+    result.orig_name = "j".into();
+    let following = |num| FrameBound {
+        bound_type: BoundType::Following,
+        num,
+        ..FrameBound::default()
+    };
+    let plan = tidb_executor_windows::WindowPlan {
+        partition_by: vec![Expression::Column(a.clone())],
+        order_by: vec![(b.clone(), false)],
+        window_func_descs: vec![descriptor],
+        frame: Some(WindowFrame {
+            frame_type: FrameType::Rows,
+            start: Some(following(1)),
+            end: Some(following(2)),
+        }),
+    };
+    let sort = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PhysicalSort {
+        by_items: [a, b]
+            .into_iter()
+            .map(|column| tidb_expression_aggregation::ByItems {
+                expr: Expression::Column(column),
+                desc: false,
+            })
+            .collect(),
+        ..Default::default()
+    });
+    let mut columns = input.columns.clone();
+    columns.push(result);
+    let meta = ExecutorMeta::new(Schema::new(columns), 4, 32, 32);
+    let reader = ExecutorMeta::new(input.clone(), 1, 32, 32);
+    let binding = partition_window::PartitionWindowBinding::bind(
+        &plan,
+        &sort,
+        &reader,
+        &meta,
+        ctx,
+        NonZeroUsize::MIN,
+    )
+    .expect("the partition window binds");
+    (binding, meta)
+}
+
+/// The scripted reader's push made the partition window route of `binding`
+/// over `meta`, its source as `make_window_executor` builds a partition
+/// window's: a chunk for every read, the native window's fetches of the
+/// sorted rows and their result chunks (`window_chunks`, over the Sort),
+/// kept for the route's writer (`WindowResults`).
+fn into_partition_window_route(
+    executor: &mut SqlPush,
+    binding: partition_window::PartitionWindowBinding,
+    meta: ExecutorMeta,
+) {
+    {
+        let mut source = lock(&executor.sources[0]);
+        source.chunks = window_chunks(false, &meta, true);
+        source.results = Some(Arc::default());
+    }
+    executor.binding = PushBinding::PartitionWindow(binding);
     executor.meta = meta;
     executor.meters = StageMeters::default();
     executor.native_workers = None;
