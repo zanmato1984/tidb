@@ -4006,7 +4006,13 @@ mod tests {
         let bound = attach(std::slice::from_mut(&mut expr), input, &mut false).unwrap();
         assert!(!bound[0].result_type().nullable);
         assert!(compatible_output(0, &expr, &bound[0], &declared).is_ok());
-        // The reverse, a NOT NULL declaration over a nullable result, is refused.
+        // The reverse, a NOT NULL declaration over a nullable result, binds
+        // too: an input is nullable unless it is a stored NOT NULL column, so
+        // TiForth can infer a nullable result under a NOT NULL plan column,
+        // and the route binds it as inferred (#refine:#155, `compatible_field`).
+        // A NULL that reaches the host in that column is still rejected at
+        // the host-receipt boundary (TiForth docs/requirements.md,
+        // "Declared NOT NULL at the host-receipt boundary").
         let mut not_null = declared.clone();
         not_null.add_flags(FieldTypeFlags::NOT_NULL);
         let mut ifnull = special_form(
@@ -4020,10 +4026,7 @@ mod tests {
         let nullable_fields = special_form_input(true);
         let input = LogicalSchema::new(&nullable_fields).unwrap();
         let bound = attach(std::slice::from_mut(&mut ifnull), input, &mut false).unwrap();
-        assert!(matches!(
-            compatible_output(0, &ifnull, &bound[0], &not_null),
-            Err(Refusal::ResultIncompatible(_))
-        ));
+        assert!(compatible_output(0, &ifnull, &bound[0], &not_null).is_ok());
         let Expression::ScalarFunction(function) = &mut ifnull else {
             unreachable!()
         };

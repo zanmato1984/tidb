@@ -6247,11 +6247,14 @@ fn window_input_admits_a_stored_null_in_a_not_null_column() {
                 .collect(),
         );
         let (binding, meta) = row_number_window(&declared, &ctx);
+        // The window's input is not a table read: TiForth declares every
+        // input field nullable, whatever the plan declares
+        // (`input_fields_from`, #refine:#155).
         assert!(binding
             .input
             .fields()
             .iter()
-            .all(|field| !field.is_nullable()));
+            .all(|field| field.is_nullable()));
         assert!(binding
             .carrier
             .fields()

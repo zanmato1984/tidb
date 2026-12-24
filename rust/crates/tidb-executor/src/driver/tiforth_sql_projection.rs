@@ -507,12 +507,23 @@ fn bind_projection_traced(
     };
     let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
+    // The host's declaration governs receipt (`Projection::build_bound`):
+    // an output is declared NOT NULL when the plan declares it and TiForth
+    // infers it NOT NULL from its declared inputs. A result TiForth infers
+    // nullable (an input that is not a stored NOT NULL column) is declared
+    // nullable under a NOT NULL plan column, as the aggregate declares it
+    // (`tiforth_hash_agg_binding`, #refine:#155); a stored NOT NULL input
+    // keeps its NOT NULL result checked at receipt
+    // (docs/requirements.md#declared-not-null-at-host-receipt).
     let output_schema = ArrowSchema::new_with_metadata(
         output_schema
             .fields()
             .iter()
             .zip(output_nullable)
-            .map(|(field, nullable)| field.as_ref().clone().with_nullable(nullable))
+            .map(|(field, nullable)| {
+                let nullable = nullable || field.is_nullable();
+                field.as_ref().clone().with_nullable(nullable)
+            })
             .collect::<Vec<_>>(),
         output_schema.metadata().clone(),
     );

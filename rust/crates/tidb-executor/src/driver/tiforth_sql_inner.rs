@@ -525,8 +525,11 @@ impl IndexJoinShape {
 }
 
 /// The reader a plan gives each index join task, by its schema and types
-/// alone: what a binding reads of its child.
-struct PlannedReader(ExecutorMeta);
+/// alone: what a binding reads of its child. The aggregate binding's tests
+/// bind over it as the table read a route's child is.
+pub(in crate::driver::physical_builder) struct PlannedReader(
+    pub(in crate::driver::physical_builder) ExecutorMeta,
+);
 
 impl Executor for PlannedReader {
     fn open(&mut self) -> Result<(), ExecError> {

@@ -555,6 +555,12 @@ where
     fn new_chunk(&self) -> Chunk {
         self.meta.new_chunk()
     }
+
+    /// The sorted rows are the child's, their cells as the child returned
+    /// them: stored table columns when the child's are (#refine:#155).
+    fn reads_stored_columns(&self) -> bool {
+        self.child.reads_stored_columns()
+    }
 }
 
 #[cfg(test)]

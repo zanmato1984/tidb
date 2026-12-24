@@ -100,9 +100,10 @@ pub trait Executor: Send {
 
     /// Whether this operator, seen through the wrappers the builder puts
     /// around it, returns stored table columns as it reads them: a table,
-    /// index or index lookup reader. Only such a column's declared NOT NULL
-    /// is the table's own; a TiForth route declares every other input
-    /// column nullable (#refine:#155).
+    /// index or index lookup reader, or an operator that only reorders its
+    /// child's rows and returns their cells as read (Sort) over one. Only
+    /// such a column's declared NOT NULL is the table's own; a TiForth route
+    /// declares every other input column nullable (#refine:#155).
     fn reads_stored_columns(&self) -> bool {
         false
     }

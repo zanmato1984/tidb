@@ -940,7 +940,9 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     column.index = 0;
     column.id = 7;
     let input = Schema::new(vec![column.clone()]);
-    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    // A table read of the stored column `s`: only there is its declared
+    // NOT NULL the table's own (#refine:#155).
+    let child = columns::inner::PlannedReader(ExecutorMeta::new(input, 1, 32, 1024));
     let argument = Expression::Column(column.clone());
     let separator = Expression::Constant(tidb_expr::constant::Constant::new(
         Datum::Bytes(b",".to_vec()),
@@ -1040,10 +1042,14 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     };
     let mut k = Column::new(1, bigint(true));
     k.index = 0;
+    k.id = 1;
     let mut v = Column::new(2, bigint(false));
     v.index = 1;
+    v.id = 2;
     let input = Schema::new(vec![k.clone(), v.clone()]);
-    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    // A table read of the stored columns `k` and `v`: only there is `k`'s
+    // declared NOT NULL the table's own (#refine:#155).
+    let child = columns::inner::PlannedReader(ExecutorMeta::new(input, 1, 32, 1024));
     let groups = [Expression::Column(k)];
     let first =
         AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![groups[0].clone()], false).unwrap();
