@@ -87,6 +87,26 @@ native order, with the same capacities, except in the case below.
   makes native's fetches but does not evaluate the bounded edge while
   fetching. An error in that edge is raised only by TiForth's own
   evaluation, not at the Next where native raises it.
+- A plain window route that reads without passthrough has a higher tracked
+  statement peak than native, so a statement quota between the two peaks
+  fails the routed statement with 8175 while native completes. In the
+  no-passthrough fixture of `tests_window_pool` native's tracked peak is
+  153794 B in both modes (the TableReader's cop response); the route's is
+  229618 B for the pipelined window (1.493×) and 265938 B for the whole
+  partition window (1.729×). In the pool's default mode a pool thread can
+  allocate the next page's ROW_NUMBER output early, up to 237986 B and
+  274306 B. So quotas from 153794 B up to just under the routed peak give
+  this outcome. The cause is accounting: native holds the reads its window
+  keeps (and the pages it fetched ahead) without tracking them, while the
+  route charges them and also holds TiForth's own converted input and output
+  columns. Counting only the latest read would still leave 1.383×, and before
+  the routes returned their chunks to the session pool the ratio was already
+  1.278×, so this case is older than the pool return, which only widens the
+  quota range. Real heap after open is 1.092× / 0.886×
+  of native (jemalloc 1.043× / 0.949×). Known difference J for Projection
+  rules out exactly this direction (native succeeds, routed fails); the window
+  routes are not covered by J, and this case is reported to Zanmato
+  separately.
 
 ## Fallback reasons
 
