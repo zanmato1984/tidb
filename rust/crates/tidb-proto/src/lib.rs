@@ -252,6 +252,7 @@ mod tests {
             error: Some(Error {
                 code: Some(1064),
                 msg: Some("syntax error".to_owned()),
+                mysql_message: None,
             }),
             rows: vec![Row {
                 handle: Some(vec![0x01, 0x02]),
@@ -267,6 +268,7 @@ mod tests {
             warnings: vec![Error {
                 code: Some(1265),
                 msg: Some("truncated".to_owned()),
+                mysql_message: None,
             }],
             output_counts: vec![3, 5],
             warning_count: Some(1),
@@ -465,6 +467,7 @@ mod tests {
         let present = Error {
             code: Some(0),
             msg: Some(String::new()),
+            mysql_message: None,
         };
         // Prost preserves proto2 optional presence, matching gogoproto's
         // nullable=false fields when Go explicitly emits their zero values.
