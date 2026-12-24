@@ -40,6 +40,7 @@ mod builtin_cast;
 mod builtin_control;
 mod builtin_encryption;
 mod builtin_ext;
+pub use builtin_ext::misc::{SqlDigestArguments, prepare_sql_digests, sql_digest_read_warning};
 mod builtin_json;
 mod builtin_other;
 mod builtin_regexp;
@@ -101,6 +102,58 @@ mod regexp;
 pub mod rewriter;
 mod row;
 pub mod scalar_function;
+#[cfg(feature = "tiforth-binding")]
+pub mod tiforth_binding;
+
+/// Whether the end of `physical_optimize` plans TiForth calls: only a build
+/// with the TiForth binding, on a node with TiForth on (#refine:#177).
+pub fn plans_tiforth_calls() -> bool {
+    #[cfg(feature = "tiforth-binding")]
+    {
+        tiforth_binding::plans_final_calls()
+    }
+    #[cfg(not(feature = "tiforth-binding"))]
+    {
+        false
+    }
+}
+
+/// Plan the TiForth calls of a root Projection's expressions or a root
+/// Selection's conditions once the physical plan is final, before it is
+/// cached (#refine:#177). TiForth evaluates no other expression: a reader's
+/// pushed-down plan and every other operator's expressions stay unplanned.
+/// Does nothing unless [`plans_tiforth_calls`].
+pub fn plan_tiforth_calls(expressions: &mut [expression::Expression]) {
+    #[cfg(feature = "tiforth-binding")]
+    if tiforth_binding::plans_final_calls() {
+        tiforth_binding::plan_unplanned(expressions);
+    }
+    #[cfg(not(feature = "tiforth-binding"))]
+    let _ = expressions;
+}
+
+/// Plan again, for this execution's values, the calls [`plan_tiforth_calls`]
+/// planned over a parameter or a deferred constant (#refine:#172). The
+/// executor calls this once per execution on the plan it runs, before it
+/// builds the executor tree; an executor's copy of an expression never does.
+/// `statement` is the executing statement: a call over a parameter whose
+/// value this execution types otherwise than the cached plan did is typed
+/// with its settings. Does nothing unless [`plans_tiforth_calls`]. An error
+/// is internal: the execution fails with it.
+pub fn plan_tiforth_calls_for_execution(
+    expressions: &mut [expression::Expression],
+    statement: &dyn tidb_exprctx::Columns,
+) -> Result<(), String> {
+    #[cfg(feature = "tiforth-binding")]
+    if tiforth_binding::plans_final_calls() {
+        return tiforth_binding::plan_for_execution(expressions, statement);
+    }
+    #[cfg(not(feature = "tiforth-binding"))]
+    let _ = (expressions, statement);
+    Ok(())
+}
+#[cfg(feature = "tiforth-binding")]
+pub mod tiforth_scalar;
 pub mod scalar_subquery;
 pub mod schema;
 pub mod simple_expr;

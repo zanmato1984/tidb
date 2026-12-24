@@ -12,7 +12,23 @@ autotests = false
 [lints]
 workspace = true
 
+[features]
+tiforth-binding = ["dep:tiforth-expression", "dep:tiforth-functions", "dep:tiforth-types", "dep:tiforth-collation", "dep:tiforth-host-binding", "dep:tidb-config"]
+# Test builds only (tidb-executor's dev-dependency): with `tiforth-binding`, the
+# TiForth route checks that each call planned while it was built plans the same
+# when it is bound.
+tiforth-plan-check = []
+# Test builds only (`tidb-executor/tiforth-count-test`): the diagnostic traces
+# a run reads through environment variables (`TIDB_TIFORTH_EXECUTION_TRACE`).
+# A build without it neither reads nor names them.
+test-util = []
+
 [dependencies]
+tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
+tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
+tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }
+tiforth-host-binding = { path = "../../../../tiforth/crates/tiforth-host-binding", optional = true }
+tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
 tikv-client.workspace = true
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-kv = { path = "../tidb-kv" }
@@ -29,6 +45,8 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-parser-types = { path = "../tidb-parser-types" }
 tidb-context = { path = "../tidb-context" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
+# Read only by `tiforth-binding`: a node with TiForth off plans no call.
+tidb-config = { path = "../tidb-config", optional = true }
 tidb-encrypt = { path = "../tidb-encrypt" }
 tidb-go-regexp = { path = "../tidb-go-regexp" }
 tidb-mathutil = { path = "../tidb-mathutil" }
