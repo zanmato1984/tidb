@@ -745,6 +745,17 @@ struct ArgumentFixtures {
 }
 
 fn argument_fixtures() -> ArgumentFixtures {
+    ArgumentFixtures {
+        mixed: count_fixture("argument_mixed", COUNT_ROWS, count_k, "v"),
+        empty: count_fixture("count_argument", COUNT_ROWS, argument_k, "v"),
+        keyed: count_fixture("stream_receipt", COUNT_ROWS, count_k, "k"),
+        firstrow: firstrow_fixture(),
+    }
+}
+
+/// `firstrow_receipt (k, v)`, 30 rows, k = i % 3, v declared NOT NULL: group
+/// 2 stores only NULL v, groups 0 and 1 the v 0 and 10.
+fn firstrow_fixture() -> (Fixture, Value) {
     let values = (1..=30)
         .map(|i| {
             let k = i % 3;
@@ -769,12 +780,7 @@ fn argument_fixtures() -> ArgumentFixtures {
     });
     let mut firstrow = Fixture::new();
     firstrow.setup(&spec);
-    ArgumentFixtures {
-        mixed: count_fixture("argument_mixed", COUNT_ROWS, count_k, "v"),
-        empty: count_fixture("count_argument", COUNT_ROWS, argument_k, "v"),
-        keyed: count_fixture("stream_receipt", COUNT_ROWS, count_k, "k"),
-        firstrow: (firstrow, spec),
-    }
+    (firstrow, spec)
 }
 
 /// The statements of one aggregate route, under `hint`: `stage` opens for
@@ -904,6 +910,162 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
     check_argument_cases(cases, enabled);
 }
 
+/// The typed HashAgg route's `k, ANY_VALUE(v)` over `firstrow_receipt`
+/// (`firstrow_fixture`), read through the native operator `child`: `sql`
+/// keeps `firstrow_receipt.v`'s declared NOT NULL up to ANY_VALUE(v), which
+/// keeps it under GROUP BY, and group 2's NULL reaches it. Switch off, the
+/// rows are native's, as Go's: `[2, NULL]` included. Switch on, the host
+/// rejects that row at receipt with `NullabilityViolation`
+/// (docs/requirements.md#declared-not-null-at-host-receipt). Either way the
+/// route receipt names `child` native, so the aggregate's input is that
+/// native operator, not a stored read (#refine:#155).
+fn check_any_value_above_native(child: &str, sql: &str, fixture: &Fixture, spec: &Value) {
+    let enabled = switch("TIDB_TIFORTH_ENABLED");
+    let case = GroupedCase {
+        sql: sql.to_owned(),
+        stages: vec!["HashAgg"],
+        rejected: Some(Rejection::Output(1)),
+        expected: vec![json!([0, 0]), json!([1, 10]), json!([2, null])],
+    };
+    let (observed, routes) = crate::driver::capture_routes(|| observe(fixture, spec, sql));
+    let table: Vec<_> = routes
+        .iter()
+        .map(|route| {
+            format!(
+                "{} {} {} {:?}",
+                route.node, route.operator, route.engine, route.reason
+            )
+        })
+        .collect();
+    let engines = |operator: &str| -> Vec<&'static str> {
+        routes
+            .iter()
+            .filter(|route| route.operator == operator)
+            .map(|route| route.engine)
+            .collect()
+    };
+    let children = engines(child);
+    assert!(
+        !children.is_empty() && children.iter().all(|&engine| engine == "native"),
+        "{sql}: no native {child} under the aggregate in\n{}",
+        table.join("\n")
+    );
+    let aggregate = if enabled { "tiforth" } else { "native" };
+    assert!(
+        engines("HashAgg").contains(&aggregate),
+        "{sql}: no HashAgg {aggregate} in\n{}",
+        table.join("\n")
+    );
+    check_grouped(child, &case, &observed, enabled);
+}
+
+/// A native root Selection under the typed HashAgg route. The Selection
+/// stays in TiDB (`lt` is not pushed to the coprocessor) and native (the
+/// TiForth catalog declines `minusint`, so `bind_selection` refuses it), and
+/// keeps every row, group 2's NULL v included. The aggregate reads a
+/// SelectionExec, not a stored read (TableReader, IndexReader or
+/// IndexLookUp): before every route took the plan's nullability, its
+/// outputs were declared nullable over such a child and `[2, NULL]` reached
+/// the host unchecked; now the host rejects it at receipt
+/// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
+#[test]
+fn hash_agg_over_a_native_selection_checks_declared_not_null_at_receipt() {
+    let (fixture, mut spec) = firstrow_fixture();
+    spec["blacklist"].as_array_mut().unwrap().push(json!("lt"));
+    check_any_value_above_native(
+        "Selection",
+        "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM firstrow_receipt \
+         WHERE k - 1 < 10 GROUP BY k",
+        &fixture,
+        &spec,
+    );
+}
+
+/// A native root Limit under the typed HashAgg route: LIMIT 100 keeps all
+/// 30 rows, group 2's NULL v included. Limit has no TiForth route, and the
+/// aggregate reads a LimitExec, not a stored read (TableReader, IndexReader
+/// or IndexLookUp): before every route took the plan's nullability, its
+/// outputs were declared nullable over such a child and `[2, NULL]` reached
+/// the host unchecked; now the host rejects it at receipt
+/// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
+#[test]
+fn hash_agg_over_a_native_limit_checks_declared_not_null_at_receipt() {
+    let (fixture, spec) = firstrow_fixture();
+    check_any_value_above_native(
+        "Limit",
+        "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM \
+         (SELECT k, v FROM firstrow_receipt LIMIT 100) x GROUP BY k",
+        &fixture,
+        &spec,
+    );
+}
+
+/// A native root TopN under the typed HashAgg route: ORDER BY k LIMIT 100
+/// keeps all 30 rows, group 2's NULL v included. TopN has no TiForth route,
+/// and the aggregate reads a TopNExec, not a stored read (TableReader,
+/// IndexReader or IndexLookUp): before every route took the plan's
+/// nullability, its outputs were declared nullable over such a child and
+/// `[2, NULL]` reached the host unchecked; now the host rejects it at
+/// receipt (docs/requirements.md#declared-not-null-at-host-receipt,
+/// #refine:#155).
+#[test]
+fn hash_agg_over_a_native_top_n_checks_declared_not_null_at_receipt() {
+    let (fixture, spec) = firstrow_fixture();
+    check_any_value_above_native(
+        "TopN",
+        "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM \
+         (SELECT k, v FROM firstrow_receipt ORDER BY k LIMIT 100) x GROUP BY k",
+        &fixture,
+        &spec,
+    );
+}
+
+/// A native inner HashJoin under the typed HashAgg route: the self-join on
+/// k keeps every row of `l` (each k matches ten rows of `r`), group 2's
+/// NULL `l.v` included, and an inner join keeps `l.v`'s NOT NULL. The join
+/// stays native (the TiForth HashJoin route needs two-column readers on both
+/// sides; `r` reads only k), and the aggregate reads a HashJoinExec, not a
+/// stored read (TableReader, IndexReader or IndexLookUp): before every
+/// route took the plan's nullability, its outputs were declared nullable
+/// over such a child and `[2, NULL]` reached the host unchecked; now the
+/// host rejects it at receipt
+/// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
+/// Not a LEFT JOIN: under a duplicate-agnostic aggregate of outer columns
+/// the planner eliminates it.
+#[test]
+fn hash_agg_over_a_native_hash_join_checks_declared_not_null_at_receipt() {
+    let (fixture, spec) = firstrow_fixture();
+    check_any_value_above_native(
+        "HashJoin",
+        "SELECT /*+ HASH_AGG(), HASH_JOIN(l, r) */ l.k, ANY_VALUE(l.v) AS a \
+         FROM firstrow_receipt l JOIN firstrow_receipt r ON l.k = r.k GROUP BY l.k",
+        &fixture,
+        &spec,
+    );
+}
+
+/// A native Window under the typed HashAgg route: RANK() passes every row
+/// and column through, group 2's NULL v included. The window stays native
+/// (TiForth's window binds only ROW_NUMBER and JSON_ARRAYAGG), and the
+/// aggregate reads a WindowExec, not a stored read (TableReader,
+/// IndexReader or IndexLookUp): before every route took the plan's
+/// nullability, its outputs were declared nullable over such a child and
+/// `[2, NULL]` reached the host unchecked; now the host rejects it at
+/// receipt (docs/requirements.md#declared-not-null-at-host-receipt,
+/// #refine:#155). The window's result is not read; column pruning keeps the
+/// window (Go `LogicalWindow.PruneColumns`).
+#[test]
+fn hash_agg_over_a_native_window_checks_declared_not_null_at_receipt() {
+    let (fixture, spec) = firstrow_fixture();
+    check_any_value_above_native(
+        "Window",
+        "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM \
+         (SELECT k, v, RANK() OVER (ORDER BY k) AS r FROM firstrow_receipt) w GROUP BY k",
+        &fixture,
+        &spec,
+    );
+}
+
 const WINDOW_ROWS: i64 = 64;
 
 // Row 30 stores a NULL in v, in the first 32-row reader page.
@@ -997,20 +1159,16 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
     }
 }
 
-/// A UNION ALL column over a NULL arm: the plan declares it NOT NULL, as Go
-/// 455ad14a does (`unionJoinFieldType` returns the non-NULL arm's type), and
-/// it carries the NULL arm's NULL. Every TiForth input is declared nullable,
-/// so the routed operator reads that NULL as SQL NULL; every route declares
-/// its output with the plan's nullability, so a NULL that reaches the host
-/// in a plan NOT NULL column is rejected at receipt with
-/// `NullabilityViolation` (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
-/// Compatibility difference: union NULL arm under a NOT NULL plan column
-/// (Go 455ad14a returns the NULL). A NULL the route does not deliver (one a
-/// Selection filters out) leaves the switch-off rows and column metadata.
-/// With the switch on, the named operator takes the route either way.
-#[cfg(feature = "tiforth-product-hash-agg")]
+/// A UNION ALL column over a NULL arm returns Go's rows and column metadata.
+/// Go 455ad14a declares that column nullable (the NULL arm's cast clears
+/// the shared union type's NOT NULL, `BuildCastFunctionWithCheck`); Rust
+/// TiDB's planner keeps NOT NULL there, a native defect (#refine:#252). Under
+/// that NOT NULL the route declares its output NOT NULL, as every route
+/// declares the plan's nullability, so with the switch on the NULL row is
+/// rejected at receipt (docs/requirements.md#declared-not-null-at-host-receipt):
+/// a known switch-on failure until #252 is fixed, when this passes as is.
 #[test]
-fn a_union_child_checks_the_plan_not_null_at_receipt() {
+fn a_union_child_keeps_the_native_rows_and_column_metadata() {
     let spec = json!({"id": "declared/union-child", "setup": [
         "CREATE TABLE un (a BIGINT NOT NULL, s VARCHAR(8) NOT NULL)",
         "INSERT INTO un VALUES (1,'x'),(2,'y'),(2,'y')",
@@ -1018,31 +1176,23 @@ fn a_union_child_checks_the_plan_not_null_at_receipt() {
     let mut fixture = Fixture::new();
     fixture.setup(&spec);
     let union = "(select a from un union all select null) x";
-    // (SQL, the routed operator, whether the NULL reaches the host in the
-    // plan NOT NULL column 0 of the result)
     let cases = [
-        // The UNION DISTINCT's HashAgg outputs the NULL group under the
-        // column's NOT NULL (the non-NULL arm's: a constant, a folded
-        // constant, `un.a`).
-        ("select null as a union (select 'abc') order by a".to_owned(), "HashAgg", true),
-        ("select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null".to_owned(), "HashAgg", true),
-        ("select a, s from un union select null, 'z' order by a, s".to_owned(), "HashAgg", true),
-        (format!("select x.a, count(*) from {union} group by x.a order by x.a"), "HashAgg", true),
-        // A Projection directly over the UNION ALL: NULL + 1 under the
-        // plan's NOT NULL.
-        (format!("select x.a + 1 from {union}"), "Projection", true),
-        // The planner pushes a filter into every UNION ALL arm, so a
-        // Selection reads the UNION ALL's column through a LIMIT that keeps
-        // the filter above it. `y.a is null` folds to false over the NOT
-        // NULL column, and `y.a > 1` filters the NULL out before receipt.
-        (format!("select y.a from (select x.a from {union} limit 100) y where y.a is null or y.a > 1"), "Selection", false),
-        // The Projection's NULL under a native Sort and Window: the route
-        // delivers it to the host, which rejects it before those read it.
-        (format!("select x.a + 1 as b from {union} order by b"), "Projection", true),
-        (format!("select y.b, row_number() over (order by y.b) as r from (select x.a + 1 as b from {union}) y"), "Projection", true),
+        ("select null as a union (select 'abc') order by a".to_owned(), "HashAgg"),
+        ("select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null".to_owned(), "HashAgg"),
+        ("select a, s from un union select null, 'z' order by a, s".to_owned(), "HashAgg"),
+        (format!("select x.a, count(*) from {union} group by x.a order by x.a"), "HashAgg"),
+        // A Projection directly over the UNION ALL. The planner pushes a
+        // filter into every UNION ALL arm, so a Selection reads the UNION
+        // ALL's column through a LIMIT that keeps the filter above it.
+        (format!("select x.a + 1 from {union}"), "Projection"),
+        (format!("select y.a from (select x.a from {union} limit 100) y where y.a is null or y.a > 1"), "Selection"),
+        // The route's nullable result under a native Sort and Window that
+        // the plan declares NOT NULL.
+        (format!("select x.a + 1 as b from {union} order by b"), "Projection"),
+        (format!("select y.b, row_number() over (order by y.b) as r from (select x.a + 1 as b from {union}) y"), "Projection"),
     ];
-    for (sql, operator, reaches) in &cases {
-        let mut native: Option<(Vec<Value>, Vec<Value>)> = None;
+    for (sql, operator) in &cases {
+        let mut seen = Vec::new();
         for enabled in [false, true] {
             fixture.session.set_tiforth_enabled(enabled);
             let ctx = fixture.ctx(&spec);
@@ -1068,6 +1218,12 @@ fn a_union_child_checks_the_plan_not_null_at_receipt() {
                     )
                 })
                 .collect();
+            result.unwrap_or_else(|error| {
+                panic!(
+                    "{sql} (switch {enabled}): {error:?}\nroutes:\n{}",
+                    table.join("\n")
+                )
+            });
             let expected = if enabled { "tiforth" } else { "native" };
             assert!(
                 routes
@@ -1076,60 +1232,15 @@ fn a_union_child_checks_the_plan_not_null_at_receipt() {
                 "{sql} (switch {enabled}): no {operator} {expected} in\n{}",
                 table.join("\n")
             );
-            if native.is_none() {
-                // Native returns the NULL, as Go does. Whether it is in a
-                // plan NOT NULL column is the client's column metadata.
-                result.unwrap_or_else(|error| {
-                    panic!(
-                        "{sql} (switch {enabled}): {error:?}\nroutes:\n{}",
-                        table.join("\n")
-                    )
-                });
-                let not_null_null = rows.iter().any(|row| {
-                    row.as_array().unwrap().iter().zip(&fields).any(|(cell, field)| {
-                        cell.is_null() && field["flags"].as_u64().unwrap() & 1 != 0
-                    })
-                });
-                assert_eq!(
-                    not_null_null, *reaches,
-                    "{sql}: a NULL in a plan NOT NULL column of {rows:?} under {fields:?}"
-                );
-                native = Some((fields, rows));
-                continue;
-            }
-            let (native_fields, native_rows) = native.as_ref().unwrap();
-            if *reaches {
-                let error = result
-                    .expect_err("a NULL in a plan NOT NULL column reached the host")
-                    .to_mysql_error()
-                    .message
-                    .to_string();
-                assert!(
-                    error.contains("NullabilityViolation"),
-                    "{sql}: unexpected rejection {error:?}\nroutes:\n{}",
-                    table.join("\n")
-                );
-                // Only rows before the rejected one, never the NULL.
-                assert!(
-                    Rejection::Output(0).accepts(native_rows, &rows, true),
-                    "{sql}: delivered {rows:?}"
-                );
-            } else {
-                result.unwrap_or_else(|error| {
-                    panic!(
-                        "{sql} (switch {enabled}): {error:?}\nroutes:\n{}",
-                        table.join("\n")
-                    )
-                });
-                assert_eq!(&fields, native_fields, "{sql}: column metadata on vs off");
-                // Without ORDER BY the group order may differ; the multiset may not.
-                assert_eq!(
-                    sorted(rows),
-                    sorted(native_rows.clone()),
-                    "{sql}: rows on vs off"
-                );
-            }
+            seen.push((fields, rows));
         }
+        assert_eq!(seen[1].0, seen[0].0, "{sql}: column metadata on vs off");
+        // Without ORDER BY the group order may differ; the multiset may not.
+        assert_eq!(
+            sorted(seen[1].1.clone()),
+            sorted(seen[0].1.clone()),
+            "{sql}: rows on vs off"
+        );
     }
     fixture.session.set_tiforth_enabled(false);
 }

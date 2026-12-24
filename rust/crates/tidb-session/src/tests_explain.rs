@@ -10952,12 +10952,16 @@ fn zero_cop_durations(response: &mut tikv_client::proto::coprocessor::Response) 
     }
 }
 
-/// The executor route records `run` makes, without the plan ids: the
-/// EXPLAIN of a statement and the statement itself draw their own ids.
+/// The executor route records `run` makes for a statement's read, without
+/// the plan ids: the EXPLAIN of a statement and the statement itself draw
+/// their own ids. A write's own executor (`Insert`, `Update`, `Delete`) is
+/// built only when the write runs; a plain EXPLAIN builds its source alone
+/// (`build_for_explain`), so that record is left out.
 fn routes_of<T>(run: impl FnOnce() -> T) -> Vec<(String, &'static str, Option<&'static str>)> {
     let (_, routes) = tidb_executor::driver::capture_routes(run);
     routes
         .into_iter()
+        .filter(|route| !matches!(route.operator.as_str(), "Insert" | "Update" | "Delete"))
         .map(|route| (route.operator, route.engine, route.reason))
         .collect()
 }
