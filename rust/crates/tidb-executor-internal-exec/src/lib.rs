@@ -43,6 +43,9 @@ use tidb_driver_error::ExecError;
 /// construction applies Go's before/after SQL-killer behavior at each built
 /// operator boundary and converts Open/Next/Close panics to executor errors.
 pub trait Executor: Send {
+    fn host_parity_type(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
     /// Go `Open`: prepare the operator (and, by convention, its children).
     fn open(&mut self) -> Result<(), ExecError>;
 
@@ -93,6 +96,15 @@ pub trait Executor: Send {
     /// operator.
     fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
         None
+    }
+
+    /// Whether this operator, seen through the wrappers the builder puts
+    /// around it, returns stored table columns as it reads them: a table,
+    /// index or index lookup reader. Only such a column's declared NOT NULL
+    /// is the table's own; a TiForth route declares every other input
+    /// column nullable (#refine:#155).
+    fn reads_stored_columns(&self) -> bool {
+        false
     }
 
     /// Go `aggExecutorTreeInputEmpty` (`pkg/executor/join/hash_join_v1.go`):

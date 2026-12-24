@@ -43,6 +43,8 @@
 //! Ordinary executor timing and row counts use the statement's Go-compatible
 //! `RuntimeStatsColl` when execution-info collection is enabled.
 
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod executor_errors;
 pub mod inspection_profile;
 pub mod consistency_errors;
@@ -389,3 +391,30 @@ pub(crate) fn notify_before_executor_first_run(ctx: &StmtContext) {
 }
 
 pub mod brie;
+
+pub mod tiforth_digest_socket;
+
+#[cfg(feature = "tiforth")]
+pub mod tiforth_digest_call;
+
+#[cfg(test)]
+mod host_parity;
+
+#[cfg(feature = "tiforth")]
+pub mod tiforth_window_probe;
+
+#[cfg(feature = "tiforth")]
+pub use driver::physical_builder::TiForthBoundary;
+
+#[cfg(feature = "tiforth")]
+mod tiforth_window_tcp_probe;
+
+#[cfg(feature = "tiforth")]
+mod tiforth_hashjoin_tcp_probe;
+
+/// Whether this build carries the TiForth adapter (`tiforth` feature): a
+/// test whose expectation differs on the TiForth route reads it together
+/// with the process switch.
+pub fn tiforth_built() -> bool {
+    cfg!(feature = "tiforth")
+}

@@ -416,6 +416,10 @@ impl Executor for CopIndexUsageExec {
     fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
         self.child.union_scan_reader()
     }
+
+    fn reads_stored_columns(&self) -> bool {
+        self.child.reads_stored_columns()
+    }
 }
 
 #[cfg(test)]
