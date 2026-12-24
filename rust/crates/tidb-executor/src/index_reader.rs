@@ -405,10 +405,6 @@ impl Executor for IndexReaderExecutor {
         Some(self)
     }
 
-    fn reads_stored_columns(&self) -> bool {
-        true
-    }
-
     /// Go `IndexReaderExecutor.Open` / `open`.
     fn open(&mut self) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)

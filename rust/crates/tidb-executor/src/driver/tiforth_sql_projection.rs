@@ -63,49 +63,24 @@ fn input_fields(reader: &dyn Executor) -> Option<Vec<LogicalField<'_>>> {
     input_fields_for(reader, field_type)
 }
 
-/// The input fields a bound run reads `reader` as: its fields with the
-/// nullability declared when it was bound. The child a run reads can be
-/// another executor than the one bound (an index join task's fresh reader
-/// for its planned schema), and a wrapper need not report the stored
-/// columns its reader does (#refine:#155).
-fn bound_input_fields<'a>(
-    reader: &'a dyn Executor,
-    nullable: &[bool],
-) -> Option<Vec<LogicalField<'a>>> {
-    let mut fields = input_fields(reader)?;
-    if fields.len() != nullable.len() {
-        return None;
-    }
-    for (field, nullable) in fields.iter_mut().zip(nullable) {
-        field.nullable = *nullable;
-    }
-    Some(fields)
-}
-
 pub(super) fn input_fields_for(
     reader: &dyn Executor,
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
 ) -> Option<Vec<LogicalField<'_>>> {
-    input_fields_from(
-        reader.schema(),
-        reader.ret_field_types(),
-        reader.reads_stored_columns(),
-        resolve,
-    )
+    input_fields_from(reader.schema(), reader.ret_field_types(), resolve)
 }
 
-/// The TiForth input fields of `schema`. A field is declared NOT NULL only
-/// when `stored` (its reader returns stored table columns as it reads
-/// them), the column is a table column that is not computed at read time
-/// (not a virtual generated column), and its type is NOT NULL. Every other
-/// field is declared nullable: a plan can declare NOT NULL on a column
-/// that carries NULL (Rust TiDB's UNION ALL over a NULL arm keeps NOT NULL
-/// where Go drops it), and the native operators pass such a NULL through
-/// (#refine:#155).
+/// The TiForth input fields of `schema`, the one place a route declares its
+/// input. Every field is declared nullable, whatever the plan or the reader
+/// declares: inside the fragment each operator binds the page's physical
+/// validity and evaluates a NULL as SQL NULL, and a plan's NOT NULL is
+/// applied only where the host receives TiForth's rows, under the route's
+/// declared output (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
+/// A plan can declare NOT NULL on a column that carries NULL (a UNION ALL
+/// over a NULL arm, as Go 455ad14a declares it too).
 fn input_fields_from<'a>(
     schema: &'a Schema,
     types: &[FieldType],
-    stored: bool,
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
 ) -> Option<Vec<LogicalField<'a>>> {
     let columns = &schema.columns;
@@ -125,7 +100,7 @@ fn input_fields_from<'a>(
                 id: tiforth_binding::input_field_id(col.unique_id, original, index)
                     .or_decline_as("R24", "input.field_id")?,
                 name: &col.orig_name,
-                nullable: nullable(ty) || !(stored && col.id > 0 && col.virtual_expr.is_none()),
+                nullable: true,
                 sql_type: resolve(ty).or_decline_as("R24", "input.field_type")?,
             })
         })
@@ -137,11 +112,9 @@ fn unsupported_input_declarations_stop_before_logical_schema() {
     use tidb_datatype::FieldTypeFlags;
 
     let check = |ty: &FieldType| {
-        let mut column = Column::new(1, ty.clone());
-        // A stored table column: its declared NOT NULL holds.
-        column.id = 1;
+        let column = Column::new(1, ty.clone());
         let schema = Schema::new(vec![column]);
-        input_fields_from(&schema, std::slice::from_ref(ty), true, field_type).map(|fields| {
+        input_fields_from(&schema, std::slice::from_ref(ty), field_type).map(|fields| {
             LogicalSchema::new(&fields).unwrap();
             fields[0].nullable
         })
@@ -156,8 +129,10 @@ fn unsupported_input_declarations_stop_before_logical_schema() {
     assert_eq!(check(&dt), None);
     dt.set_decimal(6);
     assert_eq!(check(&dt), Some(true));
+    // A NOT NULL declaration is not an input declaration: the field is
+    // nullable, and only the host checks NOT NULL at receipt.
     dt.add_flags(FieldTypeFlags::NOT_NULL);
-    assert_eq!(check(&dt), Some(false));
+    assert_eq!(check(&dt), Some(true));
 }
 
 pub(super) fn input_schema(fields: &[LogicalField<'_>]) -> ArrowSchema {
@@ -206,6 +181,27 @@ pub(super) fn page_schema(input: LogicalSchema<'_>) -> SchemaRef {
     ))
 }
 
+/// The output schema a route declares to the host: `schema`, the bound
+/// output, with each field's nullability the plan's (`plan`, one per
+/// field), whatever TiForth infers. Every route's input is nullable
+/// (`input_fields_from`), so TiForth infers a nullable output over a plan
+/// NOT NULL column; the host checks the plan's NOT NULL on the rows it
+/// receives (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
+pub(super) fn with_plan_nullability(
+    schema: &ArrowSchema,
+    plan: impl IntoIterator<Item = bool>,
+) -> ArrowSchema {
+    ArrowSchema::new_with_metadata(
+        schema
+            .fields()
+            .iter()
+            .zip(plan)
+            .map(|(field, nullable)| Arc::new(field.as_ref().clone().with_nullable(nullable)))
+            .collect::<Vec<_>>(),
+        schema.metadata().clone(),
+    )
+}
+
 pub(super) struct Binding {
     requirements: FunctionRequirements,
     operator: BoundOperator,
@@ -215,9 +211,6 @@ pub(super) struct Binding {
     // cells. Every computed output goes through the native datum writer.
     computed_outputs: Vec<bool>,
     input_layouts: Vec<PhysicalLayout>,
-    // The bound input nullability (`input_fields_from`). A run reads its
-    // child with it, not with what the runtime child's wrapper reports.
-    input_nullable: Vec<bool>,
     statement_policy: (Arc<StatementContext>, crate::StmtContext),
     signatures: Vec<ScalarFuncSig>,
     output_effect_order: OutputEffectOrder,
@@ -460,11 +453,6 @@ fn bind_projection_traced(
         OutputEffectOrder::RowMajor
     };
     let input_layouts = page_layouts(input);
-    let input_nullable = input
-        .fields()
-        .iter()
-        .map(|field| field.nullable)
-        .collect::<Vec<_>>();
     let input = input
         .with_layouts(&input_layouts)
         .map_err(|e| diagnostic(&ctx.statement_memory(), format!("{e:?}")))?;
@@ -507,15 +495,7 @@ fn bind_projection_traced(
     };
     let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
-    let output_schema = ArrowSchema::new_with_metadata(
-        output_schema
-            .fields()
-            .iter()
-            .zip(output_nullable)
-            .map(|(field, nullable)| field.as_ref().clone().with_nullable(nullable))
-            .collect::<Vec<_>>(),
-        output_schema.metadata().clone(),
-    );
+    let output_schema = with_plan_nullability(&output_schema, output_nullable);
     Ok(Some(Binding {
         requirements,
         operator: BoundOperator::Projection { outputs, selection },
@@ -525,7 +505,6 @@ fn bind_projection_traced(
             .map(|expr| !matches!(expr, Expression::Column(_)))
             .collect(),
         input_layouts,
-        input_nullable,
         statement_policy: (statement_context(ctx)?, ctx.clone()),
         signatures: trace_signatures(expressions),
         output_effect_order,
@@ -610,11 +589,6 @@ pub(super) fn bind_selection(
     let input = LogicalSchema::new(&fields)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
     let input_layouts = page_layouts(input);
-    let input_nullable = input
-        .fields()
-        .iter()
-        .map(|field| field.nullable)
-        .collect::<Vec<_>>();
     let input = input
         .with_layouts(&input_layouts)
         .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?;
@@ -638,10 +612,14 @@ pub(super) fn bind_selection(
     Ok(Some(Binding {
         requirements: FunctionRequirements::default(),
         operator: BoundOperator::Selection { predicate, batched },
-        output_schema: page_schema(input),
+        // The Selection's output is its input columns, under the plan's
+        // nullability (`bind_predicate` checks they are the child's).
+        output_schema: Arc::new(with_plan_nullability(
+            &page_schema(input),
+            child.ret_field_types().iter().map(nullable),
+        )),
         computed_outputs: Vec::new(),
         input_layouts,
-        input_nullable,
         statement_policy: (statement, ctx.clone()),
         signatures: trace_signatures(filters),
         output_effect_order: OutputEffectOrder::RowMajor,
@@ -1226,7 +1204,7 @@ impl Binding {
         if !selection_reports && !projection_reports {
             return None;
         }
-        let fields = bound_input_fields(reader, &self.input_nullable)?;
+        let fields = input_fields(reader)?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&self.input_layouts))
             .ok()?;
@@ -1242,10 +1220,12 @@ impl Binding {
                 predicate: selected.predicate,
                 batched: selected.batched,
             },
-            output_schema: page_schema(input),
+            output_schema: Arc::new(with_plan_nullability(
+                &page_schema(input),
+                reader.ret_field_types().iter().map(nullable),
+            )),
             computed_outputs: Vec::new(),
             input_layouts: self.input_layouts.clone(),
-            input_nullable: self.input_nullable.clone(),
             statement_policy: self.statement_policy.clone(),
             signatures: self.signatures.drain(..selected.signature_count).collect(),
             output_effect_order: OutputEffectOrder::RowMajor,
@@ -1352,7 +1332,7 @@ impl Binding {
         let BoundOperator::Projection { outputs, .. } = &self.operator else {
             return Ok(false);
         };
-        let Some(fields) = bound_input_fields(child, &self.input_nullable) else {
+        let Some(fields) = input_fields(child) else {
             return Ok(false);
         };
         let input = LogicalSchema::new(&fields)
@@ -2382,8 +2362,8 @@ fn vector_column(
 /// docs/requirements.md#declared-not-null-at-host-receipt). Every input
 /// conversion takes its page's nullability from here: native Chunks
 /// ([`stamped_input_page`]) and the window RANGE comparator's operands
-/// (`tiforth_sql_window::json_frame`). With every field asked, it is also
-/// the window's bound input (`WindowBinding::carrier`).
+/// (`tiforth_sql_window::json_frame`). A route's bound input declares every
+/// field nullable (`input_fields_from`), so it keeps such a base as is.
 ///
 /// `stores_null` is asked only for NOT NULL fields. Callers decide it from
 /// the column's null count first, so a page whose physical data matches its
@@ -4453,7 +4433,7 @@ impl SqlFragment {
         .map_err(|e| diagnostic(&self.statement, e))?;
         let reader = self.reader.clone();
         let mut child = lock_read(&reader);
-        let fields = bound_input_fields(child.child(), &self.binding.input_nullable)
+        let fields = input_fields(child.child())
             .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&self.binding.input_layouts))

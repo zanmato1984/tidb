@@ -28,10 +28,9 @@ enum Layout {
         bitmap: bool,
         argument: Option<usize>,
     },
-    /// The native field types, and the bound Arrow input when it differs
-    /// from the declared conversion schema (`Input::typed`).
+    /// The native field types (`Input::typed`).
     #[cfg(feature = "tiforth-product-hash-agg")]
-    Native(Arc<[FieldType]>, Option<Arc<Schema>>),
+    Native(Arc<[FieldType]>),
 }
 
 pub(super) struct Input {
@@ -76,21 +75,18 @@ impl Input {
         }
     }
 
-    /// Native chunks converted under the declared `schema`, or under a bound
-    /// `carrier`, which marks the columns the aggregate takes NULLs from as
-    /// nullable. A page whose NULLs the carrier (else `schema`) admits is
-    /// handed over under it; a page that stores a NULL in a field it keeps
-    /// NOT NULL relaxes only that field (`input_page_under`).
+    /// Native chunks converted under the aggregate's bound input `schema`,
+    /// whose every field is nullable (`input_fields_from`), so each page
+    /// takes its NULLs from the chunk (`input_page`).
     #[cfg(feature = "tiforth-product-hash-agg")]
     pub(super) fn typed(
         memory: HostMemory,
         schema: Arc<Schema>,
         native: Arc<[FieldType]>,
-        carrier: Option<Arc<Schema>>,
     ) -> Self {
         Self {
             memory,
-            layout: Layout::Native(native, carrier),
+            layout: Layout::Native(native),
             schema,
         }
     }
@@ -114,17 +110,15 @@ impl Input {
                 argument,
             } => inlet.convert_in(|| self.key_page(chunk, *slot, *bitmap, *argument)),
             #[cfg(feature = "tiforth-product-hash-agg")]
-            Layout::Native(native, carrier) => {
-                // The carrier is built once at bind time; each page is
+            Layout::Native(native) => {
+                // The schema is built once at bind time; each page is
                 // converted under that `Arc<Schema>`, so the per-page cost
                 // is one reference count: no new `Schema` and no second batch.
-                let carrier = carrier.as_ref().unwrap_or(&self.schema);
-                tiforth_sql_projection::input_page_under(
+                tiforth_sql_projection::input_page(
                     chunk,
                     &self.schema,
                     native,
                     &self.memory,
-                    carrier,
                     inlet,
                 )
                 .map_err(HashAggError::Arrow)

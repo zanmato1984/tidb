@@ -553,11 +553,6 @@ impl Executor for PlannedReader {
     fn new_chunk(&self) -> Chunk {
         self.0.new_chunk()
     }
-    /// Each task's reader is the leaf reader the plan names
-    /// (`is_leaf_reader`), which returns its table's stored columns.
-    fn reads_stored_columns(&self) -> bool {
-        true
-    }
 }
 
 type Supplied = Arc<Mutex<Option<Box<dyn Executor>>>>;

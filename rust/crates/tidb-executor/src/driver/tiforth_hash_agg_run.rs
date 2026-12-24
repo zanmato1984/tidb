@@ -668,15 +668,16 @@ pub(super) fn hash_agg_shape(tasks: NonZeroUsize, spill: SpillKind) -> HashAggSh
     }
 }
 
-/// Bind the COUNT key route. The logical key keeps its declared
-/// nullability `key_nullable`. A physical NULL forms one NULL group and the result's
-/// receiver checks the declaration (`SqlCountExec`'s exit check). A non-key
-/// COUNT column counts by the validity `input` carries as its second field.
+/// Bind the COUNT key route. The logical key is nullable, as every TiForth
+/// input field (`input_fields_from`): a physical NULL forms one NULL group,
+/// and the result's receiver checks the plan's declaration
+/// (`SqlCountExec`'s exit check;
+/// docs/requirements.md#declared-not-null-at-host-receipt). A non-key COUNT
+/// column counts by the validity `input` carries as its second field.
 pub(super) fn bind(
     input: &Input,
     argument: CountArgument,
     native_key: usize,
-    key_nullable: bool,
     time_zone: CivilTimeZone,
     shape: HashAggShape,
 ) -> Result<HashAgg, Error> {
@@ -696,7 +697,7 @@ pub(super) fn bind(
         LogicalField {
             id: 0,
             name: "key",
-            nullable: key_nullable,
+            nullable: true,
             sql_type: bigint,
         },
         LogicalField {

@@ -32,24 +32,20 @@ enum Function {
 }
 
 pub(in crate::driver::physical_builder) struct WindowBinding {
-    /// The declared input schema native chunks convert under.
+    /// The window's bound Arrow input, under which native chunks convert:
+    /// every field nullable (`input_fields_from`). A column the plan
+    /// declares NOT NULL may store a NULL
+    /// (docs/requirements.md#declared-not-null-at-host-receipt), which the
+    /// window reads as SQL NULL. The window, and the partition route's
+    /// repartition and Sort ahead of it, bind it.
     pub(super) input: SchemaRef,
-    /// The window's bound Arrow input: `input` with every NOT NULL field
-    /// nullable (`input` itself when it has none). A column declared NOT
-    /// NULL may store a NULL (docs/requirements.md#declared-not-null-at-host-receipt),
-    /// and TiForth's window admits only pages of its bound schema, so each
-    /// page converts under this carrier (`input_page_under`,
-    /// `input_page_of`): a page that stores no NULL takes it as is, one that
-    /// does is no longer refused at the window's input. The window, and the
-    /// partition route's repartition and Sort ahead of it, bind it.
-    pub(super) carrier: SchemaRef,
-    /// The result schema the host receives, bound over `input`: each output
-    /// keeps its declared nullability, which the host checks on the rows it
-    /// receives from TiForth (`slice_as_declared`), while TiForth's pages
-    /// carry the carrier's. The plain window route receives only the result
-    /// column from TiForth, so it checks only that field
-    /// (`write_page_column`); its input columns are the read's own cells, as
-    /// native's and Go's. The partition route checks every field.
+    /// The result schema the host receives: the window's output bound over
+    /// `input`, with each field's nullability the plan's
+    /// (`with_plan_nullability`), which the host checks on the rows it
+    /// receives from TiForth (`slice_as_declared`). The plain window route
+    /// receives only the result column from TiForth, so it checks only that
+    /// field (`write_page_column`); its input columns are the read's own
+    /// cells, as native's and Go's. The partition route checks every field.
     pub(super) output: SchemaRef,
     function: Function,
     /// The rows of each page the window reads: its reader's chunks
@@ -251,12 +247,9 @@ impl WindowBinding {
             return decline_as("R46", "window.function_count");
         };
         let json = descriptor.base.name == "json_arrayagg";
-        // The window's input is not a table read: every field nullable
-        // (`input_fields_from`, #refine:#155).
         let fields = input_fields_from(
             schema,
             native_fields,
-            false,
             if json {
                 tiforth_window_values::bind_type
             } else {
@@ -283,11 +276,6 @@ impl WindowBinding {
         } else {
             input
         });
-        // Any column declared NOT NULL may store a NULL, as for the
-        // aggregate's relaxed inputs (`tiforth_hash_agg_binding`): the
-        // window binds over the carrier that admits it, and the host checks
-        // the declaration on the columns it receives from TiForth (`output`).
-        let carrier = physical_validity_schema(&input, |_| true);
         let partition_keys = plan
             .partition_by
             .iter()
@@ -318,6 +306,9 @@ impl WindowBinding {
         if !fields_match {
             return decline_as("R46", "window.output_fields");
         }
+        // The plan's nullability of each output, which the host checks on
+        // the rows it receives (`declared_output`).
+        let plan_nullable: Vec<bool> = output.iter().map(nullable).collect();
         let result = output.last().or_decline_as("R46", "window.output_fields")?;
         let result_name = meta
             .schema()
@@ -423,9 +414,12 @@ impl WindowBinding {
                     function: RankingFunction::RowNumber,
                     result_name,
                 };
-                let output =
-                    declared_output(|input| binding.output_schema(input), &input, &carrier)
-                        .or_decline_as("R46", "window.row_number.output_schema")?;
+                let output = declared_output(
+                    |input| binding.output_schema(input),
+                    &input,
+                    &plan_nullable,
+                )
+                .or_decline_as("R46", "window.row_number.output_schema")?;
                 (Function::RowNumber(binding), output)
             }
             WindowFunction::JsonArrayAgg { value: value_type } => {
@@ -470,9 +464,13 @@ impl WindowBinding {
                             )),
                             ..binding.clone()
                         };
-                        declared_output(|input| native.output_schema(input), &input, &carrier)
-                            .is_some()
-                            .then_some((native, texts))
+                        declared_output(
+                            |input| native.output_schema(input),
+                            &input,
+                            &plan_nullable,
+                        )
+                        .is_some()
+                        .then_some((native, texts))
                     });
                     sql_proof_trace!(
                         "window range compare {}",
@@ -492,15 +490,17 @@ impl WindowBinding {
                         }
                     }
                 }
-                let output =
-                    declared_output(|input| binding.output_schema(input), &input, &carrier)
-                        .or_decline_as("R48", "window.json_arrayagg.output_schema")?;
+                let output = declared_output(
+                    |input| binding.output_schema(input),
+                    &input,
+                    &plan_nullable,
+                )
+                .or_decline_as("R48", "window.json_arrayagg.output_schema")?;
                 (Function::JsonArrayAgg(binding), output)
             }
         };
         Some(Self {
             input,
-            carrier,
             output,
             function,
             page_rows,
@@ -550,7 +550,7 @@ impl WindowBinding {
             // and the Sort page them.
             Function::RowNumber(binding) => Arc::new(
                 FramedAggregatePipe::bind_ranking(
-                    self.carrier.clone(),
+                    self.input.clone(),
                     binding.clone(),
                     self.page_rows,
                     NonZeroUsize::MIN,
@@ -562,7 +562,7 @@ impl WindowBinding {
             Function::JsonArrayAgg(binding) => {
                 let pipe: SharedPipeOp<TiForthTypes> = Arc::new(
                     FramedAggregatePipe::bind(
-                        self.carrier.clone(),
+                        self.input.clone(),
                         binding.clone(),
                         // JSON_ARRAYAGG's own chunks: at most 64 rows, and
                         // within an input page.
@@ -589,33 +589,22 @@ impl WindowBinding {
     }
 }
 
-/// The result schema the host receives of a window bound over `carrier`
-/// (`WindowBinding::carrier`): its `output_schema` over the declared
-/// `input`, whose fields keep their declared nullability. TiForth's pages
-/// carry the carrier's output, which must differ from it only by
-/// nullability, as the host-receipt check requires (`slice_as_declared`).
-/// None when either binding fails or the two differ otherwise.
+/// The result schema the host receives of a window bound over `input`
+/// (`WindowBinding::input`): its `output_schema` with each field's
+/// nullability the plan's (`plan_nullable`, one per output), which the host
+/// checks on the rows it receives (`slice_as_declared`). TiForth's pages
+/// carry the bound output, which differs from it only by nullability.
+/// None when the binding fails or its width is not the plan's.
 fn declared_output(
     output_schema: impl Fn(&ArrowSchema) -> Result<SchemaRef, ArrowError>,
     input: &SchemaRef,
-    carrier: &SchemaRef,
+    plan_nullable: &[bool],
 ) -> Option<SchemaRef> {
-    let declared = output_schema(input.as_ref()).ok()?;
-    if Arc::ptr_eq(input, carrier) {
-        return Some(declared);
+    let bound = output_schema(input.as_ref()).ok()?;
+    if bound.fields().len() != plan_nullable.len() {
+        return None;
     }
-    let carried = output_schema(carrier.as_ref()).ok()?;
-    let carries = declared.fields().len() == carried.fields().len()
-        && declared
-            .fields()
-            .iter()
-            .zip(carried.fields())
-            .all(|(declared, carried)| {
-                declared.name() == carried.name()
-                    && declared.data_type() == carried.data_type()
-                    && declared.metadata() == carried.metadata()
-            });
-    carries.then_some(declared)
+    Some(Arc::new(with_plan_nullability(&bound, plan_nullable.iter().copied())))
 }
 
 #[cfg(test)]

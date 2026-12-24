@@ -775,9 +775,15 @@ fn signed_bigint(ty: &FieldType) -> bool {
 enum ProductBinding {
     Key {
         slot: usize,
+        /// The child's key declaration, which decides only whether every
+        /// key page carries a validity bitmap (`input::Input::new`).
         nullable: bool,
         argument: CountArgument,
         time_zone: tiforth_functions::cast::CivilTimeZone,
+        /// The plan's nullability of the key and the count, in the order
+        /// TiForth emits them: the declared output the host checks at
+        /// receipt (docs/requirements.md#declared-not-null-at-host-receipt).
+        declared: [bool; 2],
     },
     Typed(typed::TypedAggregate),
 }
@@ -1088,6 +1094,14 @@ fn bind(
             slot: key_slot,
             nullable: tidb_expr::tiforth_binding::nullable(&child.ret_field_types()[key_slot]),
             argument,
+            declared: [key_result, count_result].map(|id| {
+                schema
+                    .columns
+                    .iter()
+                    .find(|column| column.unique_id == id)
+                    .and_then(|column| column.ret_type.as_ref())
+                    .is_none_or(tidb_expr::tiforth_binding::nullable)
+            }),
         },
         output_order: Some(output_order),
         projectable: count_star && child.ret_field_types().len() == 1 && key_slot == 0,
@@ -1487,6 +1501,7 @@ impl Executor for SqlCountExec {
                 nullable,
                 argument,
                 time_zone,
+                declared: plan_nullable,
             } => {
                 let counted = match argument {
                     CountArgument::Column(column) if column != slot => Some(*column),
@@ -1497,15 +1512,18 @@ impl Executor for SqlCountExec {
                     &input,
                     *argument,
                     *slot,
-                    *nullable,
                     *time_zone,
                     product::hash_agg_shape(self.tasks, self.spill),
                 )
                 .map_err(|e| diagnostic(&self.statement, e))?;
                 let bound = product::BoundAggregate::Single(bound);
                 // The rows this host receives: [key, count] or the
-                // CountProjection's slots of them, as declared.
-                let declared = product::declared_output(&bound);
+                // CountProjection's slots of them, under the plan's
+                // nullability.
+                let declared = Arc::new(super::tiforth_sql_projection::with_plan_nullability(
+                    &product::declared_output(&bound),
+                    plan_nullable.iter().copied(),
+                ));
                 self.declared = Some(match &self.projection {
                     Some(projection) => Arc::new(
                         declared
@@ -1517,12 +1535,8 @@ impl Executor for SqlCountExec {
                 (input, bound)
             }
             ProductBinding::Typed(typed) => {
-                let input = input::Input::typed(
-                    memory.clone(),
-                    typed.schema.clone(),
-                    typed.native.clone(),
-                    typed.carrier.clone(),
-                );
+                let input =
+                    input::Input::typed(memory.clone(), typed.schema.clone(), typed.native.clone());
                 (input, typed.bound.clone())
             }
         };

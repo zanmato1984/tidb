@@ -102,11 +102,12 @@ fn bind_input(plan: &PhysicalPlan, key: &Column) -> Option<InputBinding> {
     if !signed_bigint(key_ty) || !signed_bigint(id_ty) || !nullable(key_ty) || nullable(id_ty) {
         return decline_as("R42", "hashjoin.input.column_types");
     }
+    // Every TiForth input field is nullable, whatever the plan declares
+    // (`input_fields_from`): a page keeps a stored NULL as SQL NULL.
     let fields: Vec<_> = native
         .columns
         .iter()
-        .enumerate()
-        .map(|(slot, column)| Field::new(column.orig_name.clone(), DataType::Int64, slot == key))
+        .map(|column| Field::new(column.orig_name.clone(), DataType::Int64, true))
         .collect();
     Some(InputBinding {
         schema: Arc::new(ArrowSchema::new(fields)),
@@ -119,6 +120,9 @@ pub(in crate::driver::physical_builder) struct JoinBinding {
     input_ids: [i32; 2],
     build: usize,
     output_offsets: Vec<usize>,
+    /// The rows the host receives, with the plan's nullability of each
+    /// output (docs/requirements.md#declared-not-null-at-host-receipt).
+    /// TiForth binds the same columns nullable (`executor`).
     output_schema: SchemaRef,
     output: Box<[OutputColumn]>,
     tasks: TaskPlan,
@@ -234,16 +238,24 @@ pub(in crate::driver::physical_builder) fn bind(
     output_map[2 + right_id] = 2;
     output_map[2 + right_key] = 3;
     let output_offsets: Vec<_> = offsets.iter().map(|&slot| output_map[slot]).collect();
-    let output_schema = Arc::new(
-        ArrowSchema::new(vec![
-            Field::new("lid", DataType::Int64, false),
+    let declared = plan_schema(plan).or_decline_as("R42", "hashjoin.output.schema")?;
+    if declared.columns.len() != output_offsets.len() {
+        return decline_as("R42", "hashjoin.output.schema");
+    }
+    let output_schema = Arc::new(with_plan_nullability(
+        &ArrowSchema::new(vec![
+            Field::new("lid", DataType::Int64, true),
             Field::new("lk", DataType::Int64, true),
-            Field::new("rid", DataType::Int64, false),
+            Field::new("rid", DataType::Int64, true),
             Field::new("rk", DataType::Int64, true),
         ])
         .project(&output_offsets)
         .or_decline_as("R42", "hashjoin.output.schema")?,
-    );
+        declared
+            .columns
+            .iter()
+            .map(|column| column.ret_type.as_ref().is_none_or(nullable)),
+    ));
     let output = offsets
         .into_iter()
         .map(|slot| {
@@ -663,7 +675,12 @@ pub(in crate::driver::physical_builder) fn executor(
         keys: Box::new([JoinKey::equal(left.key, right.key)]),
         conditions: JoinConditions::new([left_declared, right_declared]),
         output: binding.output.clone(),
-        output_schema: binding.output_schema.clone(),
+        // TiForth's output over its nullable inputs: every column nullable.
+        // The host receives it under `binding.output_schema`.
+        output_schema: Arc::new(with_plan_nullability(
+            &binding.output_schema,
+            std::iter::repeat(true),
+        )),
     };
     let execution = HashJoinExecution {
         build_tasks: binding.tasks.build_tasks,

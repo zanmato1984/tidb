@@ -98,15 +98,6 @@ pub trait Executor: Send {
         None
     }
 
-    /// Whether this operator, seen through the wrappers the builder puts
-    /// around it, returns stored table columns as it reads them: a table,
-    /// index or index lookup reader. Only such a column's declared NOT NULL
-    /// is the table's own; a TiForth route declares every other input
-    /// column nullable (#refine:#155).
-    fn reads_stored_columns(&self) -> bool {
-        false
-    }
-
     /// Go `aggExecutorTreeInputEmpty` (`pkg/executor/join/hash_join_v1.go`):
     /// whether this already-executed operator tree is an aggregation that saw
     /// NO input row, and therefore owes its single output row entirely to the

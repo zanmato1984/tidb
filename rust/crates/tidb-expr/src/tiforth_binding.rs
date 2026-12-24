@@ -1261,10 +1261,13 @@ pub(crate) fn plan_call(call: &crate::scalar_function::ScalarFunction) -> Planne
 }
 
 /// [`plan_call`] over operands bound nullable where the plan declares them
-/// NOT NULL. Only a stored table column keeps its declared NOT NULL as a
-/// TiForth input, so a call over another input (a UNION ALL column, which
-/// Rust TiDB keeps NOT NULL over a NULL arm) is planned again with those
-/// operands, and its result, nullable (#refine:#155). Every other fact of
+/// NOT NULL. Every TiForth input is declared nullable, whatever the plan
+/// declares (a stored column can hold a NULL under a NOT NULL declaration,
+/// a UNION ALL column carries its NULL arm's NULL), so a call over such an
+/// input is planned again with those operands, and its result, nullable;
+/// the route declares the plan's NOT NULL on its output, which the host
+/// checks at receipt (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
+/// Every other fact of
 /// the call is `planned`'s: its operand types, and its result type for an
 /// execution ([`plan_for_execution`]). It shares no execution's bindings
 /// ([`ExecutionBindings`]).
@@ -1917,11 +1920,11 @@ fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &Fiel
                 }
             )
         ))
-    // Nullability is not compared. TiForth declares an input column
-    // nullable unless it is a stored NOT NULL table column (#refine:#155),
-    // so it can infer a nullable result where the plan declares NOT NULL.
-    // The route binds that result as TiForth infers it; the client and the
-    // operators above still read the plan's declaration, as natively.
+    // Nullability is not compared. TiForth declares every input column
+    // nullable, so it can infer a nullable result where the plan declares
+    // NOT NULL. The route declares the plan's nullability on its output,
+    // and the host checks a plan NOT NULL on the rows it receives
+    // (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
     // Type, width and the other properties are compared through
     // `declared`, which the callers derive from `field`.
 }
@@ -1958,9 +1961,9 @@ fn slot(column: &Column, schema: LogicalSchema<'_>) -> Result<usize, Refusal> {
     {
         return Err(refuse(SlotRule::Identity));
     }
-    // An input can be declared nullable where the plan's column is NOT
-    // NULL: only a stored table column keeps its NOT NULL as an input
-    // (#refine:#155). The column then binds with the input's nullability.
+    // An input is declared nullable where the plan's column is NOT NULL:
+    // every TiForth input is. The column then binds with the input's
+    // nullability.
     if field.sql_type != ty.sql_type || (ty.nullable && !field.nullable) {
         return Err(refuse(SlotRule::Declaration));
     }
@@ -4006,7 +4009,13 @@ mod tests {
         let bound = attach(std::slice::from_mut(&mut expr), input, &mut false).unwrap();
         assert!(!bound[0].result_type().nullable);
         assert!(compatible_output(0, &expr, &bound[0], &declared).is_ok());
-        // The reverse, a NOT NULL declaration over a nullable result, is refused.
+        // The reverse, a NOT NULL declaration over a nullable result, binds
+        // too: every input is nullable, so TiForth can infer a nullable
+        // result under a NOT NULL plan column (`compatible_field` does not
+        // compare nullability). The route declares the plan's NOT NULL, and
+        // a NULL that reaches the host in that column is rejected at the
+        // host-receipt boundary (TiForth docs/requirements.md,
+        // "Declared NOT NULL at the host-receipt boundary").
         let mut not_null = declared.clone();
         not_null.add_flags(FieldTypeFlags::NOT_NULL);
         let mut ifnull = special_form(
@@ -4020,10 +4029,7 @@ mod tests {
         let nullable_fields = special_form_input(true);
         let input = LogicalSchema::new(&nullable_fields).unwrap();
         let bound = attach(std::slice::from_mut(&mut ifnull), input, &mut false).unwrap();
-        assert!(matches!(
-            compatible_output(0, &ifnull, &bound[0], &not_null),
-            Err(Refusal::ResultIncompatible(_))
-        ));
+        assert!(compatible_output(0, &ifnull, &bound[0], &not_null).is_ok());
         let Expression::ScalarFunction(function) = &mut ifnull else {
             unreachable!()
         };

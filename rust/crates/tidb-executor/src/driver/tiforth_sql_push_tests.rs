@@ -215,7 +215,6 @@ pub(super) fn native_projection(
         signatures: vec![],
         output_effect_order: OutputEffectOrder::RowMajor,
         input_layouts: Vec::new(),
-        input_nullable: fields.iter().map(|field| field.nullable).collect(),
         correlated: None,
     };
     (binding, reader, second, meta)
@@ -328,7 +327,6 @@ fn push_decimal_product_matches_native_chunk() {
     ];
     let binding = Binding {
         computed_outputs: vec![false, true, true],
-        input_nullable: input.fields().iter().map(|field| field.nullable).collect(),
         input_layouts,
         requirements: Default::default(),
         output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
@@ -5581,7 +5579,6 @@ fn linked_pull(
         signatures: vec![],
         output_effect_order: OutputEffectOrder::RowMajor,
         input_layouts: Vec::new(),
-        input_nullable: fields.iter().map(|field| field.nullable).collect(),
         correlated: None,
     };
     let projection = Binding {
@@ -6207,8 +6204,10 @@ fn window_route_fails_the_next_whose_read_ahead_fails() {
 
 /// I4: a window's input page may store a NULL in a column declared NOT
 /// NULL (docs/requirements.md#declared-not-null-at-host-receipt). The
-/// window binds over its carrier (`WindowBinding::carrier`), so TiForth's
-/// window admits the page. `ROW_NUMBER() OVER (ORDER BY a)` over the
+/// window's bound input declares every field nullable
+/// (`WindowBinding::input`, `input_fields_from`), so TiForth's window
+/// admits the page; its declared output keeps the plan's NOT NULL
+/// (`WindowBinding::output`). `ROW_NUMBER() OVER (ORDER BY a)` over the
 /// scripted reader's `(a, b)`, both declared NOT NULL, whose row 2 stores a
 /// NULL `b`: as the native window, the Next returns the whole read, though
 /// its parent asks for 2 rows, and `b` is the read's own cells (the result
@@ -6219,10 +6218,10 @@ fn window_route_fails_the_next_whose_read_ahead_fails() {
 /// Before #229 the route converted `b` out of TiForth and the Next that
 /// received row 2 failed with NullabilityViolation, where Go returns it.
 ///
-/// Before the fix the window bound the declared input, and the read page,
-/// whose `b` the input conversion relaxed, failed the run at the window's
-/// input ("ROW_NUMBER: input schema differs from bound schema"): the first
-/// Next failed although its rows store no NULL.
+/// Before the fix the window bound the plan's NOT NULL input, and the read
+/// page, whose `b` the input conversion relaxed, failed the run at the
+/// window's input ("ROW_NUMBER: input schema differs from bound schema"):
+/// the first Next failed although its rows store no NULL.
 #[test]
 fn window_input_admits_a_stored_null_in_a_not_null_column() {
     use tidb_datatype::{Datum, FieldTypeFlags};
@@ -6251,12 +6250,11 @@ fn window_input_admits_a_stored_null_in_a_not_null_column() {
             .input
             .fields()
             .iter()
-            .all(|field| !field.is_nullable()));
-        assert!(binding
-            .carrier
-            .fields()
-            .iter()
             .all(|field| field.is_nullable()));
+        // The declared output keeps the plan's NOT NULL on `a` and `b`.
+        assert!(binding.output.fields()[..2]
+            .iter()
+            .all(|field| !field.is_nullable()));
         into_window_route(&mut executor, binding, meta);
         let rows: Vec<_> = (0..4)
             .map(|a| {

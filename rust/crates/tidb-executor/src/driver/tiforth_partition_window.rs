@@ -141,9 +141,9 @@ impl PartitionWindowBinding {
         // The window's output pages are at most the Sort's pages.
         assert_eq!(window.page_rows, page_rows);
         // The repartition and the Sort pass the window's pages on: they bind
-        // its carrier, which admits a stored NULL (`WindowBinding::carrier`).
+        // its input, which admits a stored NULL (`WindowBinding::input`).
         let sort = Sort::bind(
-            window.carrier.clone(),
+            window.input.clone(),
             OrderPlan {
                 order: order_keys.into(),
                 output: (0..fields.len()).collect(),
@@ -181,7 +181,7 @@ impl PartitionWindowBinding {
         let sort_memory = tidb_tiforth_statement::bind_page_on(statement, sort_tracker)
             .map_err(|error| diagnostic(statement, error))?;
         PartitionRun::new(
-            self.window.carrier.clone(),
+            self.window.input.clone(),
             &json.partition_keys,
             &self.sort,
             pipe,

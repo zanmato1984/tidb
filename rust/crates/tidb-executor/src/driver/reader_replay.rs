@@ -19,8 +19,7 @@
 //!
 //! A reader is keyed by its physical table ID and its position among the
 //! readers of that table in one build. Only builds on the calling thread see
-//! the hook; the replay source answers [`Executor::reads_stored_columns`] as
-//! the recorded reader did.
+//! the hook.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -39,7 +38,6 @@ pub struct ReaderChunks(HashMap<String, Recorded>);
 #[derive(Clone)]
 struct Recorded {
     chunks: Arc<Mutex<Vec<Chunk>>>,
-    reads_stored_columns: bool,
 }
 
 impl ReaderChunks {
@@ -111,7 +109,6 @@ pub(super) fn replay(
             Some(recorded) => Ok(Box::new(ReplaySource {
                 chunks: recorded.chunks.lock().unwrap().clone(),
                 next: 0,
-                reads_stored_columns: recorded.reads_stored_columns,
                 schema: template.schema().clone(),
                 ret_field_types: template.ret_field_types().to_vec(),
                 init_cap: template.init_cap(),
@@ -136,7 +133,6 @@ pub(super) fn record(table_id: i64, reader: Box<dyn Executor>) -> Box<dyn Execut
             key,
             Recorded {
                 chunks: sink.clone(),
-                reads_stored_columns: reader.reads_stored_columns(),
             },
         );
         Box::new(Recording {
@@ -181,15 +177,11 @@ impl Executor for Recording {
     fn new_chunk(&self) -> Chunk {
         self.inner.new_chunk()
     }
-    fn reads_stored_columns(&self) -> bool {
-        self.inner.reads_stored_columns()
-    }
 }
 
 struct ReplaySource {
     chunks: Vec<Chunk>,
     next: usize,
-    reads_stored_columns: bool,
     schema: Schema,
     ret_field_types: Vec<FieldType>,
     init_cap: usize,
@@ -227,8 +219,5 @@ impl Executor for ReplaySource {
     }
     fn new_chunk(&self) -> Chunk {
         self.template_chunk.clone()
-    }
-    fn reads_stored_columns(&self) -> bool {
-        self.reads_stored_columns
     }
 }

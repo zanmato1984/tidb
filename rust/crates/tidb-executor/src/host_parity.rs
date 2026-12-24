@@ -1659,11 +1659,13 @@ fn selection_child_chunk_boundaries() {
 }
 
 // docs/requirements.md#declared-not-null-at-host-receipt (Raft #refine task
-// #17): each reader page binds its own physical validity. The pull route reads
-// the next page only after Selection and the fragment's outlet have drained the
-// current one, so a page parked when the parent Chunk fills resumes and
-// finishes before a page with another validity is read. Reader pages 2 and 4
-// store a NULL under the NOT NULL declaration of v; pages 1 and 3 do not.
+// #17): each reader page carries its own physical validity under the route's
+// input, which declares every field nullable (`input_fields_from`). The pull
+// route reads the next page only after Selection and the fragment's outlet
+// have drained the current one, so a page parked when the parent Chunk fills
+// resumes and finishes before a page with another validity is read. Reader
+// pages 2 and 4 store a NULL under the NOT NULL declaration of v; pages 1 and
+// 3 do not.
 #[test]
 #[ignore = "run by the SQL host harness with isolated Selection switches"]
 fn selection_page_validity_switches_between_parked_pages() {
@@ -1745,7 +1747,8 @@ fn selection_page_validity_switches_between_parked_pages() {
         .filter(|&rows| rows != 0)
         .collect();
     // Each handoff of the pull route is one page's survivors (or a slice of
-    // them) and records which declared NOT NULL slots that page relaxed.
+    // them) and records which slots its page carries nullable under the
+    // declared NOT NULL output.
     let handoffs: Vec<(usize, String)> = events
         .iter()
         .filter(|event| event.starts_with("TiForth SQL Selection handoff "))
@@ -1772,9 +1775,11 @@ fn selection_page_validity_switches_between_parked_pages() {
                 (start..start + count).all(|row| page_of(row) == page),
                 "a handoff spans reader pages at row {start}: {handoffs:?}"
             );
-            // Only slot 1 (v) is declared NOT NULL and stores a NULL. The
-            // binding is the page's own: it changes only between pages.
-            let wanted = if page_has_null(page) { "1" } else { "" };
+            // Only slot 1 (v) is declared NOT NULL. Every page carries it
+            // nullable, as the route's input declares every field, whether
+            // or not the page stores a NULL; the host applies v's NOT NULL
+            // to the rows it receives.
+            let wanted = "1";
             assert_eq!(relaxed, wanted, "page {page} handoff at row {start}");
             checked.push(json!({"page": page, "rows": count, "relaxed": relaxed}));
             start += count;

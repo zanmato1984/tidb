@@ -25,16 +25,14 @@ use tiforth_types::{LogicalSchema, SqlKind, SqlType};
 
 pub(super) struct TypedAggregate {
     pub(super) bound: product::BoundAggregate,
-    /// The declared input schema native chunks convert under.
+    /// The input schema native chunks convert under and the aggregate
+    /// binds: every field nullable (`input_fields_from`), so a page takes
+    /// each column's NULLs from the chunk
+    /// (`tiforth_sql_projection::input_page`).
     pub(super) schema: SchemaRef,
     pub(super) native: Arc<[FieldType]>,
-    /// The Arrow carrier for NULLs in evaluated aggregate inputs. The
-    /// execution keeps the result declaration separately for host receipt.
-    /// Without it a page binds under `schema`. Either way a page converts as
-    /// every input page does (`tiforth_sql_projection::input_page_under`).
-    pub(super) carrier: Option<SchemaRef>,
-    /// The result schema the host receives, with the declared nullability
-    /// of each output (docs/requirements.md#declared-not-null-at-host-receipt).
+    /// The result schema the host receives, with the plan's nullability of
+    /// each output (docs/requirements.md#declared-not-null-at-host-receipt).
     pub(super) declared_output: SchemaRef,
     /// Output positions and scales rounded only when writing the result Chunk.
     pub(super) decimal_output_scales: Box<[(usize, i32)]>,
@@ -436,56 +434,29 @@ fn bind_resolved(
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let bind = |relax| {
-        bind_with_input_nullability(
-            descriptors,
-            group_items,
-            output,
-            child,
-            group_concat,
-            stream,
-            settings,
-            shape,
-            relax,
-        )
-    };
-    let Some((mut binding, check_declared)) = bind(true).transpose()? else {
-        return Ok(None);
-    };
-    if check_declared {
-        // A result nullable only because a stored NOT NULL column was
-        // relaxed keeps the declared NOT NULL, which the host checks at
-        // receipt. One nullable under the declared inputs too (FIRST_ROW
-        // with EmitDefault, an input that is not a stored table column) is
-        // declared nullable, as TiForth infers it (#refine:#155).
-        let Some((strict, _)) = bind(false).transpose()? else {
-            tiforth_routes::note("aggregate.declared_nullability");
-            return Ok(None);
-        };
-        binding.declared_output = Arc::new(arrow_schema::Schema::new_with_metadata(
-            binding
-                .declared_output
-                .fields()
-                .iter()
-                .zip(strict.declared_output.fields().iter())
-                .map(|(field, strict)| {
-                    Arc::new(
-                        field
-                            .as_ref()
-                            .clone()
-                            .with_nullable(field.is_nullable() || strict.is_nullable()),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            binding.declared_output.metadata().clone(),
-        ));
-    }
-    Ok(Some(binding))
+    bind_typed(
+        descriptors,
+        group_items,
+        output,
+        child,
+        group_concat,
+        stream,
+        settings,
+        shape,
+    )
+    .transpose()
 }
 
-// The returned flag means at least one nullable result needs a second
-// check against the declared inputs before the host can use this binding.
-fn bind_with_input_nullability(
+/// The aggregate over `child`'s input fields, every one nullable
+/// (`input_fields_from`): an argument, a grouping column and a HashAgg key
+/// take their NULLs from the page, and the aggregate reads a NULL stored
+/// under a plan NOT NULL as SQL NULL, as the native operator does. The
+/// result the host receives is declared with the plan's nullability of each
+/// output (`declared_output`), whatever TiForth infers; the host checks it
+/// on the rows it receives
+/// (docs/requirements.md#declared-not-null-at-host-receipt). Each result's
+/// type must still be the plan's.
+fn bind_typed(
     descriptors: &[AggFuncDesc],
     group_items: &[Expression],
     output: &Schema,
@@ -494,8 +465,7 @@ fn bind_with_input_nullability(
     stream: bool,
     settings: AggregateSettings,
     shape: HashAggShape,
-    relax: bool,
-) -> Option<Result<(TypedAggregate, bool), DriverError>> {
+) -> Option<Result<TypedAggregate, DriverError>> {
     let groups = group_items
         .iter()
         .map(slot)
@@ -557,8 +527,8 @@ fn bind_with_input_nullability(
             .into()))
         }
     };
-    // Bind both views to the same physical input. Nullability relaxation
-    // must preserve every MyDecimal word for keys, DISTINCT and arguments.
+    // The page layouts preserve every MyDecimal word for keys, DISTINCT and
+    // arguments.
     let layouts = columns::page_layouts(logical);
     let logical = match logical.with_layouts(&layouts) {
         Ok(schema) => schema,
@@ -569,36 +539,9 @@ fn bind_with_input_nullability(
             .into()))
         }
     };
+    // Every field nullable: the aggregate binds the same schema a page
+    // converts under.
     let schema = columns::page_schema(logical);
-    // A column declared NOT NULL may store a NULL. The aggregate reads an
-    // argument, and GlobalGroupConcat, OrderedAgg and ScalarAgg also a
-    // grouping column, as declared nullable, so the NULL is aggregated as
-    // the native operator aggregates it. The host checks the declared result
-    // on the rows it receives (`declared_output`;
-    // docs/requirements.md#declared-not-null-at-host-receipt). HashAgg keys
-    // take their NULLs from the page (below).
-    let relaxed: Vec<usize> = (0..fields.len())
-        .filter(|slot| {
-            relax
-                && !fields[*slot].nullable
-                && (stream || groups.is_empty() || !groups.contains(slot))
-        })
-        .collect();
-    let mut nullable_fields = fields.clone();
-    for &slot in &relaxed {
-        nullable_fields[slot].nullable = true;
-    }
-    let logical = match LogicalSchema::new(&nullable_fields)
-        .and_then(|schema| schema.with_layouts(&layouts))
-    {
-        Ok(schema) => schema,
-        Err(error) => {
-            return Some(Err(crate::ExecError::internal(format!(
-                "TiForth aggregate input schema: {error:?}"
-            ))
-            .into()))
-        }
-    };
     if let Some(
         proof @ GroupConcatProof {
             input: GroupConcatInput::OrderedColumn { mode, .. },
@@ -616,11 +559,9 @@ fn bind_with_input_nullability(
         let [max_argument_bytes] = widths.as_slice() else {
             return decline("group_concat.ordered_shape");
         };
-        // GROUP_CONCAT skips a NULL argument, which its result declaration
-        // admits: it is nullable, as checked below.
-        let input = carrier(&schema, &relaxed);
+        // GROUP_CONCAT skips a NULL argument.
         let bound = GlobalGroupConcat::bind(
-            input.clone(),
+            schema.clone(),
             logical,
             *mode,
             call,
@@ -634,21 +575,21 @@ fn bind_with_input_nullability(
             .ret_type
             .as_ref()
             .or_decline("aggregate.output_type")?;
-        if result.sql_type != result_type(ty).or_decline("aggregate.output_type")?
-            || result.nullable && !nullable(ty)
-        {
+        if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
             return decline("aggregate.output_type");
         }
         let bound = product::BoundAggregate::GlobalGroupConcat(bound);
         let binding = TypedAggregate {
-            declared_output: product::declared_output(&bound),
+            declared_output: Arc::new(columns::with_plan_nullability(
+                &product::declared_output(&bound),
+                [nullable(ty)],
+            )),
             decimal_output_scales: Box::default(),
             bound,
-            carrier: (!relaxed.is_empty()).then_some(input),
             schema,
             native: child.ret_field_types().into(),
         };
-        return Some(Ok((binding, false)));
+        return Some(Ok(binding));
     }
     let mut calls = Vec::new();
     let outputs = descriptors
@@ -670,7 +611,6 @@ fn bind_with_input_nullability(
     let all_first_row = tidb_expression_aggregation::is_all_first_row(descriptors);
     let final_agg = is_final_agg(descriptors);
     let page_rows = NonZeroUsize::new(32).unwrap();
-    let mut carried = relaxed.clone();
     let bound = if groups.is_empty() {
         let empty_input = if final_agg && !all_first_row {
             ScalarAggEmptyInput::EmitDefault
@@ -679,7 +619,7 @@ fn bind_with_input_nullability(
         };
         product::BoundAggregate::Scalar(
             ScalarAgg::bind_with_empty_input(
-                carrier(&schema, &carried),
+                schema.clone(),
                 logical,
                 ScalarAggPlan { calls, outputs },
                 shape.input_tasks,
@@ -688,23 +628,23 @@ fn bind_with_input_nullability(
             .or_decline("aggregate.scalar_bind")?,
         )
     } else if !stream {
-        // Let the reader carry physical NULLs in every grouping column.
-        // HashAgg groups them and the host checks the declared result.
-        carried.extend(
-            groups
-                .iter()
-                .copied()
-                .filter(|&slot| !schema.field(slot).is_nullable()),
-        );
-        let input = carrier(&schema, &carried);
+        // HashAgg groups a key's physical NULLs into one NULL group, and the
+        // host checks the declared result.
         let plan = HashAggPlan {
             groups,
             calls,
             outputs,
         };
         product::BoundAggregate::Single(
-            HashAgg::bind(input, logical, plan, settings.time_zone, shape, page_rows)
-                .or_decline("aggregate.hash_bind")?,
+            HashAgg::bind(
+                schema.clone(),
+                logical,
+                plan,
+                settings.time_zone,
+                shape,
+                page_rows,
+            )
+            .or_decline("aggregate.hash_bind")?,
         )
     } else {
         // The original StreamAgg physical plan supplies contiguous SQL key
@@ -728,7 +668,7 @@ fn bind_with_input_nullability(
         }
         product::BoundAggregate::Ordered(
             OrderedAgg::bind(
-                carrier(&schema, &carried),
+                schema.clone(),
                 logical,
                 OrderedAggPlan {
                     groups,
@@ -741,75 +681,36 @@ fn bind_with_input_nullability(
             .or_decline("stream_agg.ordered_bind")?,
         )
     };
+    // Each result's type is the plan's; its declared nullability is the
+    // plan's too, whatever TiForth infers from the nullable inputs.
+    let types = bound.output_types().or_decline("aggregate.output_type")?;
+    if types.len() != output.columns.len() {
+        return decline("aggregate.output_type");
+    }
     let mut declared = Vec::with_capacity(output.columns.len());
-    let mut check_declared = false;
-    for (result, col) in bound
-        .output_types()
-        .or_decline("aggregate.output_type")?
-        .iter()
-        .zip(&output.columns)
-    {
+    for (result, col) in types.iter().zip(&output.columns) {
         let ty = col.ret_type.as_ref().or_decline("aggregate.output_type")?;
         if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
             return decline("aggregate.output_type");
         }
-        let nullable = nullable(ty);
-        if result.nullable && !nullable {
-            if relaxed.is_empty() {
-                // Nullable under the declared inputs: a plan can declare
-                // NOT NULL on a result that carries NULL natively
-                // (#refine:#155). Declare it as TiForth infers it.
-                declared.push(true);
-                continue;
-            }
-            check_declared = true;
-        }
-        declared.push(nullable);
+        declared.push(nullable(ty));
     }
-    let output_schema = product::declared_output(&bound);
-    let declared_output = Arc::new(arrow_schema::Schema::new_with_metadata(
-        output_schema
-            .fields()
-            .iter()
-            .zip(declared)
-            .map(|(field, nullable)| {
-                let nullable = field.is_nullable() && nullable;
-                Arc::new(field.as_ref().clone().with_nullable(nullable))
-            })
-            .collect::<Vec<_>>(),
-        output_schema.metadata().clone(),
+    let declared_output = Arc::new(columns::with_plan_nullability(
+        &product::declared_output(&bound),
+        declared,
     ));
     let binding = TypedAggregate {
         decimal_output_scales: columns::decimal_output_scales(descriptors),
         declared_output,
         bound,
-        carrier: (!carried.is_empty()).then(|| carrier(&schema, &carried)),
         schema,
         native: child.ret_field_types().into(),
     };
-    Some(Ok((binding, check_declared)))
-}
-
-/// `schema` with the `nullable` slots' fields nullable.
-fn carrier(schema: &SchemaRef, nullable: &[usize]) -> SchemaRef {
-    if nullable.is_empty() {
-        return schema.clone();
-    }
-    let fields = schema.fields().iter().enumerate().map(|(slot, field)| {
-        if nullable.contains(&slot) {
-            Arc::new(field.as_ref().clone().with_nullable(true))
-        } else {
-            field.clone()
-        }
-    });
-    Arc::new(arrow_schema::Schema::new_with_metadata(
-        fields.collect::<Vec<_>>(),
-        schema.metadata().clone(),
-    ))
+    Some(Ok(binding))
 }
 
 #[test]
-fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
+fn scalar_first_row_declares_the_plan_nullability() {
     use tidb_datatype::FieldTypeFlags;
     use tidb_exprctx::NoColumns;
     use tidb_expression_aggregation::names;
@@ -840,11 +741,15 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
         .unwrap()
     };
 
-    // FIRST_ROW alone skips empty input. Only the physical carrier makes
-    // its output nullable, so this route can enforce NOT NULL at receipt.
+    // FIRST_ROW alone skips empty input. Its input is nullable, so TiForth
+    // infers a nullable result; the host receives it under the plan's NOT
+    // NULL, which it checks at receipt.
     let output = Schema::new(vec![Column::new(2, first.ret_type().clone())]);
     assert!(!nullable(first.ret_type()));
-    assert!(bind(std::slice::from_ref(&first), &output).is_some());
+    let binding = bind(std::slice::from_ref(&first), &output).expect("NOT NULL FIRST_ROW");
+    assert!(binding.schema.field(0).is_nullable());
+    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    assert!(!binding.declared_output.field(0).is_nullable());
 
     // The native planner clears NOT NULL for FIRST_ROW with a COUNT
     // sibling and no GROUP BY. Empty input produces (NULL, 0).
@@ -861,18 +766,21 @@ fn scalar_first_row_checks_the_declared_result_before_relaxing_input() {
     ]);
     let binding = bind(&calls, &output).expect("nullable scalar FIRST_ROW");
     assert!(binding.bound.output_types().unwrap()[0].nullable);
+    assert!(binding.declared_output.field(0).is_nullable());
 
-    // A NOT NULL output declaration no longer keeps the plan native: only
-    // nullability is relaxed, and the route keeps the NULL that EmitDefault
-    // gives FIRST_ROW (#refine:#155).
+    // A NOT NULL output declaration binds too: the declared output is the
+    // plan's NOT NULL, whatever TiForth infers, so a NULL that EmitDefault
+    // gives FIRST_ROW is rejected where the host receives it
+    // (docs/requirements.md#declared-not-null-at-host-receipt).
     output.columns[0]
         .ret_type
         .as_mut()
         .unwrap()
         .add_flags(FieldTypeFlags::NOT_NULL);
-    let binding = bind(&calls, &output).expect("the declared NOT NULL is relaxed");
+    let binding = bind(&calls, &output).expect("a NOT NULL FIRST_ROW declaration");
     assert!(binding.bound.output_types().unwrap()[0].nullable);
-    // Any other incompatibility still keeps it native.
+    assert!(!binding.declared_output.field(0).is_nullable());
+    // A different output type keeps it native.
     output.columns[0]
         .ret_type
         .as_mut()
@@ -917,14 +825,15 @@ fn test_page_memory() -> (crate::StatementMemory, tiforth_memory::HostMemory) {
 }
 
 /// I1: `GROUP_CONCAT(s ORDER BY s)` over a bounded ordered read of `s`,
-/// declared NOT NULL, that stores a NULL. The aggregate reads `s` as
-/// nullable under the bound carrier, so a page with the NULL enters
-/// TiForth, and GROUP_CONCAT skips it as Go does. Its result is nullable,
-/// so no row the host receives can violate a declaration.
+/// declared NOT NULL, that stores a NULL. The aggregate's input declares
+/// `s` nullable, as every input field (`input_fields_from`), so a page with
+/// the NULL enters TiForth, and GROUP_CONCAT skips it as Go does. Its
+/// result is nullable in the plan, so no row the host receives can violate
+/// a declaration.
 ///
-/// Before the fix this path bound `carrier: None`: the page converted under
-/// the declared schema, and `Input::page` failed it with an input
-/// `NullabilityViolation` (#refine:#216 I1).
+/// Before the fix this path converted the page under the plan's NOT NULL, and
+/// `Input::page` failed it with an input `NullabilityViolation`
+/// (#refine:#216 I1).
 #[test]
 fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     use tidb_datatype::FieldTypeFlags;
@@ -979,21 +888,13 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     .unwrap()
     .expect("ordered GROUP_CONCAT binds");
     assert_eq!(binding.bound.name(), "GlobalGroupConcat");
-    assert!(!binding.schema.field(0).is_nullable());
-    let carrier = binding
-        .carrier
-        .clone()
-        .expect("the argument takes its NULLs from the page");
-    assert!(carrier.field(0).is_nullable());
+    // The argument takes its NULLs from the page.
+    assert!(binding.schema.field(0).is_nullable());
     assert!(binding.declared_output.field(0).is_nullable());
 
     let (_statement, memory) = test_page_memory();
-    let input = super::input::Input::typed(
-        memory,
-        binding.schema.clone(),
-        binding.native.clone(),
-        binding.carrier.clone(),
-    );
+    let input =
+        super::input::Input::typed(memory, binding.schema.clone(), binding.native.clone());
     let mut chunk = Chunk::new(&binding.native, 4, 4);
     for value in [Some(&b"b"[..]), None, Some(&b"a"[..])] {
         match value {
@@ -1008,7 +909,7 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
             super::super::tiforth_route_stats::Boundary::default().inlet(0),
         )
         .unwrap();
-    assert_eq!(page.schema_ref(), &carrier);
+    assert_eq!(page.schema_ref(), &binding.schema);
     assert_eq!(page.num_rows(), 3);
     assert!(page.column(0).is_null(1));
 }
@@ -1020,9 +921,11 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
 /// receives: a LIMIT that stops before the NULL group's row succeeds, and
 /// receiving that row fails with `NullabilityViolation`.
 ///
-/// Before the fix every NOT NULL key that the result outputs kept the
-/// declared layout: no carrier was bound, and `Input::page` failed the page
-/// with an input `NullabilityViolation` before the aggregate saw it.
+/// Before the fix every NOT NULL key that the result outputs kept the plan's
+/// layout, and `Input::page` failed the page with an input
+/// `NullabilityViolation` before the aggregate saw it. Now the key is
+/// nullable in the input, as every input field (`input_fields_from`), and
+/// only the declared output keeps the plan's NOT NULL.
 #[test]
 fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     use tidb_datatype::FieldTypeFlags;
@@ -1067,21 +970,14 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     .unwrap()
     .expect("HashAgg binds");
     assert_eq!(binding.bound.name(), "HashAgg");
-    let carrier = binding
-        .carrier
-        .clone()
-        .expect("the output key takes its NULLs from the page");
-    assert!(carrier.field(0).is_nullable());
+    // The output key takes its NULLs from the page.
+    assert!(binding.schema.field(0).is_nullable());
     // The host receives `k` under its NOT NULL declaration.
     assert!(!binding.declared_output.field(0).is_nullable());
 
     let (_statement, memory) = test_page_memory();
-    let input = super::input::Input::typed(
-        memory,
-        binding.schema.clone(),
-        binding.native.clone(),
-        binding.carrier.clone(),
-    );
+    let input =
+        super::input::Input::typed(memory, binding.schema.clone(), binding.native.clone());
     let mut chunk = Chunk::new(&binding.native, 4, 4);
     for (k, v) in [(Some(1), 10), (None, 20), (Some(1), 30)] {
         match k {
@@ -1097,13 +993,13 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
             super::super::tiforth_route_stats::Boundary::default().inlet(0),
         )
         .unwrap();
-    assert_eq!(page.schema_ref(), &carrier);
+    assert_eq!(page.schema_ref(), &binding.schema);
     assert!(page.column(0).is_null(1));
 
-    // The groups (1, 2) and (NULL, 1) as the aggregate emits them: the
-    // output keeps `k`'s declaration, and the page widens it to carry the
-    // NULL group's key.
-    assert!(!binding.bound.output_schema().field(0).is_nullable());
+    // The groups (1, 2) and (NULL, 1) as the aggregate emits them: its
+    // output key is nullable over the nullable input, and only the declared
+    // output applies `k`'s NOT NULL.
+    assert!(binding.bound.output_schema().field(0).is_nullable());
     let groups_page = tiforth_types::record_batch_with_source_validity(
         binding.bound.output_schema(),
         vec![

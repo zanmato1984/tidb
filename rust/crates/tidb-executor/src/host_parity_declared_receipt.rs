@@ -514,7 +514,7 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
         check_grouped("resident", &case, &observed, enabled);
     }
     // Two keys: the NOT NULL k takes its NULLs from the page whether or
-    // not it is output (`bind_with_input_nullability`).
+    // not it is output (every aggregate input is nullable, `bind_typed`).
     let mut pairs = BTreeMap::<_, i64>::new();
     for i in 1..=COUNT_ROWS {
         *pairs.entry((count_k(i), count_v(i))).or_default() += 1;
@@ -913,9 +913,9 @@ fn window_v(id: i64) -> Option<i64> {
 
 /// The window route (I4): JSON_ARRAYAGG over a RANGE frame on the ordered
 /// reader, whose argument `v`, declared NOT NULL, stores a NULL at id 30.
-/// TiForth's window admits only pages of its bound input; it binds over
-/// the carrier that admits a stored NULL (`WindowBinding::carrier`), so the
-/// NULL is SQL NULL inside the fragment. The host receives only the window
+/// TiForth's window admits only pages of its bound input; that input
+/// declares every field nullable (`WindowBinding::input`), so the NULL is
+/// SQL NULL inside the fragment. The host receives only the window
 /// column from TiForth and checks only its declaration
 /// (docs/requirements.md#declared-not-null-at-host-receipt,
 /// `write_page_column`); `g`, `id` and `v` are the native read's own cells,
@@ -924,7 +924,7 @@ fn window_v(id: i64) -> Option<i64> {
 /// page, whatever the LIMIT above asks for: a LIMIT that stops before id
 /// 30, in its page, returns Go's rows too.
 ///
-/// Before the window bound the carrier, the first reader page, which holds
+/// Before the window bound a nullable input, the first reader page, which holds
 /// id 30, was refused at the window's input ("input schema differs from
 /// bound schema"). Before #229 the route converted `v` out of TiForth, and
 /// the statement that delivered id 30 failed with NullabilityViolation,
@@ -997,17 +997,20 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
     }
 }
 
-/// Inputs that are not stored table columns are declared nullable inside
-/// TiForth, and a result TiForth infers nullable binds even where the plan
-/// declares NOT NULL (#refine:#155): a UNION ALL column can carry a NULL
-/// its plan declares NOT NULL, and the native operators pass it through.
-/// That declaration stays inside the route: the client's column metadata
-/// (type, flags such as NOT NULL) and the rows are the switch-off ones, a
-/// native Sort or Window above reads the route's nullable result as it
-/// reads the native one, and the named operator takes the route.
+/// A UNION ALL column over a NULL arm: the plan declares it NOT NULL, as Go
+/// 455ad14a does (`unionJoinFieldType` returns the non-NULL arm's type), and
+/// it carries the NULL arm's NULL. Every TiForth input is declared nullable,
+/// so the routed operator reads that NULL as SQL NULL; every route declares
+/// its output with the plan's nullability, so a NULL that reaches the host
+/// in a plan NOT NULL column is rejected at receipt with
+/// `NullabilityViolation` (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
+/// Compatibility difference: union NULL arm under a NOT NULL plan column
+/// (Go 455ad14a returns the NULL). A NULL the route does not deliver (one a
+/// Selection filters out) leaves the switch-off rows and column metadata.
+/// With the switch on, the named operator takes the route either way.
 #[cfg(feature = "tiforth-product-hash-agg")]
 #[test]
-fn a_union_child_keeps_the_native_rows_and_column_metadata() {
+fn a_union_child_checks_the_plan_not_null_at_receipt() {
     let spec = json!({"id": "declared/union-child", "setup": [
         "CREATE TABLE un (a BIGINT NOT NULL, s VARCHAR(8) NOT NULL)",
         "INSERT INTO un VALUES (1,'x'),(2,'y'),(2,'y')",
@@ -1015,23 +1018,31 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
     let mut fixture = Fixture::new();
     fixture.setup(&spec);
     let union = "(select a from un union all select null) x";
+    // (SQL, the routed operator, whether the NULL reaches the host in the
+    // plan NOT NULL column 0 of the result)
     let cases = [
-        ("select null as a union (select 'abc') order by a".to_owned(), "HashAgg"),
-        ("select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null".to_owned(), "HashAgg"),
-        ("select a, s from un union select null, 'z' order by a, s".to_owned(), "HashAgg"),
-        (format!("select x.a, count(*) from {union} group by x.a order by x.a"), "HashAgg"),
-        // A Projection directly over the UNION ALL. The planner pushes a
-        // filter into every UNION ALL arm, so a Selection reads the UNION
-        // ALL's column through a LIMIT that keeps the filter above it.
-        (format!("select x.a + 1 from {union}"), "Projection"),
-        (format!("select y.a from (select x.a from {union} limit 100) y where y.a is null or y.a > 1"), "Selection"),
-        // The route's nullable result under a native Sort and Window that
-        // the plan declares NOT NULL.
-        (format!("select x.a + 1 as b from {union} order by b"), "Projection"),
-        (format!("select y.b, row_number() over (order by y.b) as r from (select x.a + 1 as b from {union}) y"), "Projection"),
+        // The UNION DISTINCT's HashAgg outputs the NULL group under the
+        // column's NOT NULL (the non-NULL arm's: a constant, a folded
+        // constant, `un.a`).
+        ("select null as a union (select 'abc') order by a".to_owned(), "HashAgg", true),
+        ("select greatest(cast('2020-01-01 01:01:01' as datetime), cast('2019-01-01 01:01:01' as datetime)) union select null".to_owned(), "HashAgg", true),
+        ("select a, s from un union select null, 'z' order by a, s".to_owned(), "HashAgg", true),
+        (format!("select x.a, count(*) from {union} group by x.a order by x.a"), "HashAgg", true),
+        // A Projection directly over the UNION ALL: NULL + 1 under the
+        // plan's NOT NULL.
+        (format!("select x.a + 1 from {union}"), "Projection", true),
+        // The planner pushes a filter into every UNION ALL arm, so a
+        // Selection reads the UNION ALL's column through a LIMIT that keeps
+        // the filter above it. `y.a is null` folds to false over the NOT
+        // NULL column, and `y.a > 1` filters the NULL out before receipt.
+        (format!("select y.a from (select x.a from {union} limit 100) y where y.a is null or y.a > 1"), "Selection", false),
+        // The Projection's NULL under a native Sort and Window: the route
+        // delivers it to the host, which rejects it before those read it.
+        (format!("select x.a + 1 as b from {union} order by b"), "Projection", true),
+        (format!("select y.b, row_number() over (order by y.b) as r from (select x.a + 1 as b from {union}) y"), "Projection", true),
     ];
-    for (sql, operator) in &cases {
-        let mut seen = Vec::new();
+    for (sql, operator, reaches) in &cases {
+        let mut native: Option<(Vec<Value>, Vec<Value>)> = None;
         for enabled in [false, true] {
             fixture.session.set_tiforth_enabled(enabled);
             let ctx = fixture.ctx(&spec);
@@ -1057,12 +1068,6 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
                     )
                 })
                 .collect();
-            result.unwrap_or_else(|error| {
-                panic!(
-                    "{sql} (switch {enabled}): {error:?}\nroutes:\n{}",
-                    table.join("\n")
-                )
-            });
             let expected = if enabled { "tiforth" } else { "native" };
             assert!(
                 routes
@@ -1071,15 +1076,60 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
                 "{sql} (switch {enabled}): no {operator} {expected} in\n{}",
                 table.join("\n")
             );
-            seen.push((fields, rows));
+            if native.is_none() {
+                // Native returns the NULL, as Go does. Whether it is in a
+                // plan NOT NULL column is the client's column metadata.
+                result.unwrap_or_else(|error| {
+                    panic!(
+                        "{sql} (switch {enabled}): {error:?}\nroutes:\n{}",
+                        table.join("\n")
+                    )
+                });
+                let not_null_null = rows.iter().any(|row| {
+                    row.as_array().unwrap().iter().zip(&fields).any(|(cell, field)| {
+                        cell.is_null() && field["flags"].as_u64().unwrap() & 1 != 0
+                    })
+                });
+                assert_eq!(
+                    not_null_null, *reaches,
+                    "{sql}: a NULL in a plan NOT NULL column of {rows:?} under {fields:?}"
+                );
+                native = Some((fields, rows));
+                continue;
+            }
+            let (native_fields, native_rows) = native.as_ref().unwrap();
+            if *reaches {
+                let error = result
+                    .expect_err("a NULL in a plan NOT NULL column reached the host")
+                    .to_mysql_error()
+                    .message
+                    .to_string();
+                assert!(
+                    error.contains("NullabilityViolation"),
+                    "{sql}: unexpected rejection {error:?}\nroutes:\n{}",
+                    table.join("\n")
+                );
+                // Only rows before the rejected one, never the NULL.
+                assert!(
+                    Rejection::Output(0).accepts(native_rows, &rows, true),
+                    "{sql}: delivered {rows:?}"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!(
+                        "{sql} (switch {enabled}): {error:?}\nroutes:\n{}",
+                        table.join("\n")
+                    )
+                });
+                assert_eq!(&fields, native_fields, "{sql}: column metadata on vs off");
+                // Without ORDER BY the group order may differ; the multiset may not.
+                assert_eq!(
+                    sorted(rows),
+                    sorted(native_rows.clone()),
+                    "{sql}: rows on vs off"
+                );
+            }
         }
-        assert_eq!(seen[1].0, seen[0].0, "{sql}: column metadata on vs off");
-        // Without ORDER BY the group order may differ; the multiset may not.
-        assert_eq!(
-            sorted(seen[1].1.clone()),
-            sorted(seen[0].1.clone()),
-            "{sql}: rows on vs off"
-        );
     }
     fixture.session.set_tiforth_enabled(false);
 }

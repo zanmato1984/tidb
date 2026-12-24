@@ -2529,7 +2529,7 @@ impl Source {
     /// of each read ([`WindowResult`]): its input columns are the read
     /// Chunk's (the reader reads on into a new Chunk, as the native window
     /// fetches each child chunk). A window's page converts under its bound
-    /// `carrier` (`WindowBinding::carrier`), else under `schema` as every
+    /// input `carrier` (`WindowBinding::input`), else under `schema` as every
     /// input page.
     fn read_kept(
         &mut self,
@@ -4754,7 +4754,7 @@ impl SqlPush {
             ));
         };
         let source = lock(&self.sources[0]);
-        let fields = bound_input_fields(source.reader.as_ref(), &binding.input_nullable)
+        let fields = input_fields(source.reader.as_ref())
             .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&binding.input_layouts))
@@ -4819,7 +4819,7 @@ struct RangeRead {
     lanes: Option<LanePool>,
     schema: SchemaRef,
     // A window's bound input, under which its pages convert
-    // (`WindowBinding::carrier`); None: `schema`.
+    // (`WindowBinding::input`); None: `schema`.
     carrier: Option<SchemaRef>,
     memory: HostMemory,
     statement: crate::StatementMemory,
@@ -5093,7 +5093,7 @@ impl SqlPush {
         }
         // The window's pages convert under the input it binds.
         let carrier = match &self.binding {
-            PushBinding::Window(binding) => Some(binding.carrier.clone()),
+            PushBinding::Window(binding) => Some(binding.input.clone()),
             _ => None,
         };
         let host = run.host("tidb-tiforth-reader", 1);
@@ -5441,7 +5441,7 @@ impl SqlPush {
                 passthrough: None,
                 lanes: None,
                 schema: binding.window.input.clone(),
-                carrier: Some(binding.window.carrier.clone()),
+                carrier: Some(binding.window.input.clone()),
                 memory: memory.clone(),
                 statement: statement.clone(),
                 outlet,
