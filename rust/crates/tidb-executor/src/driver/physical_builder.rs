@@ -6199,14 +6199,14 @@ pub(crate) fn build_for_explain(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    let (target, dml_source) = match plan {
+    let (target, write) = match plan {
         PhysicalPlan::Dml(root) => match root.select_plan.as_deref() {
-            Some(select) => (select, true),
+            Some(select) => (select, Some(WriteSource::of(root))),
             None => return Ok(()),
         },
-        _ => (plan, false),
+        _ => (plan, None),
     };
-    let mut state = explain_build_state(ctx, dml_source);
+    let mut state = explain_build_state(ctx, write);
     build_query_tree(target, catalog, ctx, &mut state).map(drop)
 }
 
@@ -9313,13 +9313,12 @@ fn query_build_state_with(_ctx: &crate::StmtContext, eligible: &[Route]) -> Buil
 }
 
 /// The build state of an EXPLAIN [ANALYZE] target: the TiForth routes its
-/// ordinary execution takes (#17 R3, #refine:#154), a DML source's when the
-/// target is one (`build_dml_source`).
-fn explain_build_state(ctx: &crate::StmtContext, dml_source: bool) -> BuildState {
-    let mut state = if dml_source {
-        dml_source_build_state(ctx)
-    } else {
-        query_build_state(ctx)
+/// ordinary execution takes (#17 R3, #refine:#154), a write source's when the
+/// target is one ([`dml_source_build_state`]).
+fn explain_build_state(ctx: &crate::StmtContext, write: Option<WriteSource>) -> BuildState {
+    let mut state = match write {
+        Some(write) => dml_source_build_state(ctx, write),
+        None => query_build_state(ctx),
     };
     state.projection_workers_allowed = true;
     #[cfg(feature = "tiforth")]
@@ -9359,7 +9358,7 @@ pub(crate) fn execute_for_explain(
     explain_fields: &[tidb_datatype::FieldType],
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = explain_build_state(ctx, false);
+    let mut state = explain_build_state(ctx, None);
     let mut root = build_query_tree(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx);
     let result = (|| {
@@ -9429,7 +9428,7 @@ pub(crate) fn execute_dml_source(
     visit: impl FnMut(Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = BuildState::default();
+    let mut state = dml_source_build_state(ctx, WriteSource::UpdateOrDelete);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     let field_types = root.ret_field_types().to_vec();
@@ -9456,7 +9455,7 @@ pub(crate) fn execute_dml_source_writing(
     visit: impl FnMut(&mut SessionExtendedInfoSchema, Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = BuildState::default();
+    let mut state = dml_source_build_state(ctx, WriteSource::UpdateOrDelete);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     let field_types = root.ret_field_types().to_vec();
@@ -9470,15 +9469,41 @@ pub(crate) fn execute_dml_source_writing(
     )
 }
 
-/// The build state of a write statement's source: Projection and Selection
-/// routes only (R10).
-fn dml_source_build_state(ctx: &crate::StmtContext) -> BuildState {
+/// Which write a source executor feeds, for [`dml_source_build_state`].
+#[derive(Clone, Copy)]
+pub(crate) enum WriteSource {
+    /// `INSERT ... SELECT` (Go `insertRowsFromSelect`).
+    Insert,
+    /// A single- or multi-table `UPDATE` / `DELETE`'s read.
+    UpdateOrDelete,
+}
+
+impl WriteSource {
+    /// The write a DML root's `select_plan` feeds.
+    fn of(root: &tidb_planner_core_operator_physicalop::PhysicalDmlRoot) -> Self {
+        if root.go_operator == "Insert" {
+            WriteSource::Insert
+        } else {
+            WriteSource::UpdateOrDelete
+        }
+    }
+}
+
+/// The build state of a write statement's source, the one place both its
+/// ordinary execution and its EXPLAIN take it from (#refine:#154): an
+/// INSERT's source takes Projection and Selection routes only (R10); an
+/// UPDATE's or DELETE's read is built natively whatever the switch says
+/// (recorded in #refine:#195).
+fn dml_source_build_state(ctx: &crate::StmtContext, write: WriteSource) -> BuildState {
     #[cfg(not(feature = "tiforth"))]
     let _ = ctx;
-    BuildState {
-        #[cfg(feature = "tiforth")]
-        route_policy: RoutePolicy::for_dml_source(ctx.tiforth_enabled()),
-        ..BuildState::default()
+    match write {
+        WriteSource::Insert => BuildState {
+            #[cfg(feature = "tiforth")]
+            route_policy: RoutePolicy::for_dml_source(ctx.tiforth_enabled()),
+            ..BuildState::default()
+        },
+        WriteSource::UpdateOrDelete => BuildState::default(),
     }
 }
 
@@ -9494,7 +9519,7 @@ pub(crate) fn build_dml_source(
     if row_executor_trace::enabled() {
         eprintln!("TIFORTH_ROW_WRITE_SOURCE {}", physical.id());
     }
-    let mut state = dml_source_build_state(ctx);
+    let mut state = dml_source_build_state(ctx, WriteSource::Insert);
     #[cfg(feature = "tiforth")]
     row_executor_trace::configure_fixture(ctx, &mut state);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;

@@ -10951,3 +10951,61 @@ fn zero_cop_durations(response: &mut tikv_client::proto::coprocessor::Response) 
         summaries(&mut batch.data);
     }
 }
+
+/// The executor route records `run` makes, without the plan ids: the
+/// EXPLAIN of a statement and the statement itself draw their own ids.
+fn routes_of<T>(run: impl FnOnce() -> T) -> Vec<(String, &'static str, Option<&'static str>)> {
+    let (_, routes) = tidb_executor::driver::capture_routes(run);
+    routes
+        .into_iter()
+        .map(|route| (route.operator, route.engine, route.reason))
+        .collect()
+}
+
+/// `EXPLAIN ANALYZE INSERT ... SELECT` runs the INSERT, so its source is
+/// built with the routes that INSERT takes run directly (#refine:#154): a
+/// write source's (R10), not a query's, HashAgg included.
+#[test]
+fn explain_analyze_insert_select_builds_the_routes_the_insert_takes() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE src (g INT, v INT)",
+        "CREATE TABLE dst (g INT, c BIGINT)",
+        "INSERT INTO src VALUES (1,1),(1,2),(2,3),(3,NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let insert = "INSERT INTO dst SELECT g, COUNT(v) FROM src GROUP BY g";
+    let explained = routes_of(|| session.run(&format!("EXPLAIN ANALYZE {insert}")).unwrap());
+    let direct = routes_of(|| session.run(insert).unwrap());
+    assert!(
+        direct.iter().any(|(operator, ..)| operator == "HashAgg"),
+        "no HashAgg in {direct:?}"
+    );
+    assert_eq!(explained, direct);
+}
+
+/// A plain `EXPLAIN` of an UPDATE or DELETE builds its read with the routes
+/// the statement takes run directly (#refine:#154). Each statement joins two
+/// tables, so its read has a node with a route record.
+#[test]
+fn explain_of_an_update_or_delete_builds_the_routes_the_write_takes() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE t1 (a INT, v INT)",
+        "CREATE TABLE t2 (a INT, v INT)",
+        "INSERT INTO t1 VALUES (1,1),(2,2),(3,NULL)",
+        "INSERT INTO t2 VALUES (1,10),(2,20),(4,40)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for write in [
+        "UPDATE t1 JOIN t2 ON t1.a = t2.a SET t1.v = t2.v + 1 WHERE t1.v + t2.v > 0",
+        "DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a WHERE t2.v > 15",
+    ] {
+        let explained = routes_of(|| session.run(&format!("EXPLAIN {write}")).unwrap());
+        let direct = routes_of(|| session.run(write).unwrap());
+        assert!(!direct.is_empty(), "{write}: no route record");
+        assert_eq!(explained, direct, "{write}");
+    }
+}
