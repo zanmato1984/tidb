@@ -114,22 +114,20 @@ fn build_window<C: Columns + Send + 'static>(
         result_col_idx += 1;
     }
     let num_window_funcs = v.window_func_descs.len();
-    let cmp_result = if v.order_by.first().is_some_and(|(_, desc)| *desc) { 1 } else { -1 };
 
     if force_pipelined || enable_pipelined_window_exec {
-        let (start, end, is_range_frame) = match v.frame {
-            None => (unbounded(BoundType::Preceding), unbounded(BoundType::Following), false),
+        let (start, end, range) = match v.frame {
+            None => (unbounded(BoundType::Preceding), unbounded(BoundType::Following), None),
+            Some(frame) if frame.frame_type == FrameType::Ranges => {
+                let range = range_frame_processor(&ctx, &v.order_by, frame)?;
+                (range.start, range.end, Some((range.order_by_cols, range.expected_cmp_result)))
+            }
             Some(frame) => {
-                let mut start = frame_bound(frame.start, BoundType::Preceding);
-                let mut end = frame_bound(frame.end, BoundType::Following);
-                let is_range_frame = frame.frame_type == FrameType::Ranges;
-                if is_range_frame {
-                    start.update_compare_cols(&ctx, &order_by_cols)?;
-                    end.update_compare_cols(&ctx, &order_by_cols)?;
-                }
-                (start, end, is_range_frame)
+                (frame_bound(frame.start, BoundType::Preceding), frame_bound(frame.end, BoundType::Following), None)
             }
         };
+        let is_range_frame = range.is_some();
+        let (order_by_cols, expected_cmp_result) = range.unwrap_or_default();
         return Ok(Built::Pipelined(PipelinedWindowExec {
             child_result: Arc::new(child_exec.new_chunk()),
             meta,
@@ -154,8 +152,8 @@ fn build_window<C: Columns + Send + 'static>(
             staged_start_row: 0,
             staged_end_row: 0,
             row_start: 0,
-            order_by_cols: if is_range_frame { order_by_cols } else { Vec::new() },
-            expected_cmp_result: if is_range_frame { cmp_result } else { 0 },
+            order_by_cols,
+            expected_cmp_result,
             rows: VecDeque::new(),
             row_cnt: 0,
             whole: false,
@@ -175,21 +173,10 @@ fn build_window<C: Columns + Send + 'static>(
             cur_row_idx: 0,
         }),
         Some(frame) => {
-            let mut start = frame_bound(frame.start, BoundType::Preceding);
-            let mut end = frame_bound(frame.end, BoundType::Following);
-            start.update_compare_cols(&ctx, &order_by_cols)?;
-            end.update_compare_cols(&ctx, &order_by_cols)?;
-            Box::new(RangeFrameWindowProcessor {
-                window_funcs,
-                partial_results,
-                start,
-                end,
-                cur_row_idx: 0,
-                last_start_offset: 0,
-                last_end_offset: 0,
-                order_by_cols,
-                expected_cmp_result: cmp_result,
-            })
+            let mut range = range_frame_processor(&ctx, &v.order_by, frame)?;
+            range.window_funcs = window_funcs;
+            range.partial_results = partial_results;
+            Box::new(range)
         }
     };
     Ok(Built::Window(WindowExec {
@@ -204,6 +191,27 @@ fn build_window<C: Columns + Send + 'static>(
         num_window_funcs,
         processor,
     }))
+}
+
+/// Go `buildWindowExecutor`'s `rangeFrameWindowProcessor` setup, which
+/// both executors' RANGE frames take (the PipelinedWindowExec its edges,
+/// ORDER BY columns and `expectedCmpResult`): `frame`'s edges, an absent
+/// one unbounded on its side, each comparing the ORDER BY columns
+/// (`FrameBound::update_compare_cols`), and `expectedCmpResult` 1 under a
+/// descending first ORDER BY item, else -1. It holds no window function;
+/// its `get_start_offset` / `get_end_offset` are the RANGE frame's edges.
+pub fn range_frame_processor(
+    ctx: &dyn Columns,
+    order_by: &[(Column, bool)],
+    frame: WindowFrame,
+) -> Result<RangeFrameWindowProcessor, ExecError> {
+    let order_by_cols: Vec<Column> = order_by.iter().map(|(col, _)| col.clone()).collect();
+    let mut start = frame_bound(frame.start, BoundType::Preceding);
+    let mut end = frame_bound(frame.end, BoundType::Following);
+    start.update_compare_cols(ctx, &order_by_cols)?;
+    end.update_compare_cols(ctx, &order_by_cols)?;
+    let expected_cmp_result = if order_by.first().is_some_and(|(_, desc)| *desc) { 1 } else { -1 };
+    Ok(RangeFrameWindowProcessor::new(start, end, order_by_cols, expected_cmp_result))
 }
 
 /// Go `&logicalop.FrameBound{Type: tp, UnBounded: true}`.

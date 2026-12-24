@@ -497,6 +497,15 @@ fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
             );
             let inputs: &[&str] = if vectorized {
                 &["2y", "3z"]
+            } else if op == "+" && tidb_expr::plans_tiforth_calls() {
+                // Go's row evaluator reports the first row's '3z' before the
+                // second row's '2y'. TiForth delivers each operand's warnings
+                // as that operand runs over the page, so the left operand's
+                // '2y' comes first. The order between different rows'
+                // warnings is not required; this is a recorded compatibility
+                // difference (TiForth docs/requirements.md, owner decision
+                // #refine:b8cde4c0 750fcacb).
+                &["2y", "3z"]
             } else if matches!(op, "+" | "MOD") {
                 &["3z", "2y"]
             } else {
