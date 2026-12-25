@@ -112,10 +112,12 @@ impl BasePhysicalPlan {
     /// the children, which [`PhysicalPlan::memory_usage`] walks: the embedded
     /// plan, the required-property list, the children slice (one slot more
     /// than it holds, as Go's `cap(children)+1`), three scalars, and every
-    /// required property.
+    /// required property; and the TiForth segment the node roots, which Go
+    /// has none of (#refine:#189).
     #[must_use]
     pub fn go_memory_usage(&self) -> i64 {
-        self.base.memory_usage()
+        i64::try_from(self.tiforth.memory_usage()).unwrap_or(i64::MAX)
+            + self.base.memory_usage()
             + SIZE_OF_SLICE
             + self.children_req_props.len() as i64 * SIZE_OF_POINTER
             + SIZE_OF_SLICE

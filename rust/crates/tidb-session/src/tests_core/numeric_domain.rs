@@ -402,9 +402,31 @@ fn float_to_decimal_matches_gos_values_and_warnings() {
     }
 }
 
+/// Whether TiForth evaluates `op` over these operands in this test build:
+/// the build links the TiForth binding, the node has TiForth on, and the
+/// TiForth catalog implements the operator for the operands' evaluation type
+/// (plus and multiply for INT, REAL and DECIMAL; divide for DECIMAL only).
+/// The route records of #refine:#237 confirm the list; the other operators
+/// are R26 catalog declines (`catalog:minusint`, ...) and run natively.
+fn tiforth_evaluates(op: &str, eval: &str) -> bool {
+    tidb_expr::plans_tiforth_calls()
+        && match op {
+            "+" | "*" => true,
+            "/" => eval == "decimal",
+            _ => false,
+        }
+}
+
 /// Go's scalar arithmetic NULL rules differ from its operand-batch ordering.
+///
+/// TiForth evaluates every argument of an ordinary function in both
+/// evaluation modes (TiForth `docs/requirements.md` 400-416), so the
+/// overflowing right operand reports 1690 even after a NULL left operand.
+/// Go's row evaluator skips it and returns NULL; that Go result is recorded
+/// as `go` and the cell counts as a compatibility difference
+/// (`go_row_comparison=false`, #refine:#237).
 #[test]
-fn arithmetic_null_short_circuit_follows_vectorization_mode() {
+fn arithmetic_null_evaluates_every_operand_in_tiforth() {
     let mut session = Session::new();
     session
         .run("CREATE TABLE arith_i(a BIGINT,b BIGINT)")
@@ -420,6 +442,12 @@ fn arithmetic_null_short_circuit_follows_vectorization_mode() {
         .unwrap();
     for table in ["arith_i", "arith_r"] {
         for op in ["+", "-", "*", "/", "DIV", "MOD"] {
+            // INT / INT divides DECIMAL operands.
+            let eval = match (table, op) {
+                ("arith_i", "/") => "decimal",
+                ("arith_i", _) => "int",
+                _ => "real",
+            };
             for vectorized in [false, true] {
                 session
                     .run(&format!(
@@ -429,7 +457,10 @@ fn arithmetic_null_short_circuit_follows_vectorization_mode() {
                     .unwrap();
                 let sql = format!("SELECT a {op} (b*2) FROM {table}");
                 let result = session.run(&sql);
-                if vectorized || (table == "arith_r" && op == "+") || op == "MOD" {
+                // Go 455ad14a: vec=1, REAL plus and MOD report 1690; the
+                // row evaluator returns NULL for the others.
+                let go_reports = vectorized || (table == "arith_r" && op == "+") || op == "MOD";
+                if go_reports || tiforth_evaluates(op, eval) {
                     assert!(
                         result
                             .as_ref()
@@ -444,6 +475,47 @@ fn arithmetic_null_short_circuit_follows_vectorization_mode() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// INT / INT divides DECIMAL operands. TiForth evaluates the overflowing
+/// right operand after the NULL left one in both modes and reports 1690;
+/// Go 455ad14a's row evaluator skips it and returns NULL (recorded as `go`,
+/// a compatibility difference, #refine:#237).
+#[test]
+fn integer_division_evaluates_every_operand_in_tiforth() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE arith_div(a BIGINT,b BIGINT)")
+        .unwrap();
+    session
+        .run("INSERT INTO arith_div VALUES(NULL,9223372036854775807)")
+        .unwrap();
+    for vectorized in [false, true] {
+        session
+            .run(&format!(
+                "SET tidb_enable_vectorized_expression={}",
+                u8::from(vectorized)
+            ))
+            .unwrap();
+        let sql = "SELECT a / (b*2) FROM arith_div";
+        let result = session.run(sql);
+        // Go 455ad14a: the row evaluator returns NULL, vec=1 reports 1690.
+        let go = if vectorized { "1690" } else { "NULL" };
+        if vectorized || tidb_expr::plans_tiforth_calls() {
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|error| error.clone().to_mysql_error().code == 1690),
+                "{sql}/{vectorized} (go {go}): {result:?}"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                StmtResult::Rows(vec![vec![Datum::Null]]),
+                "{sql}/{vectorized}"
+            );
         }
     }
 }
@@ -472,8 +544,16 @@ fn real_integer_division_uses_decimal_operands_in_sql() {
     }
 }
 
+/// String operands convert to DOUBLE (DECIMAL for DIV). TiForth converts
+/// both operands of every row in both modes (requirements 398-406), so a
+/// TiForth operator reports both truncations; Go's row evaluator skips the
+/// right operand after a NULL left one for `-`, `*`, `/` and `DIV` and
+/// reports only '2y'. That Go result is recorded as `go`
+/// (`go_row_comparison=false`, #refine:#237). The order of the two rows'
+/// warnings may follow the evaluation mode (requirements 430-438), so a
+/// TiForth operator is compared as a multiset.
 #[test]
-fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
+fn string_arithmetic_nulls_convert_every_operand_in_tiforth() {
     let mut session = Session::new();
     session
         .run("CREATE TABLE string_arith(a VARCHAR(30),b VARCHAR(30))")
@@ -495,17 +575,29 @@ fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
                 StmtResult::Rows(vec![vec![Datum::Null]; 2]),
                 "{sql}/{vectorized}"
             );
-            let inputs: &[&str] = if vectorized {
+            let tiforth = tiforth_evaluates(op, if op == "DIV" { "decimal" } else { "real" });
+            // Go 455ad14a.
+            let go: &[&str] = if vectorized {
+                &["2y", "3z"]
+            } else if op == "+" && tidb_expr::plans_tiforth_calls() {
+                // Go's row evaluator reports the first row's '3z' before the
+                // second row's '2y'. TiForth delivers each operand's warnings
+                // as that operand runs over the page, so the left operand's
+                // '2y' comes first. The order between different rows'
+                // warnings is not required; this is a recorded compatibility
+                // difference (TiForth docs/requirements.md, owner decision
+                // #refine:b8cde4c0 750fcacb).
                 &["2y", "3z"]
             } else if matches!(op, "+" | "MOD") {
                 &["3z", "2y"]
             } else {
                 &["2y"]
             };
-            let expected = inputs
+            let inputs: &[&str] = if tiforth { &["2y", "3z"] } else { go };
+            let mut expected = inputs
                 .iter()
                 .map(|value| {
-                    if op == "DIV" && vectorized {
+                    if op == "DIV" && vectorized && !tiforth {
                         (1265, "Data truncated for column '%s' at row %d".to_owned())
                     } else {
                         let class = if op == "DIV" { "DECIMAL" } else { "DOUBLE" };
@@ -516,11 +608,11 @@ fn string_arithmetic_nulls_and_warnings_follow_go_vectorization() {
                     }
                 })
                 .collect::<Vec<_>>();
-            let warnings = session
-                .warnings()
-                .iter()
-                .map(|warning| (warning.code(), warning.message().to_owned()))
-                .collect::<Vec<_>>();
+            let mut warnings = warnings_of(&session);
+            if tiforth {
+                expected.sort();
+                warnings.sort();
+            }
             assert_eq!(warnings, expected, "{sql}/{vectorized}");
         }
     }
@@ -706,7 +798,13 @@ fn temporal_and_json_arithmetic_match_go_sql() {
                 [["NULL"]],
                 "{sql}/{vectorized}"
             );
-            let expected = if vectorized || matches!(op, "+" | "MOD") {
+            // Go 455ad14a's row evaluator skips the JSON operand after the
+            // NULL `a` for `-`, `*`, `/` and `DIV`. TiForth converts it in
+            // both modes (requirements 398-406); that Go result is recorded
+            // as `go` (`go_row_comparison=false`, #refine:#237).
+            let go_converts = vectorized || matches!(op, "+" | "MOD");
+            let tiforth = tiforth_evaluates(op, if op == "DIV" { "decimal" } else { "real" });
+            let expected = if go_converts || tiforth {
                 vec![(
                     1292,
                     format!(
@@ -1153,6 +1251,79 @@ fn json_cast_source_types_match_go_through_sql() {
                 error.message, "cannot cast from vector to json",
                 "{sql}/vectorized={vectorized}"
             );
+        }
+    }
+}
+
+/// Rows before an evaluation error reach the client. TiForth delivers every
+/// row before the failing one in both evaluation modes (TiForth
+/// `docs/requirements.md`, design decisions at semantic boundaries). Go
+/// 455ad14a delivers only the complete chunks before the failing chunk: for
+/// this statement it returned no rows when row 5 failed, rows 1-32 when row
+/// 40 failed and rows 1-64 when row 70 failed, in both modes (#refine:#237
+/// msg=73e1ebd1). That Go result is the `go` observation; under TiForth the
+/// prefix is a compatibility difference.
+#[test]
+fn rows_before_an_evaluation_error_reach_the_client() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE prefix_t(id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)")
+        .unwrap();
+    // Go's rows before the error: no row, rows 1-32, rows 1-64.
+    for (failing, _go_rows) in [(5_i64, 0_i64), (40, 32), (70, 64)] {
+        session.run("DELETE FROM prefix_t").unwrap();
+        let values = (1..=100_i64)
+            .map(|id| {
+                let b = if id == failing { i64::MAX } else { 1 };
+                format!("({id},{id},{b})")
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        session
+            .run(&format!("INSERT INTO prefix_t VALUES {values}"))
+            .unwrap();
+        for vectorized in [false, true] {
+            session
+                .run(&format!(
+                    "SET tidb_enable_vectorized_expression={}",
+                    u8::from(vectorized)
+                ))
+                .unwrap();
+            let sql = "SELECT id, a + b*2 FROM prefix_t ORDER BY id";
+            let statement = session.parse_statement(sql).unwrap();
+            session.bind_committed_snapshot().unwrap();
+            let OpenedStatement::Rows(mut result) =
+                session.open_record_set_parsed(statement, sql).unwrap()
+            else {
+                panic!("SELECT returns a record set");
+            };
+            let mut ids = Vec::new();
+            let error = loop {
+                let mut chunk = result.new_chunk();
+                match result.next(&mut session, &mut chunk) {
+                    Ok(()) if chunk.num_rows() == 0 => break None,
+                    Ok(()) => {
+                        ids.extend((0..chunk.num_rows()).map(|row| chunk.get_row(row).get_int64(0)))
+                    }
+                    Err(error) => break Some(error),
+                }
+            };
+            // A record set may report a deferred error when it finishes.
+            let error = error.or_else(|| result.finish(&mut session).err());
+            let _ = result.close(&mut session);
+            let case = format!("row {failing} fails, vectorized {vectorized}");
+            let error =
+                error.unwrap_or_else(|| panic!("{case}: no error after {} rows", ids.len()));
+            assert_eq!(error.to_mysql_error().code, 1690, "{case}");
+            // Native Rust TiDB delivers none of these rows, where Go delivers
+            // the complete chunks before the failing one (`_go_rows`): a native
+            // difference, recorded in #refine:#237 and not fixed there.
+            let delivered = if tidb_expr::plans_tiforth_calls() {
+                failing - 1
+            } else {
+                0
+            };
+            assert_eq!(ids, (1..=delivered).collect::<Vec<_>>(), "{case}");
         }
     }
 }
