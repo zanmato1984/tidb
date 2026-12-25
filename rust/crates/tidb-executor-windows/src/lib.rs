@@ -21,6 +21,6 @@ mod builder;
 mod pipelined_window;
 mod window;
 
-pub use builder::{build, build_ordered, WindowPlan};
+pub use builder::{build, build_ordered, range_frame_processor, WindowPlan};
 pub use pipelined_window::{OrderedWindowExec, PipelinedWindowExec};
-pub use window::WindowExec;
+pub use window::{RangeFrameWindowProcessor, RowRef, WindowExec};

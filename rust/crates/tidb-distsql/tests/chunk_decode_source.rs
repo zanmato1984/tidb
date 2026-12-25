@@ -30,6 +30,7 @@ fn select_result_response_and_chunk_metadata_round_trip() {
         error: Some(Error {
             code: Some(1105),
             msg: Some("cop error".to_owned()),
+            mysql_message: None,
         }),
         chunks: vec![Chunk {
             rows_data: Some((b"abcdef".to_vec()).into()),
