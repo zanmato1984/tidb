@@ -3697,6 +3697,8 @@ mod tests_grants;
 #[cfg(test)]
 mod tests_harvested_relation_engine;
 #[cfg(test)]
+mod tests_hash_agg_child;
+#[cfg(test)]
 mod tests_hash_join_fetcher_eof;
 #[cfg(test)]
 mod tests_in_list_full_evaluation;
