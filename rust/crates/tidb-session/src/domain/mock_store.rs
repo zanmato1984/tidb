@@ -368,6 +368,16 @@ impl NodeConn {
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 
+    /// Rewrites each coprocessor response this store sends before the
+    /// client receives it (`None` removes the hook).
+    #[cfg(test)]
+    pub(crate) fn set_store_cop_response_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreCopResponseHook>,
+    ) {
+        self.mock_store().stack.rpc.set_cop_response_hook(hook);
+    }
+
     /// The committed value of one raw key, read at a fresh timestamp.
     #[cfg(test)]
     pub(crate) fn get_key_for_test(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
