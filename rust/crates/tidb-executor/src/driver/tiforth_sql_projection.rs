@@ -2057,54 +2057,49 @@ fn admitted<T: ArrowNativeType>(
         .map_err(|error| ArrowError::MemoryError(format!("{error:?}")))
 }
 
-// The caller relaxes a NOT NULL field that holds a physical NULL, so every
-// NULL keeps its validity bit. See input_selection_page.
+// The validity bitmap of a column whose selected rows store a NULL
+// (`stores_null`); a NULL-free page has none, as Arrow allows for a nullable
+// field, so it charges no bitmap. The caller relaxes a NOT NULL field that
+// holds a physical NULL, so every NULL keeps its validity bit. See
+// input_selection_page.
 fn validity(
     chunk: &Chunk,
     slot: usize,
-    nullable: bool,
+    stores_null: bool,
     memory: &HostMemory,
 ) -> Result<Option<NullBuffer>, ArrowError> {
     let rows = chunk.num_rows();
     let column = chunk.column(slot);
-    if !nullable && chunk.sel().is_none() && column.null_count() == 0 {
+    if !stores_null {
         return Ok(None);
     }
-    let mut bits = if nullable {
-        Some(
-            BitmapLayout::try_new(chunk.num_rows(), 0)
-                .and_then(|l| l.try_allocate(memory, SiteId::host(input_sites::VALIDITY)))
-                .map_err(|e| ArrowError::MemoryError(format!("{e:?}")))?,
-        )
-    } else {
-        None
-    };
-    if let Some(b) = &mut bits {
-        // The Chunk null bitmap has Arrow's layout (LSB first, 1 = not NULL):
-        // a page without a selection copies its bytes, the bits past its
-        // rows cleared as the row loop leaves them.
-        let copied = chunk.sel().is_none()
-            && column.with_buffers(|_, nulls, _| {
-                let target = b.as_mut_bytes();
-                let Some(source) = nulls.get(..target.len()) else {
-                    return false;
-                };
-                target.copy_from_slice(source);
-                if let (Some(last), tail @ 1..) = (target.last_mut(), rows % 8) {
-                    *last &= (1u8 << tail) - 1;
-                }
-                true
-            });
-        if !copied {
-            for row in 0..rows {
-                let physical = chunk.sel().map_or(row, |sel| sel[row]);
-                if !column.is_null(physical) {
-                    b.as_mut_bytes()[row / 8] |= 1 << (row % 8);
-                }
+    let mut b = BitmapLayout::try_new(rows, 0)
+        .and_then(|l| l.try_allocate(memory, SiteId::host(input_sites::VALIDITY)))
+        .map_err(|e| ArrowError::MemoryError(format!("{e:?}")))?;
+    // The Chunk null bitmap has Arrow's layout (LSB first, 1 = not NULL):
+    // a page without a selection copies its bytes, the bits past its
+    // rows cleared as the row loop leaves them.
+    let copied = chunk.sel().is_none()
+        && column.with_buffers(|_, nulls, _| {
+            let target = b.as_mut_bytes();
+            let Some(source) = nulls.get(..target.len()) else {
+                return false;
+            };
+            target.copy_from_slice(source);
+            if let (Some(last), tail @ 1..) = (target.last_mut(), rows % 8) {
+                *last &= (1u8 << tail) - 1;
+            }
+            true
+        });
+    if !copied {
+        for row in 0..rows {
+            let physical = chunk.sel().map_or(row, |sel| sel[row]);
+            if !column.is_null(physical) {
+                b.as_mut_bytes()[row / 8] |= 1 << (row % 8);
             }
         }
     }
-    Ok(bits.map(|b| b.freeze().into()))
+    Ok(Some(b.freeze().into()))
 }
 
 /// The NULL rows of a Chunk null bitmap's first `rows` rows, in order; a
@@ -2504,9 +2499,10 @@ fn convert_input_page(
     let mut columns = Vec::with_capacity(native.len());
     for (index, (field, ty)) in schema.fields().iter().zip(native).enumerate() {
         let slot = at(index);
-        let stores_null = !field.is_nullable() && source_has_null(slot);
+        let has_null = source_has_null(slot);
+        let stores_null = !field.is_nullable() && has_null;
         relaxed |= stores_null && !base.field(index).is_nullable();
-        let valid = validity(chunk, slot, field.is_nullable() || stores_null, memory)?;
+        let valid = validity(chunk, slot, has_null, memory)?;
         macro_rules! primitive {
             ($t:ty,$array:ty) => {{
                 let mut values = admitted::<$t>(rows, memory, input_sites::VALUES)?;
