@@ -265,6 +265,43 @@ fn lateral_correlated_projection_names_are_columns_not_expression_text() {
     assert_eq!(error.code, 3809);
 }
 
+/// Go names an overflowing call's operands as the executor evaluates them:
+/// after projection elimination resolved a derived table's column to its
+/// source column (`ResolveExprAndReplace`), the text names the source.
+/// Captured on Go 455ad14a (#refine:#177). A TiForth plan made before that
+/// rewrite named the eliminated projection's `Column#N`.
+#[test]
+fn overflow_text_names_the_column_projection_elimination_resolved() {
+    let mut session = lateral_session();
+    for (sql, text) in [
+        (
+            "SELECT * FROM t, LATERAL (SELECT t.a) x, \
+             LATERAL (SELECT x.a + 9223372036854775807 AS y) z",
+            "(test.t.a + 9223372036854775807)",
+        ),
+        (
+            "SELECT t.a, u.z, x.n FROM t, u, \
+             LATERAL (SELECT t.a + u.z + 9223372036854775807 AS n) x",
+            "(plus(test.t.a, test.u.z) + 9223372036854775807)",
+        ),
+        (
+            "SELECT d.b + 9223372036854775807 FROM (SELECT a AS b FROM t) d",
+            "(test.t.a + 9223372036854775807)",
+        ),
+        (
+            "SELECT y FROM (SELECT b + 9223372036854775807 AS y \
+             FROM (SELECT a AS b FROM t) d1) d2",
+            "(test.t.a + 9223372036854775807)",
+        ),
+    ] {
+        crate::tests_support::assert_err(
+            session.run(sql),
+            1690,
+            &format!("BIGINT value is out of range in '{text}'"),
+        );
+    }
+}
+
 /// A `LATERAL` derived table whose body is a set operation (`UNION`/
 /// `UNION ALL`), which the correlated-column collector previously did not
 /// walk (see `collect_correlated_columns_query` in `driver.rs`). Every case
