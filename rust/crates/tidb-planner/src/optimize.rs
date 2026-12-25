@@ -670,5 +670,85 @@ pub fn physical_optimize<C: OptimizeContext>(
         .base_mut()
         .base
         .set_output_names(logical.output_names().to_vec());
+    // The plan is final: plan its TiForth calls once, before it is cached
+    // (#refine:#177).
+    if tidb_expr::plans_tiforth_calls() {
+        plan_tiforth_calls(&mut physical);
+    }
     Ok((physical, cost))
+}
+
+/// Plan the calls TiForth can evaluate in a final physical plan: a root
+/// Projection's expressions and a root Selection's conditions (the two
+/// TiForth route binders read no other plan). A reader's pushed-down plan
+/// is a field of the reader, not a child, so it is never visited; another
+/// operator's expressions are not planned. A CTE's parts, a DML statement's
+/// source plan and a scalar subquery's plan are optimized, and planned, on
+/// their own.
+fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
+    match plan {
+        PhysicalPlan::Projection(projection) => {
+            tidb_expr::plan_tiforth_calls(&mut projection.exprs);
+        }
+        PhysicalPlan::Selection(selection) => {
+            tidb_expr::plan_tiforth_calls(&mut selection.conditions);
+        }
+        _ => {}
+    }
+    for child in plan.base_mut().children_mut() {
+        plan_tiforth_calls(child);
+    }
+}
+
+/// Plan again, for the execution about to run `plan`, the TiForth calls
+/// planned over a parameter or a deferred constant (#refine:#172): each
+/// root Projection's expressions and root Selection's conditions, in
+/// `plan` and in the parts optimized on their own that it holds (a CTE's
+/// seed and recursive plans, a DML statement's source plan). The executor
+/// runs this once per execution, once the execution's values are in the
+/// plan (a cached plan's rebuilt by the plan cache) and before it builds
+/// the executor tree (`prepare_execution_plan`). The executor's copies of
+/// these expressions, made for each task, worker or outer row where it
+/// rebuilds, carry this plan and plan nothing; see
+/// [`tidb_expr::plan_tiforth_calls_for_execution`] for why a cached plan is
+/// planned again for each execution. `statement` is the executing
+/// statement. An error is internal: the execution fails with it.
+pub fn plan_tiforth_calls_for_execution(
+    plan: &mut PhysicalPlan,
+    statement: &dyn tidb_exprctx::Columns,
+) -> Result<(), String> {
+    if tidb_expr::plans_tiforth_calls() {
+        plan_execution_calls(plan, statement)?;
+    }
+    Ok(())
+}
+
+fn plan_execution_calls(
+    plan: &mut PhysicalPlan,
+    statement: &dyn tidb_exprctx::Columns,
+) -> Result<(), String> {
+    match plan {
+        PhysicalPlan::Projection(projection) => {
+            tidb_expr::plan_tiforth_calls_for_execution(&mut projection.exprs, statement)?;
+        }
+        PhysicalPlan::Selection(selection) => {
+            tidb_expr::plan_tiforth_calls_for_execution(&mut selection.conditions, statement)?;
+        }
+        PhysicalPlan::CTE(cte) => {
+            plan_execution_calls(cte.seed_plan.as_mut(), statement)?;
+            if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+                plan_execution_calls(recursive, statement)?;
+            }
+        }
+        PhysicalPlan::Dml(dml) => {
+            if let Some(select_plan) = dml.select_plan.as_deref_mut() {
+                plan_execution_calls(select_plan, statement)?;
+            }
+        }
+        _ => {}
+    }
+    for child in plan.base_mut().children_mut() {
+        plan_execution_calls(child, statement)?;
+    }
+    Ok(())
 }
