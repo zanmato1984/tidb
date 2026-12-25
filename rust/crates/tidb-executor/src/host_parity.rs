@@ -197,6 +197,8 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
     }
     let mut actual = Vec::new();
     let mut witnesses = Vec::new();
+    // The members a HashAgg's segment runs below and above it.
+    let mut members = Vec::new();
     for &id in &pushed {
         actual.push("Push");
         witnesses.push(("Push", id));
@@ -212,7 +214,8 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             let id = details
                 .split_whitespace()
                 .filter_map(|entry| entry.split_once('='))
-                .find_map(|(key, id)| (key == role).then_some(id))
+                .filter_map(|(key, id)| (key == role).then_some(id))
+                .last()
                 .unwrap_or_else(|| panic!("{label}: missing {role} in {event}"));
             assert!(
                 planned.get(id).is_some_and(|kind| kinds.contains(kind)),
@@ -220,11 +223,48 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             );
             id
         };
+        // The plan nodes a segment runs, from the lowest up: a trace names
+        // each by its kind.
+        let nodes: Vec<_> = details
+            .split_whitespace()
+            .filter_map(|entry| entry.split_once('='))
+            .filter_map(|(key, id)| {
+                let (name, kinds): (_, &[_]) = match key {
+                    "selection" => ("Selection", &["Selection"]),
+                    "projection" => ("Projection", &["Projection", "ColumnMapping"]),
+                    "limit" => ("Limit", &["Limit"]),
+                    _ => return None,
+                };
+                assert!(
+                    planned.get(id).is_some_and(|kind| kinds.contains(kind)),
+                    "{label}: {event} does not name a physical {kinds:?} node, {planned:?}"
+                );
+                Some((name, id))
+            })
+            .collect();
+        let fragment_root = || {
+            let &(_, root) = nodes
+                .last()
+                .unwrap_or_else(|| panic!("{label}: no member in {event}"));
+            (root, "::tiforth_sql_projection::SqlFragment")
+        };
         let (owner, implementation) = match stage {
-            "COUNT" | "HashAgg" => (
-                id_for("aggregate", &["HashAgg"]),
-                "::tiforth_sql_count::SqlCountExec",
-            ),
+            // One executor runs the segment, at its root's node.
+            "COUNT" | "HashAgg" => {
+                id_for("aggregate", &["HashAgg"]);
+                members.extend(nodes.iter().map(|&(name, _)| name));
+                let root = id_for(
+                    "root",
+                    &[
+                        "HashAgg",
+                        "Selection",
+                        "Projection",
+                        "ColumnMapping",
+                        "Limit",
+                    ],
+                );
+                (root, "::tiforth_sql_count::SqlCountExec")
+            }
             // The StreamAgg route logs its bound operator.
             "OrderedAgg" | "ScalarAgg" => (
                 id_for("aggregate", &["StreamAgg"]),
@@ -239,23 +279,8 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
                 );
                 (projection, "::tiforth_sql_count::SqlCountExec")
             }
-            "Selection" => (
-                id_for("selection", &["Selection"]),
-                "::tiforth_sql_projection::SqlFragment",
-            ),
-            "Projection" => (
-                id_for("projection", &["Projection", "ColumnMapping"]),
-                "::tiforth_sql_projection::SqlFragment",
-            ),
-            "FilterProjection" => {
-                let selection = id_for("selection", &["Selection"]);
-                let projection = id_for("projection", &["Projection", "ColumnMapping"]);
-                assert_ne!(
-                    selection, projection,
-                    "{label}: fused roles must name distinct physical nodes"
-                );
-                (projection, "::tiforth_sql_projection::SqlFragment")
-            }
+            // A chain of members is one stage, which its label names.
+            "Selection" | "Projection" | "FilterProjection" | "Limit" => fragment_root(),
             _ => panic!("{label}: unknown shared stage {stage}"),
         };
         assert!(
@@ -275,6 +300,7 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         opened.is_empty(),
         "{label}: unaccounted shared executor opens {opened:?}"
     );
+    actual.extend(members);
     actual.sort_unstable();
     let mut expected = expected.to_vec();
     expected.sort_unstable();
@@ -1169,7 +1195,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         // The rows TiForth hands on before a failing row, where Go drops the
         // chunk that holds it (TiForth docs/bp-operator-contract.md, "A row's
         // error travels with its batch"); go_row_comparison still compares Go's.
+        // LIMIT can settle that error too: `selected_error` is null then.
         let selected_rows = spec.get("rows_before_error").filter(|_| enabled);
+        let selected_error = spec.get("selected_error").filter(|_| enabled);
         let mut expected = go["rows"].as_array().unwrap().clone();
         if spec["unordered"] == true {
             observed.sort_by_cached_key(Value::to_string);
@@ -1187,6 +1215,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
                 None => assert_eq!(observed, expected, "{id}/{mode} Go rows"),
             }
             assert_eq!(names, go["field_names"], "{id}/{mode} Go field names");
+            let expected_error = selected_error.unwrap_or(expected_error);
             assert_eq!(actual_error, expected_error, "{id}/{mode} Go terminal");
         }
         Some(json!({
@@ -1296,7 +1325,8 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
             resources = RETAINED.with_borrow_mut(Value::take);
             assert!(
                 resources["released_on_other_thread"] == true
-                    && resources["retained_value"] == rows[1][1]
+                    && resources["retained_value"] == rows[1][1],
+                "{id}/{mode}: {resources}, {rows:?}"
             );
             resources["retained_row"] = rows[1].clone();
             resources["adapter_account_available"] = json!(true);
@@ -1479,12 +1509,14 @@ fn selection_with_two_tasks_requested() {
         )
         .unwrap();
         let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        assert_eq!(rows, *spec["go"]["rows"].as_array().unwrap());
+        // Without ORDER BY, two tasks return their rows in either order.
+        let sorted = |mut rows: Vec<Value>| {
+            rows.sort_by_cached_key(Value::to_string);
+            rows
+        };
+        let expected = spec["go"]["rows"].as_array().unwrap();
+        assert_eq!(sorted(rows.clone()), sorted(expected.clone()), "{id}");
         let physical_opens = || events.iter().filter_map(|e| e.strip_prefix("open_plan "));
-        assert!(
-            physical_opens().all(|e| !e.ends_with("::tiforth_sql_push::SqlPush")),
-            "{id}: unexpected push executor: {events:?}"
-        );
         assert_eq!(
             physical_opens()
                 .filter(|e| e.contains("::selection::SelectionExec<"))
@@ -1492,11 +1524,7 @@ fn selection_with_two_tasks_requested() {
             usize::from(!enabled),
             "{id}: native Selection opens: {events:?}"
         );
-        let expected_shared: &[&str] = if enabled {
-            &["Selection", "Projection"]
-        } else {
-            &[]
-        };
+        let expected_shared: &[&str] = if enabled { &["Push"] } else { &[] };
         check_shared_opens(&events, expected_shared, id);
         let diagnostics: Vec<_> = ctx
             .take_warnings()
@@ -1506,6 +1534,28 @@ fn selection_with_two_tasks_requested() {
         ctx.statement_memory().finish_statement();
         results[id] = json!({"sql":sql, "requested_tasks":requested, "single_range":single_range,
             "fields":fields, "rows":rows, "chunks":chunks, "events":events, "diagnostics":diagnostics});
+
+        // The statement's order comes from the read alone, which the push
+        // route's two tasks would lose.
+        let ctx = fixture.ctx(spec);
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        collect_query(
+            &format!("{sql} ORDER BY _tidb_rowid"),
+            &fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        )
+        .unwrap();
+        ctx.statement_memory().finish_statement();
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        assert_eq!(rows, *expected, "{id}: ordered read");
+        let has = |suffix: &str| events.iter().any(|event| event.ends_with(suffix));
+        assert!(!has(" Sort") && !has("::SqlPush"), "{id}: {events:?}");
+        assert_eq!(has("::SqlFragment"), enabled, "{id}: {events:?}");
     }
     assert_eq!(results.as_object().unwrap().len(), 2);
     fs::write(
@@ -1594,13 +1644,16 @@ fn selection_child_chunk_boundaries() {
     let mode = env::var("TIDB_TIFORTH_ENABLED").unwrap();
     let enabled = mode == "on" && cfg!(feature = "tiforth");
     assert!(matches!(mode.as_str(), "off" | "on"));
-    let numeric = (0..=32)
-        .map(|id| {
-            let a = if id == 32 { i64::MAX } else { 0 };
-            format!("({a},1,3,{id})")
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+    // 33 rows, of which `a + b` is out of range on one.
+    let fails_at = |failing: i64| {
+        (0..=32)
+            .map(|id| {
+                let a = if id == failing { i64::MAX } else { 0 };
+                format!("({a},1,3,{id})")
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     let text = (0..=64)
         .map(|id| {
             let start = if id == 64 { "1late" } else { "1" };
@@ -1608,13 +1661,14 @@ fn selection_child_chunk_boundaries() {
         })
         .collect::<Vec<_>>()
         .join(",");
-    // These are the pinned Go results for the identical inputs. Rust TiDB's
-    // local fixture uses the test database, which also appears in SQL errors.
+    // These are the pinned Go results for the identical inputs; those of LIMIT
+    // 33 and of no LIMIT are Go TiDB v7.4.0's. Rust TiDB's local fixture uses
+    // the test database, which also appears in SQL errors.
     let before_end = json!({
         "id": "selection/limit_before_child_end",
         "setup": [
             "CREATE TABLE fatal(a BIGINT,b BIGINT,lim BIGINT,id BIGINT)",
-            format!("INSERT INTO fatal VALUES {numeric}"),
+            format!("INSERT INTO fatal VALUES {}", fails_at(32)),
         ],
         "blacklist": ["lt", "plus"],
         "sql": "SELECT id FROM fatal WHERE (a+b)<lim LIMIT 31",
@@ -1622,15 +1676,38 @@ fn selection_child_chunk_boundaries() {
         "handoff_rows": 31,
         "go": {"rows": (0..31).map(|id| [id]).collect::<Vec<_>>(), "field_names": ["id"], "error": null},
     });
+    // Go's Selection reads its next child chunk before it finds its parent
+    // full, so a LIMIT that the first chunk satisfies still fails on the row
+    // after it. TiForth follows Go's row at a time (`unBatchedNext`), where
+    // LIMIT stops reading first and settles that error; a LIMIT that needs the
+    // row does not (docs/bp-operator-contract.md, #refine:#189).
     let mut at_end = before_end.clone();
     at_end["id"] = json!("selection/limit_at_child_end");
     at_end["sql"] = json!("SELECT id FROM fatal WHERE (a+b)<lim LIMIT 32");
-    at_end["handoff_rows"] = json!(0);
+    at_end["handoff_rows"] = json!(32);
     at_end["go"]["rows"] = json!([]);
     at_end["go"]["error"] = json!({
         "code": 1690, "sqlstate": "22003",
         "message": "BIGINT value is out of range in '(test.fatal.a + test.fatal.b)'",
     });
+    let before = |rows: usize| json!((0..rows).map(|id| [id]).collect::<Vec<_>>());
+    at_end["rows_before_error"] = before(32);
+    let mut past_end = at_end.clone();
+    past_end["id"] = json!("selection/limit_past_child_end");
+    past_end["sql"] = json!("SELECT id FROM fatal WHERE (a+b)<lim LIMIT 33");
+    // The rows before the failing one go to the client before its error, where
+    // Go drops them with its chunk (docs/requirements.md, "Design decisions at
+    // semantic boundaries").
+    let mut no_limit = past_end.clone();
+    no_limit["id"] = json!("selection/error_at_child_start");
+    no_limit["sql"] = json!("SELECT id FROM fatal WHERE (a+b)<lim");
+    no_limit["stage"] = json!("FilterProjection");
+    let mut inside = no_limit.clone();
+    inside["id"] = json!("selection/error_inside_child_chunk");
+    inside["setup"][1] = json!(format!("INSERT INTO fatal VALUES {}", fails_at(9)));
+    inside["handoff_rows"] = json!(9);
+    inside["rows_before_error"] = before(9);
+    at_end["selected_error"] = Value::Null;
     let write = json!({
         "id": "selection/strict_write_at_child_end",
         "setup": [
@@ -1643,9 +1720,8 @@ fn selection_child_chunk_boundaries() {
         "write": true,
         "strict": true,
         "readback": "SELECT id FROM boundary_dst",
-        "stage": "Selection",
-        "extra_stages": ["Projection"],
-        "handoff_rows": 32,
+        "stage": "FilterProjection",
+        "handoff_rows": 64,
         "go": {"rows": [], "field_names": [], "error": {
             "code": 1292, "sqlstate": "22007", "message": "Truncated incorrect INTEGER value: '1late'",
         }},
@@ -1653,13 +1729,23 @@ fn selection_child_chunk_boundaries() {
     let mut records = Vec::new();
     for (spec, inputs, outputs) in [
         (before_end, &[32][..], &[31][..]),
-        (at_end, &[32, 1][..], &[][..]),
-        (write, &[32, 32, 1][..], &[32][..]),
+        (at_end, &[32][..], &[32][..]),
+        (past_end, &[32, 1][..], &[32][..]),
+        // A FilterProjection traces no reader chunk.
+        (no_limit, &[][..], &[32][..]),
+        (inside, &[][..], &[9][..]),
+        // The write takes every row before the failing one, as Go's row at a
+        // time does, and rolls back.
+        (write, &[][..], &[32, 32][..]),
     ] {
         let record = run_case(&spec, &mut Fixture::new(), &mode);
         let result = &record["result"];
-        assert_eq!(result["rows"], spec["go"]["rows"], "{}", spec["id"]);
-        assert_eq!(result["error"], spec["go"]["error"], "{}", spec["id"]);
+        for (key, selected) in [("rows", "rows_before_error"), ("error", "selected_error")] {
+            let expected = spec.get(selected).filter(|_| enabled);
+            let expected = expected.unwrap_or(&spec["go"][key]);
+            assert_eq!(result[key], *expected, "{}: {key}", spec["id"]);
+        }
+        let stage = spec["stage"].as_str().unwrap();
         let trace_rows = |prefix: &str| {
             result["events"]
                 .as_array()
@@ -1678,13 +1764,13 @@ fn selection_child_chunk_boundaries() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            trace_rows("TiForth SQL Selection input "),
+            trace_rows(&format!("TiForth SQL {stage} input ")),
             if enabled { inputs } else { &[][..] },
             "{}: actual reader chunks",
             spec["id"],
         );
         assert_eq!(
-            trace_rows("TiForth SQL Selection output "),
+            trace_rows(&format!("TiForth SQL {stage} output ")),
             if enabled { outputs } else { &[][..] },
             "{}: completed handoffs",
             spec["id"],
@@ -2105,6 +2191,7 @@ fn system_allocator() {
 
 #[path = "host_parity_bounded.rs"]
 mod bounded;
+pub(crate) use bounded::ru;
 
 #[path = "host_parity_meters.rs"]
 mod meters;

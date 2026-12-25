@@ -115,11 +115,6 @@ impl RouteSet {
     }
 
     #[must_use]
-    pub(super) const fn without(self, route: Route) -> RouteSet {
-        RouteSet(self.0 & !route.bit())
-    }
-
-    #[must_use]
     pub(super) const fn union(self, other: RouteSet) -> RouteSet {
         RouteSet(self.0 | other.0)
     }
@@ -207,9 +202,6 @@ pub(super) struct RouteEdge {
     /// apart from the pool edge itself when its child reads only leaf
     /// readers (`child_edge`, #34 item 3).
     pub(super) under_pool: bool,
-    /// The expression at a recursive entry, or its composed Selection.
-    /// Does not propagate into ordinary children.
-    pub(super) reopen_cte: bool,
     pub(super) open: Open,
     pub(super) pull: Pull,
 }
@@ -224,7 +216,6 @@ impl RouteEdge {
             in_shuffle: false,
             shuffle_worker: false,
             under_pool: false,
-            reopen_cte: false,
             open: Open::Once,
             pull: Pull::Caller,
         }
@@ -239,7 +230,6 @@ impl RouteEdge {
             in_shuffle: false,
             shuffle_worker: false,
             under_pool: false,
-            reopen_cte: false,
             open,
             pull,
         }
@@ -259,15 +249,6 @@ impl RouteEdge {
             self.grants.union(self.statement_wide)
         }
     }
-
-    /// This edge after the parent has already offered `route` to the child
-    /// itself, so the child's own build does not offer it again. Example:
-    /// the V2 HashJoin's `select_aggregate` before it builds the child.
-    #[must_use]
-    pub(super) const fn without(mut self, route: Route) -> RouteEdge {
-        self.grants = self.grants.without(route);
-        self
-    }
 }
 
 /// The role a child has in its parent's build. Together with the parent
@@ -281,13 +262,6 @@ pub(super) enum Role {
     /// A HashAgg's native child. `parallel`: the native HashAgg has partial
     /// workers, so its fetcher thread pulls the child.
     HashAggChild { parallel: bool },
-    /// The child a Projection builds through `build_projection_child`
-    /// because it is not the Selection the Projection composes with.
-    ProjectionChild,
-    /// The Selection a Projection composes with (directly below it, or below
-    /// a pushed LIMIT). `build_selection` builds it without
-    /// `build_with_state`.
-    ComposedSelection,
     /// A reader that a TiForth route builds and reads itself. Examples: the
     /// window partition route's reader, the push route's second reader, and
     /// the COUNT/aggregate route's reader.
@@ -312,7 +286,7 @@ pub(super) enum Role {
     /// A CTE's seed part.
     CteSeed,
     /// A CTE's recursive part.
-    CteRecursive { expressions: RouteSet },
+    CteRecursive,
     /// A Shuffle's data source.
     ShuffleSource,
     /// A Shuffle's worker subtree, built once per worker.
@@ -391,17 +365,7 @@ pub(super) fn child_edge(
     }
     let granted = |route: Route| here.contains(route);
     let mut grants = RouteSet::EMPTY;
-    let mut reopen_cte = false;
     match (parent, role) {
-        // These grants are local to a worker with a retained delta reader.
-        // Even a direct-column Projection cannot pass them to a child.
-        (PhysicalPlan::CTE(_), Role::CteRecursive { expressions })
-            if !incoming.in_shuffle && !incoming.under_pool =>
-        {
-            grants = expressions;
-            reopen_cte = grants != RouteSet::EMPTY;
-        }
-        (_, Role::Child) if incoming.reopen_cte => {}
         (PhysicalPlan::Projection(projection), Role::Child) => {
             let direct = projection.exprs.iter().all(
                 |expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()),
@@ -424,18 +388,6 @@ pub(super) fn child_edge(
                     granted(Route::HashJoin) && direct && (to_projection || to_join),
                 )
                 .with_if(Route::Count, granted(Route::Count) && direct && to_join);
-        }
-        (PhysicalPlan::Projection(_), Role::ProjectionChild) => {
-            let pull = granted(Route::Projection) && granted(Route::Selection);
-            grants = grants.with_if(
-                Route::Selection,
-                pull && matches!(child, PhysicalPlan::Limit(_)),
-            );
-        }
-        (PhysicalPlan::Projection(_), Role::ComposedSelection) => {
-            reopen_cte = incoming.reopen_cte;
-            let pull = granted(Route::Projection) && granted(Route::Selection);
-            grants = grants.with_if(Route::Selection, pull);
         }
         (PhysicalPlan::Limit(_), Role::Child) => {
             grants = grants.with_if(
@@ -531,7 +483,6 @@ pub(super) fn child_edge(
         in_shuffle,
         shuffle_worker,
         under_pool,
-        reopen_cte,
         open,
         pull,
     }
@@ -558,7 +509,7 @@ pub(super) fn is_leaf_reader(plan: &PhysicalPlan) -> bool {
 /// natively above every route (a native Projection runs its workers on the
 /// pool). Operators that submit to the pool (the V2 HashJoin, TopN, a
 /// Projection lower down) and every other operator end the chain.
-fn reads_only_leaf_readers(plan: &PhysicalPlan) -> bool {
+pub(super) fn reads_only_leaf_readers(plan: &PhysicalPlan) -> bool {
     let mut node = plan;
     let mut top = true;
     loop {
@@ -583,9 +534,7 @@ fn reads_only_leaf_readers(plan: &PhysicalPlan) -> bool {
 /// reading of the executors, from the #35 edge inventory.
 pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
     match role {
-        Role::Child | Role::ProjectionChild | Role::ComposedSelection | Role::MergeJoin { .. } => {
-            (Open::Once, Pull::Caller)
-        }
+        Role::Child | Role::MergeJoin { .. } => (Open::Once, Pull::Caller),
         Role::HashAggChild { parallel } => (
             Open::Once,
             if parallel { Pull::Thread } else { Pull::Caller },
@@ -632,7 +581,7 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
         // The thread of whichever CTE reader first pulls (the inventory
         // leaves a shared producer's thread open).
         Role::CteSeed => (Open::Once, Pull::Caller),
-        Role::CteRecursive { .. } => (Open::Reopened, Pull::Caller),
+        Role::CteRecursive => (Open::Reopened, Pull::Caller),
     }
 }
 
@@ -643,8 +592,6 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
 pub(super) struct RoutePolicy {
     pub(super) enabled: bool,
     routes: RouteSet,
-    /// The COUNT route's mode, `Some` exactly when `routes` has COUNT.
-    count_mode: Option<super::tiforth_sql_count::Mode>,
     /// Why a route is missing from `routes` (`missing`).
     narrowed: Narrowed,
 }
@@ -676,7 +623,6 @@ impl RoutePolicy {
             } else {
                 RouteSet::EMPTY
             },
-            count_mode: enabled.then(super::tiforth_sql_count::mode),
         }
     }
 
@@ -686,7 +632,6 @@ impl RoutePolicy {
             routes: RouteSet::EMPTY
                 .with_if(Route::Projection, enabled)
                 .with_if(Route::Selection, enabled),
-            count_mode: None,
             narrowed: Narrowed {
                 dml_source: true,
                 ..Narrowed::default()
@@ -700,7 +645,6 @@ impl RoutePolicy {
     pub(super) fn restrict_to(mut self, eligible: RouteSet) -> Self {
         self.narrowed.restricted = self.routes.difference(eligible);
         self.routes = self.routes.intersection(eligible);
-        self.count_mode = self.count_mode.filter(|_| eligible.contains(Route::Count));
         self
     }
 
@@ -711,7 +655,6 @@ impl RoutePolicy {
             routes: self
                 .routes
                 .intersection(RouteSet::APPLY_INNER.union(RouteSet::APPLY_WORKER_WIDE)),
-            count_mode: self.count_mode,
             narrowed: Narrowed {
                 apply_worker: true,
                 ..self.narrowed
@@ -745,11 +688,6 @@ impl RoutePolicy {
     /// The routes a node built on `edge` may take: `allows && admits`.
     pub(super) const fn routes_at(&self, edge: &RouteEdge) -> RouteSet {
         self.routes.intersection(edge.admitted())
-    }
-
-    /// The COUNT route's mode, if a node with `here` may take it.
-    pub(super) fn count_mode_at(&self, here: RouteSet) -> Option<super::tiforth_sql_count::Mode> {
-        self.count_mode.filter(|_| here.contains(Route::Count))
     }
 
     #[cfg(test)]
@@ -885,9 +823,6 @@ mod missing_tests {
         for route in Route::ALL {
             assert!(policy.allows(route), "{route:?}");
         }
-        assert!(RoutePolicy::for_statement(true)
-            .count_mode_at(RouteSet::ALL)
-            .is_some());
     }
 
     #[test]

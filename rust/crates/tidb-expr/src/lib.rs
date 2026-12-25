@@ -138,19 +138,41 @@ pub fn plan_tiforth_calls(expressions: &mut [expression::Expression]) {
 /// builds the executor tree; an executor's copy of an expression never does.
 /// `statement` is the executing statement: a call over a parameter whose
 /// value this execution types otherwise than the cached plan did is typed
-/// with its settings. Does nothing unless [`plans_tiforth_calls`]. An error
-/// is internal: the execution fails with it.
+/// with its settings. Does nothing unless [`plans_execution_calls`] for
+/// `enabled`, the statement's own switch. An error is internal: the
+/// execution fails with it.
 pub fn plan_tiforth_calls_for_execution(
     expressions: &mut [expression::Expression],
     statement: &dyn tidb_exprctx::Columns,
+    enabled: bool,
 ) -> Result<(), String> {
     #[cfg(feature = "tiforth-binding")]
-    if tiforth_binding::plans_final_calls() {
+    if tiforth_binding::plans_execution_calls(enabled) {
+        if enabled {
+            // A node with TiForth off optimized the plan and planned no call.
+            tiforth_binding::plan_unplanned(expressions);
+        }
         return tiforth_binding::plan_for_execution(expressions, statement);
     }
     #[cfg(not(feature = "tiforth-binding"))]
-    let _ = (expressions, statement);
+    let _ = (expressions, statement, enabled);
     Ok(())
+}
+
+/// Whether an execution plans TiForth calls
+/// ([`plan_tiforth_calls_for_execution`]): where the end of
+/// `physical_optimize` does ([`plans_tiforth_calls`]), and for a statement
+/// that turns TiForth on (`enabled`) on a node that has it off.
+pub fn plans_execution_calls(enabled: bool) -> bool {
+    #[cfg(feature = "tiforth-binding")]
+    {
+        tiforth_binding::plans_execution_calls(enabled)
+    }
+    #[cfg(not(feature = "tiforth-binding"))]
+    {
+        let _ = enabled;
+        false
+    }
 }
 #[cfg(feature = "tiforth-binding")]
 pub mod tiforth_scalar;

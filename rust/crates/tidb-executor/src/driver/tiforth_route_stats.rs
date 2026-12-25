@@ -21,7 +21,7 @@
 //! receipt is recorded, its close record (`tiforth_routes::Closes`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
@@ -60,7 +60,9 @@ impl BuildState {
 /// its time is the time of the route's `Next` they were handed up in (or,
 /// handed up between two, the next one's).
 pub(super) struct SegmentStats {
-    stats: Arc<dyn ExecutorRuntimeStats>,
+    stats: OnceLock<Arc<dyn ExecutorRuntimeStats>>,
+    /// Where [`Self::built`] counts one more executor of the plan id.
+    source: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i32)>,
     pending: Mutex<Pending>,
 }
 
@@ -75,9 +77,34 @@ impl SegmentStats {
     /// The segment recording into `stats`.
     pub(super) fn of(stats: Arc<dyn ExecutorRuntimeStats>) -> Arc<Self> {
         Arc::new(Self {
-            stats,
+            stats: OnceLock::from(stats),
+            source: None,
             pending: Mutex::default(),
         })
+    }
+
+    /// The segment recording into `plan_id`'s stats of `source` once it is
+    /// [`Self::built`]: an index join builds one executor per inner task.
+    pub(super) fn per_build(
+        source: &Arc<dyn ExecutorRuntimeStatsSource>,
+        plan_id: i32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            stats: OnceLock::new(),
+            source: Some((source.clone(), plan_id)),
+            pending: Mutex::default(),
+        })
+    }
+
+    pub(super) fn built(&self) {
+        if let Some(stats) = self
+            .source
+            .as_ref()
+            .and_then(|(source, plan_id)| source.for_executor(i64::from(*plan_id)))
+        {
+            // Every executor of a plan id gets the same stats.
+            let _ = self.stats.set(stats);
+        }
     }
 
     /// `pages` pages of `rows` rows in all handed up (a segment's end is a
@@ -105,9 +132,12 @@ impl SegmentStats {
             }
             std::mem::take(&mut *pending)
         };
-        self.stats.record_next(pending.time, pending.rows);
+        let Some(stats) = self.stats.get() else {
+            return;
+        };
+        stats.record_next(pending.time, pending.rows);
         for _ in 1..pending.loops {
-            self.stats.record_next(Duration::ZERO, 0);
+            stats.record_next(Duration::ZERO, 0);
         }
     }
 }
@@ -328,8 +358,8 @@ pub(super) struct RouteStats {
     segments: Vec<Arc<SegmentStats>>,
     /// Go `ProjectionExec.Close`'s `Concurrency` registration of a routed
     /// Projection: the statement's stats, the plan id and the native
-    /// ProjectionExec's workers.
-    concurrency: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64, usize)>,
+    /// ProjectionExec's workers. One for each Projection of the route.
+    concurrency: Vec<(Arc<dyn ExecutorRuntimeStatsSource>, i64, usize)>,
     /// Go `HashAggExec.Close`'s `HashAggRuntimeStats` of the parallel
     /// HashAgg a route replaces: the statement's stats, the plan id and the
     /// native partial and final workers.
@@ -369,10 +399,12 @@ impl RouteStats {
         workers: usize,
     ) -> Self {
         if !state.untraced {
-            self.concurrency = state
-                .executor_runtime_stats_source
-                .clone()
-                .map(|source| (source, i64::from(plan_id), workers));
+            self.concurrency.extend(
+                state
+                    .executor_runtime_stats_source
+                    .clone()
+                    .map(|source| (source, i64::from(plan_id), workers)),
+            );
         }
         self
     }
@@ -445,7 +477,7 @@ impl RouteStats {
     pub(super) fn wrap(self, executor: Box<dyn Executor>) -> Box<dyn Executor> {
         if self.mirrors.is_empty()
             && self.segments.is_empty()
-            && self.concurrency.is_none()
+            && self.concurrency.is_empty()
             && self.hash_agg.is_none()
             && self.boundary.is_none()
         {
@@ -466,7 +498,9 @@ impl RouteStats {
             stats.record_open(elapsed);
         }
         for segment in &self.segments {
-            segment.stats.record_open(elapsed);
+            if let Some(stats) = segment.stats.get() {
+                stats.record_open(elapsed);
+            }
         }
     }
 
@@ -486,12 +520,14 @@ impl RouteStats {
         // Close): recorded with no time of their own.
         for segment in &self.segments {
             segment.route_next(Duration::ZERO);
-            segment.stats.record_close(elapsed);
+            if let Some(stats) = segment.stats.get() {
+                stats.record_close(elapsed);
+            }
         }
         for stats in &self.mirrors {
             stats.record_close(elapsed);
         }
-        if let Some((source, plan_id, workers)) = &self.concurrency {
+        for (source, plan_id, workers) in &self.concurrency {
             let stats = tidb_execdetails::RuntimeStatsWithConcurrencyInfo::default();
             stats.set_concurrency_info(vec![tidb_execdetails::ConcurrencyInfo::new(
                 "Concurrency",
@@ -767,7 +803,7 @@ mod tests {
         assert!(
             route.mirrors.is_empty()
                 && route.segments.is_empty()
-                && route.concurrency.is_none()
+                && route.concurrency.is_empty()
                 && route.hash_agg.is_none()
                 && route.boundary.is_none()
         );

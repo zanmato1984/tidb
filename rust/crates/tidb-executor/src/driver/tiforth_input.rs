@@ -79,11 +79,7 @@ impl Input {
     /// whose every field is nullable (`input_fields_from`), so each page
     /// takes its NULLs from the chunk (`input_page`).
     #[cfg(feature = "tiforth-product-hash-agg")]
-    pub(super) fn typed(
-        memory: HostMemory,
-        schema: Arc<Schema>,
-        native: Arc<[FieldType]>,
-    ) -> Self {
+    pub(super) fn typed(memory: HostMemory, schema: Arc<Schema>, native: Arc<[FieldType]>) -> Self {
         Self {
             memory,
             layout: Layout::Native(native),
@@ -114,14 +110,8 @@ impl Input {
                 // The schema is built once at bind time; each page is
                 // converted under that `Arc<Schema>`, so the per-page cost
                 // is one reference count: no new `Schema` and no second batch.
-                tiforth_sql_projection::input_page(
-                    chunk,
-                    &self.schema,
-                    native,
-                    &self.memory,
-                    inlet,
-                )
-                .map_err(HashAggError::Arrow)
+                tiforth_sql_projection::input_page(chunk, &self.schema, native, &self.memory, inlet)
+                    .map_err(HashAggError::Arrow)
             }
         }
     }

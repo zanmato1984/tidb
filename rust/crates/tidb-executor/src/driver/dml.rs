@@ -891,6 +891,11 @@ fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                 } else {
                     BuildVisits::Discard
                 },
+                if operator.eq_ignore_ascii_case("Insert") {
+                    super::physical_builder::StatementRole::InsertSource
+                } else {
+                    super::physical_builder::StatementRole::UpdateDeleteSource
+                },
             )
             .map_err(super::planner_error_to_driver)?,
         ),

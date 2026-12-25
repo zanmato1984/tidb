@@ -118,7 +118,7 @@ impl Fixture {
     /// opened) with `grants` on, as `query_build_state` reads them, with
     /// each node's receipt.
     fn table(&self, sql: &str, grants: &[Route], tune: Tune) -> Vec<String> {
-        let ctx = self.ctx(tune);
+        let ctx = self.ctx(tune).with_tiforth_enabled(!grants.is_empty());
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -189,8 +189,10 @@ fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
         ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", ALL_ON, v2),
         ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", ALL_ON, v2),
         // The Projection is not at the top of the probe child (RAND keeps it
-        // below the HashAgg), so the child stays native.
+        // below the HashAgg), so it stays native; the join's HashAgg child
+        // takes its route whatever it reads.
         ("hashjoin_v2_probe_lower_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT s AS a, COUNT(*) AS c FROM (SELECT v + RAND() AS s FROM u) p GROUP BY s) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_agg_over_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_AGG() HASH_JOIN(a, b) */ a.a, COUNT(b.v) AS c FROM u a JOIN pk b ON a.b = b.k GROUP BY a.a) r ON l.a = r.a", ALL_ON, v2),
         // An IndexLookUp reads on its own workers, so the probe child over it
         // takes the edge's routes.
         ("hashjoin_v2_probe_index_lookup", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM ix USE INDEX (ik) WHERE k > 5) r ON l.a = r.a", ALL_ON, v2),
@@ -304,12 +306,13 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         &ctx,
     )
     .unwrap();
-    let window_only: &[Route] = &[Route::Window];
     let run = |grants: &[Route], fail_read: bool| {
-        let mut ctx = fixture.ctx(Tune {
-            window_concurrency: 4,
-            ..Tune::default()
-        });
+        let mut ctx = fixture
+            .ctx(Tune {
+                window_concurrency: 4,
+                ..Tune::default()
+            })
+            .with_tiforth_enabled(!grants.is_empty());
         if fail_read {
             ctx = ctx.with_txn_store(Box::new(
                 fixture.store.clone().with_client(Arc::new(ReadError)),
@@ -368,13 +371,13 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
                 .count(),
             1
         );
-        // The root Projection above the outer Sort has its own grant. Only
-        // the all-routes control may use it. Nothing inside Shuffle may route.
+        // The root Projection above the outer Sort takes its own route.
+        // Nothing inside Shuffle may route.
         let routes: Vec<_> = events
             .iter()
             .filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_"))
             .collect();
-        if grants == ALL_ON {
+        if !grants.is_empty() {
             assert_eq!(routes.len(), 1, "{events:#?}");
             assert!(
                 routes[0].starts_with(&format!("open_plan {} ", plan.id())),
@@ -401,10 +404,8 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
     let error = run(&[], true);
     assert!(error.0.is_empty());
     assert_eq!(error.1.as_ref().unwrap().code, 1205);
-    for grants in [window_only, ALL_ON] {
-        assert_eq!(run(grants, false), native);
-        assert_eq!(run(grants, true), error);
-    }
+    assert_eq!(run(ALL_ON, false), native);
+    assert_eq!(run(ALL_ON, true), error);
     assert_eq!(run(&[], false), native);
 }
 
@@ -496,10 +497,10 @@ fn route_causes() {
             &[("HashJoin_", "native:R11:edge.not_granted")],
         ),
         (
-            "SELECT v + w FROM t WHERE a > 5",
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM pk",
             SELECTION_ONLY,
             v1,
-            &[("Projection_", "native:R55:policy.test_restriction")],
+            &[("Window_", "native:R55:policy.test_restriction")],
         ),
         (
             "SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk",
@@ -577,12 +578,8 @@ fn hash_agg_reads_any_child() {
     for (sql, expected) in cases {
         let table = fixture.table(sql, ALL_ON, v1);
         for (plan, route) in *expected {
-            let found = table.iter().any(|line| {
-                line.trim_start().trim_start_matches("+ ").starts_with(plan)
-                    && line.contains(&format!(" route={route}"))
-            });
             assert!(
-                found,
+                table.iter().any(|line| runs_as(&table, line, plan, route)),
                 "{sql}: no {plan} with route={route} in\n{}",
                 table.join("\n")
             );
@@ -602,41 +599,68 @@ fn hash_agg_reads_any_child() {
     }
 }
 
+/// Whether `line` is a `plan` node of `route`, itself or as a member of the
+/// segment of a node of `route`.
+fn runs_as(table: &[String], line: &str, plan: &str, route: &str) -> bool {
+    let node = |line: &str| line.trim_start().trim_start_matches("+ ").to_owned();
+    let of = |line: &str| {
+        let (_, route) = line.split_once(" route=")?;
+        route.split_whitespace().next().map(str::to_owned)
+    };
+    if !node(line).starts_with(plan) {
+        return false;
+    }
+    let taken = of(line);
+    let root = taken
+        .as_deref()
+        .and_then(|taken| taken.strip_prefix("folded:"));
+    match root {
+        Some(root) => table.iter().any(|line| {
+            node(line)
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name.ends_with(&format!("_{root}")))
+                && of(line).as_deref() == Some(route)
+        }),
+        None => taken.as_deref() == Some(route),
+    }
+}
+
 const EXPECTED: &str = "\
 == scalar_projection_selection
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-+ Selection_7 route=tiforth
++ Selection_7 route=folded:4
 == scalar_projection_selection_pull
 Projection_4 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller route=tiforth
   TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-+ Selection_7 route=tiforth
++ Selection_7 route=folded:4
 == direct_projection_selection
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  Selection_7 grants=..S.... sw=.....WA shuffle=0 allowed=..S..WA open=Once pull=Caller route=tiforth
-    TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+  TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
++ Selection_7 route=folded:4
 == selection_only
 Selection_7 grants=..S.... sw=....... shuffle=0 allowed=..S.... open=Once pull=Caller route=tiforth
   TableReader_6 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Caller route=host
 == limit_selection
-Limit_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R44:limit.no_route
-  Selection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-    TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+Limit_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
++ Selection_13 route=folded:8
 == projection_limit_selection_push
 Projection_7 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-+ Selection_13 route=tiforth
-+ Limit_8 route=native:R44:limit.no_route
++ Limit_8 route=folded:7
++ Selection_13 route=folded:7
 == projection_limit_selection_pull
 Projection_7 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller route=tiforth
-  Limit_8 grants=..S.... sw=.....WA shuffle=0 allowed=..S..WA open=Once pull=Caller route=native:R44:limit.no_route
-    Selection_13 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller route=tiforth
-      TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
++ Limit_8 route=folded:7
++ Selection_13 route=folded:7
 == projection_offset_limit_selection
 Projection_7 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  Limit_8 grants=..S.... sw=.....WA shuffle=0 allowed=..S..WA open=Once pull=Caller route=native:R44:limit.no_route
-    Selection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-      TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
++ Limit_8 route=folded:7
++ Selection_13 route=folded:7
 == mapped_projection
 Projection_5 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_7 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
@@ -647,7 +671,7 @@ HashAgg_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Cal
 == hash_agg
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_10 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
-+ HashAgg_9 route=tiforth
++ HashAgg_9 route=folded:4
 == stream_agg
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   StreamAgg_10 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
@@ -676,42 +700,42 @@ Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
         TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
 == hashjoin_v1
 HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-  TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller route=host
-  TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller route=host
+  TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
+  TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
 == hashjoin_v2
 HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-  TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool route=host
-  TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=host
+  TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=host
+  TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v1_projected
 Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_10 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-    TableReader_13 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller route=host
-    TableReader_16 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Caller route=host
+    TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
+    TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
 == hashjoin_v2_agg_children
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
-    TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
-+ HashAgg_22 route=tiforth
-+ HashAgg_32 route=tiforth
+    HashAgg_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
+      TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
+    HashAgg_32 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+      TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
 == hashjoin_v2_probe_selection
 Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    Selection_18 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool route=tiforth
+    Selection_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
       TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=host
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v2_probe_projection
 Projection_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_13 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    Projection_14 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool route=tiforth
+    Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
       TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=host
-+ Selection_18 route=tiforth
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
++ Selection_18 route=folded:14
 == hashjoin_v2_probe_join
 HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-  TableReader_25 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=host
-  Selection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool route=native:R12:edge.shared_pool
-    Limit_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:limit.no_route
+  TableReader_25 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+  Selection_26 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=native:R12:edge.shared_pool
+    Limit_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R12:edge.shared_pool
       HashJoin_31 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R12:edge.shared_pool
         Selection_41 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=native:R12:edge.shared_pool
           TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
@@ -719,31 +743,39 @@ HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=C
 == hashjoin_v2_probe_topn
 Projection_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_17 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    Selection_18 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool route=native:R12:edge.shared_pool
+    Selection_18 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=native:R12:edge.shared_pool
       TopN_19 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:top_n.no_route
         Selection_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R12:edge.shared_pool
           TableReader_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-    TableReader_35 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=host
+    TableReader_35 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v2_probe_lower_projection
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R41:hashjoin.key_signature
-    Projection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=native:R12:edge.shared_pool
-      TableReader_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-    Projection_23 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=tiforth
+    HashAgg_16 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=tiforth
+      Projection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=native:R12:edge.shared_pool
+        TableReader_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+    Projection_23 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-+ HashAgg_16 route=tiforth
+== hashjoin_v2_probe_agg_over_join
+Projection_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_18 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+    HashAgg_24 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=tiforth
+      HashJoin_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=native:R12:edge.shared_pool
+        TableReader_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
+        TableReader_32 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool route=host
 == hashjoin_v2_probe_index_lookup
 Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    IndexLookUp_18 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Pool route=host
-    TableReader_21 grants=.PSUJ.. sw=.....WA shuffle=0 allowed=.PSUJWA open=Once pull=Lane route=host
+    IndexLookUp_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=host
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v1_agg_children
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
-    TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
-+ HashAgg_22 route=tiforth
-+ HashAgg_32 route=tiforth
+    HashAgg_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+      TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
+    HashAgg_32 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+      TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
 == merge_join
 MergeJoin_11 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R52:merge_join.no_route
   Sort_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:sort.no_route
@@ -763,11 +795,11 @@ Apply_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Call
 == apply_serial_window_native_over_sort
 Apply_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host /match=native:R13:apply.match
   TableReader_19 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
-  Limit_22 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller route=native:R44:limit.no_route
-    Selection_23 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller route=tiforth
-      Window_24 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R45:window.source
-        Sort_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R44:sort.no_route
-          TableReader_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
+  Limit_22 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Reopened pull=Caller route=tiforth
+    Window_24 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R45:window.source
+      Sort_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R44:sort.no_route
+        TableReader_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
++ Selection_23 route=folded:22
 == apply_serial_window_routed
 Sort_19 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R44:sort.no_route
   Projection_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
@@ -805,11 +837,11 @@ Union_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Calle
   TableReader_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=host
 == recursive_cte
 CTEFullScan_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
-  Projection_11 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
+  Projection_11 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
     TableDual_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-  Projection_13 grants=.PS.... sw=.....WA shuffle=0 allowed=.PS..WA open=Reopened pull=Caller route=native:R26:projection.catalog:castintasint
-    CTETable_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
-+ Selection_14 route=native:R15:selection.recursive_composition
+  Projection_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R26:projection.catalog:castintasint
+    Selection_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R15:selection.recursive_composition
+      CTETable_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
 == recursive_cte_over_table
 Projection_46 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   CTEFullScan_50 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Thread route=host
@@ -821,11 +853,11 @@ Projection_46 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull
             TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
           Selection_44 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R13:edge.reopened
             CTETable_45 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
-+ HashAgg_49 route=tiforth
++ HashAgg_49 route=folded:46
 == recursive_cte_outer_window_once
 Sort_58 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R44:sort.no_route
   CTEFullScan_61 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
-    Projection_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
+    Projection_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
       TableDual_21 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
     Projection_34 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R13:edge.reopened
       HashJoin_37 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R13:edge.reopened
@@ -838,14 +870,14 @@ Sort_58 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Calle
 == lock
 Projection_5 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   SelectLock_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-    Selection_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
+    Selection_9 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
       TableReader_8 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == topn_expand
 Projection_10 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TopN_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:top_n.no_route
     HashAgg_20 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
       Expand_25 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Thread route=native:R52:expand.no_route
-        Projection_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R11:edge.not_granted
+        Projection_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
           TableReader_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == shuffle_stream_agg
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
@@ -866,7 +898,7 @@ Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
 == shuffle_stream_agg_source_limit
 Projection_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   Shuffle_27 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:shuffle.no_route
-    Limit_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread route=native:R44:limit.no_route
+    Limit_16 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Thread route=native:R12:edge.shuffle
       Selection_21 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller route=native:R12:edge.shuffle
         TableReader_20 grants=....... sw=.....WA shuffle=1 allowed=....... open=Once pull=Caller route=host
     StreamAgg_15 grants=....... sw=.....WA shuffle=2 allowed=......A open=Once pull=Thread route=tiforth
@@ -889,7 +921,6 @@ fn query_policy_reads_only_the_statement_switch() {
     assert_eq!(format!("{:?}", policy.routes()), "CPSUJWA");
     let native = RoutePolicy::for_statement(false);
     assert_eq!(native.routes(), RouteSet::EMPTY);
-    assert!(native.count_mode_at(RouteSet::EDGE_GRANTED).is_none());
 }
 
 /// A set operation, a locking read and a prepared execution take the
@@ -932,17 +963,25 @@ fn dml_source_policy_takes_only_projection_and_selection() {
     assert_eq!(RoutePolicy::for_dml_source(false).routes(), RouteSet::EMPTY);
 }
 
+/// Settings TiForth cannot evaluate under keep every node native, each with
+/// its cause: the statement runs as it does without TiForth.
 #[test]
-fn invalid_statement_settings_fail_the_build_instead_of_selecting_native() {
+fn invalid_statement_settings_keep_every_node_native() {
+    const PROJECTION: (&str, &str, &str) = ("Projection", "R18", "projection.statement_settings");
+    const SELECTION: (&str, &str, &str) = ("Selection", "R19", "selection.statement_settings");
     let fixture = Fixture::new();
-    for sql in [
-        "SELECT a + 1 FROM t",
-        "SELECT * FROM t WHERE a > 5",
-        "SELECT v + w FROM t WHERE a > 5",
+    for (sql, expected) in [
+        ("SELECT a + 1 FROM t", vec![PROJECTION]),
+        ("SELECT * FROM t WHERE a > 5", vec![SELECTION]),
+        (
+            "SELECT v + w FROM t WHERE a > 5",
+            vec![PROJECTION, SELECTION],
+        ),
     ] {
         let ctx = fixture
             .ctx(Tune::default())
-            .with_week_and_division_scale(-1, 4);
+            .with_week_and_division_scale(-1, 4)
+            .with_tiforth_enabled(true);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -950,13 +989,17 @@ fn invalid_statement_settings_fail_the_build_instead_of_selecting_native() {
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
         let state = query_build_state_with(&ctx, ALL_ON);
-        let Err(error) = build_root(&plan, &fixture.catalog, &ctx, state) else {
-            panic!("lost invalid settings for {sql}");
-        };
-        assert!(
-            format!("{error:?}").contains("invalid TiForth statement settings"),
-            "{sql}: {error:?}"
-        );
+        let (built, routes) = capture::rows(|| build_root(&plan, &fixture.catalog, &ctx, state));
+        drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
+        let mut native: Vec<_> = routes
+            .iter()
+            .filter_map(|row| {
+                let (reason, cause) = row.reason.as_ref()?;
+                Some((row.operator.as_str(), *reason, cause.as_ref()))
+            })
+            .collect();
+        native.sort();
+        assert_eq!(native, expected, "{sql}");
     }
 }
 
@@ -989,7 +1032,7 @@ fn concurrent_projection_builds_share_the_native_registry() {
             scope.spawn(|| {
                 start.wait();
                 let fixture = Fixture::new();
-                let ctx = fixture.ctx(Tune::default());
+                let ctx = fixture.ctx(Tune::default()).with_tiforth_enabled(true);
                 let tidb_ast::Stmt::Query(query) = ctx.parse("SELECT a + 1 FROM t").unwrap() else {
                     unreachable!()
                 };
@@ -1092,4 +1135,169 @@ fn a_cached_prepared_plan_follows_each_executions_switch() {
     let (cache, plan) = (crate::SessionPlanCache::default(), prepare());
     assert_eq!(execute(&cache, &plan, true, false), expected);
     assert_eq!(execute(&cache, &plan, false, true), expected);
+}
+
+/// One prepared statement whose HashAgg reads a parameter as a COUNT
+/// argument, grouped by a key a parameter computes, executed with other
+/// values each time (#refine:#189 D1): each execution's rows are those of
+/// the switch-off run with its values. The cached plan keeps no aggregate
+/// binding of an earlier execution's value (`PlannedAggregate::per_execution`),
+/// and the key's Projection reads its parameter as a runtime input.
+#[test]
+fn a_cached_hash_agg_reads_each_executions_parameters() {
+    const SQL: &str = "SELECT k, COUNT(?) FROM (SELECT b + ? AS k FROM t) s GROUP BY k ORDER BY k";
+    let mut fixture = Fixture::new();
+    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 45);
+    let ctx = fixture.ctx_with(Tune::default(), session.statement());
+    let rows = "INSERT INTO t VALUES (1, 1, 0, 0), (2, 1, 0, 0), (3, 2, 0, 0)";
+    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    ctx.statement_memory().finish_statement();
+    let environment = crate::PreparedPlanCacheEnvironment::default();
+    let stmt = tidb_parser::parse(SQL).unwrap();
+    let prepare = || {
+        let plan = crate::build_prepared_select_plan(&stmt, 2, &fixture.catalog, "test", &ctx);
+        Arc::new(plan.unwrap())
+    };
+    // The rows of one execution with `values`, the switch `on`; whether the
+    // plan came from the cache; whether TiForth ran the HashAgg.
+    let execute = |cache: &crate::SessionPlanCache,
+                   plan: &Arc<crate::PreparedSelectPlan>,
+                   values: &[Datum],
+                   on: bool| {
+        session.set_tiforth_enabled(on);
+        let ctx = fixture.ctx_with(Tune::default(), session.statement());
+        let execution = plan
+            .bind(cache, values, &fixture.catalog, "test", &ctx, &environment)
+            .unwrap();
+        let (meta, routes) = capture::rows(|| {
+            crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx).unwrap()
+        });
+        ctx.statement_memory().finish_statement();
+        let aggregated = routes
+            .iter()
+            .any(|row| row.operator == "HashAgg" && row.engine == "tiforth");
+        (meta.1, execution.cache_hit(), aggregated)
+    };
+    let (on_cache, on_plan) = (crate::SessionPlanCache::default(), prepare());
+    let (off_cache, off_plan) = (crate::SessionPlanCache::default(), prepare());
+    for (round, values) in [
+        vec![Datum::Int(7), Datum::Int(0)],
+        vec![Datum::Int(8), Datum::Int(10)],
+        vec![Datum::Null, Datum::Int(20)],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (off, ..) = tidb_expr::tiforth_binding::build_unplanned(|| {
+            execute(&off_cache, &off_plan, values, false)
+        });
+        let (on, hit, aggregated) = execute(&on_cache, &on_plan, values, true);
+        assert_eq!(on, off, "execution {round} with {values:?}");
+        assert!(aggregated, "execution {round}: TiForth ran no HashAgg");
+        if round == 1 {
+            assert!(hit, "the second execution reuses the cached plan");
+        }
+    }
+    // The switch-off rows of the last execution: a NULL COUNT argument counts
+    // nothing, and each key is the offset one.
+    let (last, ..) = execute(&off_cache, &off_plan, &[Datum::Null, Datum::Int(20)], false);
+    assert_eq!(
+        last,
+        vec![
+            vec![Datum::Int(21), Datum::Int(0)],
+            vec![Datum::Int(22), Datum::Int(0)],
+        ]
+    );
+}
+
+/// A parameter, or a constant folded over parameters, that is NULL in one
+/// execution only (#refine:#189 D2): a call binds with its operand's
+/// nullability, so that execution binds anew, once, and the next one reuses
+/// the call's first binding. Each execution's rows are those of the
+/// switch-off run with its values.
+#[test]
+fn a_cached_projection_binds_again_for_a_null_value() {
+    let plans = tidb_expr::plans_tiforth_calls();
+    let mut fixture = Fixture::new();
+    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 47);
+    let ctx = fixture.ctx_with(Tune::default(), session.statement());
+    let rows = "INSERT INTO t VALUES (1, 1, 0, 0), (2, 2, 0, 0), (3, NULL, 0, 0)";
+    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    ctx.statement_memory().finish_statement();
+    let environment = crate::PreparedPlanCacheEnvironment::default();
+    let int = Datum::Int;
+    // Per execution: its values, the factor they give, then how many calls it
+    // binds, how many it reuses, and how often it cuts the plan again.
+    for (sql, count, executions) in [
+        // NULL has a type of its own: another plan, with a call of its own.
+        (
+            "SELECT b * ? FROM t",
+            1,
+            [
+                (vec![int(1747)], Some(1747), (1, 0, 1)),
+                (vec![Datum::Null], None, (1, 0, 1)),
+                (vec![int(1747)], Some(1747), (0, 1, 0)),
+            ],
+        ),
+        // `1747 % 0` is NULL and still a BIGINT: only the nullability differs.
+        (
+            "SELECT b * (? % ?) FROM t",
+            2,
+            [
+                (vec![int(1747), int(1000)], Some(747), (1, 0, 1)),
+                (vec![int(1747), int(0)], None, (1, 0, 1)),
+                (vec![int(1747), int(1000)], Some(747), (0, 1, 1)),
+            ],
+        ),
+    ] {
+        let stmt = tidb_parser::parse(sql).unwrap();
+        for on in [true, false] {
+            session.set_tiforth_enabled(on);
+            let ctx = fixture.ctx_with(Tune::default(), session.statement());
+            let plan = Arc::new(
+                crate::build_prepared_select_plan(&stmt, count, &fixture.catalog, "test", &ctx)
+                    .unwrap(),
+            );
+            ctx.statement_memory().finish_statement();
+            let cache = crate::SessionPlanCache::default();
+            for (round, (values, factor, counts)) in executions.iter().enumerate() {
+                let label = format!("{sql} #{round}, switch on: {on}");
+                let ctx = fixture.ctx_with(Tune::default(), session.statement());
+                let bound = tidb_expr::tiforth_binding::execution_plans().len();
+                let reused = tidb_expr::tiforth_binding::execution_reuses().len();
+                let cuts = tiforth_segments::EXECUTION_CUTS.get();
+                let execution = plan
+                    .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
+                    .unwrap();
+                let (meta, routes) = capture::rows(|| {
+                    crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                        .unwrap()
+                });
+                ctx.statement_memory().finish_statement();
+                let product = |b: i64| factor.map_or(Datum::Null, |factor| int(b * factor));
+                assert_eq!(
+                    meta.1,
+                    [vec![product(1)], vec![product(2)], vec![Datum::Null]],
+                    "{label}"
+                );
+                let calls = |texts: Vec<String>, before: usize| {
+                    let texts = texts[before..].iter();
+                    texts.filter(|text| text.starts_with("mul(")).count()
+                };
+                let actual = (
+                    calls(tidb_expr::tiforth_binding::execution_plans(), bound),
+                    calls(tidb_expr::tiforth_binding::execution_reuses(), reused),
+                    tiforth_segments::EXECUTION_CUTS.get() - cuts,
+                );
+                // A node with TiForth off plans no call as it optimizes.
+                if on && plans {
+                    assert_eq!(actual, *counts, "{label}");
+                }
+                let projected = routes
+                    .iter()
+                    .any(|row| row.operator == "Projection" && row.engine == "tiforth");
+                assert_eq!(projected, on && counts.0 + counts.1 == 1, "{label}");
+            }
+        }
+    }
 }

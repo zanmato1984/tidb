@@ -11,7 +11,7 @@ mod binding_report;
 #[path = "host_parity_push_refusal.rs"]
 mod refusal;
 
-fn ru(metrics: &RUV2Metrics) -> Value {
+pub(crate) fn ru(metrics: &RUV2Metrics) -> Value {
     json!({"l1": super::meters::executor_units(metrics, "l1"),
            "l2": super::meters::executor_units(metrics, "l2")})
 }
@@ -189,10 +189,9 @@ fn sql_shapes() {
         }
         let stages: &[&str] = match id {
             _ if !routed => &[],
-            "offset" => &["Selection", "Projection"],
             "ordered" => &["FilterProjection", "Projection"],
-            "prepared" if !parallel => &["Selection", "Projection"],
-            "prepared" | "prepared_cursor" => &["FilterProjection"],
+            // One segment: the Limit between them included.
+            "offset" | "prepared" | "prepared_cursor" => &["FilterProjection"],
             _ => &["Push"],
         };
         let opens = super::check_shared_opens(&events, stages, id);

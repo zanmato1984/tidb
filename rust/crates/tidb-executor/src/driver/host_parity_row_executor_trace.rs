@@ -20,12 +20,18 @@ pub fn begin_native_fixture(memory: &crate::SessionMemory) -> impl Drop {
     Fixture
 }
 
+/// Whether `ctx`'s session runs on the native executors
+/// ([`begin_native_fixture`]), whatever its statements' switch.
+#[cfg(feature = "tiforth")]
+pub(super) fn native_fixture(ctx: &crate::StmtContext) -> bool {
+    let fixture = FIXTURE_SESSION.load(Ordering::Acquire);
+    fixture != 0
+        && std::sync::Arc::as_ptr(ctx.statement_memory().session_tracker()) as usize == fixture
+}
+
 #[cfg(feature = "tiforth")]
 pub(super) fn configure_fixture(ctx: &crate::StmtContext, state: &mut BuildState) {
-    let fixture = FIXTURE_SESSION.load(Ordering::Acquire);
-    if fixture != 0
-        && std::sync::Arc::as_ptr(ctx.statement_memory().session_tracker()) as usize == fixture
-    {
+    if native_fixture(ctx) {
         state.route_policy = RoutePolicy::default();
         state.switch_override = Some(false);
     }

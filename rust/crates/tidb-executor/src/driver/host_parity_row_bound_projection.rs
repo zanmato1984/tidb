@@ -39,7 +39,6 @@ pub fn row_bound_projection(
         expr,
         vec![(String::new(), output.clone())],
         input,
-        None,
         ctx,
         &mut false,
     )

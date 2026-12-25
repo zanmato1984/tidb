@@ -28,7 +28,7 @@ pub(in crate::driver::physical_builder) type Provide =
 /// operators supply their own instance type and share the same worker.
 pub(in crate::driver::physical_builder) trait Template {
     type Instance;
-    fn instance(&self, values: Bindings) -> Self::Instance;
+    fn instance(&self, values: Bindings, tasks: usize) -> Self::Instance;
 }
 
 pub(in crate::driver::physical_builder) struct Worker<T> {
@@ -166,41 +166,107 @@ impl ReopenRounds {
     }
 }
 
-pub(super) struct Expressions {
-    projection: Option<Projection<TiForthTypes>>,
-    selection: Option<Arc<selection_pipe::SelectionPlan>>,
-    pub(super) memory: HostMemory,
-    // A statement retains every attached tracker, even after a refund.
-    // Reuse this worker's tracker, never another worker's with the same id.
+/// Whose bytes each member's pages and chunks are, one entry per stage, from
+/// the lowest up. A statement retains every attached tracker, even after a
+/// refund: a worker keeps these for all its rounds, and never uses another
+/// worker's tracker with the same id.
+#[derive(Clone)]
+pub(super) struct Charges {
+    /// What the stage's pages are allocated from.
+    pub(super) memory: Vec<HostMemory>,
+    /// The stage's own charge, `max(floor, live)` on its tracker: a
+    /// Projection's, its pages, their retained objects, those of the
+    /// members below it over the native input, and (with no Selection
+    /// lowest) the child chunk being live bytes of it; and that of a
+    /// Selection above another member.
+    pub(super) floors: Vec<Option<Arc<ChargeFloor>>>,
+    /// The native child chunk's tracker: the lowest Selection's, or, with
+    /// no Projection, the lowest member's; `None` where the chunk is live
+    /// bytes of the first Projection's charge.
     pub(super) chunk: Option<Arc<tidb_memory::Tracker>>,
-    pub(super) floor: Option<Arc<ChargeFloor>>,
+}
+
+impl Charges {
+    fn bind(binding: &Binding, statement: &crate::StatementMemory) -> Result<Self, ExecError> {
+        let stages = &binding.stages;
+        let floors: Vec<_> = stages
+            .iter()
+            .enumerate()
+            .map(|(at, stage)| {
+                (stage.is_projection() || (stage.is_selection() && at > 0))
+                    .then(|| ChargeFloor::new(statement.operator_tracker(i64::from(stage.id))))
+            })
+            .collect();
+        let first_projection = binding.first_projection();
+        let memory = (0..stages.len())
+            .map(|at| {
+                // A member with no charge of its own: over the native input
+                // its pages are the first Projection's, over another
+                // member's output that one's.
+                let floor = floors[at].as_ref().or_else(|| match first_projection {
+                    Some(first) if at < first => floors[first].as_ref(),
+                    _ => floors[..at].iter().rev().find_map(Option::as_ref),
+                });
+                match floor {
+                    Some(floor) => {
+                        tidb_tiforth_statement::bind_page_floor(statement, floor.clone())
+                    }
+                    None => tidb_tiforth_statement::bind_page(statement),
+                }
+                .map_err(|e| diagnostic(statement, e))
+            })
+            .collect::<Result<_, _>>()?;
+        let chunk = stages
+            .first()
+            .filter(|lowest| lowest.is_selection() || first_projection.is_none())
+            .map(|lowest| statement.operator_tracker(i64::from(lowest.id)));
+        Ok(Self {
+            memory,
+            floors,
+            chunk,
+        })
+    }
+}
+
+/// A fragment's members, each compiled over the output of the one below it,
+/// and their charges.
+pub(super) struct Expressions {
+    operators: Vec<Operator>,
+    pub(super) charges: Charges,
     fields: Vec<(u64, String, tiforth_types::SqlType, bool)>,
 }
 
-#[derive(Default)]
+enum Operator {
+    Selection(Arc<selection_pipe::SelectionPlan>),
+    Limit {
+        offset: u64,
+        count: u64,
+        columns: LimitColumns,
+    },
+    Projection(Projection<TiForthTypes>),
+}
+
+/// One opening's instance of a member's operator.
+pub(super) enum StagePipe {
+    Selection(selection_pipe::SelectionPipe),
+    Limit(Arc<tiforth_operator::limit::Limit>, LimitColumns),
+    Projection(Projection<TiForthTypes>),
+}
+
 pub(super) struct Pipes {
     // The caller adds this opening's reporter and services before configuring each pipe.
     pub(super) config: ExpressionConfig,
-    pub(super) projection: Option<Projection<TiForthTypes>>,
-    pub(super) selection: Option<selection_pipe::SelectionPipe>,
+    pub(super) operators: Vec<StagePipe>,
+    pub(super) charges: Charges,
 }
 
 impl Template for Expressions {
     type Instance = Pipes;
 
-    fn instance(&self, values: Bindings) -> Pipes {
+    fn instance(&self, values: Bindings, tasks: usize) -> Pipes {
         #[cfg(test)]
         INSTANCES.set(INSTANCES.get() + 1);
-        Pipes {
-            config: ExpressionConfig::default().bindings(values.parameters, values.correlated),
-            projection: self
-                .projection
-                .as_ref()
-                .map(|p| p.instance(self.memory.clone(), 0)),
-            selection: self.selection.as_ref().map(|plan| {
-                selection_pipe::SelectionPipe::from_bound(plan.clone(), self.memory.clone(), 1)
-            }),
-        }
+        self.pipes(values, tasks)
     }
 }
 
@@ -208,23 +274,35 @@ impl Expressions {
     pub(super) fn compile(
         binding: &Binding,
         input: LogicalSchema<'_>,
-        memory: &HostMemory,
-        floor: Option<Arc<ChargeFloor>>,
         statement: &crate::StatementMemory,
-        operator_id: i32,
     ) -> Result<Self, ExecError> {
-        let (projection, predicates) = match &binding.operator {
-            BoundOperator::Projection { outputs, selection } => {
-                let projection = binding
-                    .compile_projection(outputs, input, memory.clone())
-                    .map_err(|e| diagnostic(statement, e))?;
-                (Some(projection), selection.as_ref().map(|s| &s.predicate))
-            }
-            BoundOperator::Selection { predicate, .. } => (None, Some(predicate)),
-        };
-        let selection = predicates
-            .map(|p| selection_pipe::SelectionPlan::compile(p, input))
-            .transpose()
+        let charges = Charges::bind(binding, statement)?;
+        let operators = binding
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(at, stage)| {
+                Ok(match &stage.operator {
+                    StageOperator::Projection { .. } => Operator::Projection(
+                        binding.compile_projection(at, input, charges.memory[at].clone())?,
+                    ),
+                    StageOperator::Selection { predicate, .. } => {
+                        Operator::Selection(binding.over_input(at, input, |input| {
+                            selection_pipe::SelectionPlan::compile(predicate, input)
+                        })?)
+                    }
+                    StageOperator::Limit {
+                        offset,
+                        count,
+                        columns,
+                    } => Operator::Limit {
+                        offset: *offset,
+                        count: *count,
+                        columns: columns.clone(),
+                    },
+                })
+            })
+            .collect::<Result<_, String>>()
             .map_err(|e| diagnostic(statement, e))?;
         let fields = input
             .fields()
@@ -232,15 +310,43 @@ impl Expressions {
             .map(|f| (f.id, f.name.to_owned(), f.sql_type, f.nullable))
             .collect();
         Ok(Self {
-            projection,
-            chunk: selection
-                .as_ref()
-                .map(|_| statement.operator_tracker(binding.chunk_tracker_id(operator_id))),
-            selection,
-            memory: memory.clone(),
-            floor,
+            operators,
+            charges,
             fields,
         })
+    }
+
+    /// The operators of one opening of `tasks` tasks, reading `values`.
+    pub(super) fn pipes(&self, values: Bindings, tasks: usize) -> Pipes {
+        Pipes {
+            config: ExpressionConfig::default().bindings(values.parameters, values.correlated),
+            operators: self
+                .operators
+                .iter()
+                .zip(&self.charges.memory)
+                .map(|(operator, memory)| match operator {
+                    Operator::Selection(plan) => {
+                        StagePipe::Selection(selection_pipe::SelectionPipe::from_bound(
+                            plan.clone(),
+                            memory.clone(),
+                            tasks,
+                        ))
+                    }
+                    Operator::Limit {
+                        offset,
+                        count,
+                        columns,
+                    } => StagePipe::Limit(
+                        Arc::new(tiforth_operator::limit::Limit::new(*offset, *count)),
+                        columns.clone(),
+                    ),
+                    Operator::Projection(projection) => {
+                        StagePipe::Projection(projection.instance(memory.clone(), 0))
+                    }
+                })
+                .collect(),
+            charges: self.charges.clone(),
+        }
     }
 
     pub(super) fn check_input(&self, input: LogicalSchema<'_>) -> Result<(), ExecError> {
@@ -262,8 +368,9 @@ impl Expressions {
 }
 
 impl Binding {
-    /// The fragment reopened over its retained child; its conversions
-    /// count in `boundary`.
+    /// The fragment reopened over its retained child, each round reading
+    /// this execution's `parameters`; its conversions count in `boundary`.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::driver::physical_builder) fn retained_executor(
         self,
         reader: Box<dyn Executor>,
@@ -271,13 +378,20 @@ impl Binding {
         statement: crate::StatementMemory,
         reader_id: i32,
         operator_id: i32,
+        parameters: Vec<Scalar<'static>>,
         boundary: &Arc<Boundary>,
     ) -> Box<dyn Executor> {
         let mut fragment = self.fragment(reader, meta, statement, reader_id, operator_id, 1);
         fragment.cte_delta = true;
         fragment.boundary = boundary.clone();
-        fragment.inner = Some(Box::new(Worker::new(Box::new(|| {
-            Ok((Child::Retained, Bindings::default()))
+        fragment.inner = Some(Box::new(Worker::new(Box::new(move || {
+            Ok((
+                Child::Retained,
+                Bindings {
+                    parameters: parameters.clone(),
+                    correlated: Vec::new(),
+                },
+            ))
         }))));
         Box::new(fragment)
     }
@@ -299,151 +413,67 @@ impl Binding {
     }
 }
 
+#[cfg(test)]
 impl Worker<Expressions> {
     pub(super) fn bound(&self) -> Option<&Expressions> {
         self.template.as_ref()?.as_ref().ok()
     }
 }
 
-/// Why an index join's inner chain has no fragment, for its receipt.
-#[derive(Clone)]
-pub(in crate::driver::physical_builder) struct InnerUnbound {
-    /// The R14 cause of the inner nodes outside any fragment.
-    pub(in crate::driver::physical_builder) cause: tiforth_routes::Cause,
-    /// The inner node whose own binding refused, with that refusal's reason
-    /// and cause, as the node would record them outside an index join.
-    pub(in crate::driver::physical_builder) refused:
-        Option<(i32, &'static str, tiforth_routes::Cause)>,
-}
-
-impl InnerUnbound {
-    /// No inner route was granted.
-    pub(in crate::driver::physical_builder) fn not_granted() -> Self {
-        Self {
-            cause: tiforth_routes::Cause::Borrowed("index_join.not_granted"),
-            refused: None,
-        }
-    }
-}
-
-/// The Selection, the Projection, or the Projection over a Selection
-/// directly over an index join's per-task inner reader, run as one fragment
-/// per inner worker (#36, design #tiforth-general:#31 S2/S3).
-///
-/// Decided once, when the join is built: from the plan, and from the schema
-/// and types the plan gives every task's reader. `build_reader` builds each
-/// task's reader, a pruned partition's TableDual too, with that schema, so
-/// every worker and every task takes the same route; each task checks its
+/// The chain of Selections and Projections directly over an index join's
+/// per-task inner reader, run as one fragment per inner worker (#36): the
+/// segment the cut made over the inner plan's reader (#refine:#189). Each
+/// worker lowers its binding once; every task's reader has the schema the
+/// plan gives it (`build_reader` builds each task's reader, a pruned
+/// partition's TableDual too, with that schema), and each task checks its
 /// reader's fields against the template (`Expressions::check_input`).
 #[derive(Clone)]
 pub(in crate::driver::physical_builder) struct IndexJoinShape {
     root: PhysicalPlan,
-    /// The Selection a root Projection composes with.
-    selection: Option<PhysicalPlan>,
+    /// The members folded into `root`, from the top down.
+    folded: Vec<PhysicalPlan>,
     reader: PhysicalPlan,
 }
 
 impl IndexJoinShape {
-    /// The fragment of `inner`, an index join's inner plan, under `routes`.
-    /// Only a chain of Selections and Projections from the inner root down
-    /// to an IndexReader, IndexLookUpReader or TableReader qualifies; any
-    /// other operator in the inner plan (a UnionScan over a transaction's
-    /// writes or a cached table, an aggregate, a join) keeps it native. The
-    /// fragment is the bottom of the chain: the Projection over the
-    /// Selection over the reader when both bind together, else the
-    /// operator directly over the reader. The chain above it stays native.
-    ///
-    /// `Err`: why there is none. A refusal is that of the chain's bottom
-    /// operator binding alone, the last candidate tried; a composed
-    /// candidate's refusal may be either operator's and is not kept.
-    pub(in crate::driver::physical_builder) fn decide(
-        inner: &PhysicalPlan,
-        routes: RouteSet,
-        ctx: &crate::StmtContext,
-    ) -> Result<Result<Self, InnerUnbound>, DriverError> {
-        tiforth_routes::forget();
-        let unbound = |cause: &'static str| InnerUnbound {
-            cause: tiforth_routes::Cause::Borrowed(cause),
-            refused: None,
-        };
-        let mut chain = Vec::new();
+    /// The fragment of `inner`, an index join's inner plan: the segment
+    /// rooted on its chain of Selections and Projections over its leaf
+    /// reader. `None` when the cut made none.
+    pub(in crate::driver::physical_builder) fn of(inner: &PhysicalPlan) -> Option<Self> {
         let mut node = inner;
-        let reader = loop {
-            match node {
-                PhysicalPlan::Selection(_) | PhysicalPlan::Projection(_) => {
-                    chain.push(node);
-                    node = only_child(node)?;
+        loop {
+            if let Some(members) = super::super::tiforth_segments::fragment_members(node) {
+                let lowest = members.last()?.0;
+                let reader = only_child(lowest).ok()?;
+                if !is_leaf_reader(reader) {
+                    return None;
                 }
-                node if is_leaf_reader(node) => break node,
-                _ => return Ok(Err(unbound("index_join.inner_shape"))),
-            }
-        };
-        let shape = |root: &PhysicalPlan, selection: Option<&PhysicalPlan>| Self {
-            root: root.clone(),
-            selection: selection.cloned(),
-            reader: reader.clone(),
-        };
-        let selection = routes.contains(Route::Selection);
-        let projection = routes.contains(Route::Projection);
-        let last = chain.last().copied();
-        let above = chain.len().checked_sub(2).map(|at| chain[at]);
-        let mut candidates = Vec::new();
-        match (above, last) {
-            (Some(root @ PhysicalPlan::Projection(_)), Some(last @ PhysicalPlan::Selection(_))) => {
-                if projection && selection {
-                    candidates.push(shape(root, Some(last)));
-                }
-                if selection {
-                    candidates.push(shape(last, None));
-                }
-            }
-            (_, Some(last @ PhysicalPlan::Selection(_))) if selection => {
-                candidates.push(shape(last, None))
-            }
-            (_, Some(last @ PhysicalPlan::Projection(_))) if projection => {
-                candidates.push(shape(last, None))
-            }
-            _ => {}
-        }
-        if candidates.is_empty() {
-            return Ok(Err(unbound("index_join.not_granted")));
-        }
-        let mut refused = None;
-        for candidate in candidates {
-            tiforth_routes::forget();
-            let bound = candidate.bind(ctx);
-            let noted = tiforth_routes::take_declined();
-            if bound?.is_some() {
                 sql_proof_trace!(
                     "TiForth SQL index join inner fragment root={} reader={}",
-                    candidate.root.id(),
-                    candidate.reader.id()
+                    node.id(),
+                    reader.id()
                 );
-                return Ok(Ok(candidate));
+                return Some(Self {
+                    root: node.clone(),
+                    folded: members
+                        .iter()
+                        .skip(1)
+                        .map(|(plan, _)| (*plan).clone())
+                        .collect(),
+                    reader: reader.clone(),
+                });
             }
-            if candidate.selection.is_none() {
-                // The reason the operator's own build records for a decline
-                // that noted none (`native_declined`).
-                let default = match candidate.root {
-                    PhysicalPlan::Selection(_) => "R19",
-                    _ => "R18",
-                };
-                refused = noted
-                    .map(|(reason, cause)| (candidate.root.id(), reason.unwrap_or(default), cause));
+            match node {
+                PhysicalPlan::Selection(_) | PhysicalPlan::Projection(_) => {
+                    node = only_child(node).ok()?;
+                }
+                _ => return None,
             }
         }
-        Ok(Err(match refused {
-            Some(refused) => InnerUnbound {
-                cause: tiforth_routes::Cause::Borrowed("index_join.inner_unbound"),
-                refused: Some(refused),
-            },
-            // The binding declined at a check that noted no cause.
-            None => unbound("index_join.bind"),
-        }))
     }
 
-    pub(in crate::driver::physical_builder) fn folded_selection(&self) -> Option<&PhysicalPlan> {
-        self.selection.as_ref()
+    pub(in crate::driver::physical_builder) fn folded(&self) -> Vec<&PhysicalPlan> {
+        self.folded.iter().collect()
     }
 
     pub(in crate::driver::physical_builder) fn root_id(&self) -> i32 {
@@ -453,80 +483,12 @@ impl IndexJoinShape {
     pub(in crate::driver::physical_builder) fn reader(&self) -> &PhysicalPlan {
         &self.reader
     }
-
-    /// The binding over the reader schema the plan gives every task, as
-    /// the native operators would bind over a task's reader. `None`: the
-    /// fragment refuses, or could not open again for each task.
-    fn bind(
-        &self,
-        ctx: &crate::StmtContext,
-    ) -> Result<Option<(Binding, ExecutorMeta)>, DriverError> {
-        let mut reader = PlannedReader(meta(ctx, &self.reader, plan_schema(&self.reader)?));
-        let bound = match (&self.root, &self.selection) {
-            (
-                PhysicalPlan::Projection(_),
-                Some(selection @ PhysicalPlan::Selection(conditions)),
-            ) => {
-                let selected = unary_schema(selection, &reader);
-                let mut filters = resolve_expressions(&conditions.conditions, reader.schema())?;
-                match bind_composed(
-                    &self.root,
-                    selection,
-                    &mut reader,
-                    &mut filters,
-                    &selected,
-                    ctx,
-                    &mut false,
-                    false,
-                    false,
-                    false,
-                )? {
-                    // A reporting expression must see a complete native
-                    // Selection Next (as at a recursive CTE's entry).
-                    Some((mut binding, output)) => binding
-                        .take_selection_boundary(&reader)
-                        .is_none()
-                        .then_some((binding, output)),
-                    None => None,
-                }
-            }
-            (PhysicalPlan::Selection(conditions), None) => {
-                let output = unary_schema(&self.root, &reader);
-                let mut filters = resolve_expressions(&conditions.conditions, reader.schema())?;
-                bind_selection(
-                    &self.root,
-                    &mut reader,
-                    &mut filters,
-                    &output,
-                    ctx,
-                    &mut false,
-                    false,
-                )?
-                .map(|binding| (binding, meta(ctx, &self.root, output)))
-            }
-            (PhysicalPlan::Projection(projection), None) => {
-                let output = meta(ctx, &self.root, plan_schema(&self.root)?);
-                let mut expressions = resolve_expressions(&projection.exprs, reader.schema())?;
-                bind(
-                    &self.root,
-                    &mut reader,
-                    &mut expressions,
-                    &output,
-                    ctx,
-                    &mut false,
-                    false,
-                )?
-                .map(|binding| (binding, output))
-            }
-            _ => None,
-        };
-        Ok(bound.filter(|(binding, _)| binding.can_reopen()))
-    }
 }
 
-/// The reader a plan gives each index join task, by its schema and types
-/// alone: what a binding reads of its child.
-struct PlannedReader(ExecutorMeta);
+/// A fragment's child by its schema and types alone, what a binding reads
+/// of it: the reader a plan gives each index join task, or the HashAgg whose
+/// result pipes the fragment's members are.
+pub(super) struct PlannedReader(pub(super) ExecutorMeta);
 
 impl Executor for PlannedReader {
     fn open(&mut self) -> Result<(), ExecError> {
@@ -568,8 +530,8 @@ pub(in crate::driver::physical_builder) struct IndexJoinFragment {
     root: i32,
     /// The statement's host-parity recorder (`DataReaderBuilder`).
     events: super::super::index_join_events::Events,
-    /// A composed Selection's basic stats, as its native SelectionExec's.
-    selection_stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+    /// The folded members' basic stats, as their native executors'.
+    folded_stats: Vec<Arc<super::super::tiforth_route_stats::SegmentStats>>,
     /// The statement's runtime stats, where each task reports the worker
     /// fragment's conversions (`boundary`) on its root.
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
@@ -588,18 +550,25 @@ impl IndexJoinFragment {
         closes: Option<super::super::tiforth_routes::Closes>,
         events: super::super::index_join_events::Events,
     ) -> Result<Self, ExecError> {
-        let (mut binding, meta) = shape
-            .bind(ctx)
-            .map_err(|error| ExecError::internal(error.to_string()))?
-            .ok_or_else(|| {
-                ExecError::internal("TiForth index join inner fragment no longer binds")
+        let internal = |error: DriverError| ExecError::internal(error.to_string());
+        let members =
+            super::super::tiforth_segments::fragment_members(&shape.root).ok_or_else(|| {
+                ExecError::internal("a TiForth index join inner fragment has no segment")
             })?;
-        let selection_stats = shape
-            .selection
-            .as_ref()
-            .and_then(|selection| runtime_stats?.for_executor(i64::from(selection.id())))
-            .map(super::super::tiforth_route_stats::SegmentStats::of);
-        binding.cover_selection(selection_stats.clone());
+        let reader = PlannedReader(meta(
+            ctx,
+            &shape.reader,
+            plan_schema(&shape.reader).map_err(internal)?,
+        ));
+        let (mut binding, meta) =
+            fragment_binding(&members, &reader, ctx, |_| 0, Place::Whole).map_err(internal)?;
+        let parameters = fragment_parameters(&members, &ctx.statement_memory())?;
+        let folded_stats = binding.cover(|id| {
+            Some(super::super::tiforth_route_stats::SegmentStats::per_build(
+                runtime_stats?,
+                id,
+            ))
+        });
         let supplied = Supplied::default();
         let slot = supplied.clone();
         let mut fragment = binding.with_child(
@@ -614,7 +583,13 @@ impl IndexJoinFragment {
             let reader = lock_supplied(&slot)
                 .take()
                 .ok_or_else(|| ExecError::internal("TiForth index join task has no reader"))?;
-            Ok((Child::Fresh(reader), Bindings::default()))
+            Ok((
+                Child::Fresh(reader),
+                Bindings {
+                    parameters: parameters.clone(),
+                    correlated: Vec::new(),
+                },
+            ))
         }))));
         Ok(Self {
             fragment: Arc::new(Mutex::new(fragment)),
@@ -622,7 +597,7 @@ impl IndexJoinFragment {
             meta,
             root: shape.root.id(),
             events,
-            selection_stats,
+            folded_stats,
             runtime_stats: runtime_stats.cloned(),
             closes,
         })
@@ -642,6 +617,9 @@ impl IndexJoinFragment {
             let _ = reader.close();
         }
         opened?;
+        for stats in &self.folded_stats {
+            stats.built();
+        }
         let task = Box::new(TaskFragment {
             fragment: self.fragment.clone(),
             meta: self.meta.clone(),
@@ -649,8 +627,11 @@ impl IndexJoinFragment {
             open: true,
         });
         let boundary = lock_fragment(&self.fragment).boundary.clone();
-        Ok(super::super::tiforth_route_stats::RouteStats::default()
-            .segment(self.selection_stats.clone())
+        let stats = self.folded_stats.iter().cloned().map(Some).fold(
+            super::super::tiforth_route_stats::RouteStats::default(),
+            super::super::tiforth_route_stats::RouteStats::segment,
+        );
+        Ok(stats
             .boundary_to(
                 self.runtime_stats.clone(),
                 self.closes.clone(),

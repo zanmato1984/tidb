@@ -21,7 +21,6 @@ const VARIABLES: SessionCapabilities = SessionCapabilities::service(0);
 const LAST_ID: SessionCapabilities = SessionCapabilities::service(1);
 const LOCKS: SessionCapabilities = SessionCapabilities::service(2);
 const DIGEST_LOOKUP: SessionCapabilities = SessionCapabilities::service(3);
-const VALUE_CASTS: SessionCapabilities = SessionCapabilities::service(4);
 
 pub(super) type NativeFunctionContext = tiforth_scalar::NativeFunctionContext<crate::StmtContext>;
 
@@ -68,11 +67,10 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 tiforth_scalar::crc32(args.next().ok_or(KernelError::Arity)?, result, trace)
             },
         ),
-        PreviousLastId | SetLastId | AdvisoryAccess | CastDecimal => {
+        PreviousLastId | SetLastId | AdvisoryAccess => {
             let function = function()?;
             let (needs, order) = match kind {
                 AdvisoryAccess => (LOCKS, OutputMajor),
-                CastDecimal => (VALUE_CASTS, Independent),
                 _ => (LAST_ID, OutputMajor),
             };
             let requirements = FunctionRequirements::new(needs, order, false);
@@ -220,7 +218,7 @@ fn lock_failure(
 }
 
 pub(super) fn capabilities(ctx: &crate::StmtContext) -> SessionCapabilities {
-    let mut capabilities = LAST_ID.union(LOCKS).union(VALUE_CASTS);
+    let mut capabilities = LAST_ID.union(LOCKS);
     if ctx.user_vars().is_some() {
         capabilities = capabilities.union(VARIABLES);
     }

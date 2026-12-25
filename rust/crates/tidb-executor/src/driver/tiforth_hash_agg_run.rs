@@ -4,8 +4,8 @@ use super::input::Input;
 use crate::ExecError;
 use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{
-    CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedResumer,
-    SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext, ThreadId,
+    CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp,
+    SharedResumer, SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext, ThreadId,
 };
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -26,11 +26,12 @@ use tiforth_operator::{
         GlobalGroupConcat, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute,
         HashAggSerialSpill, HashAggShape, HashAggSpill,
     },
+    limit::Limit,
     ordered_agg::OrderedAgg,
     ordering::OrderingError,
     scalar_agg::ScalarAgg,
     slot_projection::SlotProjection,
-    Batch,
+    Batch, TiForthTypes,
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
@@ -503,6 +504,16 @@ impl std::fmt::Display for Error {
 }
 
 impl Error {
+    /// The failure of a member of the aggregate's segment: its pipe's, or
+    /// one a page of its rows carried into the aggregate or the outlet
+    /// (`DeferredError`). `Err` where the aggregate itself failed.
+    pub(super) fn into_member_failure(self) -> Result<ArrowError, Self> {
+        match self {
+            Self::Arrow(error) | Self::Operator(AggregateError::Arrow(error)) => Ok(error),
+            error => Err(error),
+        }
+    }
+
     pub(super) fn native_error(&self) -> Option<ExecError> {
         match self {
             // Match the native executor's 1105/HY000 for a failed DISTINCT
@@ -596,6 +607,63 @@ impl PipelineTypes for Types {
     }
 }
 
+/// A member of the aggregate's segment as a pipe of the aggregate's
+/// pipelines: a fragment's pipe fails with the `ArrowError` of
+/// `TiForthTypes`. A Selection, a Limit and a Projection have no implicit
+/// source.
+struct MemberPipe {
+    pipe: SharedPipeOp<TiForthTypes>,
+    context: Arc<TaskContext<TiForthTypes>>,
+}
+
+impl MemberPipe {
+    /// `ctx` as the member's own: every run's resumers are of one kind
+    /// (`host_run::context`).
+    fn context(&self, ctx: &TaskContext<Types>) -> TaskContext<TiForthTypes> {
+        match ctx.input_id() {
+            Some(input) => self.context.with_input_id(input),
+            None => (*self.context).clone(),
+        }
+    }
+}
+
+impl PipeOperator<Types> for MemberPipe {
+    fn name(&self) -> &str {
+        self.pipe.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<Types>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, Error> {
+        Ok(self.pipe.pipe(&self.context(ctx), thread, input)?)
+    }
+
+    fn has_drain(&self) -> bool {
+        self.pipe.has_drain()
+    }
+
+    fn drain(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        Ok(self.pipe.drain(&self.context(ctx), thread)?)
+    }
+}
+
+/// `members`, the pipes of the aggregate's segment's other members.
+pub(super) fn member_pipes(members: Vec<SharedPipeOp<TiForthTypes>>) -> Vec<SharedPipeOp<Types>> {
+    let context = context::<TiForthTypes>();
+    members
+        .into_iter()
+        .map(|pipe| -> SharedPipeOp<Types> {
+            Arc::new(MemberPipe {
+                pipe,
+                context: context.clone(),
+            })
+        })
+        .collect()
+}
+
 pub(super) struct CountProjection {
     plan: SlotProjection<Types>,
     pages: AtomicUsize,
@@ -637,7 +705,9 @@ pub(super) struct Proof {
     pub(super) output_calls: AtomicUsize,
 }
 
-struct ResultSource(SharedSourceOp<Types>, Arc<Proof>);
+/// The aggregate's result, until a Limit among the result pipes has its
+/// rows.
+struct ResultSource(SharedSourceOp<Types>, Arc<Proof>, Vec<Arc<Limit>>);
 
 impl SourceOperator<Types> for ResultSource {
     fn name(&self) -> &str {
@@ -645,6 +715,9 @@ impl SourceOperator<Types> for ResultSource {
     }
 
     fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        if self.2.iter().any(|limit| limit.remaining_input() == 0) {
+            return Ok(OpOutput::Finished(None));
+        }
         self.1.output_calls.fetch_add(1, Ordering::Relaxed);
         self.0.source(ctx, thread)
     }
@@ -797,16 +870,19 @@ impl BoundAggregate {
     }
 }
 
+/// Run `source` through `pipes` into `sink` on `input_tasks` tasks, and
+/// return the source of the sink's result.
 async fn complete_sink(
     host: &RunHost,
     context: &Arc<TaskContext<Types>>,
     source: SharedSourceOp<Types>,
+    pipes: Vec<SharedPipeOp<Types>>,
     sink: SharedSinkOp<Types>,
     input_tasks: NonZeroUsize,
 ) -> Result<SharedSourceOp<Types>, Error> {
     let feed = Pipeline::new(
         "statement HashAgg input",
-        vec![PipelineChannel::new(source, vec![])],
+        vec![PipelineChannel::new(source, pipes)],
         sink,
     );
     host.run(&feed, input_tasks.get(), context)
@@ -815,13 +891,20 @@ async fn complete_sink(
 }
 
 /// The aggregate's producer: its pipelines, in order, from the native
-/// input to the SQL outlet.
+/// input to the SQL outlet. `input_pipes` run on the native input before
+/// the aggregate consumes it, on the tasks that consume it; `result_pipes`,
+/// with the Limits `limits` among them, run on the aggregate's result before
+/// the outlet (the members above it in its segment, or a fused output
+/// Projection: one `CountProjection`).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn produce(
     bound: BoundAggregate,
     input: SharedSourceOp<Types>,
+    input_pipes: Vec<SharedPipeOp<Types>>,
     memory: HostMemory,
     spill: Option<SpillBinding>,
-    projection: Option<Arc<CountProjection>>,
+    result_pipes: Vec<SharedPipeOp<Types>>,
+    limits: Vec<Arc<Limit>>,
     proof: Arc<Proof>,
     host: &RunHost,
 ) -> Result<(), Error> {
@@ -829,16 +912,22 @@ pub(super) async fn produce(
     let check = move || check_statement(&statement);
     let context = context::<Types>();
     let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, &memory, None);
-    let (source, sink, input_tasks) = match bound {
+    let (source, pipes, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
             let sink = bound.sink_with_cancel::<Types>(memory, check)?;
-            (input, sink, bound.input_tasks())
+            (input, input_pipes, sink, bound.input_tasks())
         }
         BoundAggregate::Ordered(bound) => {
+            // The aggregate is itself a pipe: the result pipes follow it.
             let pipe = bound.pipe::<Types>(0, memory, check)?;
+            let pipes = input_pipes
+                .into_iter()
+                .chain(std::iter::once(pipe))
+                .chain(result_pipes)
+                .collect();
             let pipeline = Pipeline::new(
                 "statement OrderedAgg",
-                vec![PipelineChannel::new(input, vec![pipe])],
+                vec![PipelineChannel::new(input, pipes)],
                 downstream,
             );
             host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
@@ -866,26 +955,33 @@ pub(super) async fn produce(
                 }
                 None => (input, bound.sink_with_cancel::<Types>(memory, check)?),
             };
-            (input, sink, tasks)
+            (input, input_pipes, sink, tasks)
         }
         BoundAggregate::GlobalGroupConcat(bound) => {
             let prepare = bound.preparation_sink::<Types>(memory.clone(), check.clone())?;
-            let prepared = complete_sink(host, &context, input, prepare, NonZeroUsize::MIN).await?;
+            let prepared = complete_sink(
+                host,
+                &context,
+                input,
+                input_pipes,
+                prepare,
+                NonZeroUsize::MIN,
+            )
+            .await?;
             sql_proof_trace!(
                 "TiForth BP GROUP_CONCAT prepared source={}",
                 prepared.name()
             );
             let sink = bound.concat_sink::<Types>(memory, check)?;
-            (prepared, sink, NonZeroUsize::MIN)
+            (prepared, Vec::new(), sink, NonZeroUsize::MIN)
         }
     };
-    let output = complete_sink(host, &context, source, sink, input_tasks).await?;
+    let output = complete_sink(host, &context, source, pipes, sink, input_tasks).await?;
     proof.merges.fetch_add(1, Ordering::Relaxed);
-    let output = Arc::new(ResultSource(output, proof));
-    let pipes = projection.into_iter().map(|pipe| pipe as _).collect();
+    let output = Arc::new(ResultSource(output, proof, limits));
     let pipeline = Pipeline::new(
         "statement HashAgg result",
-        vec![PipelineChannel::new(output, pipes)],
+        vec![PipelineChannel::new(output, result_pipes)],
         downstream,
     );
     host.run(&pipeline, NonZeroUsize::MIN.get(), &context)

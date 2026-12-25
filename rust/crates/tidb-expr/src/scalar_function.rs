@@ -777,15 +777,6 @@ impl ScalarFunction {
         self.coerce_evaluated_result(self.pb_builtin.eval_values(self, args, ctx)?)
     }
 
-    #[cfg(feature = "tiforth-binding")]
-    pub(crate) fn cast_for_tiforth(
-        &self,
-        value: Datum,
-        ctx: &dyn Columns,
-    ) -> Result<Datum, EvalError> {
-        self.coerce_evaluated_result(self.pb_builtin.cast_value(self, value, ctx)?)
-    }
-
     /// Go `Function.PbCode()`.
     #[must_use]
     pub fn pb_code(&self) -> tidb_proto::tipb::ScalarFuncSig {

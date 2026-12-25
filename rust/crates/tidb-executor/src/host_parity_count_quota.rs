@@ -179,6 +179,13 @@ impl Tasked {
         self.events.iter().any(|event| event.starts_with(needle))
     }
 
+    /// The key-only COUNT's route opened: alone, or with the Projection that
+    /// orders its outputs in its segment.
+    fn opened_count(&self) -> bool {
+        self.opened("TiForth experimental SQL COUNT opened ")
+            || self.opened("TiForth experimental SQL CountProjection opened ")
+    }
+
     fn event(&self, prefix: &str) -> Option<&str> {
         self.events
             .iter()
@@ -342,7 +349,7 @@ fn count_route_at_native_partial_workers() {
         "{:?}",
         native.message
     );
-    assert!(!native.opened("TiForth experimental SQL COUNT opened"));
+    assert!(!native.opened_count());
 
     // Resident: no spill action fires below the soft limit.
     let resident = tasked(
@@ -354,11 +361,7 @@ fn count_route_at_native_partial_workers() {
         false,
     );
     assert!(resident.error.is_none(), "{:?}", resident.message);
-    assert!(
-        resident.opened("TiForth experimental SQL COUNT opened"),
-        "{:#?}",
-        resident.events
-    );
+    assert!(resident.opened_count(), "{:#?}", resident.events);
     assert!(
         resident.opened("TiForth BP aggregate="),
         "{:#?}",
@@ -400,11 +403,7 @@ fn count_route_at_native_partial_workers() {
         resident.peak,
         spilled.message
     );
-    assert!(
-        spilled.opened("TiForth experimental SQL COUNT opened"),
-        "{:#?}",
-        spilled.events
-    );
+    assert!(spilled.opened_count(), "{:#?}", spilled.events);
     assert!(
         spilled
             .event(spill_line)
@@ -448,11 +447,7 @@ fn count_route_at_native_partial_workers() {
         false,
     );
     assert!(one.error.is_none(), "{:?}", one.message);
-    assert!(
-        one.opened("TiForth experimental SQL COUNT opened"),
-        "{:#?}",
-        one.events
-    );
+    assert!(one.opened_count(), "{:#?}", one.events);
     assert!(
         !one.opened("TiForth BP aggregate=")
             || one.field("TiForth BP aggregate=", "tasks").is_none()
@@ -540,11 +535,7 @@ fn count_route_at_native_partial_workers() {
             false,
         );
         assert!(route.error.is_none(), "{:?}", route.message);
-        assert!(
-            route.opened("TiForth experimental SQL COUNT opened"),
-            "{:#?}",
-            route.events
-        );
+        assert!(route.opened_count(), "{:#?}", route.events);
         assert!(route.event(spill_line).is_none(), "{:#?}", route.events);
         assert_eq!(route.rows, native.rows);
         assert_filled(&format!("no spill at {workers:?}"), &route, &native);

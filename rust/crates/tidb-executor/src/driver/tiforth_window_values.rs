@@ -592,17 +592,7 @@ pub(super) fn read_words(
     {
         let row = chunk.get_row(index);
         if !row.is_null(slot) {
-            let bytes = row.get_my_decimal(slot).to_raw_bytes();
-            let mut words = [0; 9];
-            for (dest, src) in words.iter_mut().zip(bytes[4..].as_chunks::<4>().0) {
-                *dest = u32::from_ne_bytes(*src);
-            }
-            let value =
-                DecimalIntermediate::from_words(bytes[3] != 0, bytes[0], bytes[1], bytes[2], words)
-                    .map_err(|e| {
-                        ArrowError::ComputeError(format!("invalid DECIMAL words: {e:?}"))
-                    })?;
-            cell.copy_from_slice(&value.encode());
+            cell.copy_from_slice(&native_words(&row.get_my_decimal(slot))?.encode());
         }
     }
     Ok(Arc::new(FixedSizeBinaryArray::try_new(
@@ -610,6 +600,101 @@ pub(super) fn read_words(
         data.freeze().into_inner(),
         valid,
     )?))
+}
+
+fn native_words(value: &MyDecimal) -> Result<DecimalIntermediate, ArrowError> {
+    let bytes = value.to_raw_bytes();
+    let mut words = [0; 9];
+    for (dest, src) in words.iter_mut().zip(bytes[4..].as_chunks::<4>().0) {
+        *dest = u32::from_ne_bytes(*src);
+    }
+    DecimalIntermediate::from_words(bytes[3] != 0, bytes[0], bytes[1], bytes[2], words)
+        .map_err(|e| ArrowError::ComputeError(format!("invalid DECIMAL words: {e:?}")))
+}
+
+/// The DECIMAL column `column` of `field` as a member over it reads it: the
+/// words ([`read_words`]) of the cells [`write_decimal`] writes for it.
+pub(super) fn decimal_words(
+    field: &Field,
+    column: &dyn Array,
+    write: super::DecimalWrite,
+    memory: &HostMemory,
+) -> Result<ArrayRef, ArrowError> {
+    let failed = |error: ExecError| ArrowError::ComputeError(format!("{error:?}"));
+    let size = column
+        .len()
+        .checked_mul(DecimalIntermediate::WIDTH)
+        .ok_or_else(invalid_decimal)?;
+    let words = column.as_any().downcast_ref::<FixedSizeBinaryArray>();
+    if words.is_some() {
+        words_layout(field).map_err(failed)?;
+    }
+    let narrow = column.as_any().downcast_ref::<Decimal128Array>();
+    let wide = column.as_any().downcast_ref::<Decimal256Array>();
+    let mut data = admitted::<u8>(size, memory, input_sites::VALUES)?;
+    for (row, cell) in data
+        .as_mut_bytes()
+        .as_chunks_mut::<{ DecimalIntermediate::WIDTH }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        if column.is_null(row) {
+            continue;
+        }
+        let raw = match (words, narrow, wide) {
+            (Some(words), ..) => word_decimal(words.value(row)),
+            (_, Some(narrow), _) => {
+                native_decimal(i256::from_i128(narrow.value(row)), narrow.scale())
+            }
+            (.., Some(wide)) => native_decimal(wide.value(row), wide.scale()),
+            _ => Err(ExecError::internal("invalid Arrow DECIMAL column")),
+        }
+        .map_err(failed)?;
+        cell.copy_from_slice(&native_words(&written_decimal(raw, write))?.encode());
+    }
+    Ok(Arc::new(FixedSizeBinaryArray::try_new(
+        DecimalIntermediate::WIDTH as i32,
+        data.freeze().into_inner(),
+        column.logical_nulls(),
+    )?))
+}
+
+/// Checks that the DECIMAL `field` holds the word cells a Chunk takes.
+fn words_layout(field: &Field) -> Result<(), ExecError> {
+    let (layout, _) = DecimalIntermediateLayout::from_arrow_field(field)
+        .map_err(|error| {
+            ExecError::internal(format!("invalid TiForth SQL DECIMAL field: {error}"))
+        })?
+        .ok_or_else(|| ExecError::internal("missing TiForth SQL DECIMAL field metadata"))?;
+    if layout != DecimalIntermediateLayout::Words {
+        return Err(ExecError::internal(
+            "unsupported TiForth SQL DECIMAL layout for native Chunk",
+        ));
+    }
+    Ok(())
+}
+
+fn word_decimal(bytes: &[u8]) -> Result<MyDecimal, ExecError> {
+    let value =
+        DecimalIntermediate::decode(bytes, DecimalIntermediateLayout::Words).map_err(|error| {
+            ExecError::internal(format!("invalid TiForth SQL DECIMAL value: {error}"))
+        })?;
+    native_word_decimal(value)
+}
+
+/// The Chunk cell of the value `raw`, as `write` writes it.
+fn written_decimal(raw: MyDecimal, write: super::DecimalWrite) -> MyDecimal {
+    match write {
+        super::DecimalWrite::Original => raw,
+        // The native datum writer preserves hidden fractional words.
+        super::DecimalWrite::Computed => Decimal::from_my_decimal(&raw).to_chunk_my_decimal_lossy(),
+        // Round the exported copy only. Grouping and accumulation read
+        // the original work value, including digits past its display scale.
+        super::DecimalWrite::Rounded(scale) => Decimal::from_my_decimal(&raw)
+            .round_to_scale(scale)
+            .to_chunk_my_decimal_lossy(),
+    }
 }
 
 fn native_word_decimal(value: DecimalIntermediate) -> Result<MyDecimal, ExecError> {
@@ -632,35 +717,12 @@ pub(super) fn write_decimal(
     output: &mut Chunk,
     write: super::DecimalWrite,
 ) -> Result<(), ExecError> {
-    let cell = |raw: MyDecimal| match write {
-        super::DecimalWrite::Original => raw,
-        // The native datum writer preserves hidden fractional words.
-        super::DecimalWrite::Computed => Decimal::from_my_decimal(&raw).to_chunk_my_decimal_lossy(),
-        // Round the exported copy only. Grouping and accumulation read
-        // the original work value, including digits past its display scale.
-        super::DecimalWrite::Rounded(scale) => Decimal::from_my_decimal(&raw)
-            .round_to_scale(scale)
-            .to_chunk_my_decimal_lossy(),
-    };
+    let cell = |raw: MyDecimal| written_decimal(raw, write);
     if let Some(values) = column.as_any().downcast_ref::<FixedSizeBinaryArray>() {
-        let (layout, _) = DecimalIntermediateLayout::from_arrow_field(field)
-            .map_err(|error| {
-                ExecError::internal(format!("invalid TiForth SQL DECIMAL field: {error}"))
-            })?
-            .ok_or_else(|| ExecError::internal("missing TiForth SQL DECIMAL field metadata"))?;
-        if layout != DecimalIntermediateLayout::Words {
-            return Err(ExecError::internal(
-                "unsupported TiForth SQL DECIMAL layout for native Chunk",
-            ));
-        }
+        words_layout(field)?;
         for bytes in values.iter().skip(rows.start).take(rows.len()) {
             match bytes {
-                Some(bytes) => {
-                    let value = DecimalIntermediate::decode(bytes, layout).map_err(|error| {
-                        ExecError::internal(format!("invalid TiForth SQL DECIMAL value: {error}"))
-                    })?;
-                    output.append_my_decimal(slot, &cell(native_word_decimal(value)?));
-                }
+                Some(bytes) => output.append_my_decimal(slot, &cell(word_decimal(bytes)?)),
                 None => output.append_null(slot),
             }
         }

@@ -23,6 +23,7 @@ use tiforth_operator::{
 };
 use tiforth_types::{LogicalSchema, SqlKind, SqlType};
 
+#[derive(Clone)]
 pub(super) struct TypedAggregate {
     pub(super) bound: product::BoundAggregate,
     /// The input schema native chunks convert under and the aggregate
@@ -362,18 +363,24 @@ fn resolve_column(
     Some(HashAggColumn::Aggregate(index))
 }
 
+/// The typed HashAgg `agg` over its child output: the child's schema and
+/// result types (`input_fields_from`), or, where that child is a member of
+/// its segment, the output it `declared` (#refine:#189 C1b).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn bind(
     plan: &PhysicalPlan,
     agg: &PhysicalHashAgg,
-    child: &dyn Executor,
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    declared: Option<&columns::MemberOutput>,
     group_concat: Option<&GroupConcatProof>,
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let Some(descriptors) = resolved_descriptors(&agg.agg_funcs, child.schema())? else {
+    let Some(descriptors) = resolved_descriptors(&agg.agg_funcs, input_schema)? else {
         return Ok(decline("aggregate.descriptors"));
     };
-    let group_items = resolve_expressions(&agg.group_by_items, child.schema())?;
+    let group_items = resolve_expressions(&agg.group_by_items, input_schema)?;
     let output = plan_schema(plan)?;
     if output.len() != descriptors.len() {
         return Ok(decline("aggregate.output_count"));
@@ -382,7 +389,9 @@ pub(super) fn bind(
         &descriptors,
         &group_items,
         &output,
-        child,
+        input_schema,
+        input_types,
+        declared,
         group_concat,
         false,
         settings,
@@ -390,18 +399,21 @@ pub(super) fn bind(
     )
 }
 
+/// The StreamAgg `plan` of `descriptors` grouped by `group_items` over its
+/// child output, as [`bind`] reads it, on `tasks` tasks.
 pub(super) fn bind_stream(
     plan: &PhysicalPlan,
     descriptors: &[AggFuncDesc],
     group_items: &[Expression],
-    child: &dyn Executor,
+    input_schema: &Schema,
+    input_types: &[FieldType],
     settings: AggregateSettings,
     tasks: NonZeroUsize,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let Some(descriptors) = resolved_descriptors(descriptors, child.schema())? else {
+    let Some(descriptors) = resolved_descriptors(descriptors, input_schema)? else {
         return Ok(decline("aggregate.descriptors"));
     };
-    let groups = resolve_expressions(group_items, child.schema())?;
+    let groups = resolve_expressions(group_items, input_schema)?;
     let output = plan_schema(plan)?;
     if output.len() != descriptors.len() {
         return Ok(decline("aggregate.output_count"));
@@ -416,7 +428,9 @@ pub(super) fn bind_stream(
         &descriptors,
         &groups,
         &output,
-        child,
+        input_schema,
+        input_types,
+        None,
         None,
         true,
         settings,
@@ -424,11 +438,14 @@ pub(super) fn bind_stream(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bind_resolved(
     descriptors: &[AggFuncDesc],
     group_items: &[Expression],
     output: &Schema,
-    child: &dyn Executor,
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    declared: Option<&columns::MemberOutput>,
     group_concat: Option<&GroupConcatProof>,
     stream: bool,
     settings: AggregateSettings,
@@ -438,7 +455,9 @@ fn bind_resolved(
         descriptors,
         group_items,
         output,
-        child,
+        input_schema,
+        input_types,
+        declared,
         group_concat,
         stream,
         settings,
@@ -447,7 +466,7 @@ fn bind_resolved(
     .transpose()
 }
 
-/// The aggregate over `child`'s input fields, every one nullable
+/// The aggregate over the child output's input fields, every one nullable
 /// (`input_fields_from`): an argument, a grouping column and a HashAgg key
 /// take their NULLs from the page, and the aggregate reads a NULL stored
 /// under a plan NOT NULL as SQL NULL, as the native operator does. The
@@ -455,12 +474,16 @@ fn bind_resolved(
 /// output (`declared_output`), whatever TiForth infers; the host checks it
 /// on the rows it receives
 /// (docs/requirements.md#declared-not-null-at-host-receipt). Each result's
-/// type must still be the plan's.
+/// type must still be the plan's. Over a member of its segment it reads the
+/// pages that member hands it, as `declared`.
+#[allow(clippy::too_many_arguments)]
 fn bind_typed(
     descriptors: &[AggFuncDesc],
     group_items: &[Expression],
     output: &Schema,
-    child: &dyn Executor,
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    declared: Option<&columns::MemberOutput>,
     group_concat: Option<&GroupConcatProof>,
     stream: bool,
     settings: AggregateSettings,
@@ -471,7 +494,10 @@ fn bind_typed(
         .map(slot)
         .collect::<Option<Vec<_>>>()
         .or_decline("aggregate.group_not_column")?;
-    let mut fields = columns::input_fields_for(child, field_type)?;
+    let mut fields = match declared {
+        Some(declared) => declared.logical_fields(),
+        None => columns::input_fields_from(input_schema, input_types, field_type)?,
+    };
     if stream || groups.is_empty() {
         let mut unsigned_counts = Vec::new();
         for descriptor in descriptors.iter().filter(|call| {
@@ -494,6 +520,11 @@ fn bind_typed(
             ) {
                 unsigned_counts.push(index);
             }
+        }
+        // The page conversion narrows a native count; a member's page
+        // carries its own.
+        if declared.is_some() && !unsigned_counts.is_empty() {
+            return decline("aggregate.final_avg_unsigned_count");
         }
         for count in unsigned_counts {
             if groups.contains(&count)
@@ -529,7 +560,10 @@ fn bind_typed(
     };
     // The page layouts preserve every MyDecimal word for keys, DISTINCT and
     // arguments.
-    let layouts = columns::page_layouts(logical);
+    let layouts = match declared {
+        Some(declared) => declared.layouts().to_vec(),
+        None => columns::page_layouts(logical),
+    };
     let logical = match logical.with_layouts(&layouts) {
         Ok(schema) => schema,
         Err(error) => {
@@ -587,7 +621,7 @@ fn bind_typed(
             decimal_output_scales: Box::default(),
             bound,
             schema,
-            native: child.ret_field_types().into(),
+            native: input_types.into(),
         };
         return Some(Ok(binding));
     }
@@ -698,7 +732,7 @@ fn bind_typed(
         declared_output,
         bound,
         schema,
-        native: child.ret_field_types().into(),
+        native: input_types.into(),
     };
     Some(Ok(binding))
 }
@@ -726,7 +760,9 @@ fn scalar_first_row_declares_the_plan_nullability() {
             calls,
             &[],
             output,
-            &empty,
+            empty.schema(),
+            empty.ret_field_types(),
+            None,
             None,
             false,
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
@@ -873,7 +909,9 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
         std::slice::from_ref(&descriptor),
         &[],
         &output,
-        &child,
+        child.schema(),
+        child.ret_field_types(),
+        None,
         Some(&proof),
         false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
@@ -954,7 +992,9 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
         &[first.clone(), count.clone()],
         &groups,
         &output,
-        &child,
+        child.schema(),
+        child.ret_field_types(),
+        None,
         None,
         false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &groups).unwrap(),

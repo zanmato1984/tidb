@@ -4,7 +4,12 @@ use super::tiforth_routes;
 #[cfg(feature = "tiforth-product-hash-agg")]
 use super::tiforth_sql_projection::{
     inner::ReopenRounds,
+    members::{
+        AggregateResult, InputMembers, MemberFailure, OpenInput, OpenMembers, OpenResult,
+        ResultMembers,
+    },
     tiforth_sql_push::host_run::{NativeRead, RunOptions, StatementRound},
+    FragmentMember, MemberOutput,
 };
 use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap};
 use super::tiforth_tasks::SpillKind;
@@ -51,7 +56,7 @@ mod slice_proof;
 
 use tidb_planner_core_operator_physicalop::PhysicalHashAgg;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Run,
     FailBeforeWrite,
@@ -87,63 +92,6 @@ pub(super) fn mode() -> Mode {
         return Mode::FailBeforeWrite;
     }
     Mode::Run
-}
-
-pub(super) struct SelectedCount {
-    pub executor: Box<dyn Executor>,
-    pub projected: bool,
-}
-
-pub(super) fn select(
-    root: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-    mode: Mode,
-    edge: RouteEdge,
-) -> Result<Option<Box<dyn Executor>>, DriverError> {
-    Ok(
-        select_with_projection(root, catalog, ctx, state, mode, false, edge)?
-            .map(|selection| selection.executor),
-    )
-}
-
-pub(super) fn select_with_projection(
-    root: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-    mode: Mode,
-    project: bool,
-    edge: RouteEdge,
-) -> Result<Option<SelectedCount>, DriverError> {
-    build_count(
-        only_child(root)?,
-        root,
-        catalog,
-        ctx,
-        state,
-        mode,
-        project,
-        edge,
-    )
-}
-
-/// Offer one grouped child while the native HashJoin keeps both input
-/// terminals, the join itself and its output schema.
-pub(super) fn select_aggregate(
-    agg_plan: &PhysicalPlan,
-    parent: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-    mode: Mode,
-    edge: RouteEdge,
-) -> Result<Option<Box<dyn Executor>>, DriverError> {
-    Ok(
-        build_count(agg_plan, parent, catalog, ctx, state, mode, false, edge)?
-            .map(|selection| selection.executor),
-    )
 }
 
 /// Execution settings shared by the declared and nullable aggregate binds.
@@ -209,7 +157,8 @@ pub(super) fn build_stream(
             plan,
             descriptors,
             groups,
-            child.as_ref(),
+            child.schema(),
+            child.ret_field_types(),
             settings,
             STREAM_TASKS,
         )?
@@ -226,12 +175,12 @@ pub(super) fn build_stream(
             meta,
             _default_val: default_val,
             // Go `StreamAggExec.Open`: `childResult` from the pool.
-            reader: AggRead::shared(
+            input: AggInput::Native(AggRead::shared(
                 child,
                 ChildChunks::at_open(ChildChunk::Pooled),
                 &statement,
                 &boundary,
-            ),
+            )),
             run_statement: run_statement(ctx, reopen),
             statement,
             reader_id: only_child(plan)?.id(),
@@ -240,6 +189,7 @@ pub(super) fn build_stream(
             parent_kind: "stream",
             order: None,
             projection: None,
+            result: None,
             binding: ProductBinding::Typed(typed),
             spill: SpillKind::None,
             tasks: STREAM_TASKS,
@@ -259,478 +209,712 @@ pub(super) fn build_stream(
     build_agg_from_child_exec(plan, descriptors, groups, true, child, ctx, register)
 }
 
-/// `agg_plan` stays native for `reason`, at the check `cause`.
-fn declined<T>(
-    state: &mut BuildState,
-    agg_plan: &PhysicalPlan,
-    reason: &'static str,
-    cause: &'static str,
-) -> Result<Option<T>, DriverError> {
-    state.decisions.native(agg_plan, reason, cause);
-    Ok(None)
+/// What a segment its plan keeps holds of a HashAgg (#refine:#189): the
+/// bindings the route makes over its input, and the tasks and spill of the
+/// native HashAgg it replaces. It holds no statement.
+pub(super) struct PlannedAggregate {
+    /// The key-only COUNT over a plain TiKV table scan, which decodes the
+    /// reader's own chunks: bound only where the plan shows a reader that
+    /// can be read so (`keyed_scan`), and taken over `typed` when both are.
+    keyed: Option<CountBinding>,
+    /// The typed binding, which reads any child's chunks.
+    typed: Option<CountBinding>,
+    /// `typed` is a bounded GROUP_CONCAT's, bound with its proof; `global`:
+    /// it binds TiForth's `GlobalGroupConcat`.
+    group_concat: Option<GroupConcat>,
+    /// Those of the native HashAgg (`stale_tasks`).
+    tasks: tiforth_tasks::TaskPlan,
+    /// What the member of its segment whose rows it reads hands it
+    /// (#refine:#189 C1b); `None` over its segment's native input.
+    member: Option<MemberOutput>,
+    /// The binders read a value each execution supplies: a parameter or a
+    /// deferred constant as a COUNT argument (`reads_execution_value`),
+    /// which TiForth's aggregate binding takes only as a literal (a COUNT's
+    /// constant argument is bound by its nullness). The plan keeps no
+    /// binding then (`keyed` and `typed` are `None`): the cut decided the
+    /// segment, and each execution's lowering binds it with its own values
+    /// (#refine:#189 D1).
+    per_execution: bool,
 }
 
-/// The COUNT/aggregate route over `agg_plan` for the node built on `edge`
-/// (`parent`, or the HashAgg itself): its reader is built on a
-/// [`Role::RouteReader`] edge.
-#[allow(clippy::too_many_arguments)]
-fn build_count(
-    agg_plan: &PhysicalPlan,
-    parent: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
+/// A bounded GROUP_CONCAT's binding.
+#[derive(Clone, Copy, Debug)]
+struct GroupConcat {
+    global: bool,
+}
+
+impl PlannedAggregate {
+    /// Whether it is a bounded GROUP_CONCAT's, whose run reads its child
+    /// itself.
+    pub(super) fn group_concat(&self) -> bool {
+        self.group_concat.is_some()
+    }
+
+    /// Whether this execution's native HashAgg over `descriptors` runs other
+    /// tasks or another spill action than the aggregate was bound for.
+    pub(super) fn stale_tasks(
+        &self,
+        descriptors: &[AggFuncDesc],
+        ctx: &crate::StmtContext,
+    ) -> bool {
+        let global = self
+            .group_concat
+            .is_some_and(|group_concat| group_concat.global);
+        hash_agg_tasks(descriptors, ctx, global) != self.tasks
+    }
+
+    /// The tasks that consume its input, and run the members below it in
+    /// its segment.
+    pub(super) fn input_tasks(&self) -> NonZeroUsize {
+        self.tasks.tasks
+    }
+
+    /// The output it hands a member above it in its segment, whose native
+    /// executor's meta is `meta`: what a member over the native HashAgg
+    /// reads. `None` where TiForth cannot declare it, or lays a result out
+    /// in another way.
+    pub(super) fn output(&self, meta: &ExecutorMeta) -> Option<MemberOutput> {
+        let output = MemberOutput::of_input(meta.schema(), meta.ret_field_types())?;
+        match self.typed.as_ref().map(|typed| &typed.product) {
+            Some(ProductBinding::Typed(typed)) if !output.reads(typed.bound.output_schema()) => {
+                None
+            }
+            // The key-only COUNT's two results are BIGINTs (`bind`).
+            _ => Some(output),
+        }
+    }
+
+    /// Whether a Projection over it can be its result pipe: the key-only
+    /// COUNT whose two outputs a column remap selects.
+    fn projectable(&self) -> bool {
+        self.keyed.as_ref().is_some_and(|keyed| keyed.projectable)
+    }
+}
+
+impl std::fmt::Debug for PlannedAggregate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedAggregate")
+            .field(
+                "keyed",
+                &self.keyed.as_ref().map(|keyed| keyed.output_order),
+            )
+            .field("typed", &self.typed.is_some())
+            .field("group_concat", &self.group_concat)
+            .field("tasks", &self.tasks)
+            .field("member", &self.member)
+            .field("per_execution", &self.per_execution)
+            .finish()
+    }
+}
+
+/// A Projection a segment folds over its key-only COUNT as the aggregate's
+/// result pipe: the slots of the aggregate's two outputs it selects.
+pub(super) struct PlannedFusedProjection {
+    slots: Box<[usize]>,
+}
+
+impl std::fmt::Debug for PlannedFusedProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlannedFusedProjection")
+            .field("slots", &self.slots)
+            .finish()
+    }
+}
+
+/// The tasks and spill a TiForth HashAgg takes from the native HashAgg over
+/// `descriptors` (`tiforth_tasks`); `global_group_concat`: it binds TiForth's
+/// `GlobalGroupConcat`.
+pub(super) fn hash_agg_tasks(
+    descriptors: &[AggFuncDesc],
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
-    mode: Mode,
-    project: bool,
-    edge: RouteEdge,
-) -> Result<Option<SelectedCount>, DriverError> {
+    global_group_concat: bool,
+) -> tiforth_tasks::TaskPlan {
+    let native = native_hash_agg(descriptors, ctx);
+    tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::HashAgg {
+        workers: native.workers,
+        spill: native.spill(ctx),
+        global_group_concat,
+    })
+}
+
+/// The plain TiKV table scan the key-only COUNT decodes, when `input` reads
+/// one through chunk RPC and the reader holds no native post-processing a
+/// key-only read would bypass. Decided from the plan alone, so the cut knows
+/// the reader it binds over (#refine:#189 ruling 9): each term of
+/// `TableReaderExecutor::supports_tiforth_input` is the plan fact the
+/// reader's builder derives it from.
+///
+/// | Reader field | Plan fact |
+/// |---|---|
+/// | `dummy` | a temporary table's reader (a cached table's is a UnionScan's child, which the cut never binds over) |
+/// | `virtual_column_index` | a virtual column in the reader's schema |
+/// | `keep_order` | the scan's `keep_order` |
+/// | `partitions` | a partitioned scan, statically or dynamically pruned |
+/// | `grouped_ranges` | the scan's `group_by_col_idxs` and `grouped_ranges` |
+/// | `range_rebuild` | a correlated column in the scan's access condition |
+fn keyed_scan(
+    input: &PhysicalPlan,
+) -> Option<&tidb_planner_core_operator_physicalop::PhysicalTableScan> {
+    let PhysicalPlan::TableReader(reader) = input else {
+        return None;
+    };
+    let Some(PhysicalPlan::TableScan(scan)) = reader.table_plan.as_deref() else {
+        return None;
+    };
+    let virtual_column = input.schema().is_some_and(|schema| {
+        schema
+            .columns
+            .iter()
+            .any(|column| column.virtual_expr.is_some())
+    });
+    (tidb_config::tikvcfg::get_global_config()
+        .tikv_client
+        .enable_chunk_rpc
+        && reader.store_type == tidb_kv::store_type::StoreType::TiKv
+        && !scan.is_partition
+        && scan.dynamic_partition_access.is_none()
+        && scan.group_by_col_idxs.is_empty()
+        && scan.grouped_ranges.is_empty()
+        && !scan.keep_order
+        && !scan.have_cor_col()
+        && !virtual_column
+        && scan.table.as_ref().is_some_and(|table| {
+            let table = table.read();
+            !table.is_common_handle && table.temp_table_type == tidb_model::TempTableType::NONE
+        }))
+    .then_some(scan)
+}
+
+/// The HashAgg `agg_plan` bound for a segment its plan keeps, over its
+/// input `input_plan` (#refine:#189): a bounded GROUP_CONCAT with its proof;
+/// else the key-only COUNT where its input is a keyed scan, and the typed
+/// binding the route binds over any child (#155). `reopen`: an Apply's
+/// inner side opens it for each outer row. `member`: `input_plan` is a
+/// member of its segment and hands it this. `None` when it declines, at a
+/// check that noted why.
+pub(super) fn plan_hash_agg(
+    agg_plan: &PhysicalPlan,
+    input_plan: &PhysicalPlan,
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    ctx: &crate::StmtContext,
+    reopen: bool,
+    member: Option<MemberOutput>,
+) -> Result<Option<PlannedAggregate>, DriverError> {
     let PhysicalPlan::HashAgg(agg) = agg_plan else {
         return Ok(None);
     };
-    let reopen = state.reopen_apply_inner;
-    if reopen && mode != Mode::Run {
-        return declined(state, agg_plan, "R31", "hash_agg.reopened_test_mode");
+    let planned = bind_hash_agg(
+        agg_plan,
+        input_plan,
+        input_schema,
+        input_types,
+        ctx,
+        reopen,
+        member,
+    )?;
+    // The binders resolve their expressions as the executor does, each
+    // value installed as a literal: a binding that read an execution's
+    // value is not kept for the next one.
+    if !aggregate_reads_execution_values(agg) {
+        return Ok(planned);
     }
-    let scoped = reopen.then(|| ctx.clone().with_coprocessor_worker_scope());
-    let ctx = scoped.as_ref().unwrap_or(ctx);
-    let statement = ctx.statement_memory();
-    // The native HashAgg this route replaces, as the native builder builds
-    // it: the route runs its partial workers as tasks and spills as its
-    // registered soft-limit action does (`tiforth_tasks`).
-    let native = native_hash_agg(&agg.agg_funcs, ctx);
-    let plan = tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::HashAgg {
-        workers: native.workers,
-        spill: native.spill(ctx),
-        global_group_concat: false,
-    });
-    let spill = plan.spill;
+    Ok(planned.map(|planned| PlannedAggregate {
+        keyed: None,
+        typed: None,
+        per_execution: true,
+        ..planned
+    }))
+}
+
+/// Whether `expression` reads a value each execution supplies: a parameter
+/// or a deferred constant.
+fn reads_execution_value(expression: &Expression) -> bool {
+    match expression {
+        Expression::Constant(constant) => {
+            constant.param_marker.is_some() || constant.deferred_expr.is_some()
+        }
+        Expression::ScalarFunction(function) => function.args.iter().any(reads_execution_value),
+        _ => false,
+    }
+}
+
+/// Whether a HashAgg binder reads an execution's value of `agg`: in an
+/// aggregate argument, an aggregate's ORDER BY item or a group item. Only a
+/// COUNT's constant argument binds at all (by its nullness); TiForth's
+/// aggregates and keys take input columns, so every other such position
+/// declines whatever its value.
+fn aggregate_reads_execution_values(agg: &PhysicalHashAgg) -> bool {
+    agg.group_by_items.iter().any(reads_execution_value)
+        || agg.agg_funcs.iter().any(|descriptor| {
+            descriptor.base.args.iter().any(reads_execution_value)
+                || descriptor
+                    .order_by_items
+                    .iter()
+                    .any(|item| reads_execution_value(&item.expr))
+        })
+}
+
+/// [`plan_hash_agg`]'s bindings, over the values the plan holds now.
+fn bind_hash_agg(
+    agg_plan: &PhysicalPlan,
+    input_plan: &PhysicalPlan,
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    ctx: &crate::StmtContext,
+    reopen: bool,
+    member: Option<MemberOutput>,
+) -> Result<Option<PlannedAggregate>, DriverError> {
+    let PhysicalPlan::HashAgg(agg) = agg_plan else {
+        return Ok(None);
+    };
+    let mode = mode();
+    let declared = member.as_ref();
+    let input_declared =
+        || declared.is_some() || tiforth_sql_projection::input_declared(input_schema, input_types);
+    if reopen && mode != Mode::Run {
+        return Ok(tiforth_routes::decline_as(
+            "R31",
+            "hash_agg.reopened_test_mode",
+        ));
+    }
     // The route takes its position under the statement's page budget when
     // the native aggregate registers no spill action there, or when the
     // TiForth spill route for that action is wired: grouped, and the
     // ordinary run mode. Native without an action spills nothing, so the
     // route runs resident and the hard limit applies as natively (CANCEL
-    // 8175, LOG runs on). It is also taken while the statement collects
-    // runtime stats (#17).
-    if !statement.allows_tiforth_page_budget() {
-        return declined(state, agg_plan, "R16", "budget.no_page_budget");
+    // 8175, LOG runs on).
+    if !ctx.statement_memory().allows_tiforth_page_budget() {
+        return Ok(tiforth_routes::decline_as("R16", "budget.no_page_budget"));
     }
-    if !plan.hash_agg_routes(!agg.group_by_items.is_empty()) {
-        return declined(state, agg_plan, "R31", "hash_agg.scalar_spill_action");
-    }
-    if spill != SpillKind::None && mode != Mode::Run {
-        return declined(state, agg_plan, "R31", "hash_agg.spill_test_mode");
-    }
-    // The grouped COUNT probe runs one task and spills only in place of
-    // the native serial loop.
-    #[cfg(not(feature = "tiforth-product-hash-agg"))]
-    if plan.tasks.get() > 1 || spill == SpillKind::Spilling {
-        return declined(state, agg_plan, "R31", "hash_agg.probe_parallel_or_spill");
-    }
-    #[cfg(feature = "tiforth-product-hash-agg")]
-    let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
-    let input_plan = only_child(agg_plan)?;
-    // The native child ProjectionExec below and a fused parent Projection
-    // keep no gate on the projection concurrency: the child stays native
-    // with its own workers behind the run's one read cursor, and the fused
-    // output projection runs in the HashAgg's output stage, which is one
-    // task and in order (PR3's rule gives a fused Projection the task count
-    // of that stage: 1).
-    #[cfg(feature = "tiforth-product-hash-agg")]
-    if mode == Mode::Run && parent.id() == agg_plan.id() {
-        if let Some(selected) = build_group_concat(
-            agg_plan, parent, input_plan, catalog, ctx, state, native, edge, settings,
-        )? {
-            return Ok(Some(selected));
-        }
-    }
-    // A plain TiKV table scan keeps the key-only COUNT binding and the
-    // fused output projection. Any other child (#155) is built by the
-    // ordinary builder on the HashAgg's own child edge, so it takes the
-    // routes that edge grants, and the typed binding reads its chunks.
-    let fast_scan = match input_plan {
-        PhysicalPlan::TableReader(reader) => match reader.table_plan.as_deref() {
-            Some(PhysicalPlan::TableScan(scan))
-                if tidb_config::tikvcfg::get_global_config()
-                    .tikv_client
-                    .enable_chunk_rpc
-                    && reader.store_type == tidb_kv::store_type::StoreType::TiKv
-                    && !scan.is_partition
-                    && scan.dynamic_partition_access.is_none()
-                    && scan.group_by_col_idxs.is_empty()
-                    && scan
-                        .table
-                        .as_ref()
-                        .is_some_and(|table| !table.read().is_common_handle) =>
-            {
-                Some(scan)
-            }
-            _ => None,
-        },
-        _ => None,
+    // TIMESTAMP keys convert in the session's time zone: one TiForth cannot
+    // take is a statement setting it cannot take.
+    let Ok(settings) = AggregateSettings::for_groups(ctx, &agg.group_by_items) else {
+        return Ok(tiforth_routes::decline_as(
+            "R38",
+            "hash_agg.statement_settings",
+        ));
     };
-    #[cfg(not(feature = "tiforth-product-hash-agg"))]
-    if fast_scan.is_none() {
-        return declined(state, agg_plan, "R32", "hash_agg.source");
-    }
-    // Only the key-only binding has test modes; the typed binding runs.
-    if fast_scan.is_none() && mode != Mode::Run {
-        return declined(state, agg_plan, "R31", "hash_agg.typed_test_mode");
-    }
-    // Construction can shape the reader schema. Bind against that same
-    // unopened child; a rejection must not rebuild it or acquire its cursor.
-    let input_edge = if matches!(input_plan, PhysicalPlan::TableReader(_)) {
-        child_edge(
-            agg_plan,
-            input_plan,
-            Role::RouteReader,
-            edge,
-            RouteSet::EMPTY,
-        )
+    let proof = if mode == Mode::Run {
+        typed::group_concat_proof(agg, input_plan, ctx)?
     } else {
-        let role = Role::HashAggChild {
-            parallel: native.workers.is_some(),
-        };
-        child_edge(agg_plan, input_plan, role, edge, state.routes_at(&edge))
+        None
     };
-    let mut child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
-    // The key-only binding decodes the reader's own chunks. Native
-    // post-processing or merged ranges leave only the typed binding.
-    let keyed_reader = fast_scan.is_some()
-        && child
-            .union_scan_reader()
-            .and_then(|r| r.downcast_ref::<crate::table_reader::TableReaderExecutor>())
-            .is_some_and(crate::table_reader::TableReaderExecutor::supports_tiforth_input);
-    tiforth_routes::forget();
-    // Reopened Apply retains the typed binding. The older key-only path
-    // constructs its binding from the round's input and memory.
-    let keyed = if keyed_reader && !reopen {
-        bind(
-            agg_plan,
-            agg,
-            child.as_ref(),
-            spill != SpillKind::None,
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            settings.time_zone,
-        )?
-    } else {
-        KeyedMatch::Fallback
-    };
-    let fragment = match keyed {
-        KeyedMatch::Bound(binding) => Some(binding),
-        other => {
-            if keyed_reader {
-                // The key-only COUNT's own decline, unless the typed
-                // binding below is tried and notes its own.
-                tiforth_routes::note_as("R34", "count.keyed_shape");
-            }
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            let typed_binding = if mode == Mode::Run {
-                tiforth_routes::forget();
-                typed::bind(
-                    agg_plan,
-                    agg,
-                    child.as_ref(),
-                    None,
-                    settings,
-                    product::hash_agg_shape(plan.tasks, plan.spill),
-                )?
-                .map(|bound| CountBinding {
-                    product: ProductBinding::Typed(bound),
-                    output_order: None,
-                    projectable: false,
-                })
-            } else {
-                None
-            };
-            #[cfg(not(feature = "tiforth-product-hash-agg"))]
-            let typed_binding = None;
-            if typed_binding.is_some() {
-                typed_binding
-            } else {
-                other.unbound()?
-            }
+    // The binders resolve the aggregate over its input's plan schema. Where
+    // it does not resolve there, the native builder may still resolve it
+    // over the built child, whose schema can differ: it stays native.
+    let reason = if proof.is_some() { "R39" } else { "R38" };
+    if resolved_descriptors(&agg.agg_funcs, input_schema).is_err() {
+        return Ok(tiforth_routes::decline_as(reason, "aggregate.descriptors"));
+    }
+    if resolve_expressions(&agg.group_by_items, input_schema).is_err() {
+        return Ok(tiforth_routes::decline_as(
+            reason,
+            "aggregate.group_not_column",
+        ));
+    }
+    if let Some(proof) = proof {
+        let tasks = hash_agg_tasks(&agg.agg_funcs, ctx, proof.binds_global_group_concat());
+        if !tasks.hash_agg_routes(!agg.group_by_items.is_empty()) {
+            return Ok(tiforth_routes::decline_as(
+                "R31",
+                "hash_agg.scalar_spill_action",
+            ));
         }
-    };
-    if let Some(binding) = fragment {
-        // Only at the native serial position: `set_serial_grouping`
-        // asserts it.
-        #[cfg(not(feature = "tiforth-product-hash-agg"))]
-        if spill == SpillKind::SerialSpill && native.workers.is_none() {
-            let build = build_hash_agg_from_child_exec(
+        // The typed binding builds TiForth's input declaration of the
+        // child output (R24 where it cannot).
+        let typed = if input_declared() {
+            typed::bind(
                 agg_plan,
-                &agg.agg_funcs,
-                &agg.group_by_items,
-                &child,
-                ctx,
-                !state.untraced,
-                Some(binding),
-            )?
-            .ok_or_else(|| {
-                DriverError::unsupported("an aggregate function has no Go aggfuncs implementation")
-            })?;
-            state.decisions.delegated(agg_plan, &[]);
-            return Ok(Some(SelectedCount {
-                executor: state.meter(agg_plan, Box::new(build(child)), statement),
-                projected: false,
-            }));
-        }
-        let agg_schema = plan_schema(agg_plan)?;
-        // The fused route removes the intermediate native Chunk. Keep the
-        // existing admission and refusal points for reduced statement quotas.
-        let quota = statement.quota();
-        let projection = if project
-            && (quota <= 0 || quota >= tidb_memory::DEF_MEM_QUOTA_QUERY)
-            && mode != Mode::RetainFirst
-            && binding.projectable
-            && fast_scan.is_some_and(|scan| {
-                scan.table
-                    .as_ref()
-                    .is_some_and(|table| !table.read().pk_is_handle)
-            }) {
-            output_projection(
-                parent,
-                &agg_schema,
-                binding
-                    .output_order
-                    .expect("keyed projection has two output slots"),
-                ctx,
+                agg,
+                input_schema,
+                input_types,
+                declared,
+                Some(&proof),
+                settings,
+                product::hash_agg_shape(tasks.tasks, tasks.spill),
             )?
         } else {
             None
         };
-        let projected = projection.is_some();
-        // The replaced HashAgg's, now that the route is built.
-        let default_val = super::default_val(
-            &meta(ctx, agg_plan, agg_schema.clone()),
-            agg.group_by_items.is_empty(),
-            &agg.agg_funcs,
-        );
-        // The covered HashAgg's output, which a serial native ProjectionExec
-        // over it takes a chunk of at Open.
-        let agg_meta = projected.then(|| meta(ctx, agg_plan, agg_schema.clone()));
-        let (owner, schema) = if projected {
-            (parent, plan_schema(parent)?)
-        } else {
-            (agg_plan, agg_schema)
-        };
-        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-        let owner_meta = meta(ctx, owner, schema);
-        let covered_projection = agg_meta.as_ref().map(|agg_meta| {
-            let workers = native_projection_workers(owner, owner_meta.max_chunk_size(), ctx, state);
-            (agg_meta, workers)
-        });
-        let chunks = hash_agg_route_chunks(native.workers, &owner_meta, covered_projection);
-        let exec = SqlCountExec {
-            reader: AggRead::shared(child, chunks, &statement, &boundary),
-            meta: owner_meta,
-            _default_val: default_val,
-            run_statement: run_statement(ctx, reopen),
-            statement,
-            reader_id: input_plan.id(),
-            agg_id: agg_plan.id(),
-            parent_id: parent.id(),
-            parent_kind: if matches!(parent, PhysicalPlan::HashJoin(_)) {
-                "join"
-            } else if parent.id() == agg_plan.id() {
-                "root"
-            } else {
-                "projection"
-            },
-            order: binding.output_order,
-            projection,
-            #[cfg(not(feature = "tiforth-product-hash-agg"))]
-            key_slot: binding.shared.key_slot(),
-            #[cfg(not(feature = "tiforth-product-hash-agg"))]
-            key_nullable: binding.key_nullable,
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            binding: binding.product,
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            spill,
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            tasks: plan.tasks,
-            mode,
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            reopened: reopen.then(ReopenedAggregate::default),
-            run: None,
-            output_check: Default::default(),
-            boundary: boundary.clone(),
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            declared: None,
-        };
-        let mut executor: Box<dyn Executor> = Box::new(exec);
-        // The native HashAgg's worker stats, when it would run parallel
-        // (#17).
-        let mut route = tiforth_route_stats::RouteStats::default()
-            .hash_agg_workers(state, agg_plan.id(), native.workers)
-            .boundary(state, &ctx.statement_memory(), owner.id(), &boundary);
-        if projected {
-            // The HashAgg the fused Projection covers (#17): the Projection
-            // is 1:1, so its pages are the HashAgg's. The Projection
-            // registers the native ProjectionExec's `Concurrency`.
-            let workers = native_projection_workers(owner, executor.max_chunk_size(), ctx, state);
-            if !state.untraced && ctx.executor_runtime_stats_source().is_some() {
-                // The native ProjectionExec's `memTracker` (Go `memory.
-                // NewTracker(e.ID(), -1)`), for the memory column (#17 R4).
-                // The route charges its pages to the HashAgg's.
-                drop(
-                    ctx.statement_memory()
-                        .operator_tracker(i64::from(owner.id())),
-                );
+        // A bounded GROUP_CONCAT's binding declines under R39, as its
+        // build-time route recorded (`native_declined(.., "R39")`).
+        if typed.is_none() {
+            if let Some((reason, cause)) = tiforth_routes::take_declined() {
+                tiforth_routes::note_as(reason.unwrap_or("R39"), cause);
             }
-            route = route
-                .mirror(state.covered_stats(agg_plan.id()))
-                .projection_concurrency(state, owner.id(), workers);
         }
-        executor = route.wrap(executor);
-        if projected {
-            state.decisions.delegated(owner, &[agg_plan]);
-        } else {
-            state.decisions.delegated(owner, &[]);
-        }
-        return Ok(Some(SelectedCount {
-            executor: state.meter(owner, executor, ctx.statement_memory()),
-            projected,
+        let group_concat = GroupConcat {
+            global: proof.binds_global_group_concat(),
+        };
+        return Ok(typed.map(|typed| PlannedAggregate {
+            keyed: None,
+            typed: Some(CountBinding::typed(typed)),
+            group_concat: Some(group_concat),
+            tasks,
+            member,
+            per_execution: false,
         }));
     }
-    state.decisions.native_declined(agg_plan, "R38");
-    let native = build_agg_from_child_exec(
-        agg_plan,
-        &agg.agg_funcs,
-        &agg.group_by_items,
-        false,
-        child,
-        ctx,
-        !state.untraced,
-    )?;
-    Ok(Some(SelectedCount {
-        executor: state.meter(agg_plan, native, ctx.statement_memory()),
-        projected: false,
+    let tasks = hash_agg_tasks(&agg.agg_funcs, ctx, false);
+    if !tasks.hash_agg_routes(!agg.group_by_items.is_empty()) {
+        return Ok(tiforth_routes::decline_as(
+            "R31",
+            "hash_agg.scalar_spill_action",
+        ));
+    }
+    if tasks.spill != SpillKind::None && mode != Mode::Run {
+        return Ok(tiforth_routes::decline_as(
+            "R31",
+            "hash_agg.spill_test_mode",
+        ));
+    }
+    let keyed_scan = keyed_scan(input_plan).is_some();
+    // Only the key-only binding has test modes; the typed binding runs.
+    if !keyed_scan && mode != Mode::Run {
+        return Ok(tiforth_routes::decline_as(
+            "R31",
+            "hash_agg.typed_test_mode",
+        ));
+    }
+    // Reopened Apply retains the typed binding. The key-only one binds the
+    // round's input and memory when it opens.
+    let mut refused = None;
+    let keyed = if keyed_scan && !reopen {
+        match bind(
+            agg_plan,
+            agg,
+            input_schema,
+            input_types,
+            tasks.spill != SpillKind::None,
+            settings.time_zone,
+        )? {
+            KeyedMatch::Bound(binding) => Some(binding),
+            KeyedMatch::Fallback => {
+                tiforth_routes::note_as("R34", "count.keyed_shape");
+                None
+            }
+            KeyedMatch::Refused(error) => {
+                refused = Some(error);
+                tiforth_routes::note_as("R34", "count.keyed_shape");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let typed = if mode == Mode::Run {
+        let keyed_declined = tiforth_routes::take_declined();
+        // The typed binding builds TiForth's input declaration of the child
+        // output (R24 where it cannot).
+        let typed = if input_declared() {
+            typed::bind(
+                agg_plan,
+                agg,
+                input_schema,
+                input_types,
+                declared,
+                None,
+                settings,
+                product::hash_agg_shape(tasks.tasks, tasks.spill),
+            )?
+        } else {
+            None
+        }
+        .map(CountBinding::typed);
+        // The typed binding's decline, else the key-only COUNT's.
+        if typed.is_none() {
+            match tiforth_routes::take_declined().or(keyed_declined) {
+                Some((Some(reason), cause)) => tiforth_routes::note_as(reason, cause),
+                Some((None, cause)) => tiforth_routes::note(cause),
+                None => {}
+            }
+        }
+        typed
+    } else {
+        None
+    };
+    if keyed.is_none() && typed.is_none() {
+        if let Some(error) = refused {
+            sql_proof_trace!("TiForth experimental SQL COUNT rejected {error}");
+        }
+        return Ok(None);
+    }
+    Ok(Some(PlannedAggregate {
+        keyed,
+        typed,
+        group_concat: None,
+        tasks,
+        member,
+        per_execution: false,
     }))
 }
 
-#[cfg(feature = "tiforth-product-hash-agg")]
-#[allow(clippy::too_many_arguments)]
-fn build_group_concat(
-    agg_plan: &PhysicalPlan,
+/// The Projection `parent` folded over the key-only COUNT `aggregate` of
+/// `agg_plan` as its result pipe, where the projection only remaps the
+/// aggregate's two BIGINT outputs, the statement keeps the default memory
+/// quota (`quota` decides, D2) and the scanned table has no integer handle.
+/// `None` when it does not fold.
+pub(super) fn plan_fused_projection(
     parent: &PhysicalPlan,
-    reader_plan: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
+    agg_plan: &PhysicalPlan,
+    aggregate: &PlannedAggregate,
+    ctx: &crate::StmtContext,
+) -> Result<Option<PlannedFusedProjection>, DriverError> {
+    let Some(keyed) = aggregate.keyed.as_ref().filter(|_| aggregate.projectable()) else {
+        return Ok(None);
+    };
+    let scan = only_child(agg_plan).ok().and_then(keyed_scan);
+    let quota = ctx.statement_memory().quota();
+    if !(quota <= 0 || quota >= tidb_memory::DEF_MEM_QUOTA_QUERY)
+        || mode() == Mode::RetainFirst
+        || !scan.is_some_and(|scan| {
+            scan.table
+                .as_ref()
+                .is_some_and(|table| !table.read().pk_is_handle)
+        })
+    {
+        return Ok(None);
+    }
+    let Some(order) = keyed.output_order else {
+        return Ok(None);
+    };
+    Ok(fused_slots(parent, &plan_schema(agg_plan)?, order)?
+        .map(|slots| PlannedFusedProjection { slots }))
+}
+
+/// The executor of a HashAgg segment over `child`, its built native input:
+/// rooted at `owner`, which is `agg_plan`, `fused`'s Projection over it, or
+/// the top one of `above`, the segment's members over it, for an execution
+/// of `ctx`'s statement. `members`: those below the aggregate, the top one
+/// first. `chain_cut`: why the segment chained no further, for its receipt.
+/// `reopen`: it is an Apply's inner side, `ctx` scoped to its round.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower(
+    agg_plan: &PhysicalPlan,
+    owner: &PhysicalPlan,
+    planned: &PlannedAggregate,
+    fused: Option<&PlannedFusedProjection>,
+    above: &[FragmentMember<'_>],
+    members: &[FragmentMember<'_>],
+    chain_cut: Option<&'static str>,
+    mut child: Box<dyn Executor>,
     ctx: &crate::StmtContext,
     state: &mut BuildState,
-    native: NativeHashAgg,
-    edge: RouteEdge,
-    settings: AggregateSettings,
-) -> Result<Option<SelectedCount>, DriverError> {
+    reopen: bool,
+) -> Result<Box<dyn Executor>, DriverError> {
     let PhysicalPlan::HashAgg(agg) = agg_plan else {
-        return Ok(None);
+        return Err(DriverError::from(ExecError::internal(
+            "a TiForth HashAgg segment has no HashAgg",
+        )));
     };
-    let Some(proof) = typed::group_concat_proof(agg, reader_plan, ctx)? else {
-        // Not a bounded GROUP_CONCAT: the general route decides.
-        return Ok(None);
+    let statement = ctx.statement_memory();
+    let native = native_hash_agg(&agg.agg_funcs, ctx);
+    let tasks = planned.tasks;
+    let input_plan = only_child(agg_plan)?;
+    // An aggregate that reads an execution's values binds with this
+    // execution's, once, as the cut bound it to decide the segment.
+    let rebound;
+    let planned = if planned.per_execution {
+        let input = meta(
+            ctx,
+            input_plan,
+            super::tiforth_segments::executor_schema(input_plan)?,
+        );
+        rebound = bind_hash_agg(
+            agg_plan,
+            input_plan,
+            input.schema(),
+            input.ret_field_types(),
+            ctx,
+            reopen,
+            planned.member.clone(),
+        )?
+        .ok_or_else(|| {
+            DriverError::from(ExecError::internal(
+                "a TiForth HashAgg that reads a parameter no longer binds for this execution",
+            ))
+        })?;
+        &rebound
+    } else {
+        planned
     };
-    let plan = tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::HashAgg {
-        workers: native.workers,
-        spill: native.spill(ctx),
-        global_group_concat: proof.binds_global_group_concat(),
-    });
-    let reader_edge = child_edge(
-        agg_plan,
-        reader_plan,
-        Role::RouteReader,
-        edge,
-        RouteSet::EMPTY,
-    );
-    let child = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
-    tiforth_routes::forget();
-    let executor: Box<dyn Executor> = if let Some(binding) = typed::bind(
-        agg_plan,
-        agg,
-        child.as_ref(),
-        Some(&proof),
-        settings,
-        product::hash_agg_shape(plan.tasks, plan.spill),
-    )? {
-        if matches!(reader_plan, PhysicalPlan::Projection(_)) {
-            sql_proof_trace!(
-                "TiForth bounded GROUP_CONCAT bound aggregate={} prepared_projection={}",
-                agg_plan.id(),
-                reader_plan.id()
-            );
+    // The cut decided from the plan that the reader hands the key-only
+    // binding chunks it can decode (`keyed_scan`). A built reader this run
+    // can see and that disagrees (a reader fact the plan does not show)
+    // takes the typed binding where the cut made one; the choice is the
+    // run's strategy over the same segment, not a route.
+    let keyed_reader = child
+        .union_scan_reader()
+        .and_then(|r| r.downcast_ref::<crate::table_reader::TableReaderExecutor>())
+        .is_none_or(crate::table_reader::TableReaderExecutor::supports_tiforth_input);
+    let mut binding = match (&planned.keyed, &planned.typed) {
+        (Some(keyed), None) => keyed.clone(),
+        (Some(keyed), Some(_)) if keyed_reader => keyed.clone(),
+        (_, Some(typed)) => typed.clone(),
+        (None, None) => {
+            return Err(DriverError::from(ExecError::internal(
+                "a TiForth HashAgg segment holds no binding",
+            )))
+        }
+    };
+    if !keyed_reader && planned.keyed.is_some() {
+        sql_proof_trace!(
+            "TiForth SQL COUNT aggregate={} reader={} disagrees with its plan's key-only read",
+            agg_plan.id(),
+            input_plan.id()
+        );
+    }
+    // The key-only COUNT converts TIMESTAMP keys in this execution's zone.
+    if let ProductBinding::Key { time_zone, .. } = &mut binding.product {
+        *time_zone = AggregateSettings::for_groups(ctx, &agg.group_by_items)?.time_zone;
+    }
+    let agg_schema = plan_schema(agg_plan)?;
+    let projection = match fused {
+        Some(fused) => {
+            if binding.output_order.is_none() {
+                return Err(DriverError::from(ExecError::internal(
+                    "a TiForth Projection folds over a HashAgg without the key-only COUNT",
+                )));
+            }
+            Some(OutputProjection {
+                slots: fused.slots.clone(),
+                aggregate_meter: ruv2::Ruv2NextCache::new(
+                    "*aggregate.HashAggExec",
+                    ctx.ruv2_metrics(),
+                ),
+            })
+        }
+        None => None,
+    };
+    let projected = projection.is_some();
+    // The replaced HashAgg's, now that the route is built.
+    let agg_meta = meta(ctx, agg_plan, agg_schema.clone());
+    let default_val = super::default_val(&agg_meta, agg.group_by_items.is_empty(), &agg.agg_funcs);
+    let schema = if projected {
+        plan_schema(owner)?
+    } else {
+        agg_schema
+    };
+    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
+    let input_tasks = planned.input_tasks();
+    let mut route = tiforth_route_stats::RouteStats::default();
+    let mut result = None;
+    if !above.is_empty() {
+        let decimal_scales = match &binding.product {
+            ProductBinding::Typed(typed) => typed.decimal_output_scales.clone(),
+            ProductBinding::Key { .. } => Box::default(),
+        };
+        let (members, with_members) = ResultMembers::lower(
+            above,
+            agg_plan,
+            agg_meta.clone(),
+            AggregateResult {
+                order: binding.output_order,
+                decimal_scales,
+            },
+            ctx,
+            state,
+            &boundary,
+            route,
+        )?;
+        route = with_members;
+        result = Some(members);
+    }
+    let owner_meta = match &result {
+        Some(result) => result.meta().clone(),
+        None => meta(ctx, owner, schema),
+    };
+    let input = if !members.is_empty() {
+        let (members, with_members) =
+            InputMembers::lower(members, child, input_tasks, ctx, state, &boundary, route)?;
+        route = with_members;
+        AggInput::Members(members, native.workers)
+    } else {
+        let chunks = if planned.group_concat.is_some() {
+            hash_agg_chunks(native.workers, &owner_meta)
         } else {
-            sql_proof_trace!(
-                "TiForth bounded GROUP_CONCAT bound aggregate={} bounded_input={}",
-                agg_plan.id(),
-                reader_plan.id()
+            // The covered HashAgg's output, which a serial native
+            // ProjectionExec over it takes a chunk of at Open.
+            let covered_projection = projected.then(|| {
+                let workers =
+                    native_projection_workers(owner, owner_meta.max_chunk_size(), ctx, state);
+                (&agg_meta, workers)
+            });
+            hash_agg_route_chunks(native.workers, &owner_meta, covered_projection)
+        };
+        AggInput::Native(AggRead::shared(child, chunks, &statement, &boundary))
+    };
+    let exec = SqlCountExec {
+        input,
+        meta: owner_meta,
+        _default_val: default_val,
+        run_statement: run_statement(ctx, reopen),
+        statement,
+        reader_id: input_plan.id(),
+        agg_id: agg_plan.id(),
+        parent_id: owner.id(),
+        parent_kind: if projected { "projection" } else { "root" },
+        order: binding.output_order,
+        projection,
+        result,
+        binding: binding.product,
+        spill: tasks.spill,
+        tasks: input_tasks,
+        mode: mode(),
+        reopened: reopen.then(ReopenedAggregate::default),
+        run: None,
+        output_check: Default::default(),
+        boundary: boundary.clone(),
+        declared: None,
+    };
+    let mut executor: Box<dyn Executor> = Box::new(exec);
+    // The native HashAgg's worker stats, when it would run parallel (#17).
+    route = route
+        .hash_agg_workers(state, agg_plan.id(), native.workers)
+        .boundary(state, &ctx.statement_memory(), owner.id(), &boundary);
+    if projected {
+        // The HashAgg the fused Projection covers (#17): the Projection is
+        // 1:1, so its pages are the HashAgg's. The Projection registers the
+        // native ProjectionExec's `Concurrency`.
+        let workers = native_projection_workers(owner, executor.max_chunk_size(), ctx, state);
+        if !state.untraced && ctx.executor_runtime_stats_source().is_some() {
+            // The native ProjectionExec's `memTracker` (Go `memory.
+            // NewTracker(e.ID(), -1)`), for the memory column (#17 R4). The
+            // route charges its pages to the HashAgg's.
+            drop(
+                ctx.statement_memory()
+                    .operator_tracker(i64::from(owner.id())),
             );
         }
-        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-        let agg_meta = meta(ctx, agg_plan, plan_schema(agg_plan)?);
-        let default_val =
-            super::default_val(&agg_meta, agg.group_by_items.is_empty(), &agg.agg_funcs);
-        let executor = Box::new(SqlCountExec {
-            reader: AggRead::shared(
-                child,
-                hash_agg_chunks(native.workers, &agg_meta),
-                &ctx.statement_memory(),
-                &boundary,
-            ),
-            meta: agg_meta,
-            _default_val: default_val,
-            run_statement: run_statement(ctx, state.reopen_apply_inner),
-            statement: ctx.statement_memory(),
-            reader_id: reader_plan.id(),
-            agg_id: agg_plan.id(),
-            parent_id: parent.id(),
-            parent_kind: if parent.id() == agg_plan.id() {
-                "root"
-            } else {
-                "projection"
-            },
-            order: None,
-            projection: None,
-            binding: ProductBinding::Typed(binding),
-            spill: plan.spill,
-            tasks: plan.tasks,
-            mode: Mode::Run,
-            reopened: state.reopen_apply_inner.then(ReopenedAggregate::default),
-            run: None,
-            output_check: Default::default(),
-            boundary: boundary.clone(),
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            declared: None,
-        });
-        state.decisions.delegated(agg_plan, &[]);
-        // The native HashAgg's worker stats, when it would run parallel
-        // (#17).
-        tiforth_route_stats::RouteStats::default()
-            .hash_agg_workers(state, agg_plan.id(), native.workers)
-            .boundary(state, &ctx.statement_memory(), agg_plan.id(), &boundary)
-            .wrap(executor)
-    } else {
-        state.decisions.native_declined(agg_plan, "R39");
-        // Reuse the same unopened native projection and its physical child.
-        build_agg_from_child_exec(
-            agg_plan,
-            &agg.agg_funcs,
-            &agg.group_by_items,
-            false,
-            child,
-            ctx,
-            !state.untraced,
-        )?
-    };
-    Ok(Some(SelectedCount {
-        executor: state.meter(agg_plan, executor, ctx.statement_memory()),
-        projected: false,
-    }))
+        route = route
+            .mirror(state.covered_stats(agg_plan.id()))
+            .projection_concurrency(state, owner.id(), workers);
+    }
+    executor = route.wrap(executor);
+    let folded: Vec<&PhysicalPlan> = above
+        .iter()
+        .map(|(plan, _)| *plan)
+        .chain([agg_plan])
+        .chain(members.iter().map(|(plan, _)| *plan))
+        .filter(|plan| plan.id() != owner.id())
+        .collect();
+    state.decisions.delegated(owner, &folded);
+    if let Some(cause) = chain_cut {
+        state.decisions.segment_cut(owner, cause);
+    }
+    // Takes the receipt.
+    Ok(state.meter(owner, executor, ctx.statement_memory()))
 }
 
-fn output_projection(
+/// The slots of a key-only COUNT's two outputs, in its output `order`, the
+/// Projection `parent` over it selects: each of its outputs a BIGINT column
+/// of the aggregate's output `input`.
+fn fused_slots(
     parent: &PhysicalPlan,
     input: &Schema,
     order: [usize; 2],
-    ctx: &crate::StmtContext,
-) -> Result<Option<OutputProjection>, DriverError> {
+) -> Result<Option<Box<[usize]>>, DriverError> {
     let PhysicalPlan::Projection(projection) = parent else {
         return Ok(None);
     };
@@ -761,10 +945,7 @@ fn output_projection(
             Some(order[slot])
         })
         .collect::<Option<Box<[_]>>>();
-    Ok(slots.map(|slots| OutputProjection {
-        slots,
-        aggregate_meter: ruv2::Ruv2NextCache::new("*aggregate.HashAggExec", ctx.ruv2_metrics()),
-    }))
+    Ok(slots)
 }
 
 fn signed_bigint(ty: &FieldType) -> bool {
@@ -772,6 +953,7 @@ fn signed_bigint(ty: &FieldType) -> bool {
 }
 
 #[cfg(feature = "tiforth-product-hash-agg")]
+#[derive(Clone)]
 enum ProductBinding {
     Key {
         slot: usize,
@@ -788,6 +970,7 @@ enum ProductBinding {
     Typed(typed::TypedAggregate),
 }
 
+#[cfg_attr(feature = "tiforth-product-hash-agg", derive(Clone))]
 pub(super) struct CountBinding {
     #[cfg(not(feature = "tiforth-product-hash-agg"))]
     shared: BoundGroupedCount,
@@ -799,6 +982,18 @@ pub(super) struct CountBinding {
     product: ProductBinding,
     output_order: Option<[usize; 2]>,
     projectable: bool,
+}
+
+#[cfg(feature = "tiforth-product-hash-agg")]
+impl CountBinding {
+    /// The typed binding, which no output projection follows.
+    fn typed(typed: typed::TypedAggregate) -> Self {
+        Self {
+            product: ProductBinding::Typed(typed),
+            output_order: None,
+            projectable: false,
+        }
+    }
 }
 
 #[cfg(not(feature = "tiforth-product-hash-agg"))]
@@ -882,27 +1077,15 @@ impl SerialGrouping for SpillCount {
     }
 }
 
-fn count_rejected(error: UnsupportedOperator) -> DriverError {
-    sql_proof_trace!("TiForth experimental SQL COUNT rejected {error}");
-    tidb_terror::MysqlError::from_parts(
-        UnsupportedOperator::ERROR_CODE,
-        UnsupportedOperator::SQLSTATE
-            .as_bytes()
-            .try_into()
-            .expect("the shared SQLSTATE has five bytes"),
-        error.to_string(),
-    )
-    .into()
-}
-
+/// The Arrow schema the key-only COUNT probe binds over its input
+/// `input_schema` with result types `input_types`.
 #[cfg(not(feature = "tiforth-product-hash-agg"))]
-fn count_input_schema(child: &dyn Executor) -> ArrowSchema {
+fn count_input_schema(input_schema: &Schema, input_types: &[FieldType]) -> ArrowSchema {
     ArrowSchema::new(
-        child
-            .schema()
+        input_schema
             .columns
             .iter()
-            .zip(child.ret_field_types())
+            .zip(input_types)
             .map(|(column, ty)| {
                 // Only the grouping field is imported to Arrow. The shared
                 // binder uses the counted column's declared nullability.
@@ -927,20 +1110,13 @@ enum KeyedMatch {
     Refused(UnsupportedOperator),
 }
 
-impl KeyedMatch {
-    fn unbound(self) -> Result<Option<CountBinding>, DriverError> {
-        match self {
-            Self::Bound(binding) => Ok(Some(binding)),
-            Self::Fallback => Ok(None),
-            Self::Refused(reason) => Err(count_rejected(reason)),
-        }
-    }
-}
-
+/// The key-only COUNT of `agg` over its input: the reader's schema
+/// `input_schema` and result types `input_types`.
 fn bind(
     agg_plan: &PhysicalPlan,
     agg: &PhysicalHashAgg,
-    child: &dyn Executor,
+    input_schema: &Schema,
+    input_types: &[FieldType],
     preserve_spill: bool,
     #[cfg(feature = "tiforth-product-hash-agg")] time_zone: tiforth_functions::cast::CivilTimeZone,
 ) -> Result<KeyedMatch, DriverError> {
@@ -951,13 +1127,13 @@ fn bind(
             Ok(KeyedMatch::Refused(unsupported))
         }
     };
-    let Some(bound) = resolved_descriptors(&agg.agg_funcs, child.schema())? else {
+    let Some(bound) = resolved_descriptors(&agg.agg_funcs, input_schema)? else {
         return Ok(KeyedMatch::Fallback);
     };
     let schema = plan_schema(agg_plan)?;
     if bound.len() != 2
         || schema.len() != bound.len()
-        || child.schema().len() != child.ret_field_types().len()
+        || input_schema.len() != input_types.len()
         || !bound.iter().all(|d| {
             signed_bigint(&d.base.ret_type)
                 && d.mode == AggFunctionMode::Complete
@@ -1023,7 +1199,7 @@ fn bind(
     if key_result == count_result {
         return Ok(KeyedMatch::Fallback);
     }
-    let group = resolve_expressions(&agg.group_by_items, child.schema())?;
+    let group = resolve_expressions(&agg.group_by_items, input_schema)?;
     let Some(group_slots) = group
         .iter()
         .map(|expr| match expr {
@@ -1039,7 +1215,7 @@ fn bind(
     };
     #[cfg(not(feature = "tiforth-product-hash-agg"))]
     let (shared, key_slot) = {
-        let input = count_input_schema(child);
+        let input = count_input_schema(input_schema, input_types);
         match bind_grouped_count(&input, &group_slots, argument) {
             Ok(shared) => (shared, shared.key_slot()),
             Err(error) => return reject(error),
@@ -1051,15 +1227,14 @@ fn bind(
         let &[key_slot] = group_slots.as_slice() else {
             return reject(unsupported("a grouping list other than one column"));
         };
-        let fields = child.ret_field_types();
-        let Some(key) = fields.get(key_slot) else {
+        let Some(key) = input_types.get(key_slot) else {
             return reject(unsupported("a missing grouping column"));
         };
         if !signed_bigint(key) {
             return reject(unsupported("a grouping key other than signed Int64"));
         }
         if let CountArgument::Column(slot) = argument {
-            let Some(field) = fields.get(slot) else {
+            let Some(field) = input_types.get(slot) else {
                 return reject(unsupported("a missing count column"));
             };
             if slot != key_slot && tidb_expr::tiforth_binding::nullable(field) {
@@ -1085,14 +1260,14 @@ fn bind(
         #[cfg(not(feature = "tiforth-product-hash-agg"))]
         shared,
         #[cfg(not(feature = "tiforth-product-hash-agg"))]
-        key_nullable: tidb_expr::tiforth_binding::nullable(&child.ret_field_types()[key_slot]),
+        key_nullable: tidb_expr::tiforth_binding::nullable(&input_types[key_slot]),
         #[cfg(not(feature = "tiforth-product-hash-agg"))]
         argument,
         #[cfg(feature = "tiforth-product-hash-agg")]
         product: ProductBinding::Key {
             time_zone,
             slot: key_slot,
-            nullable: tidb_expr::tiforth_binding::nullable(&child.ret_field_types()[key_slot]),
+            nullable: tidb_expr::tiforth_binding::nullable(&input_types[key_slot]),
             argument,
             declared: [key_result, count_result].map(|id| {
                 schema
@@ -1104,7 +1279,7 @@ fn bind(
             }),
         },
         output_order: Some(output_order),
-        projectable: count_star && child.ret_field_types().len() == 1 && key_slot == 0,
+        projectable: count_star && input_types.len() == 1 && key_slot == 0,
     }))
 }
 
@@ -1153,9 +1328,11 @@ struct Run {
     proof: Arc<Proof>,
     // Joined before the input is released and the spill service closes.
     run: Option<StatementRound>,
-    reader: Arc<Mutex<AggRead>>,
+    input: RunInput,
     spill: Option<product::Spill>,
     projection: Option<Arc<CountProjection>>,
+    // The segment's members above the aggregate (`SqlCountExec::result`).
+    result: Option<OpenResult>,
     finished: bool,
 }
 
@@ -1164,11 +1341,49 @@ impl Drop for Run {
     fn drop(&mut self) {
         // No step of the run can be running after the producer joins.
         drop(self.run.take());
-        self.reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .release();
+        self.result = None;
+        self.input.release();
     }
+}
+
+/// What the aggregate reads: its segment's native input.
+enum AggInput {
+    /// Its own native child.
+    Native(Arc<Mutex<AggRead>>),
+    /// Through its segment's members below it, its input pipes
+    /// (#refine:#189 C1b); and the workers of the native HashAgg.
+    Members(InputMembers, Option<(usize, usize)>),
+}
+
+impl AggInput {
+    fn close(&mut self) -> Result<(), ExecError> {
+        match self {
+            Self::Native(reader) => lock_input(reader).reader.close(),
+            Self::Members(members, _) => members.close(),
+        }
+    }
+}
+
+/// An open run's hold of its [`AggInput`].
+enum RunInput {
+    Native(Arc<Mutex<AggRead>>),
+    Members(OpenInput),
+}
+
+impl RunInput {
+    /// Releases the input's chunks and charges, once the run has joined.
+    fn release(&mut self) {
+        match self {
+            Self::Native(reader) => lock_input(reader).release(),
+            Self::Members(members) => members.release(),
+        }
+    }
+}
+
+fn lock_input(reader: &Mutex<AggRead>) -> std::sync::MutexGuard<'_, AggRead> {
+    reader
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn diagnostic(statement: &crate::StatementMemory, error: impl std::fmt::Display) -> ExecError {
@@ -1318,24 +1533,49 @@ fn run_statement(ctx: &crate::StmtContext, shares_reader_scope: bool) -> crate::
 }
 
 #[cfg(feature = "tiforth-product-hash-agg")]
-fn producer_error(statement: &crate::StatementMemory, error: product::Error) -> ExecError {
+fn producer_error(
+    statement: &crate::StatementMemory,
+    error: product::Error,
+    members: &[MemberFailure],
+) -> ExecError {
     if let Err(stop) = statement.check() {
         return ExecError::Mysql(stop.to_mysql_error());
     }
     if let Some(error) = error.native_error() {
         return error;
     }
-    diagnostic(statement, error)
+    if members.is_empty() {
+        return diagnostic(statement, error);
+    }
+    match error.into_member_failure() {
+        Ok(error) => MemberFailure::of(members, statement, error),
+        Err(error) => diagnostic(statement, error),
+    }
 }
 
 #[cfg(feature = "tiforth-product-hash-agg")]
 impl Run {
-    fn next_page(&mut self, limit: NonZeroUsize) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+    /// The next rows of the result, at most `limit`. `next_io`: the RU input
+    /// meter of the native HashAgg's Next, which waits for its child's rows.
+    fn next_page(
+        &mut self,
+        limit: NonZeroUsize,
+        next_io: Option<Arc<ruv2::NextIoAcc>>,
+    ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
         if self.finished {
             return Ok(None);
         }
+        match &mut self.input {
+            RunInput::Native(reader) => lock_input(reader).next_io = next_io,
+            RunInput::Members(input) => input.members.begin_next(next_io),
+        }
         let run = self.run.as_mut().expect("an open aggregate run");
-        Ok(run.take(limit.get())?.map(|(page, rows)| {
+        let taken = run.take(limit.get())?;
+        // A HashAgg hands up rows once its input has ended.
+        if let RunInput::Members(input) = &mut self.input {
+            input.members.end();
+        }
+        Ok(taken.map(|(page, rows)| {
             if rows == (0..page.num_rows()) {
                 page
             } else {
@@ -1375,6 +1615,17 @@ fn append_count_page(
     Ok(())
 }
 
+/// [`Mode::RetainFirst`]: keeps the counts of `page`, the aggregate's.
+fn capture_count(statement: &crate::StatementMemory, page: &RecordBatch) -> Result<(), ExecError> {
+    let counts = page
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| ExecError::internal("missing COUNT proof column"))?;
+    slice_proof::capture(statement, counts);
+    Ok(())
+}
+
 #[cfg(feature = "tiforth-product-hash-agg")]
 fn fill_aggregate_chunk(
     req: &mut Chunk,
@@ -1406,7 +1657,7 @@ struct ReopenedAggregate {
 
 struct SqlCountExec {
     meta: ExecutorMeta,
-    reader: Arc<Mutex<AggRead>>,
+    input: AggInput,
     statement: crate::StatementMemory,
     run_statement: crate::StatementMemory,
     reader_id: i32,
@@ -1415,6 +1666,10 @@ struct SqlCountExec {
     parent_kind: &'static str,
     order: Option<[usize; 2]>,
     projection: Option<OutputProjection>,
+    /// The segment's members above the aggregate, its result pipes, whose
+    /// top one is this executor's plan node.
+    #[cfg(feature = "tiforth-product-hash-agg")]
+    result: Option<ResultMembers>,
     #[cfg(not(feature = "tiforth-product-hash-agg"))]
     key_slot: usize,
     #[cfg(not(feature = "tiforth-product-hash-agg"))]
@@ -1446,11 +1701,30 @@ struct SqlCountExec {
     _default_val: Option<Chunk>,
 }
 
+#[cfg(feature = "tiforth-product-hash-agg")]
 impl SqlCountExec {
-    fn input(&self) -> std::sync::MutexGuard<'_, AggRead> {
-        self.reader
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The segment's members below and above the aggregate in its trace,
+    /// from the lowest up.
+    fn member_ids(&self) -> String {
+        let below = match &self.input {
+            AggInput::Members(members, _) => Some(members.ids()),
+            AggInput::Native(_) => None,
+        };
+        let above = self.result.as_ref().map(ResultMembers::ids);
+        below
+            .into_iter()
+            .chain(above)
+            .map(|ids| format!(" {ids}"))
+            .collect()
+    }
+
+    /// Joins and closes what a failed Open of a reopened aggregate opened;
+    /// any other's owner closes it.
+    fn abandon_open(&mut self) {
+        if let Some(reopened) = &self.reopened {
+            let _ = reopened.rounds.wait();
+            let _ = self.input.close();
+        }
     }
 }
 
@@ -1465,7 +1739,10 @@ impl Drop for SqlCountExec {
 
 impl Executor for SqlCountExec {
     fn agg_tree_input_empty(&self) -> bool {
-        self.run.is_some() && self.input().stream_input_empty == Some(true)
+        let AggInput::Native(reader) = &self.input else {
+            return false;
+        };
+        self.run.is_some() && lock_input(reader).stream_input_empty == Some(true)
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
@@ -1565,22 +1842,30 @@ impl Executor for SqlCountExec {
                     .begin_scoped(&self.run_statement, self.agg_id, options())
             })
             .transpose()?;
-        let opened = self.input().reader.open();
-        if let Err(error) = opened {
-            drop(prepared);
-            if let Some(reopened) = &self.reopened {
-                let _ = reopened.rounds.wait();
-                let _ = self.input().reader.close();
+        let opened = match &mut self.input {
+            AggInput::Native(reader) => lock_input(reader)
+                .reader
+                .open()
+                .map(|()| RunInput::Native(reader.clone())),
+            AggInput::Members(members, workers) => members.open(*workers).map(RunInput::Members),
+        };
+        let mut run_input = match opened {
+            Ok(input) => input,
+            Err(error) => {
+                drop(prepared);
+                self.abandon_open();
+                return Err(error);
             }
-            return Err(error);
+        };
+        if let Some(spill) = &spill {
+            // Keep the Chunk's unwind-safe independent charge while its
+            // tracked bytes contribute to native aggregate spill pressure.
+            chunk_tracker.attach_to(&spill.tracker);
         }
-        {
-            let mut reader = self.input();
-            if let Some(spill) = &spill {
-                // Keep the Chunk's unwind-safe independent charge while its
-                // tracked bytes contribute to native aggregate spill pressure.
-                chunk_tracker.attach_to(&spill.tracker);
-            }
+        if let RunInput::Members(members) = &mut run_input {
+            members.charge_chunk(chunk_tracker);
+        } else if let RunInput::Native(reader) = &run_input {
+            let mut reader = lock_input(reader);
             // The native reader chunk remains live while BP consumes the
             // Arrow keys. Its column capacities belong to this aggregate
             // until the run closes. It and the chunks only held are taken as
@@ -1595,6 +1880,16 @@ impl Executor for SqlCountExec {
             reader.chunk_tracker = Some(chunk_tracker);
             reader.stream_input_empty = (self.parent_kind == "stream").then_some(true);
         }
+        let result = self.result.as_mut().map(ResultMembers::open).transpose();
+        let mut result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                drop(prepared);
+                run_input.release();
+                self.abandon_open();
+                return Err(error);
+            }
+        };
         let projection = self
             .projection
             .as_ref()
@@ -1605,26 +1900,58 @@ impl Executor for SqlCountExec {
             let host = run.host("tidb-tiforth-aggregate-io", 2);
             (run, host)
         });
-        let source =
-            host.input::<product::Types>("statement-backed TiDB reader", self.reader.clone());
+        let native: Arc<Mutex<dyn NativeRead>> = match &run_input {
+            RunInput::Members(members) => members.input(),
+            RunInput::Native(reader) => reader.clone(),
+        };
+        let source = host.input::<product::Types>("statement-backed TiDB reader", native);
         let producer = {
+            let mut failures = Vec::new();
+            let mut pipes = |members: &mut OpenMembers| {
+                failures.push(members.failure());
+                product::member_pipes(members.take_pipes())
+            };
+            let input_pipes = match &mut run_input {
+                RunInput::Members(input) => pipes(&mut input.members),
+                RunInput::Native(_) => Vec::new(),
+            };
+            let (result_pipes, limits): (Vec<broken_pipeline::SharedPipeOp<product::Types>>, _) =
+                match &mut result {
+                    Some(result) => (pipes(&mut result.members), result.members.limits().to_vec()),
+                    // The fused output Projection is the one pipe on the
+                    // result.
+                    None => (
+                        projection.iter().map(|pipe| pipe.clone() as _).collect(),
+                        Vec::new(),
+                    ),
+                };
             let spill = spill.as_ref().map(product::Spill::binding);
-            let projection = projection.clone();
             let proof = proof.clone();
             async move {
-                let produced =
-                    product::produce(shared, source, memory, spill, projection, proof, &host).await;
+                let produced = product::produce(
+                    shared,
+                    source,
+                    input_pipes,
+                    memory,
+                    spill,
+                    result_pipes,
+                    limits,
+                    proof,
+                    &host,
+                )
+                .await;
                 host.join().await;
-                produced.map_err(|error| producer_error(host.statement(), error))
+                produced.map_err(|error| producer_error(host.statement(), error, &failures))
             }
         };
         run.spawn(producer);
         self.run = Some(Run {
             proof,
             run: Some(run),
-            reader: self.reader.clone(),
+            input: run_input,
             spill,
             projection,
+            result,
             finished: false,
         });
         if self.tasks.get() > 1 {
@@ -1648,12 +1975,13 @@ impl Executor for SqlCountExec {
                     ("HashAgg", "HashAgg")
                 };
                 sql_proof_trace!(
-                    "TiForth experimental SQL {} opened reader={} aggregate={} {}={}",
+                    "TiForth experimental SQL {} opened reader={} aggregate={} {}={}{}",
                     trace_name,
                     self.reader_id,
                     self.agg_id,
                     self.parent_kind,
-                    self.parent_id
+                    self.parent_id,
+                    self.member_ids()
                 );
                 sql_proof_trace!(
                     "TiForth BP aggregate_strategy={} physical={} aggregate={}",
@@ -1664,12 +1992,13 @@ impl Executor for SqlCountExec {
                 return Ok(());
             }
             sql_proof_trace!(
-                "TiForth experimental SQL COUNT opened reader={} aggregate={} {}={} predecessor={}",
+                "TiForth experimental SQL COUNT opened reader={} aggregate={} {}={} predecessor={}{}",
                 self.reader_id,
                 self.agg_id,
                 self.parent_kind,
                 self.parent_id,
-                self.agg_id
+                self.agg_id,
+                self.member_ids()
             );
         }
         Ok(())
@@ -1679,11 +2008,22 @@ impl Executor for SqlCountExec {
         req.reset();
         crate::tiforth_window_probe::aggregate_next(self.agg_id);
         let limit = NonZeroUsize::new(req.required_rows().max(1)).unwrap();
-        let reader = self.reader.clone();
         let run = self
             .run
             .as_mut()
             .ok_or_else(|| ExecError::internal("TiForth COUNT is not open"))?;
+        if let (Some(result), Some(mut open)) = (&self.result, run.result.take()) {
+            let (mode, statement) = (self.mode, &self.statement);
+            let filled = result.next(&mut open, req, |limit, next_io| {
+                let page = run.next_page(limit, next_io)?;
+                if let Some(page) = page.as_deref().filter(|_| mode == Mode::RetainFirst) {
+                    capture_count(statement, page)?;
+                }
+                Ok(page)
+            });
+            run.result = Some(open);
+            return filled;
+        }
         let projection = self.projection.as_ref();
         let order = projection.is_none().then_some(self.order).flatten();
         let declared = self.declared.as_ref();
@@ -1718,14 +2058,7 @@ impl Executor for SqlCountExec {
         let statement = &self.statement;
         let mut first = true;
         let read = |demand| {
-            let mut next = || {
-                // The child's rows count toward the Next that waits for them.
-                reader
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .next_io = ruv2::current_next_io_acc();
-                run.next_page(demand)
-            };
+            let mut next = || run.next_page(demand, ruv2::current_next_io_acc());
             match projection {
                 Some(projection) => projection.next_page(next),
                 None => next(),
@@ -1739,12 +2072,7 @@ impl Executor for SqlCountExec {
                     )));
                 }
                 if mode == Mode::RetainFirst {
-                    let counts = page
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| ExecError::internal("missing COUNT proof column"))?;
-                    slice_proof::capture(statement, counts);
+                    capture_count(statement, page)?;
                 }
             }
             write(req, page)
@@ -1774,7 +2102,8 @@ impl Executor for SqlCountExec {
             if let Some(reopened) = &self.reopened {
                 joined = reopened.rounds.wait();
             }
-            self.input().release();
+            run.result = None;
+            run.input.release();
             if run.spill.is_some() {
                 if let Some(chunk) = self
                     .reopened
@@ -1817,7 +2146,7 @@ impl Executor for SqlCountExec {
                 );
             }
         }
-        let closed = self.input().reader.close();
+        let closed = self.input.close();
         joined.and(closed)
     }
 

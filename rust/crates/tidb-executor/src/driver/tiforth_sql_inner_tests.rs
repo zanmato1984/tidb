@@ -293,10 +293,7 @@ fn retained_child_takes_new_correlated_and_parameter_slots_each_time() {
     ];
     binding.output_schema =
         Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap());
-    binding.operator = BoundOperator::Projection {
-        outputs,
-        selection: None,
-    };
+    binding.stages = vec![projection_stage(3, outputs)];
     let mut value = 0;
     let mut executor = binding.reopenable_executor(
         Some(Box::new(child)),
@@ -351,10 +348,7 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
     )
     .unwrap();
     binding.output_schema = Arc::new(input_schema(&fields));
-    binding.operator = BoundOperator::Selection {
-        predicate: vec![lt],
-        batched: true,
-    };
+    binding.stages = vec![selection_stage(3, vec![lt])];
     let mut cut = -20;
     let before = inner::build_counts();
     let mut executor = binding.reopenable_executor(
@@ -424,6 +418,35 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     assert_eq!(statement.bytes_consumed(), baseline);
 }
 
+/// Unlike a row's error, a failed read is not held behind the rows the Next
+/// has: the server repeats such a statement only before its first row.
+#[test]
+fn a_failed_read_fails_the_next_that_holds_rows() {
+    let statement = crate::StatementMemory::default();
+    let (binding, meta) = fixture(&statement);
+    let counts = Arc::new(Counts::default());
+    let mut child = ChildRows::new(&meta, &counts, 0);
+    // The read after the first 32 rows, in the same Next.
+    child.fail_on_read = Some(2);
+    let mut executor = binding.reopenable_executor(
+        Some(Box::new(child)),
+        Box::new(retained),
+        meta,
+        statement,
+        1,
+        3,
+    );
+    executor.open().unwrap();
+    let mut req = executor.new_chunk();
+    let error = executor.next(&mut req).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("inner input data error"),
+        "{error:?}"
+    );
+    assert_eq!((req.num_rows(), counts.seen()[1]), (0, 2));
+    executor.close().unwrap();
+}
+
 #[test]
 fn provider_and_data_errors_are_local_to_a_round() {
     let statement = crate::StatementMemory::default();
@@ -478,10 +501,7 @@ fn a_failed_template_closes_the_opened_fresh_child() {
     let statement = crate::StatementMemory::default();
     let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
-    binding.operator = BoundOperator::Selection {
-        predicate: vec![],
-        batched: true,
-    };
+    binding.stages = vec![selection_stage(3, vec![])];
     let seen = counts.clone();
     let child_meta = meta.clone();
     let mut supplied = 0;
@@ -515,10 +535,7 @@ fn compilation_error_replays_without_asking_the_host_for_new_inputs() {
     let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let child = ChildRows::new(&meta, &counts, 0);
-    binding.operator = BoundOperator::Selection {
-        predicate: vec![],
-        batched: true,
-    };
+    binding.stages = vec![selection_stage(3, vec![])];
     let mut called = false;
     let mut executor = binding.reopenable_executor(
         Some(Box::new(child)),
@@ -724,8 +741,8 @@ fn fused_cte_follows_the_native_copy_charge_within_a_round() {
     }));
     fragment.open().unwrap();
     let template = fragment.inner.as_ref().unwrap().bound().unwrap();
-    let selection = template.chunk.clone().unwrap();
-    let floor = template.floor.clone().unwrap();
+    let selection = template.charges.chunk.clone().unwrap();
+    let floor = template.charges.floors[1].clone().unwrap();
     assert!(owners.set((selection.clone(), floor.clone())).is_ok());
     assert_eq!(
         read_all(&mut fragment),
@@ -897,10 +914,7 @@ mod child_chunk_draws {
         for (tasks, expected) in [(1, vec![32_usize]), (3, Vec::new())] {
             let statement = crate::StatementMemory::default();
             let (mut binding, meta) = fixture(&statement);
-            let BoundOperator::Projection { selection, .. } = &mut binding.operator else {
-                unreachable!("a Projection binding");
-            };
-            *selection = None;
+            binding.stages.remove(0);
             let counts = Arc::new(Counts::default());
             let routed = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
@@ -975,7 +989,7 @@ mod child_chunk_draws {
             let limit = limit.map(|rows: usize| (4, NonZeroUsize::new(rows).unwrap()));
             let routed = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
-            let chunks = push_chunks(workers, limit, &pooled_meta(&routed, &meta));
+            let chunks = push_chunks(workers, limit, None, &pooled_meta(&routed, &meta));
             let mut source =
                 Source::new(Box::new(child), chunks, &Arc::default(), 0, Arc::default());
             assert_eq!(read_source(&mut source), 64);
@@ -1679,6 +1693,7 @@ mod child_chunk_draws {
                 .unwrap()
                 .bound()
                 .unwrap()
+                .charges
                 .chunk
                 .clone()
                 .unwrap();

@@ -124,6 +124,9 @@ struct Run {
     /// physical plan (an Apply's inner side is built at its open, so the
     /// recorded build does not hold them).
     join_child_aggs: Vec<i32>,
+    /// Each TiForth segment member's id with its segment root's, whose
+    /// executor runs it.
+    segment_roots: HashMap<i32, i32>,
     /// The physical plan, for failure messages.
     plan: String,
 }
@@ -232,6 +235,7 @@ impl Fixture {
         grants: &[Route],
         fetch: Fetch,
     ) -> Run {
+        let ctx = &ctx.clone().with_tiforth_enabled(!grants.is_empty());
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -240,6 +244,8 @@ impl Fixture {
         prepare_execution_plan(&mut physical, &self.catalog, ctx).unwrap();
         let apply_concurrency = apply_concurrency(&physical);
         let join_child_aggs = join_child_aggs(&physical);
+        let mut segment_roots = HashMap::new();
+        collect_segment_roots(&physical, &mut segment_roots);
         let plan = physical_text(&physical, 0);
         let ((mut rows, error, table), events) = crate::host_parity::record_events(|| {
             let state = query_build_state_with(ctx, grants);
@@ -313,8 +319,30 @@ impl Fixture {
             after_close,
             apply_concurrency,
             join_child_aggs,
+            segment_roots,
             plan,
         }
+    }
+}
+
+impl Run {
+    /// The opens of the TiForth executor that runs node `id`: its segment
+    /// root's.
+    fn route_opens(&self, id: i32) -> usize {
+        route_opens(
+            &self.events,
+            self.segment_roots.get(&id).copied().unwrap_or(id),
+        )
+    }
+}
+
+/// The members of `plan`'s TiForth segments, each with its segment's root.
+fn collect_segment_roots(plan: &PhysicalPlan, roots: &mut HashMap<i32, i32>) {
+    if let TiForthMark::Member { root } = &plan.base().tiforth {
+        roots.insert(plan.id(), *root);
+    }
+    for child in plan.children() {
+        collect_segment_roots(child, roots);
     }
 }
 
@@ -418,7 +446,7 @@ fn explain_keeps_routed_hashagg_disk_peaks_after_close() {
             assert_eq!(targets.len(), if v2 { 1 } else { 2 });
             for (id, _) in targets {
                 let shape = format!("v2={v2}, quota={quota}, HashAgg_{id}");
-                assert_eq!(route_opens(&routed.events, id), 1, "{shape}");
+                assert_eq!(routed.route_opens(id), 1, "{shape}");
                 let disk = |run: &Run| {
                     run.explain_disk
                         .iter()
@@ -515,12 +543,7 @@ fn v2_probe_child_spill_under_cancel_on_one_pool_worker() {
                 let label = format!("CANCEL at {num}/{den} of {} = {quota}", resident.peak);
                 let ctx = fixture.apply_ctx(true, quota, false, OomAction::Cancel);
                 let run = fixture.run_in_context(SQL, &ctx, ALL_ON, Fetch::All);
-                assert_eq!(
-                    route_opens(&run.events, probe),
-                    1,
-                    "{label}: {:#?}",
-                    run.events
-                );
+                assert_eq!(run.route_opens(probe), 1, "{label}: {:#?}", run.events);
                 match run.error {
                     None => assert_eq!(run.rows, expected, "{label}"),
                     Some((code, state, ref message)) => {
@@ -561,13 +584,13 @@ fn check_spill_route(v2: bool, pulls: [super::tiforth_route_edge::Pull; 2]) {
     expected_pulls.sort();
     assert_eq!(actual_pulls, expected_pulls, "{name}: {aggs:?}");
     for &(id, _) in &aggs {
-        assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
+        assert_eq!(off.route_opens(id), 0, "{name}: {:#?}", off.events);
     }
     let on = fixture.run(v2, quota, ALL_ON);
     assert_eq!(on.rows, expected, "{name}: routes on at quota {quota}");
     for &(id, pull) in &aggs {
         assert_eq!(
-            route_opens(&on.events, id),
+            on.route_opens(id),
             1,
             "{name}: HashAgg_{id} on {pull:?}: {:#?}",
             on.events
@@ -788,7 +811,7 @@ fn reopened_join_aggs(table: &[record::Entry], copies: usize, at: &str) -> Vec<i
 #[test]
 fn serial_hashagg_reopen_after_partial_read() {
     let fixture = Fixture::serial_hashagg();
-    let ctx = fixture.ctx(false, 1 << 30);
+    let ctx = fixture.ctx(false, 1 << 30).with_tiforth_enabled(false);
     let sql = "SELECT /*+ HASH_AGG() */ a, COUNT(w) AS c FROM u WHERE a <= 64 GROUP BY a";
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("expected SELECT");
@@ -845,7 +868,7 @@ fn reopened_v1_hashjoin_children_spill_and_refund_under_apply() {
     assert_eq!(once.join_child_aggs.len(), 2, "opened once:\n{}", once.plan);
     for &id in &once.join_child_aggs {
         assert!(
-            route_opens(&once.events, id) > 0,
+            once.route_opens(id) > 0,
             "opened once: HashAgg_{id}:\n{}{:#?}",
             once.plan,
             once.events
@@ -917,7 +940,7 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
             );
             for &id in &run.join_child_aggs {
                 assert_eq!(
-                    route_opens(&run.events, id),
+                    run.route_opens(id),
                     0,
                     "{at}: HashAgg_{id}: {:#?}",
                     run.events
@@ -947,7 +970,7 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
         );
         for &id in &limited.join_child_aggs {
             assert_eq!(
-                route_opens(&limited.events, id),
+                limited.route_opens(id),
                 0,
                 "{at}: HashAgg_{id}: {:#?}",
                 limited.events
@@ -1051,7 +1074,9 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
     let fixture = Fixture::new();
     let resident = fixture.run(false, 1 << 30, OFF);
     let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-    let ctx = fixture.ctx(false, quota);
+    let ctx = fixture
+        .ctx(false, quota)
+        .with_tiforth_enabled(!grants.is_empty());
     let memory = ctx.statement_memory();
     let tidb_ast::Stmt::Query(query) = ctx.parse(SQL).unwrap() else {
         panic!("not a query: {SQL}")
@@ -1059,6 +1084,7 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
     let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
         .unwrap_or_else(|e| panic!("{SQL}: {e:?}"));
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
+    tiforth_segments::cut_as_apply_inner(&mut physical, &ctx).unwrap();
     let files = || fixture.dir.path().read_dir().unwrap().count();
     let expected = rows();
     let ((ids, rounds), events) = crate::host_parity::record_events(|| {
@@ -1212,9 +1238,9 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
         .map(|(id, _)| id)
         .collect();
     assert_eq!(probe.len(), 1, "{:#?}", off.table);
-    assert_eq!(route_opens(&off.events, probe[0]), 0);
+    assert_eq!(off.route_opens(probe[0]), 0);
     assert_eq!(
-        route_opens(&on.events, probe[0]),
+        on.route_opens(probe[0]),
         1,
         "the probe-side COUNT route: {:#?}",
         on.events
@@ -1332,12 +1358,7 @@ fn nested_v2_build_lane_hashaggs_spill_under_both_oom_actions() {
             let label = format!("{parent} {action:?} {quota}");
             assert_eq!(run.error, None, "{label}: {:#?}", run.events);
             assert_eq!(run.rows, resident.rows, "{label}");
-            assert_eq!(
-                route_opens(&run.events, id),
-                1,
-                "{label}: {:#?}",
-                run.events
-            );
+            assert_eq!(run.route_opens(id), 1, "{label}: {:#?}", run.events);
             let writes = spill_writes(&run.events, id);
             assert!(
                 writes.is_some_and(|count| count > 0),
@@ -1411,7 +1432,8 @@ fn check_reopened_v2_hashjoin_build_spill(
         .unwrap_or(&resident.rows);
     assert_eq!(&resident.rows, expected, "fully drained resident result");
     for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
-        let ctx = crate::explain::explain_analyze_context(&fixture.ctx(true, quota));
+        let ctx = crate::explain::explain_analyze_context(&fixture.ctx(true, quota))
+            .with_tiforth_enabled(!grants.is_empty());
         let memory = ctx.statement_memory();
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("expected SELECT");
@@ -1419,6 +1441,7 @@ fn check_reopened_v2_hashjoin_build_spill(
         let mut plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+        tiforth_segments::cut_as_apply_inner(&mut plan, &ctx).unwrap();
         let edge = RouteEdge {
             open: Open::Reopened,
             grants: RouteSet::of(&[

@@ -448,16 +448,6 @@ fn arithmetic_null_evaluates_every_operand_in_tiforth() {
                 ("arith_i", _) => "int",
                 _ => "real",
             };
-            // Under TiForth, INT / INT still runs natively: Rust TiDB binds
-            // its CAST to DECIMAL as a host-registered native call that needs
-            // a session service (TiForth #195 list R29), and a Projection
-            // with a service stays native at several workers (R23).
-            // `integer_division_evaluates_every_operand_in_tiforth` asserts
-            // TiForth's result and is ignored until #refine:#189 and
-            // #refine:#206 delete those declines.
-            if eval == "decimal" && tidb_expr::plans_tiforth_calls() {
-                continue;
-            }
             for vectorized in [false, true] {
                 session
                     .run(&format!(
@@ -492,12 +482,8 @@ fn arithmetic_null_evaluates_every_operand_in_tiforth() {
 /// INT / INT divides DECIMAL operands. TiForth evaluates the overflowing
 /// right operand after the NULL left one in both modes and reports 1690;
 /// Go 455ad14a's row evaluator skips it and returns NULL (recorded as `go`,
-/// a compatibility difference, #refine:#237). Today the statement runs
-/// natively under TiForth (route records of #refine:#237: Projection R23
-/// `projection.ordered_lane_tasks`, caused by the R29 host-registered
-/// `CastIntAsDecimal`), so this test waits for those deletions.
+/// a compatibility difference, #refine:#237).
 #[test]
-#[ignore = "INT / INT stays native under TiForth until #refine:#189 (R23) and #refine:#206 (R29 CastIntAsDecimal) land"]
 fn integer_division_evaluates_every_operand_in_tiforth() {
     let mut session = Session::new();
     session

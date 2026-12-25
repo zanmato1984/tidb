@@ -429,3 +429,64 @@ fn rollback_leaves_neither_the_staged_rows_nor_the_mark() {
         ],
     );
 }
+
+/// TiForth segments over the executors whose rows are not their plan
+/// schema's: a UnionScan hands up its reader's rows, and a Lock its child's
+/// (#refine:#189 ruling 9). The cut binds over the rows the built child
+/// really produces, so with the switch on each statement runs, and its rows
+/// are the switch-off run's: a Projection over a UnionScan of a dirty table,
+/// over a Lock (`FOR UPDATE` in a pessimistic transaction), and over both.
+#[test]
+fn tiforth_segments_over_a_union_scan_or_a_lock_read_the_rows_they_hand_up() {
+    let cases: [(&str, &[&str], &str); 3] = [
+        (
+            "union_scan",
+            &["BEGIN", "INSERT INTO us VALUES (5, 40, 500)"],
+            "SELECT h, v + 1 FROM us WHERE v > 150 ORDER BY h",
+        ),
+        (
+            "lock",
+            &["BEGIN PESSIMISTIC"],
+            "SELECT h, v + 1 FROM us WHERE v > 150 ORDER BY h FOR UPDATE",
+        ),
+        (
+            "union_scan_lock",
+            &["BEGIN PESSIMISTIC", "INSERT INTO us VALUES (5, 40, 500)"],
+            "SELECT h, v + 1 FROM us WHERE v > 150 ORDER BY h FOR UPDATE",
+        ),
+    ];
+    for (name, prelude, sql) in cases {
+        let run = |on: bool, query: &str| {
+            let mut session = session_with_rows();
+            session.session_memory.set_tiforth_enabled(on);
+            for statement in prelude {
+                session
+                    .run(statement)
+                    .unwrap_or_else(|error| panic!("{name}: {statement}: {error:?}"));
+            }
+            let read = rows(&mut session, query);
+            session.run("ROLLBACK").unwrap();
+            read
+        };
+        let off = run(false, sql);
+        assert!(!off.is_empty(), "{name}: the fixture reads no row");
+        assert_eq!(run(true, sql), off, "{name}: switch on");
+        // It cannot pass by running natively: the Projection over the
+        // UnionScan or the Lock is a TiForth route root, which adds its
+        // boundary conversions to its execution info.
+        let explained = run(true, &format!("EXPLAIN ANALYZE {sql}"));
+        let projection = explained
+            .iter()
+            .find(|row| {
+                row[0]
+                    .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
+                    .starts_with("Projection")
+            })
+            .unwrap_or_else(|| panic!("{name}: no Projection in {explained:?}"));
+        assert_eq!(
+            projection[5].contains("boundary:{"),
+            tidb_executor::tiforth_built(),
+            "{name}: {projection:?}"
+        );
+    }
+}

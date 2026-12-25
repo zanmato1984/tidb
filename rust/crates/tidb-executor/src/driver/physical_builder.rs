@@ -67,6 +67,8 @@ use tidb_planner_core_operator_physicalop::{
     BatchPointGetPlan, PhysicalIndexScan, PhysicalMemTable, PhysicalPlan, PointGetPlan,
     PhysicalLimit, PhysicalTableSample, PhysicalTableScan,
 };
+#[cfg(feature = "tiforth")]
+use tidb_planner_core_operator_physicalop::TiForthMark;
 
 use super::{SessionExtendedInfoSchema, DriverError};
 
@@ -141,6 +143,12 @@ mod tiforth_reopened_route_tests;
 #[path = "tiforth_route_edge.rs"]
 #[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
 mod tiforth_route_edge;
+#[path = "tiforth_segments.rs"]
+mod tiforth_segments;
+pub(crate) use tiforth_segments::Segmenter;
+#[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_segment_chain_tests.rs"]
+mod tiforth_segment_chain_tests;
 #[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_route_edge_tests.rs"]
 mod tiforth_route_edge_tests;
@@ -187,10 +195,6 @@ struct BuildState {
     reopen_apply_inner: bool,
     #[cfg(feature = "tiforth")]
     tiforth_window_outer_sort: Option<i32>,
-    /// The TiForth Selection built last, with its plan id: a TiForth
-    /// Projection built directly over it lends it its charge.
-    #[cfg(feature = "tiforth")]
-    tiforth_selection_charge: Option<(i32, Arc<tiforth_sql_projection::SelectionCharge>)>,
     /// Go `handleCachedTable`'s `x.setDummy()`: the reader below a union
     /// scan over a cached table only provides its KV ranges.
     dummy_reader: bool,
@@ -199,8 +203,6 @@ struct BuildState {
     /// statistics.
     untraced: bool,
     cte_slots: HashMap<i32, CteBuildSlot>,
-    #[cfg(feature = "tiforth")]
-    cte_callers: HashMap<i32, bool>,
     executor_runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `executorStats`' Top SQL registration of the statement being built.
     top_profiling: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -449,17 +451,6 @@ impl BuildState {
             return enabled;
         }
         cfg!(feature = "tiforth") && memory.tiforth_enabled()
-    }
-
-    /// The link of the TiForth Selection at plan `id`, if it was built last.
-    #[cfg(feature = "tiforth")]
-    fn take_selection_charge(
-        &mut self,
-        id: i32,
-    ) -> Option<Arc<tiforth_sql_projection::SelectionCharge>> {
-        self.tiforth_selection_charge
-            .take_if(|(selection, _)| *selection == id)
-            .map(|(_, link)| link)
     }
 
     /// The TiForth routes a node built on `edge` may take: those the
@@ -2797,9 +2788,8 @@ fn build_index_lookup_source(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     state: &mut BuildState,
-    routes: RouteSet,
 ) -> Result<IndexLookupSource, DriverError> {
-    let builder = DataReaderBuilder::new(inner, join, catalog, ctx, state, routes)?.ok_or_else(|| {
+    let builder = DataReaderBuilder::new(inner, join, catalog, ctx, state)?.ok_or_else(|| {
         DriverError::unsupported(format!("physical {} cannot be built as an index-join inner plan", inner.tp()))
     })?;
     Ok(IndexLookupSource::Builder(Arc::new(builder)))
@@ -2839,12 +2829,10 @@ struct DataReaderBuilder {
     runtime_stats: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     ruv2_metrics: Option<Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
     /// The inner Selection/Projection chain each inner worker runs as one
-    /// TiForth fragment over its tasks' readers (#36), decided at build.
+    /// TiForth fragment over its tasks' readers (#36): the inner plan's
+    /// segment over its reader.
     #[cfg(feature = "tiforth")]
     fragment: Option<tiforth_sql_projection::inner::IndexJoinShape>,
-    /// Why the inner chain has no fragment, for its receipt.
-    #[cfg(feature = "tiforth")]
-    fragment_unbound: Option<tiforth_sql_projection::inner::InnerUnbound>,
     /// The building statement's host-parity recorder, when it records: the
     /// inner workers' events reach it as the builder drops.
     events: index_join_events::Events,
@@ -2880,7 +2868,6 @@ impl DataReaderBuilder {
         catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
         state: &BuildState,
-        routes: RouteSet,
     ) -> Result<Option<Self>, DriverError> {
         let mut leaf = inner;
         loop {
@@ -2936,20 +2923,9 @@ impl DataReaderBuilder {
         let partitioned =
             (table_info.get_partition_info().is_some() && !ctx.static_partition_prune()).then(|| Arc::clone(&table));
         let route_enabled = state.effective_switch(&ctx.statement_memory());
-        // With the switch off the inner chain takes no route, and its
-        // receipt records the switch, not the cause.
+        // The inner plan's cut decided its fragment (#refine:#189).
         #[cfg(feature = "tiforth")]
-        let (fragment, fragment_unbound) = if route_enabled {
-            match tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, ctx)? {
-                Ok(shape) => (Some(shape), None),
-                Err(unbound) => (None, Some(unbound)),
-            }
-        } else {
-            (
-                None,
-                Some(tiforth_sql_projection::inner::InnerUnbound::not_granted()),
-            )
-        };
+        let fragment = tiforth_sql_projection::inner::IndexJoinShape::of(inner);
         Ok(Some(Self {
             route_subject: state.decisions.worker(),
             route_enabled,
@@ -2971,8 +2947,6 @@ impl DataReaderBuilder {
             ruv2_metrics: ctx.ruv2_metrics().cloned(),
             #[cfg(feature = "tiforth")]
             fragment,
-            #[cfg(feature = "tiforth")]
-            fragment_unbound,
             events: index_join_events::current(),
         }))
     }
@@ -2995,29 +2969,18 @@ impl DataReaderBuilder {
             .as_ref()
             .filter(|shape| shape.root_id() == plan.id())
         {
-            if let Some(selection) = shape.folded_selection() {
-                decisions.delegated(plan, &[selection]);
+            decisions.delegated(plan, &shape.folded());
+        } else if let TiForthMark::Native { reason, cause, .. } = &plan.base().tiforth {
+            // The cut's decision: the inner node's own refusal, or why it is
+            // outside the inner fragment (#refine:#153).
+            decisions.native(plan, *reason, cause.clone());
+        } else if matches!(plan, PhysicalPlan::StreamAgg(_) | PhysicalPlan::HashJoin(_)) {
+            let cause = if self.fragment.is_some() {
+                "index_join.above_fragment"
             } else {
-                decisions.delegated(plan, &[]);
-            }
-        } else if matches!(
-            plan,
-            PhysicalPlan::Projection(_)
-                | PhysicalPlan::Selection(_)
-                | PhysicalPlan::HashAgg(_)
-                | PhysicalPlan::StreamAgg(_)
-                | PhysicalPlan::HashJoin(_)
-        ) {
-            match &self.fragment_unbound {
-                None => decisions.native(plan, "R14", "index_join.above_fragment"),
-                // The inner node whose own binding refused records that
-                // refusal (#refine:#153).
-                Some(tiforth_sql_projection::inner::InnerUnbound {
-                    refused: Some((id, reason, cause)),
-                    ..
-                }) if *id == plan.id() => decisions.native(plan, *reason, cause.clone()),
-                Some(unbound) => decisions.native(plan, "R14", unbound.cause.clone()),
-            }
+                "index_join.inner_shape"
+            };
+            decisions.native(plan, "R14", cause);
         }
         let memory = self.ctx.statement_memory();
         if let Err(error) = decisions.take(plan, &memory, self.route_enabled).record() {
@@ -3793,7 +3756,9 @@ fn build_index_join(
         .transpose()?
         .unwrap_or_default();
     // The inner side is built for each task (`DataReaderBuilder`), not by
-    // `build_with_state`: its edge decides the routes its builder takes.
+    // `build_with_state`; the inner plan's cut decided its routes, and the
+    // edge is only recorded for the route tests.
+    #[cfg(test)]
     let inner_edge = child_edge(
         plan,
         inner_plan,
@@ -3801,6 +3766,7 @@ fn build_index_join(
         edge,
         state.routes_at(&edge),
     );
+    #[cfg(test)]
     let inner_routes = state.routes_at(&inner_edge);
     #[cfg(test)]
     let _route_record = {
@@ -3810,15 +3776,7 @@ fn build_index_join(
         let policy = RouteSet::EMPTY;
         tiforth_route_edge::record::enter(inner_plan, inner_edge, policy, inner_routes)
     };
-    let source = build_index_lookup_source(
-        inner_plan,
-        join,
-        &probe_parts,
-        catalog,
-        ctx,
-        state,
-        inner_routes,
-    )?;
+    let source = build_index_lookup_source(inner_plan, join, &probe_parts, catalog, ctx, state)?;
     let lookup_is_left = join.inner_child_idx == 0;
     let lookup = IndexLookupPlan {
         lookup_is_left,
@@ -4243,25 +4201,7 @@ fn build_native_hash_join_children(
     let mut build_input =
         |index: usize, input: &PhysicalPlan| -> Result<Box<dyn Executor>, DriverError> {
             let input_edge = child_edge(plan, input, Role::HashJoin { index, v2 }, edge, here);
-            #[cfg(feature = "tiforth")]
-            if let Some(mode) = state
-                .route_policy
-                .count_mode_at(state.routes_at(&input_edge))
-            {
-                if let Some(child) = tiforth_sql_count::select_aggregate(
-                    input, plan, catalog, ctx, state, mode, input_edge,
-                )? {
-                    return Ok(child);
-                }
-            }
-            // The join already offered the direct child's aggregate route.
-            build_with_state(
-                input,
-                catalog,
-                ctx,
-                state,
-                input_edge.without(tiforth_route_edge::Route::Count),
-            )
+            build_with_state(input, catalog, ctx, state, input_edge)
         };
     Ok([build_input(0, left_plan)?, build_input(1, right_plan)?])
 }
@@ -6160,8 +6100,12 @@ pub(crate) fn prepare_execution_plan(
     // expression (#refine:#172). See `plan_tiforth_calls_for_execution`
     // for why a cached plan is planned again for each execution, and why
     // never from the copies.
-    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx)
+    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx, ctx.tiforth_enabled())
         .map_err(tidb_driver_error::ExecError::internal)?;
+    // Then the plan's TiForth segments, for this execution's inputs
+    // (#refine:#189 D2).
+    #[cfg(feature = "tiforth")]
+    tiforth_segments::refresh(plan, ctx)?;
     Ok(())
 }
 
@@ -6176,8 +6120,10 @@ pub(crate) fn prepare_plan_for_explain(
     record_tiflash_contained(plan, ctx);
     prepare_execution_plan_node(plan, catalog, ctx, false)?;
     // EXPLAIN builds the executor tree it reports, routes included.
-    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx)
+    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx, ctx.tiforth_enabled())
         .map_err(tidb_driver_error::ExecError::internal)?;
+    #[cfg(feature = "tiforth")]
+    tiforth_segments::refresh(plan, ctx)?;
     Ok(())
 }
 
@@ -6191,14 +6137,14 @@ pub(crate) fn build_for_explain(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    let (target, write) = match plan {
+    let (target, role) = match plan {
         PhysicalPlan::Dml(root) => match root.select_plan.as_deref() {
-            Some(select) => (select, Some(WriteSource::of(root))),
+            Some(select) => (select, StatementRole::of_write(root)),
             None => return Ok(()),
         },
-        _ => (plan, None),
+        _ => (plan, StatementRole::Query),
     };
-    let mut state = explain_build_state(ctx, write);
+    let mut state = explain_build_state(ctx, role);
     build_query_tree(target, catalog, ctx, &mut state).map(drop)
 }
 
@@ -6579,28 +6525,13 @@ fn build_cte(
         },
     );
 
-    #[cfg(feature = "tiforth")]
-    let expressions = cte
-        .recur_plan
-        .as_deref()
-        .map_or(RouteSet::EMPTY, |recursive| {
-            tiforth_cte::grants(recursive, id_for_storage, ctx, state)
-        });
-    #[cfg(not(feature = "tiforth"))]
-    let expressions = RouteSet::EMPTY;
     let recursive = match cte.recur_plan.as_deref() {
         Some(recursive) => match build_with_apply_reopen(
             recursive,
             catalog,
             ctx,
             state,
-            child_edge(
-                plan,
-                recursive,
-                Role::CteRecursive { expressions },
-                edge,
-                here,
-            ),
+            child_edge(plan, recursive, Role::CteRecursive, edge, here),
             false,
         ) {
             Ok(executor) => Some(executor),
@@ -7128,12 +7059,6 @@ fn get_snapshot_ts(ctx: &crate::StmtContext) {
     }
 }
 
-enum BuiltSelection {
-    Child(Box<dyn Executor>),
-    #[cfg(feature = "tiforth")]
-    Projected(Box<dyn Executor>),
-}
-
 fn build_limit(
     plan: &PhysicalPlan,
     limit: &PhysicalLimit,
@@ -7152,8 +7077,8 @@ fn build_limit(
     ))
 }
 
-/// The Selection `plan`, built on `edge`: by `build_with_state`, or by a
-/// Projection that composes with it (`outer_projection`).
+/// The Selection `plan`, built natively on `edge`: a Selection the TiForth
+/// cut left native (`tiforth_segments`), or a plan's no cut decided.
 fn build_selection(
     plan: &PhysicalPlan,
     conditions: &[Expression],
@@ -7161,21 +7086,8 @@ fn build_selection(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
     edge: RouteEdge,
-    #[cfg(feature = "tiforth")] outer_projection: Option<tiforth_sql_projection::ComposedRoot<'_>>,
-) -> Result<BuiltSelection, DriverError> {
+) -> Result<Box<dyn Executor>, DriverError> {
     let here = state.routes_at(&edge);
-    #[cfg(feature = "tiforth")]
-    let outer_projection_offered = outer_projection.is_some();
-    // A refused composition must not leave a second, one-shot fragment
-    // under a recursive Projection. The retained child stays native.
-    #[cfg(feature = "tiforth")]
-    let mut selection_root =
-        here.contains(Route::Selection) && !(edge.reopen_cte && outer_projection_offered);
-    #[cfg(feature = "tiforth")]
-    let scoped = (state.reopen_apply_inner && (selection_root || outer_projection.is_some()))
-        .then(|| ctx.clone().with_coprocessor_worker_scope());
-    #[cfg(feature = "tiforth")]
-    let ctx = scoped.as_ref().unwrap_or(ctx);
     let child_plan = only_child(plan)?;
     let mut child = build_with_state(
         child_plan,
@@ -7234,110 +7146,11 @@ fn build_selection(
                 ));
                 let mut checked = checked_executor_with_stats(projection, memory, None, opens);
                 checked.host_parity_plan_id = i64::from(plan.id());
-                return Ok(BuiltSelection::Child(checked));
+                return Ok(checked);
             }
             child
         } else {
             let schema = unary_schema(plan, child.as_ref());
-            #[cfg(feature = "tiforth")]
-            let mut filters = filters;
-            #[cfg(feature = "tiforth")]
-            if let Some(root) = outer_projection {
-                let mut moved_bytes = false;
-                child = match root.try_project(
-                    plan,
-                    child,
-                    &mut filters,
-                    &schema,
-                    ctx,
-                    state,
-                    &mut moved_bytes,
-                    &mut selection_root,
-                    edge,
-                )? {
-                    BuiltSelection::Projected(executor) => {
-                        return Ok(BuiltSelection::Projected(executor))
-                    }
-                    BuiltSelection::Child(reader) => reader,
-                };
-                if moved_bytes {
-                    filters = resolve_expressions(conditions, child.schema())?;
-                }
-            }
-            #[cfg(feature = "tiforth")]
-            if selection_root {
-                let mut moved_bytes = false;
-                tiforth_routes::forget();
-                if let Some(binding) = tiforth_sql_projection::bind_selection(
-                    plan,
-                    child.as_mut(),
-                    &mut filters,
-                    &schema,
-                    ctx,
-                    &mut moved_bytes,
-                    state.reopen_apply_inner,
-                )? {
-                    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-                    if edge.reopen_cte {
-                        let executor = binding.retained_executor(
-                            child,
-                            meta(ctx, plan, schema),
-                            ctx.statement_memory(),
-                            child_plan.id(),
-                            plan.id(),
-                            &boundary,
-                        );
-                        let executor = tiforth_route_stats::RouteStats::default()
-                            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
-                            .wrap(executor);
-                        state.decisions.delegated(plan, &[]);
-                        return Ok(BuiltSelection::Child(state.meter(
-                            plan,
-                            executor,
-                            ctx.statement_memory(),
-                        )));
-                    }
-                    // The native Selection is serial: one task. A TiForth
-                    // Projection built over it charges its pages
-                    // (`SelectionCharge`).
-                    let link = Arc::new(tiforth_sql_projection::SelectionCharge::default());
-                    state.tiforth_selection_charge = Some((plan.id(), link.clone()));
-                    let executor = binding.executor_at(
-                        child,
-                        meta(ctx, plan, schema),
-                        ctx.statement_memory(),
-                        only_child(plan)?.id(),
-                        plan.id(),
-                        1,
-                        0,
-                        Some(link),
-                        &boundary,
-                    );
-                    let executor = tiforth_route_stats::RouteStats::default()
-                        .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
-                        .wrap(executor);
-                    state.decisions.delegated(plan, &[]);
-                    return Ok(BuiltSelection::Child(state.meter(
-                        plan,
-                        executor,
-                        ctx.statement_memory(),
-                    )));
-                }
-                if moved_bytes {
-                    filters = resolve_expressions(conditions, child.schema())?;
-                }
-            }
-            // The Selection route was open here and every attempt declined:
-            // a recursive composition (`selection_root` false from the
-            // start), the composed root (`try_project` noted why it kept
-            // this Selection native) or the standalone binding.
-            #[cfg(feature = "tiforth")]
-            if here.contains(Route::Selection) {
-                if edge.reopen_cte && outer_projection_offered {
-                    tiforth_routes::note_as("R15", "selection.recursive_composition");
-                }
-                state.decisions.native_declined(plan, "R19");
-            }
             Box::new(SelectionExec::new(
                 meta(ctx, plan, schema),
                 filters,
@@ -7346,11 +7159,7 @@ fn build_selection(
                 ctx.statement_memory(),
             ))
         };
-    Ok(BuiltSelection::Child(state.meter(
-        plan,
-        executor,
-        ctx.statement_memory(),
-    )))
+    Ok(state.meter(plan, executor, ctx.statement_memory()))
 }
 
 #[cfg(test)]
@@ -7373,12 +7182,27 @@ fn native_projection_workers(
     ctx: &crate::StmtContext,
     state: &BuildState,
 ) -> usize {
+    projection_workers(
+        plan,
+        max_chunk_size,
+        ctx,
+        state.projection_workers_allowed && !state.has_lock,
+    )
+}
+
+/// [`native_projection_workers`] where nothing keeps `plan` serial
+/// (`allowed`): no writing statement, no Lock built before it.
+fn projection_workers(
+    plan: &PhysicalPlan,
+    max_chunk_size: usize,
+    ctx: &crate::StmtContext,
+    allowed: bool,
+) -> usize {
     #[cfg(test)]
     if TEST_SERIAL_PROJECTION.with(std::cell::Cell::get) {
         return 0;
     }
-    if state.projection_workers_allowed
-        && !state.has_lock
+    if allowed
         && plan
             .stats_count()
             .is_some_and(|rows| rows >= max_chunk_size as f64)
@@ -7476,15 +7300,24 @@ fn build_with_state(
         let policy = RouteSet::EMPTY;
         tiforth_route_edge::record::enter(plan, edge, policy, here)
     };
+    // The plan's cut decided its Selections, Projections, Limits and
+    // HashAggs (#refine:#189): a segment root lowers its segment, whose
+    // members it builds none of; a native one records its cut's reason.
+    #[cfg(feature = "tiforth")]
+    match &plan.base().tiforth {
+        TiForthMark::Root(_) => return tiforth_segments::lower(plan, catalog, ctx, state, edge),
+        TiForthMark::Member { root } => {
+            return Err(DriverError::from(crate::ExecError::internal(format!(
+                "TiForth segment member {} is built outside its root {root}",
+                plan.id()
+            ))))
+        }
+        TiForthMark::Native { reason, cause, .. } => {
+            state.decisions.native(plan, *reason, cause.clone());
+        }
+        TiForthMark::Unplanned | TiForthMark::Host { .. } => {}
+    }
     let edge_to = |child: &PhysicalPlan, role: Role| child_edge(plan, child, role, edge, here);
-    #[cfg(feature = "tiforth")]
-    let fragment_mode = state.route_policy.count_mode_at(here);
-    #[cfg(feature = "tiforth")]
-    let projection_root = here.contains(Route::Projection);
-    #[cfg(feature = "tiforth")]
-    let selection_root = here.contains(Route::Selection);
-    #[cfg(feature = "tiforth")]
-    let push_root = here.contains(Route::Push);
     #[cfg(feature = "tiforth")]
     let hashjoin_root = here.contains(Route::HashJoin);
     let executor: Box<dyn Executor> = match plan {
@@ -7588,143 +7421,16 @@ fn build_with_state(
             select_lock_executor(lock, child, catalog, ctx)
         }
         PhysicalPlan::Projection(projection) => {
-            #[cfg(feature = "tiforth")]
-            let scoped = (state.reopen_apply_inner && projection_root)
-                .then(|| ctx.clone().with_coprocessor_worker_scope());
-            #[cfg(feature = "tiforth")]
-            let ctx = scoped.as_ref().unwrap_or(ctx);
-            #[cfg(feature = "tiforth")]
-            let selection = if let Some(mode) = fragment_mode {
-                match tiforth_sql_count::select_with_projection(
-                    plan,
-                    catalog,
-                    ctx,
-                    state,
-                    mode,
-                    projection_root,
-                    edge,
-                )? {
-                    Some(selection) if selection.projected => return Ok(selection.executor),
-                    selection => selection.map(|selection| selection.executor),
-                }
-            } else {
-                None
-            };
-            #[cfg(not(feature = "tiforth"))]
-            let selection = None;
-            let child = match (selection, only_child(plan)?) {
-                (Some(child), _) => child,
-                #[cfg(feature = "tiforth")]
-                (None, child_plan)
-                    if (push_root || (projection_root && selection_root))
-                        && (edge.reopen_cte
-                            || projection
-                                .exprs
-                                .iter()
-                                .any(|e| matches!(e, Expression::ScalarFunction(_)))) =>
-                {
-                    match tiforth_sql_projection::build_projection_child(
-                        plan,
-                        child_plan,
-                        catalog,
-                        ctx,
-                        state,
-                        push_root,
-                        projection_root,
-                        edge,
-                        here,
-                    )? {
-                        BuiltSelection::Projected(root) => return Ok(root),
-                        BuiltSelection::Child(child) => child,
-                    }
-                }
-                (None, child_plan) => {
-                    // Only a direct-column projection passes its routes on
-                    // to its child (`child_edge`). The projection, including
-                    // native column remapping and metadata, stays native.
-                    build_with_state(
-                        child_plan,
-                        catalog,
-                        ctx,
-                        state,
-                        edge_to(child_plan, Role::Child),
-                    )?
-                }
-            };
+            let child_plan = only_child(plan)?;
+            let child = build_with_state(
+                child_plan,
+                catalog,
+                ctx,
+                state,
+                edge_to(child_plan, Role::Child),
+            )?;
             let expressions = resolve_expressions(&projection.exprs, child.schema())?;
             let meta = meta(ctx, plan, plan_schema(plan)?);
-            #[cfg(feature = "tiforth")]
-            let mut child = child;
-            #[cfg(feature = "tiforth")]
-            let mut expressions = expressions;
-            #[cfg(feature = "tiforth")]
-            if projection_root {
-                let reader_plan = only_child(plan)?;
-                let mut moved_bytes = false;
-                tiforth_routes::forget();
-                if let Some(binding) = tiforth_sql_projection::bind(
-                    plan,
-                    child.as_mut(),
-                    &mut expressions,
-                    &meta,
-                    ctx,
-                    &mut moved_bytes,
-                    state.reopen_apply_inner,
-                )? {
-                    // A recurring projection must qualify for a fresh serial
-                    // instance. A refusal leaves the original native plan.
-                    if let Some((tasks, workers)) = binding
-                        .pull_tasks(plan, child.as_ref(), meta.max_chunk_size(), ctx, state)?
-                        .filter(|_| {
-                            let reopens = !edge.reopen_cte || binding.can_reopen();
-                            if !reopens {
-                                tiforth_routes::note_as(
-                                    "R15",
-                                    "projection.recursive_cannot_reopen",
-                                );
-                            }
-                            reopens
-                        })
-                    {
-                        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-                        let executor = if edge.reopen_cte {
-                            binding.retained_executor(
-                                child,
-                                meta,
-                                ctx.statement_memory(),
-                                reader_plan.id(),
-                                plan.id(),
-                                &boundary,
-                            )
-                        } else {
-                            let link = state.take_selection_charge(reader_plan.id());
-                            binding.executor_at(
-                                child,
-                                meta,
-                                ctx.statement_memory(),
-                                reader_plan.id(),
-                                plan.id(),
-                                tasks,
-                                workers,
-                                link,
-                                &boundary,
-                            )
-                        };
-                        let executor = tiforth_route_stats::RouteStats::default()
-                            .projection_concurrency(state, plan.id(), workers)
-                            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
-                            .wrap(executor);
-                        state.decisions.delegated(plan, &[]);
-                        return Ok(state.meter(plan, executor, ctx.statement_memory()));
-                    }
-                }
-                state.decisions.native_declined(plan, "R18");
-                // The native physical template was never mutated. Re-resolve
-                // only if a refused fragment had taken an owned literal.
-                if moved_bytes {
-                    expressions = resolve_expressions(&projection.exprs, child.schema())?;
-                }
-            }
             Ok(native_projection_from_child(
                 plan,
                 meta,
@@ -7736,20 +7442,7 @@ fn build_with_state(
             ))
         }
         PhysicalPlan::Selection(selection) => {
-            return match build_selection(
-                plan,
-                &selection.conditions,
-                catalog,
-                ctx,
-                state,
-                edge,
-                #[cfg(feature = "tiforth")]
-                None,
-            )? {
-                BuiltSelection::Child(child) => Ok(child),
-                #[cfg(feature = "tiforth")]
-                BuiltSelection::Projected(_) => unreachable!("no outer projection was offered"),
-            };
+            return build_selection(plan, &selection.conditions, catalog, ctx, state, edge);
         }
         PhysicalPlan::Limit(limit) => {
             let child_plan = only_child(plan)?;
@@ -7861,26 +7554,16 @@ fn build_with_state(
             }
             Ok(Box::new(executor) as Box<dyn Executor>)
         }
-        PhysicalPlan::HashAgg(aggregation) => {
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            if let Some(mode) = fragment_mode {
-                if let Some(selected) = tiforth_sql_count::select_aggregate(
-                    plan, plan, catalog, ctx, state, mode, edge,
-                )? {
-                    return Ok(selected);
-                }
-            }
-            build_aggregation(
-                plan,
-                &aggregation.agg_funcs,
-                &aggregation.group_by_items,
-                false,
-                catalog,
-                ctx,
-                state,
-                edge,
-            )
-        }
+        PhysicalPlan::HashAgg(aggregation) => build_aggregation(
+            plan,
+            &aggregation.agg_funcs,
+            &aggregation.group_by_items,
+            false,
+            catalog,
+            ctx,
+            state,
+            edge,
+        ),
         PhysicalPlan::StreamAgg(aggregation) => build_aggregation(
             plan,
             &aggregation.agg_funcs,
@@ -9068,7 +8751,12 @@ pub(super) fn build(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    build_root(plan, catalog, ctx, BuildState::default())
+    build_root(
+        plan,
+        catalog,
+        ctx,
+        role_build_state(ctx, StatementRole::Standalone),
+    )
 }
 
 /// Query and EXPLAIN see the entire plan. Detached sub-builds and
@@ -9079,10 +8767,6 @@ fn build_query_tree(
     ctx: &crate::StmtContext,
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    #[cfg(feature = "tiforth")]
-    if state.route_policy.allows(Route::Projection) || state.route_policy.allows(Route::Selection) {
-        state.cte_callers = tiforth_cte::caller_paths(plan, ctx);
-    }
     build_with_state(plan, catalog, ctx, state, RouteEdge::root())
 }
 
@@ -9285,17 +8969,17 @@ pub(super) fn open_query(
 /// statement switch gives it (#refine:#154). An EXPLAIN [ANALYZE] of the
 /// query builds with the same (#17 R3).
 fn query_build_state(ctx: &crate::StmtContext) -> BuildState {
-    #[cfg(not(feature = "tiforth"))]
-    let _ = ctx;
-    BuildState {
-        #[cfg(feature = "tiforth")]
-        route_policy: RoutePolicy::for_statement(ctx.tiforth_enabled()),
-        ..BuildState::default()
-    }
+    role_build_state(ctx, StatementRole::Query)
 }
 
 #[cfg(all(test, feature = "tiforth"))]
-fn query_build_state_with(_ctx: &crate::StmtContext, eligible: &[Route]) -> BuildState {
+fn query_build_state_with(ctx: &crate::StmtContext, eligible: &[Route]) -> BuildState {
+    // The plan-time cut reads the statement's switch, not these grants.
+    assert_eq!(
+        ctx.tiforth_enabled(),
+        !eligible.is_empty(),
+        "the statement's TiForth switch does not follow the routes granted"
+    );
     BuildState {
         switch_override: Some(!eligible.is_empty()),
         route_policy: RoutePolicy::for_statement(!eligible.is_empty())
@@ -9305,13 +8989,9 @@ fn query_build_state_with(_ctx: &crate::StmtContext, eligible: &[Route]) -> Buil
 }
 
 /// The build state of an EXPLAIN [ANALYZE] target: the TiForth routes its
-/// ordinary execution takes (#17 R3, #refine:#154), a write source's when the
-/// target is one ([`dml_source_build_state`]).
-fn explain_build_state(ctx: &crate::StmtContext, write: Option<WriteSource>) -> BuildState {
-    let mut state = match write {
-        Some(write) => dml_source_build_state(ctx, write),
-        None => query_build_state(ctx),
-    };
+/// ordinary execution takes in `role` (#17 R3, #refine:#154).
+fn explain_build_state(ctx: &crate::StmtContext, role: StatementRole) -> BuildState {
+    let mut state = role_build_state(ctx, role);
     state.projection_workers_allowed = true;
     #[cfg(feature = "tiforth")]
     row_executor_trace::configure_fixture(ctx, &mut state);
@@ -9350,7 +9030,7 @@ pub(crate) fn execute_for_explain(
     explain_fields: &[tidb_datatype::FieldType],
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = explain_build_state(ctx, None);
+    let mut state = explain_build_state(ctx, StatementRole::Query);
     let mut root = build_query_tree(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx);
     let result = (|| {
@@ -9420,7 +9100,7 @@ pub(crate) fn execute_dml_source(
     visit: impl FnMut(Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = dml_source_build_state(ctx, WriteSource::UpdateOrDelete);
+    let mut state = role_build_state(ctx, StatementRole::UpdateDeleteSource);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     let field_types = root.ret_field_types().to_vec();
@@ -9447,7 +9127,7 @@ pub(crate) fn execute_dml_source_writing(
     visit: impl FnMut(&mut SessionExtendedInfoSchema, Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = dml_source_build_state(ctx, WriteSource::UpdateOrDelete);
+    let mut state = role_build_state(ctx, StatementRole::UpdateDeleteSource);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     let field_types = root.ret_field_types().to_vec();
@@ -9461,41 +9141,54 @@ pub(crate) fn execute_dml_source_writing(
     )
 }
 
-/// Which write a source executor feeds, for [`dml_source_build_state`].
-#[derive(Clone, Copy)]
-pub(crate) enum WriteSource {
-    /// `INSERT ... SELECT` (Go `insertRowsFromSelect`).
-    Insert,
-    /// A single- or multi-table `UPDATE` / `DELETE`'s read.
-    UpdateOrDelete,
+/// What a plan is run as: the statement role whose TiForth policy it
+/// follows (#refine:#154). The statement that plans it names it, it is cut
+/// for it ([`tiforth_segments`]), and every execution of the plan, cached or
+/// not, an EXPLAIN [ANALYZE] of it included, runs it in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatementRole {
+    /// A query: every route.
+    Query,
+    /// `INSERT ... SELECT`'s source (Go `insertRowsFromSelect`): Projection
+    /// and Selection only (R10 `policy.dml_source`).
+    InsertSource,
+    /// A single- or multi-table UPDATE's or DELETE's read: native whatever
+    /// the switch says (R10 `policy.update_delete_source`, #refine:#195).
+    UpdateDeleteSource,
+    /// A plan its statement runs outside a query's policy (a SHOW, a scalar
+    /// subquery evaluated while planning): native (R10
+    /// `policy.standalone_build`).
+    Standalone,
 }
 
-impl WriteSource {
-    /// The write a DML root's `select_plan` feeds.
-    fn of(root: &tidb_planner_core_operator_physicalop::PhysicalDmlRoot) -> Self {
+impl StatementRole {
+    /// The role of the source a DML root's `select_plan` feeds.
+    pub(crate) fn of_write(root: &tidb_planner_core_operator_physicalop::PhysicalDmlRoot) -> Self {
         if root.go_operator == "Insert" {
-            WriteSource::Insert
+            StatementRole::InsertSource
         } else {
-            WriteSource::UpdateOrDelete
+            StatementRole::UpdateDeleteSource
         }
     }
 }
 
-/// The build state of a write statement's source, the one place both its
-/// ordinary execution and its EXPLAIN take it from (#refine:#154): an
-/// INSERT's source takes Projection and Selection routes only (R10); an
-/// UPDATE's or DELETE's read is built natively whatever the switch says
-/// (recorded in #refine:#195).
-fn dml_source_build_state(ctx: &crate::StmtContext, write: WriteSource) -> BuildState {
+/// The build state of a plan run in `role`, the one place each build entry,
+/// its EXPLAIN's included, takes its TiForth routes from (#refine:#154).
+fn role_build_state(ctx: &crate::StmtContext, role: StatementRole) -> BuildState {
     #[cfg(not(feature = "tiforth"))]
     let _ = ctx;
-    match write {
-        WriteSource::Insert => BuildState {
-            #[cfg(feature = "tiforth")]
-            route_policy: RoutePolicy::for_dml_source(ctx.tiforth_enabled()),
-            ..BuildState::default()
-        },
-        WriteSource::UpdateOrDelete => BuildState::default(),
+    #[cfg(feature = "tiforth")]
+    let route_policy = match role {
+        StatementRole::Query => RoutePolicy::for_statement(ctx.tiforth_enabled()),
+        StatementRole::InsertSource => RoutePolicy::for_dml_source(ctx.tiforth_enabled()),
+        StatementRole::UpdateDeleteSource | StatementRole::Standalone => RoutePolicy::default(),
+    };
+    #[cfg(not(feature = "tiforth"))]
+    let _ = role;
+    BuildState {
+        #[cfg(feature = "tiforth")]
+        route_policy,
+        ..BuildState::default()
     }
 }
 
@@ -9511,7 +9204,7 @@ pub(crate) fn build_dml_source(
     if row_executor_trace::enabled() {
         eprintln!("TIFORTH_ROW_WRITE_SOURCE {}", physical.id());
     }
-    let mut state = dml_source_build_state(ctx, WriteSource::Insert);
+    let mut state = role_build_state(ctx, StatementRole::InsertSource);
     #[cfg(feature = "tiforth")]
     row_executor_trace::configure_fixture(ctx, &mut state);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;

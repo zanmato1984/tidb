@@ -39,7 +39,7 @@ use tidb_planner_core_operator_logicalop::plan_context::{CteOptimizer, DeriveSta
 use tidb_planner_core_operator_logicalop::plan_context::StatisticsLoadRequester;
 use tidb_planner_core_operator_logicalop::plan_context::PartitionPruning;
 use tidb_planner_core_operator_logicalop::{prepare_possible_properties, LogicalPlan};
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_planner_core_operator_physicalop::{PhysicalPlan, TiForthSegmenter};
 use tidb_planner_property::PhysicalProperty;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 
@@ -478,11 +478,15 @@ fn attach_dynamic_partition_access(
 /// the optimized logical plan with its cost (`getPlanCost` of the best task's
 /// plan), then the post-optimization rewrites.
 /// `col_ref_from_update_plan` is Go's `StmtCtx.ColRefFromUpdatePlan` for an
-/// UPDATE's read plan (empty otherwise).
+/// UPDATE's read plan (empty otherwise). `segmenter` cuts the final plan
+/// into TiForth segments for the statement that runs it; `None` for a part
+/// of a plan that plan's segmenter cuts with it (a CTE's seed or recursive
+/// part, optimized while the plan holding it is).
 ///
 /// # Errors
 ///
-/// No physical plan found, or a resolution error.
+/// No physical plan found, a resolution error, or a segmenter's internal
+/// error.
 pub fn physical_optimize<C: OptimizeContext>(
     logical: &LogicalPlan,
     plan_ids: &PlanIdAllocator,
@@ -490,6 +494,7 @@ pub fn physical_optimize<C: OptimizeContext>(
     ctx: &C,
     col_ref_from_update_plan: &BTreeSet<i64>,
     used_stats_recorder: &dyn UsedStatsRecorder,
+    segmenter: Option<&dyn TiForthSegmenter>,
 ) -> Result<(PhysicalPlan, f64), PlanError> {
     let begin_physical_opt = ctx.take_begin_physical_opt().unwrap_or_else(Instant::now);
     let optimizer_cost_env = ctx.optimizer_cost_env();
@@ -670,22 +675,31 @@ pub fn physical_optimize<C: OptimizeContext>(
         .base_mut()
         .base
         .set_output_names(logical.output_names().to_vec());
-    // The plan is final: plan its TiForth calls once, before it is cached
-    // (#refine:#177).
-    if tidb_expr::plans_tiforth_calls() {
-        plan_tiforth_calls(&mut physical);
+    // The plan is final: its TiForth calls are planned and it is cut into
+    // segments once, before it is cached (#refine:#177, #refine:#189).
+    if let Some(segmenter) = segmenter {
+        segmenter.cut(&mut physical)?;
     }
     Ok((physical, cost))
 }
 
 /// Plan the calls TiForth can evaluate in a final physical plan: a root
 /// Projection's expressions and a root Selection's conditions (the two
-/// TiForth route binders read no other plan). A reader's pushed-down plan
-/// is a field of the reader, not a child, so it is never visited; another
-/// operator's expressions are not planned. A CTE's parts, a DML statement's
-/// source plan and a scalar subquery's plan are optimized, and planned, on
-/// their own.
-fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
+/// TiForth route binders read no other plan), in `plan` and in the CTE parts
+/// it holds, which are cut with it. A reader's pushed-down plan is a field
+/// of the reader, not a child, so it is never visited; another operator's
+/// expressions are not planned. A DML statement's source plan and a scalar
+/// subquery's plan are optimized, and planned, on their own. The
+/// executor's segmenter calls this before it cuts `plan`
+/// ([`TiForthSegmenter::cut`]); it does nothing unless
+/// [`tidb_expr::plans_tiforth_calls`].
+pub fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
+    if tidb_expr::plans_tiforth_calls() {
+        plan_final_calls(plan);
+    }
+}
+
+fn plan_final_calls(plan: &mut PhysicalPlan) {
     match plan {
         PhysicalPlan::Projection(projection) => {
             tidb_expr::plan_tiforth_calls(&mut projection.exprs);
@@ -693,10 +707,16 @@ fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
         PhysicalPlan::Selection(selection) => {
             tidb_expr::plan_tiforth_calls(&mut selection.conditions);
         }
+        PhysicalPlan::CTE(cte) => {
+            plan_final_calls(cte.seed_plan.as_mut());
+            if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+                plan_final_calls(recursive);
+            }
+        }
         _ => {}
     }
     for child in plan.base_mut().children_mut() {
-        plan_tiforth_calls(child);
+        plan_final_calls(child);
     }
 }
 
@@ -712,13 +732,15 @@ fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
 /// rebuilds, carry this plan and plan nothing; see
 /// [`tidb_expr::plan_tiforth_calls_for_execution`] for why a cached plan is
 /// planned again for each execution. `statement` is the executing
-/// statement. An error is internal: the execution fails with it.
+/// statement, `enabled` its TiForth switch, which plans on a node with
+/// TiForth off too. An error is internal: the execution fails with it.
 pub fn plan_tiforth_calls_for_execution(
     plan: &mut PhysicalPlan,
     statement: &dyn tidb_exprctx::Columns,
+    enabled: bool,
 ) -> Result<(), String> {
-    if tidb_expr::plans_tiforth_calls() {
-        plan_execution_calls(plan, statement)?;
+    if tidb_expr::plans_execution_calls(enabled) {
+        plan_execution_calls(plan, statement, enabled)?;
     }
     Ok(())
 }
@@ -726,29 +748,34 @@ pub fn plan_tiforth_calls_for_execution(
 fn plan_execution_calls(
     plan: &mut PhysicalPlan,
     statement: &dyn tidb_exprctx::Columns,
+    enabled: bool,
 ) -> Result<(), String> {
     match plan {
         PhysicalPlan::Projection(projection) => {
-            tidb_expr::plan_tiforth_calls_for_execution(&mut projection.exprs, statement)?;
+            tidb_expr::plan_tiforth_calls_for_execution(&mut projection.exprs, statement, enabled)?;
         }
         PhysicalPlan::Selection(selection) => {
-            tidb_expr::plan_tiforth_calls_for_execution(&mut selection.conditions, statement)?;
+            tidb_expr::plan_tiforth_calls_for_execution(
+                &mut selection.conditions,
+                statement,
+                enabled,
+            )?;
         }
         PhysicalPlan::CTE(cte) => {
-            plan_execution_calls(cte.seed_plan.as_mut(), statement)?;
+            plan_execution_calls(cte.seed_plan.as_mut(), statement, enabled)?;
             if let Some(recursive) = cte.recur_plan.as_deref_mut() {
-                plan_execution_calls(recursive, statement)?;
+                plan_execution_calls(recursive, statement, enabled)?;
             }
         }
         PhysicalPlan::Dml(dml) => {
             if let Some(select_plan) = dml.select_plan.as_deref_mut() {
-                plan_execution_calls(select_plan, statement)?;
+                plan_execution_calls(select_plan, statement, enabled)?;
             }
         }
         _ => {}
     }
     for child in plan.base_mut().children_mut() {
-        plan_execution_calls(child, statement)?;
+        plan_execution_calls(child, statement, enabled)?;
     }
     Ok(())
 }

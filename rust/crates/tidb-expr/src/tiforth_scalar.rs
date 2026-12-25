@@ -26,12 +26,11 @@ pub enum NativeScalar {
     PreviousLastId,
     SetLastId,
     Crc32,
-    CastDecimal,
     DecodeDigest,
 }
 
 impl NativeScalar {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::AdvisoryAcquire,
         Self::AdvisoryAccess,
         Self::VariableRead,
@@ -39,7 +38,6 @@ impl NativeScalar {
         Self::PreviousLastId,
         Self::SetLastId,
         Self::Crc32,
-        Self::CastDecimal,
         Self::DecodeDigest,
     ];
 
@@ -64,7 +62,6 @@ impl NativeScalar {
             ScalarFuncSig::LastInsertId => Some(Self::PreviousLastId),
             ScalarFuncSig::LastInsertIdWithId => Some(Self::SetLastId),
             ScalarFuncSig::Crc32 => Some(Self::Crc32),
-            ScalarFuncSig::CastIntAsDecimal => Some(Self::CastDecimal),
             _ => None,
         }
     }
@@ -78,7 +75,6 @@ impl NativeScalar {
             Self::PreviousLastId => "tidb/last_insert_id/read",
             Self::SetLastId => "tidb/last_insert_id/write",
             Self::Crc32 => "tidb/crc32",
-            Self::CastDecimal => "tidb/cast/int_to_decimal",
             Self::DecodeDigest => "tidb/digest/decode",
         }
     }
@@ -107,9 +103,6 @@ impl NativeScalar {
             (Self::PreviousLastId, []) => integer(&result),
             (Self::SetLastId, [value]) => integer(value) && integer(&result),
             (Self::Crc32, [value]) => bytes(value) && integer(&result),
-            (Self::CastDecimal, [value]) => {
-                integer(value) && matches!(result.sql_type.kind, SqlKind::Decimal { .. })
-            }
             (Self::DecodeDigest, [text, rest @ ..]) => {
                 bytes(text)
                     && bytes(&result)
@@ -215,12 +208,7 @@ pub fn invoke_native<'a>(
     trace: bool,
 ) -> Result<Scalar<'static>, NativeScalarError> {
     let values = native_arguments(arguments)?;
-    let arity = || NativeScalarError::Kernel(KernelError::Arity);
     let value = match kind {
-        NativeScalar::CastDecimal => {
-            let [value]: [Datum; 1] = values.try_into().map_err(|_| arity())?;
-            function.cast_for_tiforth(value, native)
-        }
         NativeScalar::AdvisoryAccess | NativeScalar::PreviousLastId | NativeScalar::SetLastId => {
             if trace && matches!(kind, NativeScalar::SetLastId) {
                 ID_WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -246,11 +234,6 @@ fn datum_to_slot(value: Datum, result: ResultType) -> Result<Scalar<'static>, Na
         (Datum::Int(value), SqlKind::Unsigned { .. }) => Scalar::U64(Some(value as u64)),
         (Datum::UInt(value), SqlKind::Signed { .. }) => Scalar::I64(Some(value as i64)),
         (Datum::UInt(value), SqlKind::Unsigned { .. }) => Scalar::U64(Some(value)),
-        // The same exact-scale rule as a DECIMAL literal.
-        (Datum::Decimal(value), SqlKind::Decimal { precision, scale }) => {
-            crate::tiforth_binding::decimal_slot(&value, precision, scale)
-                .map_err(|_| NativeScalarError::Kernel(KernelError::TypeMismatch))?
-        }
         _ => return Err(NativeScalarError::Kernel(KernelError::TypeMismatch)),
     })
 }

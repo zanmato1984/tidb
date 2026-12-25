@@ -4,8 +4,6 @@ use super::*;
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tiforth_sql_projection::inner::lifecycle_counts;
 
-const P: &[Route] = &[Route::Projection];
-const S: &[Route] = &[Route::Selection];
 const DELTA: &str =
     "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION ALL SELECT n+1 FROM r WHERE n<5) SELECT n FROM r";
 
@@ -64,9 +62,12 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
     let f = fixture();
     let mut reference = None;
     let mut native_opens = None;
-    for grants in [OFF, S, P, ALL_ON] {
+    for grants in [OFF, ALL_ON] {
+        let enabled = !grants.is_empty();
         let coll = Arc::new(RuntimeStatsColl::new(None));
-        let ctx = serial(&f).with_executor_runtime_stats_source(Some(coll.clone()));
+        let ctx = serial(&f)
+            .with_executor_runtime_stats_source(Some(coll.clone()))
+            .with_tiforth_enabled(enabled);
         let tidb_ast::Stmt::Query(query) = ctx.parse(DELTA).unwrap() else {
             unreachable!()
         };
@@ -77,7 +78,6 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         let filter = only_child(projection).unwrap();
         let delta = only_child(filter).unwrap();
         assert!(matches!(delta, PhysicalPlan::CTETable(_)));
-        let enabled = grants.contains(&Route::Projection);
         let (c, r, i) = lifecycle_counts();
         let (rows, trace) = crate::host_parity::record_events(|| {
             let state = query_build_state_with(&ctx, grants);
@@ -112,8 +112,8 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         assert_eq!(total, rounds);
         let opens = if enabled { rounds } else { 0 };
         assert_eq!(route_opens(&trace, projection.id()), opens);
-        // Addition can throw, so even with both grants the original
-        // Selection must complete a native Next below each Projection.
+        // Addition can throw, so the original Selection must complete a
+        // native Next below each routed Projection.
         let prefix = format!("open_plan {} ", filter.id());
         assert_eq!(
             trace.iter().filter(|s| s.starts_with(&prefix)).count(),
@@ -156,21 +156,7 @@ fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capaci
         );
         assert_eq!(run.rows, expected, "{sql}");
         let table = &run.table;
-        let delta = table
-            .iter()
-            .position(|e| e.plan.starts_with("CTETable_"))
-            .unwrap();
-        let reader = table[..delta]
-            .iter()
-            .rposition(|e| e.plan.starts_with("CTEFullScan_"))
-            .unwrap();
-        let entry = table[reader + 1..delta]
-            .iter()
-            .rev()
-            .find(|e| e.depth == table[reader].depth + 1)
-            .unwrap();
-        assert_eq!(entry.edge.open, Open::Reopened);
-        let operator = id(&entry.plan);
+        let (operator, delta) = recursive_entry(table);
         let calls = route_opens(&run.events, operator);
         let measured = [operator, id(&table[delta].plan)].map(|p| (p, stats(&coll, p)));
         assert!(measured[1].1 .0 > 0, "{sql}");
@@ -186,6 +172,26 @@ fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capaci
     assert_eq!(actual, if routed { native } else { 0 }, "{sql}");
     assert_eq!(measured, baseline, "{sql}");
     enabled
+}
+
+/// The recursive part's root in `table` and the read of the previous
+/// iteration's rows below it: a plan id and a position.
+fn recursive_entry(table: &[record::Entry]) -> (i32, usize) {
+    let delta = table
+        .iter()
+        .position(|e| e.plan.starts_with("CTETable_"))
+        .unwrap();
+    let reader = table[..delta]
+        .iter()
+        .rposition(|e| e.plan.starts_with("CTEFullScan_"))
+        .unwrap();
+    let entry = table[reader + 1..delta]
+        .iter()
+        .rev()
+        .find(|e| e.depth == table[reader].depth + 1)
+        .unwrap();
+    assert_eq!(entry.edge.open, Open::Reopened);
+    (id(&entry.plan), delta)
 }
 
 #[test]
@@ -211,7 +217,6 @@ fn one_threaded_reader_vetoes_the_shared_producer() {
             run.table.iter().any(|e| e.edge.pull == Pull::Thread),
             threaded
         );
-        assert_eq!(run.table.iter().any(|e| e.edge.reopen_cte), !threaded);
     }
 }
 
@@ -230,18 +235,17 @@ fn only_seed_correlation_may_restart_a_routed_producer() {
         &ctx,
     )
     .unwrap();
-    let bound = compare(
+    compare(
         &f,
         "SELECT b.id,(WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION ALL SELECT n+1 FROM r WHERE n<b.k)
         SELECT MAX(n) FROM r) FROM bounds b ORDER BY b.id",
         &["1 1", "2 4", "3 2", "4 4"],
         false,
     );
-    assert!(!bound.table.iter().any(|e| e.edge.reopen_cte));
     // The duplicate k=4 may reuse its whole result. Use native opens
     // with the same cache capacity as the reference in both cases.
     for capacity in [0, 1 << 30] {
-        let seed = compare_cache(
+        compare_cache(
             &f,
             "SELECT b.id,(WITH RECURSIVE r(n) AS (SELECT b.k UNION ALL SELECT n+1 FROM r WHERE n<5)
             SELECT COUNT(*) FROM r) FROM bounds b ORDER BY b.id",
@@ -249,7 +253,6 @@ fn only_seed_correlation_may_restart_a_routed_producer() {
             true,
             capacity,
         );
-        assert!(seed.table.iter().any(|e| e.edge.reopen_cte));
     }
 }
 
@@ -278,12 +281,8 @@ fn distinct_and_limit_keep_their_host_iteration_boundaries() {
         &["1", "2", "3", "4"],
         true,
     );
-    let projection = distinct
-        .table
-        .iter()
-        .find(|e| e.edge.reopen_cte && e.plan.starts_with("Projection_"))
-        .unwrap();
-    assert_eq!(route_opens(&distinct.events, id(&projection.plan)), 3);
+    let (projection, _) = recursive_entry(&distinct.table);
+    assert_eq!(route_opens(&distinct.events, projection), 3);
     compare(
         &f,
         "WITH RECURSIVE r(n) AS (SELECT a FROM (SELECT a FROM t ORDER BY a LIMIT 2) s UNION ALL
@@ -317,12 +316,14 @@ fn last_delta_must_be_filtered_before_the_addition() {
     let f = fixture();
     for (predicate, depth, code) in [("<", 3, 0), ("<=", 2, 3636), ("<=", 3, 1690)] {
         let mut reference = None;
-        for grants in [OFF, P, ALL_ON] {
+        for grants in [OFF, ALL_ON] {
             let sql = format!(
                 "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=2 UNION ALL
                 SELECT n+1 FROM r WHERE n{predicate}9223372036854775807) SELECT n FROM r"
             );
-            let ctx = serial(&f).with_cte_max_recursion_depth(depth);
+            let ctx = serial(&f)
+                .with_cte_max_recursion_depth(depth)
+                .with_tiforth_enabled(!grants.is_empty());
             let tidb_ast::Stmt::Query(query) = ctx.parse(&sql).unwrap() else {
                 unreachable!()
             };

@@ -22,12 +22,56 @@ thread_local! {
     // attempt clears it first (`forget`) and its builder takes it when the
     // operator goes native (`Decisions::native_declined`).
     static DECLINED: RefCell<Option<(Option<&'static str>, Cause)>> = const { RefCell::new(None) };
+    // Set while a plan-time cut binds (`noted`).
+    static CUTTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The refusal of the plan-time cut's last binding attempt, not reported yet.
+    static FALLBACK: RefCell<Option<(&'static str, tidb_expr::tiforth_binding::Refusal)>> = const { RefCell::new(None) };
+}
+
+#[cfg(feature = "tiforth")]
+/// Reports the binder's `refusal` of a delegation that stays native. A
+/// plan-time cut can try an operator twice, in the open segment and alone:
+/// only the refusal it ends with is reported ([`noted`]).
+pub(super) fn report_fallback(stage: &'static str, refusal: tidb_expr::tiforth_binding::Refusal) {
+    if CUTTING.get() {
+        FALLBACK.set(Some((stage, refusal)));
+    } else {
+        super::tiforth_sql_projection::trace_fallback(stage, &refusal);
+    }
+}
+
+#[cfg(feature = "tiforth")]
+/// Whether a declining check notes its cause: when a receipt is recorded,
+/// and always while a plan-time cut binds, which keeps the cause in the
+/// plan for every execution's receipt (#refine:#189).
+fn noting() -> bool {
+    recording() || CUTTING.get()
+}
+
+#[cfg(feature = "tiforth")]
+/// Runs `attempt`, a plan-time cut's binding attempt, noting every cause
+/// whether or not a receipt is recorded: the attempt's result and the cause
+/// it noted, if it declined at a check that notes one.
+pub(super) fn noted<R>(attempt: impl FnOnce() -> R) -> (R, Option<(Option<&'static str>, Cause)>) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CUTTING.set(self.0);
+        }
+    }
+    let _restore = Restore(CUTTING.replace(true));
+    forget();
+    let result = attempt();
+    if let Some((stage, refusal)) = FALLBACK.take() {
+        super::tiforth_sql_projection::trace_fallback(stage, &refusal);
+    }
+    (result, declined())
 }
 
 #[cfg(feature = "tiforth")]
 /// Notes why a route binding declines; nothing when no receipt is recorded.
 pub(super) fn note(cause: impl Into<Cause>) {
-    if recording() {
+    if noting() {
         DECLINED.set(Some((None, cause.into())));
     }
 }
@@ -36,7 +80,7 @@ pub(super) fn note(cause: impl Into<Cause>) {
 /// [`note`], for a check whose inventory reason is `reason`, not the
 /// declining operator's own.
 pub(super) fn note_as(reason: &'static str, cause: impl Into<Cause>) {
-    if recording() {
+    if noting() {
         DECLINED.set(Some((Some(reason), cause.into())));
     }
 }
@@ -58,7 +102,7 @@ pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option
 /// Preserve an unknown expression type until the executor actually opens.
 #[cfg(feature = "tiforth")]
 pub(super) fn note_unknown_expr_type(raw: i32) {
-    if recording() {
+    if noting() {
         note_as("R57", format!("unknown_expr_type:{raw}"));
     }
 }
@@ -69,7 +113,7 @@ pub(super) fn note_unknown_expr_type(raw: i32) {
 #[cfg(feature = "tiforth")]
 pub(super) fn note_refusal(operator: &str, refusal: &tidb_expr::tiforth_binding::Refusal) {
     use tidb_expr::tiforth_binding::{PlanRule, Refusal};
-    if !recording() {
+    if !noting() {
         return;
     }
     let reason = match refusal {
@@ -120,6 +164,7 @@ fn snake(name: &str) -> String {
 #[cfg(feature = "tiforth")]
 /// Clears the noted cause before a route attempt.
 pub(super) fn forget() {
+    FALLBACK.set(None);
     DECLINED.take();
 }
 
@@ -252,6 +297,9 @@ struct Decision {
     cause: Option<Cause>,
     // Each folded node's id, operator and children.
     folds: Vec<(i32, String, Vec<String>)>,
+    // A delegated root's: why its segment did not chain onto the one
+    // below it (#refine:#189 C1b, `tiforth_segments::CHAIN_CUTS`).
+    segment_cut: Option<Cause>,
 }
 
 impl Decisions {
@@ -284,8 +332,22 @@ impl Decisions {
                         .iter()
                         .map(|plan| (plan.id(), name(plan).to_owned(), children(plan)))
                         .collect(),
+                    segment_cut: None,
                 },
             );
+        }
+    }
+
+    /// The delegated root `owner`'s segment did not chain onto the segment
+    /// below it, for `cause` (#refine:#189 C1b).
+    #[cfg(feature = "tiforth")]
+    pub(super) fn segment_cut(&mut self, owner: &PhysicalPlan, cause: &'static str) {
+        debug_assert!(
+            super::tiforth_segments::CHAIN_CUTS.contains(&cause),
+            "{cause}"
+        );
+        if let Some(decision) = self.plans.get_mut(&owner.id()) {
+            decision.segment_cut = Some(Cow::Borrowed(cause));
         }
     }
 
@@ -377,8 +439,6 @@ impl Decisions {
                 ("R12", "edge.shuffle")
             } else if edge.under_pool {
                 ("R12", "edge.shared_pool")
-            } else if edge.reopen_cte {
-                ("R15", "edge.recursive_cte")
             } else if edge.open == Open::Reopened {
                 ("R13", "edge.reopened")
             } else {
@@ -615,6 +675,13 @@ fn children(plan: &PhysicalPlan) -> Vec<String> {
         .collect()
 }
 
+/// Whether the host keeps `plan`: a source, a scan or a driver with no
+/// TiForth form, recorded `host` in both arms.
+#[cfg(feature = "tiforth")]
+pub(super) fn is_host(plan: &PhysicalPlan) -> bool {
+    native_reason(plan).is_none()
+}
+
 fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
     use PhysicalPlan::*;
     Some(match plan {
@@ -645,6 +712,8 @@ pub(super) struct Row {
     /// The inventory reason and cause of a native node, with the switch on.
     pub(super) reason: Option<(&'static str, Cause)>,
     pub(super) folded_into: Option<String>,
+    /// A TiForth root's: why its segment did not chain onto the one below.
+    pub(super) segment_cut: Option<Cause>,
 }
 
 impl Decision {
@@ -657,7 +726,11 @@ impl Decision {
                         engine: &'static str,
                         reason: Option<(&'static str, Cause)>,
                         folded: bool| {
+            let segment_cut = (!folded && engine == "tiforth")
+                .then(|| self.segment_cut.clone())
+                .flatten();
             rows.push(Row {
+                segment_cut,
                 node,
                 children,
                 operator: operator.to_owned(),
@@ -794,6 +867,9 @@ impl Decision {
             }
             if let Some(owner) = &row.folded_into {
                 line["folded_into"] = json!(owner);
+            }
+            if let (true, Some(cut)) = (enabled, &row.segment_cut) {
+                line["segment_cut"] = json!(cut);
             }
             lines.push_str(&line.to_string());
             lines.push('\n');

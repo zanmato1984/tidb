@@ -3932,6 +3932,15 @@ impl StmtContext {
         self.memory.tiforth_enabled()
     }
 
+    /// This statement with its TiForth switch `enabled`. Set it before the
+    /// statement is planned: a plan is cut for the switch it is planned with.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
+        self.memory = self.memory.clone().with_tiforth_enabled(enabled);
+        self
+    }
+
     /// The statement whose trackers an EXPLAIN reads operator memory and disk
     /// from: the explained plan's statement, which is this one unless set by
     /// [`Self::with_explain_target_memory`].

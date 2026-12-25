@@ -1122,13 +1122,13 @@ fn pull_route_units() {
             json!({"ProjectionExec":4000,"TableReaderExecutor":1000}),
             json!({"Projection":(1..=32).collect::<Vec<_>>()}),
         ),
-        // Every child chunk fills the parent: each Next primes one read.
+        // Every child chunk fills the parent: each Next primes one read. The
+        // constant keeps the fragment on the pull route (`Binding::can_push`).
         (
             "selection_full",
-            "SELECT v, w FROM pull WHERE a < b",
-            json!({"ProjectionExec":6000,"SelectionExec":2000,"TableReaderExecutor":1000}),
-            json!({"Selection":(2..=33).collect::<Vec<_>>(),
-                   "Projection":(1..=32).collect::<Vec<_>>()}),
+            "SELECT v, w, 1 FROM pull WHERE a < b",
+            json!({"ProjectionExec":7000,"SelectionExec":2000,"TableReaderExecutor":1000}),
+            json!({"FilterProjection":(2..=33).collect::<Vec<_>>()}),
         ),
         // A Next reads several child chunks, some wholly rejected.
         (
@@ -4483,14 +4483,17 @@ fn pull_route_at_native_concurrency() {
     let mut cases = json!({});
     for (name, sql) in [
         ("projection", "SELECT v + w, v FROM t"),
-        // A Projection that cannot report over a Selection: one FilterProjection.
-        ("filter_projection", "SELECT v, a < b FROM t WHERE a > 5"),
+        // A Projection that cannot report over a Selection. The constant
+        // keeps the fragment on the pull route (`Binding::can_push`).
+        ("filter_projection", "SELECT v, a < b, 1 FROM t WHERE a > 5"),
         (
             "filter_projection_full",
-            "SELECT w, a < b FROM t WHERE a < b",
+            "SELECT w, a < b, 1 FROM t WHERE a < b",
         ),
-        // An overflow may report: a Selection fragment under the Projection.
+        // An overflow may report.
         ("selection_projection", "SELECT v + w FROM t WHERE a > 5"),
+        // TiForth's own cast: it asks no session service.
+        ("decimal_cast", "SELECT CAST(v AS DECIMAL(20,2)), w FROM t"),
         ("limit", "SELECT v + w, v FROM t LIMIT 100"),
     ] {
         let serial = at_projection_concurrency(&fixture, sql, 1, false);
@@ -4510,6 +4513,7 @@ fn pull_route_at_native_concurrency() {
                 events(&routed)
             );
             assert_eq!(routed["rows"], native["rows"], "{at}: rows");
+            assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
             // The native chunks: a Projection over a native child returns
             // that child's chunks, as the native ProjectionExec; the
             // FilterProjection fills its chunk across the Selection's runs,
@@ -4517,7 +4521,7 @@ fn pull_route_at_native_concurrency() {
             assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
             assert_eq!(serial["chunks"], native["chunks"], "{name} at 1: chunks");
             let routed_reads = page_reads(&routed);
-            if matches!(name, "projection" | "limit") {
+            if matches!(name, "projection" | "decimal_cast" | "limit") {
                 // One page per child chunk; each task holds at most one
                 // page the writer has not taken (its end's read included).
                 for (page, reads) in routed_reads.iter().enumerate() {
@@ -4579,37 +4583,29 @@ fn pull_route_at_native_concurrency() {
             "CREATE TABLE src (n VARCHAR(20), h VARCHAR(20), p VARCHAR(30), v BIGINT)", insert("src", rows)]}));
         fixture
     };
-    // Session services: CAST(int AS DECIMAL) reads the statement's
-    // value-cast state, GET_LOCK takes a lock and may suspend (its name
+    // A session service: GET_LOCK takes a lock and may suspend (its name
     // from a column: the planner folds GET_LOCK of constants). TiForth
     // evaluates such a projection on its first task only
-    // (`Projection::requires_ordered_lane`): at several native workers it
-    // stays native, with the native results; at one it takes the route.
-    for (name, fixture, session) in [
-        (
-            "session",
-            &fixture,
-            "SELECT CAST(v AS DECIMAL(20,2)), w FROM t",
-        ),
-        ("get_lock", &warned, "SELECT GET_LOCK(n, 0), v FROM src"),
-    ] {
-        for projection in [1usize, 2, 5] {
-            let at = format!("{name} at {projection}");
-            let native = at_projection_concurrency(fixture, session, projection, true);
-            let routed = at_projection_concurrency(fixture, session, projection, false);
-            assert_eq!(routed["rows"], native["rows"], "{at}: rows");
-            assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
-            assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
-            let opened = count(&routed, "TiForth experimental SQL Projection opened ");
-            let stays = count(&routed, " stays native: session services at ");
-            assert_eq!(
-                (opened, stays),
-                if projection == 1 { (1, 0) } else { (0, 1) },
-                "{at}: {:#?}",
-                events(&routed)
-            );
-            cases[&at] = json!({"opened":opened, "stays_native":stays, "chunks":routed["chunks"]});
-        }
+    // (`Projection::requires_ordered_lane`): it takes the route at one task
+    // whatever the native workers, with the native results.
+    let session = "SELECT GET_LOCK(n, 0), v FROM src";
+    for projection in [1usize, 2, 5] {
+        let at = format!("get_lock at {projection}");
+        let native = at_projection_concurrency(&warned, session, projection, true);
+        let routed = at_projection_concurrency(&warned, session, projection, false);
+        assert_eq!(routed["rows"], native["rows"], "{at}: rows");
+        assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
+        assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
+        let opened = count(&routed, "TiForth experimental SQL Projection opened ");
+        let ordered = count(&routed, " runs its ordered lane: one task for ");
+        let tasks = count(&routed, " tasks=");
+        assert_eq!(
+            (opened, ordered, tasks),
+            (1, usize::from(projection > 1), 0),
+            "{at}: {:#?}",
+            events(&routed)
+        );
+        cases[&at] = json!({"opened":opened, "ordered_lane":ordered, "chunks":routed["chunks"]});
     }
     // Warnings at several tasks: the tasks report at once, so the
     // statement's warnings are the native ones in no fixed order. Under
@@ -5359,10 +5355,12 @@ fn fused_selection_preserves_read_boundary() {
         let rows = (0..96).map(|i| format!("({},{i})", i % 2));
         fixture.setup(&json!({"id":"meters/fused-boundary","setup":[
             "CREATE TABLE t (a BIGINT, v BIGINT)", insert("t", rows)]}));
+        // The constant keeps the fragment on the pull route
+        // (`Binding::can_push`).
         let sql = if parity == 0 {
-            "SELECT v, a < v FROM t WHERE a < 1"
+            "SELECT v, a < v, 1 FROM t WHERE a < 1"
         } else {
-            "SELECT v, a < v FROM t WHERE a > 0"
+            "SELECT v, a < v, 1 FROM t WHERE a > 0"
         };
         let native = at_projection_concurrency(&fixture, sql, 1, true);
         let routed = at_projection_concurrency(&fixture, sql, 1, false);
@@ -5424,8 +5422,9 @@ fn fused_filter_projection_fills_chunks_as_native() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let fixture = route_fixture("meters/fused-sparse");
     // `a > 5` keeps the rows `i % 7 == 6` of every other 32-row block: 70
-    // survivors, no two adjacent.
-    let sql = "SELECT v, a < b FROM t WHERE a > 5";
+    // survivors, no two adjacent. The constant keeps the fragment on the
+    // pull route (`Binding::can_push`).
+    let sql = "SELECT v, a < b, 1 FROM t WHERE a > 5";
     let run = |native: bool, stats: bool| {
         let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
         let ctx = route_stats_ctx(&fixture, None);

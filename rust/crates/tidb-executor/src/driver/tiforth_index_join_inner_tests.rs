@@ -76,7 +76,7 @@ impl Run {
             .count()
     }
 
-    /// The fragment root the build decided (`IndexJoinShape::decide`).
+    /// The fragment root the build decided (`IndexJoinShape::of`).
     fn fragment_root(&self) -> Option<i32> {
         self.events.iter().find_map(|event| {
             let rest = event.strip_prefix("TiForth SQL index join inner fragment root=")?;
@@ -160,12 +160,27 @@ impl Fixture {
         (query, physical)
     }
 
+    /// The statement memory of a run with `grants`: its TiForth switch on
+    /// exactly when any route is granted, since the plan-time cut reads the
+    /// statement's switch, not the build's grants (#refine:#189).
+    fn memory(grants: &[Route]) -> crate::StatementMemory {
+        crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
+            .with_tiforth_enabled(!grants.is_empty())
+    }
+
     fn build(
         &self,
         sql: &str,
         grants: &[Route],
         ctx: &crate::StmtContext,
     ) -> (Box<dyn Executor>, Vec<record::Entry>) {
+        // A run with routes granted and the switch off would cut every node
+        // native and pass by running natively.
+        assert_eq!(
+            ctx.tiforth_enabled(),
+            !grants.is_empty(),
+            "{sql}: the statement's switch does not follow the grants"
+        );
         let (query, physical) = self.physical(sql, ctx);
         let state = query_build_state_with(ctx, grants);
         let (built, table) = record::entries(|| build_root(&physical, &self.catalog, ctx, state));
@@ -173,10 +188,7 @@ impl Fixture {
     }
 
     fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        let ctx = self.ctx(
-            SMALL,
-            crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
-        );
+        let ctx = self.ctx(SMALL, Self::memory(grants));
         self.run_in(sql, grants, &ctx)
     }
 
@@ -487,61 +499,66 @@ fn index_join_under_apply() {
 }
 
 /// An inner chain that binds no fragment because its bottom operator's own
-/// binding refused (#refine:#153): that operator records its refusal under
-/// its own reason and cause, as it would outside an index join, and the
-/// inner nodes above it record `index_join.inner_unbound` (R14). Here the
-/// refusal is the Apply's correlated column in the inner Selection, the
-/// only inner operator.
+/// binding refused (#refine:#153): the plan-time cut marks that operator
+/// native under its own refusal's reason and cause, as it would outside an
+/// index join, not under its parent's or the inner side's R14. Here the
+/// refusal is the Apply's correlated column in the inner Selection, the only
+/// inner operator: an index join's inner side is opened by its own workers,
+/// which read no outer row of the Apply.
 #[test]
 fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
     let sql = "SELECT t.a, (SELECT /*+ NO_DECORRELATE(), INL_JOIN(s) */ SUM(s.v) FROM t t2 JOIN s ON t2.b = s.k WHERE s.v + s.w > t.a * 10) AS x FROM t ORDER BY t.a";
     let fixture = Fixture::new();
-    let routes = super::tiforth_route_edge::RouteSet::of(&[
-        super::tiforth_route_edge::Route::Projection,
-        super::tiforth_route_edge::Route::Selection,
-    ]);
-    let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
-    let (_, physical) = fixture.physical(sql, &ctx);
+    let switched = || fixture.ctx(SMALL, Fixture::memory(ON));
+    let (_, physical) = fixture.physical(sql, &switched());
     let inner =
         index_join_inner(&physical).unwrap_or_else(|| panic!("no index join in {physical:#?}"));
+    fn node<'p>(plan: &'p PhysicalPlan, kind: &str) -> Option<&'p PhysicalPlan> {
+        if plan.base().base.tp() == kind {
+            return Some(plan);
+        }
+        plan.children().iter().find_map(|child| node(child, kind))
+    }
     let selection =
-        plan_id(inner, "Selection").unwrap_or_else(|| panic!("no Selection in {inner:#?}"));
-    // Checks note their causes only while a receipt records.
-    let (decided, _) = super::tiforth_routes::capture::rows(|| {
-        tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, &ctx).unwrap()
-    });
-    let Err(unbound) = decided else {
-        panic!("the correlated Selection bound a fragment");
-    };
-    assert_eq!(unbound.cause, "index_join.inner_unbound");
-    assert_eq!(
-        unbound.refused,
-        Some((
-            selection,
-            "R28",
-            std::borrow::Cow::Borrowed("selection.expression_variant")
-        ))
-    );
+        node(inner, "Selection").unwrap_or_else(|| panic!("no Selection in {inner:#?}"));
+    match &selection.base().tiforth {
+        TiForthMark::Native { reason, cause, .. } => assert_eq!(
+            (*reason, &**cause),
+            ("R28", "selection.expression_variant"),
+            "the refusing Selection records its own refusal"
+        ),
+        other => panic!("the correlated Selection is not native for its refusal: {other:?}"),
+    }
+    // No inner fragment, so no inner node is a segment root or member.
+    assert!(tiforth_sql_projection::inner::IndexJoinShape::of(inner).is_none());
     let off = fixture.run(sql, OFF);
-    let on = fixture.run(sql, ON);
+    let on = fixture.run_in(sql, ON, &switched());
     assert_eq!(on.rows, off.rows);
     assert_eq!(on.routed_tasks(None), 0);
 }
 
-/// A composed Projection over Selection needs both routes: with Selection
-/// alone the Selection directly over the reader is the fragment.
+/// A build's grants no longer narrow an inner fragment: the plan-time cut
+/// decides Selections and Projections from the statement's switch alone
+/// (#refine:#189 D6), so with only the Selection route granted the
+/// Projection over the Selection is still the fragment's root, and every
+/// task runs it.
 #[test]
-fn selection_alone_routes_the_bottom_of_the_chain() {
+fn build_grants_do_not_narrow_the_inner_fragment() {
     let fixture = Fixture::new();
-    let (_, sql, _) = CASES[3];
+    let (name, sql, routed) = CASES[3];
+    assert_eq!(
+        (name, routed),
+        ("projection_over_selection", Some("Projection"))
+    );
     let off = fixture.run(sql, OFF);
     let on = fixture.run(sql, SELECTION_ONLY);
     assert_eq!(sorted(on.rows.clone()), sorted(off.rows));
     let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
     let (_, physical) = fixture.physical(sql, &ctx);
-    let selection = plan_id(index_join_inner(&physical).unwrap(), "Selection").unwrap();
-    assert_eq!(on.fragment_root(), Some(selection));
-    assert_eq!(on.routed_tasks(Some(selection)), on.task_readers());
+    let projection = plan_id(index_join_inner(&physical).unwrap(), "Projection").unwrap();
+    assert_eq!(on.fragment_root(), Some(projection));
+    assert!(on.task_readers() > 0);
+    assert_eq!(on.routed_tasks(Some(projection)), on.task_readers());
 }
 
 /// Each case's inner reader loops, `(routed, native)`. Go's
@@ -582,10 +599,16 @@ fn inner_runtime_stats_match_native() {
                         batch: 2.0,
                         concurrency: 1.0,
                     },
-                    crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
+                    Fixture::memory(grants),
                 )
                 .with_executor_runtime_stats_source(Some(coll.clone()));
-            fixture.run_in(sql, grants, &ctx);
+            let run = fixture.run_in(sql, grants, &ctx);
+            // The routed run's tasks run the fragment, the native run's none.
+            assert_eq!(
+                run.routed_tasks(None) > 0,
+                !grants.is_empty(),
+                "{name}: grants {grants:?}"
+            );
             let (_, physical) = fixture.physical(sql, &ctx);
             let inner = index_join_inner(&physical).unwrap();
             let reader = inner_reader(inner).unwrap_or_else(|| panic!("{name}: no reader"));
@@ -662,7 +685,7 @@ fn memory_run(
     grants: &'static [Route],
     end: End,
 ) -> (Left, Run) {
-    let memory = crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
+    let memory = Fixture::memory(grants);
     let ctx = fixture
         .ctx(
             Tune {
@@ -969,10 +992,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     let fixture = Fixture::new();
     let (name, sql, _) = CASES[1];
     assert_eq!(name, "selection_over_index_lookup");
-    let ctx = fixture.ctx(
-        SMALL,
-        crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
-    );
+    let ctx = fixture.ctx(SMALL, Fixture::memory(ON));
     let (_, mut physical) = fixture.physical(sql, &ctx);
     let inner = index_join_inner_mut(&mut physical).unwrap();
     let PhysicalPlan::Selection(_) = inner else {
@@ -996,14 +1016,15 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     if inner.schema().is_some() {
         inner.base_mut().base.set_schema(Some(schema.clone()));
     }
-    let inner: &PhysicalPlan = inner;
-    let routes = super::tiforth_route_edge::RouteSet::of(&[
-        super::tiforth_route_edge::Route::Projection,
-        super::tiforth_route_edge::Route::Selection,
-    ]);
-    let shape = tiforth_sql_projection::inner::IndexJoinShape::decide(inner, routes, &ctx)
-        .unwrap()
-        .ok()
+    // The cut binds the inner fragment over the plan as the test shapes it.
+    {
+        use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
+        Segmenter::new(&ctx, StatementRole::Query)
+            .cut(&mut physical)
+            .unwrap();
+    }
+    let inner = index_join_inner(&physical).unwrap();
+    let shape = tiforth_sql_projection::inner::IndexJoinShape::of(inner)
         .expect("the Selection over the keep-order reader binds");
     let reader_plan = &inner.children()[0];
     let rows: Vec<Vec<Datum>> = (0..8i64)

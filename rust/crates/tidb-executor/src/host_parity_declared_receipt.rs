@@ -402,12 +402,11 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
     // Stages (#refine:#216): a statement whose select list reorders the
     // aggregate's output keeps a root Projection (the planner removes only
     // an identity one, `eliminate_physical_projection`). That Projection
-    // opens as a shared stage: fused into the COUNT route's CountProjection
-    // when `build_count` may project (key-only COUNT(*), statement quota at
-    // least the default), otherwise as its own `Projection` fragment over
-    // the delegated aggregate (`physical_builder` root Projection arm).
-    // `check_shared_opens` counts a CountProjection as COUNT and Projection,
-    // so both give the same list.
+    // runs in the aggregate's segment (#refine:#189): fused into the COUNT
+    // route's CountProjection when `build_count` may project (key-only
+    // COUNT(*), statement quota at least the default), otherwise as a member
+    // above the HashAgg. `check_shared_opens` counts both as the aggregate
+    // and a Projection, so both give the same list.
     vec![
         // The COUNT key route.
         GroupedCase {
@@ -574,7 +573,8 @@ fn ordered_group_concat_skips_a_stored_null_argument() {
     ];
     for (sql, expected) in cases {
         let observed = observe(&fixture, &spec, &sql);
-        let stages: &[&str] = if enabled { &["HashAgg"] } else { &[] };
+        // The LIMIT that bounds the aggregate's input runs in its segment.
+        let stages: &[&str] = if enabled { &["HashAgg", "Limit"] } else { &[] };
         check_shared_opens(&observed.events, stages, &sql);
         assert_eq!(observed.error, None, "{sql}: terminal");
         assert_eq!(Value::Array(observed.rows), expected, "{sql}: rows");
@@ -911,10 +911,23 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
 /// route receipt names `child` native, so the aggregate's input is that
 /// native operator, not a stored read (#refine:#155).
 fn check_any_value_above_native(child: &str, sql: &str, fixture: &Fixture, spec: &Value) {
+    check_any_value_above(child, "native", vec!["HashAgg"], sql, fixture, spec);
+}
+
+/// [`check_any_value_above_native`] over a `child` that runs on `engine`
+/// with the switch on, among the segment's `stages`.
+fn check_any_value_above(
+    child: &str,
+    engine: &str,
+    stages: Vec<&'static str>,
+    sql: &str,
+    fixture: &Fixture,
+    spec: &Value,
+) {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let case = GroupedCase {
         sql: sql.to_owned(),
-        stages: vec!["HashAgg"],
+        stages,
         rejected: Some(Rejection::Output(1)),
         expected: vec![json!([0, 0]), json!([1, 10]), json!([2, null])],
     };
@@ -936,9 +949,10 @@ fn check_any_value_above_native(child: &str, sql: &str, fixture: &Fixture, spec:
             .collect()
     };
     let children = engines(child);
+    let engine = if enabled { engine } else { "native" };
     assert!(
-        !children.is_empty() && children.iter().all(|&engine| engine == "native"),
-        "{sql}: no native {child} under the aggregate in\n{}",
+        !children.is_empty() && children.iter().all(|&actual| actual == engine),
+        "{sql}: no {engine} {child} under the aggregate in\n{}",
         table.join("\n")
     );
     let aggregate = if enabled { "tiforth" } else { "native" };
@@ -972,18 +986,18 @@ fn hash_agg_over_a_native_selection_checks_declared_not_null_at_receipt() {
     );
 }
 
-/// A native root Limit under the typed HashAgg route: LIMIT 100 keeps all
-/// 30 rows, group 2's NULL v included. Limit has no TiForth route, and the
-/// aggregate reads a LimitExec, not a stored read (TableReader, IndexReader
-/// or IndexLookUp): before every route took the plan's nullability, its
-/// outputs were declared nullable over such a child and `[2, NULL]` reached
-/// the host unchecked; now the host rejects it at receipt
+/// A root Limit under the typed HashAgg route: LIMIT 100 keeps all 30 rows,
+/// group 2's NULL v included. The Limit is one of the aggregate's input
+/// pipes (#refine:#189), and its rows, NULL included, reach the aggregate
+/// unchecked; the host rejects `[2, NULL]` at receipt
 /// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
 #[test]
-fn hash_agg_over_a_native_limit_checks_declared_not_null_at_receipt() {
+fn hash_agg_over_a_limit_checks_declared_not_null_at_receipt() {
     let (fixture, spec) = firstrow_fixture();
-    check_any_value_above_native(
+    check_any_value_above(
         "Limit",
+        "tiforth",
+        vec!["Limit", "HashAgg"],
         "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM \
          (SELECT k, v FROM firstrow_receipt LIMIT 100) x GROUP BY k",
         &fixture,
@@ -1134,7 +1148,12 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
         let mut env = ctx.optimizer_cost_env().clone();
         env.session.shuffle_options.window_concurrency = 1;
         let observed = observe_in(&fixture, ctx.with_optimizer_cost_env(env), &sql);
-        let stages: &[&str] = if enabled { &["Push"] } else { &[] };
+        // The LIMIT over the window is a segment of its own.
+        let stages: &[&str] = match (enabled, sql.contains("LIMIT")) {
+            (false, _) => &[],
+            (true, false) => &["Push"],
+            (true, true) => &["Push", "Limit"],
+        };
         check_shared_opens(&observed.events, stages, &sql);
         assert_eq!(
             observed

@@ -414,12 +414,9 @@ impl WindowBinding {
                     function: RankingFunction::RowNumber,
                     result_name,
                 };
-                let output = declared_output(
-                    |input| binding.output_schema(input),
-                    &input,
-                    &plan_nullable,
-                )
-                .or_decline_as("R46", "window.row_number.output_schema")?;
+                let output =
+                    declared_output(|input| binding.output_schema(input), &input, &plan_nullable)
+                        .or_decline_as("R46", "window.row_number.output_schema")?;
                 (Function::RowNumber(binding), output)
             }
             WindowFunction::JsonArrayAgg { value: value_type } => {
@@ -464,13 +461,9 @@ impl WindowBinding {
                             )),
                             ..binding.clone()
                         };
-                        declared_output(
-                            |input| native.output_schema(input),
-                            &input,
-                            &plan_nullable,
-                        )
-                        .is_some()
-                        .then_some((native, texts))
+                        declared_output(|input| native.output_schema(input), &input, &plan_nullable)
+                            .is_some()
+                            .then_some((native, texts))
                     });
                     sql_proof_trace!(
                         "window range compare {}",
@@ -490,12 +483,9 @@ impl WindowBinding {
                         }
                     }
                 }
-                let output = declared_output(
-                    |input| binding.output_schema(input),
-                    &input,
-                    &plan_nullable,
-                )
-                .or_decline_as("R48", "window.json_arrayagg.output_schema")?;
+                let output =
+                    declared_output(|input| binding.output_schema(input), &input, &plan_nullable)
+                        .or_decline_as("R48", "window.json_arrayagg.output_schema")?;
                 (Function::JsonArrayAgg(binding), output)
             }
         };
@@ -604,7 +594,10 @@ fn declared_output(
     if bound.fields().len() != plan_nullable.len() {
         return None;
     }
-    Some(Arc::new(with_plan_nullability(&bound, plan_nullable.iter().copied())))
+    Some(Arc::new(with_plan_nullability(
+        &bound,
+        plan_nullable.iter().copied(),
+    )))
 }
 
 #[cfg(test)]

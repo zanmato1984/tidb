@@ -313,7 +313,7 @@ impl Fixture {
     }
 
     fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        let ctx = self.ctx();
+        let ctx = self.ctx().with_tiforth_enabled(!grants.is_empty());
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };

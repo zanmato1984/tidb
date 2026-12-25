@@ -3965,6 +3965,8 @@ struct StageMeters {
     // The Selection's and the LIMIT's basic stats, when collected (#17).
     selection_stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
     limit_stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+    // The LIMIT's output columns, where not its input's.
+    limit_cols: Option<usize>,
 }
 
 impl StageMeters {
@@ -3985,36 +3987,41 @@ impl StageMeters {
         if let (Some(stats), Some(emitted)) = (&self.limit_stats, limit_rows) {
             stats.handed_up(pages.1 + 1, emitted);
         }
-        let record = |cache: &Option<Ruv2NextCache>, input_rows, output_rows, output_cols| {
-            if let Some(cache) = cache {
-                add_ruv2_executor_metric_cached(
-                    &cache.metrics,
-                    cache.info,
-                    &cache.recorder,
-                    input_rows as i64,
-                    output_rows as i64,
-                    calc_cell_count(input_rows, input_cols),
-                    calc_cell_count(output_rows, output_cols),
-                );
-            }
-        };
+        // Each of its input's and its output's rows and columns.
+        let record =
+            |cache: &Option<Ruv2NextCache>, input: (usize, usize), output: (usize, usize)| {
+                if let Some(cache) = cache {
+                    add_ruv2_executor_metric_cached(
+                        &cache.metrics,
+                        cache.info,
+                        &cache.recorder,
+                        input.0 as i64,
+                        output.0 as i64,
+                        calc_cell_count(input.0, input.1),
+                        calc_cell_count(output.0, output.1),
+                    );
+                }
+            };
+        let limit_cols = self.limit_cols.unwrap_or(input_cols);
         record(
             &self.selection,
-            stages.input_rows,
-            stages.kept_rows,
-            input_cols,
+            (stages.input_rows, input_cols),
+            (stages.kept_rows, input_cols),
         );
         if let Some(emitted) = limit_rows {
             // A final survivor run may be longer than the remaining LIMIT.
-            record(&self.limit, stages.kept_rows, emitted, input_cols);
+            record(
+                &self.limit,
+                (stages.kept_rows, input_cols),
+                (emitted, limit_cols),
+            );
         }
         // Projection is 1:1. Native Next charges its input and output only
         // after projection succeeds; a child can have handed it more rows.
         record(
             &self.projection,
-            stages.projected_rows,
-            stages.projected_rows,
-            output_cols,
+            (stages.projected_rows, limit_cols),
+            (stages.projected_rows, output_cols),
         );
     }
 }
@@ -4125,7 +4132,13 @@ pub(super) fn executor(
     let split = second.is_some();
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     let rows_read = Arc::default();
-    let chunks = push_chunks(native_workers, limit, &meta);
+    let limited = binding.below(binding.stages.len() - 1);
+    let chunks = push_chunks(
+        native_workers,
+        limit,
+        limited.map(|limited| limited.meta.ret_field_types()),
+        &meta,
+    );
     let mut sources = Vec::new();
     for (index, mut reader) in std::iter::once(reader).chain(second).enumerate() {
         let native = native_reader(&mut reader);
@@ -4150,17 +4163,14 @@ pub(super) fn executor(
         ))));
     }
     let meter = |ty| Ruv2NextCache::new(ty, ctx.ruv2_metrics());
-    let BoundOperator::Projection {
-        selection: Some(selected),
-        ..
-    } = &binding.operator
-    else {
+    let Some((selected, ..)) = binding.pushed() else {
         unreachable!("push binding requires a local Selection and Projection");
     };
     let meters = StageMeters {
         selection: selected.meter.clone(),
         limit: limit.and_then(|_| meter("*executor.LimitExec")),
         projection: meter("*executor.ProjectionExec"),
+        limit_cols: binding.pushed_limit_columns().map(|columns| columns.len()),
         // Set by `cover` when the statement collects runtime stats.
         ..StageMeters::default()
     };
@@ -4196,10 +4206,12 @@ pub(super) fn executor(
 /// `TryNewCacheChunk`), which each read reuses; then, held, a covered
 /// LIMIT's (its child the Selection, Go `LimitExec.open`) and a serial
 /// ProjectionExec's (its child the LIMIT, of the LIMIT's init cap, else the
-/// Selection), each from the pool at its Open.
+/// Selection), each from the pool at its Open. `limited`: the types of the
+/// LIMIT's output, where not the Selection's.
 pub(super) fn push_chunks(
     native_workers: usize,
     limit: Option<(i32, NonZeroUsize)>,
+    limited: Option<&[FieldType]>,
     meta: &ExecutorMeta,
 ) -> ChildChunks {
     let mut held = Vec::new();
@@ -4211,6 +4223,11 @@ pub(super) fn push_chunks(
         let rows = limit.map_or(meta.init_cap(), |(_, rows)| {
             rows.get().min(meta.max_chunk_size())
         });
+        if let Some(types) = limited {
+            return ChildChunks::at_open(ChildChunk::Pooled)
+                .holding(meta, held)
+                .holding_typed(meta, types.to_vec(), rows);
+        }
         held.push(ChunkCap::Rows(rows));
     }
     ChildChunks::at_open(ChildChunk::Pooled).holding(meta, held)
@@ -4744,11 +4761,7 @@ impl SqlPush {
         let PushBinding::Projection(binding) = &self.binding else {
             return Err(ExecError::internal("expected a projection binding"));
         };
-        let BoundOperator::Projection {
-            outputs,
-            selection: Some(selected),
-        } = &binding.operator
-        else {
+        let Some((selected, predicate, _)) = binding.pushed() else {
             return Err(ExecError::internal(
                 "TiForth push requires Selection and Projection",
             ));
@@ -4764,7 +4777,7 @@ impl SqlPush {
         #[cfg(test)]
         let _selection_scope =
             tiforth_functions::scalar::host_parity_binding::planning("selection");
-        let plan = selection_pipe::SelectionPlan::compile(&selected.predicate, input)
+        let plan = selection_pipe::SelectionPlan::compile(predicate, input)
             .map_err(|e| diagnostic(&self.statement, e))?;
         // Bind each page's physical validity, as the pull route does. A NULL
         // the Selection filters out never reaches the host; a surviving one
@@ -4781,7 +4794,7 @@ impl SqlPush {
         let _projection_scope =
             tiforth_functions::scalar::host_parity_binding::planning("projection");
         let projection = binding
-            .compile_projection(outputs, input, memory.clone())
+            .compile_projection(binding.stages.len() - 1, input, memory.clone())
             .map_err(|e| diagnostic(&self.statement, e))?
             .with_config(config)
             .map_err(|e| diagnostic(&self.statement, e))?;
@@ -4963,7 +4976,7 @@ impl SqlPush {
         // projection stage's tasks (`stages::LimitQueue`).
         let mut projection_stage = None;
         let (name, pipes, schema, tasks, limit, selection_id, proof) = match &self.binding {
-            PushBinding::Projection(_) => {
+            PushBinding::Projection(binding) => {
                 let (selection, projection, schema, selection_id) =
                     self.fragment(&memory, projection_output.clone())?;
                 #[cfg(test)]
@@ -4995,6 +5008,10 @@ impl SqlPush {
                     self.dop
                 };
                 let mut pipes = stages::pipes(selection, projection, limit, &progress, tasks);
+                // Between the Selection and the LIMIT.
+                if let Some(columns) = limit_columns_pipe(binding.pushed_limit_columns()) {
+                    pipes.insert(1, columns);
+                }
                 if limit.is_some() && tasks > 1 {
                     projection_stage = pipes.pop();
                 }
@@ -5129,11 +5146,19 @@ impl SqlPush {
                 .expect("opened reader")
                 .chunk
                 .memory_usage();
-            let (open_floor, first_next_floor) = NativeCharge::of(workers, &self.meta).floors(
-                source.reader.as_ref(),
-                opened,
-                &self.meta,
-            );
+            let charge = NativeCharge::of(workers, &self.meta);
+            let limited = match &self.binding {
+                PushBinding::Projection(binding) => binding.below(binding.stages.len() - 1),
+                _ => None,
+            };
+            let (open_floor, first_next_floor) = match limited {
+                // Over a LIMIT that hands up other columns, that one's chunk.
+                Some(limited) => {
+                    let chunk = limited.meta.new_first_chunk().memory_usage();
+                    charge.floors_over(|| chunk, chunk, &self.meta)
+                }
+                None => charge.floors(source.reader.as_ref(), opened, &self.meta),
+            };
             drop(source);
             self.first_next_floor = first_next_floor;
             floor.charge_floor(&statement, open_floor);

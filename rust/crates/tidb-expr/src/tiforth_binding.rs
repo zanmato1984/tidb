@@ -566,6 +566,14 @@ pub(crate) fn plans_final_calls() -> bool {
     tidb_config::config_tree::config::global_tiforth_enabled() && !BUILD_UNPLANNED.get()
 }
 
+/// Whether an execution plans its calls: on a node that plans final calls
+/// ([`plans_final_calls`]), and for a statement that turns TiForth on
+/// (`enabled`) on a node that has it off.
+pub(crate) fn plans_execution_calls(enabled: bool) -> bool {
+    (enabled || tidb_config::config_tree::config::global_tiforth_enabled())
+        && !BUILD_UNPLANNED.get()
+}
+
 /// Run `build` as a node with TiForth off would: the plans it optimizes on
 /// this thread stay unplanned. For tests of a plan optimized by one switch
 /// and executed by the other.
@@ -1717,11 +1725,7 @@ pub fn first_projection_rejection(expressions: &[Expression]) -> Option<&Unsuppo
 /// is exact; a value with more fractional digits than declared, or one
 /// whose coefficient needs more digits than the declared precision, is not
 /// representable and stays native.
-pub(crate) fn decimal_slot(
-    value: &Decimal,
-    precision: u8,
-    scale: u8,
-) -> Result<Scalar<'static>, LiteralRule> {
+fn decimal_slot(value: &Decimal, precision: u8, scale: u8) -> Result<Scalar<'static>, LiteralRule> {
     let target_scale = u32::from(scale);
     if value.storage_scale() > target_scale {
         return Err(LiteralRule::ScaleExceedsDeclared);
@@ -1828,6 +1832,19 @@ fn scalar_input(value: &Datum, ty: SqlType) -> Result<Scalar<'static>, Refusal> 
         (Datum::Null, SqlKind::DateTime { .. }) => Scalar::DateTime(None),
         _ => return Err(LiteralType(HERE)),
     })
+}
+
+/// Whether [`scalar_input`] takes `value` as an input of type `ty`, for a
+/// value no binding keeps.
+fn check_input(value: &Datum, ty: SqlType) -> Result<(), Refusal> {
+    match (value, ty.kind) {
+        // Its bytes are not copied to be checked.
+        (
+            Datum::Null | Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_),
+            SqlKind::Binary(_),
+        ) => Ok(()),
+        _ => scalar_input(value, ty).map(drop),
+    }
 }
 
 /// The logical type of an operand while the plan is cached.
@@ -1951,6 +1968,7 @@ fn slot(column: &Column, schema: LogicalSchema<'_>) -> Result<usize, Refusal> {
 enum PhysicalNode {
     Column(usize),
     Correlated(usize),
+    Parameter(usize),
     Literal(*const Constant),
     Call(*const Planned, Vec<usize>),
     Native(*const crate::scalar_function::ScalarFunction, Vec<usize>),
@@ -1962,25 +1980,176 @@ struct Attachments<'a> {
     /// The root index and argument indices of the node being attached.
     path: Vec<usize>,
     registry: Option<&'a HostBinding>,
-    correlated: Option<&'a mut CorrelatedBindings>,
+    correlated: Option<&'a mut CorrelatedSlots>,
+    parameters: Option<&'a mut ParameterSlots>,
     capabilities: SessionCapabilities,
     requirements: FunctionRequirements,
 }
 
-/// Outer-row cells referenced by one bound fragment, in runtime slot order.
-/// Snapshot after Apply writes the row's values and before the inner opens.
-#[derive(Default)]
-pub struct CorrelatedBindings {
-    slots: Vec<(Arc<RwLock<Datum>>, ResultType)>,
+/// The parameters and deferred constants a binding made for a plan reads,
+/// in runtime slot order (#refine:#189 D1): per slot the expression list it
+/// was bound from (`source`), the constant's place there (the root's index,
+/// then each argument's) and the type it binds with. Bindings that run
+/// together share their slots: each binds its expressions under its own
+/// source ([`Self::bind_source`]). It holds no value: a cached plan serves
+/// every execution, and each one supplies the values its plan holds then
+/// ([`Self::values`]). A parameter binds with the type this planning gives
+/// it ([`parameter_type`]); a plan whose executions give it another type is
+/// bound again.
+#[derive(Clone, Debug, Default)]
+pub struct ParameterSlots {
+    slots: Vec<(usize, Vec<usize>, ResultType)>,
+    source: usize,
 }
 
-impl CorrelatedBindings {
+impl ParameterSlots {
+    /// The slot of the parameter or deferred constant `constant` at `path`,
+    /// typed `produced` when this planning types it otherwise than declared.
+    /// A runtime input is a value the host converts as it converts a
+    /// correlated column's ([`CorrelatedSlots`]), so it takes those types.
+    /// It refuses a value its type cannot hold, as a literal does: a folded
+    /// deferred DECIMAL division keeps more digits than its declared scale.
+    /// An execution whose value differs in that binds again
+    /// ([`parameter_types`]).
+    fn slot(
+        &mut self,
+        path: &[usize],
+        constant: &Constant,
+        produced: Option<&FieldType>,
+    ) -> Result<(usize, ResultType), Refusal> {
+        const HERE: Site = Site::UNLOCATED;
+        let ty = produced
+            .or(constant.ret_type.as_ref())
+            .and_then(field_type)
+            .ok_or(Refusal::FieldType(HERE))?;
+        match ty.kind {
+            SqlKind::Binary(_)
+            | SqlKind::Signed { .. }
+            | SqlKind::Unsigned { .. }
+            | SqlKind::Float32
+            | SqlKind::Float64
+            | SqlKind::Decimal { .. }
+            | SqlKind::Date
+            | SqlKind::Timestamp { .. }
+            | SqlKind::DateTime { .. } => {}
+            _ => return Err(Refusal::DeferredConstant(HERE)),
+        }
+        check_input(&constant.value, ty)?;
+        // The call over it is planned with this value's nullability
+        // ([`bound_type`]); an execution that differs in it binds again
+        // ([`parameter_types`]).
+        let result = ResultType {
+            sql_type: ty,
+            nullable: constant.value.is_null(),
+        };
+        let index = self.slots.len();
+        self.slots.push((self.source, path.to_vec(), result));
+        Ok((index, result))
+    }
+
+    /// Records the slots of the next expressions bound under `source`.
+    pub fn bind_source(&mut self, source: usize) {
+        self.source = source;
+    }
+
+    /// Whether the binding reads none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// This execution's values of these slots, from `sources`: the
+    /// expression lists the bindings were made from, by source, as the plan
+    /// this execution runs holds them, its values installed.
+    ///
+    /// # Errors
+    ///
+    /// A slot whose place holds no constant, or a value of another type or
+    /// nullability.
+    pub fn values(&self, sources: &[&[Expression]]) -> Result<Vec<Scalar<'static>>, Refusal> {
+        const HERE: Site = Site::UNLOCATED;
+        self.slots
+            .iter()
+            .map(|(source, path, result)| {
+                let expressions = sources
+                    .get(*source)
+                    .ok_or(Refusal::DeferredConstant(HERE))?;
+                let (first, rest) = path.split_first().ok_or(Refusal::DeferredConstant(HERE))?;
+                let mut node = expressions
+                    .get(*first)
+                    .ok_or(Refusal::DeferredConstant(HERE))?;
+                for index in rest {
+                    let Expression::ScalarFunction(function) = node else {
+                        return Err(Refusal::DeferredConstant(HERE));
+                    };
+                    node = function
+                        .args
+                        .get(*index)
+                        .ok_or(Refusal::DeferredConstant(HERE))?;
+                }
+                let Expression::Constant(constant) = node else {
+                    return Err(Refusal::DeferredConstant(HERE));
+                };
+                // The call over it would read a NULL its binding rules out.
+                if constant.value.is_null() && !result.nullable {
+                    return Err(Refusal::DeferredConstant(HERE));
+                }
+                scalar_input(&constant.value, result.sql_type)
+            })
+            .collect()
+    }
+}
+
+/// The type each parameter and deferred constant of `expressions` binds
+/// with in this planning ([`parameter_type`], else its declared type;
+/// nullable when its value is NULL), by its marker order (-1 for a deferred
+/// constant), added to `types`: `None` where its value does not fit that
+/// type, which no binding takes ([`ParameterSlots::slot`]). Two plannings
+/// that give the same types bind the same way (#refine:#172, #refine:#189
+/// D2).
+pub fn parameter_types(expressions: &[Expression], types: &mut Vec<(i64, Option<ResultType>)>) {
+    for expr in expressions {
+        match expr {
+            Expression::Constant(c) => {
+                if c.param_marker.is_some() || c.deferred_expr.is_some() {
+                    let ty = parameter_type(c);
+                    types.push((
+                        c.param_marker.as_ref().map_or(-1, |marker| marker.order),
+                        ty.as_ref()
+                            .or(c.ret_type.as_ref())
+                            .and_then(field_type)
+                            .filter(|ty| check_input(&c.value, *ty).is_ok())
+                            .map(|sql_type| ResultType {
+                                sql_type,
+                                nullable: c.value.is_null(),
+                            }),
+                    ));
+                }
+            }
+            Expression::ScalarFunction(function) => parameter_types(&function.args, types),
+            _ => {}
+        }
+    }
+}
+
+/// The outer-row columns one bound fragment reads, in runtime slot order:
+/// per slot the column's identity (`unique_id`) and the type it binds with.
+/// It holds no cell: the cells are re-created per execution and per
+/// parallel Apply worker, and each build of the fragment finds its own
+/// ([`Self::resolve`]).
+#[derive(Clone, Debug, Default)]
+pub struct CorrelatedSlots {
+    slots: Vec<(i64, ResultType)>,
+}
+
+impl CorrelatedSlots {
+    /// The slot of `column`, one per identity and type. A column without a
+    /// cell (`data`) has no outer value to read and does not bind.
     fn slot(&mut self, column: &CorrelatedColumn) -> Result<(usize, ResultType), Refusal> {
         const HERE: Site = Site::UNLOCATED;
-        let cell = column
-            .data
-            .as_ref()
-            .ok_or(Refusal::ExpressionVariant(HERE))?;
+        if column.data.is_none() {
+            return Err(Refusal::ExpressionVariant(HERE));
+        }
         let result = column_type(&column.column)?;
         match result.sql_type.kind {
             SqlKind::Binary(_)
@@ -1994,20 +2163,61 @@ impl CorrelatedBindings {
             | SqlKind::DateTime { .. } => {}
             _ => return Err(Refusal::ExpressionVariant(HERE)),
         }
+        let id = column.column.unique_id;
         if let Some(index) = self
             .slots
             .iter()
-            .position(|(existing, ty)| Arc::ptr_eq(existing, cell) && *ty == result)
+            .position(|&(existing, ty)| existing == id && ty == result)
         {
             return Ok((index, result));
         }
         let index = self.slots.len();
-        self.slots.push((cell.clone(), result));
+        self.slots.push((id, result));
         Ok((index, result))
     }
 
+    /// This build's cells of these slots, from `expressions`: the
+    /// expressions the fragment binds, as the plan being built holds them.
+    /// A slot reads the cell of the first correlated column of its identity
+    /// there: one execution's plan, and each parallel Apply worker's, gives
+    /// every column of one identity the same cell
+    /// (`extract_cor_columns_by_schema_4_physical_plan`, Go
+    /// `ExtractCorColumnsBySchema`). `None`: a slot no column there holds a
+    /// cell for.
+    pub fn resolve<'e>(
+        &self,
+        expressions: impl IntoIterator<Item = &'e Expression>,
+    ) -> Option<CorrelatedCells> {
+        let columns = expressions
+            .into_iter()
+            .flat_map(crate::simple_expr::extract_cor_columns)
+            .collect::<Vec<_>>();
+        let cells = self
+            .slots
+            .iter()
+            .map(|&(id, result)| {
+                let cell = columns
+                    .iter()
+                    .filter(|column| column.column.unique_id == id)
+                    .find_map(|column| column.data.clone())?;
+                Some((cell, result))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(CorrelatedCells { cells })
+    }
+}
+
+/// One build's outer-row cells of a fragment's [`CorrelatedSlots`], in slot
+/// order. Snapshot after Apply writes the row's values and before the inner
+/// opens.
+pub struct CorrelatedCells {
+    cells: Vec<(Arc<RwLock<Datum>>, ResultType)>,
+}
+
+impl CorrelatedCells {
+    /// The cells' current values, the fragment's correlated runtime inputs.
     pub fn snapshot(&self) -> Result<Vec<Scalar<'static>>, Refusal> {
-        self.slots
+        self.cells
             .iter()
             .map(|(cell, result)| {
                 let value = cell
@@ -2055,6 +2265,21 @@ impl Attachments<'_> {
         // declared type: this execution's ([`plan_for_execution`]).
         let mut produced = None;
         let node = match expr {
+            Expression::Constant(c)
+                if self.parameters.is_some()
+                    && (c.param_marker.is_some() || c.deferred_expr.is_some()) =>
+            {
+                produced = parameter_type(c);
+                let parameters = self
+                    .parameters
+                    .as_deref_mut()
+                    .ok_or(Refusal::DeferredConstant(HERE))?;
+                let (index, result) = parameters.slot(&self.path, c, produced.as_ref())?;
+                self.intern(PhysicalNode::Parameter(index), || {
+                    BoundExpression::runtime_input(RuntimeInputKind::Parameter, index, result)
+                        .map_err(|_| Refusal::DeferredConstant(HERE))
+                })?
+            }
             Expression::Constant(c) => {
                 produced = parameter_type(c);
                 self.intern(PhysicalNode::Literal(c), || {
@@ -2178,14 +2403,35 @@ pub fn attach(
     Attachments::default().attach_all(expressions, input, moved_bytes)
 }
 
+/// As [`attach`], for a fragment that reopens: each correlated column the
+/// expressions read binds to its slot in `correlated`.
 pub fn attach_reopened(
     expressions: &mut [Expression],
     input: LogicalSchema<'_>,
     moved_bytes: &mut bool,
-    correlated: &mut CorrelatedBindings,
+    correlated: &mut CorrelatedSlots,
 ) -> Result<Vec<BoundExpression>, Refusal> {
     Attachments {
         correlated: Some(correlated),
+        ..Attachments::default()
+    }
+    .attach_all(expressions, input, moved_bytes)
+}
+
+/// As [`attach`] and [`attach_reopened`], for a binding made for a plan
+/// (#refine:#189 D1): the expressions keep their parameter markers, and each
+/// parameter or deferred constant binds as a runtime input, its slot in
+/// `parameters`.
+pub fn attach_planned(
+    expressions: &mut [Expression],
+    input: LogicalSchema<'_>,
+    moved_bytes: &mut bool,
+    correlated: Option<&mut CorrelatedSlots>,
+    parameters: &mut ParameterSlots,
+) -> Result<Vec<BoundExpression>, Refusal> {
+    Attachments {
+        correlated,
+        parameters: Some(parameters),
         ..Attachments::default()
     }
     .attach_all(expressions, input, moved_bytes)
@@ -2214,15 +2460,37 @@ pub fn attach_projection(
     moved_bytes: &mut bool,
     capabilities: SessionCapabilities,
 ) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(expressions, input, moved_bytes, capabilities, None)
+    attach_projection_with_bindings(expressions, input, moved_bytes, capabilities, None, None)
 }
 
+/// As [`attach_projection`], for a binding made for a plan: see
+/// [`attach_planned`].
+pub fn attach_projection_planned(
+    expressions: &mut [Expression],
+    input: LogicalSchema<'_>,
+    moved_bytes: &mut bool,
+    capabilities: SessionCapabilities,
+    correlated: Option<&mut CorrelatedSlots>,
+    parameters: &mut ParameterSlots,
+) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
+    attach_projection_with_bindings(
+        expressions,
+        input,
+        moved_bytes,
+        capabilities,
+        correlated,
+        Some(parameters),
+    )
+}
+
+/// As [`attach_projection`], for a fragment that reopens: each correlated
+/// column the expressions read binds to its slot in `correlated`.
 pub fn attach_projection_reopened(
     expressions: &mut [Expression],
     input: LogicalSchema<'_>,
     moved_bytes: &mut bool,
     capabilities: SessionCapabilities,
-    correlated: &mut CorrelatedBindings,
+    correlated: &mut CorrelatedSlots,
 ) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
     attach_projection_with_bindings(
         expressions,
@@ -2230,6 +2498,7 @@ pub fn attach_projection_reopened(
         moved_bytes,
         capabilities,
         Some(correlated),
+        None,
     )
 }
 
@@ -2238,12 +2507,14 @@ fn attach_projection_with_bindings(
     input: LogicalSchema<'_>,
     moved_bytes: &mut bool,
     capabilities: SessionCapabilities,
-    correlated: Option<&mut CorrelatedBindings>,
+    correlated: Option<&mut CorrelatedSlots>,
+    parameters: Option<&mut ParameterSlots>,
 ) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
     let registry = BINDING.read().unwrap();
     let mut bindings = Attachments {
         registry: Some(&registry),
         correlated,
+        parameters,
         capabilities,
         ..Attachments::default()
     };
@@ -2415,7 +2686,7 @@ mod tests {
         let mut ty = FieldType::new(FieldTypeCode::VarString);
         ty.set_collation_name("binary");
         let left = CorrelatedColumn::new(Column::new(10, ty.clone()));
-        let right = CorrelatedColumn::new(Column::new(10, ty));
+        let right = CorrelatedColumn::new(Column::new(11, ty));
         let mut expressions =
             [left.clone(), left.clone(), right.clone()].map(Expression::CorrelatedColumn);
         let schema = LogicalSchema::new(&[]).unwrap();
@@ -2424,15 +2695,16 @@ mod tests {
             attach(&mut expressions, schema, &mut moved),
             Err(Refusal::ExpressionVariant(_)),
         ));
-        let mut correlated = CorrelatedBindings::default();
+        let mut correlated = CorrelatedSlots::default();
         let bound = attach_reopened(&mut expressions, schema, &mut moved, &mut correlated).unwrap();
         let program = CompiledExpressions::from_bound(&bound, schema).unwrap();
+        let cells = correlated.resolve(&expressions).unwrap();
         left.bind(Datum::new_bytes_datum(vec![0, 255]));
         right.bind(Datum::new_string_datum(b"right".to_vec()));
-        let first = correlated.snapshot().unwrap();
+        let first = cells.snapshot().unwrap();
         left.bind(Datum::new_string_datum(b"next".to_vec()));
         right.bind(Datum::Null);
-        let second = correlated.snapshot().unwrap();
+        let second = cells.snapshot().unwrap();
         assert!(!moved);
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
@@ -2473,11 +2745,18 @@ mod tests {
             Column::new(10, FieldType::new(FieldTypeCode::Float)),
             Datum::Float32(1.25),
         );
-        let mut correlated = CorrelatedBindings::default();
+        let mut correlated = CorrelatedSlots::default();
         assert_eq!(correlated.slot(&column).unwrap().0, 0);
-        assert!(
-            matches!(&correlated.snapshot().unwrap()[..], [Scalar::F32(value)] if *value == 1.25)
-        );
+        // Each build reads the cell its own plan gives the column.
+        let rebuilt = CorrelatedColumn::with_value(column.column.clone(), Datum::Float32(2.5));
+        for (column, expected) in [(column, 1.25_f32), (rebuilt, 2.5_f32)] {
+            let cells = correlated
+                .resolve([&Expression::CorrelatedColumn(column)])
+                .unwrap();
+            assert!(
+                matches!(&cells.snapshot().unwrap()[..], [Scalar::F32(value)] if *value == expected)
+            );
+        }
     }
 
     #[test]
@@ -3464,6 +3743,59 @@ mod tests {
         }
     }
 
+    /// `d * ?` bound for a plan that keeps its marker (#refine:#189 D1): the
+    /// parameter binds as a runtime input where the call planned for this
+    /// execution reads a constant operand, and each execution supplies its
+    /// value from the plan (`ParameterSlots::values`), which the call
+    /// computes with as it does with the literal.
+    #[test]
+    fn a_planned_parameter_binds_as_a_runtime_input() {
+        let (d, fields) = decimal_column();
+        let input = LogicalSchema::new(&fields).unwrap();
+        let mut expr = special_form(
+            "mul",
+            vec![d, Expression::Constant(decimal_parameter("1.25"))],
+        );
+        install_parameter(&mut expr, &[1], "1.25");
+        plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap();
+        let mut planned = expr.clone();
+        let mut slots = ParameterSlots::default();
+        let bound = attach_planned(
+            std::slice::from_mut(&mut planned),
+            input,
+            &mut false,
+            None,
+            &mut slots,
+        )
+        .unwrap_or_else(|refusal| panic!("the parameter operand binds: {refusal:?}"));
+        assert!(!slots.is_empty());
+        let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+        let values = slots.values(&[std::slice::from_ref(&expr)]).unwrap();
+        let row = [decimal_slot(&Decimal::from_signed_literal("1.50"), 10, 2).unwrap()];
+        let output = program
+            .execute_row_with_bindings(
+                &row,
+                RuntimeBindings {
+                    parameters: &values,
+                    correlated: &[],
+                },
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(output, [decimal_scalar(&output[0], "18750", 4)]);
+
+        // The call was bound for a value that is not NULL.
+        let Expression::ScalarFunction(function) = &mut expr else {
+            panic!("expected a call");
+        };
+        let Expression::Constant(parameter) = &mut function.args[1] else {
+            panic!("expected the parameter");
+        };
+        parameter.replace_cached_value(Datum::Null);
+        assert!(slots.values(&[std::slice::from_ref(&expr)]).is_err());
+    }
+
     /// `SELECT ?` with the plan cached for 1.25 and executed with 1.5: Go
     /// outputs `1.5` in a column described as DECIMAL scale 2. The
     /// executor's copy has detached the marker, and the parameter binds at
@@ -3737,6 +4069,49 @@ mod tests {
                 }]
             );
         }
+    }
+
+    /// A folded deferred division keeps more digits than its DECIMAL scale
+    /// declares: no runtime input holds that value, so the binding refuses
+    /// it, and an execution whose value fits, here NULL, does not share the
+    /// binding.
+    #[test]
+    fn a_deferred_value_its_type_cannot_hold_binds_no_input() {
+        let mut deferred = decimal_constant("0.625", 6, 2);
+        deferred.deferred_expr = Some(Box::new(Expression::Constant(decimal_parameter("1.25"))));
+        let bind = |constant: &Constant| {
+            attach_planned(
+                &mut [Expression::Constant(constant.clone())],
+                LogicalSchema::new(&[]).unwrap(),
+                &mut false,
+                None,
+                &mut ParameterSlots::default(),
+            )
+            .map(drop)
+        };
+        let types = |constant: &Constant| {
+            let mut types = Vec::new();
+            parameter_types(&[Expression::Constant(constant.clone())], &mut types);
+            types
+        };
+        assert!(matches!(
+            bind(&deferred),
+            Err(Refusal::LiteralValue(_, LiteralRule::ScaleExceedsDeclared))
+        ));
+        assert_eq!(types(&deferred), [(-1, None)]);
+        deferred.replace_cached_value(Datum::Null);
+        bind(&deferred).unwrap();
+        let sql_type = deferred.ret_type.as_ref().and_then(field_type).unwrap();
+        assert_eq!(
+            types(&deferred),
+            [(
+                -1,
+                Some(ResultType {
+                    sql_type,
+                    nullable: true
+                })
+            )]
+        );
     }
 
     /// `d * (? + 1)` with the plan cached for 1.25 and executed with 1.5

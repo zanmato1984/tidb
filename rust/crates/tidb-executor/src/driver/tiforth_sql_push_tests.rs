@@ -198,26 +198,34 @@ pub(super) fn native_projection(
     let outputs = vec![("kept_b".into(), b), ("comparison".into(), less.clone())];
     let binding = Binding {
         computed_outputs: vec![false, true],
-        requirements: Default::default(),
         output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
-        operator: BoundOperator::Projection {
-            outputs,
-            selection: Some(SelectedInput {
-                id: 2,
-                predicate: vec![less],
-                batched: true,
-                signature_count: 0,
-                meter: None,
-                stats: None,
-            }),
-        },
+        stages: vec![selection_stage(2, vec![less]), projection_stage(3, outputs)],
         statement_policy: (statement_context(ctx).unwrap(), ctx.clone()),
         signatures: vec![],
-        output_effect_order: OutputEffectOrder::RowMajor,
         input_layouts: Vec::new(),
         correlated: None,
+        place: Place::Whole,
     };
     (binding, reader, second, meta)
+}
+
+/// The batched Selection `id` of `predicate`, as a fragment's member.
+fn selection_stage(id: i32, predicate: Vec<BoundExpression>) -> FragmentStage {
+    let operator = StageOperator::Selection {
+        predicate,
+        batched: true,
+    };
+    FragmentStage::new(id, operator)
+}
+
+/// The Projection `id` of `outputs`, as a fragment's member.
+fn projection_stage(id: i32, outputs: Vec<(String, BoundExpression)>) -> FragmentStage {
+    let operator = StageOperator::Projection {
+        outputs,
+        requirements: Default::default(),
+        output_effect_order: OutputEffectOrder::RowMajor,
+    };
+    FragmentStage::new(id, operator)
 }
 
 fn native_readers(
@@ -328,23 +336,12 @@ fn push_decimal_product_matches_native_chunk() {
     let binding = Binding {
         computed_outputs: vec![false, true, true],
         input_layouts,
-        requirements: Default::default(),
         output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
-        operator: BoundOperator::Projection {
-            outputs,
-            selection: Some(SelectedInput {
-                id: 2,
-                predicate: vec![less],
-                batched: true,
-                signature_count: 0,
-                meter: None,
-                stats: None,
-            }),
-        },
+        stages: vec![selection_stage(2, vec![less]), projection_stage(3, outputs)],
         statement_policy: (statement_context(&ctx).unwrap(), ctx.clone()),
         signatures: vec![],
-        output_effect_order: OutputEffectOrder::RowMajor,
         correlated: None,
+        place: Place::Whole,
     };
     let meta = ExecutorMeta::new(
         schema(vec![decimal, product_type.clone(), product_type]),
@@ -4924,10 +4921,7 @@ fn overflowing_pull(tasks: usize) -> OrderedPull {
         ];
         binding.output_schema =
             Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap());
-        binding.operator = BoundOperator::Projection {
-            outputs,
-            selection: None,
-        };
+        binding.stages = vec![projection_stage(3, outputs)];
     })
 }
 
@@ -5123,14 +5117,7 @@ fn overflowing_push(limit: Option<usize>, tasks: usize) -> OrderedPush {
     let [a, b] = [0, 1].map(|slot| BoundExpression::column(slot, input).unwrap());
     let sum = BoundExpression::call(PlusInt, [a.clone(), b]).unwrap();
     let kept = BoundExpression::call(LtI64, [a, sum]).unwrap();
-    let BoundOperator::Projection {
-        selection: Some(selection),
-        ..
-    } = &mut binding.operator
-    else {
-        unreachable!("a Selection → Projection binding");
-    };
-    selection.predicate = vec![kept];
+    binding.stages[0] = selection_stage(2, vec![kept]);
     let mut executor = executor(
         binding,
         reader,
@@ -5290,10 +5277,7 @@ fn limit_queue_failure_follows_the_page_taken_before_it() {
 /// `tasks` tasks.
 fn bare_pull(tasks: usize) -> OrderedPull {
     ordered_pull_with(tasks, |binding, _| {
-        let BoundOperator::Projection { selection, .. } = &mut binding.operator else {
-            unreachable!("a Projection binding");
-        };
-        *selection = None;
+        binding.stages.remove(0);
     })
 }
 
@@ -5325,8 +5309,9 @@ impl OrderedPull {
             .run
             .as_ref()
             .expect("an open fragment")
-            .floor
-            .clone()
+            .floors
+            .first()
+            .cloned()
             .expect("a Projection's charge")
     }
 
@@ -5532,118 +5517,6 @@ fn pull_filter_projection_charges_the_selection_at_open_and_the_projection_at_ne
         pull.fragment.close().unwrap();
         drop(pull.fragment);
         assert_eq!(pull.parent.bytes_consumed(), 0);
-    });
-}
-
-/// A bare Projection at `tasks` tasks over a TiForth Selection fragment,
-/// linked as the builder links them (`SelectionCharge`). Also returns the
-/// Projection's charge once it opens, the Projection's live bytes at the
-/// Selection's first input, and the bytes of the Projection's own child
-/// chunk.
-fn linked_pull(
-    tasks: usize,
-) -> (
-    OrderedPull,
-    Arc<std::sync::OnceLock<Arc<ChargeFloor>>>,
-    Arc<Mutex<Option<i64>>>,
-    i64,
-) {
-    let (steps, script) = mpsc::channel();
-    let cop = CountedCop(ScriptedCop(Arc::new(Mutex::new(script))), Arc::default());
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
-        .with_client(Arc::new(cop));
-    let parent = crate::StatementMemory::default()
-        .with_tmp_storage_on_oom(false)
-        .with_coprocessor_worker_scope();
-    parent.renew_coprocessor_worker_scope();
-    let ctx =
-        crate::StmtContext::for_query_with_memory(parent.clone()).with_txn_store(Box::new(store));
-    let (binding, reader, _, meta) = native_projection(&ctx, false);
-    let fields = input_fields(reader.as_ref()).unwrap();
-    let BoundOperator::Projection {
-        outputs,
-        selection: Some(selected),
-    } = binding.operator
-    else {
-        unreachable!("a Selection and Projection binding");
-    };
-    let selection = Binding {
-        computed_outputs: Vec::new(),
-        requirements: Default::default(),
-        operator: BoundOperator::Selection {
-            predicate: selected.predicate,
-            batched: true,
-        },
-        output_schema: Arc::new(input_schema(&fields)),
-        statement_policy: binding.statement_policy.clone(),
-        signatures: vec![],
-        output_effect_order: OutputEffectOrder::RowMajor,
-        input_layouts: Vec::new(),
-        correlated: None,
-    };
-    let projection = Binding {
-        operator: BoundOperator::Projection {
-            outputs,
-            selection: None,
-        },
-        ..binding
-    };
-    let link = Arc::new(SelectionCharge::default());
-    let mut selected = selection.fragment(reader, meta.clone(), ctx.statement_memory(), 1, 2, 1);
-    selected.link = Some(link.clone());
-    let floor = Arc::new(std::sync::OnceLock::<Arc<ChargeFloor>>::new());
-    let first = Arc::new(Mutex::new(None));
-    let (charge, seen) = (floor.clone(), first.clone());
-    selected.hooks.selection = Some(Arc::new(move |_: &Batch| {
-        let live = charge.get().expect("the Projection's charge").charges().1;
-        lock(&seen).get_or_insert(live);
-    }));
-    let chunk = selected.new_chunk().memory_usage();
-    let mut fragment = projection.fragment(
-        Box::new(selected),
-        meta,
-        ctx.statement_memory(),
-        2,
-        3,
-        tasks,
-    );
-    fragment.link = Some(link);
-    let pull = OrderedPull {
-        fragment,
-        parent,
-        steps,
-        outlet: Arc::default(),
-    };
-    (pull, floor, first, chunk)
-}
-
-// A TiForth Selection below a TiForth Projection charges its pages to the
-// Projection's one charge, as the native SelectionExec fills the native
-// ProjectionExec's input chunks: at the Selection's first input page the
-// Projection's live bytes hold that page beyond its own child chunk, and
-// under the native chunks' charge the statement holds no more.
-#[test]
-fn pull_projection_charges_the_pages_of_the_selection_below_it() {
-    in_time(Duration::from_secs(30), || {
-        let (mut pull, floor, first, chunk) = linked_pull(3);
-        for page in 0..4 {
-            pull.steps.send(Ok(rows_from(32 * page, true))).unwrap();
-        }
-        pull.end_input();
-        pull.open();
-        let charge = pull.floor();
-        floor.set(charge.clone()).ok().unwrap();
-        assert_eq!(charge.charges(), (0, 0, 0));
-        assert_eq!(pull.chunk(32), Some((1..=32).collect()));
-        let live = lock(&first).expect("the Selection's first input");
-        assert!(
-            live > chunk,
-            "the Selection's page is not the Projection's: {live} <= {chunk}"
-        );
-        pull.fragment.close().unwrap();
-        drop(pull.fragment);
-        assert_eq!(pull.parent.bytes_consumed(), 0);
-        assert_eq!(charge.charges(), (0, 0, 0));
     });
 }
 

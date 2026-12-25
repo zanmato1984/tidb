@@ -126,13 +126,16 @@ impl Fixture {
     }
 
     fn run_in(&self, sql: &str, grants: &[Route], ctx: crate::StmtContext) -> Run {
+        let ctx = ctx.with_tiforth_enabled(!grants.is_empty());
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
-        let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
-            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
+        // The plan's cut records what TiForth refuses to bind.
         let ((rows, table), events) = crate::host_parity::record_events(|| {
+            let mut physical =
+                crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
+                    .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
             let state = query_build_state_with(&ctx, grants);
             let (built, table) =
                 record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
@@ -322,7 +325,9 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     let memory = crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
         .with_tmp_storage_on_oom(true)
         .with_spill_storage(storage.clone());
-    let ctx = fixture.apply_ctx_with_memory(false, memory.clone());
+    let ctx = fixture
+        .apply_ctx_with_memory(false, memory.clone())
+        .with_tiforth_enabled(true);
     let sql = "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM pk l JOIN pk r ON l.k = r.k";
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("expected a SELECT");
@@ -330,6 +335,7 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     let mut physical =
         crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
+    tiforth_segments::cut_as_apply_inner(&mut physical, &ctx).unwrap();
     let mut state = query_build_state_with(&ctx, &[Route::HashJoin]);
     let mut executor = build_with_apply_reopen(
         &physical,
