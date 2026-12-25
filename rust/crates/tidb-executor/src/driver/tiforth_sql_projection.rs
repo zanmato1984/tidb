@@ -5500,6 +5500,30 @@ mod carried_page_tests {
         assert!(relaxed.column(0).is_null(1));
     }
 
+    /// A column the plan declares nullable keeps a validity bitmap on a page
+    /// without a NULL, as a native Chunk keeps and charges one; its NOT NULL
+    /// neighbour gets none.
+    #[test]
+    fn a_nullable_column_keeps_its_bitmap_without_a_null() {
+        let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let declared = bigints([true, false]);
+        let (clean, mut native) = bigint_chunk(&[(Some(1), 10), (Some(2), 20)]);
+        native[0] = FieldType::new(FieldTypeCode::LongLong);
+        let page = input_selection_page(
+            &clean,
+            &declared,
+            &native,
+            &memory,
+            Boundary::default().inlet(0),
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(page.schema_ref(), &declared));
+        let bitmap = page.column(0).nulls().expect("a nullable column's bitmap");
+        assert_eq!((bitmap.len(), bitmap.null_count()), (2, 0));
+        assert!(page.column(1).nulls().is_none());
+    }
+
     /// A page whose physical data matches its declaration keeps its base's
     /// `Arc` and gets no validity bitmap: the decision reads only each
     /// column's null count, and a stored NULL outside the selection does
