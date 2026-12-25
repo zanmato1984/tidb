@@ -664,5 +664,45 @@ mod tests {
         }
     }
 
+    /// Go 455ad14a `selectResult.fetchResp` raises a `SelectResponse` error
+    /// as `ClassTiKV.Synthesize(code, msg)`. `ClassTiKV` does not register
+    /// 3854, so the client receives 1105 with the storage text unchanged and
+    /// `Error()` keeps `[tikv:3854]`. The bytes are an actual TiKV endpoint
+    /// response (TiForth host test `locate/strict_invalid_gbk/on` in
+    /// `tests/host-parity/host-tests/tikv/diagnostics/endpoint-darwin.json.gz`,
+    /// 54 bytes, SHA-256
+    /// e4a966185b2959f67ad89dd1553aa025cf7a71fafd8e10eee217c6a2e81e7cdd).
+    #[test]
+    fn an_unregistered_select_response_code_reaches_sql_as_1105() {
+        use tidb_distsql::select_response::SelectResult;
+        const PACKET: &str = "0a34088e1e122f43616e6e6f7420636f6e7665727420737472696e67\
+                              20275c784646272066726f6d2062696e61727920746f2067626b";
+        let packet: Vec<u8> = (0..PACKET.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&PACKET[at..at + 2], 16).unwrap())
+            .collect();
+        assert_eq!(packet.len(), 54);
+        let mut source = tidb_copr::response_channel::ResponseChannel::new();
+        source
+            .push_result(prost::bytes::Bytes::from(packet))
+            .unwrap();
+        source.finish().unwrap();
+        let mut rows = source.into_select_iter(
+            Vec::new(),
+            Vec::new(),
+            tidb_context::WarningCollector::new(),
+        );
+        let StorageError::Sql(error) = select_response_error(rows.next_row().unwrap_err()) else {
+            panic!("a SelectResponse error is a SQL error");
+        };
+        let message = r"Cannot convert string '\xFF' from binary to gbk";
+        assert_eq!(
+            (error.code, &error.state, error.message.as_str()),
+            (1105, b"HY000", message)
+        );
+        assert_eq!(error.error_string(), format!("[tikv:3854]{message}"));
+        rows.close().unwrap();
+    }
 }
 
+pub use tidb_distsql::select_response::{row_parity_replay_consumed, row_parity_replay_response};
