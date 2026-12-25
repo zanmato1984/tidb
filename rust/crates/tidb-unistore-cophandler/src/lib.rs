@@ -239,6 +239,7 @@ impl CopExecError {
         tipb::Error {
             code: Some(code),
             msg: Some(message),
+            mysql_message: None,
         }
     }
 
@@ -506,11 +507,13 @@ fn gen_resp_with_mpp_exec(
         mpp_exec::MppExecError::Locked(lock) => tipb::Error {
             code: Some(1),
             msg: Some(locked_error_message(lock)),
+            mysql_message: None,
         },
         mpp_exec::MppExecError::Other(message) | mpp_exec::MppExecError::Conflict(message) => {
             tipb::Error {
                 code: Some(1),
                 msg: Some(message.clone()),
+                mysql_message: None,
             }
         }
     });
@@ -538,6 +541,7 @@ fn gen_resp_with_mpp_exec(
         .map(|(code, message)| tipb::Error {
             code: Some(i32::from(code)),
             msg: Some(message),
+            mysql_message: None,
         })
         .collect();
     let mut resp = coprocessor::Response {

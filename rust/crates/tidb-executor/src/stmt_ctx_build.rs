@@ -493,11 +493,14 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size);
             }
         }
-        let memory = self.session_memory_ref().statement_with_arbitration(
-            snapshot.arbitrator_wait_averse,
-            snapshot.arbitrator_reserved,
-            &self.current_sql_digest_key_ref(),
-        );
+        let memory = self
+            .session_memory_ref()
+            .statement_with_arbitration(
+                snapshot.arbitrator_wait_averse,
+                snapshot.arbitrator_reserved,
+                &self.current_sql_digest_key_ref(),
+            )
+            .with_restricted_sql(self.session_vars().restricted_sql);
         self.publish_statement_tracker(memory.stmt_tracker());
         ResultMaterializationAuthority::new(
             memory,
