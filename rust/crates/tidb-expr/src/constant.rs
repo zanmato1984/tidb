@@ -54,6 +54,13 @@ pub struct Constant {
     /// parameter / user variable.
     pub param_marker: Option<ParamMarker>,
 
+    /// Whether this constant is a parameter whose marker an executor's copy
+    /// detached once it held this execution's value
+    /// ([`Expression::detach_parameter_markers`]). Native evaluation reads
+    /// it as the plain literal it now is; a TiForth binding types its value
+    /// as Go types a parameter's, by the value (#refine:#172).
+    pub(crate) detached_parameter: bool,
+
     /// Lazily-filled `HashCode` cache (Go `hashcode`).
     hashcode: Vec<u8>,
 
