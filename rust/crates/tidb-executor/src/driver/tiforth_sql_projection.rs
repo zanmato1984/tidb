@@ -2057,20 +2057,20 @@ fn admitted<T: ArrowNativeType>(
         .map_err(|error| ArrowError::MemoryError(format!("{error:?}")))
 }
 
-// The validity bitmap of a column whose selected rows store a NULL
-// (`stores_null`); a NULL-free page has none, as Arrow allows for a nullable
-// field, so it charges no bitmap. The caller relaxes a NOT NULL field that
-// holds a physical NULL, so every NULL keeps its validity bit. See
-// input_selection_page.
+// The validity bitmap of a column the caller gives one (`bitmap`). Without
+// one the array has no null buffer, as Arrow allows for a nullable field, so
+// a column the plan declares NOT NULL charges no bitmap on a NULL-free page.
+// The caller gives one to every column that stores a NULL, so every NULL
+// keeps its validity bit. See input_selection_page.
 fn validity(
     chunk: &Chunk,
     slot: usize,
-    stores_null: bool,
+    bitmap: bool,
     memory: &HostMemory,
 ) -> Result<Option<NullBuffer>, ArrowError> {
     let rows = chunk.num_rows();
     let column = chunk.column(slot);
-    if !stores_null {
+    if !bitmap {
         return Ok(None);
     }
     let mut b = BitmapLayout::try_new(rows, 0)
@@ -2502,7 +2502,11 @@ fn convert_input_page(
         let has_null = source_has_null(slot);
         let stores_null = !field.is_nullable() && has_null;
         relaxed |= stores_null && !base.field(index).is_nullable();
-        let valid = validity(chunk, slot, has_null, memory)?;
+        // The bitmap is charged as the plan declares the column, as a native
+        // Chunk keeps one: a nullable column always, a NOT NULL one only
+        // when it stores a NULL. The field itself is nullable either way.
+        let bitmap = has_null || !ty.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        let valid = validity(chunk, slot, bitmap, memory)?;
         macro_rules! primitive {
             ($t:ty,$array:ty) => {{
                 let mut values = admitted::<$t>(rows, memory, input_sites::VALUES)?;
