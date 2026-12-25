@@ -1,0 +1,1279 @@
+//! Projections, Selections, Limits and a HashAgg over one another in one
+//! TiForth segment (#refine:#189 C1b).
+//!
+//! Each case runs with the statement's switch off and on and compares the
+//! rows in order, the warnings (in any order: TiForth
+//! docs/requirements.md, Functional parity of host adapters) and the error. The run with the switch on
+//! also asserts from the build's receipts that the chain is one segment:
+//! every member names the one root it is folded into, so a chain that falls
+//! back to adjacent segments fails its case even where TiForth runs each
+//! of them. Where a chain cannot form, the case names the recorded cause
+//! ([`tiforth_segments::CHAIN_CUTS`]) and asserts that both sides still run
+//! on TiForth.
+//!
+//! The planner merges most stacked Projections and pushes a Selection below
+//! one, so the shapes are built by hand over a planned source, from
+//! expressions the planner resolved and typed; the statements the planner
+//! itself leaves with such a chain are run as SQL.
+use super::tiforth_routes::{capture, Row};
+use super::*;
+use tidb_datatype::Datum;
+use tidb_expr::infer_pushdown::blacklist_store_mask;
+use tidb_planner_core_operator_physicalop::{
+    BasePhysicalPlan, PhysicalProjection, PhysicalSelection,
+};
+use tidb_sessionctx::explain_format::ExplainFormat;
+
+const SETUP: &[&str] = &[
+    "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
+    "CREATE TABLE u (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
+    // Each layer's expressions are planned over it: its columns stand for
+    // the outputs of the layer below, by position.
+    "CREATE TABLE d (x BIGINT, y BIGINT)",
+    "INSERT INTO t VALUES (1,10,1,1),(2,20,2,NULL),(3,30,3,3),(4,40,4,4),(5,50,NULL,5),(6,60,6,0),(7,70,7,7),(8,80,8,8),(9,90,9,9),(10,100,10,0),(11,110,11,NULL),(12,120,12,12)",
+    "INSERT INTO u VALUES (1,10,5,3),(2,20,6,2),(3,20,7,1)",
+];
+
+/// `t`'s `v` and `w`, in three child chunks: the mock store answers each
+/// reader in one chunk whatever the required rows.
+const SOURCE: &str = "SELECT v, w FROM t WHERE a <= 4 UNION ALL SELECT v, w FROM t WHERE a > 4 AND a <= 8 UNION ALL SELECT v, w FROM t WHERE a > 8";
+
+/// The first id of a hand-built layer: above any the planner gives here.
+const FIRST_LAYER: i32 = 9_000;
+
+/// A layer over the one below, its expressions over `d`'s columns: `x` is
+/// the lower output's first column, `y` its second.
+#[derive(Clone, Copy, Debug)]
+enum Layer {
+    P(&'static str),
+    S(&'static str),
+    Limit(u64, u64),
+    /// A Limit whose plan names these columns of the lower output.
+    Pick(u64, u64, &'static [usize]),
+}
+
+use Layer::{Limit, Pick, P, S};
+
+struct Fixture {
+    catalog: SessionExtendedInfoSchema,
+    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    projection_concurrency: f64,
+    /// The native HashAgg's partial and final workers.
+    hashagg_concurrency: (usize, usize),
+    /// The expression the store may not evaluate, which keeps a Selection of
+    /// it over the reader.
+    root_only: Option<&'static str>,
+}
+
+/// One run: its rows, up to its error, its warnings, the build's receipts
+/// and the trace of the run.
+struct Run {
+    rows: Vec<String>,
+    warnings: Vec<(u16, String)>,
+    error: Option<(u16, String)>,
+    routes: Vec<Row>,
+    events: Vec<String>,
+    /// The RU v2 of each executor type.
+    ru: serde_json::Value,
+}
+
+impl Run {
+    /// The tasks of the chain rooted at `node`, or of the input of the
+    /// HashAgg `node`: a run traces them when there are several, after its
+    /// members' ids, the root's last.
+    fn tasks(&self, node: &Row) -> usize {
+        self.events
+            .iter()
+            .filter_map(|event| event.strip_prefix("TiForth ")?.rsplit_once(" tasks="))
+            .find(|(ids, _)| ids.rsplit_once('=').is_some_and(|(_, id)| id == node.node))
+            .map_or(1, |(_, tasks)| tasks.parse().unwrap())
+    }
+
+    /// The RU of the hand-built layers. The native UNION ALL of [`SOURCE`]
+    /// reads ahead on its own thread, so how many rows it charges below it
+    /// when a LIMIT stops the chain depends on timing: 1 RU a row for its
+    /// readers, 5 for its Projections.
+    fn layers_ru(&self) -> serde_json::Value {
+        let mut ru = self.ru.clone();
+        let units = ru["l2"].as_object_mut().unwrap();
+        let read = units.remove("TableReaderExecutor").unwrap();
+        let projection = units["ProjectionExec"].as_i64().unwrap() - 5 * read.as_i64().unwrap();
+        units["ProjectionExec"] = projection.into();
+        ru
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let mut fixture = Self {
+            catalog: tidb_infoschema_perfschema::mock_catalog(),
+            store: Default::default(),
+            projection_concurrency: 1.0,
+            hashagg_concurrency: (1, 1),
+            root_only: None,
+        };
+        for sql in SETUP {
+            if sql.starts_with("CREATE") {
+                crate::run_create_table_on(sql, &mut fixture.catalog).unwrap();
+            } else {
+                let ctx = fixture.ctx(false);
+                crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
+            }
+        }
+        fixture
+    }
+
+    fn ctx(&self, on: bool) -> crate::StmtContext {
+        self.ctx_with(
+            // An aggregate without GROUP BY that may spill stays native (R31).
+            crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
+                .with_tmp_storage_on_oom(false)
+                .with_tiforth_enabled(on),
+        )
+    }
+
+    fn ctx_with(&self, memory: crate::StatementMemory) -> crate::StmtContext {
+        let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
+        env.session.union_concurrency = 1.0;
+        env.session.projection_concurrency = self.projection_concurrency;
+        let root_only: HashMap<String, u32> = self
+            .root_only
+            .iter()
+            .map(|name| ((*name).to_owned(), blacklist_store_mask("tikv")))
+            .collect();
+        crate::StmtContext::for_query_with_memory(memory)
+            .with_optimizer_cost_env(env)
+            .with_projection_push_down(false)
+            .with_pushdown_blacklists((root_only.into(), Default::default()))
+            .with_executor_chunk_sizes(4, 4)
+            .with_hashagg_concurrency(self.hashagg_concurrency.0, self.hashagg_concurrency.1)
+            .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
+            .with_new_collation_enabled(true)
+            .with_user_vars(tidb_variable::user_vars::UserVars::new())
+            .with_txn_store(Box::new(self.store.clone()))
+            .with_ruv2_metrics(Some(Default::default()))
+    }
+
+    fn plan(&self, sql: &str, ctx: &crate::StmtContext) -> PhysicalPlan {
+        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        crate::driver::optimize_query_stmt(&query, &self.catalog, "test", ctx)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+    }
+
+    /// The expressions of `list`, planned over `d`, over `lower`'s columns
+    /// instead of `d`'s; and the schema a Projection of them has.
+    fn expressions(
+        &self,
+        list: &str,
+        lower: &Schema,
+        ctx: &crate::StmtContext,
+    ) -> (Vec<Expression>, Schema) {
+        // Unplanned: a planned call holds the columns it was planned over.
+        let plan = tidb_expr::tiforth_binding::build_unplanned(|| {
+            self.plan(&format!("SELECT {list} FROM d"), ctx)
+        });
+        let PhysicalPlan::Projection(projection) = &plan else {
+            panic!("{list}: no Projection: {plan:?}")
+        };
+        let mut exprs = projection.exprs.clone();
+        for expr in &mut exprs {
+            over(expr, lower);
+        }
+        (exprs, plan.schema().cloned().unwrap())
+    }
+
+    /// `layers` over [`SOURCE`], from the lowest up, cut for `ctx`; `rows`
+    /// is every Projection's estimate, which decides its native workers.
+    fn chain(&self, layers: &[Layer], rows: Option<f64>, ctx: &crate::StmtContext) -> PhysicalPlan {
+        let mut plan = self.plan(SOURCE, ctx);
+        for (id, layer) in (FIRST_LAYER..).zip(layers) {
+            let lower = plan_schema(&plan).unwrap();
+            let base = |name, schema, child| {
+                let mut base = BasePhysicalPlan::with_id(id, name, 0);
+                base.base.set_schema(Some(schema));
+                base.set_children(vec![child]);
+                base
+            };
+            plan = match *layer {
+                P(list) => {
+                    let (exprs, mut schema) = self.expressions(list, &lower, ctx);
+                    for (column, unique) in schema.columns.iter_mut().zip(i64::from(id) * 100..) {
+                        column.unique_id = unique;
+                    }
+                    let mut plan = PhysicalPlan::Projection(PhysicalProjection {
+                        base: base("Projection", schema, plan),
+                        exprs,
+                        ..Default::default()
+                    });
+                    plan.set_stats(
+                        rows.map(|rows| {
+                            tidb_planner_property::stats_info::StatsInfo::new(rows, [])
+                        }),
+                    );
+                    plan
+                }
+                S(list) => PhysicalPlan::Selection(PhysicalSelection {
+                    conditions: self.expressions(list, &lower, ctx).0,
+                    base: base("Selection", lower, plan),
+                    ..Default::default()
+                }),
+                Limit(offset, count) => PhysicalPlan::Limit(PhysicalLimit {
+                    base: base("Limit", lower, plan),
+                    offset,
+                    count,
+                    ..Default::default()
+                }),
+                Pick(offset, count, columns) => {
+                    let picked = lower.columns_by_indices(columns);
+                    let schema = Schema::new(picked.into_iter().cloned().collect());
+                    PhysicalPlan::Limit(PhysicalLimit {
+                        base: base("Limit", schema, plan),
+                        offset,
+                        count,
+                        ..Default::default()
+                    })
+                }
+            };
+        }
+        // The cut binds the chain as the test shapes it.
+        use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
+        Segmenter::new(ctx, StatementRole::Query)
+            .cut(&mut plan)
+            .unwrap();
+        plan
+    }
+
+    fn run(&self, mut plan: PhysicalPlan, ctx: &crate::StmtContext) -> Run {
+        prepare_execution_plan(&mut plan, &self.catalog, ctx).unwrap();
+        let state = role_build_state(ctx, StatementRole::Query);
+        let (built, routes) = capture::rows(|| build_root(&plan, &self.catalog, ctx, state));
+        let mut executor = built.unwrap_or_else(|e| panic!("{e:?}"));
+        let types: Vec<_> = executor.ret_field_types().to_vec();
+        let mut rows = vec![];
+        let mut drain = || -> Result<(), crate::ExecError> {
+            executor.open()?;
+            loop {
+                let mut chunk = executor.new_chunk();
+                executor.next(&mut chunk)?;
+                if chunk.num_rows() == 0 {
+                    return Ok(());
+                }
+                for i in 0..chunk.num_rows() {
+                    let row = chunk.get_row(i).get_datum_row(&types);
+                    rows.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
+                }
+            }
+        };
+        let (result, events) = crate::host_parity::record_events(&mut drain);
+        let error = result.err().map(|error| {
+            let error = DriverError::from(error).to_mysql_error();
+            (error.code, error.message.to_string())
+        });
+        executor.close().unwrap();
+        drop(executor);
+        let mut warnings: Vec<_> = ctx
+            .take_warnings()
+            .iter()
+            .map(|warning| (warning.code(), warning.message().to_string()))
+            .collect();
+        warnings.sort();
+        ctx.statement_memory().finish_statement();
+        let ru = crate::host_parity::ru(ctx.ruv2_metrics().unwrap());
+        Run {
+            rows,
+            warnings,
+            error,
+            routes,
+            events,
+            ru,
+        }
+    }
+
+    /// `layers` with the switch off and on: the two agree. Answers the run
+    /// with the switch on.
+    fn parity(&self, name: &str, layers: &[Layer], rows: Option<f64>) -> Run {
+        let [off, on] = [false, true].map(|on| self.run_layers(layers, rows, on));
+        let name = format!("{name}: {layers:?}");
+        agree(&name, &off, &on);
+        if on.error.is_none() {
+            assert_eq!(on.layers_ru(), off.layers_ru(), "{name}: RU");
+        }
+        on
+    }
+
+    fn run_layers(&self, layers: &[Layer], rows: Option<f64>, on: bool) -> Run {
+        let ctx = self.ctx(on);
+        self.run(self.chain(layers, rows, &ctx), &ctx)
+    }
+
+    fn run_sql(&self, sql: &str, on: bool) -> Run {
+        let ctx = self.ctx(on);
+        self.run(self.plan(sql, &ctx), &ctx)
+    }
+
+    /// `sql` with the switch off and on, as [`Self::parity`].
+    fn sql_parity(&self, sql: &str) -> Run {
+        let [off, on] = [false, true].map(|on| self.run_sql(sql, on));
+        agree(sql, &off, &on);
+        // How far each side read before an error is not compared.
+        if on.error.is_none() {
+            assert_eq!(on.ru, off.ru, "{sql}: RU");
+        }
+        on
+    }
+}
+
+fn agree(name: &str, off: &Run, on: &Run) {
+    assert!(
+        off.routes.iter().all(|row| row.engine != "tiforth"),
+        "{name}: the switch is off"
+    );
+    assert_eq!(on.error, off.error, "{name}");
+    assert_eq!(on.warnings, off.warnings, "{name}");
+    if on.error.is_some() {
+        // TiForth may hand up more of the rows before the failing one
+        // (docs/requirements.md, "Rows delivered before an evaluation error").
+        assert!(
+            on.rows.starts_with(&off.rows),
+            "{name}: {:?} before the error, natively {:?}",
+            on.rows,
+            off.rows
+        );
+    } else {
+        assert_eq!(on.rows, off.rows, "{name}");
+    }
+}
+
+fn text(value: &Datum) -> String {
+    match value {
+        Datum::Null => "<nil>".to_owned(),
+        value => value.sql_string().unwrap(),
+    }
+}
+
+/// `expr` over the columns of `lower` in place of `d`'s.
+fn over(expr: &mut Expression, lower: &Schema) {
+    match expr {
+        Expression::Column(column) => {
+            let at = if column.orig_name.ends_with(".x") {
+                0
+            } else {
+                1
+            };
+            let mut lower = lower.columns[at].clone();
+            lower.index = at as i64;
+            *column = lower;
+        }
+        Expression::ScalarFunction(function) => {
+            for arg in &mut function.args {
+                over(arg, lower);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The receipt of the hand-built layer `at`.
+fn layer(run: &Run, at: usize) -> &Row {
+    let id = (FIRST_LAYER + at as i32).to_string();
+    receipt(run, &id)
+}
+
+fn receipt<'r>(run: &'r Run, id: &str) -> &'r Row {
+    run.routes
+        .iter()
+        .find(|row| row.node == id)
+        .unwrap_or_else(|| panic!("no receipt of {id}: {:?}", run.routes))
+}
+
+/// The layers `0..=root` run as one segment rooted at layer `root`.
+fn one_segment(name: &str, run: &Run, root: usize) {
+    let owner = layer(run, root);
+    assert_eq!(owner.engine, "tiforth", "{name}: {:?}", run.routes);
+    assert_eq!(owner.folded_into, None, "{name}: {:?}", run.routes);
+    assert_eq!(owner.segment_cut, None, "{name}: {:?}", run.routes);
+    for at in 0..root {
+        let member = layer(run, at);
+        assert_eq!(member.engine, "tiforth", "{name}: {:?}", run.routes);
+        assert_eq!(
+            member.folded_into.as_deref(),
+            Some(owner.node.as_str()),
+            "{name}: layer {at}: {:?}",
+            run.routes
+        );
+    }
+}
+
+/// The segment whose lowest member is `upper` starts over its child's, for
+/// the `cause` its root records, and both run on TiForth.
+fn two_segments(name: &str, run: &Run, upper: &Row, cause: &str) {
+    assert_eq!(upper.engine, "tiforth", "{name}: {:?}", run.routes);
+    let root = receipt(run, upper.folded_into.as_deref().unwrap_or(&upper.node));
+    assert_eq!(root.folded_into, None, "{name}: {:?}", run.routes);
+    assert_eq!(
+        root.segment_cut.as_deref(),
+        Some(cause),
+        "{name}: {:?}",
+        run.routes
+    );
+    let lower = receipt(run, &upper.children[0]);
+    assert_eq!(lower.engine, "tiforth", "{name}: {:?}", run.routes);
+    assert_eq!(lower.folded_into, None, "{name}: {:?}", run.routes);
+}
+
+/// `upper` and the member directly below it run as one segment.
+fn folded(name: &str, run: &Run, upper: &Row) {
+    assert_eq!(upper.engine, "tiforth", "{name}: {:?}", run.routes);
+    let root = upper.folded_into.as_deref().unwrap_or(&upper.node);
+    let lower = receipt(run, &upper.children[0]);
+    assert_eq!(
+        lower.folded_into.as_deref(),
+        Some(root),
+        "{name}: {:?}",
+        run.routes
+    );
+}
+
+/// The one HashAgg of `run`, on TiForth.
+fn aggregate<'r>(name: &str, run: &'r Run) -> &'r Row {
+    let mut aggregates = run.routes.iter().filter(|row| row.operator == "HashAgg");
+    let (Some(aggregate), None) = (aggregates.next(), aggregates.next()) else {
+        panic!("{name}: not one HashAgg: {:?}", run.routes)
+    };
+    assert_eq!(aggregate.engine, "tiforth", "{name}: {:?}", run.routes);
+    aggregate
+}
+
+/// The operators of its segment below the one HashAgg of `run`, the top one
+/// first.
+fn aggregate_members<'r>(name: &str, run: &'r Run) -> Vec<&'r str> {
+    let mut at = aggregate(name, run);
+    let root = at.folded_into.as_deref().unwrap_or(&at.node);
+    let mut members = vec![];
+    while let [child] = at.children.as_slice() {
+        at = receipt(run, child);
+        if at.folded_into.as_deref() != Some(root) {
+            break;
+        }
+        members.push(at.operator.as_str());
+    }
+    members
+}
+
+/// The operators of its segment above the one HashAgg of `run`, the root
+/// first.
+fn aggregate_uppers<'r>(name: &str, run: &'r Run) -> Vec<&'r str> {
+    let aggregate = aggregate(name, run);
+    let mut at = receipt(
+        run,
+        aggregate.folded_into.as_deref().unwrap_or(&aggregate.node),
+    );
+    let mut members = vec![];
+    while at.node != aggregate.node {
+        members.push(at.operator.as_str());
+        at = receipt(run, &at.children[0]);
+    }
+    members
+}
+
+/// The `upper` nodes of `run` directly over a `lower`, by id.
+fn stacked<'r>(run: &'r Run, upper: &str, lower: &str) -> Vec<&'r Row> {
+    run.routes
+        .iter()
+        .filter(|row| row.operator == upper)
+        .filter(|row| {
+            row.children.iter().any(|child| {
+                run.routes
+                    .iter()
+                    .any(|row| row.node == *child && row.operator == lower)
+            })
+        })
+        .collect()
+}
+
+/// P over P, S over P, and P over S over P.
+fn shapes(
+    lower: &'static str,
+    filter: &'static str,
+    upper: &'static str,
+) -> [(String, Vec<Layer>); 3] {
+    [
+        (format!("P({upper}) P({lower})"), vec![P(lower), P(upper)]),
+        (format!("S({filter}) P({lower})"), vec![P(lower), S(filter)]),
+        (
+            format!("P({upper}) S({filter}) P({lower})"),
+            vec![P(lower), S(filter), P(upper)],
+        ),
+    ]
+}
+
+/// Rows with NULLs in each input column, through NULL-rejecting and
+/// NULL-keeping members.
+#[test]
+fn chains_run_as_one_segment() {
+    let fixture = Fixture::new();
+    for (lower, filter, upper) in [
+        ("x + 1, y * 2", "x > 3", "x + y, x"),
+        // A Selection's NULL condition drops the row.
+        ("x + y, y", "x > 6", "y, x * 2"),
+        // IFNULL and IS NULL see the NULLs the member below computed.
+        ("x + y, x", "x IS NULL OR y > 8", "IFNULL(x, -1), y"),
+        // No row passes, and every row does.
+        ("x, y + 0", "x > 100", "x + 1, y"),
+        ("IFNULL(x, 0), y", "x >= 0", "x + 1, y"),
+    ] {
+        for (name, layers) in shapes(lower, filter, upper) {
+            let on = fixture.parity(&name, &layers, None);
+            assert_eq!(on.error, None, "{name}");
+            one_segment(&name, &on, layers.len() - 1);
+        }
+    }
+}
+
+/// Division by zero in the lower and the upper member: every warning, as
+/// often.
+#[test]
+fn chains_report_warnings_as_native_operators_do() {
+    let fixture = Fixture::new();
+    for (lower, filter, upper) in [
+        ("x, IF(x / y IS NULL, y, x)", "x > 0", "x / 0, y"),
+        ("x, IF(x / y IS NULL, y, x)", "x / 0 IS NULL", "y / 0, x"),
+    ] {
+        for (name, layers) in shapes(lower, filter, upper) {
+            let on = fixture.parity(&name, &layers, None);
+            assert!(!on.warnings.is_empty(), "{name}: no warning");
+            one_segment(&name, &on, layers.len() - 1);
+        }
+    }
+}
+
+/// The upper member fails on a row of the source's second chunk and the
+/// lower one on a row of the third: native execution runs the upper member
+/// over each chunk before it reads the next, so the upper error is the
+/// statement's. The two errors have other texts.
+#[test]
+fn an_upper_error_precedes_a_later_lower_one() {
+    let fixture = Fixture::new();
+    // Out of range from v = 12, in the third chunk.
+    let lower = "x, x * 800000000000000000";
+    // Out of range from v = 7, in the second.
+    let upper = "(x + 1) * 1200000000000000000, y";
+    let filter = "(x + 1) * 1200000000000000000 > 0";
+    for (name, layers) in shapes(lower, filter, upper) {
+        let on = fixture.parity(&name, &layers, None);
+        let error = on
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name}: no error"));
+        assert_eq!(error.0, 1690, "{name}: {error:?}");
+        assert!(
+            error.1.contains("1200000000000000000"),
+            "{name}: not the upper error: {error:?}"
+        );
+        // Every row before the failing one, whatever its place in the chunk;
+        // a Selection drops the NULL.
+        let selects = layers.iter().any(|layer| matches!(layer, S(_)));
+        assert_eq!(on.rows.len(), 6 - usize::from(selects), "{name}");
+        one_segment(&name, &on, layers.len() - 1);
+    }
+    // The lower member's alone.
+    for (name, layers) in shapes(lower, "x > 0", "x + 1, y") {
+        let on = fixture.parity(&name, &layers, None);
+        let error = on
+            .error
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name}: no error"));
+        assert_eq!(error.0, 1690, "{name}: {error:?}");
+        let selects = layers.iter().any(|layer| matches!(layer, S(_)));
+        assert_eq!(on.rows.len(), 11 - usize::from(selects), "{name}");
+        one_segment(&name, &on, layers.len() - 1);
+    }
+}
+
+/// A Next that has rows when its run fails returns them. The next one gets
+/// the error, after the failing row's warning; a parent that has its rows
+/// sees neither. A KILL meanwhile is reported.
+#[test]
+fn an_error_waits_behind_the_rows_before_it() {
+    let fixture = Fixture::new();
+    // A warning for each row; the first of the second chunk (y = 5) fails.
+    let layers = [S(
+        "x / 0 IS NULL AND IFNULL(y, 1) * 2000000000000000000 > 0",
+    )];
+    for (kill, next) in [(false, Some(1690)), (true, Some(1317)), (false, None)] {
+        let ctx = fixture.ctx(true);
+        let mut plan = fixture.chain(&layers, None, &ctx);
+        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+        let state = role_build_state(&ctx, StatementRole::Query);
+        let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+        executor.open().unwrap();
+        let mut chunk = executor.new_chunk();
+        executor.next(&mut chunk).unwrap();
+        assert_eq!((chunk.num_rows(), ctx.warning_count()), (4, 4));
+        if kill {
+            let memory = ctx.statement_memory();
+            let interrupt = tidb_sqlkiller::KillSignal::QueryInterrupted;
+            memory.sql_killer().send_kill_signal(interrupt);
+        }
+        if let Some(code) = next {
+            let error = executor.next(&mut chunk).unwrap_err();
+            assert_eq!(DriverError::from(error).to_mysql_error().code, code);
+        }
+        executor.close().unwrap();
+        assert_eq!(ctx.warning_count() > 4, next == Some(1690), "{next:?}");
+        ctx.statement_memory().finish_statement();
+    }
+}
+
+/// A parent LIMIT that is satisfied by the first chunks stops the chain
+/// before it reads the row that fails.
+#[test]
+fn a_limit_above_stops_a_chain_before_a_later_error() {
+    let fixture = Fixture::new();
+    let lower = "x, x * 800000000000000000";
+    for (name, mut layers) in shapes(lower, "x > 0", "x + 1, y") {
+        layers.push(Limit(1, 2));
+        let on = fixture.parity(&name, &layers, None);
+        assert_eq!(on.rows.len(), 2, "{name}");
+        one_segment(&name, &on, layers.len() - 1);
+        // Its last row ends a child chunk: the native Selection reads the next
+        // one before it finds its parent full, which costs RU
+        // (docs/requirements.md, "Design decisions at semantic boundaries").
+        *layers.last_mut().unwrap() = Limit(1, 3);
+        let [off, on] = [false, true].map(|on| fixture.run_layers(&layers, None, on));
+        agree(&name, &off, &on);
+        assert_eq!(on.error, None, "{name}");
+        assert_eq!(on.rows.len(), 3, "{name}");
+        one_segment(&name, &on, layers.len() - 1);
+    }
+}
+
+/// Members over a Limit: they see the rows it passes, and no other.
+#[test]
+fn chains_run_over_a_limit() {
+    let fixture = Fixture::new();
+    for layers in [
+        vec![Limit(2, 7), P("x + 1, y")],
+        vec![Limit(2, 7), S("x > 4")],
+        vec![P("x + 1, y"), Limit(2, 7), S("x > 4"), P("y, x * 2")],
+        vec![S("x > 1"), Limit(1, 6), S("y > 3"), Limit(1, 3)],
+    ] {
+        let on = fixture.parity("over a limit", &layers, None);
+        assert!(!on.rows.is_empty());
+        one_segment("over a limit", &on, layers.len() - 1);
+    }
+    // The upper Limit has its row in the second child chunk. The native lower
+    // Selection reads the third to fill the chunk the upper one asked for,
+    // which costs RU.
+    let layers = [S("x > 1"), Limit(1, 6), S("y > 3"), Limit(1, 1)];
+    let [off, on] = [false, true].map(|on| fixture.run_layers(&layers, None, on));
+    agree("over a limit", &off, &on);
+    assert_eq!((&on.error, on.rows.len()), (&None, 1));
+    one_segment("over a limit", &on, layers.len() - 1);
+}
+
+/// A Limit hands up the columns its plan names, in that order, to the member
+/// above it, to the host and to an aggregate: the planner prunes a column
+/// only its child reads there.
+#[test]
+fn a_limit_hands_up_the_columns_its_plan_names() {
+    let fixture = Fixture::new();
+    for layers in [
+        // Of one type: only the rows tell a wrong order.
+        vec![Pick(1, 9, &[1, 0])],
+        // Limits alone: the host hands up its own cells.
+        vec![Pick(0, 12, &[1, 1])],
+        vec![Limit(2, 9), Pick(3, 5, &[1])],
+        vec![S("x > 1"), Pick(1, 6, &[1])],
+        vec![Pick(0, 9, &[1, 0]), S("x > 2"), P("x * 2, y")],
+        vec![P("x + 1, y"), Pick(1, 8, &[1]), P("x + 1")],
+        vec![P("x / 3, y"), Pick(1, 8, &[1, 0]), Pick(0, 5, &[1])],
+    ] {
+        let on = fixture.parity("picked", &layers, None);
+        assert!(!on.rows.is_empty());
+        one_segment("picked", &on, layers.len() - 1);
+    }
+    // Filtered on a column the Limit drops: the push route's.
+    let on = fixture.sql_parity("SELECT v + 1 FROM t WHERE a > 2 LIMIT 5");
+    let uppers = stacked(&on, "Projection", "Limit");
+    assert_eq!(uppers.len(), 1, "{:?}", on.routes);
+    folded("push", &on, uppers[0]);
+    let sql = format!(
+        "SELECT /*+ HASH_AGG() */ w, COUNT(v) FROM (SELECT v, w FROM {DERIVED} WHERE a > 2 LIMIT 1, 8) l GROUP BY w ORDER BY w"
+    );
+    let on = fixture.sql_parity(&sql);
+    assert_eq!(
+        aggregate_members(&sql, &on),
+        ["Limit", "Selection"],
+        "{:?}",
+        on.routes
+    );
+}
+
+/// A chain the planner leaves: the Projection ORDER BY adds below its Sort
+/// over the select list's own, or an aggregate over the Projection of its
+/// arguments and below the one of its results. EXPLAIN ANALYZE shows each member's memory on its own line,
+/// and one executor of the two.
+#[test]
+fn explain_analyze_shows_each_members_memory() {
+    for (sql, operator, below) in [
+        ("SELECT v + 1, w FROM t ORDER BY b * 2", "Projection", "Projection"),
+        (
+            "SELECT /*+ HASH_AGG() */ v + 1, MAX(w * 2) FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s GROUP BY v + 1",
+            "HashAgg",
+            "Projection",
+        ),
+        (
+            "SELECT /*+ HASH_AGG() */ v, MAX(w) + 1 FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s GROUP BY v",
+            "Projection",
+            "HashAgg",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.sql_parity(sql);
+        let ctx = fixture.ctx(true);
+        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        let tidb_ast::QueryStmt::Select(select) = &*query else {
+            panic!("not a SELECT: {sql}")
+        };
+        let ((_, lines), routes) = capture::rows(|| {
+            crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, ExplainFormat::Row)
+                .unwrap()
+        });
+        ctx.statement_memory().finish_statement();
+        let run = Run {
+            rows: vec![],
+            warnings: vec![],
+            error: None,
+            routes,
+            events: vec![],
+            ru: serde_json::Value::Null,
+        };
+        let uppers = stacked(&run, operator, below);
+        assert!(!uppers.is_empty(), "no {operator} over a {below}: {:?}", run.routes);
+        for upper in uppers {
+            folded(sql, &run, upper);
+            let lower = receipt(&run, &upper.children[0]);
+            for member in [upper, lower] {
+                let id = format!("{}_{}", member.operator, member.node);
+                let line = lines
+                    .iter()
+                    .map(|line| line.iter().map(text).collect::<Vec<_>>())
+                    .find(|line| line[0].trim_start_matches(['└', '├', '─', '│', ' ']) == id)
+                    .unwrap_or_else(|| panic!("no line of {id}"));
+                let memory = line[line.len() - 2].as_str();
+                assert!(
+                    (memory.ends_with(" Bytes") || memory.ends_with(" KB")) && memory != "0 Bytes",
+                    "{id}: {line:?}"
+                );
+            }
+        }
+    }
+}
+
+/// `t`'s rows 2 to 11 of `a`, which the store hands no aggregate over.
+const DERIVED: &str = "(SELECT a, v, w FROM t ORDER BY a LIMIT 1, 10) s";
+/// The same, by a Limit.
+const LIMITED: &str = "(SELECT a, v, w FROM t LIMIT 1, 10) s";
+
+/// A HashAgg reads the members of its segment below it: the rows, the
+/// warnings and the error are those of the native operators, for a serial
+/// aggregate and for one of several input tasks, but for a Limit, which the
+/// latter reads as another segment.
+#[test]
+fn a_hash_agg_reads_its_segments_members() {
+    let mut fixture = Fixture::new();
+    for workers in [(1, 1), (3, 2)] {
+        fixture.hashagg_concurrency = workers;
+        for (list, source, rest, members) in [
+            // Grouped by a computed key, over NULL keys and arguments.
+            (
+                "v + 1, COUNT(w), MAX(v * 2)",
+                DERIVED,
+                "GROUP BY v + 1",
+                &["Projection"][..],
+            ),
+            (
+                "w * 3, COUNT(DISTINCT v + 1)",
+                DERIVED,
+                "GROUP BY w * 3",
+                &["Projection"],
+            ),
+            // Over a Selection that drops NULLs, or every row.
+            (
+                "v, MAX(w)",
+                DERIVED,
+                "WHERE w > 2 GROUP BY v",
+                &["Selection"],
+            ),
+            (
+                "v, MAX(w)",
+                DERIVED,
+                "WHERE w > 200 GROUP BY v",
+                &["Selection"],
+            ),
+            ("COUNT(v), MAX(w)", DERIVED, "WHERE w > 200", &["Selection"]),
+            (
+                "v + 1, MAX(w * 2)",
+                DERIVED,
+                "WHERE w > 2 GROUP BY v + 1",
+                &["Projection", "Selection"],
+            ),
+            ("v, MAX(w)", LIMITED, "GROUP BY v", &["Limit"]),
+            (
+                "v + 1, MAX(w * 2)",
+                LIMITED,
+                "WHERE w > 2 GROUP BY v + 1",
+                &["Projection", "Selection", "Limit"],
+            ),
+            // A warning for each row.
+            (
+                "COUNT(v), MAX(w)",
+                DERIVED,
+                "WHERE w / 0 IS NULL",
+                &["Selection"],
+            ),
+            // Out of range from v = 11, the last row.
+            (
+                "COUNT(v * 850000000000000000)",
+                DERIVED,
+                "",
+                &["Projection"],
+            ),
+        ] {
+            let sql = format!("SELECT /*+ HASH_AGG() */ {list} FROM {source} {rest} ORDER BY 1");
+            let on = fixture.sql_parity(&sql);
+            if workers.0 > 1 && members.contains(&"Limit") {
+                let aggregate = aggregate(&sql, &on);
+                two_segments(&sql, &on, aggregate, "segment.chain_tasks");
+                assert_eq!(on.tasks(aggregate), workers.0, "{sql}: {:?}", on.events);
+                continue;
+            }
+            assert_eq!(
+                aggregate_members(&sql, &on),
+                members,
+                "{sql}: {:?}",
+                on.routes
+            );
+        }
+    }
+}
+
+/// TiForth calls a host service on one task: a serial aggregate reads the
+/// member that asks for one, and an aggregate of several input tasks its
+/// segment.
+#[test]
+fn a_hash_agg_of_several_tasks_over_a_host_service_records_its_cut() {
+    let sql = "SELECT /*+ HASH_AGG() */ COUNT(k), MAX(k) FROM (SELECT @chain := v AS k FROM t) s";
+    let mut fixture = Fixture::new();
+    let on = fixture.sql_parity(sql);
+    assert_eq!(
+        aggregate_members(sql, &on),
+        ["Projection"],
+        "{sql}: {:?}",
+        on.routes
+    );
+    fixture.hashagg_concurrency = (3, 2);
+    let on = fixture.sql_parity(sql);
+    two_segments(sql, &on, aggregate(sql, &on), "segment.chain_session");
+}
+
+/// The BIGINT to DECIMAL cast the planner adds below SUM and AVG and to the
+/// operands of `/` is TiForth's own and asks no host service: a HashAgg of
+/// several input tasks reads it in its segment, on all of them.
+#[test]
+fn a_decimal_cast_runs_on_every_task_of_a_hash_agg() {
+    let mut fixture = Fixture::new();
+    fixture.hashagg_concurrency = (3, 2);
+    for (list, rest, members) in [
+        ("SUM(v), AVG(w)", "", &["Projection"][..]),
+        ("w, SUM(v)", "GROUP BY w", &["Projection"]),
+        // A warning for each row, from both members.
+        (
+            "COUNT(v / 0), MAX(w)",
+            "WHERE w / 0 IS NULL",
+            &["Projection", "Selection"],
+        ),
+    ] {
+        let sql = format!("SELECT /*+ HASH_AGG() */ {list} FROM {DERIVED} {rest} ORDER BY 1");
+        let on = fixture.sql_parity(&sql);
+        assert_eq!(
+            aggregate_members(&sql, &on),
+            members,
+            "{sql}: {:?}",
+            on.routes
+        );
+        let tasks = on.tasks(aggregate(&sql, &on));
+        assert_eq!(tasks, 3, "{sql}: {:?}", on.events);
+    }
+}
+
+/// Members over a HashAgg are its result pipes: they read its rows as the
+/// native operators read the native aggregate's, its DECIMAL results rounded
+/// first.
+#[test]
+fn members_over_a_hash_agg_read_its_result() {
+    let mut fixture = Fixture::new();
+    for workers in [(1, 1), (3, 2)] {
+        fixture.hashagg_concurrency = workers;
+        for (list, rest, uppers, members) in [
+            ("v, MAX(w) + 1", "GROUP BY v", &["Projection"][..], &[][..]),
+            // Three rows' average has no finite DECIMAL: a member reads the
+            // four digits the native aggregate hands up.
+            (
+                "w, AVG(v) * 3, SUM(v) / 7",
+                "WHERE a < 9 GROUP BY w",
+                &["Projection"],
+                // The planner casts the arguments to DECIMAL.
+                &["Projection", "Selection"],
+            ),
+            ("AVG(v) * 11, AVG(w)", "", &["Projection"], &["Projection"]),
+            // The default row over no row.
+            (
+                "IFNULL(MAX(w), -1), COUNT(*) + 1",
+                "WHERE w > 200",
+                &["Projection"],
+                &["Selection"],
+            ),
+            // Members on both sides, with NULL groups.
+            (
+                "w + 1, MAX(v * 2) + 1",
+                "WHERE v > 1 GROUP BY w + 1 HAVING MAX(v * 2) > 6",
+                &["Projection", "Selection"],
+                &["Projection", "Selection"],
+            ),
+            // A warning for each group.
+            ("v, MAX(w) / 0 IS NULL", "GROUP BY v", &["Projection"], &[]),
+            // Out of range over the aggregate's one row, and below it, whose
+            // error is the statement's.
+            ("MAX(v) * 900000000000000000", "", &["Projection"], &[]),
+            // With COUNT, as the planner reads a lone MAX from a TopN.
+            (
+                "COUNT(v), MAX(v * 850000000000000000) * 900000000000000000",
+                "",
+                &["Projection"],
+                &["Projection"],
+            ),
+        ] {
+            let sql = format!("SELECT /*+ HASH_AGG() */ {list} FROM {DERIVED} {rest} ORDER BY 1");
+            let on = fixture.sql_parity(&sql);
+            assert_eq!(
+                aggregate_uppers(&sql, &on),
+                uppers,
+                "{sql}: {:?}",
+                on.routes
+            );
+            assert_eq!(
+                aggregate_members(&sql, &on),
+                members,
+                "{sql}: {:?}",
+                on.routes
+            );
+        }
+    }
+}
+
+/// The groups before the one a member above the aggregate fails on.
+#[test]
+fn a_member_above_a_hash_agg_fails_after_the_rows_before() {
+    let fixture = Fixture::new();
+    let run = |list: &str| {
+        let sql = format!("SELECT /*+ HASH_AGG() */ a, {list} FROM {DERIVED} GROUP BY a");
+        let on = fixture.run_sql(&sql, true);
+        assert_eq!(aggregate_uppers(&sql, &on), ["Projection"]);
+        let groups = on.rows.iter().map(|row| row.split(' ').next().unwrap());
+        (groups.map(str::to_owned).collect::<Vec<_>>(), on.error)
+    };
+    let (all, error) = run("MAX(v) + 1");
+    assert_eq!((all.len(), error), (10, None));
+    // Out of range for a = 11 alone.
+    let (before, error) = run("MAX(v) * 900000000000000000");
+    assert_eq!(error.map(|(code, _)| code), Some(1690));
+    let failing = all.iter().position(|a| a == "11").unwrap();
+    assert!(failing % 4 != 0, "no row in the failing Next: {all:?}");
+    assert_eq!(before, all[..failing]);
+}
+
+/// A Limit over a HashAgg counts the rows of its one result task.
+#[test]
+fn a_limit_over_a_hash_agg_counts_its_result() {
+    let mut fixture = Fixture::new();
+    for workers in [(1, 1), (3, 2)] {
+        fixture.hashagg_concurrency = workers;
+        for (limit, rows) in [("100", 10), ("1, 3", 3)] {
+            let sql = format!(
+                "SELECT /*+ HASH_AGG() */ a, MAX(w) FROM {DERIVED} GROUP BY a LIMIT {limit}"
+            );
+            // The groups come in no order.
+            let [off, on] = [false, true].map(|on| {
+                let ctx = fixture.ctx(on);
+                fixture.run(fixture.plan(&sql, &ctx), &ctx)
+            });
+            for run in [&off, &on] {
+                assert_eq!(run.error, None, "{sql}");
+                assert_eq!(run.rows.len(), rows, "{sql}");
+            }
+            // Several native workers hand up what the first of them grouped.
+            if workers == (1, 1) {
+                assert_eq!(on.ru, off.ru, "{sql}: RU");
+            }
+            assert!(
+                aggregate_uppers(&sql, &on).contains(&"Limit"),
+                "{sql}: {:?}",
+                on.routes
+            );
+        }
+    }
+}
+
+/// One aggregate runs in a segment: a HashAgg over the result of another
+/// reads its segment, the member between them that one's.
+#[test]
+fn a_hash_agg_over_a_hash_agg_records_its_cut() {
+    let sql = format!(
+        "SELECT /*+ HASH_AGG() */ m, COUNT(v) FROM (SELECT /*+ HASH_AGG() */ v, MAX(w) + 1 AS m FROM {DERIVED} GROUP BY v) x GROUP BY m ORDER BY m"
+    );
+    let on = Fixture::new().sql_parity(&sql);
+    // The lower one reads the TopN.
+    let uppers = stacked(&on, "HashAgg", "Projection");
+    let [upper] = uppers.as_slice() else {
+        panic!(
+            "{sql}: not one HashAgg over the other's Projection: {:?}",
+            on.routes
+        )
+    };
+    two_segments(&sql, &on, upper, "segment.chain_shape");
+}
+
+/// A comparison is a BOOLEAN in TiForth and a BIGINT in the plan: a HashAgg
+/// over one reads the plan's type, from a segment of its own.
+#[test]
+fn a_hash_agg_over_a_comparison_records_its_cut() {
+    let sql = format!(
+        "SELECT /*+ HASH_AGG() */ w > 3, COUNT(DISTINCT v + 1) FROM {DERIVED} GROUP BY w > 3 ORDER BY 1"
+    );
+    let on = Fixture::new().sql_parity(&sql);
+    two_segments(&sql, &on, aggregate(&sql, &on), "segment.chain_declaration");
+}
+
+/// Projections whose native executors run workers: one segment of as many
+/// tasks, its rows, warnings and error those of the native operators.
+#[test]
+fn chains_run_several_tasks() {
+    let mut fixture = Fixture::new();
+    fixture.projection_concurrency = 3.0;
+    // `/` casts its integers to DECIMAL.
+    for (lower, filter, upper) in [
+        ("x + 1, y * 2", "x > 3", "x + y, x"),
+        ("x, IF(x / y IS NULL, y, x)", "x > 0", "x / 0, y"),
+    ] {
+        for (name, layers) in shapes(lower, filter, upper) {
+            let on = fixture.parity(&name, &layers, Some(12.0));
+            let root = layers.len() - 1;
+            one_segment(&name, &on, root);
+            assert_eq!(on.tasks(layer(&on, root)), 3, "{name}: {:?}", on.events);
+        }
+    }
+}
+
+/// Several tasks still answer the first failing chunk's error, as Go's
+/// workers do: the upper member's, in the second chunk, before the lower
+/// one's in the third. The reference runs on one task, because this host's
+/// parallel Projection answers whichever error reaches it first.
+#[test]
+fn several_tasks_answer_the_first_error() {
+    let serial = Fixture::new();
+    let mut fixture = Fixture::new();
+    fixture.projection_concurrency = 3.0;
+    let lower = "x, x * 800000000000000000";
+    let upper = "(x + 1) * 1200000000000000000, y";
+    let filter = "(x + 1) * 1200000000000000000 > 0";
+    for (name, layers) in shapes(lower, filter, upper) {
+        let off = serial.run_layers(&layers, Some(12.0), false);
+        let on = fixture.run_layers(&layers, Some(12.0), true);
+        assert!(on.error.is_some(), "{name}: no error");
+        agree(&name, &off, &on);
+        one_segment(&name, &on, layers.len() - 1);
+    }
+}
+
+/// A Limit counts its rows in order, which several tasks do not keep: the
+/// Projection below or above it keeps its tasks in a segment of its own,
+/// unless the push route runs the two.
+#[test]
+fn a_limit_and_several_tasks_record_their_cut() {
+    let mut fixture = Fixture::new();
+    fixture.projection_concurrency = 3.0;
+    // Each Limit needs a row of the last child chunk: a Projection of several
+    // workers reads ahead, so RU would depend on timing otherwise.
+    for (projection, layers) in [
+        (0, vec![P("x + 1, y"), Limit(1, 11)]),
+        (1, vec![Limit(1, 9), P("x + 1, y")]),
+        (2, vec![S("x > 1"), Limit(0, 9), P("x + 1, y")]),
+    ] {
+        let on = fixture.parity("several tasks", &layers, Some(12.0));
+        let top = layer(&on, layers.len() - 1);
+        two_segments("several tasks", &on, top, "segment.chain_tasks");
+        let tasks = on.tasks(layer(&on, projection));
+        assert_eq!(tasks, 3, "layer {projection}: {:?}", on.events);
+    }
+    // A Projection that runs one task anyway loses nothing.
+    for (list, rows) in [("x + 1, y", None), ("@chain := x, y", Some(12.0))] {
+        let on = fixture.parity(list, &[Limit(1, 9), P(list)], rows);
+        one_segment(list, &on, 1);
+        assert_eq!(on.tasks(layer(&on, 1)), 1, "{list}: {:?}", on.events);
+    }
+    fixture.root_only = Some("gt");
+    // The push route: it charges a LIMIT every survivor of its last batch
+    // (TiForth tidb-stream/parallel.py), so RU differs by one row.
+    let sql = "SELECT v, a < b FROM t WHERE a > 2 LIMIT 9";
+    let [off, on] = [false, true].map(|on| fixture.run_sql(sql, on));
+    agree(sql, &off, &on);
+    let uppers = stacked(&on, "Projection", "Limit");
+    assert_eq!(uppers.len(), 1, "{:?}", on.routes);
+    folded(sql, &on, uppers[0]);
+    assert_eq!(
+        stacked(&on, "Limit", "Selection").len(),
+        1,
+        "{:?}",
+        on.routes
+    );
+}
+
+/// The upper member assigns a user variable for each row a Selection below
+/// it passes, or a Selection or a Limit reads a member that does.
+#[test]
+fn a_session_effect_records_its_cut() {
+    let fixture = Fixture::new();
+    for layers in [
+        vec![P("x + 1, y"), S("x > 3"), P("@chain := x, y")],
+        vec![P("@chain := x, y"), S("x > 3")],
+        vec![P("@chain := x, y"), Limit(1, 5)],
+    ] {
+        let on = fixture.parity("session", &layers, None);
+        let top = layers.len() - 1;
+        two_segments("session", &on, layer(&on, top), "segment.chain_session");
+    }
+    // Nothing between them decides which rows either evaluates.
+    let layers = [P("x + 1, y"), P("@chain := x, y")];
+    let on = fixture.parity("session", &layers, None);
+    one_segment("session", &on, 1);
+}
+
+/// Below an Apply's inner side, opened for each outer row, whose value the
+/// chain's members read, below or above its aggregate or without one. The
+/// aggregate groups by the value they join on: one group.
+#[test]
+fn a_chain_reopens_for_each_outer_row() {
+    for (sql, operator, below) in [
+        (
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.y + t.a FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x WHERE x.y > t.a * 3 LIMIT 1) AS r FROM t WHERE a <= 3",
+            "Projection",
+            "Limit",
+        ),
+        (
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() HASH_AGG() */ MAX(x.y + t.a) FROM (SELECT v AS y, b AS g FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x GROUP BY x.g LIMIT 1) AS r FROM t WHERE a <= 3",
+            "HashAgg",
+            "Projection",
+        ),
+        (
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() HASH_AGG() */ MAX(x.y) + t.a FROM (SELECT v AS y, b AS g FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x GROUP BY x.g LIMIT 1) AS r FROM t WHERE a <= 3",
+            "Limit",
+            "HashAgg",
+        ),
+    ] {
+        let on = Fixture::new().sql_parity(sql);
+        let uppers = stacked(&on, operator, below);
+        assert!(!uppers.is_empty(), "no {operator} over a {below}: {:?}", on.routes);
+        for upper in uppers {
+            folded(sql, &on, upper);
+        }
+    }
+}
+
+/// A prepared statement whose chain reads a parameter, executed with two
+/// values: each execution's rows are those of the run with the switch off.
+#[test]
+fn a_chain_reads_each_executions_parameter() {
+    for (sql, operator, below) in [
+        ("SELECT v + ? AS x FROM t ORDER BY b * 2", "Projection", "Projection"),
+        (
+            "SELECT /*+ HASH_AGG() */ COUNT(w), MAX(v + ?) FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s",
+            "HashAgg",
+            "Projection",
+        ),
+        (
+            "SELECT /*+ HASH_AGG() */ COUNT(w), MAX(v) + ? FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s",
+            "Projection",
+            "HashAgg",
+        ),
+    ] {
+        // Every task reads it.
+        for hashagg_concurrency in [(1, 1), (3, 2)] {
+            let mut fixture = Fixture::new();
+            fixture.hashagg_concurrency = hashagg_concurrency;
+            fixture.projection_concurrency = hashagg_concurrency.0 as f64;
+            each_executions_parameter(&fixture, sql, operator, below);
+        }
+    }
+}
+
+fn each_executions_parameter(fixture: &Fixture, sql: &str, operator: &str, below: &str) {
+    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 46)
+        .with_tmp_storage_on_oom(false);
+    let environment = crate::PreparedPlanCacheEnvironment::default();
+    let stmt = tidb_parser::parse(sql).unwrap();
+    let execute = |on: bool| {
+        session.set_tiforth_enabled(on);
+        let ctx = fixture.ctx_with(session.statement());
+        let plan = Arc::new(
+            crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
+        );
+        ctx.statement_memory().finish_statement();
+        let cache = crate::SessionPlanCache::default();
+        [2, 40].map(|value| {
+            let ctx = fixture.ctx_with(session.statement());
+            let execution = plan
+                .bind(
+                    &cache,
+                    &[Datum::Int(value)],
+                    &fixture.catalog,
+                    "test",
+                    &ctx,
+                    &environment,
+                )
+                .unwrap();
+            let (meta, routes) = capture::rows(|| {
+                crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                    .unwrap()
+            });
+            ctx.statement_memory().finish_statement();
+            (meta.1, routes)
+        })
+    };
+    let off = execute(false);
+    for ((rows, routes), (expected, _)) in execute(true).into_iter().zip(off) {
+        assert_eq!(rows, expected);
+        let on = Run {
+            rows: vec![],
+            warnings: vec![],
+            error: None,
+            routes,
+            events: vec![],
+            ru: serde_json::Value::Null,
+        };
+        let uppers = stacked(&on, operator, below);
+        assert!(
+            !uppers.is_empty(),
+            "no {operator} over a {below}: {:?}",
+            on.routes
+        );
+        for upper in uppers {
+            folded(sql, &on, upper);
+        }
+    }
+}

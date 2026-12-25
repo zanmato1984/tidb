@@ -3853,6 +3853,7 @@ impl StmtContext {
         let tmp_storage_on_oom = self.memory.tmp_storage_on_oom();
         let spill_storage = self.memory.configured_spill_storage();
         let mut memory = StatementMemory::new(quota, oom_action, self.connection_id.unwrap_or(0))
+            .with_tiforth_enabled(self.memory.tiforth_enabled())
             .with_tmp_storage_on_oom(tmp_storage_on_oom);
         if let Some(storage) = spill_storage {
             memory = memory.with_spill_storage(storage);
@@ -3869,6 +3870,17 @@ impl StmtContext {
     ) -> Self {
         self.advisory_locks = locks;
         self
+    }
+
+    /// Starts the session's native GET_LOCK wait for converted SQL arguments.
+    /// Dropping the future or its acknowledgement cancels an unaccepted wait.
+    pub fn start_advisory_lock(
+        &self,
+        name: String,
+        timeout: std::time::Duration,
+    ) -> Result<crate::AdvisoryLockFuture, crate::advisory_lock_state::AdvisoryLockError> {
+        self.advisory_locks
+            .start_wait(Arc::clone(self.memory.sql_killer()), name, timeout)
     }
 
     /// The locking-query collector, absent outside a locking-capable session.
@@ -3911,6 +3923,22 @@ impl StmtContext {
     #[must_use]
     pub fn statement_memory(&self) -> StatementMemory {
         self.memory.clone()
+    }
+
+    /// Whether this statement may run TiForth: its memory's switch, read
+    /// without cloning the memory handle.
+    #[must_use]
+    pub fn tiforth_enabled(&self) -> bool {
+        self.memory.tiforth_enabled()
+    }
+
+    /// This statement with its TiForth switch `enabled`. Set it before the
+    /// statement is planned: a plan is cut for the switch it is planned with.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
+        self.memory = self.memory.clone().with_tiforth_enabled(enabled);
+        self
     }
 
     /// The statement whose trackers an EXPLAIN reads operator memory and disk
@@ -6677,6 +6705,12 @@ impl StmtContext {
             .len()
     }
 
+    /// Detail slots available to this statement's local diagnostic handler.
+    #[must_use]
+    pub fn remaining_warning_slots(&self) -> usize {
+        MAX_WARNING_COUNT.saturating_sub(self.warning_count())
+    }
+
     /// Go `StatementContext.TruncateWarnings`: drops the warnings recorded
     /// after the first `start`, for work that is redone from that point.
     pub fn truncate_warnings(&self, start: usize) {
@@ -7361,17 +7395,9 @@ impl Columns for StmtContext {
         name: &str,
         timeout: std::time::Duration,
     ) -> Result<bool, tidb_exprctx::EvalError> {
-        use crate::advisory_lock_state::AdvisoryLockError;
         match self.advisory_locks.acquire(name, timeout) {
             Ok(()) => Ok(true),
-            Err(AdvisoryLockError::Timeout) => Ok(false),
-            Err(AdvisoryLockError::Deadlock) => Err(tidb_exprctx::EvalError::AdvisoryLock {
-                code: 3058,
-                message: "Deadlock found when trying to get user-level lock; try rolling back transaction/releasing locks and restarting lock acquisition.".to_owned(),
-            }),
-            Err(AdvisoryLockError::Internal(message)) => {
-                Err(tidb_exprctx::EvalError::AdvisoryLock { code: 1105, message })
-            }
+            Err(error) => error.into_eval_error().map_or(Ok(false), Err),
         }
     }
 
@@ -8178,5 +8204,15 @@ pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode 
         ignore_space: mode.has_ignore_space_mode(),
         pipes_as_concat: mode.has_pipes_as_concat_mode(),
         strict_mode: mode.has_strict_mode(),
+    }
+}
+
+impl StmtContext {
+    pub fn row_parity_local_warnings(&self, offset: usize) -> Vec<SqlWarn> {
+        let warnings = self
+            .warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        warnings.iter().skip(offset).cloned().collect()
     }
 }
