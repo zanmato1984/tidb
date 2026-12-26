@@ -8,7 +8,7 @@ use super::tiforth_sql_projection::{
     },
     tiforth_sql_push::{
         hashjoin::{JoinBelow, LoweredJoin, RunChannel},
-        host_run::{context, NativeRead, RunOptions, StatementRound},
+        host_run::{context, HostError, NativeRead, RunOptions, StatementRound},
     },
     FragmentMember, MemberOutput,
 };
