@@ -1,0 +1,149 @@
+//! A run of one task waits, reads and fails on the thread that takes its
+//! rows.
+use super::*;
+use broken_pipeline::SharedResumer;
+use std::sync::mpsc;
+use std::time::Duration;
+use tidb_sqlkiller::KillSignal;
+
+/// Holds each page until the test resumes what it sends.
+struct Held {
+    waits: mpsc::Sender<SharedResumer>,
+    page: Mutex<Option<Batch>>,
+}
+
+impl PipeOperator<TiForthTypes> for Held {
+    fn name(&self) -> &str {
+        "held"
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        _: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let mut page = self.page.lock().unwrap();
+        if input.is_some() {
+            *page = input;
+            let resumer = ctx.make_resumer()?;
+            self.waits.send(resumer.clone()).unwrap();
+            return Ok(OpOutput::Blocked(resumer));
+        }
+        Ok(OpOutput::PipeEven(page.take().expect("a held page")))
+    }
+}
+
+struct Test {
+    statement: crate::StatementMemory,
+    run: SerialRun,
+}
+
+impl Test {
+    fn open(pipes: Vec<SharedPipeOp<TiForthTypes>>) -> Self {
+        let statement = crate::StatementMemory::default();
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let mut run = SerialRun::new("test", &statement);
+        run.open(None, pipes, memory).unwrap();
+        Self { statement, run }
+    }
+
+    /// With a pipe that holds each page until what the receiver gets is
+    /// resumed.
+    fn held() -> (Self, mpsc::Receiver<SharedResumer>) {
+        let (waits, waiting) = mpsc::channel();
+        let page = Mutex::default();
+        (Self::open(vec![Arc::new(Held { waits, page })]), waiting)
+    }
+
+    /// The next rows, at most `rows`, of the pages `input` reads, or the
+    /// MySQL code of the error.
+    fn take(
+        &mut self,
+        rows: usize,
+        mut input: impl FnMut() -> Result<Option<Vec<i64>>, ExecError>,
+    ) -> Result<Option<Vec<i64>>, u16> {
+        let read = || {
+            Ok(input()?.map(|values| {
+                let column: ArrayRef = Arc::new(Int64Array::from(values));
+                Arc::new(RecordBatch::try_from_iter([("a", column)]).unwrap())
+            }))
+        };
+        let failed = |error| run_error(&self.statement, error);
+        let taken = self.run.take(rows, read, failed).map_err(|error| {
+            let error = crate::driver::DriverError::from(error);
+            error.to_mysql_error().code
+        })?;
+        Ok(taken.map(|(page, rows)| {
+            let column: &Int64Array = page.column(0).as_any().downcast_ref().unwrap();
+            column.values()[rows].to_vec()
+        }))
+    }
+}
+
+#[test]
+fn another_thread_ends_a_wait() {
+    let (mut test, waiting) = Test::held();
+    let resume = std::thread::spawn(move || waiting.iter().for_each(|held| held.resume()));
+    let mut pages = (0..1000).map(|value| vec![value]);
+    for value in 0..1000 {
+        assert_eq!(test.take(1, || Ok(pages.next())), Ok(Some(vec![value])));
+    }
+    assert_eq!(test.take(1, || Ok(pages.next())), Ok(None));
+    drop(test);
+    resume.join().unwrap();
+}
+
+#[test]
+fn a_kill_ends_a_wait() {
+    let (mut test, waiting) = Test::held();
+    let killer = test.statement.sql_killer().clone();
+    let kill = std::thread::spawn(move || {
+        let held = waiting.recv().unwrap();
+        // The other thread most likely waits by then.
+        std::thread::sleep(Duration::from_millis(20));
+        killer.send_kill_signal(KillSignal::QueryInterrupted);
+        held
+    });
+    assert_eq!(test.take(1, || Ok(Some(vec![1]))), Err(1317));
+    kill.join().unwrap().resume();
+    assert_eq!(test.take(1, || panic!("a read after the KILL")), Err(1317));
+    drop(test.run);
+    assert_eq!(test.statement.bytes_consumed(), 0);
+}
+
+#[test]
+fn a_page_is_taken_in_parts_before_the_next_read() {
+    let mut test = Test::open(vec![]);
+    let mut pages = [vec![1, 2, 3, 4, 5], vec![], vec![6]].into_iter();
+    let mut reads = 0;
+    let mut taken = vec![];
+    loop {
+        let rows = test.take(2, || {
+            reads += 1;
+            Ok(pages.next())
+        });
+        match rows.unwrap() {
+            Some(rows) => taken.push((rows, reads)),
+            None => break,
+        }
+    }
+    assert_eq!(
+        taken,
+        [
+            (vec![1, 2], 1),
+            (vec![3, 4], 1),
+            (vec![5], 1),
+            (vec![6], 3)
+        ]
+    );
+    assert_eq!(test.take(2, || panic!("a read after the end")), Ok(None));
+}
+
+#[test]
+fn a_failed_read_ends_the_run() {
+    let mut test = Test::open(vec![]);
+    let lost = || Err(ExecError::Mysql(tidb_terror::MysqlError::sql_error(1205, "lost")));
+    assert_eq!(test.take(1, lost), Err(1205));
+    assert_eq!(test.take(1, || panic!("a read after the error")), Err(1205));
+}

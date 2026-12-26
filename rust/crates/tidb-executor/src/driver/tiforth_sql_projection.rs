@@ -23,6 +23,8 @@ use tidb_proto::tipb::ScalarFuncSig;
 pub(super) mod inner;
 #[path = "tiforth_sql_members.rs"]
 pub(super) mod members;
+#[path = "tiforth_serial_run.rs"]
+pub(super) mod serial;
 #[path = "tiforth_sql_functions.rs"]
 mod tiforth_sql_functions;
 #[path = "tiforth_sql_push.rs"]
@@ -31,6 +33,7 @@ pub(super) mod tiforth_sql_push;
 mod tiforth_window_values;
 use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
+use serial::SerialRun;
 use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::{input_sites, ChargeFloor};
 use tiforth_collation::charset::CharsetCondition;
@@ -1798,6 +1801,7 @@ impl Binding {
             label,
             ids,
             sql_error: Default::default(),
+            serial: None,
             run: None,
             output_check: OutputCheck::default(),
             boundary: Arc::default(),
@@ -2252,6 +2256,21 @@ fn run_error(statement: &crate::StatementMemory, error: ArrowError) -> ExecError
         }
     }
     diagnostic(statement, error)
+}
+
+/// What a fragment whose run ended with `error` reports: that the statement
+/// is stopped, or the condition of the member that failed, if it reported
+/// one (`reported`).
+fn fragment_error(
+    statement: &crate::StatementMemory,
+    reported: &Mutex<Option<tidb_terror::MysqlError>>,
+    error: ArrowError,
+) -> ExecError {
+    let reported = reported.lock().unwrap().take();
+    match reported.filter(|_| statement.check().is_ok()) {
+        Some(condition) => ExecError::Mysql(condition),
+        None => run_error(statement, error),
+    }
 }
 
 /// Go's text for a kernel failure that carries no MySQL condition. Go raises
@@ -3613,9 +3632,9 @@ fn write_selection_page(
 }
 
 struct Run {
-    // Joined before the child's input is released.
-    run: Option<StatementRound>,
-    input: Arc<NativeInput<TiForthTypes>>,
+    // Several tasks: their run, joined before the child's input is released,
+    // and its reads. One task runs in `SqlFragment::serial`.
+    round: Option<(StatementRound, Arc<NativeInput<TiForthTypes>>)>,
     reader: Arc<Mutex<FragmentRead>>,
     // Of each member below the root, from the lowest up.
     meters: Vec<Arc<MemberMeter>>,
@@ -3640,7 +3659,7 @@ struct Run {
 impl Drop for Run {
     fn drop(&mut self) {
         // No step of the run, and so no read, runs after the producer joins.
-        drop(self.run.take());
+        drop(self.round.take());
         lock_read(&self.reader).input = None;
         // The native Close releases its chunks: what stays charged is the
         // pages still alive, until they are dropped.
@@ -3695,9 +3714,9 @@ fn lock_read(reader: &Mutex<FragmentRead>) -> std::sync::MutexGuard<'_, Fragment
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The fragment's native child as the run's read service calls it, on
-/// whichever thread runs the read step: in a strictly on-demand run of one
-/// task, usually the SQL session thread waiting for the page.
+/// The fragment's native child: with one task the thread in Next reads it
+/// (`SerialRun`), with several the run's read service, on whichever thread
+/// runs the read step.
 struct FragmentRead {
     reader: Option<Box<dyn Executor>>,
     statement: crate::StatementMemory,
@@ -3971,6 +3990,9 @@ struct SqlFragment {
     label: &'static str,
     ids: Arc<str>,
     sql_error: Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
+    // The run of one task, for all openings. Its pages are dropped before
+    // `run` releases their charges.
+    serial: Option<SerialRun>,
     run: Option<Run>,
     output_check: OutputCheck,
     // The fragment's conversions in and out, which its root reports
@@ -4876,23 +4898,33 @@ impl SqlFragment {
         Ok(())
     }
 
+    /// Ends this opening's run and releases its input. The run's drop takes
+    /// the reader lock, and so may a read step it waits for: the caller must
+    /// not hold that lock.
+    fn stop(&mut self) {
+        if let Some(serial) = &mut self.serial {
+            serial.close();
+        }
+        self.run = None;
+    }
+
     fn start(&mut self, values: inner::Bindings) -> Result<(), ExecError> {
-        // A reopen without a close first joins the previous run and releases
-        // its input. The run's drop takes the reader lock, and so may a read
-        // step it waits for: join it before this thread takes that lock.
-        drop(self.run.take());
+        // A reopen without a close.
+        self.stop();
         let mut opening = self.configure(values)?;
         let tasks = self.tasks;
         let options = || host_run::RunOptions {
-            on_demand: tasks == 1,
+            on_demand: false,
             step_events: true,
             fill: 0,
         };
-        // Renew the native reader's private scope before a reopen can send
-        // a request. The round is still unspawned while the reader opens.
+        // Several tasks: renew the native reader's private scope before a
+        // reopen can send a request. The round is still unspawned while the
+        // reader opens.
         let prepared = self
             .inner
             .as_mut()
+            .filter(|_| tasks > 1)
             .map(|inner| inner.begin(&self.statement, options()))
             .transpose()?;
         // A supplied child arrives opened (`inner::Child::Fresh`).
@@ -4922,76 +4954,8 @@ impl SqlFragment {
             first_next_floors,
             ..
         } = opening;
-        // One task reads only while the writer waits for its page. Several
-        // read ahead of it, as the native ProjectionExec's workers do, and
-        // hand it their pages in read order, one page per writer Next from
-        // the one-page outlet: its chunks are the native child's, as from
-        // the native ProjectionExec. Like the native workers, they read
-        // nothing before the first Next: their reads are held from here
-        // until then (`limit_reads(0)`). Each task holds at most one page
-        // read and not yet taken by the writer, the one in the outlet
-        // included (`hold_pages_until_taken`): at most `tasks` child chunks
-        // are in flight, each of at most the required rows of the Next
-        // current at its read. The native ProjectionExec (projection.rs
-        // `take_parallel_chunks`) holds at most one output chunk per worker
-        // fetched and not yet returned to its parent, so at most `workers`
-        // child chunks. It fetches only inside its parent's Next, at most
-        // `workers - 1` ahead once a Next returned; the tasks also read
-        // between two Nexts, up to `tasks` ahead: at most one chunk more
-        // than native while the writer is outside Next.
-        let (statement_run, host) = prepared.unwrap_or_else(|| {
-            let run_statement = self.statement.clone().with_coprocessor_worker_scope();
-            let round = StatementRound::open(&run_statement, options());
-            let host = round.host("tidb-tiforth-reader", 1);
-            (round, host)
-        });
-        let native: Arc<Mutex<dyn NativeRead>> = reader.clone();
-        let source = host.input::<TiForthTypes>("fragment reader", native);
-        let input = source.clone();
-        let sink = host.outlet::<TiForthTypes>(tasks, &memory, None);
-        let pipes = if tasks > 1 {
-            // Set before the run starts, so no task's request starts a read.
-            input.limit_reads(0);
-            host.release_in_order(tasks);
-            source.in_order();
-            host.hold_pages_until_taken();
-            // A failed input fails the run in input order, with its own
-            // task's error, as the native ProjectionExec's earliest one.
-            InputOrderedPipe::wrap(
-                pipes,
-                tasks,
-                &host.input_ordered_failure(),
-                &self.statement,
-                &self.sql_error,
-            )
-        } else {
-            pipes
-        };
-        let statement = self.statement.clone();
-        let sql_error = self.sql_error.clone();
-        statement_run.spawn(async move {
-            let pipeline = broken_pipeline::Pipeline::new(
-                "streaming expression fragment",
-                vec![broken_pipeline::PipelineChannel::new(source, pipes)],
-                sink,
-            );
-            let result = host
-                .run(&pipeline, tasks, &host_run::context::<TiForthTypes>())
-                .await;
-            drop(pipeline);
-            host.join().await;
-            result.map(drop).map_err(|error| {
-                sql_error
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .map(ExecError::Mysql)
-                    .unwrap_or_else(|| run_error(&statement, error))
-            })
-        });
-        self.run = Some(Run {
-            run: Some(statement_run),
-            input,
+        let run = self.run.insert(Run {
+            round: None,
             reader,
             meters,
             pages: 0,
@@ -5004,6 +4968,74 @@ impl SqlFragment {
             floors,
             first_next_floors,
         });
+        if tasks == 1 {
+            // One task reads only while the writer waits for its page.
+            self.serial
+                .get_or_insert_with(|| SerialRun::new("expression fragment", &self.statement))
+                .open(None, pipes, memory)
+                .map_err(|error| run_error(&self.statement, error))?;
+        } else {
+            // Several read ahead of it, as the native ProjectionExec's
+            // workers do, and hand it their pages in read order, one page
+            // per writer Next from the one-page outlet: its chunks are the
+            // native child's, as from the native ProjectionExec. Like the
+            // native workers, they read nothing before the first Next: their
+            // reads are held from here until then (`limit_reads(0)`). Each
+            // task holds at most one page read and not yet taken by the
+            // writer, the one in the outlet included
+            // (`hold_pages_until_taken`): at most `tasks` child chunks are
+            // in flight, each of at most the required rows of the Next
+            // current at its read. The native ProjectionExec (projection.rs
+            // `take_parallel_chunks`) holds at most one output chunk per
+            // worker fetched and not yet returned to its parent, so at most
+            // `workers` child chunks. It fetches only inside its parent's
+            // Next, at most `workers - 1` ahead once a Next returned; the
+            // tasks also read between two Nexts, up to `tasks` ahead: at
+            // most one chunk more than native while the writer is outside
+            // Next.
+            let (round, host) = prepared.unwrap_or_else(|| {
+                let run_statement = self.statement.clone().with_coprocessor_worker_scope();
+                let round = StatementRound::open(&run_statement, options());
+                let host = round.host("tidb-tiforth-reader", 1);
+                (round, host)
+            });
+            let native: Arc<Mutex<dyn NativeRead>> = run.reader.clone();
+            let source = host.input::<TiForthTypes>("fragment reader", native);
+            let input = source.clone();
+            let sink = host.outlet::<TiForthTypes>(tasks, &memory, None);
+            // Set before the run starts, so no task's request starts a read.
+            input.limit_reads(0);
+            host.release_in_order(tasks);
+            source.in_order();
+            host.hold_pages_until_taken();
+            // A failed input fails the run in input order, with its own
+            // task's error, as the native ProjectionExec's earliest one.
+            let pipes = InputOrderedPipe::wrap(
+                pipes,
+                tasks,
+                &host.input_ordered_failure(),
+                &self.statement,
+                &self.sql_error,
+            );
+            let statement = self.statement.clone();
+            let sql_error = self.sql_error.clone();
+            round.spawn(async move {
+                let pipeline = broken_pipeline::Pipeline::new(
+                    "streaming expression fragment",
+                    vec![broken_pipeline::PipelineChannel::new(source, pipes)],
+                    sink,
+                );
+                let result = host
+                    .run(&pipeline, tasks, &host_run::context::<TiForthTypes>())
+                    .await;
+                drop(pipeline);
+                host.join().await;
+                result
+                    .map(drop)
+                    .map_err(|error| fragment_error(&statement, &sql_error, error))
+            });
+            run.round = Some((round, input));
+        }
         #[cfg(test)]
         if !self.binding.signatures.is_empty() {
             crate::host_parity::trace(format_args!(
@@ -5080,11 +5112,11 @@ impl SqlFragment {
         if let Some(meter) = run.meters.last() {
             *meter.parent.lock().unwrap() = next_io;
         }
-        if std::mem::take(&mut run.reads_held_until_next) {
+        let first = std::mem::take(&mut run.reads_held_until_next);
+        if let Some((_, input)) = run.round.as_ref().filter(|_| first) {
             // The first Next: the tasks start reading, with its read limit.
-            run.input.unlimit_reads();
+            input.unlimit_reads();
         }
-        let statement_run = run.run.as_mut().expect("an open run");
         let own_rows = {
             let reader = lock_read(&run.reader);
             let input = reader.input.as_ref().expect("an open fragment input");
@@ -5095,9 +5127,18 @@ impl SqlFragment {
         let selects = self.binding.stages.iter().any(FragmentStage::is_selection);
         let mut remaining = if selects { limit } else { NonZeroUsize::MAX };
         let read_failed = || lock_read(&run.reader).read_failed();
+        let mut take = |rows| match (&mut run.round, &mut self.serial) {
+            (Some((round, _)), _) => round.take(rows),
+            (None, Some(serial)) => serial.take(
+                rows,
+                || lock_read(&run.reader).read(),
+                |error| fragment_error(statement, &self.sql_error, error),
+            ),
+            (None, None) => Err(ExecError::internal("TiForth SQL fragment is not open")),
+        };
         loop {
             let reported = ctx.warning_count();
-            let (page, rows) = match statement_run.take(remaining.get()) {
+            let (page, rows) = match take(remaining.get()) {
                 Ok(Some(taken)) => taken,
                 Ok(None) => break,
                 Err(error) => {
@@ -5229,7 +5270,7 @@ impl SqlFragment {
     // batch; the stopped read service admits no further native calls.
     // Never hold the child lock while joining its producer.
     fn finish_inner(&mut self) -> Result<(), ExecError> {
-        self.run = None;
+        self.stop();
         let inner = self.inner.as_mut().expect("a reopenable executor");
         let joined = inner.wait();
         let mut child = lock_read(&self.reader);
@@ -5308,7 +5349,7 @@ impl Executor for SqlFragment {
         if self.inner.is_some() {
             return self.finish_inner();
         }
-        self.run = None;
+        self.stop();
         lock_read(&self.reader)
             .reader
             .as_deref_mut()

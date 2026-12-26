@@ -12,7 +12,8 @@ struct Counts {
     reads: AtomicUsize,
     closes: AtomicUsize,
     drops: AtomicUsize,
-    lanes: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    // The threads that call its Next.
+    readers: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
 }
 
 impl Counts {
@@ -66,10 +67,7 @@ impl Executor for ChildRows {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         let read = self.counts.reads.fetch_add(1, Ordering::SeqCst) + 1;
-        let thread = std::thread::current();
-        if thread.name() == Some("tidb-tiforth-inner-io") {
-            lock(&self.counts.lanes).insert(thread.id());
-        }
+        lock(&self.counts.readers).insert(std::thread::current().id());
         req.reset();
         if self.fail_on_read == Some(read) {
             return Err(ExecError::internal("inner input data error"));
@@ -150,10 +148,8 @@ fn retained() -> Result<(Child, Bindings), ExecError> {
 }
 
 #[test]
-fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
+fn early_close_and_hundreds_of_opens_reuse_the_template() {
     in_time(Duration::from_secs(30), || {
-        // On this dedicated thread, require a real I/O pull on every read.
-        host_run::writer_takes_no_steps(true);
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(
             SpillStorage::open(SpillStorageSpec {
@@ -233,7 +229,7 @@ fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
                 baseline,
                 "reservation/file left after round {round}"
             );
-            assert_eq!(inner::build_counts(), (before.0 + 1, before.1 + 1));
+            assert_eq!(inner::build_counts(), (before.0 + 1, before.1));
             // One floor, one child chunk, no new attached trackers per open.
             assert_eq!(trackers(), initial + 2);
             if round == 0 {
@@ -244,7 +240,9 @@ fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
         // Early close makes no further request. Each complete round reads
         // two chunks and the end.
         assert_eq!(counts.seen(), [257, 1 + 256 * 3, 257, 1]);
-        assert_eq!(lock(&counts.lanes).len(), 1);
+        // One task has no thread for its reads.
+        let caller = std::thread::current().id();
+        assert_eq!(*lock(&counts.readers), [caller].into());
     });
 }
 
@@ -499,7 +497,7 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
         executor.close().unwrap();
         assert_eq!(counts.reads.load(Ordering::SeqCst), reads);
     }
-    assert_eq!(inner::build_counts(), (before.0 + 1, before.1 + 1));
+    assert_eq!(inner::build_counts(), (before.0 + 1, before.1));
 }
 
 #[test]
@@ -614,7 +612,7 @@ fn provider_and_data_errors_are_local_to_a_round() {
         (1..=64).map(|n| (n, 1)).collect::<Vec<_>>()
     );
     executor.close().unwrap();
-    assert_eq!(inner::build_counts(), (before.0 + 1, before.1 + 1));
+    assert_eq!(inner::build_counts(), (before.0 + 1, before.1));
 }
 
 /// An index join task's reader arrives opened (#36): when the worker's
@@ -722,7 +720,7 @@ fn a_different_child_schema_is_rejected_closed_and_does_not_rebind() {
     );
     drop(executor);
     assert_eq!(counts.seen(), [3, 3, 3, 3]);
-    assert_eq!(inner::build_counts(), (before.0 + 1, before.1 + 1));
+    assert_eq!(inner::build_counts(), (before.0 + 1, before.1));
 }
 
 #[test]

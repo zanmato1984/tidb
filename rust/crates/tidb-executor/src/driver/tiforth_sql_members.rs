@@ -377,6 +377,13 @@ impl OpenInput {
         self.members.reader.clone()
     }
 
+    /// Reads it on this thread.
+    pub(in crate::driver::physical_builder) fn read(
+        &self,
+    ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+        lock_read(&self.members.reader).read()
+    }
+
     /// Charges `tracker`, the aggregate's, for the chunk the native HashAgg
     /// reads its child into, which no row of the segment passes through.
     pub(in crate::driver::physical_builder) fn charge_chunk(

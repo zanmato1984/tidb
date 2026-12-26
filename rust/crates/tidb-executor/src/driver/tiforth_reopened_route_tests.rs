@@ -258,7 +258,7 @@ fn reopened_routes_match_go() {
         assert_eq!(on.rows, go_rows, "{name}: route on");
         if name == "apply_stream_agg_sum" {
             let after = tiforth_sql_projection::inner::build_counts();
-            assert_eq!(after.1 - before.1, 1, "one lane for all {opens} opens");
+            assert_eq!(after.1, before.1, "one task reads on the calling thread");
         }
     }
 }
