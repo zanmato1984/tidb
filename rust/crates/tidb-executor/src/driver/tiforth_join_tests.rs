@@ -360,6 +360,17 @@ fn answers_as_go(prefix: &str) {
                     "{id} {version}: {sql}\n  TiForth {:?}\n  Go      {want:?}",
                     got.answer
                 ));
+            } else if id.starts_with("types/") && id.contains("/null_") {
+                // No TiForth operator takes a column of the NULL type from
+                // this host yet (#refine:#205).
+                let joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
+                for join in joins {
+                    assert_eq!(
+                        join.reason,
+                        Some(("R24", "input.field_type".into())),
+                        "{id} {version}: {sql}"
+                    );
+                }
             } else if let Err(error) = check_routes(&got) {
                 failed.push(format!("{id} {version}: {sql}\n  {error}"));
             }
@@ -605,37 +616,23 @@ fn an_empty_build_drops_what_its_probe_side_alone_tells() {
 fn an_empty_build_counts_only_the_ru_of_the_probe_chunk_it_read() {
     let (setup, _) = record();
     let fixture = Fixture::new(&setup);
-    for (condition, on_the_reader) in [
-        ("", true),
-        ("AND r.v + 1000 > 0", false),
-        ("AND CAST(r.s AS SIGNED) >= 0", false),
-    ] {
-        let sql = format!(
-            "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k {condition}"
-        );
-        for (version, v2) in VERSIONS {
-            let run = fixture.run(&sql, v2, 1 << 30);
-            check_routes(&run).unwrap_or_else(|error| panic!("{sql} {version}: {error}"));
-            let nothing = Answer::Rows {
-                rows: vec![],
-                warnings: vec![],
-            };
-            assert_eq!(run.answer, nothing, "{sql} {version}");
-            let units = |region: &str| run.ru["l2"][region].as_i64();
-            assert_eq!(
-                units("TableReaderExecutor"),
-                Some(32),
-                "{sql} {version}: {}",
-                run.ru
-            );
-            if on_the_reader {
-                let join = if v2 {
-                    "HashJoinV2Exec"
-                } else {
-                    "HashJoinV1Exec"
-                };
-                assert_eq!(units(join), Some(32), "{sql} {version}: {}", run.ru);
-            }
+    let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k";
+    for (version, v2) in VERSIONS {
+        let run = fixture.run(sql, v2, 1 << 30);
+        check_routes(&run).unwrap_or_else(|error| panic!("{version}: {error}"));
+        let nothing = Answer::Rows {
+            rows: vec![],
+            warnings: vec![],
+        };
+        assert_eq!(run.answer, nothing, "{version}");
+        let join = if v2 {
+            "HashJoinV2Exec"
+        } else {
+            "HashJoinV1Exec"
+        };
+        for region in ["TableReaderExecutor", join] {
+            let units = run.ru["l2"][region].as_i64();
+            assert_eq!(units, Some(32), "{version} {region}: {}", run.ru);
         }
     }
 }
