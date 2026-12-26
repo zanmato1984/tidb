@@ -3,13 +3,14 @@
 //! Where `physical_optimize` ends, the [`Segmenter`] of the statement that
 //! planned a plan plans its TiForth calls and cuts it: once for every
 //! execution of the plan, it decides which Selection, Projection, Limit,
-//! HashAgg and HashJoin nodes TiForth runs, chains them into segments, binds
-//! each segment and marks every node it decides ([`TiForthMark`]). A host
-//! node is marked [`TiForthMark::Host`]. Window and StreamAgg are still
-//! routed while the executor is built, and stay unmarked, as every other
-//! operator with no TiForth form does. The executor builds a segment root by
-//! lowering its segment ([`lower`]): once per execution, for its memory,
-//! values and correlated cells; it builds no member.
+//! HashAgg, HashJoin and MergeJoin nodes TiForth runs, chains them into
+//! segments, binds each segment and marks every node it decides
+//! ([`TiForthMark`]). A host node is marked [`TiForthMark::Host`]. Window
+//! and StreamAgg are still routed while the executor is built, and stay
+//! unmarked, as every other operator with no TiForth form does. The executor
+//! builds a segment root by lowering its segment ([`lower`]): once per
+//! execution, for its memory, values and correlated cells; it builds no
+//! member.
 //!
 //! The cut makes two passes over the plan, its CTE parts and its Shuffle
 //! data sources included. Going down, it gives each node its [`Context`]:
@@ -26,11 +27,11 @@
 //! Limits and at most one HashAgg, each bound over the output of the one
 //! below it. The members below the HashAgg are its input pipes, those above
 //! it its result pipes. A member that cannot join the chain below it starts
-//! its own segment over that one and records why ([`CHAIN_CUTS`]). A
-//! HashJoin starts a segment over its two children's output (#refine:#202)
-//! and is decided before them: one TiForth runs reads both on its own lane,
-//! and so decides their [`Context`]. A child's segment of Selections and
-//! Projections alone then joins the HashJoin's, which binds again over what
+//! its own segment over that one and records why ([`CHAIN_CUTS`]). A join
+//! starts a segment over its two children's output (#refine:#202) and is
+//! decided before them: one TiForth runs reads both on its own lane, and so
+//! decides their [`Context`]. A child's segment of Selections and
+//! Projections alone then joins the join's, which binds again over what
 //! they declare: they are that side's first pipes, on its tasks. The members
 //! above it in the chain are its result pipes, on its probe tasks, up to the
 //! segment's HashAgg.
@@ -45,7 +46,9 @@
 #[cfg(feature = "tiforth")]
 use super::tiforth_routes::OrDecline;
 #[cfg(feature = "tiforth")]
-use super::tiforth_sql_projection::hashjoin::binding::{self as join_binding, PlannedJoin};
+use super::tiforth_sql_projection::hashjoin::binding::{
+    self as join_binding, JoinNode, PlannedJoin,
+};
 use super::*;
 #[cfg(feature = "tiforth")]
 use tidb_planner_core_operator_physicalop::{TiForthCut, TiForthMark, TiForthSegment};
@@ -114,7 +117,7 @@ pub(super) fn refresh(
 #[cfg(all(test, feature = "tiforth"))]
 thread_local!(pub(super) static EXECUTION_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-/// While it lives, this thread's cuts keep every HashJoin native: what runs
+/// While it lives, this thread's cuts keep every join native: what runs
 /// below a native join is tested with it, as a join the cut declines leaves
 /// it.
 #[cfg(all(test, feature = "tiforth"))]
@@ -260,7 +263,7 @@ impl CutInputs {
     ) -> Self {
         let gates = native_hash_agg(&[], ctx).gates;
         let mut parameters = Vec::new();
-        collect_parameter_types(plan, &mut parameters);
+        collect_parameter_types(plan, ctx, &mut parameters);
         let has_parameters = !parameters.is_empty();
         let mut recursive_entries = Vec::new();
         collect_recursive_entries(plan, ctx, role, &mut false, &mut recursive_entries);
@@ -294,11 +297,12 @@ impl TiForthCut for CutInputs {
 }
 
 /// The types the parameters and deferred constants of `plan`'s Projections,
-/// Selections and HashJoins bind with, its CTE parts' and Shuffle data
+/// Selections and joins bind with, its CTE parts' and Shuffle data
 /// sources' included.
 #[cfg(feature = "tiforth")]
 fn collect_parameter_types(
     plan: &PhysicalPlan,
+    ctx: &crate::StmtContext,
     types: &mut Vec<tidb_expr::tiforth_binding::BoundParameter>,
 ) {
     match plan {
@@ -308,15 +312,15 @@ fn collect_parameter_types(
         PhysicalPlan::Selection(selection) => {
             tidb_expr::tiforth_binding::parameter_types(&selection.conditions, types);
         }
-        PhysicalPlan::HashJoin(join) => {
-            for conditions in PlannedJoin::condition_lists(join) {
+        _ => {
+            let lists = JoinNode::of(plan, ctx).map(|join| join.condition_lists());
+            for conditions in lists.into_iter().flatten() {
                 tidb_expr::tiforth_binding::parameter_types(conditions, types);
             }
         }
-        _ => {}
     }
     for part in parts(plan) {
-        collect_parameter_types(part, types);
+        collect_parameter_types(part, ctx, types);
     }
 }
 
@@ -438,7 +442,7 @@ impl Context {
         }
     }
 
-    /// Below a HashJoin TiForth runs in `context`: its children are read on
+    /// Below a join TiForth runs in `context`: its children are read on
     /// the join's own lane, which opens them again with it.
     fn on_join_lane(context: Self) -> Self {
         Self {
@@ -466,8 +470,13 @@ impl Context {
     }
 }
 
-/// The operators a segment holds. A HashJoin, over two children, only
-/// starts one ([`Operator::of`]).
+/// The reason, where it is not its operator's own, and the cause a binder
+/// noted as it declined (`tiforth_routes::noted`).
+#[cfg(feature = "tiforth")]
+type Noted = (Option<&'static str>, tiforth_routes::Cause);
+
+/// The operators a segment holds. A join, over two children, only starts
+/// one ([`Operator::of`], [`Operator::of_join`]).
 #[cfg(feature = "tiforth")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operator {
@@ -476,6 +485,7 @@ enum Operator {
     Limit,
     HashAgg,
     HashJoin,
+    MergeJoin,
 }
 
 #[cfg(feature = "tiforth")]
@@ -491,6 +501,25 @@ impl Operator {
         }
     }
 
+    fn of_join(plan: &PhysicalPlan) -> Option<Self> {
+        match plan {
+            PhysicalPlan::HashJoin(_) => Some(Self::HashJoin),
+            PhysicalPlan::MergeJoin(_) => Some(Self::MergeJoin),
+            _ => None,
+        }
+    }
+
+    /// What the joins' shared binder noted as a HashJoin's, as this join's.
+    fn named(self, (reason, cause): Noted) -> Noted {
+        let cause = match (self, cause.strip_prefix("hashjoin.")) {
+            (Self::MergeJoin, Some(rest)) => {
+                tiforth_routes::Cause::Owned(format!("merge_join.{rest}"))
+            }
+            _ => cause,
+        };
+        (reason, cause)
+    }
+
     /// The reason of a binding that declined at a check that noted none.
     const fn reason(self) -> &'static str {
         match self {
@@ -499,6 +528,7 @@ impl Operator {
             Self::Limit => "R44",
             Self::HashAgg => "R38",
             Self::HashJoin => "R41",
+            Self::MergeJoin => "R52",
         }
     }
 }
@@ -512,7 +542,7 @@ impl StatementRole {
             Self::Query => Ok(()),
             Self::InsertSource => match operator {
                 Operator::Selection | Operator::Projection => Ok(()),
-                Operator::Limit | Operator::HashAgg | Operator::HashJoin => {
+                Operator::Limit | Operator::HashAgg | Operator::HashJoin | Operator::MergeJoin => {
                     Err(("R10", "policy.dml_source"))
                 }
             },
@@ -552,13 +582,13 @@ struct Cutter<'a> {
 }
 
 /// A segment the cut is building: bound members over a native input, or
-/// over a HashJoin and its two, which a bound parent can still join.
+/// over a join and its two, which a bound parent can still join.
 #[cfg(feature = "tiforth")]
 struct Open {
     /// From the lowest member up: the last is the root so far.
     members: Vec<Member>,
-    /// The members on each side of the HashJoin it starts with, from the
-    /// lowest up.
+    /// The members on each side of the join it starts with, from the lowest
+    /// up.
     sides: [Vec<Member>; 2],
     reopen: Option<Reopen>,
     /// The output its top member hands a member above it (C1b), where
@@ -577,9 +607,9 @@ struct Open {
 ///   such a Projection, or a HashAgg of several input tasks, over a Limit.
 ///   The tasks would reach TiForth's Limit in no order, and it counts rows
 ///   as they come; one task would take the native workers' parallelism
-///   away. Also a Projection of more tasks than probe the HashJoin below it,
-///   or a HashAgg of other input tasks: they would run on the probe's. And a
-///   Projection of more tasks than read the side of the HashJoin it is on.
+///   away. Also a Projection of more tasks than probe the join below it, or
+///   a HashAgg of other input tasks: they would run on the probe's. And a
+///   Projection of more tasks than read the side of the join it is on.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
 /// - `segment.chain_session`: a Projection that depends on a session effect
@@ -588,13 +618,13 @@ struct Open {
 ///   evaluates; and TiForth runs a member that asks for a host service, a
 ///   session effect or not, on one task, which a HashAgg of several input
 ///   tasks above it, or of several merge tasks below it, is not, nor the
-///   probe tasks of a HashJoin below it, nor several tasks that read a side
-///   of one. A HashJoin reads its sides at once: the session effects of a
+///   probe tasks of a join below it, nor several tasks that read a side of
+///   one. A HashJoin reads its sides at once: the session effects of a
 ///   member on one stay in its own segment.
 /// - `segment.chain_shape`: a HashAgg over another one's result, or a Limit
-///   over a HashJoin: the native Limit stops reading the join once it has
-///   its rows. Also a HashJoin over a segment of other members than
-///   Selections and Projections.
+///   over a join: the native Limit stops reading the join once it has its
+///   rows. Also a join over a segment of other members than Selections and
+///   Projections.
 #[cfg(feature = "tiforth")]
 pub(super) const CHAIN_CUTS: [&str; 4] = [
     "segment.chain_tasks",
@@ -653,7 +683,8 @@ enum BoundMember {
     },
     HashAgg(tiforth_sql_count::PlannedAggregate),
     /// The lowest member of its segment, over two native inputs.
-    HashJoin(Box<PlannedJoin>),
+    /// A HashJoin or a MergeJoin.
+    Join(Box<PlannedJoin>),
 }
 
 /// What the cut decides for one capable node.
@@ -674,7 +705,7 @@ enum Decision {
 
 #[cfg(feature = "tiforth")]
 impl Open {
-    /// Why its members cannot be those of a HashJoin's segment on the side
+    /// Why its members cannot be those of a join's segment on the side
     /// the join reads with `tasks` tasks, if they cannot ([`CHAIN_CUTS`]).
     fn side_cut(&self, tasks: std::num::NonZeroUsize) -> Option<&'static str> {
         for member in &self.members {
@@ -700,13 +731,10 @@ impl Open {
     }
 
     /// The members a member over them joins into one fragment: those above
-    /// its HashAgg or, without one, its HashJoin.
+    /// its HashAgg or, without one, its join.
     fn fragment(&self) -> &[Member] {
         let below = self.members.iter().rposition(|member| {
-            matches!(
-                member.bound,
-                BoundMember::HashAgg(_) | BoundMember::HashJoin(_)
-            )
+            matches!(member.bound, BoundMember::HashAgg(_) | BoundMember::Join(_))
         });
         &self.members[below.map_or(0, |at| at + 1)..]
     }
@@ -726,11 +754,11 @@ impl Open {
     }
 
     /// The tasks a member over it runs on, where they are the probe tasks of
-    /// its HashJoin.
+    /// its join.
     fn probe_tasks(&self) -> Option<std::num::NonZeroUsize> {
         match self.members.first() {
             Some(Member {
-                bound: BoundMember::HashJoin(join),
+                bound: BoundMember::Join(join),
                 ..
             }) if !self.has_aggregate() => Some(join.probe_tasks()),
             _ => None,
@@ -826,10 +854,9 @@ impl Cutter<'_> {
             _ => {}
         }
         // Decided before its children, whose contexts depend on it.
-        let join = match plan {
-            PhysicalPlan::HashJoin(_) => Some(self.decide_hash_join(plan, context)?),
-            _ => None,
-        };
+        let join = Operator::of_join(plan)
+            .map(|operator| self.decide_join(plan, operator, context))
+            .transpose()?;
         let contexts = (0..plan.children().len())
             .map(|index| match join {
                 Some(Decision::Bound { .. }) => Context::on_join_lane(context),
@@ -930,7 +957,7 @@ impl Cutter<'_> {
         }
     }
 
-    /// `open`, the segment of the HashJoin `plan` bound over its children's
+    /// `open`, the segment of the join `plan` bound over its children's
     /// native output, joined by those of the children's segments `opens`
     /// that can be its sides, the join bound again over what they declare.
     /// The others are closed, and the first cause recorded.
@@ -941,10 +968,9 @@ impl Cutter<'_> {
         mut open: Open,
         mut opens: Vec<Option<Open>>,
     ) -> Result<Open, DriverError> {
-        let Some(BoundMember::HashJoin(native)) = open.members.first().map(|join| &join.bound)
-        else {
+        let Some(BoundMember::Join(native)) = open.members.first().map(|join| &join.bound) else {
             return Err(DriverError::from(crate::ExecError::internal(
-                "a TiForth HashJoin segment starts with another member",
+                "a TiForth join segment starts with another member",
             )));
         };
         let mut declared = [None, None];
@@ -969,11 +995,11 @@ impl Cutter<'_> {
         if declared.iter().any(Option::is_some) {
             // A decline is not the join's: it stays bound over the native
             // output.
-            let (bound, _) = tiforth_routes::noted(|| self.bind_hash_join(plan, context, declared));
+            let (bound, _) = tiforth_routes::noted(|| self.bind_join(plan, context, declared));
             match bound? {
                 Some(join) => {
                     open.output = join.output(&meta(self.ctx, plan, plan_schema(plan)?));
-                    open.members[0].bound = BoundMember::HashJoin(Box::new(join));
+                    open.members[0].bound = BoundMember::Join(Box::new(join));
                     for (side, below) in open.sides.iter_mut().zip(&mut opens) {
                         *side = below.take().map_or_else(Vec::new, |below| below.members);
                     }
@@ -1186,10 +1212,7 @@ impl Cutter<'_> {
     }
 
     /// A `operator` whose binder declined at the check it `noted`.
-    fn declined(
-        operator: Operator,
-        noted: Option<(Option<&'static str>, tiforth_routes::Cause)>,
-    ) -> Decision {
+    fn declined(operator: Operator, noted: Option<Noted>) -> Decision {
         match noted {
             Some((reason, cause)) => Decision::Native(reason.unwrap_or(operator.reason()), cause),
             None => Decision::Native(
@@ -1199,13 +1222,13 @@ impl Cutter<'_> {
         }
     }
 
-    /// The decision for the HashJoin `plan` in `context`.
-    fn decide_hash_join(
+    /// The decision for the join `plan`, a `operator`, in `context`.
+    fn decide_join(
         &self,
         plan: &PhysicalPlan,
+        operator: Operator,
         context: Context,
     ) -> Result<Decision, DriverError> {
-        let operator = Operator::HashJoin;
         if let Some(decision) = self.decided_unbound(operator, context) {
             return Ok(decision);
         }
@@ -1215,45 +1238,44 @@ impl Cutter<'_> {
             return Ok(Decision::Native("R55", cause));
         }
         let native = [None, None];
-        let (bound, noted) = tiforth_routes::noted(|| self.bind_hash_join(plan, context, native));
+        let (bound, noted) = tiforth_routes::noted(|| self.bind_join(plan, context, native));
         let Some(join) = bound? else {
-            return Ok(Self::declined(operator, noted));
+            return Ok(Self::declined(
+                operator,
+                noted.map(|noted| operator.named(noted)),
+            ));
         };
         Ok(Decision::Bound {
             output: join.output(&meta(self.ctx, plan, plan_schema(plan)?)),
             member: Member {
                 plan_id: plan.id(),
-                bound: BoundMember::HashJoin(Box::new(join)),
+                bound: BoundMember::Join(Box::new(join)),
             },
             join: false,
             cut: None,
         })
     }
 
-    /// The HashJoin `plan` bound over what its children's executors produce,
-    /// or, on a side with members of its segment, what the top one of them
-    /// declares, in `sides`.
-    fn bind_hash_join(
+    /// The join `plan` bound over what its children's executors produce, or,
+    /// on a side with members of its segment, what the top one of them
+    /// declares, in `sides`. It notes its declines as a HashJoin's.
+    fn bind_join(
         &self,
         plan: &PhysicalPlan,
         context: Context,
         sides: [Option<tiforth_sql_projection::MemberOutput>; 2],
     ) -> Result<Option<PlannedJoin>, DriverError> {
-        let (PhysicalPlan::HashJoin(join), [left, right]) = (plan, plan.children()) else {
+        let (Some(join), [left, right]) = (JoinNode::of(plan, self.ctx), plan.children()) else {
             return Ok(tiforth_routes::decline("hashjoin.child_count"));
         };
         let left = meta(self.ctx, left, executor_schema(left)?);
         let right = meta(self.ctx, right, executor_schema(right)?);
-        let outer = if join.inner_child_idx == 0 {
-            &right
-        } else {
-            &left
-        };
-        let outer = self.expressions(join_binding::outer_conditions(join), outer.schema())?;
+        let outer = if join.inner() == 0 { &right } else { &left };
+        let outer = self.expressions(join.outer_conditions(), outer.schema())?;
         let columns = [&left, &right].map(|side| &side.schema().columns);
         let both = Schema::new(columns.into_iter().flatten().cloned().collect());
-        let pairs = self.expressions(&join.other_conditions, &both)?;
-        join_binding::plan_hash_join(
+        let pairs = self.expressions(join.pair_conditions, &both)?;
+        join_binding::plan_join(
             plan,
             join,
             [&left, &right],
@@ -1261,7 +1283,6 @@ impl Cutter<'_> {
             join_binding::ResolvedConditions { outer, pairs },
             self.ctx,
             self.fresh_slots(context),
-            native_hash_join_uses_v2(join, self.ctx),
         )
         .transpose()
     }
@@ -1785,7 +1806,7 @@ fn chain_nodes(root: &PhysicalPlan, count: usize) -> Result<Vec<&PhysicalPlan>, 
 }
 
 /// A bound segment: a chain of members TiForth runs as one host executor
-/// over one native input, or over the two of the HashJoin it starts with,
+/// over one native input, or over the two of the join it starts with,
 /// each below the members of the segment on that side.
 #[cfg(feature = "tiforth")]
 pub(super) struct Segment {
@@ -1793,11 +1814,11 @@ pub(super) struct Segment {
     root: i32,
     /// Root first, then down the chain.
     members: Vec<Member>,
-    /// The members on each side of the HashJoin, the lowest of `members`:
+    /// The members on each side of the join, the lowest of `members`:
     /// the join's child first.
     sides: [Vec<Member>; 2],
     /// The plan ids of the segment's native inputs: the children of the
-    /// lowest member, or of the lowest on each side of the HashJoin.
+    /// lowest member, or of the lowest on each side of the join.
     inputs: Vec<i32>,
     reopen: Option<Reopen>,
     /// Why its root did not chain onto the segment below it ([`CHAIN_CUTS`]).
@@ -1840,7 +1861,7 @@ impl Segment {
         chain_nodes(root, self.members.len())
     }
 
-    /// The nodes of the members on side `side` of the HashJoin `join`, the
+    /// The nodes of the members on side `side` of the join `join`, the
     /// join's child first.
     fn side_nodes<'p>(
         &self,
@@ -1851,7 +1872,7 @@ impl Segment {
             (0, _) => Ok(Vec::new()),
             (count, Some(child)) => chain_nodes(child, count),
             (_, None) => Err(DriverError::from(crate::ExecError::internal(
-                "a TiForth HashJoin has no child on a side with members",
+                "a TiForth join has no child on a side with members",
             ))),
         }
     }
@@ -1880,12 +1901,9 @@ impl Segment {
                     PhysicalPlan::HashAgg(agg) => aggregate.stale_tasks(agg, ctx),
                     _ => true,
                 },
-                BoundMember::HashJoin(bound) => match node {
-                    PhysicalPlan::HashJoin(join) => {
-                        bound.stale(join, native_hash_join_uses_v2(join, ctx))
-                    }
-                    _ => true,
-                },
+                BoundMember::Join(bound) => {
+                    JoinNode::of(node, ctx).is_none_or(|join| bound.stale(join))
+                }
                 BoundMember::Selection(_) | BoundMember::Limit { .. } => false,
             };
             if stale {
@@ -1896,7 +1914,7 @@ impl Segment {
     }
 
     /// The members of a fragment segment with their bindings, root first;
-    /// `None` for one with a HashAgg or a HashJoin.
+    /// `None` for one with a HashAgg or a join.
     fn fragment<'a>(
         &'a self,
         root: &'a PhysicalPlan,
@@ -1905,7 +1923,7 @@ impl Segment {
     }
 
     /// The fragment `members` of the nodes `nodes` with their bindings;
-    /// `None` when one is a HashAgg or a HashJoin.
+    /// `None` when one is a HashAgg or a join.
     fn fragment_of<'a>(
         nodes: &[&'a PhysicalPlan],
         members: &'a [Member],
@@ -1919,7 +1937,7 @@ impl Segment {
                     Some((node, Some(binding)))
                 }
                 BoundMember::Limit { .. } => Some((node, None)),
-                BoundMember::HashAgg(_) | BoundMember::HashJoin(_) => None,
+                BoundMember::HashAgg(_) | BoundMember::Join(_) => None,
             })
             .collect()
     }
@@ -1959,7 +1977,7 @@ impl std::fmt::Debug for Member {
                 member.field("offset", offset).field("count", count)
             }
             BoundMember::HashAgg(aggregate) => member.field("hash_agg", aggregate),
-            BoundMember::HashJoin(join) => member.field("hashjoin", join),
+            BoundMember::Join(join) => member.field("join", join),
         };
         member.finish()
     }
@@ -2012,12 +2030,12 @@ pub(super) fn lower(
     let lowest = nodes[nodes.len() - 1];
     let join = match segment.members.last() {
         Some(Member {
-            bound: BoundMember::HashJoin(join),
+            bound: BoundMember::Join(join),
             ..
         }) => Some(join.as_ref()),
         _ => None,
     };
-    // The members but the HashJoin, and what the lowest of them reads.
+    // The members but the join, and what the lowest of them reads.
     let chain = nodes.len() - usize::from(join.is_some());
     let input_plan = match join {
         Some(_) => lowest,
@@ -2064,7 +2082,7 @@ pub(super) fn lower(
     };
     if let (Some(planned), None) = (join, aggregate) {
         let above = fragment(&nodes[..chain], &segment.members[..chain])?;
-        let join = lower_hash_join(segment, lowest, planned, catalog, ctx, state, input_edge)?;
+        let join = lower_join(segment, lowest, planned, catalog, ctx, state, input_edge)?;
         return tiforth_sql_projection::hashjoin::lower(
             join,
             &above,
@@ -2107,7 +2125,7 @@ pub(super) fn lower(
     let above = fragment(&nodes[..at], &segment.members[..at])?;
     let members = fragment(&nodes[at + 1..chain], &segment.members[at + 1..chain])?;
     let input = match join {
-        Some(planned) => tiforth_sql_count::SegmentInput::Join(lower_hash_join(
+        Some(planned) => tiforth_sql_count::SegmentInput::Join(lower_join(
             segment, lowest, planned, catalog, ctx, state, input_edge,
         )?),
         None => tiforth_sql_count::SegmentInput::Native(build_with_state(
@@ -2128,11 +2146,11 @@ pub(super) fn lower(
     )
 }
 
-/// The HashJoin `plan` of `segment`, on `edge`, bound as `planned`, with the
+/// The join `plan` of `segment`, on `edge`, bound as `planned`, with the
 /// segment's members on its sides over the two built native inputs, which it
 /// reads on its segment's own lane.
 #[cfg(feature = "tiforth")]
-fn lower_hash_join<'a>(
+fn lower_join<'a>(
     segment: &'a Segment,
     plan: &'a PhysicalPlan,
     planned: &'a PlannedJoin,
@@ -2143,8 +2161,8 @@ fn lower_hash_join<'a>(
 ) -> Result<tiforth_sql_projection::hashjoin::LoweredJoin<'a>, DriverError> {
     let internal =
         |message: &str| DriverError::from(crate::ExecError::internal(message.to_owned()));
-    let (PhysicalPlan::HashJoin(join), [left, right]) = (plan, plan.children()) else {
-        return Err(internal("a TiForth HashJoin segment holds another plan"));
+    let (Some(join), [left, right]) = (JoinNode::of(plan, ctx), plan.children()) else {
+        return Err(internal("a TiForth join segment holds another plan"));
     };
     let routes = state.routes_at(&edge);
     let probe = 1 - planned.build_index();
@@ -2159,9 +2177,9 @@ fn lower_hash_join<'a>(
         };
         let nodes = segment.side_nodes(plan, index)?;
         let members = Segment::fragment_of(&nodes, &segment.sides[index])
-            .ok_or_else(|| internal("a TiForth HashJoin side holds an unsupported member"))?;
+            .ok_or_else(|| internal("a TiForth join side holds an unsupported member"))?;
         let mut input = child;
-        let mut input_edge = child_edge(plan, child, Role::HashJoinRoute { index }, edge, routes);
+        let mut input_edge = child_edge(plan, child, Role::JoinRoute { index }, edge, routes);
         for node in nodes {
             input = only_child(node)?;
             let routes = state.routes_at(&input_edge);

@@ -1,9 +1,10 @@
-//! The SQL adapter of the core HashJoin (#refine:#202): a join bound with
-//! its plan ([`binding`]), run as two pipelines over its two sides. The
-//! members of its segment on a side are that pipeline's first pipes, over
-//! the native input of the lowest. Those above it run in the second, on its
-//! probe tasks: as its result pipes up to the host ([`SqlHashJoin`]), or into
-//! the segment's HashAgg, whose run the join is then part of ([`JoinBelow`]).
+//! The SQL adapter of the core joins (#refine:#202): a HashJoin or a
+//! MergeJoin bound with its plan ([`binding`]). A HashJoin runs as two
+//! pipelines over its two sides; a MergeJoin as one, a channel on each side.
+//! The members of its segment on a side are the first pipes there, over the
+//! native input of the lowest. Those above it follow the join, on its probe
+//! tasks: as its result pipes up to the host ([`SqlHashJoin`]), or into the
+//! segment's HashAgg, whose run the join is then part of ([`JoinBelow`]).
 
 use super::host_run::{context, HostError, NativeRead, RunHost, RunOptions, StatementRound};
 use super::inner::ReopenRounds;
@@ -17,7 +18,7 @@ use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
 use crate::driver::physical_builder::tiforth_sql_count::spill_io::NativeSpill;
 use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use crate::tiforth_hashjoin_tcp_probe::Probe;
-use binding::{JoinInput, PlannedJoin};
+use binding::{Algorithm, JoinInput, JoinNode, JoinTemplate, PlannedJoin};
 use broken_pipeline::{
     Continuation, PipeOperator, Pipeline, PipelineChannel, SharedSourceOp, SinkOperator,
     SourceOperator, Task, TaskGroup, TaskStatus,
@@ -32,6 +33,8 @@ use tiforth_operator::hash_join::{
     HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality,
     NullCondition, OutputColumn, PairCondition,
 };
+use tiforth_operator::merge_join::{MergeJoinSpill, MergeJoinTemplate};
+use tiforth_operator::spill::CheckCancel;
 use tiforth_types::{RecordBatchLayout, SqlType};
 
 #[path = "tiforth_sql_join_binding.rs"]
@@ -56,8 +59,7 @@ struct GroupTrace {
     // The rows the probe handed on while probing. The rows of the partitions
     // it wrote leave later, from its implicit source, which restores them.
     handed_on: Arc<AtomicUsize>,
-    // Host parity: the build index's first grant is refused. Only in this
-    // crate's tests and `tiforth-count-test` builds (#216).
+    // `JoinTest::fail_build`.
     #[cfg(any(test, feature = "tiforth-count-test"))]
     fail_build: Option<crate::StatementMemory>,
 }
@@ -637,17 +639,20 @@ impl NativeRead for ProbeRead {
 /// every fetch at growing capacities (`JoinExec::build_table`, Go
 /// `fetchBuildSideRows`); the native V2 build takes its `concurrency + 2`
 /// recycled chunks once as its build starts (`build_worker.rs`
-/// `split_build_chunks`), where Go takes one for every fetch.
+/// `split_build_chunks`), where Go takes one for every fetch. A MergeJoin's
+/// two sides each take one from the pool (Go `MergeJoinTable.init`'s
+/// `exec.TryNewCacheChunk`, `next_merged`'s `new_chunk`).
 pub(super) fn side_chunks(
     build: bool,
-    v2: bool,
+    algorithm: Algorithm,
     build_tasks: usize,
     meta: &ExecutorMeta,
 ) -> ChildChunks {
-    match (build, v2) {
-        (false, _) => ChildChunks::at_open(ChildChunk::First),
-        (true, false) => ChildChunks::per_read_growing(meta),
-        (true, true) => ChildChunks::at_open(ChildChunk::Pooled).holding(
+    match (algorithm, build) {
+        (Algorithm::Merge { .. }, _) => ChildChunks::at_open(ChildChunk::Pooled),
+        (Algorithm::Hash { .. }, false) => ChildChunks::at_open(ChildChunk::First),
+        (Algorithm::Hash { v2: false }, true) => ChildChunks::per_read_growing(meta),
+        (Algorithm::Hash { v2: true }, true) => ChildChunks::at_open(ChildChunk::Pooled).holding(
             meta,
             std::iter::repeat(ChunkCap::Child).take(build_tasks + 1),
         ),
@@ -659,14 +664,14 @@ pub(super) fn side_chunks(
 /// number of those the native join takes from the pool.
 fn chunks_over_members(
     build: bool,
-    v2: bool,
+    algorithm: Algorithm,
     build_tasks: usize,
     init_cap: usize,
 ) -> (usize, usize) {
-    match (build, v2) {
-        (false, _) => (0, 0),
-        (true, false) => (init_cap, 1),
-        (true, true) => (init_cap, build_tasks + 2),
+    match (algorithm, build) {
+        (Algorithm::Hash { .. }, false) => (0, 0),
+        (Algorithm::Hash { v2: false }, true) | (Algorithm::Merge { .. }, _) => (init_cap, 1),
+        (Algorithm::Hash { v2: true }, true) => (init_cap, build_tasks + 2),
     }
 }
 
@@ -745,12 +750,12 @@ impl ConditionInputs {
     }
 }
 
-/// A HashJoin of a segment as it is lowered: its node, its binding, the
+/// A join of a segment as it is lowered: its node, its binding, the
 /// segment's members on each side, the top one first, the built native input
 /// of each side, and the warnings the probe side's was built with, if any.
 pub(in crate::driver::physical_builder) struct LoweredJoin<'a> {
     pub(in crate::driver::physical_builder) plan: &'a PhysicalPlan,
-    pub(in crate::driver::physical_builder) join: &'a PhysicalHashJoin,
+    pub(in crate::driver::physical_builder) join: JoinNode<'a>,
     pub(in crate::driver::physical_builder) planned: &'a PlannedJoin,
     pub(in crate::driver::physical_builder) sides: [Vec<FragmentMember<'a>>; 2],
     pub(in crate::driver::physical_builder) inputs: [Box<dyn Executor>; 2],
@@ -769,7 +774,7 @@ impl<'a> LoweredJoin<'a> {
     /// would be V2 (#refine:#49 B2 PR4).
     fn region(&self) -> Option<&'static str> {
         self.planned
-            .v2
+            .v2()
             .then_some("*join.HashJoinV2Exec.Next")
             .or_else(|| go_executor_next_region(self.plan))
     }
@@ -785,8 +790,7 @@ impl<'a> LoweredJoin<'a> {
         mut route: RouteStats,
     ) -> Result<(SegmentJoin, RouteStats), DriverError> {
         let id = self.plan.id();
-        let v2 = self.planned.v2;
-        let lists = PlannedJoin::condition_lists(self.join);
+        let lists = self.join.condition_lists();
         let mut side = |side: usize, mut child: Box<dyn Executor>| {
             let members = &self.sides[side];
             if members.is_empty() {
@@ -812,14 +816,15 @@ impl<'a> LoweredJoin<'a> {
             boundary,
         )?;
         join.warnings = self.warnings;
-        join.stats = state
-            .executor_runtime_stats_source
-            .clone()
-            .filter(|_| v2 && !state.untraced)
-            .map(|source| JoinStats {
+        let reported = self.planned.v2() && !state.untraced;
+        let stats = state.executor_runtime_stats_source.clone();
+        join.stats = stats
+            .filter(|_| reported)
+            .zip(self.join.hash_join())
+            .map(|(source, join)| JoinStats {
                 source,
                 plan_id: id,
-                ga: is_ga_for_hash_join_v2(self.join),
+                ga: is_ga_for_hash_join_v2(join),
             });
         Ok((join, route))
     }
@@ -967,12 +972,12 @@ impl OpenJoin {
     }
 
     /// Where the members on its sides and its conditions report the error
-    /// that ends the run ([`JoinFeed::failures`]).
+    /// that ends the run ([`JoinSides::failures`]).
     pub(in crate::driver::physical_builder) fn failures(&self) -> Vec<MemberFailure> {
-        self.feed.failures.clone()
+        self.feed.sides.failures.clone()
     }
 
-    /// Runs the build ([`JoinFeed::build`]).
+    /// Starts the join ([`JoinFeed::build`]).
     pub(in crate::driver::physical_builder) async fn build(
         self,
         host: &RunHost,
@@ -1049,14 +1054,19 @@ impl SegmentJoin {
                     return Side::Members(SideMembers {
                         id: input.id,
                         members,
-                        chunks: chunks_over_members(builds, planned.v2, build_tasks, init_cap),
+                        chunks: chunks_over_members(
+                            builds,
+                            planned.algorithm,
+                            build_tasks,
+                            init_cap,
+                        ),
                         open: None,
                         needs_close: false,
                     });
                 }
             };
             scope_reads(&mut child, scoped);
-            let chunks = side_chunks(builds, planned.v2, build_tasks, meta);
+            let chunks = side_chunks(builds, planned.algorithm, build_tasks, meta);
             Side::Native(Arc::new(Mutex::new(Reader {
                 id: input.id,
                 pages: input.pages.clone(),
@@ -1098,11 +1108,11 @@ impl SegmentJoin {
             conditions,
             build,
             tasks,
-            template: Arc::new(template),
+            template,
             statement: statement.clone(),
             tracker: None,
             output_rows,
-            v2: planned.v2,
+            v2: planned.v2(),
             settled_by_empty_build: planned.settled_by_empty_build(),
             warnings: None,
             limits_probe: planned.limits_probe(),
@@ -1127,10 +1137,11 @@ struct SegmentJoin {
     inputs: [(i32, SchemaRef, Option<usize>); 2],
     filters: [Option<SideFilter>; 2],
     conditions: ConditionInputs,
+    // The build side, or a MergeJoin's inner one; the other one probes.
     build: usize,
     // Build and probe tasks, and the probe-order release.
     tasks: TaskPlan,
-    template: Arc<HashJoinTemplate>,
+    template: JoinTemplate,
     statement: crate::StatementMemory,
     // The join's memory under its plan id, of which EXPLAIN ANALYZE shows
     // the peak, over every open.
@@ -1244,10 +1255,9 @@ impl SegmentJoin {
             filter(build, self.tasks.build_tasks)?,
             filter(probe, self.tasks.tasks)?,
         ];
-        let published = Arc::new(AtomicBool::new(false));
         // `Source::read` counts no read toward any Next, but the native join
-        // charges its children's rows to its own Next: V1 every build and
-        // probe chunk (`join.rs` fetchers on the session thread), V2 every
+        // charges its children's rows to its own Next: V1 and a MergeJoin
+        // every chunk (`join.rs` fetchers on the session thread), V2 every
         // build chunk (the build coordinator inherits the first Next's
         // context) and the probe's first chunk only (read in the first Next;
         // the probe fetcher's later reads inherit none). Each read adds its
@@ -1299,44 +1309,57 @@ impl SegmentJoin {
             })
         };
         let build_read = Arc::new(Mutex::new(read(build)?));
-        let settled = Arc::new(AtomicBool::new(false));
-        let probe_read = Arc::new(Mutex::new(ProbeRead {
-            read: read(probe)?,
-            started: false,
-            first: None,
-            published: published.clone(),
-            settled: self.settled_by_empty_build.then(|| settled.clone()),
-            warnings: self.warnings.clone(),
-        }));
-        // Host parity's `TIFORTH_HASHJOIN_FAIL_BUILD`, a test switch as the
-        // spill's in `JoinFeed::spilling` (#216).
+        let probe_read = read(probe)?;
+        let reads = match &self.template {
+            JoinTemplate::Merge(template) => JoinReads::Merge(
+                template.clone(),
+                [build_read, Arc::new(Mutex::new(probe_read))],
+            ),
+            JoinTemplate::Hash(template) => {
+                let settled = Arc::new(AtomicBool::new(false));
+                let published = Arc::new(AtomicBool::new(false));
+                let probe = ProbeRead {
+                    read: probe_read,
+                    started: false,
+                    first: None,
+                    published: published.clone(),
+                    settled: self.settled_by_empty_build.then(|| settled.clone()),
+                    warnings: self.warnings.clone(),
+                };
+                JoinReads::Hash(HashReads {
+                    template: template.clone(),
+                    build: build_read,
+                    probe: Arc::new(Mutex::new(probe)),
+                    published,
+                    settled,
+                    warnings: self.warnings.clone(),
+                })
+            }
+        };
         #[cfg(any(test, feature = "tiforth-count-test"))]
-        let fail_build = (std::env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref() == Ok("on"))
-            .then(|| self.statement.clone());
-        Ok(JoinFeed {
-            build_read,
-            probe_read,
+        let test = JOIN_TEST.get();
+        let sides = JoinSides {
+            build,
             members,
             filters,
-            template: self.template.clone(),
             memory,
             config,
             failures,
             tasks: self.tasks,
             output_rows: self.output_rows,
             spill: self.spill.clone(),
-            published,
-            settled,
-            warnings: self.warnings.clone(),
             trace: GroupTrace {
                 id: self.id,
                 stage: Stage::Build,
                 times: self.times.clone(),
                 handed_on: self.handed_on.clone(),
                 #[cfg(any(test, feature = "tiforth-count-test"))]
-                fail_build,
+                fail_build: test.fail_build.then(|| self.statement.clone()),
             },
-        })
+            #[cfg(any(test, feature = "tiforth-count-test"))]
+            test,
+        };
+        Ok(JoinFeed { reads, sides })
     }
 
     /// Closes the children, the spill and the accounts of an open whose run
@@ -1378,16 +1401,21 @@ impl SegmentJoin {
     }
 }
 
-/// One open of a join as its run takes it: the build pipeline, and the
-/// source and pipes a pipeline above starts with.
+/// One open of a join as its run takes it: a HashJoin's build pipeline, and
+/// the channels a pipeline above starts with.
 struct JoinFeed {
-    build_read: Arc<Mutex<JoinRead>>,
-    probe_read: Arc<Mutex<ProbeRead>>,
-    /// The build side's and the probe side's, below its filter.
+    reads: JoinReads,
+    sides: JoinSides,
+}
+
+/// What an open's run takes besides its reads. A pair holds the build (a
+/// MergeJoin's inner) side's first.
+struct JoinSides {
+    /// The build side's child index.
+    build: usize,
+    /// Below the side's filter.
     members: [Option<SidePipes>; 2],
-    /// The build side's and the probe side's.
     filters: [Option<Arc<selection_pipe::SelectionPipe>>; 2],
-    template: Arc<HashJoinTemplate>,
     memory: HostMemory,
     config: ExpressionConfig,
     /// Where the members on its sides, and last a condition of the join,
@@ -1396,10 +1424,27 @@ struct JoinFeed {
     tasks: TaskPlan,
     output_rows: NonZeroUsize,
     spill: Option<Arc<NativeSpill>>,
+    trace: GroupTrace,
+    #[cfg(any(test, feature = "tiforth-count-test"))]
+    test: JoinTest,
+}
+
+/// The core join of an open and the reads of its sides, the build (a
+/// MergeJoin's inner) side's first.
+enum JoinReads {
+    Hash(HashReads),
+    /// Each when the join asks for that side.
+    Merge(Arc<MergeJoinTemplate>, [Arc<Mutex<JoinRead>>; 2]),
+}
+
+/// A HashJoin's: the probe side's wait for the build.
+struct HashReads {
+    template: Arc<HashJoinTemplate>,
+    build: Arc<Mutex<JoinRead>>,
+    probe: Arc<Mutex<ProbeRead>>,
     published: Arc<AtomicBool>,
     settled: Arc<AtomicBool>,
     warnings: Option<Arc<ProbeWarnings>>,
-    trace: GroupTrace,
 }
 
 /// The members on a side of a join as its run takes them, for one open.
@@ -1414,9 +1459,32 @@ struct SidePipes {
 
 /// The start of the pipeline that takes a join's rows, on its probe tasks.
 pub(in crate::driver::physical_builder) struct JoinProbe {
-    pub(in crate::driver::physical_builder) source: SharedSourceOp<TiForthTypes>,
+    /// A HashJoin's probe side; both sides of a MergeJoin.
+    pub(in crate::driver::physical_builder) channels: Vec<RunChannel>,
+    /// Over the rows of all of them.
     pub(in crate::driver::physical_builder) pipes: Vec<SharedPipeOp<TiForthTypes>>,
     pub(in crate::driver::physical_builder) end: ProbeEnd,
+}
+
+/// A channel of a run's pipeline up to the pipes it shares with the others.
+pub(in crate::driver::physical_builder) struct RunChannel {
+    pub(in crate::driver::physical_builder) source: SharedSourceOp<TiForthTypes>,
+    pub(in crate::driver::physical_builder) pipes: Vec<SharedPipeOp<TiForthTypes>>,
+}
+
+impl RunChannel {
+    /// `channels`, each followed by `shared`. Their pages are one input to
+    /// what follows: a MergeJoin's channels hand on rows of the same join.
+    pub(in crate::driver::physical_builder) fn joined(
+        channels: Vec<Self>,
+        shared: &[SharedPipeOp<TiForthTypes>],
+    ) -> Vec<PipelineChannel<TiForthTypes>> {
+        let joined = |Self { source, mut pipes }| {
+            pipes.extend_from_slice(shared);
+            PipelineChannel::with_input_id(0, source, pipes)
+        };
+        channels.into_iter().map(joined).collect()
+    }
 }
 
 /// Told when that pipeline has run.
@@ -1437,79 +1505,143 @@ impl ProbeEnd {
     }
 }
 
+/// Whether the join is to give up memory, asked between its pages.
+type SpillRequested = Arc<dyn Fn() -> bool + Send + Sync>;
+
+fn check_cancel(statement: &crate::StatementMemory) -> CheckCancel {
+    let statement = statement.clone();
+    Arc::new(move || {
+        check(&statement).map_err(|error| ArrowError::ComputeError(format!("{error:?}")))
+    })
+}
+
 impl JoinFeed {
-    fn spilling(&self, statement: &crate::StatementMemory) -> Option<HashJoinSpill> {
+    /// The start of the pipeline that takes the join's rows, on `host`'s run
+    /// in `context`; a HashJoin's once its build has run.
+    async fn build(
+        self,
+        host: &RunHost,
+        context: &Arc<TaskContext<TiForthTypes>>,
+    ) -> Result<JoinProbe, ArrowError> {
+        match self.reads {
+            JoinReads::Hash(reads) => self.sides.hash(reads, host, context).await,
+            JoinReads::Merge(template, reads) => self.sides.merge(&template, reads, host),
+        }
+    }
+}
+
+impl JoinSides {
+    /// The statement asks its joins to spill once its session holds more than
+    /// half of its limit.
+    fn spill_requested(&self, statement: &crate::StatementMemory) -> SpillRequested {
+        #[cfg(any(test, feature = "tiforth-count-test"))]
+        if self.test.force_spill {
+            return Arc::new(|| true);
+        }
+        let tracker = statement.session_tracker().clone();
+        let limit = tracker.get_bytes_limit();
+        Arc::new(move || limit > 0 && tracker.bytes_consumed() > limit / 2)
+    }
+
+    fn hash_spill(&self, statement: &crate::StatementMemory) -> Option<HashJoinSpill> {
         let service = self.spill.clone()?;
         let limit = statement.session_tracker().get_bytes_limit();
         let target = usize::try_from(limit)
             .ok()
             .filter(|&n| n > 0)
             .map_or(usize::MAX, |n| (n / 2).max(1));
-        let tracker = statement.session_tracker().clone();
-        // Test switches, only in this crate's tests and `tiforth-count-test`
-        // builds (#216): a forced spill, and the build's eviction target in
-        // bytes instead of half the quota. The request rule is unchanged.
         #[cfg(any(test, feature = "tiforth-count-test"))]
-        let force = std::env::var("TIFORTH_HASHJOIN_FORCE_SPILL").as_deref() == Ok("on");
-        #[cfg(not(any(test, feature = "tiforth-count-test")))]
-        let force = false;
-        #[cfg(any(test, feature = "tiforth-count-test"))]
-        let target = spill_target(std::env::var("TIFORTH_HASHJOIN_SPILL_TARGET")).unwrap_or(target);
-        let statement = statement.clone();
+        let target = self.test.spill_target.map_or(target, NonZeroUsize::get);
         Some(HashJoinSpill {
             service,
             target_build_bytes: NonZeroUsize::new(target).unwrap(),
             max_page_rows: self.output_rows,
             max_restore_rounds: 4,
-            requested: Arc::new(move || {
-                force || (limit > 0 && tracker.bytes_consumed() > limit / 2)
-            }),
-            check_cancel: Arc::new(move || {
-                check(&statement).map_err(|error| ArrowError::ComputeError(format!("{error:?}")))
-            }),
+            requested: self.spill_requested(statement),
+            check_cancel: check_cancel(statement),
         })
     }
 
-    /// Runs the build on `host`'s run in `context`, with the probe side's
-    /// first page read beside it, then hands on the start of the probe's
-    /// pipeline.
-    async fn build(
+    /// The pipes of each side up to the join: its members, then the
+    /// conditions of the plan's outer side; and the members' meters.
+    fn pipes(
+        members: [Option<SidePipes>; 2],
+        filters: [Option<Arc<selection_pipe::SelectionPipe>>; 2],
+    ) -> ([Vec<SharedPipeOp<TiForthTypes>>; 2], Vec<Arc<MemberMeter>>) {
+        let mut sides = [Vec::new(), Vec::new()];
+        let mut meters = Vec::new();
+        for (pipes, (members, filter)) in sides.iter_mut().zip(members.into_iter().zip(filters)) {
+            if let Some(members) = members {
+                pipes.extend(members.pipes);
+                pipes.push(members.pages as SharedPipeOp<TiForthTypes>);
+                meters.extend(members.meters);
+            }
+            pipes.extend(filter.map(|filter| filter as SharedPipeOp<TiForthTypes>));
+        }
+        (sides, meters)
+    }
+
+    /// Both channels of a MergeJoin, which reads a side when it needs its
+    /// next page, as Go's reads its children in its Next.
+    fn merge(
         self,
+        template: &MergeJoinTemplate,
+        reads: [Arc<Mutex<JoinRead>>; 2],
+        host: &RunHost,
+    ) -> Result<JoinProbe, ArrowError> {
+        let statement = host.statement();
+        let requested = self.spill_requested(statement);
+        let spill = self.spill.clone().map(|service| MergeJoinSpill {
+            service,
+            // The statement asks every task alike.
+            requested: Arc::new(move |_| requested()),
+            check_cancel: check_cancel(statement),
+        });
+        let join = template.instance(self.memory, self.config, spill, check_cancel(statement))?;
+        let (sides, meters) = Self::pipes(self.members, self.filters);
+        let children = [self.build, 1 - self.build];
+        let channels = children
+            .into_iter()
+            .zip(reads.into_iter().zip(sides))
+            .map(|(child, (read, mut pipes))| {
+                let side = [BuildSide::Left, BuildSide::Right][child];
+                pipes.push(join.port(side));
+                let source = host.input::<TiForthTypes>("tidb-mergejoin-reader", read);
+                RunChannel {
+                    source: join.gate(side, source),
+                    pipes,
+                }
+            })
+            .collect();
+        Ok(JoinProbe {
+            channels,
+            pipes: Vec::new(),
+            end: ProbeEnd {
+                times: None,
+                meters,
+            },
+        })
+    }
+
+    /// Runs a HashJoin's build, with the probe side's first page read beside
+    /// it, then hands on the start of the probe's pipeline.
+    async fn hash(
+        self,
+        reads: HashReads,
         host: &RunHost,
         context: &Arc<TaskContext<TiForthTypes>>,
     ) -> Result<JoinProbe, ArrowError> {
         if let Some(times) = &self.trace.times {
             times.start();
         }
-        let build_source =
-            host.input::<TiForthTypes>("tidb-hashjoin-reader", self.build_read.clone());
-        let source = host.input::<TiForthTypes>("tidb-hashjoin-reader", self.probe_read.clone());
-        let probe_read = self.probe_read.clone();
+        let build_source = host.input::<TiForthTypes>("tidb-hashjoin-reader", reads.build);
+        let source = host.input::<TiForthTypes>("tidb-hashjoin-reader", reads.probe.clone());
+        let probe_read = reads.probe;
         host.read_ahead(move || lock(&probe_read).read_first())?;
-        let spilling = self.spilling(host.statement());
-        let Self {
-            members: [build_members, probe_members],
-            filters: [build_filter, probe_filter],
-            trace,
-            ..
-        } = self;
-        let mut meters = Vec::new();
-        // A side's members, then the conditions of the plan's outer side.
-        let mut side = |members: Option<SidePipes>, filter: Option<Arc<_>>| {
-            let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::new();
-            if let Some(members) = members {
-                pipes.extend(members.pipes);
-                pipes.push(members.pages);
-                meters.extend(members.meters);
-            }
-            pipes.extend(filter.map(|filter: Arc<selection_pipe::SelectionPipe>| {
-                filter as SharedPipeOp<TiForthTypes>
-            }));
-            pipes
-        };
-        let build_pipes = side(build_members, build_filter);
-        let mut pipes = side(probe_members, probe_filter);
-        let join = self.template.instance(self.memory, self.config, spilling)?;
+        let spill = self.hash_spill(host.statement());
+        let trace = self.trace;
+        let ([build_pipes, mut pipes], meters) = Self::pipes(self.members, self.filters);
+        let join = reads.template.instance(self.memory, self.config, spill)?;
         let join = Arc::new(join);
         let pipeline = Pipeline::new(
             "join-build",
@@ -1522,8 +1654,8 @@ impl JoinFeed {
         host.run(&pipeline, self.tasks.build_tasks.get(), context)
             .await?;
         let done = join.is_settled()?;
-        self.settled.store(done, Ordering::Release);
-        if let (false, Some(warnings)) = (done, &self.warnings) {
+        reads.settled.store(done, Ordering::Release);
+        if let (false, Some(warnings)) = (done, &reads.warnings) {
             warnings.count();
         }
         let probe = join.probe()?;
@@ -1531,7 +1663,7 @@ impl JoinFeed {
         drop(join);
         // The probe side goes on past its first page only after the actual
         // publish continuation succeeds.
-        self.published.store(true, Ordering::Release);
+        reads.published.store(true, Ordering::Release);
         if let Some(times) = &trace.times {
             times.built();
         }
@@ -1547,7 +1679,11 @@ impl JoinFeed {
                 ..trace
             },
         }));
-        Ok(JoinProbe { source, pipes, end })
+        Ok(JoinProbe {
+            channels: vec![RunChannel { source, pipes }],
+            pipes: Vec::new(),
+            end,
+        })
     }
 }
 
@@ -1624,16 +1760,19 @@ impl Executor for SqlHashJoin {
         self.tcp_probe = Probe::new(&statement);
         let id = self.join.id;
         let probe_tasks = self.join.tasks.tasks.get();
+        let merges = matches!(self.join.template, JoinTemplate::Merge(_));
         let options = RunOptions {
-            on_demand: false,
+            // Go's MergeJoinExec works in its caller's Next; its HashJoins
+            // have workers.
+            on_demand: merges,
             step_events: true,
             // Several probe tasks each flush a page per probe input;
             // the native join hands its parent chunks it filled (V1
             // coalesces its workers' outputs into the parent's chunk,
             // V2's workers send full chunks), so the writer fills the
-            // parent's chunk across the pages, and so does a member above.
-            // One task of a join alone keeps its pages.
-            fill: if probe_tasks > 1 || self.above.is_some() {
+            // parent's chunk across the pages, and so do a MergeJoin and a
+            // member above. One task of a HashJoin alone keeps its pages.
+            fill: if probe_tasks > 1 || merges || self.above.is_some() {
                 self.meta.max_chunk_size()
             } else {
                 0
@@ -1665,24 +1804,21 @@ impl Executor for SqlHashJoin {
         let accepted = self.tcp_probe.clone().map(|tcp_probe| {
             Arc::new(move |rows| tcp_probe.accepted(rows)) as Arc<dyn Fn(usize) + Send + Sync>
         });
-        let result = host.outlet::<TiForthTypes>(probe_tasks, &feed.memory, accepted);
-        let below = feed.failures.clone();
+        let result = host.outlet::<TiForthTypes>(probe_tasks, &feed.sides.memory, accepted);
+        let below = feed.sides.failures.clone();
         let member_failed = self.member_failed.clone();
         let producer = async move {
             let produced = async {
                 let context = context::<TiForthTypes>();
                 let probe = feed.build(&host, &context).await?;
                 let JoinProbe {
-                    source,
+                    channels,
                     mut pipes,
                     end,
                 } = probe;
                 pipes.extend(members);
-                let pipeline = Pipeline::new(
-                    "join-probe",
-                    vec![PipelineChannel::new(source, pipes)],
-                    result,
-                );
+                let channels = RunChannel::joined(channels, &pipes);
+                let pipeline = Pipeline::new("join-probe", channels, result);
                 // The restore stage after probing runs at this DOP too.
                 host.run(&pipeline, probe_tasks, &context).await?;
                 end.reached();
@@ -1804,22 +1940,36 @@ impl Drop for SqlHashJoin {
     }
 }
 
-/// `TIFORTH_HASHJOIN_SPILL_TARGET`: a positive byte count overrides the
-/// build's eviction target (a test switch, for a partial spill without a
-/// quota). Unset, it has no effect; any other value has none either, and
-/// says so in one trace line.
+/// What a test asks of the TiForth joins this thread opens while the value
+/// [`Self::begin`] returns lives.
 #[cfg(any(test, feature = "tiforth-count-test"))]
-fn spill_target(value: Result<String, std::env::VarError>) -> Option<usize> {
-    let value = match value {
-        Err(std::env::VarError::NotPresent) => return None,
-        Err(std::env::VarError::NotUnicode(value)) => format!("{value:?}"),
-        Ok(value) => match value.parse::<usize>() {
-            Ok(bytes) if bytes > 0 => return Some(bytes),
-            _ => value,
-        },
-    };
-    eprintln!("HASHJOIN spill_target ignored value={value:?}: not a positive byte count");
-    None
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JoinTest {
+    /// A HashJoin's build index is refused its first grant.
+    pub fail_build: bool,
+    /// Every join that can spill is asked to.
+    pub force_spill: bool,
+    /// The bytes a spilling HashJoin build keeps, in place of half the quota.
+    pub spill_target: Option<NonZeroUsize>,
+}
+
+#[cfg(any(test, feature = "tiforth-count-test"))]
+thread_local!(static JOIN_TEST: std::cell::Cell<JoinTest> = const {
+    std::cell::Cell::new(JoinTest { fail_build: false, force_spill: false, spill_target: None })
+});
+
+#[cfg(any(test, feature = "tiforth-count-test"))]
+impl JoinTest {
+    #[must_use]
+    pub fn begin(self) -> impl Drop {
+        struct End(JoinTest);
+        impl Drop for End {
+            fn drop(&mut self) {
+                JOIN_TEST.set(self.0);
+            }
+        }
+        End(JOIN_TEST.replace(self))
+    }
 }
 
 #[cfg(test)]
@@ -1926,23 +2076,6 @@ mod tests {
                 "limited={limited}: {probe:?}"
             );
         }
-    }
-
-    // `TIFORTH_HASHJOIN_SPILL_TARGET` takes effect only as a positive byte
-    // count; unset, zero or garbage leave the quota's target.
-    #[test]
-    fn the_spill_target_switch_takes_only_a_positive_byte_count() {
-        use std::env::VarError;
-        assert_eq!(spill_target(Ok("4096".into())), Some(4096));
-        assert_eq!(spill_target(Ok("1".into())), Some(1));
-        assert_eq!(spill_target(Err(VarError::NotPresent)), None);
-        for garbage in ["0", "-1", "", "4k", " 4096", "4096.0", "on"] {
-            assert_eq!(spill_target(Ok(garbage.into())), None, "{garbage:?}");
-        }
-        assert_eq!(
-            spill_target(Err(VarError::NotUnicode(std::ffi::OsString::from("x")))),
-            None
-        );
     }
 }
 

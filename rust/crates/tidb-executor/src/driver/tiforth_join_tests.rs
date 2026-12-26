@@ -1,16 +1,19 @@
-//! HashJoins on TiForth answer as Go TiDB's (#refine:#202).
+//! Joins on TiForth answer as Go TiDB's (#refine:#202).
 //!
 //! `testdata/hash_join_go.jsonl` holds what Go 455ad14a answers, with either
 //! hash join version, for each statement (`testdata/hash_join_go.py` records
 //! it): every join type, build side and kind of key, one side empty or all
 //! NULL, and conditions that fail over one side's rows in its first or in a
 //! later chunk, with rows on the other side and with none. A statement's
-//! rows are compared as a bag: SQL leaves a join's order open.
+//! rows are compared as a bag: SQL leaves a join's order open. Its `merge/`
+//! statements run with hash joins off, as MergeJoins, whose rows keep the
+//! native join's order.
 //!
 //! A join that spills is compared with the same statement resident.
 //!
-//! The members above a join and on its sides run in its segment ([`AROUND`]): their statements
-//! are compared with native Rust TiDB's, which the record holds to Go's.
+//! The members above a join and on its sides run in its segment ([`AROUND`],
+//! [`AROUND_MERGED`]): their statements are compared with native Rust
+//! TiDB's, which the record holds to Go's.
 use super::tiforth_routes::{capture, Row};
 use super::*;
 use serde_json::Value;
@@ -199,11 +202,125 @@ const AROUND: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// [`AROUND`] for MergeJoins, by the partial workers of a HashAgg.
+const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id + r.id, LENGTH(r.s), r.d FROM a l JOIN b r ON l.k = r.k",
+        &["Projection MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.v + 2, r.s, r.d, l.u FROM a l LEFT JOIN b r ON l.k = r.k AND l.v > 0",
+        &["Projection MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id + 0, r.id FROM a l LEFT JOIN b r ON l.k = r.k WHERE r.v IS NULL OR l.v > r.v",
+        &["Projection Selection MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT l.id + 1 FROM a l WHERE NOT EXISTS (SELECT 1 FROM b r WHERE r.k = l.k AND r.v > l.v)",
+        &["Projection MergeJoin"],
+    ),
+    // The join runs one task: a HashAgg of several keeps its own segment.
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MAX(r.s), SUM(r.d) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v",
+        &["MergeJoin", "Projection: segment.chain_tasks"],
+    ),
+    (
+        1,
+        "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MAX(r.s), SUM(r.d) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v",
+        &["Projection HashAgg MergeJoin"],
+    ),
+    (
+        1,
+        "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ r.i + 1, SUM(l.v + r.v) FROM a l LEFT JOIN b r ON l.k = r.k WHERE r.v IS NULL OR l.v > r.v GROUP BY r.i HAVING COUNT(*) > 1",
+        &["Projection Selection HashAgg Projection Selection MergeJoin"],
+    ),
+    // Its readers keep the key's order, so members are its children.
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.v FROM a l JOIN b r ON l.id = r.id AND l.v + 1 > 2 AND r.v + 1 < 6",
+        &["MergeJoin[Selection | Selection]"],
+    ),
+    (
+        1,
+        "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.k, COUNT(*), SUM(r.m) FROM a l LEFT JOIN (SELECT id, d + 1 AS m FROM b) r ON l.id = r.id GROUP BY l.k",
+        &["Projection HashAgg MergeJoin[- | Projection]"],
+    ),
+    // A LIMIT ends the reads where the native join's end: the RU tells.
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l JOIN second r ON l.id = r.id LIMIT 3",
+        &["Limit: segment.chain_shape", "MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l JOIN second r ON l.id = r.id LIMIT 40",
+        &["Limit: segment.chain_shape", "MergeJoin"],
+    ),
+    // Go limits the outer side too; it drops the upper LIMIT where an outer
+    // row can match one row only.
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l LEFT JOIN second r ON l.id = r.id LIMIT 5",
+        &["MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l LEFT JOIN second r ON l.id = r.k LIMIT 5",
+        &["Limit: segment.chain_shape", "MergeJoin"],
+    ),
+    // The inner side ends first: the outer one is read to its end.
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l JOIN a r ON l.id = r.id",
+        &["MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM a l JOIN first r ON l.id = r.id",
+        &["MergeJoin"],
+    ),
+    // Opened again for each outer row.
+    (
+        5,
+        "SELECT x.id, (SELECT /*+ NO_DECORRELATE() MERGE_JOIN(l, r) */ MAX(l.v + x.id) FROM a l JOIN b r ON l.k = r.k AND r.v > x.v) FROM a x",
+        &["Projection MergeJoin"],
+    ),
+    // Over the join's rows a member warns, or fails.
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, CAST(r.s AS SIGNED) FROM a l JOIN first r ON l.k = r.k",
+        &["Projection MergeJoin"],
+    ),
+    (
+        5,
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.v + 1000 FROM a l JOIN first r ON l.k = r.k",
+        &["Projection MergeJoin"],
+    ),
+];
+
+/// MergeJoins of a few outer rows with long groups of `grouped`, which spill.
+const SPILLED_MERGED: &[&str] = &[
+    "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l JOIN grouped r ON l.k = r.g",
+    "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l LEFT JOIN grouped r ON l.k = r.g AND r.id % 7 = l.v",
+    "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM grouped r RIGHT JOIN a l ON l.k = r.g AND r.id > 1000",
+    "SELECT l.id FROM a l WHERE NOT EXISTS (SELECT 1 FROM grouped r WHERE l.k = r.g AND r.id = l.id + 490)",
+];
+
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
     store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
     root_only: HashMap<String, u32>,
     agg_push_down: bool,
+    /// Hash joins are off: the joins are MergeJoins.
+    merge: bool,
+    /// The partial workers of a HashAgg.
+    agg_workers: usize,
     storage: Arc<SpillStorage>,
     _dir: tempfile::TempDir,
 }
@@ -220,6 +337,8 @@ enum Answer {
 
 struct Run {
     answer: Answer,
+    /// The rows as they came.
+    ordered: Vec<String>,
     routes: Vec<Row>,
     /// The statement's peak memory and disk.
     peak: (i64, i64),
@@ -327,6 +446,8 @@ impl Fixture {
                 .map(|name| (name, blacklist_store_mask("tikv")))
                 .collect(),
             agg_push_down: false,
+            merge: false,
+            agg_workers: 5,
             storage: Arc::new(storage.unwrap()),
             _dir: dir,
         };
@@ -360,6 +481,26 @@ impl Fixture {
         crate::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
     }
 
+    /// `grouped`: 600 rows for each `k` of `a`, in its order.
+    fn add_grouped(&mut self) {
+        let table = "CREATE TABLE grouped (g BIGINT, id BIGINT, s VARCHAR(100), PRIMARY KEY (g, id) CLUSTERED)";
+        crate::run_create_table_on(table, &mut self.catalog).unwrap();
+        let rows: Vec<_> = (0..2_400)
+            .map(|id| format!("({},{id},'{:0>60}')", id % 4, id * 7919 % 2_400))
+            .collect();
+        let ctx = self.ctx(false, 1 << 30, false);
+        let insert = format!("INSERT INTO grouped VALUES {}", rows.join(","));
+        crate::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
+    }
+
+    /// The versions of the joins: a MergeJoin has one.
+    fn versions(&self) -> &'static [(&'static str, bool)] {
+        match self.merge {
+            true => &[("merge", false)],
+            false => &VERSIONS,
+        }
+    }
+
     fn ctx(&self, v2: bool, quota: i64, tiforth: bool) -> crate::StmtContext {
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = 1.0;
@@ -376,7 +517,8 @@ impl Fixture {
             .with_allow_agg_push_down(self.agg_push_down)
             .with_pushdown_blacklists((self.root_only.clone().into(), Default::default()))
             .with_executor_chunk_sizes(32, 32)
-            .with_hashagg_concurrency(5, 5)
+            .with_hashagg_concurrency(self.agg_workers, 5)
+            .with_enable_hash_join(!self.merge)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_txn_store(Box::new(self.store.clone()))
@@ -419,6 +561,7 @@ impl Fixture {
             executor.close()?;
             Ok(result?)
         });
+        let ordered = rows.clone();
         rows.sort();
         let mut warnings: Vec<_> = ctx
             .take_warnings()
@@ -455,6 +598,7 @@ impl Fixture {
         };
         Run {
             answer,
+            ordered,
             routes,
             peak,
             joins,
@@ -470,13 +614,13 @@ fn text(value: &Datum) -> String {
     }
 }
 
-/// Every HashJoin of `run` is TiForth's.
+fn joins(row: &Row) -> bool {
+    matches!(row.operator.as_str(), "HashJoin" | "MergeJoin")
+}
+
+/// Every join of `run` is TiForth's.
 fn check_routes(run: &Run) -> Result<(), String> {
-    let mut joins = run
-        .routes
-        .iter()
-        .filter(|row| row.operator == "HashJoin")
-        .peekable();
+    let mut joins = run.routes.iter().filter(|row| joins(row)).peekable();
     if joins.peek().is_none() || !joins.all(|row| row.engine == "tiforth") {
         return Err(format!("routes {:?}", run.routes));
     }
@@ -494,21 +638,21 @@ fn segments(run: &Run) -> Vec<String> {
     }
     let node = |id: &String| rows.iter().find(|row| row.node == *id).copied();
     let root = |row: &Row| row.folded_into.clone().unwrap_or_else(|| row.node.clone());
-    let joins = rows.iter().filter(|row| row.operator == "HashJoin");
+    let roots = rows.iter().filter(|row| joins(row));
     // The members of the segment of `join` from the node `id` down to a join.
     let chain = |join: &Row, id: &String| {
         let mut at = node(id);
         let mut operators = vec![];
         while let Some(row) = at.filter(|row| root(row) == root(join)) {
             operators.push(row.operator.clone());
-            at = match row.operator.as_str() {
-                "HashJoin" => None,
-                _ => node(&row.children[0]),
+            at = match joins(row) {
+                true => None,
+                false => node(&row.children[0]),
             };
         }
         operators.join(" ")
     };
-    let chains = joins.map(|join| {
+    let chains = roots.map(|join| {
         let sides = [0, 1].map(|side| chain(join, &join.children[side]));
         let above = chain(join, &root(join));
         if sides.iter().all(String::is_empty) {
@@ -534,6 +678,7 @@ fn answers_as_go(prefix: &str) {
     let (setup, cases) = record();
     let mut fixture = Fixture::new(&setup);
     fixture.agg_push_down = prefix == "pushed_agg/";
+    fixture.merge = prefix.starts_with("merge/");
     let mut failed = vec![];
     let mut run = 0;
     for case in &cases {
@@ -542,7 +687,7 @@ fn answers_as_go(prefix: &str) {
             continue;
         }
         let sql = case["sql"].as_str().unwrap();
-        for (version, v2) in VERSIONS {
+        for &(version, v2) in fixture.versions() {
             run += 1;
             let got = fixture.run(sql, v2, 1 << 30);
             // A plan only V2 has.
@@ -590,8 +735,7 @@ fn answers_as_go(prefix: &str) {
             } else if id.starts_with("types/") && id.contains("/null_") {
                 // No TiForth operator takes a column of the NULL type from
                 // this host yet (#refine:#205).
-                let joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
-                for join in joins {
+                for join in got.routes.iter().filter(|row| joins(row)) {
                     assert_eq!(
                         join.reason,
                         Some(("R24", "input.field_type".into())),
@@ -604,6 +748,14 @@ fn answers_as_go(prefix: &str) {
                 assert!(joins.all(|join| join.engine == "native"), "{id} {version}");
             } else if let Err(error) = check_routes(&got) {
                 failed.push(format!("{id} {version}: {sql}\n  {error}"));
+            } else if fixture.merge {
+                let native = fixture.run_with(sql, v2, 1 << 30, false);
+                if got.ordered != native.ordered && matches!(got.answer, Answer::Rows { .. }) {
+                    failed.push(format!(
+                        "{id}: {sql}\n  TiForth's order {:?}\n  native {:?}",
+                        got.ordered, native.ordered
+                    ));
+                }
             }
         }
     }
@@ -662,6 +814,101 @@ fn joins_around_other_operators_answer_as_go() {
 #[test]
 fn joins_over_a_side_without_columns_answer_as_go() {
     answers_as_go("dual/");
+}
+
+#[test]
+fn merge_joins_over_empty_and_null_sides_answer_as_go() {
+    answers_as_go("merge/tables/");
+}
+
+#[test]
+fn merge_joins_by_each_condition_answer_as_go() {
+    answers_as_go("merge/on/");
+}
+
+/// The outer side is read to its end over an empty inner one, as Go reads
+/// it: what it fails on or warns of counts.
+#[test]
+fn merge_joins_with_conditions_over_one_side_fail_as_go() {
+    answers_as_go("merge/side/");
+}
+
+#[test]
+fn merge_joins_of_in_and_not_in_answer_as_go() {
+    answers_as_go("merge/in/");
+}
+
+#[test]
+fn merge_joins_around_other_operators_answer_as_go() {
+    answers_as_go("merge/around/");
+}
+
+/// A MergeJoin ends with its outer input, so it does not need the inner row
+/// that fails here. TiForth answers, unless a HashAgg above takes the page
+/// that carries the error. Go 455ad14a fails in both statements, as that row
+/// is in the chunk it reads; with the row in a later chunk it answers both.
+/// Either outcome is allowed (TiForth docs/requirements.md, "A MergeJoin ends
+/// with its outer input"), so these are not in the record.
+#[test]
+fn a_merge_join_answers_before_an_inner_row_it_does_not_need() {
+    let mut fixture = Fixture::new(&record().0);
+    let ctx = fixture.ctx(false, 1 << 30, false);
+    for sql in [
+        "CREATE TABLE one (k BIGINT PRIMARY KEY)",
+        "CREATE TABLE four (k BIGINT PRIMARY KEY, v BIGINT)",
+    ] {
+        crate::run_create_table_on(sql, &mut fixture.catalog).unwrap();
+    }
+    for sql in [
+        "INSERT INTO one VALUES (1)",
+        "INSERT INTO four VALUES (1,1),(2,2),(3,3),(4,9223372036854775807)",
+    ] {
+        crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
+    }
+    fixture.merge = true;
+    let joined = "one l LEFT JOIN (SELECT k, v + 1 AS w FROM four) s ON l.k = s.k";
+    let run = |sql: &str| {
+        let run = fixture.run(sql, false, 1 << 30);
+        check_routes(&run).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        run.answer
+    };
+    let alone = run(&format!("SELECT l.k, s.w FROM {joined}"));
+    let rows = vec!["1 2".to_owned()];
+    assert!(
+        alone
+            == Answer::Rows {
+                rows,
+                warnings: vec![]
+            },
+        "{alone:?}"
+    );
+    let grouped = run(&format!(
+        "SELECT /*+ HASH_AGG() */ s.w, COUNT(*) FROM {joined} GROUP BY s.w"
+    ));
+    assert!(matches!(grouped, Answer::Error(1690, _)), "{grouped:?}");
+}
+
+/// A MergeJoin below its memory quota writes the inner rows of a key to
+/// disk, and answers in the same order.
+#[test]
+fn merge_joins_that_spill_answer_as_resident() {
+    let mut fixture = Fixture::new(&record().0);
+    fixture.add_grouped();
+    fixture.merge = true;
+    for sql in SPILLED_MERGED {
+        let resident = fixture.run(sql, false, 1 << 30);
+        check_routes(&resident).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(resident.peak.1, 0, "{sql}: resident");
+        assert!(!resident.ordered.is_empty(), "{sql}: no rows");
+        for part in [2, 4] {
+            let spilled = fixture.run(sql, false, resident.peak.0 / part);
+            assert!(spilled.peak.1 > 0, "{sql}: no spill at 1/{part}");
+            assert!(
+                spilled.answer == resident.answer && spilled.ordered == resident.ordered,
+                "{sql}: other rows at 1/{part}"
+            );
+        }
+    }
 }
 
 /// A join below its memory quota writes its rows to disk, answers what it
@@ -772,10 +1019,15 @@ fn a_match_ahead_of_the_failing_pairs_answers_whichever_task_built() {
 /// warn, fail and charge as native ones do.
 #[test]
 fn members_around_a_join_run_in_its_segment() {
-    let fixture = Fixture::new(&record().0);
+    let mut fixture = Fixture::new(&record().0);
     let mut failed = vec![];
-    for (sql, cut) in AROUND {
-        for (version, v2) in VERSIONS {
+    let hashed = AROUND.iter().map(|(sql, cut)| (false, 5, sql, cut));
+    let merged = AROUND_MERGED.iter();
+    let merged = merged.map(|(workers, sql, cut)| (true, *workers, sql, cut));
+    for (merge, workers, sql, cut) in hashed.chain(merged) {
+        fixture.merge = merge;
+        fixture.agg_workers = workers;
+        for &(version, v2) in fixture.versions() {
             let [native, tiforth] = [false, true].map(|on| fixture.run_with(sql, v2, 1 << 30, on));
             let mut fail = |what: &str, ours: String, want: String| {
                 failed.push(format!(
@@ -829,7 +1081,7 @@ fn joins_that_spill_below_their_members_answer_as_resident() {
     }
 }
 
-/// One chunk of the probe side gives this join two pages, and the first row of
+/// One chunk of the outer side gives this join two pages, and the first row of
 /// the second one fails in the Selection above it. A LIMIT of just the first
 /// page needs nothing of the second, so the statement answers
 /// (#refine:#270). Go 455ad14a fails: its Selection asks for the next chunk
@@ -855,31 +1107,37 @@ fn a_limit_of_a_joins_first_page_answers_before_the_next_one_fails() {
         let sql = format!("INSERT INTO {table} VALUES {}", rows.join(","));
         crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
     }
-    let sql = "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.id FROM probe l LEFT JOIN twice r ON l.k = r.k WHERE r.v IS NULL OR l.v + 1000 > r.v";
     let mut first: Vec<_> = (1..=32)
         .map(|id| format!("{} {id}", (id + 1) / 2))
         .collect();
     first.sort();
-    for (version, v2) in VERSIONS {
-        let run = |sql: &str| {
-            let run = fixture.run(sql, v2, 1 << 30);
-            check_routes(&run).unwrap_or_else(|e| panic!("{version} {sql}: {e}"));
-            let segments = segments(&run);
+    for (merge, hint, segment) in [
+        (false, "HASH_JOIN_BUILD(r)", "Selection HashJoin"),
+        (true, "MERGE_JOIN(l, r)", "Selection MergeJoin"),
+    ] {
+        fixture.merge = merge;
+        let sql = format!("SELECT /*+ {hint} */ l.id, r.id FROM probe l LEFT JOIN twice r ON l.k = r.k WHERE r.v IS NULL OR l.v + 1000 > r.v");
+        for &(version, v2) in fixture.versions() {
+            let run = |sql: &str| {
+                let run = fixture.run(sql, v2, 1 << 30);
+                check_routes(&run).unwrap_or_else(|e| panic!("{version} {sql}: {e}"));
+                let segments = segments(&run);
+                assert!(
+                    segments.iter().any(|s| s.contains(segment)),
+                    "{version} {sql}: {segments:?}"
+                );
+                run.answer
+            };
+            let answer = run(&format!("{sql} LIMIT 32"));
+            let rows = first.clone();
+            let warnings = vec![];
+            assert_eq!(answer, Answer::Rows { rows, warnings }, "{version} {hint}");
+            let answer = run(&format!("{sql} LIMIT 33"));
             assert!(
-                segments.iter().any(|s| s.contains("Selection HashJoin")),
-                "{version} {sql}: {segments:?}"
+                matches!(answer, Answer::Error(1690, _)),
+                "{version} {hint}: {answer:?}"
             );
-            run.answer
-        };
-        let answer = run(&format!("{sql} LIMIT 32"));
-        let rows = first.clone();
-        let warnings = vec![];
-        assert_eq!(answer, Answer::Rows { rows, warnings }, "{version}");
-        let answer = run(&format!("{sql} LIMIT 33"));
-        assert!(
-            matches!(answer, Answer::Error(1690, _)),
-            "{version}: {answer:?}"
-        );
+        }
     }
 }
 

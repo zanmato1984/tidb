@@ -7,7 +7,7 @@ use super::tiforth_sql_projection::{
         InputMembers, JoinPages, MemberFailure, OpenInput, OpenMembers, OpenResult, ResultMembers,
     },
     tiforth_sql_push::{
-        hashjoin::{JoinBelow, LoweredJoin},
+        hashjoin::{JoinBelow, LoweredJoin, RunChannel},
         host_run::{context, NativeRead, RunOptions, StatementRound},
     },
     FragmentMember, MemberOutput,
@@ -992,13 +992,16 @@ impl Executor for SqlCountExec {
                             let context = context::<TiForthTypes>();
                             let probe = join.build(&host, &context).await?;
                             product::AggregateFeed {
-                                source: probe.source,
+                                channels: probe.channels,
                                 pipes: probe.pipes,
                                 joined: Some(probe.end),
                             }
                         }
                         (None, Some(source)) => product::AggregateFeed {
-                            source,
+                            channels: vec![RunChannel {
+                                source,
+                                pipes: Vec::new(),
+                            }],
                             pipes: Vec::new(),
                             joined: None,
                         },

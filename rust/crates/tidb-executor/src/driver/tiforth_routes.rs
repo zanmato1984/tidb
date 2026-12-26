@@ -443,7 +443,7 @@ impl Decisions {
             PhysicalPlan::Selection(_) => Route::Selection,
             PhysicalPlan::Projection(_) => Route::Projection,
             PhysicalPlan::Window(_) => Route::Window,
-            PhysicalPlan::HashJoin(_) => Route::HashJoin,
+            PhysicalPlan::HashJoin(_) | PhysicalPlan::MergeJoin(_) => Route::HashJoin,
             // No TiForth route exists for this operator: its build arm
             // always constructs the native executor.
             _ => {

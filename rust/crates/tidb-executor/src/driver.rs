@@ -1272,6 +1272,8 @@ mod field_name_tests {
     }
 }
 
+#[cfg(any(all(test, feature = "tiforth"), feature = "tiforth-count-test"))]
+pub use physical_builder::JoinTest;
 #[cfg(any(test, feature = "test-util"))]
 pub use physical_builder::{capture_routes, CapturedRoute};
 #[cfg(all(test, feature = "tiforth"))]

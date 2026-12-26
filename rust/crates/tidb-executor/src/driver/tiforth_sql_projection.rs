@@ -5299,6 +5299,8 @@ mod diagnostic_tests {
     }
 }
 
+#[cfg(any(test, feature = "tiforth-count-test"))]
+pub use hashjoin::JoinTest;
 #[cfg(test)]
 pub(crate) use tiforth_sql_push::host_run::{
     native_reads_here, run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,

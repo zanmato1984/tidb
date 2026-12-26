@@ -1,6 +1,7 @@
 //! The interface used by inner workers. Exercise actual native child calls,
 //! BP delivery, host accounting, and the public Executor lifetime together.
 use super::*;
+use hashjoin::binding::Algorithm;
 use inner::{Bindings, Child};
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tiforth_expression::RuntimeInputKind;
@@ -1523,21 +1524,22 @@ mod child_chunk_draws {
         takes_nothing_before_its_first_next(true);
     }
 
-    // The HashJoin route's sides. The probe side takes nothing from the
-    // pool (`new_first_chunk`). The V1 build takes a chunk from the join's
+    // The sides of a TiForth join. A HashJoin's probe side takes nothing from
+    // the pool (`new_first_chunk`). The V1 build takes a chunk from the join's
     // pool for every fetch, its capacity growing from the join's init cap
     // (`JoinExec::build_table`, replayed here over the same child); the V2
     // build takes its `concurrency + 2` chunks once (`split_build_chunks`).
+    // Each side of a MergeJoin takes its one chunk (`next_merged`).
     #[test]
-    fn a_hash_join_route_takes_each_sides_chunks_as_the_native_join() {
+    fn a_join_takes_each_sides_chunks_as_the_native_join() {
         let statement = crate::StatementMemory::default();
         let (_, meta) = fixture(&statement);
         let join = ExecutorMeta::new(meta.schema().clone(), 5, 4, 32);
         let counts = Arc::new(Counts::default());
-        let routed = |build: bool, v2: bool| {
+        let routed = |build: bool, algorithm: Algorithm| {
             let pool = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&pool, &meta), &counts, 0);
-            let chunks = hashjoin::side_chunks(build, v2, 3, &pooled_meta(&pool, &join));
+            let chunks = hashjoin::side_chunks(build, algorithm, 3, &pooled_meta(&pool, &join));
             let mut source =
                 Source::new(Box::new(child), chunks, &Arc::default(), 0, Arc::default());
             assert_eq!(read_source(&mut source), 64);
@@ -1570,11 +1572,16 @@ mod child_chunk_draws {
             child.close().unwrap();
             pool.draws()
         };
-        assert_eq!(routed(true, false), native_v1_build);
+        let [v1, v2] = [false, true].map(|v2| Algorithm::Hash { v2 });
+        assert_eq!(routed(true, v1), native_v1_build);
         assert_eq!(capacities(&native_v1_build), [4_usize, 32, 32]);
-        assert_eq!(capacities(&routed(true, true)), [32_usize; 5]);
-        assert!(routed(false, false).is_empty());
-        assert!(routed(false, true).is_empty());
+        assert_eq!(capacities(&routed(true, v2)), [32_usize; 5]);
+        assert!(routed(false, v1).is_empty());
+        assert!(routed(false, v2).is_empty());
+        let merge = Algorithm::Merge { descending: false };
+        for inner in [true, false] {
+            assert_eq!(capacities(&routed(inner, merge)), [32_usize]);
+        }
     }
 
     // The HashAgg route: on the native serial path its `childResult` and

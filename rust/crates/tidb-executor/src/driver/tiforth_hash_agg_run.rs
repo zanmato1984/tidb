@@ -31,7 +31,7 @@ use tiforth_operator::{
 };
 use tiforth_types::{BatchPage, PageColumn};
 
-use super::super::tiforth_sql_projection::tiforth_sql_push::hashjoin::ProbeEnd;
+use super::super::tiforth_sql_projection::tiforth_sql_push::hashjoin::{ProbeEnd, RunChannel};
 use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
 };
@@ -468,11 +468,32 @@ struct SpillingInput {
     generations: Arc<SpillGenerations>,
     /// Each task's first call of this source.
     started: Box<[AtomicBool]>,
+    /// The channels of each task's stage that have not ended, this one
+    /// included.
+    channels: Arc<[AtomicUsize]>,
 }
 
 impl SpillingInput {
+    /// The one input of its stage.
     fn new(input: SharedSourceOp<TiForthTypes>, generations: Arc<SpillGenerations>) -> Self {
+        let channels = Self::channels(1, &generations);
+        Self::among(channels, input, generations)
+    }
+
+    /// `count` channels of a stage, on each task.
+    fn channels(count: usize, generations: &SpillGenerations) -> Arc<[AtomicUsize]> {
+        let tasks = generations.seen.iter();
+        tasks.map(|_| AtomicUsize::new(count)).collect()
+    }
+
+    /// One of the `channels` of its stage.
+    fn among(
+        channels: Arc<[AtomicUsize]>,
+        input: SharedSourceOp<TiForthTypes>,
+        generations: Arc<SpillGenerations>,
+    ) -> Self {
         Self {
+            channels,
             started: generations
                 .seen
                 .iter()
@@ -504,7 +525,10 @@ impl SourceOperator<TiForthTypes> for SpillingInput {
         }
         let output = self.input.source(ctx, thread)?;
         if matches!(output, OpOutput::Finished(_)) {
-            self.generations.finish(thread);
+            let last = |open: &AtomicUsize| open.fetch_sub(1, Ordering::Relaxed) == 1;
+            if self.channels.get(thread).is_none_or(last) {
+                self.generations.finish(thread);
+            }
         }
         Ok(output)
     }
@@ -606,32 +630,40 @@ impl PipeOperator<TiForthTypes> for SpillingPipe {
     }
 }
 
-/// `source` and `pipes` as the input of a `spilling` sink whose tasks take
-/// the generations of `generations`.
+/// `channels` and the `pipes` they share as the input of a `spilling` sink
+/// whose tasks take the generations of `generations`.
 fn spilling_input(
-    source: SharedSourceOp<TiForthTypes>,
+    channels: Vec<RunChannel>,
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
     joined: bool,
     generations: &Arc<SpillGenerations>,
-) -> (
-    SharedSourceOp<TiForthTypes>,
-    Vec<SharedPipeOp<TiForthTypes>>,
-) {
-    let source = Arc::new(SpillingInput::new(source, generations.clone()));
-    if !joined {
-        return (source, pipes);
-    }
-    let pipes = pipes
-        .into_iter()
-        .map(|pipe| -> SharedPipeOp<TiForthTypes> {
-            Arc::new(SpillingPipe {
-                pipe,
-                generations: generations.clone(),
-            })
+) -> (Vec<RunChannel>, Vec<SharedPipeOp<TiForthTypes>>) {
+    let wrapped = |pipe: SharedPipeOp<TiForthTypes>| -> SharedPipeOp<TiForthTypes> {
+        if !joined {
+            return pipe;
+        }
+        Arc::new(SpillingPipe {
+            pipe,
+            generations: generations.clone(),
         })
-        .chain([SpillGate::new(generations.clone())])
+    };
+    let open = SpillingInput::channels(channels.len(), generations);
+    let channels = channels
+        .into_iter()
+        .map(|RunChannel { source, pipes }| RunChannel {
+            source: Arc::new(SpillingInput::among(
+                open.clone(),
+                source,
+                generations.clone(),
+            )),
+            pipes: pipes.into_iter().map(wrapped).collect(),
+        })
         .collect();
-    (source, pipes)
+    let mut pipes: Vec<_> = pipes.into_iter().map(wrapped).collect();
+    if joined {
+        pipes.push(SpillGate::new(generations.clone()));
+    }
+    (channels, pipes)
 }
 
 /// What the native executor reports for `error`, a failure of the
@@ -898,12 +930,12 @@ impl BoundAggregate {
     }
 }
 
-/// Run `source` through `pipes` into `sink` on `input_tasks` tasks, tell
-/// `joined` its end, and return the source of the sink's result.
+/// Run `channels` through `pipes` into `sink` on `input_tasks` tasks, tell
+/// `joined` their end, and return the source of the sink's result.
 async fn complete_sink(
     host: &RunHost,
     context: &Arc<TaskContext<TiForthTypes>>,
-    source: SharedSourceOp<TiForthTypes>,
+    channels: Vec<RunChannel>,
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
     sink: SharedSinkOp<TiForthTypes>,
     input_tasks: NonZeroUsize,
@@ -911,7 +943,7 @@ async fn complete_sink(
 ) -> Result<SharedSourceOp<TiForthTypes>, ArrowError> {
     let feed = Pipeline::new(
         "statement HashAgg input",
-        vec![PipelineChannel::new(source, pipes)],
+        RunChannel::joined(channels, &pipes),
         sink,
     );
     let output = host.run(&feed, input_tasks.get(), context).await?;
@@ -923,8 +955,9 @@ async fn complete_sink(
 
 /// What the aggregate's input pipeline starts with.
 pub(super) struct AggregateFeed {
-    pub(super) source: SharedSourceOp<TiForthTypes>,
-    /// On the source's pages before the aggregate consumes them, on the
+    /// One, but for a MergeJoin's two sides.
+    pub(super) channels: Vec<RunChannel>,
+    /// On the channels' pages before the aggregate consumes them, on the
     /// tasks that consume them.
     pub(super) pipes: Vec<SharedPipeOp<TiForthTypes>>,
     /// They start with a join's, which is told when they have run.
@@ -956,12 +989,12 @@ pub(super) async fn produce(
     let downstream: SharedSinkOp<TiForthTypes> =
         host.outlet::<TiForthTypes>(result_tasks, &memory, None);
     let AggregateFeed {
-        source: input,
+        channels: input,
         pipes: mut input_pipes,
         joined,
     } = feed;
     input_pipes.push(Arc::new(InputRows(proof.clone())));
-    let (source, pipes, sink, input_tasks) = match bound {
+    let (channels, pipes, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
             let sink = bound.sink_with_cancel::<TiForthTypes>(memory, check)?;
             (input, input_pipes, sink, bound.input_tasks())
@@ -969,14 +1002,14 @@ pub(super) async fn produce(
         BoundAggregate::Ordered(bound) => {
             // The aggregate is itself a pipe: the result pipes follow it.
             let pipe = bound.pipe::<TiForthTypes>(0, memory, check)?;
-            let pipes = input_pipes
+            let pipes: Vec<_> = input_pipes
                 .into_iter()
                 .chain(std::iter::once(pipe))
                 .chain(result_pipes)
                 .collect();
             let pipeline = Pipeline::new(
                 "statement OrderedAgg",
-                vec![PipelineChannel::new(input, pipes)],
+                RunChannel::joined(input, &pipes),
                 downstream,
             );
             host.run(&pipeline, result_tasks, &context).await?;
@@ -1009,7 +1042,7 @@ pub(super) async fn produce(
             (input, input_pipes, sink, tasks)
         }
     };
-    let output = complete_sink(host, &context, source, pipes, sink, input_tasks, joined).await?;
+    let output = complete_sink(host, &context, channels, pipes, sink, input_tasks, joined).await?;
     proof.merges.fetch_add(1, Ordering::Relaxed);
     let output = Arc::new(ResultSource(output, proof, limits));
     let pipeline = Pipeline::new(

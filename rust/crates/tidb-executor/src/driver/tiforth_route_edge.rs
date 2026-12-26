@@ -256,8 +256,8 @@ pub(super) enum Role {
     RouteReader,
     /// Child `index` of a native HashJoin. `v2`: the V2 join.
     HashJoin { index: usize, v2: bool },
-    /// Child `index` of the TiForth HashJoin route's bound join.
-    HashJoinRoute { index: usize },
+    /// Child `index` of a join TiForth runs.
+    JoinRoute { index: usize },
     /// Child `index` of a MergeJoin.
     MergeJoin { index: usize },
     /// An IndexJoin or IndexHashJoin's outer side.
@@ -310,6 +310,7 @@ pub(super) enum Role {
 /// | Apply → outer | caller or dedicated thread |
 /// | IndexJoin / IndexHashJoin → outer | dedicated lane |
 /// | Native V1 HashJoin → either child | caller |
+/// | Join TiForth runs → either child | dedicated lane |
 /// | Native V2 HashJoin → build input | dedicated lane |
 /// | Native V2 HashJoin → probe input reading only leaf readers | shared pool |
 ///
@@ -422,11 +423,8 @@ pub(super) fn child_edge(
             Role::Child
         ) | (PhysicalPlan::HashAgg(_), Role::HashAggChild { .. })
             | (PhysicalPlan::Apply(_), Role::Apply { .. })
-            | (_, Role::IndexJoinOuter)
-            | (
-                PhysicalPlan::HashJoin(_),
-                Role::HashJoin { .. } | Role::HashJoinRoute { .. }
-            )
+            | (_, Role::IndexJoinOuter | Role::JoinRoute { .. })
+            | (PhysicalPlan::HashJoin(_), Role::HashJoin { .. })
     );
     if !in_shuffle && (!under_pool || pool_leaf) {
         if eligible && open == Open::Once {
@@ -530,7 +528,7 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
             Open::Once,
             if parallel { Pull::Thread } else { Pull::Caller },
         ),
-        Role::RouteReader | Role::HashJoinRoute { .. } => (Open::Once, Pull::Lane),
+        Role::RouteReader | Role::JoinRoute { .. } => (Open::Once, Pull::Lane),
         Role::HashJoin { index, v2 } => {
             let PhysicalPlan::HashJoin(join) = parent else {
                 return (Open::Once, Pull::Caller);

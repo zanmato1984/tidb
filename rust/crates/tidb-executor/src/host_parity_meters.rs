@@ -3612,24 +3612,21 @@ fn hashjoin_route_v1_spill_at_native_workers() {
     }
 }
 
-/// #refine:#49 B2 PR4: the build's eviction target switch
-/// (`TIFORTH_HASHJOIN_SPILL_TARGET`, as the tidb-hashjoin replay's partial
-/// arm sets it) spills the build with no quota and no forced spill: on the
-/// replay's input, V1 at the replay's five probe tasks answers native V1's
-/// rows. Run with `TIDB_TIFORTH_ENABLED=on
-/// TIFORTH_HASHJOIN_SPILL_TARGET=4096`, one test thread.
+/// #refine:#49 B2 PR4: a build that keeps 4096 bytes, as in the
+/// tidb-hashjoin replay's partial arm, spills with no quota and no forced
+/// spill: on the replay's input, V1 at the replay's five probe tasks answers
+/// native V1's rows. Run with `TIDB_TIFORTH_ENABLED=on`, one test thread.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the hash join route and spill target switches set"]
+#[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_v1_spill_target_partial() {
     use tidb_vardef::OomAction::Cancel;
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    assert!(env::var("TIFORTH_HASHJOIN_SPILL_TARGET")
-        .is_ok_and(|bytes| bytes.parse::<usize>().is_ok_and(|n| n > 0)));
-    assert_ne!(
-        env::var("TIFORTH_HASHJOIN_FORCE_SPILL").as_deref(),
-        Ok("on")
-    );
+    let _test = crate::driver::JoinTest {
+        spill_target: std::num::NonZeroUsize::new(4096),
+        ..Default::default()
+    }
+    .begin();
     let (fixture, dir) = joined_replay_fixture("hashjoin_tasks/spill_target");
     let workers = 5;
     let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
@@ -3639,8 +3636,7 @@ fn hashjoin_route_v1_spill_target_partial() {
     assert!(route.disk_peak > 0, "no spill");
     assert_eq!(route.sorted_rows(), native.sorted_rows());
     println!(
-        "spill target {}: {} rows, route disk peak {}",
-        env::var("TIFORTH_HASHJOIN_SPILL_TARGET").unwrap(),
+        "{} rows, route disk peak {}",
         route.rows.len(),
         route.disk_peak
     );
@@ -3652,13 +3648,17 @@ fn hashjoin_route_v1_spill_target_partial() {
 /// at every task count: V1 over several probe tasks, V2 over three tasks,
 /// and V2 over two tasks without temporary storage, the single BIGINT key
 /// shape that took the Fast path before TiForth #39 left one build. Run with
-/// `TIDB_TIFORTH_ENABLED=on TIFORTH_HASHJOIN_FAIL_BUILD=on`.
+/// `TIDB_TIFORTH_ENABLED=on`.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the hash join route and build-failure switches set"]
+#[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_build_failure_on_both_paths() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    assert_eq!(env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref(), Ok("on"));
+    let _test = crate::driver::JoinTest {
+        fail_build: true,
+        ..Default::default()
+    }
+    .begin();
     let (fixture, _dir) = joined_fixture("hashjoin_tasks/fail_build", false);
     for (workers, v2) in [(4, false), (3, true)] {
         let route = joined(
@@ -3709,13 +3709,17 @@ fn hashjoin_route_build_failure_on_both_paths() {
 /// row, then its index's first grant is refused, which fails the first
 /// Next (8175): the readers' units count the rows they returned, the
 /// join's are 0, V1 and V2.
-/// Run with `TIDB_TIFORTH_ENABLED=on TIFORTH_HASHJOIN_FAIL_BUILD=on`.
+/// Run with `TIDB_TIFORTH_ENABLED=on`.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the hash join route and build-failure switches set"]
+#[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_failed_next_charges_no_join_units() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    assert_eq!(env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref(), Ok("on"));
+    let _test = crate::driver::JoinTest {
+        fail_build: true,
+        ..Default::default()
+    }
+    .begin();
     use tidb_vardef::OomAction::Cancel;
     let (fixture, _dir) = joined_fixture("hashjoin_tasks/failed_next_units", false);
     let units =
