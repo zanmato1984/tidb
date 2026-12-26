@@ -82,6 +82,8 @@ struct Run {
     peak: (i64, i64),
     /// What EXPLAIN ANALYZE shows of each join: its peak memory and disk.
     joins: Vec<(Option<i64>, Option<i64>)>,
+    /// The RU v2 of each executor type.
+    ru: Value,
 }
 
 fn record() -> (Value, Vec<Value>) {
@@ -201,6 +203,7 @@ impl Fixture {
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_txn_store(Box::new(self.store.clone()))
+            .with_ruv2_metrics(Some(Default::default()))
     }
 
     fn run(&self, sql: &str, v2: bool, quota: i64) -> Run {
@@ -261,6 +264,7 @@ impl Fixture {
         });
         let joins = joins.collect();
         memory.finish_statement();
+        let ru = crate::host_parity::ru(ctx.ruv2_metrics().unwrap());
         let answer = match result {
             Ok(()) => Answer::Rows { rows, warnings },
             Err(error) => {
@@ -273,6 +277,7 @@ impl Fixture {
             routes,
             peak,
             joins,
+            ru,
         }
     }
 }

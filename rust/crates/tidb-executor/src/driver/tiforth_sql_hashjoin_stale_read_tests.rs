@@ -98,7 +98,7 @@ fn inner_join(ctx: &crate::StmtContext) -> SqlHashJoin {
     executor(
         3,
         &planned,
-        lists,
+        &lists,
         [left, right],
         meta,
         false,
