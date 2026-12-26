@@ -27,6 +27,7 @@ use tidb_executor_internal_exec::ruv2::{
     add_ruv2_executor_metric_cached, calc_cell_count, Ruv2NextCache,
 };
 use tidb_goruntime::worker_pool::{self, LanePool};
+use tiforth_pipeline::wake::GroupNotify;
 #[path = "tiforth_sql_push_stages.rs"]
 mod stages;
 use stages::{PushProgress, StageCounts};
@@ -36,7 +37,6 @@ pub(in crate::driver::physical_builder) mod partition_window;
 mod pipeline_run;
 #[path = "tiforth_sql_window.rs"]
 pub(in crate::driver::physical_builder) mod window;
-use pipeline_run::GroupNotify;
 #[path = "tiforth_sql_run.rs"]
 pub(in crate::driver::physical_builder) mod host_run;
 

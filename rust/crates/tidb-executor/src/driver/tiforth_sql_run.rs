@@ -17,8 +17,9 @@ use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tiforth_operator::spill::{poll_spill, SpillFuture, SpillPoll};
+use tiforth_pipeline::wake::{GroupNotify, GroupWait};
 
-use super::pipeline_run::{DispatchError, DispatchHost, GroupNotify, GroupWait, PipelineRun};
+use super::pipeline_run::{DispatchError, DispatchHost, PipelineRun};
 
 /// The host error of a route's BP types.
 pub(in crate::driver::physical_builder) trait HostError:

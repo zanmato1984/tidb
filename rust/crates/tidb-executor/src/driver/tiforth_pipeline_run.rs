@@ -1,67 +1,19 @@
 //! Drive actual BP task groups through host-supplied CPU and I/O dispatch.
-//!
-//! The host owns its thread-pool driver. Its wake slot, group notification,
-//! awaiter interpretation and BP group copy are local copies of TiForth's
-//! `cpu` and crate-private helpers.
 
 use std::future::{poll_fn, Future};
 use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Poll, Waker};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use broken_pipeline::{
     compile, CompileError, Pipeline, PipelineExec, PipelineTypes, Pipelinexe, SharedAwaiter,
     SharedSourceOp, TaskContext, TaskGroup, TaskHintType, TaskId, TaskStatus,
 };
-
-#[derive(Default)]
-struct WakeSlot(Mutex<Option<Waker>>);
-
-impl WakeSlot {
-    fn notifier(self: &Arc<Self>) -> GroupNotify {
-        GroupNotify(Arc::downgrade(self))
-    }
-
-    fn register(&self, waker: &Waker) {
-        let new = waker.clone();
-        let previous = self.0.lock().unwrap().replace(new);
-        drop(previous);
-    }
-
-    fn notify(&self) {
-        let waker = self.0.lock().unwrap().take();
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-/// A coalescing wakeup for this run only. Not readiness, a callback entry,
-/// or an owner of the host waker. Late notifications after drop are harmless.
-#[derive(Clone)]
-pub(super) struct GroupNotify(Weak<WakeSlot>);
-
-impl GroupNotify {
-    pub(super) fn notify(&self) {
-        if let Some(slot) = self.0.upgrade() {
-            slot.notify();
-        }
-    }
-}
-
-/// The host's interpretation of the awaiters produced by its BP task context.
-pub(super) trait GroupWait<E> {
-    /// Subscribe once per Blocked result. Also notify if already ready. Never
-    /// re-enter a BP callback from a notification.
-    fn watch(&self, wait: &SharedAwaiter, notify: GroupNotify) -> Result<(), E>;
-
-    /// Check the BP awaiter's durable readiness on a subsequent poll.
-    fn is_ready(&self, wait: &SharedAwaiter) -> Result<bool, E>;
-}
+use tiforth_pipeline::wake::{GroupNotify, GroupWait, WakeSlot};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DispatchError<E> {
