@@ -174,12 +174,18 @@ fn apply_empty_outer_aggregate_uses_outer_mismatch() {
         return;
     }
     tk.exec("delete from t where a = 1");
-    for (outer_row, expected) in [(false, ["1 <nil>", "1 <nil>"]), (true, ["2 1", "1 2"])] {
+    for (outer_row, expected) in [
+        (false, ["1 <nil>", "1 <nil>", "1 <nil>"]),
+        (true, ["2 1", "2 1", "1 2"]),
+    ] {
         if outer_row {
             tk.exec("insert into t values (1)");
         }
+        // One segment runs a HashAgg and the operators above it, a StreamAgg
+        // is one of its own.
         for (from, expected) in [
-            "select count(1) + 1 c from t where a = 1",
+            "select /*+ HASH_AGG() */ count(1) + 1 c from t where a = 1",
+            "select /*+ STREAM_AGG() */ count(1) + 1 c from t where a = 1",
             "select count(c) c from (select count(1) c from t where a = 1) y",
         ]
         .into_iter()
