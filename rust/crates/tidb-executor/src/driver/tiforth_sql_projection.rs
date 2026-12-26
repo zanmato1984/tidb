@@ -1257,6 +1257,14 @@ pub(super) fn plan_selection(
     }))
 }
 
+/// The predicate of a Selection without a condition: Go's
+/// `VectorizedFilter` keeps every row then.
+fn every_row() -> BoundExpression {
+    let boolean = tiforth_types::SqlType::new(SqlKind::Boolean).expect("the boolean type");
+    BoundExpression::literal(boolean, tiforth_functions::scalar::Scalar::Boolean(Some(true)))
+        .expect("a boolean literal")
+}
+
 /// The Selection's `filters` over `input`, the TiForth fields of its child
 /// output `input_schema` and `input_types`. A Selection binds only when its
 /// `output` is that child output unchanged.
@@ -1285,7 +1293,7 @@ fn bind_predicate(
         return tiforth_routes::decline("selection.output_not_input");
     }
     if filters.is_empty() {
-        return tiforth_routes::decline("selection.no_conditions");
+        return Some(vec![every_row()]);
     }
     let attached = tiforth_binding::attach(
         filters,
@@ -5294,6 +5302,37 @@ mod carried_page_tests {
     use super::*;
     use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags};
     use tidb_expr::{constant::Constant, new_function::new_function};
+
+    #[test]
+    fn a_selection_without_a_condition_keeps_every_row() {
+        let memory = tidb_tiforth_statement::bind_page(&crate::StatementMemory::default()).unwrap();
+        let types = [FieldType::new(FieldTypeCode::LongLong)];
+        let schema = Schema::new(vec![Column::new(1, types[0].clone())]);
+        let fields = input_fields_from(&schema, &types, field_type).unwrap();
+        let input = LogicalSchema::new(&fields).unwrap();
+        let predicate = bind_predicate(
+            &schema,
+            &types,
+            &mut [],
+            &schema,
+            input,
+            &mut false,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let page = RecordBatch::try_new(
+            page_schema(input),
+            vec![Arc::new(Int64Array::from(vec![Some(1), None]))],
+        )
+        .unwrap();
+        let plan = selection_pipe::SelectionPlan::compile(&predicate, input).unwrap();
+        let kept = selection_pipe::SelectionPipe::from_bound(plan, memory, 1)
+            .evaluate(&page)
+            .unwrap();
+        assert_eq!(kept, BooleanArray::from(vec![true, true]));
+    }
 
     #[test]
     fn projection_receipt_uses_the_wire_nullability() {
