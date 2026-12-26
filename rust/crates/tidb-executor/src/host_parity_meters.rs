@@ -4391,22 +4391,20 @@ fn route_limit_reads_at_native_concurrency() {
     }
 }
 
-// #refine:#49 B2 PR1: no TiForth route below a Shuffle. With
-// `tidb_streamagg_concurrency` above 1 a StreamAgg over a Sort becomes a
-// Shuffle whose workers each build their own StreamAgg. Since
-// #tiforth-general:#34 item 2 the StreamAgg at each worker's root takes its
-// own route (`tiforth_shuffle_stream_agg_tests`); every node below the
-// worker roots (the Sort, the receiver, the data source) still takes none,
-// with a separate Projection above the Shuffle on the caller. At
-// concurrency 1 the same statement takes the route without a Shuffle.
+// With `tidb_streamagg_concurrency` above 1 a StreamAgg over a Sort becomes
+// a Shuffle whose workers each build their own StreamAgg and the Projection
+// that casts SUM's argument. Both run in TiForth in each worker, over a
+// native Sort (`tiforth_shuffle_stream_agg_tests` has the other shapes below
+// a Shuffle), and so does the Projection above the native Shuffle. At
+// concurrency 1 the same statement runs without a Shuffle.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the stream agg route switch set"]
-fn no_route_below_a_shuffle() {
+fn shuffle_workers_run_in_tiforth() {
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let mut fixture = Fixture::new();
     let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
-    fixture.setup(&json!({"id":"meters/no-route-below-shuffle","setup":[
+    fixture.setup(&json!({"id":"meters/shuffle-workers","setup":[
         "CREATE TABLE p (id BIGINT NULL, k BIGINT NULL, v BIGINT NULL)", insert("p", rows)]}));
     let sql = "SELECT /*+ STREAM_AGG() */ k, COUNT(v), SUM(v) FROM p GROUP BY k";
     let mut results = vec![];
@@ -4441,31 +4439,30 @@ fn no_route_below_a_shuffle() {
             assert_eq!(opened(" StreamAgg tiforth"), 1, "{events:#?}");
         } else {
             assert_eq!(opened(" Shuffle native"), 1, "{events:#?}");
-            // The worker roots: one route each, no native StreamAgg.
             assert_eq!(opened(" StreamAgg native"), 0, "{events:#?}");
             assert_eq!(opened(" StreamAgg tiforth"), concurrency, "{events:#?}");
-            // The other route must be the parent Projection consuming
-            // the Shuffle, never a worker child. Check both plan IDs.
-            let opened_id = |kind: &str| {
-                let mut ids = events.iter().filter_map(|event| {
-                    let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
-                    (node.split(" cause=").next() == Some(kind)).then_some(id)
-                });
-                let id = ids.next().expect("missing open plan");
-                assert_eq!(ids.next(), None, "{kind}: {events:#?}");
-                id
+            let ids = |kind: &str| -> Vec<&str> {
+                events
+                    .iter()
+                    .filter_map(|event| {
+                        let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
+                        (node.split(" cause=").next() == Some(kind)).then_some(id)
+                    })
+                    .collect()
             };
-            let shuffle = opened_id("Shuffle native");
-            let projection = opened_id("Projection tiforth");
-            assert_ne!(shuffle, projection);
-            let parent = format!(
-                "TiForth experimental SQL Projection opened reader={shuffle} projection={projection} outputs=3"
-            );
-            assert_eq!(
-                events.iter().filter(|e| **e == parent).count(),
-                1,
-                "{events:#?}"
-            );
+            let [shuffle] = ids("Shuffle native")[..] else {
+                panic!("one Shuffle: {events:#?}");
+            };
+            // One Projection reads the Shuffle; the others are the workers'.
+            assert_eq!(opened(" Projection native"), 0, "{events:#?}");
+            let projections = ids("Projection tiforth");
+            assert_eq!(projections.len(), 1 + concurrency, "{events:#?}");
+            let above = projections.iter().filter(|projection| {
+                events.contains(&format!(
+                    "TiForth experimental SQL Projection opened reader={shuffle} projection={projection} outputs=3"
+                ))
+            });
+            assert_eq!(above.count(), 1, "{events:#?}");
             let routes = events.iter().filter(|event| {
                 (event.starts_with("open_plan ")
                     && event.ends_with(" tiforth")
@@ -4473,11 +4470,7 @@ fn no_route_below_a_shuffle() {
                     && !event.ends_with(" Projection tiforth"))
                     || event.starts_with("TiForth SQL Partition Window tasks")
             });
-            assert_eq!(
-                routes.count(),
-                0,
-                "a TiForth route below the worker roots: {events:#?}"
-            );
+            assert_eq!(routes.count(), 0, "another TiForth route: {events:#?}");
         }
         let mut rows = rows
             .iter()

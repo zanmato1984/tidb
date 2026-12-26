@@ -1,15 +1,14 @@
-//! StreamAgg below a Shuffle (#34 item 2, #refine:#207).
+//! What TiForth runs below a Shuffle (#34 item 2, #refine:#207).
 //!
 //! A StreamAgg Shuffle runs one worker copy per concurrency slot, each on its
 //! own thread. The plan binds the StreamAgg once; each copy is an executor
 //! of its own, which reads on demand. These cases run at stream-agg
 //! concurrency 4 with TiForth off and on, and assert:
 //! - the route opens once per worker copy, and the rows match;
-//! - a StreamAgg in the Shuffle's data source runs in TiForth too, while a
-//!   Window worker root, and a Limit or a Selection in a data source, stay
-//!   native;
-//! - a LIMIT above the Shuffle that closes the workers early, and an error in
-//!   one worker, leave no memory charge and no spill file;
+//! - a data source runs in TiForth as any other plan does, on the thread
+//!   that splits its rows, while a Window worker root stays native;
+//! - a LIMIT above the Shuffle that closes the workers early, an error in
+//!   one worker and an error in the data source leave no memory charge;
 //! - on an Apply's inner side, serial and parallel Apply requested, each
 //!   worker copy opens in TiForth as often as natively, for each outer row.
 //!   The expected rows are computed from the fixture data;
@@ -257,7 +256,7 @@ fn stream_agg_route_opens_once_per_shuffle_worker() {
 }
 
 #[test]
-fn window_roots_and_data_source_selections_stay_native_below_a_shuffle() {
+fn window_roots_stay_native_below_a_shuffle() {
     let fixture = Fixture::new();
     let window = "SELECT a, w, ROW_NUMBER() OVER (PARTITION BY a ORDER BY w) AS rn FROM t";
     let off = fixture.run(window, false);
@@ -265,20 +264,40 @@ fn window_roots_and_data_source_selections_stay_native_below_a_shuffle() {
     assert_eq!(on.rows, off.rows);
     assert_eq!(worker_roots(&on.table, "Window").len(), CONCURRENCY);
     assert_eq!(any_route_opens(&on.events), Vec::<&String>::new());
-    // A Limit over a Selection in the StreamAgg Shuffle's data source: PR-B
-    // grants Selection on a Limit's child, but not below a Shuffle.
-    let source = "SELECT /*+ STREAM_AGG() */ a, COUNT(w) FROM (SELECT * FROM t WHERE w > 0 LIMIT 300) x GROUP BY a";
-    let off = fixture.run(source, false);
-    let on = fixture.run(source, true);
-    assert_eq!(on.rows, off.rows);
-    let selections = below_shuffle(&on.table, "Selection");
-    assert!(
-        !selections.is_empty(),
-        "{:#?}",
-        on.table.iter().map(|e| &e.plan).collect::<Vec<_>>()
+}
+
+/// A Projection over a Limit over a Selection in the Shuffle's data source:
+/// one segment, opened once, whatever the number of workers.
+#[test]
+fn a_shuffles_data_source_runs_in_tiforth() {
+    let fixture = Fixture::new();
+    let sql = "SELECT /*+ STREAM_AGG() */ c, COUNT(a) FROM \
+               (SELECT a, w * 10 AS c FROM t WHERE w > 0 LIMIT 100000) x GROUP BY c";
+    // `w` is 1 for the keys with two or three rows and 2 for those with three.
+    let expected = [1, 2].map(|w| {
+        let keys = (1..=KEYS).filter(|a| a % 3 >= w).count();
+        format!("{} {keys}", w * 10)
+    });
+    let off = fixture.run(sql, false);
+    assert_eq!(off.rows.as_ref().unwrap(), &expected);
+    let on = fixture.run(sql, true);
+    assert_eq!(on.rows.as_ref().unwrap(), &expected);
+    let source = below_shuffle(&on.table, "Projection");
+    assert_eq!(source.len(), 1, "{}", plan_text(&on.table));
+    assert_eq!(
+        route_opens(&on.events, source[0]),
+        1,
+        "{}\n{:#?}",
+        plan_text(&on.table),
+        on.events
     );
-    for id in selections {
-        assert_eq!(route_opens(&on.events, id), 0, "{:#?}", on.events);
+    for operator in ["Projection", "Limit", "Selection", "StreamAgg"] {
+        assert_eq!(
+            native_open_ids(&on.events, operator),
+            Vec::<i32>::new(),
+            "{operator}: {:#?}",
+            on.events
+        );
     }
     let ids = worker_roots(&on.table, "StreamAgg");
     assert_eq!(
@@ -287,6 +306,42 @@ fn window_roots_and_data_source_selections_stay_native_below_a_shuffle() {
         "{:#?}",
         on.events
     );
+    assert_eq!(on.after_close, 0);
+}
+
+/// A Projection between the StreamAgg and its Sort in each worker's copy.
+#[test]
+fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
+    let fixture = Fixture::new();
+    let sql = "SELECT /*+ STREAM_AGG() */ a, SUM(w * 2) FROM t GROUP BY a";
+    let mut expected: Vec<_> = (1..=KEYS)
+        .map(|a| {
+            let n = 1 + a % 3;
+            format!("{a} {}", n * (n - 1))
+        })
+        .collect();
+    expected.sort();
+    let off = fixture.run(sql, false);
+    assert_eq!(off.rows.as_ref().unwrap(), &expected);
+    let on = fixture.run(sql, true);
+    assert_eq!(on.rows.as_ref().unwrap(), &expected);
+    let projections = below_shuffle(&on.table, "Projection");
+    assert!(!projections.is_empty(), "{}", plan_text(&on.table));
+    for id in projections {
+        assert_eq!(
+            route_opens(&on.events, id),
+            plan_opens(&off.events, id),
+            "Projection_{id}: {:#?}",
+            on.events
+        );
+    }
+    assert_eq!(
+        native_open_ids(&on.events, "Projection"),
+        Vec::<i32>::new(),
+        "{:#?}",
+        on.events
+    );
+    assert_eq!(on.after_close, 0);
 }
 
 /// A StreamAgg in the Shuffle's data source, which the thread that splits
@@ -322,7 +377,7 @@ fn a_stream_agg_in_a_shuffles_data_source_runs_in_tiforth() {
 }
 
 #[test]
-fn early_close_and_worker_error_release_everything() {
+fn early_close_and_errors_release_everything() {
     let fixture = Fixture::new();
     // A LIMIT above the Shuffle closes the workers before they finish.
     let limited = "SELECT /*+ STREAM_AGG() */ a, COUNT(w) FROM t GROUP BY a LIMIT 5";
@@ -350,6 +405,21 @@ fn early_close_and_worker_error_release_everything() {
     assert_eq!(on.rows.as_ref().unwrap_err(), error);
     let ids = worker_roots(&on.table, "StreamAgg");
     assert!(route_opens(&on.events, ids[0]) > 0, "{:#?}", on.events);
+    assert_eq!(on.after_close, 0);
+    // The grouping key is computed, and overflows, in the data source.
+    let failing = "SELECT /*+ STREAM_AGG() */ c, COUNT(a) FROM \
+                   (SELECT a, v * 4 AS c FROM t LIMIT 100000) x GROUP BY c";
+    let off = fixture.run(failing, false);
+    let on = fixture.run(failing, true);
+    let error = off.rows.as_ref().unwrap_err();
+    assert!(
+        error.contains("DataOutOfRange") && error.contains("(test.t.v * 4)"),
+        "{error}"
+    );
+    assert_eq!(on.rows.as_ref().unwrap_err(), error);
+    let source = below_shuffle(&on.table, "Projection");
+    assert_eq!(source.len(), 1, "{}", plan_text(&on.table));
+    assert_eq!(route_opens(&on.events, source[0]), 1, "{:#?}", on.events);
     assert_eq!(on.after_close, 0);
 }
 
