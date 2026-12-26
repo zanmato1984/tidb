@@ -10,6 +10,20 @@ description = "TiDB executor: the wired execution engine spine (Executor trait +
 autotests = false
 
 [features]
+# Only the server test harness supplies a fault injector across the crate boundary.
+# It also carries the HashJoin route's host-parity switches
+# (`TIFORTH_HASHJOIN_FAIL_BUILD`, `_FORCE_SPILL`, `_SPILL_TARGET`) and the
+# statement allocator's hooks they arm (#216).
+tiforth-count-test = ["tiforth", "tidb-expr/test-util", "tidb-tiforth-statement/test-util"]
+tiforth-product-hash-agg = ["dep:arrow-data"]
+tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
+tiforth = [
+    "tiforth-product-hash-agg",
+    "dep:arrow-array", "dep:arrow-schema", "dep:broken-pipeline",
+    "dep:tiforth-memory", "dep:tiforth-collation",
+    "dep:tidb-tiforth-statement", "dep:broken-pipeline-schedule",
+    "dep:tiforth-functions", "dep:arrow-buffer", "dep:tiforth-operator", "dep:tiforth-expression", "dep:tiforth-types", "dep:tiforth-host-binding", "tidb-expr/tiforth-binding",
+]
 # Test hooks other crates' tests read (the digest-call counter).
 test-util = [
     "tidb-sessmgr/test-util",
@@ -19,6 +33,20 @@ test-util = [
 ]
 
 [dependencies]
+arrow-buffer = { version = "=60.2.0", optional = true }
+arrow-data = { version = "=60.2.0", optional = true }
+arrow-array = { version = "=60.2.0", optional = true }
+arrow-schema = { version = "=60.2.0", optional = true }
+broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32", optional = true }
+broken-pipeline-schedule = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32", optional = true }
+tiforth-operator = { path = "../../../../tiforth/crates/tiforth-operator", optional = true }
+tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
+tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
+tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }
+tiforth-host-binding = { path = "../../../../tiforth/crates/tiforth-host-binding", optional = true }
+tiforth-memory = { path = "../../../../tiforth/crates/tiforth-memory", optional = true }
+tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
+tidb-tiforth-statement = { path = "../tidb-tiforth-statement", optional = true }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
@@ -210,7 +238,14 @@ tidb-vardef = { path = "../tidb-vardef" }
 tracing = "0.1"
 
 [dev-dependencies]
+tidb-goruntime = { path = "../tidb-goruntime", features = ["test-util"] }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
+# With `tiforth`, the TiForth route checks each call's plan against a fresh one
+# (#refine:#142, #refine:#177); this crate's tests and the workspace's test build only.
+tidb-expr = { path = "../tidb-expr", features = ["tiforth-plan-check"] }
+# This crate's host-parity tests arm and read the statement allocator's hooks
+# (#216); the test build only.
+tidb-tiforth-statement = { path = "../tidb-tiforth-statement", features = ["test-util"] }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-session = { path = "../tidb-session" }
 tidb-sessionctx = { path = "../tidb-sessionctx", features = ["test-util"] }
@@ -231,6 +266,20 @@ workspace = true
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+# Release timing of the ROW_NUMBER window route against the native window
+# (#refine:#36); #[ignore]d, built against a plain TiForth checkout.
+[[test]]
+name = "tiforth_row_number_timing"
+path = "tests/tiforth_row_number_timing.rs"
+required-features = ["tiforth"]
+
+# Paired Release timing of the HashAgg-child and nullable-input shapes
+# (#refine:#155); #[ignore]d, built against a plain TiForth checkout.
+[[test]]
+name = "tiforth_hash_agg_child_timing"
+path = "tests/tiforth_hash_agg_child_timing.rs"
+required-features = ["tiforth", "test-util"]
 
 [[bench]]
 name = "partition_pruning"
