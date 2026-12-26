@@ -32,8 +32,9 @@ pub mod input_sites {
 }
 
 // The row budget trace (`TIFORTH_ROW_BUDGET_TRACE`): each charge and refund
-// with its tracker's books, for host parity's diagnostic traces. Like the
-// hooks below, only this crate's tests and `test-util` builds have it
+// with its tracker's books, for host parity's diagnostic traces. A charge
+// that a floor absorbs is traced with all its bytes, as its refund is. Like
+// the hooks below, only this crate's tests and `test-util` builds have it
 // (#216); elsewhere it expands to nothing, and no charge reads the
 // environment or logs.
 #[cfg(any(test, feature = "test-util"))]
@@ -41,8 +42,10 @@ macro_rules! row_budget_event {
     ($phase:literal, $bytes:expr, $tracker:ident) => {{
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ENABLED.get_or_init(|| std::env::var_os("TIFORTH_ROW_BUDGET_TRACE").is_some()) {
-            eprintln!(
-                "TIFORTH_ROW_ALLOCATION {} {} {} {} {} {}",
+            // One write: the server's log can share this stream, and
+            // `eprintln!` writes a line in pieces it could cut in two.
+            let line = format!(
+                "TIFORTH_ROW_ALLOCATION {} {} {} {} {} {}\n",
                 $phase,
                 $bytes,
                 $tracker.label(),
@@ -50,6 +53,7 @@ macro_rules! row_budget_event {
                 $tracker.max_consumed(),
                 $tracker.bytes_released()
             );
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
         }
     }};
 }
@@ -1046,7 +1050,7 @@ impl StatementAllocator {
             if grow != 0 {
                 tracker.consume(grow);
             }
-            row_budget_event!("charge", grow, tracker);
+            row_budget_event!("charge", bytes, tracker);
             #[cfg(any(test, feature = "test-util"))]
             record_grant(statement, site, class, grow);
             if statement.check().is_err() {

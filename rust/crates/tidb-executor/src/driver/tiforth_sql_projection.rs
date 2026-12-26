@@ -35,7 +35,7 @@ use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadI
 use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::{input_sites, ChargeFloor};
 use tiforth_collation::charset::CharsetCondition;
-use tiforth_expression::BoundExpression;
+use tiforth_expression::{BatchReporter, BoundExpression};
 use tiforth_functions::{
     cast::{IntegerCondition, NumericCondition},
     scalar::{ConditionLevel, FunctionRequirements, KernelError, SessionEffect, UnsupportedCall},
@@ -2177,7 +2177,13 @@ fn go_kernel_text(error: &ArrowError) -> Option<String> {
     let ArrowError::ExternalError(cause) = error else {
         return None;
     };
-    let kernel = match cause.downcast_ref::<ProgramError>()? {
+    let program = cause.downcast_ref::<ProgramError>().or_else(|| {
+        match cause.downcast_ref::<tiforth_operator::hash_join::HashJoinError>()? {
+            tiforth_operator::hash_join::HashJoinError::Predicate(error) => Some(error),
+            _ => None,
+        }
+    });
+    let kernel = match program? {
         ProgramError::Execution(ExecutionError::Kernel(kernel))
         | ProgramError::Execution(ExecutionError::Expression(ExpressionError::Kernel(kernel)))
         | ProgramError::Expression(ExpressionError::Kernel(kernel)) => *kernel,
@@ -4033,6 +4039,26 @@ fn integer_warning_operand(value: &[u8]) -> &[u8] {
     &value[..length]
 }
 
+/// `config` with `report` as `stmt`'s reporter of its conditions. A
+/// condition's text is rendered here, with the parameter values of this
+/// execution: its call is bound once for every execution of a cached plan.
+fn reporting(
+    mut config: ExpressionConfig,
+    stmt: &crate::StmtContext,
+    report: impl Fn(usize, ConditionLevel, RenderedCondition<'_>) -> Result<(), KernelError>
+        + Send
+        + Sync
+        + 'static,
+) -> ExpressionConfig {
+    let parameters = stmt.prepared_params().cloned();
+    config.statement.diagnostics = Some(BatchReporter::forward(move |row, level, condition| {
+        tiforth_binding::with_parameter_values(parameters.as_ref(), || {
+            condition.with_rendered(|ready| report(row, level, ready))
+        })
+    }));
+    config
+}
+
 fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlError> {
     use tidb_datatype::types_errors::{
         ERR_CAST_AS_SIGNED_OVERFLOW, ERR_INVALID_JSON_TEXT, ERR_OVERFLOW, ERR_TRUNCATED,
@@ -4468,11 +4494,12 @@ impl SqlFragment {
         let memory = charges.memory[0].clone();
         let (statement, stmt) = self.binding.statement_policy.clone();
         let sql_error = self.sql_error.clone();
+        let warnings = stmt.clone();
         let report = move |_: usize, level, condition: RenderedCondition<'_>| {
             let error = mysql_condition(condition).ok_or(KernelError::TypeMismatch)?;
             match level {
                 ConditionLevel::Warning => {
-                    stmt.append_mysql_error(tidb_context::WarningLevel::Warning, &error)
+                    warnings.append_mysql_error(tidb_context::WarningLevel::Warning, &error)
                 }
                 ConditionLevel::Error => {
                     // Several tasks: kept for the reporting task's input
@@ -4484,7 +4511,7 @@ impl SqlFragment {
             }
             Ok(())
         };
-        let config = config.context(statement).diagnostics(report);
+        let config = reporting(config.context(statement), &stmt, report);
         let stages = &self.binding.stages;
         let below_root = self.binding.below_root();
         let place = self.binding.place;

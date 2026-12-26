@@ -423,7 +423,10 @@ pub(super) fn child_edge(
         ) | (PhysicalPlan::HashAgg(_), Role::HashAggChild { .. })
             | (PhysicalPlan::Apply(_), Role::Apply { .. })
             | (_, Role::IndexJoinOuter)
-            | (PhysicalPlan::HashJoin(_), Role::HashJoin { .. })
+            | (
+                PhysicalPlan::HashJoin(_),
+                Role::HashJoin { .. } | Role::HashJoinRoute { .. }
+            )
     );
     if !in_shuffle && (!under_pool || pool_leaf) {
         if eligible && open == Open::Once {

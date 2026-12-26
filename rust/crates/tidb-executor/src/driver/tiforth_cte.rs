@@ -35,8 +35,11 @@ fn caller_child(plan: &PhysicalPlan, index: usize, ctx: &crate::StmtContext) -> 
         HashAgg(agg) => Role::HashAggChild {
             parallel: native_hash_agg_workers(&agg.agg_funcs, ctx).is_some(),
         },
-        // The delegated join only binds table readers. A join with a CTE
-        // below it builds its children on the native V1 or V2 edges.
+        // The native V1 join pulls on its caller. A HashJoin TiForth runs
+        // reads on its lanes, threads no pool work waits for, so a reader
+        // there may wait for the shared producer too. This pass, before the
+        // cut, cannot tell a V2 join's lanes from the pool that probes the
+        // native one.
         HashJoin(join) => Role::HashJoin {
             index,
             v2: native_hash_join_uses_v2(join, ctx),

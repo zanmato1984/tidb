@@ -796,7 +796,7 @@ fn aggregate_and_join_use_the_native_statement_storage_with_or_without_a_server(
         (&standalone, standalone.spill_storage()),
         (&installed, server),
     ] {
-        let agg = NativeSpill::for_hash_agg(statement, 42);
+        let agg = NativeSpill::new(statement, 42);
         let join = NativeSpill::new(statement, 43);
         assert!(Arc::ptr_eq(&agg.0.storage, &expected));
         assert!(Arc::ptr_eq(&join.0.storage, &expected));

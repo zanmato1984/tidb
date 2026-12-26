@@ -2838,7 +2838,10 @@ fn run_connection_commands<S: QuerySession>(
                                 queries += 1;
                                 drop(result);
                             }
-                            Err(error) if !error.bytes_escaped => {
+                            // Go's command loop writes the ERR packet after
+                            // the rows already sent (`conn.go` `writeError`)
+                            // and keeps the connection.
+                            Err(error) => {
                                 drop(result);
                                 if error.retryable
                                     && !retried
@@ -2862,7 +2865,7 @@ fn run_connection_commands<S: QuerySession>(
                                 engine.set_tiflash_fallback(false);
                                 write_error(
                                     output,
-                                    1,
+                                    sequence,
                                     error.cause.code,
                                     error.cause.state,
                                         error.cause.message.clone(),
@@ -2879,21 +2882,6 @@ fn run_connection_commands<S: QuerySession>(
                                 record_client_warnings(&*output, &*engine);
                                 aborted = true;
                                 break 'statements;
-                            }
-                            Err(error) => {
-                                drop(result);
-                                    pending_extension = None;
-                                    engine.on_extension_stmt_end(
-                                        true,
-                                        sql,
-                                        Some(&stmt),
-                                        None,
-                                        Some(&error.cause.message),
-                                    );
-                                engine.finish_execute_stmt(query_started.elapsed());
-                                return Err(MysqlConnectionError::PartialResult(
-                                        error.cause.message.clone(),
-                                ));
                             }
                         }
                         break 'attempt;
@@ -3289,7 +3277,7 @@ fn run_connection_commands<S: QuerySession>(
                     let mut write_outcome = None;
                     match engine.execute_general(general, &values) {
                         Ok(GeneralExecuteOutcome::Rows(mut result)) => {
-                            let write_result = {
+                            let (write_result, sequence) = {
                                 let statement_options = framing.result_set_with_output(
                                     result.wire_status(),
                                     result.warning_count(),
@@ -3299,40 +3287,37 @@ fn run_connection_commands<S: QuerySession>(
                                     result_encoder,
                                 );
                                 let mut sink = TcpResultSetSink::new(output, 1);
-                                write_connection_binary_result_set_to_sink(
+                                let written = write_connection_binary_result_set_to_sink(
                                     result.source(),
                                     &mut sink,
                                     statement_options,
                                     RESULT_BATCH_SIZE,
-                                )
+                                );
+                                (written, sink.next_sequence())
                             };
                             match write_result {
                                 Ok(_) => {
                                     queries += 1;
                                     commands.stmt_execute_successes += 1;
                                 }
-                                Err(error) if !error.bytes_escaped && error.retryable => {
+                                Err(error) if error.retryable => {
                                             unanswered =
                                                 Some((SqlQueryError::from(error.cause), false));
                                 }
-                                Err(error) if !error.bytes_escaped => {
+                                // After the rows already sent, as above.
+                                Err(error) => {
                                             extension_error = Some(
                                                 SqlQueryError::from(error.cause.clone())
                                                     .error_string(),
                                             );
                                     write_error(
                                         output,
-                                        1,
+                                        sequence,
                                         error.cause.code,
                                         error.cause.state,
                                         error.cause.message,
                                         protocol_41,
                                     )?;
-                                }
-                                Err(error) => {
-                                    return Err(MysqlConnectionError::PartialResult(
-                                        error.cause.message,
-                                    ))
                                 }
                             }
                         }

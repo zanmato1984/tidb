@@ -930,14 +930,18 @@ impl TableReaderExecutor {
             && self.range_rebuild.is_none()
     }
 
-    /// The reader's requests, a reopened one's included, share the scope of
-    /// `scoped`: one cancellation stops them.
+    /// The reads share `scoped`'s one generation of coprocessor request
+    /// cancellation. The rest of the reader's context stays its own: a join
+    /// may hold back its warnings.
     pub(crate) fn scope_tiforth_push_reads(
         &mut self,
         scoped: &crate::StmtContext,
         wrap_client: impl FnOnce(Arc<dyn tidb_txnkv::Client>) -> Arc<dyn tidb_txnkv::Client>,
     ) {
-        self.ctx = scoped.clone();
+        self.ctx = self
+            .ctx
+            .clone()
+            .with_memory_scope(scoped.statement_memory());
         self.client = wrap_client(Arc::clone(&self.client));
     }
 }

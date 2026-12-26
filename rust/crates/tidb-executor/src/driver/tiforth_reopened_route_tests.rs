@@ -27,8 +27,7 @@ const SETUP: &[&str] = &[
     "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
     "CREATE TABLE u (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
     "CREATE TABLE pk (id BIGINT NOT NULL PRIMARY KEY CLUSTERED, k BIGINT, v BIGINT)",
-    // The HashJoin route's inputs: two columns, a nullable BIGINT key and a
-    // NOT NULL BIGINT id (`tiforth_sql_hashjoin::bind_input`).
+    // A HashJoin's inputs: a nullable BIGINT key and a NOT NULL BIGINT id.
     "CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
     "CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
     "INSERT INTO t VALUES (1,10,1,1),(2,20,2,2),(3,30,3,3),(4,40,4,4),(5,50,5,5)",

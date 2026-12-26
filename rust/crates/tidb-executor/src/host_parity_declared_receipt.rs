@@ -1014,23 +1014,21 @@ fn hash_agg_over_a_native_top_n_checks_declared_not_null_at_receipt() {
     );
 }
 
-/// A native inner HashJoin under the typed HashAgg route: the self-join on
-/// k keeps every row of `l` (each k matches ten rows of `r`), group 2's
-/// NULL `l.v` included, and an inner join keeps `l.v`'s NOT NULL. The join
-/// stays native (the TiForth HashJoin route needs two-column readers on both
-/// sides; `r` reads only k), and the aggregate reads a HashJoinExec, not a
-/// stored read (TableReader, IndexReader or IndexLookUp): before every
-/// route took the plan's nullability, its outputs were declared nullable
-/// over such a child and `[2, NULL]` reached the host unchecked; now the
-/// host rejects it at receipt
+/// An inner HashJoin under the typed HashAgg route: the self-join on k keeps
+/// every row of `l` (each k matches ten rows of `r`), group 2's NULL `l.v`
+/// included, and an inner join keeps `l.v`'s NOT NULL. The aggregate reads a
+/// join, not a stored read (TableReader, IndexReader or IndexLookUp), and
+/// the host rejects `[2, NULL]` at receipt
 /// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
 /// Not a LEFT JOIN: under a duplicate-agnostic aggregate of outer columns
 /// the planner eliminates it.
 #[test]
-fn hash_agg_over_a_native_hash_join_checks_declared_not_null_at_receipt() {
+fn hash_agg_over_a_hash_join_checks_declared_not_null_at_receipt() {
     let (fixture, spec) = firstrow_fixture();
-    check_any_value_above_native(
+    check_any_value_above(
         "HashJoin",
+        "tiforth",
+        vec!["HashAgg", "HashJoin"],
         "SELECT /*+ HASH_AGG(), HASH_JOIN(l, r) */ l.k, ANY_VALUE(l.v) AS a \
          FROM firstrow_receipt l JOIN firstrow_receipt r ON l.k = r.k GROUP BY l.k",
         &fixture,
