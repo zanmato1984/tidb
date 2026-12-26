@@ -498,3 +498,79 @@ fn aggregates_read_stored_columns_as_go_does() {
         }
     }
 }
+
+/// The key of JSON_OBJECTAGG is the name of an ENUM and the joined names of a
+/// SET.
+#[test]
+fn json_objectagg_names_an_enum_or_set_key() {
+    ran_natively("tests_value_types::json_objectagg_names_an_enum_or_set_key");
+    let mut session = fixture();
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        let sql = format!(
+            "SELECT /*+ {hint} */ JSON_OBJECTAGG(e, id), JSON_OBJECTAGG(st, ti) \
+             FROM (SELECT * FROM v WHERE id = 1 LIMIT 5) l"
+        );
+        let expected: &[&[&str]] = &[&["{\"a\": 1}", "{\"x,y\": -7}"]];
+        check(&mut session, &sql, operator, expected);
+    }
+}
+
+/// A cast to YEAR returns the whole number, and every operator above it reads
+/// that number from the column.
+#[test]
+fn a_cast_to_year_keeps_its_number() {
+    ran_natively("tests_value_types::a_cast_to_year_keeps_its_number");
+    let mut session = fixture();
+    for sql in [
+        "CREATE TABLE n (id BIGINT PRIMARY KEY, i BIGINT, y YEAR)",
+        "INSERT INTO n VALUES (1, 70000, 2024), (2, 0, 2023), (3, NULL, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let sql = "SELECT CAST(i AS YEAR), CAST(i AS YEAR) + 1, IF(id = 2, y, CAST(i AS YEAR)), \
+               CAST(CAST(i AS YEAR) AS CHAR) FROM n ORDER BY id";
+    let expected: &[&[&str]] = &[
+        &["70000", "70001", "70000", "70000"],
+        &["0", "1", "2023", "0000"],
+        &["NULL", "NULL", "NULL", "NULL"],
+    ];
+    check(&mut session, sql, "Projection", expected);
+
+    // The LIMIT keeps each operator above it out of the table scan.
+    let casts = "(SELECT id, CAST(i AS YEAR) AS c FROM n LIMIT 5) l";
+    let sql = format!("SELECT id, c + 1 FROM {casts} WHERE c + 1 > 65536");
+    check(&mut session, &sql, "Selection", &[&["1", "70001"]]);
+    let sql = format!(
+        "SELECT (SELECT /*+ NO_DECORRELATE() */ l.c + 1 FROM t) FROM {casts} ORDER BY id"
+    );
+    let expected: &[&[&str]] = &[&["70001"], &["1"], &["NULL"]];
+    check(&mut session, &sql, "Projection", expected);
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        let sql = format!(
+            "SELECT /*+ {hint} */ c, MAX(c), BIT_OR(c), SUM(c), COUNT(DISTINCT c), \
+             JSON_ARRAYAGG(c), MIN(CAST(70001 AS YEAR)) FROM {casts} GROUP BY c ORDER BY c"
+        );
+        let expected: &[&[&str]] = &[
+            &["NULL", "NULL", "0", "NULL", "0", "[null]", "70001"],
+            &["0", "0", "0", "0", "1", "[0]", "70001"],
+            &["70000", "70000", "70000", "70000", "1", "[70000]", "70001"],
+        ];
+        check(&mut session, &sql, operator, expected);
+    }
+    let sql = format!("SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(c, 100) FROM {casts}");
+    check(&mut session, &sql, "HashAgg", &[&["70000"]]);
+}
+
+/// `builtinCastTimeAsIntSig` returns the number of a DATE under a YEAR
+/// declaration too. Rust TiDB's own evaluator returns the year of the date.
+#[test]
+fn a_date_cast_to_year_is_its_number() {
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut session = fixture();
+    let sql = "SELECT CAST(da AS YEAR) FROM v ORDER BY id";
+    check(&mut session, sql, "Projection", &[&["20240229"], &["NULL"]]);
+    let sql = "SELECT /*+ HASH_AGG() */ MAX(CAST(da AS YEAR)) FROM (SELECT * FROM v LIMIT 5) l";
+    check(&mut session, sql, "HashAgg", &[&["20240229"]]);
+}

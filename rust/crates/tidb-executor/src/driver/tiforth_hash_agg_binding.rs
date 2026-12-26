@@ -429,19 +429,9 @@ fn approx_percentile(
         let error = tidb_terror::MysqlError::unknown(error.to_string());
         Unbound::Raised(DriverError::Mysql(error))
     })?;
-    let result = tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type);
+    let result = tidb_expr::tiforth_binding::evaluated(&descriptor.base.ret_type);
     bind_approx_percentile(value, percent, &result)
         .map_err(|decline| refused(name, format!("{decline:?}")))
-}
-
-/// Whether TiForth does not read the key of `descriptor`, the call `tp`, yet:
-/// Go reads an ENUM or a SET as its name, without a cast.
-fn missing_type(tp: ExprTypeId, descriptor: &AggFuncDesc, native: &[FieldType]) -> bool {
-    let key = descriptor.base.args.first().and_then(slot);
-    tp == ExprTypeId::JSON_OBJECT_AGG
-        && key.and_then(|key| native.get(key)).is_some_and(|key| {
-            matches!(key.code(), FieldTypeCode::Enum | FieldTypeCode::Set)
-        })
 }
 
 fn resolve_column(
@@ -462,10 +452,6 @@ fn resolve_column(
         return Err(refused(name, format!("grouping id {id}")));
     }
     let tp = ExprTypeId::from_raw(descriptor.base.get_tipb_expr(false) as i32);
-    if missing_type(tp, descriptor, native) {
-        tiforth_routes::note(format!("aggregate.call:{name}"));
-        return Err(Unbound::Gap);
-    }
     let call = if tp == ExprTypeId::GROUP_CONCAT {
         group_concat(descriptor, mode, ctx)?
     } else if name == tidb_expression_aggregation::names::APPROX_PERCENTILE {
