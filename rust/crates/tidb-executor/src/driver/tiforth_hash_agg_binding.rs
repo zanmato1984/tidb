@@ -5,7 +5,7 @@ use super::*;
 use crate::driver::physical_builder::tiforth_routes::{self, decline, OrDecline};
 use arrow_schema::{ArrowError, SchemaRef};
 use tidb_datatype::Datum;
-use tidb_expr::tiforth_binding::{field_type, nullable, result_type};
+use tidb_expr::tiforth_binding::{field_type, nullable};
 use tiforth_functions::aggregate::{AggregateCall, CutReport, GroupConcatArgument};
 use tiforth_host_binding::{
     bind_aggregate, bind_approx_count_distinct, bind_approx_percentile, bind_group_concat,
@@ -87,8 +87,9 @@ fn null_argument(result: &FieldType) -> FieldType {
     }
 }
 
-/// The type an aggregate reads a child column of type `ty` as. The
-/// coprocessor's half of `MAX(NULL)` returns an untyped NULL column.
+/// The type an aggregate reads a child column of type `ty` as, and returns
+/// for an output of that type. The coprocessor's half of `MAX(NULL)` returns
+/// an untyped NULL column.
 pub(super) fn input_type(ty: &FieldType) -> Option<SqlType> {
     match ty.code() {
         FieldTypeCode::Null => field_type(&untyped_null()),
@@ -688,11 +689,7 @@ fn bind_typed(
     let mut declared = Vec::with_capacity(output.columns.len());
     for (result, col) in types.iter().zip(&output.columns) {
         let ty = col.ret_type.as_ref().or_decline("aggregate.output_type")?;
-        let plan = match ty.code() {
-            FieldTypeCode::Null => result_type(&untyped_null()),
-            _ => result_type(ty),
-        };
-        if result.sql_type != plan.or_decline("aggregate.output_type")? {
+        if Some(result.sql_type) != input_type(ty) {
             return decline("aggregate.output_type");
         }
         declared.push(nullable(ty));

@@ -171,3 +171,34 @@ fn virtual_columns_return_go_rows() {
         assert_tiforth_route(&routes, operator);
     }
 }
+
+/// A key, MIN and MAX return the values they read, whatever width, scale and
+/// sign their type declares.
+#[test]
+fn unsigned_and_scaled_columns_return_go_rows() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE u (id BIGINT PRIMARY KEY, k BIGINT, d DECIMAL(10,2) UNSIGNED, \
+         r DOUBLE UNSIGNED, f FLOAT(7,2), g DOUBLE(10,3))",
+        "INSERT INTO u VALUES (1, 1, 1.50, 0.5, 1.25, 2.125), (2, 1, 1.50, 0.25, NULL, 1.375), \
+         (3, 2, 2.25, 3.5, 3.75, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        let sql = format!(
+            "SELECT /*+ {hint} */ d, MAX(r), MIN(r), MAX(f), MIN(g), MAX(d) FROM u \
+             GROUP BY d ORDER BY d"
+        );
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+        assert_eq!(
+            row_text(result),
+            [
+                ["1.50", "0.5", "0.25", "1.25", "1.375", "1.50"],
+                ["2.25", "3.5", "3.5", "3.75", "NULL", "2.25"]
+            ],
+            "{sql}"
+        );
+        assert_tiforth_route(&routes, operator);
+    }
+}
