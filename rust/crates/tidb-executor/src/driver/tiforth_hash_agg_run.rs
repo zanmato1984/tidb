@@ -34,7 +34,7 @@ use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
 };
 
-use super::{spill_io, SpillKind};
+use super::{spill_io, tiforth_tasks::TaskPlan, SpillKind};
 #[cfg(test)]
 pub(crate) use spill_io::pause_next_spill_seal;
 
@@ -685,15 +685,19 @@ fn check_statement(statement: &crate::StatementMemory) -> Result<(), ArrowError>
         .map_err(|stop| ArrowError::ComputeError(stop.to_mysql_error().to_string()))
 }
 
-pub(super) fn hash_agg_shape(tasks: NonZeroUsize, spill: SpillKind) -> HashAggShape {
-    let route = match spill {
+pub(super) fn hash_agg_shape(plan: TaskPlan) -> HashAggShape {
+    let route = match plan.spill {
         SpillKind::None => HashAggRoute::Resident,
         SpillKind::SerialSpill => HashAggRoute::SerialSpill,
         SpillKind::Spilling => HashAggRoute::Spill,
     };
     HashAggShape {
+        input_tasks: plan.tasks,
+        merge_tasks: plan.merge_tasks,
+        // Each merge task restores spilled partitions, as each native final
+        // worker does (Go `HashAggFinalWorker.restoreDataFromDisk`).
+        restore_tasks: None,
         route,
-        ..HashAggShape::resident(tasks)
     }
 }
 
@@ -777,7 +781,8 @@ async fn complete_sink(
 /// input to the SQL outlet. `input_pipes` run on the native input before
 /// the aggregate consumes it, on the tasks that consume it; `result_pipes`,
 /// with the Limits `limits` among them, run on the aggregate's result before
-/// the outlet (the members above it in its segment).
+/// the outlet (the members above it in its segment), on the tasks that merge
+/// it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn produce(
     bound: BoundAggregate,
@@ -793,7 +798,12 @@ pub(super) async fn produce(
     let statement = host.statement().clone();
     let check = move || check_statement(&statement);
     let context = context::<TiForthTypes>();
-    let downstream: SharedSinkOp<TiForthTypes> = host.outlet::<TiForthTypes>(1, &memory, None);
+    let result_tasks = match &bound {
+        BoundAggregate::Single(bound) => bound.output_tasks().get(),
+        BoundAggregate::Scalar(_) | BoundAggregate::Ordered(_) => 1,
+    };
+    let downstream: SharedSinkOp<TiForthTypes> =
+        host.outlet::<TiForthTypes>(result_tasks, &memory, None);
     input_pipes.push(Arc::new(InputRows(proof.clone())));
     let (source, pipes, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
@@ -813,8 +823,7 @@ pub(super) async fn produce(
                 vec![PipelineChannel::new(input, pipes)],
                 downstream,
             );
-            host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
-                .await?;
+            host.run(&pipeline, result_tasks, &context).await?;
             return Ok(());
         }
         BoundAggregate::Single(bound) => {
@@ -855,8 +864,7 @@ pub(super) async fn produce(
         vec![PipelineChannel::new(output, result_pipes)],
         downstream,
     );
-    host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
-        .await?;
+    host.run(&pipeline, result_tasks, &context).await?;
     Ok(())
 }
 

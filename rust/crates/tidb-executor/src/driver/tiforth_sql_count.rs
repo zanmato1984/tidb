@@ -126,6 +126,7 @@ pub(super) fn build_stream(
             binding: typed,
             spill: SpillKind::None,
             tasks: STREAM_TASKS,
+            merge_tasks: STREAM_TASKS,
             reopened: reopen.then(ReopenedAggregate::default),
             run: None,
             output_check: Default::default(),
@@ -166,6 +167,11 @@ impl PlannedAggregate {
     /// its segment.
     pub(super) fn input_tasks(&self) -> NonZeroUsize {
         self.tasks.tasks
+    }
+
+    /// The tasks that merge it, and run the members above it in its segment.
+    pub(super) fn result_tasks(&self) -> NonZeroUsize {
+        self.tasks.merge_tasks
     }
 
     /// The output it hands a member above it in its segment, whose native
@@ -321,7 +327,7 @@ fn bind_hash_agg(
         declared,
         ctx,
         settings,
-        product::hash_agg_shape(tasks.tasks, tasks.spill),
+        product::hash_agg_shape(tasks),
     )?;
     Ok(binding.map(|binding| PlannedAggregate {
         binding: Some(binding),
@@ -395,6 +401,7 @@ pub(super) fn lower(
         let (members, with_members) = ResultMembers::lower(
             above,
             agg_plan,
+            planned.result_tasks(),
             agg_meta.clone(),
             binding.decimal_output_scales.clone(),
             ctx,
@@ -432,6 +439,7 @@ pub(super) fn lower(
         binding,
         spill: tasks.spill,
         tasks: input_tasks,
+        merge_tasks: planned.result_tasks(),
         reopened: reopen.then(ReopenedAggregate::default),
         run: None,
         output_check: Default::default(),
@@ -732,6 +740,8 @@ struct SqlCountExec {
     spill: SpillKind,
     /// The aggregate's input tasks: the native partial workers.
     tasks: NonZeroUsize,
+    /// Its merge tasks: the native final workers.
+    merge_tasks: NonZeroUsize,
     reopened: Option<ReopenedAggregate>,
     run: Option<Run>,
     output_check: super::tiforth_sql_projection::OutputCheck,
@@ -951,6 +961,13 @@ impl Executor for SqlCountExec {
         });
         if self.tasks.get() > 1 {
             sql_proof_trace!("TiForth BP aggregate={} tasks={}", self.agg_id, self.tasks);
+        }
+        if self.merge_tasks.get() > 1 {
+            sql_proof_trace!(
+                "TiForth BP aggregate={} merge_tasks={}",
+                self.agg_id,
+                self.merge_tasks
+            );
         }
         let strategy = self.binding.bound.name();
         let (physical, trace_name, parent) = if self.stream {

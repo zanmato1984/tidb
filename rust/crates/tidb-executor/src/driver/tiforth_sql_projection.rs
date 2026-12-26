@@ -30,7 +30,6 @@ mod tiforth_sql_functions;
 pub(super) mod tiforth_sql_push;
 #[path = "tiforth_window_values.rs"]
 mod tiforth_window_values;
-pub(super) use tiforth_window_values::{describe_enum_or_set, describe_vector};
 use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
@@ -62,6 +61,7 @@ use tiforth_types::{
     statement::RenderedCondition, DecimalIntermediateLayout, LogicalField, LogicalSchema,
     PhysicalLayout, SqlKind,
 };
+pub(super) use tiforth_window_values::{describe_enum_or_set, describe_vector};
 
 /// The TiForth input fields of what `reader` returns: its schema and
 /// result types, declared as [`input_fields_from`] declares them.
@@ -2160,7 +2160,7 @@ impl Binding {
         tasks: usize,
     ) -> SqlFragment {
         debug_assert!(
-            tasks == 1 || self.first_projection().is_some() || self.place == Place::BelowHashAgg,
+            tasks == 1 || self.first_projection().is_some() || self.place != Place::Whole,
             "a Selection fragment runs one task"
         );
         if let Some(root) = self.stages.last_mut() {
@@ -5392,8 +5392,9 @@ impl SqlFragment {
         let prime_hold = (native_batch_end.is_some() && self.binding.first_projection().is_some())
             .then(|| Arc::new(PrimeHold::default()));
         // Several tasks: the writer's Next their work counts toward. An
-        // aggregate's work only while its Next waits.
-        let charge = (tasks > 1 && place == Place::Whole).then(|| Arc::new(NextCharge::default()));
+        // aggregate reads its input only while its Next waits.
+        let charge =
+            (tasks > 1 && place != Place::BelowHashAgg).then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
