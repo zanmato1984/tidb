@@ -346,34 +346,7 @@ fn retained_child_takes_new_correlated_and_parameter_slots_each_time() {
 fn a_plan_compiles_once_and_holds_no_statement() {
     let (_, meta) = fixture(&crate::StatementMemory::default());
     let counts = Arc::new(Counts::default());
-    let mut columns = meta.schema().columns.clone();
-    for (index, column) in (0..).zip(&mut columns) {
-        column.index = index;
-    }
-    columns.reverse();
-    let planned = {
-        let child = ChildRows::new(&meta, &counts, 0);
-        let fields = input_fields(&child).unwrap();
-        let outputs = columns
-            .iter()
-            .map(|column| (column.orig_name.clone(), column.ret_type.clone().unwrap()))
-            .collect();
-        let mut expressions: Vec<_> = columns.iter().cloned().map(Expression::Column).collect();
-        bind_projection_traced(
-            &mut expressions,
-            outputs,
-            LogicalSchema::new(&fields).unwrap(),
-            &crate::StmtContext::for_query(),
-            &mut false,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-        .expect("two columns bind")
-    };
-    let output = ExecutorMeta::new(Schema::new(columns), 3, 32, 32);
+    let (planned, output) = swapped_columns(&meta, &counts);
     let before = inner::program_count();
     for first in [0, 100] {
         let statement = crate::StatementMemory::default();
@@ -398,6 +371,85 @@ fn a_plan_compiles_once_and_holds_no_statement() {
         assert!(tracker.upgrade().is_none(), "the plan holds a statement");
     }
     assert_eq!(inner::program_count() - before, 1);
+}
+
+/// An execution whose child declares a column in another way than the first
+/// one's fails, even where its pages would not show it. The plan is not
+/// compiled again.
+#[test]
+fn an_input_the_plan_was_not_compiled_for_is_an_error() {
+    let (_, meta) = fixture(&crate::StatementMemory::default());
+    let counts = Arc::new(Counts::default());
+    let (planned, output) = swapped_columns(&meta, &counts);
+    let mut wider = meta.schema().clone();
+    wider.columns[1].ret_type.as_mut().unwrap().set_flen(7);
+    let wider = ExecutorMeta::new(wider, 1, 32, 32);
+    let pages = |meta| {
+        let child = ChildRows::new(meta, &counts, 0);
+        let fields = input_fields(&child).unwrap();
+        let schema = page_schema(LogicalSchema::new(&fields).unwrap());
+        (schema, fields[1].sql_type)
+    };
+    let (first, other) = (pages(&meta), pages(&wider));
+    assert_eq!(first.0, other.0);
+    assert_ne!(first.1, other.1);
+
+    let before = inner::program_count();
+    for (meta, runs) in [(&meta, true), (&wider, false), (&meta, true)] {
+        let statement = crate::StatementMemory::default();
+        let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
+        let mut executor = planned.with_statement(&ctx).unwrap().executor(
+            Box::new(ChildRows::new(meta, &counts, 0)),
+            output.clone(),
+            statement.clone(),
+            1,
+            3,
+            1,
+            &Arc::default(),
+        );
+        if runs {
+            executor.open().unwrap();
+            assert_eq!(read_all(&mut *executor).len(), 64);
+        } else {
+            let error = format!("{:?}", executor.open().unwrap_err());
+            assert!(error.contains("its plan was compiled for"), "{error}");
+        }
+        executor.close().unwrap();
+        drop(executor);
+        assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+    }
+    assert_eq!(inner::program_count() - before, 1);
+}
+
+/// A plan's Projection that hands up the two columns of a child of `meta`
+/// in the other order, and its meta.
+fn swapped_columns(meta: &ExecutorMeta, counts: &Arc<Counts>) -> (PlannedBinding, ExecutorMeta) {
+    let mut columns = meta.schema().columns.clone();
+    for (index, column) in (0..).zip(&mut columns) {
+        column.index = index;
+    }
+    columns.reverse();
+    let child = ChildRows::new(meta, counts, 0);
+    let fields = input_fields(&child).unwrap();
+    let outputs = columns
+        .iter()
+        .map(|column| (column.orig_name.clone(), column.ret_type.clone().unwrap()))
+        .collect();
+    let mut expressions: Vec<_> = columns.iter().cloned().map(Expression::Column).collect();
+    let planned = bind_projection_traced(
+        &mut expressions,
+        outputs,
+        LogicalSchema::new(&fields).unwrap(),
+        &crate::StmtContext::for_query(),
+        &mut false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .expect("two columns bind");
+    (planned, ExecutorMeta::new(Schema::new(columns), 3, 32, 32))
 }
 
 #[test]
