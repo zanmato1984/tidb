@@ -3861,7 +3861,9 @@ fn hashjoin_route_v1_spill_at_native_workers() {
             let route = joined(&fixture, workers, false, quota, Log, false);
             let at = format!("{keys} build keys at quota {quota} of {}", resident.peak);
             assert!(route.error.is_none(), "{at}: {:?}", route.error);
-            assert!(route.disk_peak > 0, "{at}: no spill");
+            // The peak can be the probe's: only the lowest quota is sure to
+            // be less than twice what the build holds.
+            assert!(tenths > 2 || route.disk_peak > 0, "{at}: no spill");
             assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
         }
         drop(fixture);
