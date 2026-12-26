@@ -87,12 +87,8 @@ fn open_members(
     open_child: impl FnOnce(&mut dyn Executor) -> Result<(), ExecError>,
     above: impl FnOnce(ChildChunks) -> ChildChunks,
 ) -> Result<(OpenMembers, Opening), ExecError> {
-    fragment.sql_error = Default::default();
     fragment.output_check = OutputCheck::default();
-    let values = match &mut fragment.inner {
-        Some(inner) => inner.input()?.1,
-        None => inner::Bindings::default(),
-    };
+    let (_, values) = fragment.opening_input()?;
     let mut opening = fragment.configure(values)?;
     let fragment = &*fragment;
     let limits = opening.limits.clone();

@@ -24,16 +24,8 @@ pub(in crate::driver::physical_builder) struct Bindings {
 pub(in crate::driver::physical_builder) type Provide =
     Box<dyn FnMut() -> Result<(Child, Bindings), ExecError> + Send>;
 
-/// The execution state is never put back into a template. Other inner
-/// operators supply their own instance type and share the same worker.
-pub(in crate::driver::physical_builder) trait Template {
-    type Instance;
-    fn instance(&self, values: Bindings, tasks: usize) -> Self::Instance;
-}
-
-pub(in crate::driver::physical_builder) struct Worker<T> {
+pub(in crate::driver::physical_builder) struct Worker {
     provide: Provide,
-    template: Option<Result<T, ExecError>>,
     rounds: ReopenRounds,
     scoped_child: bool,
     pub(super) fresh: bool,
@@ -43,27 +35,53 @@ pub(in crate::driver::physical_builder) struct Worker<T> {
 #[cfg(test)]
 thread_local! {
     // Count actual initializations on the thread calling open.
-    static COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PROGRAMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEMPLATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static INSTANCES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The program of one member was compiled.
+#[cfg(test)]
+pub(super) fn count_program() {
+    PROGRAMS.set(PROGRAMS.get() + 1);
+}
+
+/// An executor that opens repeatedly made its template.
+#[cfg(test)]
+pub(super) fn count_template() {
+    TEMPLATES.set(TEMPLATES.get() + 1);
+}
+
+/// Such an executor opened.
+#[cfg(test)]
+pub(super) fn count_instance() {
+    INSTANCES.set(INSTANCES.get() + 1);
+}
+
+/// The members' programs compiled.
+#[cfg(test)]
+pub(in crate::driver::physical_builder) fn program_count() -> usize {
+    PROGRAMS.get()
+}
+
+/// The templates of executors that open repeatedly, and their I/O lanes.
 #[cfg(test)]
 pub(in crate::driver::physical_builder) fn build_counts() -> (usize, usize) {
-    (COMPILES.get(), RUNS.get())
+    (TEMPLATES.get(), RUNS.get())
 }
 
+/// [`build_counts`], and the openings of such executors.
 #[cfg(test)]
 pub(in crate::driver::physical_builder) fn lifecycle_counts() -> (usize, usize, usize) {
-    let (compiles, runs) = build_counts();
-    (compiles, runs, INSTANCES.get())
+    let (templates, runs) = build_counts();
+    (templates, runs, INSTANCES.get())
 }
 
-impl<T: Template> Worker<T> {
+impl Worker {
     pub(in crate::driver::physical_builder) fn new(provide: Provide) -> Self {
         Self {
             provide,
-            template: None,
             rounds: ReopenRounds::default(),
             scoped_child: false,
             fresh: false,
@@ -81,25 +99,8 @@ impl<T: Template> Worker<T> {
     pub(in crate::driver::physical_builder) fn input(
         &mut self,
     ) -> Result<(Child, Bindings), ExecError> {
-        if let Some(Err(error)) = &self.template {
-            return Err(error.clone());
-        }
         self.rounds.check()?;
         (self.provide)()
-    }
-
-    pub(in crate::driver::physical_builder) fn compile(
-        &mut self,
-        build: impl FnOnce() -> Result<T, ExecError>,
-    ) -> Result<&T, ExecError> {
-        self.template
-            .get_or_insert_with(|| {
-                #[cfg(test)]
-                COMPILES.set(COMPILES.get() + 1);
-                build()
-            })
-            .as_ref()
-            .map_err(Clone::clone)
     }
 
     pub(in crate::driver::physical_builder) fn begin(
@@ -224,11 +225,18 @@ impl Charges {
     }
 }
 
-/// A fragment's members, each compiled over the output of the one below it,
-/// and their charges.
-pub(super) struct Expressions {
+/// What a fragment's executor keeps for all its openings: its members, each
+/// compiled over the output of the one below it, their charges, and what
+/// their configuration and their input's pages do not take from an opening.
+pub(super) struct Template {
     operators: Vec<Operator>,
     pub(super) charges: Charges,
+    /// Of the native input's pages.
+    pub(super) schema: SchemaRef,
+    /// `Binding::own_columns`.
+    pub(super) own_columns: Option<Vec<Vec<usize>>>,
+    /// The statement and the reporter of its conditions.
+    config: ExpressionConfig,
     fields: Vec<(String, tiforth_types::SqlType, bool)>,
 }
 
@@ -239,7 +247,7 @@ enum Operator {
         count: u64,
         columns: LimitColumns,
     },
-    Projection(Projection<TiForthTypes>),
+    Projection(ProjectionPlan),
 }
 
 /// One opening's instance of a member's operator.
@@ -249,28 +257,17 @@ pub(super) enum StagePipe {
     Projection(Projection<TiForthTypes>),
 }
 
-pub(super) struct Pipes {
-    // The caller adds this opening's reporter and services before configuring each pipe.
-    pub(super) config: ExpressionConfig,
-    pub(super) operators: Vec<StagePipe>,
-    pub(super) charges: Charges,
-}
-
-impl Template for Expressions {
-    type Instance = Pipes;
-
-    fn instance(&self, values: Bindings, tasks: usize) -> Pipes {
-        #[cfg(test)]
-        INSTANCES.set(INSTANCES.get() + 1);
-        self.pipes(values, tasks)
-    }
-}
-
-impl Expressions {
+impl Template {
+    /// The template of `binding` over its child's `input`. Each opening's
+    /// conditions go to `report`.
     pub(super) fn compile(
         binding: &Binding,
         input: LogicalSchema<'_>,
         statement: &crate::StatementMemory,
+        report: impl Fn(usize, ConditionLevel, RenderedCondition<'_>) -> Result<(), KernelError>
+            + Send
+            + Sync
+            + 'static,
     ) -> Result<Self, ExecError> {
         let charges = Charges::bind(binding, statement)?;
         let operators = binding
@@ -279,14 +276,12 @@ impl Expressions {
             .enumerate()
             .map(|(at, stage)| {
                 Ok(match &stage.operator {
-                    StageOperator::Projection { .. } => Operator::Projection(
-                        binding.compile_projection(at, input, charges.memory[at].clone())?,
+                    StageOperator::Projection(projection) => Operator::Projection(
+                        binding.projection_program(at, projection, input)?.clone(),
                     ),
-                    StageOperator::Selection { predicate } => {
-                        Operator::Selection(binding.over_input(at, input, |input| {
-                            selection_pipe::SelectionPlan::compile(predicate, input)
-                        })?)
-                    }
+                    StageOperator::Selection(selection) => Operator::Selection(
+                        binding.selection_program(at, selection, input)?.clone(),
+                    ),
                     StageOperator::Limit {
                         offset,
                         count,
@@ -308,41 +303,41 @@ impl Expressions {
         Ok(Self {
             operators,
             charges,
+            schema: page_schema(input),
+            own_columns: binding.own_columns(input.fields().len()),
+            config: ExpressionConfig::default()
+                .context(binding.statement_policy.0.clone())
+                .diagnostics(report),
             fields,
         })
     }
 
-    /// The operators of one opening of `tasks` tasks, reading `values`.
-    pub(super) fn pipes(&self, values: Bindings, tasks: usize) -> Pipes {
-        Pipes {
-            config: ExpressionConfig::default().bindings(values.parameters, values.correlated),
-            operators: self
-                .operators
-                .iter()
-                .zip(&self.charges.memory)
-                .map(|(operator, memory)| match operator {
-                    Operator::Selection(plan) => {
-                        StagePipe::Selection(selection_pipe::SelectionPipe::from_bound(
-                            plan.clone(),
-                            memory.clone(),
-                            tasks,
-                        ))
-                    }
-                    Operator::Limit {
-                        offset,
-                        count,
-                        columns,
-                    } => StagePipe::Limit(
-                        Arc::new(tiforth_operator::limit::Limit::new(*offset, *count)),
-                        columns.clone(),
-                    ),
-                    Operator::Projection(projection) => {
-                        StagePipe::Projection(projection.instance(memory.clone(), 0))
-                    }
-                })
-                .collect(),
-            charges: self.charges.clone(),
-        }
+    /// The operators of an opening of `tasks` tasks, from the lowest up.
+    pub(super) fn pipes(&self, tasks: usize) -> impl Iterator<Item = StagePipe> + '_ {
+        let members = self.operators.iter().zip(&self.charges.memory);
+        members.map(move |(operator, memory)| match operator {
+            Operator::Selection(plan) => StagePipe::Selection(
+                selection_pipe::SelectionPipe::from_bound(plan.clone(), memory.clone(), tasks),
+            ),
+            Operator::Limit {
+                offset,
+                count,
+                columns,
+            } => StagePipe::Limit(
+                Arc::new(tiforth_operator::limit::Limit::new(*offset, *count)),
+                columns.clone(),
+            ),
+            Operator::Projection(plan) => {
+                StagePipe::Projection(Projection::from_bound(plan, memory.clone(), 0))
+            }
+        })
+    }
+
+    /// Their configuration, reading `values`.
+    pub(super) fn config(&self, values: Bindings) -> ExpressionConfig {
+        self.config
+            .clone()
+            .bindings(values.parameters, values.correlated)
     }
 
     pub(super) fn check_input(&self, input: LogicalSchema<'_>) -> Result<(), ExecError> {
@@ -409,20 +404,13 @@ impl Binding {
     }
 }
 
-#[cfg(test)]
-impl Worker<Expressions> {
-    pub(super) fn bound(&self) -> Option<&Expressions> {
-        self.template.as_ref()?.as_ref().ok()
-    }
-}
-
 /// The chain of Selections and Projections directly over an index join's
 /// per-task inner reader, run as one fragment per inner worker (#36): the
 /// segment the cut made over the inner plan's reader (#refine:#189). Each
 /// worker lowers its binding once; every task's reader has the schema the
 /// plan gives it (`build_reader` builds each task's reader, a pruned
 /// partition's TableDual too, with that schema), and each task checks its
-/// reader's fields against the template (`Expressions::check_input`).
+/// reader's fields against the template (`Template::check_input`).
 #[derive(Clone)]
 pub(in crate::driver::physical_builder) struct IndexJoinShape {
     root: PhysicalPlan,

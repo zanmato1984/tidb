@@ -203,19 +203,13 @@ pub(super) fn native_projection(
 
 /// The batched Selection `id` of `predicate`, as a fragment's member.
 fn selection_stage(id: i32, predicate: Vec<BoundExpression>) -> FragmentStage {
-    let operator = StageOperator::Selection {
-        predicate,
-    };
-    FragmentStage::new(id, operator)
+    FragmentStage::new(id, StageOperator::Selection(BoundSelection::new(predicate)))
 }
 
 /// The Projection `id` of `outputs`, as a fragment's member.
 fn projection_stage(id: i32, outputs: Vec<(String, BoundExpression)>) -> FragmentStage {
-    let operator = StageOperator::Projection {
-        outputs,
-        requirements: Default::default(),
-    };
-    FragmentStage::new(id, operator)
+    let projection = BoundProjection::new(outputs, Default::default());
+    FragmentStage::new(id, StageOperator::Projection(projection))
 }
 
 fn native_reader_of(
