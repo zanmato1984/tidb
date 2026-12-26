@@ -517,7 +517,7 @@ impl PipeOperator<TiForthTypes> for ResultPages {
             ArrowError::ComputeError("an aggregate result pipe has no input".into())
         })?;
         // An aggregate writes every column of its results out.
-        let page = input.page().dense_part();
+        let page = input.page().whole()?;
         let output = PageOutput::aggregate(&self.schema, &self.decimal_scales);
         let columns = (0..self.schema.fields().len())
             .map(|index| {
