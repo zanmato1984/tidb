@@ -642,36 +642,31 @@ pub fn bind_spill_groups(
     statement: &StatementMemory,
     owner: Arc<Tracker>,
 ) -> Result<tiforth_memory::HostMemory, MemoryError> {
-    bind_allocator(
+    Ok(bind_allocator(
         statement,
         Owner::Tracker(owner),
         Some(GrowthLock::default()),
-    )
+    ))
 }
 
 fn bind_with_owner(
     statement: &StatementMemory,
     owner: Owner,
 ) -> Result<tiforth_memory::HostMemory, MemoryError> {
-    bind_allocator(statement, owner, None)
+    Ok(bind_allocator(statement, owner, None))
 }
 
 fn bind_allocator(
     statement: &StatementMemory,
     owner: Owner,
     growth: Option<GrowthLock>,
-) -> Result<tiforth_memory::HostMemory, MemoryError> {
-    if !statement.allows_tiforth_page_budget() {
-        return Err(MemoryError::Denied);
-    }
-    Ok(tiforth_memory::HostMemory::new(Arc::new(
-        StatementAllocator {
-            statement: statement.clone(),
-            owner,
-            growth,
-            lanes: Default::default(),
-        },
-    )))
+) -> tiforth_memory::HostMemory {
+    tiforth_memory::HostMemory::new(Arc::new(StatementAllocator {
+        statement: statement.clone(),
+        owner,
+        growth,
+        lanes: Default::default(),
+    }))
 }
 
 // A release keeps the charged statement, never a lookup in the current
@@ -1015,8 +1010,7 @@ impl StatementAllocator {
             let tracker = self.owner.tracker(statement_tracker);
             self.running()?;
             let bytes = missing + reserve;
-            // The selected non-arbitrated ancestry is operator (when present)
-            // -> statement -> session.
+            // The ancestry is operator (when present) -> statement -> session.
             // Avoid overflowing the native signed accounting before Consume.
             for account in [tracker, statement_tracker, statement.session_tracker()] {
                 account
@@ -1211,6 +1205,8 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::Ordering::SeqCst;
+    use std::time::{Duration, Instant};
+    use tidb_memory::{ArbitratorWorkMode, MemArbitrator};
     use tidb_sqlkiller::KillSignal;
     use tidb_vardef::OomAction;
     use tidb_variable::mem_quota::SessionMemory;
@@ -1279,6 +1275,145 @@ mod tests {
         assert!(limited.check().is_err());
         assert_eq!(limited.stmt_tracker().bytes_consumed(), 0);
         assert_eq!(limited.session_tracker().bytes_consumed(), 0);
+    }
+
+    struct NoSavedState;
+
+    impl tidb_memory::RecordMemState for NoSavedState {
+        fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
+            Ok(None)
+        }
+
+        fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A running arbitrator with 1 MiB for the statements of all sessions.
+    fn arbitrator(mode: ArbitratorWorkMode) -> Arc<MemArbitrator> {
+        let arbitrator = MemArbitrator::new(1 << 20, 4, 3, 0, Box::new(NoSavedState));
+        assert!(arbitrator.auto_run(
+            tidb_memory::MemArbitratorActions::default(),
+            tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
+            4,
+            tidb_memory::DEF_TASK_TICK_DUR,
+        ));
+        arbitrator.set_work_mode(mode);
+        arbitrator
+    }
+
+    /// A session without a query quota of its own under `arbitrator`.
+    fn arbitrated(arbitrator: &Arc<MemArbitrator>, id: u64) -> SessionMemory {
+        SessionMemory::new(-1, OomAction::Cancel, id).with_mem_arbitrator(Arc::clone(arbitrator))
+    }
+
+    fn stop_of(statement: &StatementMemory) -> (u16, String) {
+        let error = statement.check().unwrap_err().to_mysql_error();
+        (error.code, error.message)
+    }
+
+    /// Returns once `statement` waits for the arbitrator.
+    fn await_arbitration(statement: &StatementMemory) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while statement.stmt_tracker().wait_arbitrate().1 == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "no allocation asked the arbitrator"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// In the standard mode a block is charged to the statement's root pool.
+    /// The one past the arbitrator's limit stops the statement: it is
+    /// refused on the thread that asked, without a panic, and what the
+    /// statement held goes back.
+    #[test]
+    fn an_arbitrated_statement_is_stopped_at_the_block_past_the_limit() {
+        let arbitrator = arbitrator(ArbitratorWorkMode::Standard);
+        let statement = arbitrated(&arbitrator, 31).statement();
+        let host = bind_page(&statement).unwrap();
+        let held = host
+            .try_allocate(RetainedLayout::new(64 << 10, 64, 0).unwrap(), SITE)
+            .unwrap();
+        let pool = arbitrator.find_root_pool(31).entry.expect("a root pool");
+        assert!(pool.pool().capacity() >= 64 << 10);
+        assert!(statement.check().is_ok());
+
+        let past = RetainedLayout::new(2 << 20, 64, 0).unwrap();
+        assert!(matches!(
+            host.try_allocate(past, SITE),
+            Err(MemoryError::Denied)
+        ));
+        let (code, message) = stop_of(&statement);
+        assert_eq!(code, 8180);
+        assert!(
+            message.contains("CANCEL(out-of-quota & standard-mode)"),
+            "{message}"
+        );
+        // A block that fits is refused too: the statement has ended.
+        let small = RetainedLayout::new(1 << 10, 64, 0).unwrap();
+        assert!(matches!(
+            host.try_allocate(small, SITE),
+            Err(MemoryError::Denied)
+        ));
+        assert_eq!(
+            host_parity_take_refusal(&statement).map(|(site, _)| site),
+            Some(SITE)
+        );
+        drop(held);
+        assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
+        assert_eq!(statement.session_tracker().bytes_consumed(), 0);
+        statement.finish_statement();
+        assert_eq!(pool.pool().capacity(), 0);
+        assert!(arbitrator.stop());
+    }
+
+    /// In the priority mode a block past the limit waits for the statements
+    /// of its priority. A KILL ends the wait with the KILL's own error; the
+    /// end of the statement that held the memory ends it with a grant.
+    #[test]
+    fn an_allocation_that_waits_for_the_arbitrator_ends_with_a_kill_or_a_grant() {
+        for kill in [true, false] {
+            let arbitrator = arbitrator(ArbitratorWorkMode::Priority);
+            let holder = arbitrated(&arbitrator, 41).statement();
+            let held = bind_page(&holder)
+                .unwrap()
+                .try_allocate(RetainedLayout::new(512 << 10, 64, 0).unwrap(), SITE)
+                .unwrap();
+
+            let session = arbitrated(&arbitrator, 42);
+            let cancellation = session.begin_query_cancellation();
+            let waiting = session.statement();
+            let host = bind_page(&waiting).unwrap();
+            let block = std::thread::scope(|scope| {
+                let block = scope.spawn(|| {
+                    host.try_allocate(RetainedLayout::new(2 << 20, 64, 0).unwrap(), SITE)
+                });
+                await_arbitration(&waiting);
+                drop(held);
+                if kill {
+                    cancellation.cancel();
+                } else {
+                    holder.finish_statement();
+                }
+                block.join().expect("the allocation does not panic")
+            });
+            if kill {
+                assert!(matches!(block, Err(MemoryError::Denied)));
+                assert_eq!(stop_of(&waiting).0, 1317);
+                assert!(holder.check().is_ok());
+            } else {
+                assert!(block.is_ok());
+                assert!(waiting.check().is_ok());
+                assert!(waiting.stmt_tracker().bytes_consumed() >= 2 << 20);
+            }
+            drop(block);
+            assert_eq!(waiting.stmt_tracker().bytes_consumed(), 0);
+            waiting.finish_statement();
+            holder.finish_statement();
+            assert!(arbitrator.stop());
+        }
     }
 
     /// Allocates `each` blocks of `request` from each of `threads` threads

@@ -185,12 +185,9 @@ pub(crate) fn route_join_type_for_test(join_type: LogicalJoinType) -> impl Drop 
 pub(in crate::driver::physical_builder) fn bind(
     plan: &PhysicalPlan,
     join: &PhysicalHashJoin,
-    ctx: &crate::StmtContext,
     use_v2: bool,
 ) -> Option<JoinBinding> {
-    let declined = if !ctx.statement_memory().allows_tiforth_page_budget() {
-        Some(("R16", "budget.no_page_budget"))
-    } else if join.join_type != LogicalJoinType::Inner {
+    let declined = if join.join_type != LogicalJoinType::Inner {
         Some(("R41", "hashjoin.join_type"))
     } else if join.is_null_eq.iter().any(|&value| value) {
         Some(("R41", "hashjoin.null_safe_key"))

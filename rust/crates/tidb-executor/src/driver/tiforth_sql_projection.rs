@@ -994,9 +994,6 @@ pub(super) fn plan_projection(
     mut slots: RuntimeSlots,
     declared: Option<&MemberOutput>,
 ) -> Result<Option<PlannedBinding>, DriverError> {
-    if !page_budget(ctx) {
-        return Ok(None);
-    }
     // Over the member below it in its fragment, its input is that member's
     // declared output (C1b); else the child's output as natively read.
     // `input_fields_from` notes its own declining check.
@@ -1231,22 +1228,6 @@ fn bind_projection_traced(
     }))
 }
 
-/// Whether the statement's memory gives TiForth pages a budget, noting why
-/// not. The routes run as many tasks as the native executor they replace has
-/// workers (#refine:#49 B2 PR3), so they are taken at any executor and
-/// projection concurrency. A pull fragment does not detach: the server
-/// uses its ordinary materialized cursor while the prepared statement
-/// account is live. The native reader keeps its own workers beneath it.
-/// They are also taken while the statement collects runtime stats: each
-/// plan id a route covers records them (`tiforth_route_stats`, #17).
-pub(super) fn page_budget(ctx: &crate::StmtContext) -> bool {
-    if !ctx.statement_memory().allows_tiforth_page_budget() {
-        tiforth_routes::note_as("R16", "budget.no_page_budget");
-        return false;
-    }
-    true
-}
-
 /// The Selection `plan` bound for a segment its plan keeps, over its child
 /// output: the child's plan schema `input_schema` and result types
 /// `input_types` (`input_fields_from`). `output` is the Selection's own
@@ -1258,13 +1239,9 @@ pub(super) fn plan_selection(
     input_types: &[FieldType],
     filters: &mut [Expression],
     output: &Schema,
-    ctx: &crate::StmtContext,
     mut slots: RuntimeSlots,
     declared: Option<&MemberOutput>,
 ) -> Result<Option<PlannedBinding>, DriverError> {
-    if !page_budget(ctx) {
-        return Ok(None);
-    }
     // Over the member below it in its fragment: that member's declared
     // output (C1b), as for `plan_projection`.
     let fields = match declared {

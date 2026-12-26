@@ -1220,6 +1220,116 @@ fn a_session_effect_records_its_cut() {
     one_segment("session", &on, 1);
 }
 
+struct NoSavedState;
+
+impl tidb_memory::RecordMemState for NoSavedState {
+    fn load(&self) -> Result<Option<tidb_memory::RuntimeMemStateV1>, String> {
+        Ok(None)
+    }
+
+    fn store(&self, _: &tidb_memory::RuntimeMemStateV1) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Statements under the process memory arbitrator, at limits from too small
+/// to large enough: each runs in TiForth, and answers native's rows or ends
+/// with the arbitrator's error, without a panic, and holds nothing after it.
+#[test]
+fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
+    let mut fixture = Fixture::new();
+    // CONCAT stays above the reader: each of its pages is larger than all the
+    // statement reads.
+    fixture.root_only = Some("concat");
+    let create = "CREATE TABLE texts (a BIGINT, s VARCHAR(1024))";
+    crate::run_create_table_on(create, &mut fixture.catalog).unwrap();
+    let values: Vec<_> = (0..24)
+        .map(|i| format!("({}, '{}')", i % 6, "x".repeat(1000 + i)))
+        .collect();
+    let insert = format!("INSERT INTO texts VALUES {}", values.join(","));
+    let ctx = fixture.ctx(false);
+    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+
+    // Three child chunks, of eight rows each.
+    let source = [0, 2, 4]
+        .map(|a| format!("SELECT a, s FROM texts WHERE a IN ({a}, {a} + 1)"))
+        .join(" UNION ALL ");
+    let long = format!("CONCAT({})", ["s"; 16].join(", "));
+    let grouped = |hint: &str| {
+        format!("SELECT /*+ {hint}() */ a, MAX({long}), COUNT(s) FROM ({source}) x GROUP BY a")
+    };
+    for (operator, workers, sql) in [
+        (
+            "Projection",
+            1,
+            format!("SELECT a, {long} FROM ({source}) x"),
+        ),
+        ("HashAgg", 1, grouped("HASH_AGG")),
+        ("HashAgg", 3, grouped("HASH_AGG")),
+        ("StreamAgg", 1, grouped("STREAM_AGG")),
+    ] {
+        fixture.hashagg_concurrency = (workers, workers);
+        let sorted = |mut run: Run| {
+            run.rows.sort();
+            run
+        };
+        let native = sorted(fixture.run_sql(&sql, false));
+        assert_eq!(native.error, None, "{sql}");
+        // How many limits ended the statement, and at how many of them a
+        // TiForth allocation had asked for the memory.
+        let (mut ended, mut refused) = (0, 0);
+        for bits in 13..=26 {
+            let name = format!("{operator}, {workers} workers, limit 1 << {bits}");
+            let arbitrator =
+                tidb_memory::MemArbitrator::new(1 << bits, 4, 3, 0, Box::new(NoSavedState));
+            assert!(arbitrator.auto_run(
+                tidb_memory::MemArbitratorActions::default(),
+                tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
+                4,
+                tidb_memory::DEF_TASK_TICK_DUR,
+            ));
+            arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Standard);
+            let memory = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 48)
+                .with_mem_arbitrator(Arc::clone(&arbitrator))
+                .statement()
+                .with_tiforth_enabled(true);
+            let ctx = fixture.ctx_with(memory.clone());
+            let run = sorted(fixture.run(fixture.plan(&sql, &ctx), &ctx));
+            assert!(arbitrator.stop());
+            let mut nodes = run.routes.iter().filter(|row| row.operator == operator);
+            assert!(
+                nodes.any(|row| row.engine == "tiforth"),
+                "{name}: {:?}",
+                run.routes
+            );
+            match &run.error {
+                None => assert!(run.rows == native.rows, "{name}: other rows"),
+                Some((code, message)) => {
+                    assert_eq!(*code, 8180, "{name}: {message}");
+                    assert!(message.contains("out-of-quota"), "{name}: {message}");
+                    ended += 1;
+                }
+            }
+            // Several tasks may each have asked when the statement ends.
+            if workers == 1 {
+                let refusal = tidb_tiforth_statement::host_parity_take_refusal(&memory);
+                refused += usize::from(refusal.is_some());
+            }
+            assert_eq!(memory.stmt_tracker().bytes_consumed(), 0, "{name}");
+            if bits == 26 {
+                assert_eq!(run.error, None, "{name}");
+            }
+        }
+        assert!(ended > 0, "{operator}: no limit ended it");
+        if operator != "StreamAgg" && workers == 1 {
+            assert!(
+                refused > 0,
+                "{operator}: ended {ended} times, never in TiForth"
+            );
+        }
+    }
+}
+
 /// Below an Apply's inner side, opened for each outer row, whose value the
 /// chain's members read, below or above its aggregate or without one. The
 /// aggregate groups by the value they join on: one group.

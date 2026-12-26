@@ -97,21 +97,16 @@ pub(super) fn build_stream(
         calls: descriptors,
         groups,
     };
-    let binding = if statement.allows_tiforth_page_budget() {
-        let settings = AggregateSettings::for_groups(ctx, groups)?;
-        typed::bind_stream(
-            plan,
-            planned,
-            child.schema(),
-            child.ret_field_types(),
-            ctx,
-            settings,
-            STREAM_TASKS,
-        )?
-    } else {
-        tiforth_routes::note_as("R16", "budget.no_page_budget");
-        None
-    };
+    let settings = AggregateSettings::for_groups(ctx, groups)?;
+    let binding = typed::bind_stream(
+        plan,
+        planned,
+        child.schema(),
+        child.ret_field_types(),
+        ctx,
+        settings,
+        STREAM_TASKS,
+    )?;
     if let Some(typed) = binding {
         state.decisions.delegated(plan, &[]);
         let boundary = Arc::<tiforth_route_stats::Boundary>::default();
@@ -270,14 +265,9 @@ fn bind_hash_agg(
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedAggregate>, DriverError> {
     let agg = hash_agg(agg_plan)?;
-    // The route takes its position under the statement's page budget when
-    // the native aggregate registers no spill action there, when it has no
-    // grouping keys (`TaskPlan::ungrouped`), or when it runs the TiForth
-    // spill route for that action. Without a spill the route runs resident
-    // and the hard limit applies as natively (CANCEL 8175, LOG runs on).
-    if !ctx.statement_memory().allows_tiforth_page_budget() {
-        return Ok(tiforth_routes::decline_as("R16", "budget.no_page_budget"));
-    }
+    // Where the native aggregate registers no spill action, and without
+    // grouping keys (`TaskPlan::ungrouped`), the route runs resident and the
+    // hard limit applies as natively (CANCEL 8175, LOG runs on).
     let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
     let tasks = hash_agg_tasks(agg, ctx);
     #[cfg(test)]
@@ -874,10 +864,9 @@ impl Executor for SqlCountExec {
         let memory = if let Some(spill) = &spill {
             tidb_tiforth_statement::bind_spill_groups(&self.statement, spill.tracker.clone())
         } else {
-            // The page budget whatever the statement's temporary storage:
-            // build_stream's admission, and a HashAgg position where native
-            // registers no spill action (`SpillKind::None`) spills nothing
-            // either, so the statement's hard limit applies to both.
+            // A StreamAgg, and a HashAgg position where native registers no
+            // spill action (`SpillKind::None`), spill nothing: the
+            // statement's hard limit applies to both.
             tidb_tiforth_statement::bind_page(&self.statement)
         };
         let memory = memory.map_err(|e| diagnostic(&self.statement, e))?;

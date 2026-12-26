@@ -186,7 +186,6 @@ enum Planning {
 /// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | The HashAgg binding computes AVG's division with it; bound result types stay the plan's (README v2 item 7). |
 /// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
-/// | page budget (the statement not registered with the memory arbitrator) | snapshot | Without it a route takes no page (R16). |
 /// | `tidb_hash_join_v2` | snapshot | It decides which HashJoin child the shared pool pulls (R12). |
 /// | parameter and deferred constant types, and whether each value is NULL | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. A COUNT of one binds by whether it is NULL. |
 /// | APPROX_PERCENTILE's percentage | snapshot | The bound aggregate holds it. |
@@ -204,7 +203,6 @@ pub(super) struct CutInputs {
     tmp_storage_on_oom: bool,
     div_precision_increment: u32,
     capabilities: tiforth_functions::scalar::SessionCapabilities,
-    page_budget: bool,
     hash_join_v2: bool,
     time_zone: tidb_datatype::SessionTimeZone,
     /// Each recursive CTE entry's Projection, by its CTE node's plan id, and
@@ -245,7 +243,6 @@ impl CutInputs {
             tmp_storage_on_oom: ctx.statement_memory().tmp_storage_on_oom(),
             div_precision_increment: ctx.div_precision_increment(),
             capabilities: tiforth_sql_projection::session_capabilities(ctx),
-            page_budget: ctx.statement_memory().allows_tiforth_page_budget(),
             hash_join_v2: tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
                 .session
                 .use_hash_join_v2,
@@ -1252,7 +1249,6 @@ impl Cutter<'_> {
             input.ret_field_types(),
             &mut filters,
             &output,
-            self.ctx,
             slots,
             declared,
         )?;
@@ -1327,10 +1323,9 @@ impl Cutter<'_> {
             // (R24), as a binder over it would.
             (Operator::Limit, PhysicalPlan::Limit(limit)) => {
                 let output = executor_schema(plan)?;
-                (tiforth_sql_projection::page_budget(self.ctx)
-                    && tiforth_sql_projection::limit_columns(&output, input.schema())
-                        .or_decline("limit.output_not_input")
-                        .is_some()
+                (tiforth_sql_projection::limit_columns(&output, input.schema())
+                    .or_decline("limit.output_not_input")
+                    .is_some()
                     && tiforth_sql_projection::input_declared(
                         input.schema(),
                         input.ret_field_types(),
