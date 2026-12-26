@@ -249,11 +249,15 @@ pub(super) struct Binding {
 pub(super) enum Place {
     /// The native input and the host: they are the segment.
     Whole,
-    /// The native input and the segment's HashAgg, whose input pipes they
-    /// are.
+    /// The native input, or the segment's HashJoin, and the segment's
+    /// HashAgg, whose input pipes they are; or the native input and the
+    /// segment's HashJoin, one of whose sides they are.
     BelowHashAgg,
     /// The segment's HashAgg, whose result pipes they are, and the host.
     AboveHashAgg,
+    /// The segment's HashJoin, whose result pipes they are on its probe
+    /// tasks, and the host.
+    AboveHashJoin,
 }
 
 /// A member of a fragment, lowered for one execution.
@@ -1333,7 +1337,9 @@ impl Binding {
     /// The number of its stages below the segment's root.
     fn below_root(&self) -> usize {
         match self.place {
-            Place::Whole | Place::AboveHashAgg => self.stages.len().saturating_sub(1),
+            Place::Whole | Place::AboveHashAgg | Place::AboveHashJoin => {
+                self.stages.len().saturating_sub(1)
+            }
             Place::BelowHashAgg => self.stages.len(),
         }
     }
@@ -1724,6 +1730,7 @@ impl Binding {
                 statement: statement.clone(),
                 label,
                 ids: ids.clone(),
+                edge: 0,
                 input: None,
                 _held: Vec::new(),
             })),
@@ -3192,6 +3199,15 @@ impl<'a> PageOutput<'a> {
         }
     }
 
+    /// Of each column whether TiForth `computed` it.
+    fn projection(schema: &'a SchemaRef, computed: &'a [bool]) -> Self {
+        Self {
+            schema,
+            decimals: DecimalOutput::Projection(computed),
+            times: &[],
+        }
+    }
+
     pub(super) fn aggregate(schema: &'a SchemaRef, scales: &'a [(usize, i32)]) -> Self {
         Self {
             schema,
@@ -3230,9 +3246,8 @@ impl Binding {
             self.output_schema.fields().len()
         );
         PageOutput {
-            schema: &self.output_schema,
-            decimals: DecimalOutput::Projection(&self.computed_outputs),
             times: &self.time_outputs,
+            ..PageOutput::projection(&self.output_schema, &self.computed_outputs)
         }
     }
 }
@@ -3658,6 +3673,8 @@ struct FragmentRead {
     statement: crate::StatementMemory,
     label: &'static str,
     ids: Arc<str>,
+    // The input edge of the route it reads (`Boundary::inlet`).
+    edge: u32,
     // Set while a run is open.
     input: Option<FragmentInput>,
     // The child chunks the native operators above the reading one take at
@@ -3892,7 +3909,7 @@ impl NativeRead for FragmentRead {
             let rows = chunk.num_rows();
             input
                 .boundary
-                .inlet(0)
+                .inlet(self.edge)
                 .convert_in(|| own.page(rows, &input.memory))
                 .map(Some)
                 .map_err(|e| diagnostic(&self.statement, e))
@@ -3906,7 +3923,7 @@ impl NativeRead for FragmentRead {
                     .ret_field_types(),
                 &input.memory,
                 // A fragment reads its one child.
-                input.boundary.inlet(0),
+                input.boundary.inlet(self.edge),
             )
             .map(Some)
             .map_err(|e| diagnostic(&self.statement, e))
@@ -4275,7 +4292,7 @@ fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlEr
 // basic stats. A native Selection Next can read several rejected batches
 // before it returns. Keep those child receipts pending until the equivalent
 // successful handoff (or EOF); a failed read/predicate must not commit them.
-struct MemberMeter {
+pub(in crate::driver::physical_builder) struct MemberMeter {
     cache: Option<ruv2::Ruv2NextCache>,
     // The meter of the member above it, whose input its handoffs are; the
     // segment root's input counts toward its Next (`parent`, `charge`).
@@ -4428,7 +4445,7 @@ impl MemberMeter {
 /// statement's totals are the native ones. (One task reads only while the
 /// writer waits inside a Next, and counts there directly.)
 #[derive(Default)]
-struct NextCharge(std::sync::Mutex<NextChargeState>);
+pub(in crate::driver::physical_builder) struct NextCharge(std::sync::Mutex<NextChargeState>);
 
 #[derive(Default)]
 struct NextChargeState {
@@ -4609,10 +4626,10 @@ impl SqlFragment {
         let place = self.binding.place;
         let filling = self.binding.filling_selection();
         let fill = filling.is_some();
-        // Several tasks: the writer's Next their work counts toward. An
-        // aggregate reads its input only while its Next waits.
-        let charge =
-            (tasks > 1 && place != Place::BelowHashAgg).then(|| Arc::new(NextCharge::default()));
+        // Several tasks, or a join's: the writer's Next their work counts
+        // toward. An aggregate reads its input only while its Next waits.
+        let charge = ((tasks > 1 && place != Place::BelowHashAgg) || place == Place::AboveHashJoin)
+            .then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
@@ -4632,8 +4649,8 @@ impl SqlFragment {
                 loops: match (place, filling.is_none_or(|filling| at >= filling)) {
                     (Place::BelowHashAgg, true) if fill => filled(),
                     (Place::Whole, true) if fill => MemberLoops::WriterNext,
-                    (Place::AboveHashAgg, true) => MemberLoops::WriterNext,
-                    (Place::AboveHashAgg, false) => filled(),
+                    (Place::AboveHashAgg | Place::AboveHashJoin, true) => MemberLoops::WriterNext,
+                    (Place::AboveHashAgg | Place::AboveHashJoin, false) => filled(),
                     _ => MemberLoops::Handoff,
                 },
                 asked: demands[at + 1].map(AtomicUsize::new),

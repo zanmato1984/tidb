@@ -661,67 +661,67 @@ HashJoin_9 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Calle
   TableReader_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
 == hashjoin_v1_projected
 Projection_8 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_10 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    TableReader_13 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
-    TableReader_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  TableReader_13 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  TableReader_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ HashJoin_10 route=folded:8
 == hashjoin_v2_agg_children
 Projection_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_15 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    HashAgg_22 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_23 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
-    HashAgg_32 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_33 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
+  HashAgg_22 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
+    TableReader_23 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
+  HashAgg_32 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
+    TableReader_33 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
++ HashJoin_15 route=folded:14
 == hashjoin_v2_probe_selection
 Projection_13 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_14 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    Selection_18 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_17 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
-    TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  TableReader_17 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+  TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ HashJoin_14 route=folded:13
++ Selection_18 route=folded:13
 == hashjoin_v2_probe_projection
 Projection_12 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_13 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    Projection_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_17 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
-    TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
-+ Selection_18 route=folded:14
+  TableReader_17 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+  TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ HashJoin_13 route=folded:12
++ Projection_14 route=folded:12
++ Selection_18 route=folded:12
 == hashjoin_v2_probe_join
 HashJoin_22 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
   TableReader_25 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
   Selection_26 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
     HashJoin_31 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-      Selection_41 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-        TableReader_40 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+      TableReader_40 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
       TableReader_43 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ Selection_41 route=folded:31
 + Limit_29 route=folded:26
 == hashjoin_v2_probe_topn
 Projection_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_17 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    Selection_18 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TopN_19 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:top_n.no_route
-        Selection_29 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-          TableReader_28 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
-    TableReader_35 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  TopN_19 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:top_n.no_route
+    Selection_29 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
+      TableReader_28 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+  TableReader_35 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ HashJoin_17 route=folded:16
++ Selection_18 route=folded:16
 == hashjoin_v2_probe_lower_projection
 Projection_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_15 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    HashAgg_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      Projection_26 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Thread route=native:R26:projection.catalog:rand
-        TableReader_20 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
-    Projection_23 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_25 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+  HashAgg_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
+    Projection_26 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Thread route=native:R26:projection.catalog:rand
+      TableReader_20 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+  TableReader_25 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
++ HashJoin_15 route=folded:14
++ Projection_23 route=folded:14
 == hashjoin_v2_probe_agg_over_join
 Projection_17 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_18 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
-    HashAgg_24 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      HashJoin_26 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Thread route=tiforth
-        TableReader_29 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
-        TableReader_32 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  HashAgg_24 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
+    TableReader_29 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+    TableReader_32 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ HashJoin_26 route=folded:24
++ HashJoin_18 route=folded:17
 == hashjoin_v2_probe_index_lookup
 Projection_13 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_14 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    IndexLookUp_18 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
-    TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  IndexLookUp_18 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
+  TableReader_21 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
++ HashJoin_14 route=folded:13
 == native_hashjoin_v2_probe_selection
 Projection_13 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
   HashJoin_14 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=native:R55:policy.test_restriction
@@ -755,11 +755,11 @@ Projection_17 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Ca
         TableReader_32 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Pool route=host
 == hashjoin_v1_agg_children
 Projection_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  HashJoin_15 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=tiforth
-    HashAgg_22 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_23 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
-    HashAgg_32 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
-      TableReader_33 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
+  HashAgg_22 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
+    TableReader_23 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
+  HashAgg_32 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
+    TableReader_33 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
++ HashJoin_15 route=folded:14
 == merge_join
 MergeJoin_11 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=native:R52:merge_join.no_route
   Sort_15 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:sort.no_route

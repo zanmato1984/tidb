@@ -94,10 +94,7 @@ impl Pages {
 
     /// `spilling`'s input over these pages, as `produce` wraps it.
     fn input(self: &Arc<Self>, generations: &Arc<SpillGenerations>) -> SpillingInput {
-        SpillingInput {
-            input: self.clone(),
-            generations: generations.clone(),
-        }
+        SpillingInput::new(self.clone(), generations.clone())
     }
 }
 
@@ -287,6 +284,58 @@ fn spilling_generation_waiters_wake_at_the_close() {
     assert!(waits.iter().all(|wait| wait.is_resumed()));
     page(&input, &ctx, 0);
     page(&input, &ctx, 1);
+    assert_eq!(generations.generations(), 2);
+}
+
+/// A join gives the sink many pages of one input page, and its rows of a
+/// later stage as another input: a task that wrote the open generation waits
+/// at the gate with its next page, and one whose input ended takes
+/// generations again once the later stage's source gives it more.
+#[test]
+fn a_joined_input_waits_at_the_gate_and_starts_again() {
+    let flag = Arc::new(AtomicBool::new(false));
+    let generations = Arc::new(SpillGenerations::new(
+        flag.clone(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let (probed, restored) = (Pages::new(2), Pages::new(2));
+    let probe = probed.input(&generations);
+    let restore = restored.input(&generations);
+    let gate = SpillGate::new(generations.clone());
+    let ctx = context::<TiForthTypes>();
+    let batch = || {
+        let page = arrow_array::RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+        Batch::all(Arc::new(page))
+    };
+    (0..2).for_each(|task| page(&probe, &ctx, task));
+    let passed = gate.pipe(&ctx, 0, Some(batch())).unwrap();
+    assert!(matches!(passed, OpOutput::PipeEven(_)), "{passed:?}");
+
+    flag.store(true, Ordering::SeqCst);
+    assert!(generations.requested(0) && generations.requested(1));
+    // Task 0 wrote, and has its next page already.
+    let held = gate.pipe(&ctx, 0, Some(batch())).unwrap();
+    let wait = held.resumer().cloned().expect("a blocked task");
+    assert!(!wait.is_resumed());
+    probed.end(1);
+    assert!(matches!(pull(&probe, &ctx, 1), OpOutput::Finished(None)));
+    assert!(!flag.load(Ordering::SeqCst) && wait.is_resumed());
+    let passed = gate.pipe(&ctx, 0, None).unwrap();
+    assert!(matches!(passed, OpOutput::PipeEven(_)), "{passed:?}");
+    probed.end(0);
+    assert!(matches!(pull(&probe, &ctx, 0), OpOutput::Finished(None)));
+
+    // The later stage: task 0 takes a generation before task 1 starts, which
+    // takes it too.
+    page(&restore, &ctx, 0);
+    flag.store(true, Ordering::SeqCst);
+    assert!(!generations.requested(1), "its input has not started again");
+    assert!(generations.requested(0));
+    page(&restore, &ctx, 1);
+    let wait = blocked(&restore, &ctx, 0);
+    assert!(generations.requested(1));
+    page(&restore, &ctx, 1);
+    assert!(!flag.load(Ordering::SeqCst) && wait.is_resumed());
     assert_eq!(generations.generations(), 2);
 }
 

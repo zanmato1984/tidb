@@ -4,7 +4,8 @@
 //! `partition` is a build task's time storing its pages, `build` its time in
 //! the groups that index them, `probe` a probe task's time in the join. A
 //! spill's rounds are not reported: TiForth restores by partition, not by
-//! Go's rounds.
+//! Go's rounds. Nor is `probe_collision`, which counts the misses in
+//! the buckets of Go's hash table; TiForth's index has other buckets.
 //!
 //! Go's V1 join registers another form. The native V1 join here registers
 //! none, and neither does TiForth's.
