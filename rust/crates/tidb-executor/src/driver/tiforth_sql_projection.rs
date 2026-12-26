@@ -3967,6 +3967,62 @@ impl PipeOperator<TiForthTypes> for HookPipe {
     }
 }
 
+/// Tests: traces each call of the wrapped pipe with what it returned
+/// (`selection_handoffs` reads how far a statement got before a refusal, and
+/// the grants before each call's end).
+#[cfg(test)]
+struct TracedPipe {
+    inner: SharedPipeOp<TiForthTypes>,
+    member: &'static str,
+    label: &'static str,
+    ids: Arc<str>,
+}
+
+#[cfg(test)]
+impl PipeOperator<TiForthTypes> for TracedPipe {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let rows = input.as_ref().map_or(0, |page| page.len());
+        let output = self.inner.pipe(ctx, task, input)?;
+        let handed = match &output {
+            OpOutput::PipeEven(page) | OpOutput::SourcePipeHasMore(page) => page.len(),
+            _ => 0,
+        };
+        sql_proof_trace!(
+            "TiForth SQL {} stage {} pipe={} input_rows={rows} result={} output_rows={handed}",
+            self.label,
+            self.ids,
+            self.member,
+            output.label(),
+        );
+        Ok(output)
+    }
+
+    fn has_drain(&self) -> bool {
+        self.inner.has_drain()
+    }
+
+    fn drain(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        self.inner.drain(ctx, task)
+    }
+
+    fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<TiForthTypes>> {
+        self.inner.implicit_source()
+    }
+}
+
 /// The statement snapshot every TiForth task of this statement evaluates
 /// under, from the statement context's values (`settings_from_session`).
 ///
@@ -4604,6 +4660,24 @@ impl SqlFragment {
                     let pipe = hooked(pipe, self.hooks.projection.as_ref());
                     pipe
                 }
+            };
+            #[cfg(test)]
+            let pipe: SharedPipeOp<TiForthTypes> = match &stage.operator {
+                StageOperator::Selection { .. } | StageOperator::Projection { .. }
+                    if below_root > 0 =>
+                {
+                    Arc::new(TracedPipe {
+                        inner: pipe,
+                        member: if stage.is_selection() {
+                            "selection"
+                        } else {
+                            "projection"
+                        },
+                        label: self.label,
+                        ids: self.ids.clone(),
+                    })
+                }
+                _ => pipe,
             };
             pipes.push(match meters.get(at) {
                 Some(meter) if below_root > 0 => metered(pipe, meter.clone()),
