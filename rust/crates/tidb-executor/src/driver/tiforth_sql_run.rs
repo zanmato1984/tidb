@@ -622,6 +622,17 @@ impl RunHost {
         })
     }
 
+    /// Runs `read`, a native read no pipeline waits for yet, on this run's
+    /// I/O lane. The run is not joined until it returns.
+    pub(super) fn read_ahead(
+        &self,
+        read: impl FnOnce() + Send + 'static,
+    ) -> Result<(), ArrowError> {
+        self.dispatch
+            .spawn(true, read)
+            .map_err(|()| ArrowError::host("TiDB reader lanes closed"))
+    }
+
     /// The BP sink that delivers pages to the SQL writer. It gathers the
     /// rows a batch carries into one page with `memory`, the fragment's.
     pub(in crate::driver::physical_builder) fn outlet<T: 'static>(

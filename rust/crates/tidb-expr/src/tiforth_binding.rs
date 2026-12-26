@@ -483,14 +483,49 @@ impl std::ops::Deref for Planned {
 pub(crate) struct OperandText {
     sig: ScalarSig,
     operands: [Expression; 2],
+    /// `operands` with their parameters still marked, where they have any:
+    /// one binding serves every execution of a cached plan, and each renders
+    /// its own values ([`with_parameter_values`]).
+    marked: Option<[Expression; 2]>,
 }
 
 impl OperandText {
     fn render(&self) -> Option<String> {
-        let [left, right] = &self.operands;
-        let text = |operand| crate::scalar_function::string_with_ctx(operand, &crate::NoColumns);
+        let parameters = self
+            .marked
+            .as_ref()
+            .and_then(|marked| Some((marked, PARAMETER_VALUES.with_borrow(Clone::clone)?)));
+        match &parameters {
+            Some((marked, values)) => self.text(marked, &tidb_exprctx::PlanCacheParams(values)),
+            None => self.text(&self.operands, &crate::NoColumns),
+        }
+    }
+
+    fn text(&self, [left, right]: &[Expression; 2], values: &dyn Columns) -> Option<String> {
+        let text = |operand| crate::scalar_function::string_with_ctx(operand, values);
         tiforth_host_binding::arithmetic_diagnostic_text(self.sig, &text(left)?, &text(right)?)
     }
+}
+
+thread_local! {
+    /// Set inside [`with_parameter_values`].
+    static PARAMETER_VALUES: std::cell::RefCell<Option<Arc<[Datum]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `deliver`, which renders a condition's text on this thread, for the
+/// execution whose parameters have `values`, by marker order: Go's overflow
+/// text names the value the failing execution read (`Constant.StringWithCtx`).
+/// Without it a text names the values its call was planned with.
+pub fn with_parameter_values<T>(values: Option<&Arc<[Datum]>>, deliver: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<[Datum]>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PARAMETER_VALUES.set(self.0.take());
+        }
+    }
+    let _restore = Restore(PARAMETER_VALUES.replace(values.cloned()));
+    deliver()
 }
 
 impl fmt::Debug for OperandText {
@@ -502,7 +537,7 @@ impl fmt::Debug for OperandText {
     }
 }
 
-/// Whether `string_with_ctx` renders `expr` under [`crate::NoColumns`],
+/// Whether `string_with_ctx` renders `expr`, its parameters by their values,
 /// without rendering it: `explain.rs`'s `None` cases. Go renders each of
 /// them; the call is refused until the host renders them as Go does
 /// (refusal inventory, #refine:#177).
@@ -525,12 +560,9 @@ fn renders_operand_text(expr: &Expression) -> bool {
     }
 }
 
+/// A parameter renders as its value ([`OperandText`]), so it is checked too.
 fn constant_renders(constant: &Constant) -> bool {
-    if constant.param_marker.is_some() {
-        // `?` under `NoColumns`.
-        return true;
-    }
-    if let Some(deferred) = &constant.deferred_expr {
+    if let (None, Some(deferred)) = (constant.param_marker, &constant.deferred_expr) {
         return renders_operand_text(deferred);
     }
     // Only a value carrying bytes can fail `Datum::truncated_stringify` or
@@ -1569,13 +1601,16 @@ fn bind_call(
         [left, right] if tiforth_host_binding::has_arithmetic_diagnostic(sig) => {
             // Go's overflow text names each operand's `StringWithCtx`; an
             // operand the host cannot render refuses the call.
-            let (left, right) = (execution_text_operand(left), execution_text_operand(right));
-            if !(renders_operand_text(&left) && renders_operand_text(&right)) {
+            if !(renders_operand_text(left) && renders_operand_text(right)) {
                 return Err(Diagnostic.into());
             }
             let text = Arc::new(OperandText {
                 sig,
-                operands: [left, right],
+                operands: [execution_text_operand(left), execution_text_operand(right)],
+                marked: args
+                    .iter()
+                    .any(carries_marker)
+                    .then(|| [left.clone(), right.clone()]),
             });
             let render = Arc::clone(&text);
             let call = bound
@@ -2100,14 +2135,18 @@ impl ParameterSlots {
     }
 }
 
-/// The type each parameter and deferred constant of `expressions` binds
-/// with in this planning ([`parameter_type`], else its declared type;
-/// nullable when its value is NULL), by its marker order (-1 for a deferred
-/// constant), added to `types`: `None` where its value does not fit that
-/// type, which no binding takes ([`ParameterSlots::slot`]). Two plannings
-/// that give the same types bind the same way (#refine:#172, #refine:#189
-/// D2).
-pub fn parameter_types(expressions: &[Expression], types: &mut Vec<(i64, Option<ResultType>)>) {
+/// How a parameter or a deferred constant binds in one planning: its marker
+/// order (-1 for a deferred constant), its type, and whether an overflow
+/// text can name it ([`renders_operand_text`]).
+pub type BoundParameter = (i64, Option<ResultType>, bool);
+
+/// How each parameter and deferred constant of `expressions` binds in this
+/// planning, added to `types`: with [`parameter_type`], else its declared
+/// type, nullable when its value is NULL; `None` where its value does not
+/// fit that type, which no binding takes ([`ParameterSlots::slot`]). Two
+/// plannings that give the same bind the same way (#refine:#172,
+/// #refine:#189 D2).
+pub fn parameter_types(expressions: &[Expression], types: &mut Vec<BoundParameter>) {
     for expr in expressions {
         match expr {
             Expression::Constant(c) => {
@@ -2123,6 +2162,7 @@ pub fn parameter_types(expressions: &[Expression], types: &mut Vec<(i64, Option<
                                 sql_type,
                                 nullable: c.value.is_null(),
                             }),
+                        constant_renders(c),
                     ));
                 }
             }
@@ -3519,6 +3559,12 @@ mod tests {
                 overflow_text(&expr).as_deref(),
                 Some(format!("(Column#1 + {value})").as_str())
             );
+            // A later execution that runs this binding names its own value.
+            let later = [Datum::Int(value - 1)].into();
+            assert_eq!(
+                with_parameter_values(Some(&later), || overflow_text(&expr)).as_deref(),
+                Some(format!("(Column#1 + {})", value - 1).as_str())
+            );
             let mut copy = expr.clone();
             copy.detach_parameter_markers();
             check_built_plans(std::slice::from_ref(&copy));
@@ -4098,7 +4144,7 @@ mod tests {
             bind(&deferred),
             Err(Refusal::LiteralValue(_, LiteralRule::ScaleExceedsDeclared))
         ));
-        assert_eq!(types(&deferred), [(-1, None)]);
+        assert_eq!(types(&deferred), [(-1, None, true)]);
         deferred.replace_cached_value(Datum::Null);
         bind(&deferred).unwrap();
         let sql_type = deferred.ret_type.as_ref().and_then(field_type).unwrap();
@@ -4109,7 +4155,8 @@ mod tests {
                 Some(ResultType {
                     sql_type,
                     nullable: true
-                })
+                }),
+                true
             )]
         );
     }

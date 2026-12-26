@@ -1283,8 +1283,8 @@ pub use physical_builder::{
 pub use physical_builder::{capture_routes, CapturedRoute};
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use physical_builder::{
-    kept_read_probe, native_reads_here, record_next_rows, route_join_type_for_test,
-    route_runs_untraced, run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,
+    kept_read_probe, native_reads_here, record_next_rows, route_runs_untraced,
+    run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,
 };
 
 #[cfg(feature = "tiforth-count-test")]

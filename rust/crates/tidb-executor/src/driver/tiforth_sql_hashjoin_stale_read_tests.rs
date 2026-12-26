@@ -13,7 +13,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct JoinReads {
-    // This inner join finishes its build before opening the probe child.
+    // The child whose first page blocks: both send their requests as the
+    // join opens, the build's first.
     blocked: usize,
     opened: AtomicUsize,
     retired: AtomicUsize,
@@ -65,11 +66,7 @@ impl Response for JoinResponse {
             }
             self.reads.late_pages.fetch_add(1, Ordering::SeqCst);
         }
-        let (start, side) = if self.ordinal <= self.reads.blocked {
-            (100, self.ordinal)
-        } else {
-            (200, self.ordinal - self.reads.blocked - 1)
-        };
+        let (start, side) = ((self.ordinal / 2 + 1) as i64 * 100, self.ordinal % 2);
         // Distinct handles identify each side of a match.
         let handle_offset = if side == 0 { 0 } else { 1_000 };
         let rows = (start..start + 32)
@@ -89,48 +86,26 @@ impl Drop for JoinResponse {
     }
 }
 
-fn inner_join(ctx: &crate::StmtContext) -> Box<dyn Executor> {
+fn inner_join(ctx: &crate::StmtContext) -> SqlHashJoin {
     let (_, left, right, meta) = native_projection(ctx, true);
-    let input = InputBinding {
-        schema: Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("k", DataType::Int64, true),
-        ])),
-        key: 1,
-    };
-    let binding = JoinBinding {
-        inputs: [input.clone(), input],
-        input_ids: [1, 2],
-        build: 0,
-        output_offsets: vec![0, 2],
-        output_schema: Arc::new(ArrowSchema::new(vec![
-            Field::new("lid", DataType::Int64, false),
-            Field::new("rid", DataType::Int64, false),
-        ])),
-        output: Box::new([
-            OutputColumn::Input(InputColumn::left(0)),
-            OutputColumn::Input(InputColumn::right(0)),
-        ]),
-        tasks: tiforth_tasks(NativeWorkers::HashJoin {
-            concurrency: 1,
-            v2: false,
-        }),
-        v2: false,
-        join_type: LogicalJoinType::Inner,
-    };
-    let BuiltJoin::Delegated(join) = executor(
-        binding,
-        [left, right.unwrap()],
-        meta,
-        ctx,
+    let right = right.unwrap();
+    let planned = PlannedJoin::inner_for_test(
+        [(1, left.as_ref()), (2, right.as_ref())],
+        1,
+        [InputColumn::left(0), InputColumn::right(0)],
+    );
+    let lists: [&[Expression]; 2] = [&[]; 2];
+    executor(
         3,
+        &planned,
+        lists,
+        [left, right],
+        meta,
         false,
+        ctx,
         &Arc::default(),
     )
-    .unwrap() else {
-        panic!("expected delegated HashJoin over the native table readers")
-    };
-    join
+    .unwrap()
 }
 
 #[test]
@@ -158,37 +133,26 @@ fn stale_read_hashjoin_retires_late_build_and_probe_pages_before_reopen() {
             )
         };
         let baseline = usage();
+        let recording = GrantRecording::start(&statement);
 
         join.open().unwrap();
+        // The run starts with the first Next, which this thread would wait in.
+        join.start().unwrap();
         reading.recv_timeout(TIMEOUT).expect("join reader entered");
         assert!(
             statement.stmt_tracker().bytes_consumed() > baseline.0,
             "{stage}: live reader uncharged"
         );
-        // Any old build rows in the probe case have already been admitted.
-        // Watch only what the blocked native call publishes after retirement.
-        let recording = GrantRecording::start(&statement);
         join.close().unwrap();
-        let grants = recording.finish();
-        assert!(
-            !grants.iter().any(is_adapter),
-            "{stage}: late page was frozen"
-        );
+        // The other child's page may be frozen, before or during Close.
+        let old_pages = recording.finish().iter().filter(|g| is_adapter(g)).count();
         assert_eq!(
             reads.late_pages.load(Ordering::SeqCst),
             1,
             "{stage}: late reply"
         );
-        assert_eq!(
-            reads.opened.load(Ordering::SeqCst),
-            blocked + 1,
-            "{stage}: opened"
-        );
-        assert_eq!(
-            reads.retired.load(Ordering::SeqCst),
-            blocked + 1,
-            "{stage}: retired"
-        );
+        assert_eq!(reads.opened.load(Ordering::SeqCst), 2, "{stage}: opened");
+        assert_eq!(reads.retired.load(Ordering::SeqCst), 2, "{stage}: retired");
         assert_eq!(usage(), baseline, "{stage}: old charges after Close");
 
         let recording = GrantRecording::start(&statement);
@@ -209,13 +173,14 @@ fn stale_read_hashjoin_retires_late_build_and_probe_pages_before_reopen() {
         observed.sort_unstable();
         let expected: Vec<_> = (200..232).map(|key| (key, 1_000 + key)).collect();
         assert_eq!(observed, expected, "{stage}: reopened join keys");
-        let grants = recording.finish();
+        let both_pages = recording.finish().iter().filter(|g| is_adapter(g)).count();
+        assert!(both_pages > 0, "{stage}: fresh pages must be frozen");
         assert!(
-            grants.iter().any(is_adapter),
-            "{stage}: fresh pages must be frozen"
+            2 * old_pages <= both_pages,
+            "{stage}: late page was frozen: {old_pages} of {both_pages}"
         );
         join.close().unwrap();
-        assert_eq!(reads.retired.load(Ordering::SeqCst), blocked + 3);
+        assert_eq!(reads.retired.load(Ordering::SeqCst), 4);
         assert_eq!(usage(), baseline, "{stage}: reopened charges after Close");
     }
 }

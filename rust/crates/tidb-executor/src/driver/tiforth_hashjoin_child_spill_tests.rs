@@ -96,6 +96,8 @@ struct Fixture {
     storage: Arc<SpillStorage>,
     /// The HashAgg partial and final concurrency, if not the defaults.
     hashagg: Option<(usize, usize)>,
+    /// The joins these tests run routes below.
+    _native: super::tiforth_segments::NativeJoins,
 }
 
 #[derive(Clone, Copy)]
@@ -148,6 +150,7 @@ impl Fixture {
             dir,
             storage,
             hashagg: None,
+            _native: super::tiforth_segments::NativeJoins::keep(),
         };
         for sql in setup() {
             if sql.starts_with("CREATE") {

@@ -55,6 +55,8 @@ struct Tune {
     executor_concurrency: usize,
     tmp_storage_on_oom: bool,
     stream_agg_concurrency: usize,
+    /// The plan's cut keeps every HashJoin native.
+    native_joins: bool,
 }
 
 struct Fixture {
@@ -119,6 +121,9 @@ impl Fixture {
     /// each node's receipt.
     fn table(&self, sql: &str, grants: &[Route], tune: Tune) -> Vec<String> {
         let ctx = self.ctx(tune).with_tiforth_enabled(!grants.is_empty());
+        let _native = tune
+            .native_joins
+            .then(super::tiforth_segments::NativeJoins::keep);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -155,11 +160,24 @@ const SHUFFLE_WINDOW: &str = "SELECT a, v, JSON_ARRAYAGG(w) OVER (PARTITION BY a
 
 const HASHJOIN_AGG_CHILDREN: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.c, r.c FROM (SELECT a, COUNT(v) AS c FROM t GROUP BY a) l JOIN (SELECT a, COUNT(w) AS c FROM u GROUP BY a) r ON l.a = r.a";
 
+const PROBE_SELECTION: &str =
+    "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a";
+
+const PROBE_JOIN: &str = "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a";
+
+const PROBE_TOPN: &str = "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a";
+
+const PROBE_AGG_OVER_JOIN: &str = "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_AGG() HASH_JOIN(a, b) */ a.a, COUNT(b.v) AS c FROM u a JOIN pk b ON a.b = b.k GROUP BY a.a) r ON l.a = r.a";
+
 fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
     let v1 = Tune::default();
     let v2 = Tune {
         v2: true,
         ..Tune::default()
+    };
+    let native_v2 = Tune {
+        native_joins: true,
+        ..v2
     };
     vec![
         ("scalar_projection_selection", "SELECT v + w FROM t WHERE a > 5", ALL_ON, v1),
@@ -181,21 +199,24 @@ fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
         ("hashjoin_v2", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v2),
         ("hashjoin_v1_projected", "SELECT /*+ HASH_JOIN(l, r) */ r.b, l.a FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
         ("hashjoin_v2_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v2),
-        // Below the V2 probe (#34 item 3, PR 2): a probe child that reads
-        // only leaf readers takes the edge's routes; one holding a V2
-        // HashJoin or a TopN, which submit to the shared pool, stays native.
-        ("hashjoin_v2_probe_selection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
+        // A TiForth join reads both children on its lanes, whatever they
+        // hold (#refine:#202).
+        ("hashjoin_v2_probe_selection", PROBE_SELECTION, ALL_ON, v2),
         ("hashjoin_v2_probe_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, r.s FROM t l JOIN (SELECT a, v + w AS s FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", ALL_ON, v2),
-        // The Projection is not at the top of the probe child (RAND keeps it
-        // below the HashAgg), so it stays native; the join's HashAgg child
-        // takes its route whatever it reads.
+        ("hashjoin_v2_probe_join", PROBE_JOIN, ALL_ON, v2),
+        ("hashjoin_v2_probe_topn", PROBE_TOPN, ALL_ON, v2),
+        // The catalog refuses RAND, whose Projection stays below the HashAgg.
         ("hashjoin_v2_probe_lower_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT s AS a, COUNT(*) AS c FROM (SELECT v + RAND() AS s FROM u) p GROUP BY s) r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_agg_over_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_AGG() HASH_JOIN(a, b) */ a.a, COUNT(b.v) AS c FROM u a JOIN pk b ON a.b = b.k GROUP BY a.a) r ON l.a = r.a", ALL_ON, v2),
-        // An IndexLookUp reads on its own workers, so the probe child over it
-        // takes the edge's routes.
+        ("hashjoin_v2_probe_agg_over_join", PROBE_AGG_OVER_JOIN, ALL_ON, v2),
         ("hashjoin_v2_probe_index_lookup", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM ix USE INDEX (ik) WHERE k > 5) r ON l.a = r.a", ALL_ON, v2),
+        // Below a native V2 probe (#34 item 3, PR 2): a probe child that
+        // reads only leaf readers takes the edge's routes; one holding a V2
+        // HashJoin or a TopN, which submit to the shared pool, stays native.
+        // The join's HashAgg child takes its route whatever it reads.
+        ("native_hashjoin_v2_probe_selection", PROBE_SELECTION, ALL_ON, native_v2),
+        ("native_hashjoin_v2_probe_join", PROBE_JOIN, ALL_ON, native_v2),
+        ("native_hashjoin_v2_probe_topn", PROBE_TOPN, ALL_ON, native_v2),
+        ("native_hashjoin_v2_probe_agg_over_join", PROBE_AGG_OVER_JOIN, ALL_ON, native_v2),
         ("hashjoin_v1_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v1),
         ("merge_join", "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
         ("index_join", "SELECT /*+ INL_JOIN(r) */ * FROM t l JOIN pk r ON l.a = r.id", ALL_ON, v1),
@@ -410,7 +431,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
 }
 
 #[test]
-fn io_lanes_do_not_admit_count() {
+fn only_a_join_lane_admits_count() {
     let fixture = Fixture::new();
     let ctx = fixture.ctx(Tune::default());
     let tidb_ast::Stmt::Query(query) = ctx.parse(HASHJOIN_AGG_CHILDREN).unwrap() else {
@@ -430,14 +451,17 @@ fn io_lanes_do_not_admit_count() {
         assert!(matches!(agg, PhysicalPlan::HashAgg(_)));
         let reader = only_child(agg).unwrap();
         assert!(matches!(reader, PhysicalPlan::TableReader(_)));
-        for (parent, child, role) in [
-            (agg, reader, Role::RouteReader),
-            (join, agg, Role::HashJoinRoute { index }),
+        // A TiForth join reads any child on its lane; a route's own reader
+        // stays the host's.
+        for (parent, child, role, admits) in [
+            (agg, reader, Role::RouteReader, false),
+            (join, agg, Role::HashJoinRoute { index }, true),
         ] {
             let edge = child_edge(parent, child, role, incoming, here);
             assert_eq!(edge.pull, Pull::Lane, "{role:?}");
-            assert!(
-                !edge.admitted().contains(Route::Count),
+            assert_eq!(
+                edge.admitted().contains(Route::Count),
+                admits,
                 "{role:?} admits COUNT"
             );
         }
@@ -470,32 +494,9 @@ fn route_causes() {
     let hash_join = "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a";
     let locked = format!("{hash_join} FOR UPDATE");
     let cases: &[(&str, &[Route], Tune, &[(&str, &str)])] = &[
-        (
-            "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l LEFT JOIN u r ON l.a = r.a",
-            ALL_ON,
-            v1,
-            &[("HashJoin_", "native:R41:hashjoin.join_type")],
-        ),
-        (
-            "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a AND l.v > r.v",
-            ALL_ON,
-            v1,
-            &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
-        ),
-        (
-            hash_join,
-            ALL_ON,
-            v1,
-            &[("HashJoin_", "native:R42:hashjoin.input.column_count")],
-        ),
-        // The lock no longer narrows the policy (#refine:#154); the
-        // SelectLock parent grants no edge yet (R11, #refine:#156).
-        (
-            &locked,
-            ALL_ON,
-            v1,
-            &[("HashJoin_", "native:R11:edge.not_granted")],
-        ),
+        // The lock narrows neither the policy (#refine:#154) nor the plan's
+        // cut, which needs no grant of the SelectLock parent's edge.
+        (&locked, ALL_ON, v1, &[("HashJoin_", "tiforth")]),
         (
             "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM pk",
             SELECTION_ONLY,
@@ -699,40 +700,84 @@ Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=
       Sort_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:sort.no_route
         TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
 == hashjoin_v1
-HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-  TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
-  TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
+HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+  TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v2
-HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-  TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=host
+HashJoin_9 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
   TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v1_projected
 Projection_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_10 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
-    TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
-    TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
+  HashJoin_10 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    TableReader_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+    TableReader_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v2_agg_children
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    HashAgg_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
+  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    HashAgg_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
     HashAgg_32 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
 == hashjoin_v2_probe_selection
 Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    Selection_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
+  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    Selection_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
     TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v2_probe_projection
 Projection_12 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_13 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
+  HashJoin_13 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
     TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 + Selection_18 route=folded:14
 == hashjoin_v2_probe_join
-HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
+HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  TableReader_25 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+  Selection_26 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+    HashJoin_31 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+      Selection_41 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+        TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+      TableReader_43 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
++ Limit_29 route=folded:26
+== hashjoin_v2_probe_topn
+Projection_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_17 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    Selection_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+      TopN_19 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:top_n.no_route
+        Selection_29 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+          TableReader_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+    TableReader_35 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+== hashjoin_v2_probe_lower_projection
+Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    HashAgg_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+      Projection_26 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Thread route=native:R26:projection.catalog:rand
+        TableReader_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+    Projection_23 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+      TableReader_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+== hashjoin_v2_probe_agg_over_join
+Projection_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_18 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+    HashAgg_24 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
+      HashJoin_26 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Thread route=tiforth
+        TableReader_29 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+        TableReader_32 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+== hashjoin_v2_probe_index_lookup
+Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    IndexLookUp_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+== native_hashjoin_v2_probe_selection
+Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R55:policy.test_restriction
+    Selection_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=tiforth
+      TableReader_17 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
+    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
+== native_hashjoin_v2_probe_join
+HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R55:policy.test_restriction
   TableReader_25 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
   Selection_26 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=native:R12:edge.shared_pool
     Limit_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R12:edge.shared_pool
@@ -740,41 +785,28 @@ HashJoin_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=C
         Selection_41 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=native:R12:edge.shared_pool
           TableReader_40 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
         TableReader_43 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool route=host
-== hashjoin_v2_probe_topn
+== native_hashjoin_v2_probe_topn
 Projection_16 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_17 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
+  HashJoin_17 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R55:policy.test_restriction
     Selection_18 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=native:R12:edge.shared_pool
       TopN_19 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R44:top_n.no_route
         Selection_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=native:R12:edge.shared_pool
           TableReader_28 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
     TableReader_35 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
-== hashjoin_v2_probe_lower_projection
-Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R41:hashjoin.key_signature
-    HashAgg_16 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=tiforth
-      Projection_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=native:R12:edge.shared_pool
-        TableReader_20 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-    Projection_23 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
-      TableReader_25 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-== hashjoin_v2_probe_agg_over_join
+== native_hashjoin_v2_probe_agg_over_join
 Projection_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_18 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
+  HashJoin_18 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R55:policy.test_restriction
     TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
     HashAgg_24 grants=C...... sw=.....WA shuffle=0 allowed=C....WA open=Once pull=Pool route=tiforth
       HashJoin_26 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Thread route=native:R12:edge.shared_pool
         TableReader_29 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
         TableReader_32 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Pool route=host
-== hashjoin_v2_probe_index_lookup
-Projection_13 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_14 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    IndexLookUp_18 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Pool route=host
-    TableReader_21 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=host
 == hashjoin_v1_agg_children
 Projection_14 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    HashAgg_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  HashJoin_15 grants=C...J.. sw=.....WA shuffle=0 allowed=C...JWA open=Once pull=Caller route=tiforth
+    HashAgg_22 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_23 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
-    HashAgg_32 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+    HashAgg_32 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Lane route=tiforth
       TableReader_33 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Lane route=host
 == merge_join
 MergeJoin_11 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=native:R52:merge_join.no_route

@@ -352,6 +352,34 @@ struct StatementRangeFallback {
     cache_started: AtomicBool,
 }
 
+fn lock_warnings(warnings: &Mutex<Vec<SqlWarn>>) -> std::sync::MutexGuard<'_, Vec<SqlWarn>> {
+    warnings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// TiKV's EvalWarnings keeps the FIRST of every equal (code, message) pair
+/// and drops the rest, so a cast that fails once per row of a whole scan
+/// reports once.
+fn push_cop_batch(batch: &mut Vec<SqlWarn>, warning: SqlWarn) {
+    if batch.len() < MAX_WARNING_COUNT
+        && !batch
+            .iter()
+            .any(|seen| seen.code() == warning.code() && seen.message() == warning.message())
+    {
+        batch.push(warning);
+    }
+}
+
+/// Where the warnings of a statement's execution go.
+#[derive(Clone, Debug, Default)]
+struct WarningSinks {
+    warnings: Arc<Mutex<Vec<SqlWarn>>>,
+    cop_batch_warnings: Arc<Mutex<Vec<SqlWarn>>>,
+    cop_eval_depth: Arc<AtomicU32>,
+    cop_warnings: WarningCollector,
+}
+
 struct PlannerWarningAppender {
     warnings: Arc<Mutex<Vec<SqlWarn>>>,
 }
@@ -856,6 +884,9 @@ pub struct StmtContextData {
     /// How many coprocessor-equivalent evaluations are open on this thread.
     /// An atomic so parallel agg workers sharing the context stay `Sync`.
     cop_eval_depth: Arc<AtomicU32>,
+    /// The statement's own warnings, where this context holds them back
+    /// ([`StmtContext::with_held_warnings`]).
+    held_from: Option<WarningSinks>,
     /// Go `StatementContext.UsedStatsInfo`, keyed by physical table ID.
     used_stats_info: Arc<Mutex<BTreeMap<i64, tidb_stmtctx::used_stats::SharedUsedStatsInfo>>>,
     /// Shared by every rebuilt executor of one statement attempt. Go emits
@@ -2140,6 +2171,14 @@ context_configuration! {
     /// Go EnableParallelApply, captured at statement start.
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = self.memory.clone().with_coprocessor_worker_scope(); self }
+
+    /// This context under `scope`, another scope of the statement's memory:
+    /// what cancels that one's coprocessor requests cancels this one's.
+    #[must_use]
+    pub fn with_memory_scope(mut self, scope: StatementMemory) -> Self {
+        self.memory = scope;
+        self
+    }
     pub fn with_parallel_apply(mut self, enabled: bool) -> Self { self.enable_parallel_apply = enabled; self }
     /// Go `SessionVars.AllowDeriveTopN`, captured at statement start.
     #[must_use]
@@ -3214,6 +3253,7 @@ impl StmtContext {
             show_retrieval: Arc::default(),
             cop_batch_warnings: Arc::default(),
             cop_eval_depth: Arc::new(AtomicU32::new(0)),
+            held_from: None,
             used_stats_info: Arc::default(),
             before_executor_first_run: session.before_executor_first_run,
             runaway: session.runaway,
@@ -3634,6 +3674,82 @@ impl StmtContext {
         let mut context = self.clone();
         context.warnings = Arc::default();
         context
+    }
+
+    /// The parameter values of this execution, by marker order.
+    #[must_use]
+    pub fn prepared_params(&self) -> Option<&Arc<[Datum]>> {
+        self.prepared_params.as_ref()
+    }
+
+    fn warning_sinks(&self) -> WarningSinks {
+        WarningSinks {
+            warnings: Arc::clone(&self.warnings),
+            cop_batch_warnings: Arc::clone(&self.cop_batch_warnings),
+            cop_eval_depth: Arc::clone(&self.cop_eval_depth),
+            cop_warnings: self.cop_warnings.clone(),
+        }
+    }
+
+    fn with_warning_sinks(&self, sinks: WarningSinks, held_from: Option<WarningSinks>) -> Self {
+        let mut context = self.clone();
+        context.warnings = sinks.warnings;
+        context.cop_batch_warnings = sinks.cop_batch_warnings;
+        context.cop_eval_depth = sinks.cop_eval_depth;
+        context.cop_warnings = sinks.cop_warnings;
+        context.held_from = held_from;
+        context
+    }
+
+    /// This statement for work whose result may turn out not to be needed:
+    /// its warnings, the coprocessor's included, are held in the returned
+    /// context until [`Self::count_held_warnings`] takes them, and are no
+    /// statement's if nothing does.
+    #[must_use]
+    pub fn with_held_warnings(&self) -> Self {
+        let from = self.held_from.clone();
+        let from = from.unwrap_or_else(|| self.warning_sinks());
+        self.with_warning_sinks(WarningSinks::default(), Some(from))
+    }
+
+    /// This statement for work other parts of it need as well: its warnings
+    /// are the statement's whatever holds this context's.
+    #[must_use]
+    pub fn without_held_warnings(&self) -> Self {
+        match &self.held_from {
+            Some(sinks) => self.with_warning_sinks(sinks.clone(), None),
+            None => self.clone(),
+        }
+    }
+
+    /// Takes the warnings `held` holds, in their order, after this context's.
+    pub fn count_held_warnings(&self, held: &Self) {
+        let (local, batch, cop) = held.take_held_warnings();
+        if !local.is_empty() {
+            let mut warnings = lock_warnings(&self.warnings);
+            let room = MAX_WARNING_COUNT.saturating_sub(warnings.len());
+            warnings.extend(local.into_iter().take(room));
+        }
+        for warning in batch {
+            push_cop_batch(&mut lock_warnings(&self.cop_batch_warnings), warning);
+        }
+        for warning in cop {
+            self.cop_warnings.append_owned_warning(warning);
+        }
+    }
+
+    /// Drops the warnings this context holds.
+    pub fn drop_held_warnings(&self) {
+        let _ = self.take_held_warnings();
+    }
+
+    fn take_held_warnings(&self) -> (Vec<SqlWarn>, Vec<SqlWarn>, Vec<tidb_context::Warning>) {
+        debug_assert!(self.held_from.is_some(), "a statement's own warnings");
+        (
+            std::mem::take(&mut *lock_warnings(&self.warnings)),
+            std::mem::take(&mut *lock_warnings(&self.cop_batch_warnings)),
+            self.cop_warnings.take(),
+        )
     }
 
     /// Go `SessionVars.EnableStrictNotNullCheck`, as
@@ -6913,20 +7029,7 @@ impl StmtContext {
     /// place regardless of which level came through.
     fn push_warning(&self, warning: SqlWarn) {
         if self.cop_eval_depth.load(Ordering::Relaxed) > 0 {
-            let mut batch = self
-                .cop_batch_warnings
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // TiKV's EvalWarnings keeps the FIRST of every equal (code,
-            // message) pair and drops the rest, so a cast that fails once per
-            // row of a whole scan reports once.
-            if batch.len() < MAX_WARNING_COUNT
-                && !batch.iter().any(|seen| {
-                    seen.code() == warning.code() && seen.message() == warning.message()
-                })
-            {
-                batch.push(warning);
-            }
+            push_cop_batch(&mut lock_warnings(&self.cop_batch_warnings), warning);
             return;
         }
         // Go keeps ONE warning buffer in order of occurrence, and a constant
@@ -8075,6 +8178,58 @@ mod tests {
         // then drops, rather than evicting the oldest.
         assert_eq!(warnings[0].message(), "value 0");
         assert_eq!(warnings[MAX_WARNING_COUNT - 1].message(), "value 65534");
+    }
+
+    /// Held warnings are the statement's once counted, in every sink and with
+    /// its limit; dropped ones are nobody's. Work inside that the statement
+    /// needs anyway, or that is held again, keeps to its own.
+    #[test]
+    fn held_warnings_are_the_statements_only_once_counted() {
+        let warn = |ctx: &StmtContext, name: &str| {
+            ctx.append_warning_parts(1292, &format!("{name} root"));
+            for _ in 0..2 {
+                let _cop = ctx.enter_cop_eval();
+                ctx.append_warning_parts(1292, "batch");
+            }
+            ctx.cop_warning_sink()
+                .append_tikv_warning(1292, format!("{name} store"));
+        };
+        let texts = |ctx: &StmtContext| {
+            let warnings = ctx.take_warnings();
+            let texts = warnings.iter().map(|warning| warning.message().to_owned());
+            texts.collect::<Vec<_>>()
+        };
+        let ctx = StmtContext::for_query();
+        let held = ctx.with_held_warnings();
+        warn(&held, "dropped");
+        held.drop_held_warnings();
+        ctx.count_held_warnings(&held);
+        assert!(texts(&ctx).is_empty());
+
+        warn(&held, "held");
+        warn(&ctx, "own");
+        assert_eq!(ctx.warning_count(), 1);
+        ctx.count_held_warnings(&held);
+        let all = ["own root", "held root", "batch", "own store", "held store"];
+        assert_eq!(texts(&ctx), all);
+
+        let inner = held.with_held_warnings();
+        warn(&inner, "inner");
+        inner
+            .without_held_warnings()
+            .append_warning_parts(1, "shared");
+        assert_eq!(texts(&ctx), ["shared"]);
+        held.count_held_warnings(&inner);
+        assert!(texts(&ctx).is_empty());
+        ctx.count_held_warnings(&held);
+        assert_eq!(texts(&ctx), ["inner root", "batch", "inner store"]);
+
+        for index in 0..MAX_WARNING_COUNT {
+            held.append_warning_parts(1292, &format!("held {index}"));
+        }
+        ctx.append_warning_parts(1, "own");
+        ctx.count_held_warnings(&held);
+        assert_eq!(ctx.warning_count(), MAX_WARNING_COUNT);
     }
 
     #[test]

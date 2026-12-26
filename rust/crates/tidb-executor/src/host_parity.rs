@@ -176,7 +176,9 @@ fn route_checks() -> bool {
 fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usize {
     let mut planned = HashMap::new();
     let mut opened = HashMap::new();
-    let mut pushed = Vec::new();
+    // The opens of the routes that log no stage of their own: a push executor
+    // runs its Selection and Projection as one, a join's is its plan node's.
+    let mut unnamed = Vec::new();
     for event in events {
         if let Some(node) = event.strip_prefix("plan ") {
             let (id, kind) = node.split_once(' ').unwrap();
@@ -184,9 +186,9 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         } else if let Some(executor) = event.strip_prefix("open_plan ") {
             let (id, kind) = executor.split_once(' ').unwrap();
             if kind.ends_with("::tiforth_sql_push::SqlPush") {
-                // The push route logs no stage open of its own: its
-                // Selection and Projection run as one push executor.
-                pushed.push(id);
+                unnamed.push(("Push", id));
+            } else if kind.ends_with("::hashjoin::SqlHashJoin") {
+                unnamed.push(("HashJoin", id));
             } else if kind.contains("::tiforth_sql_") {
                 assert!(
                     opened.insert(id, kind).is_none(),
@@ -195,14 +197,10 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             }
         }
     }
-    let mut actual = Vec::new();
-    let mut witnesses = Vec::new();
+    let mut actual: Vec<_> = unnamed.iter().map(|&(stage, _)| stage).collect();
+    let mut witnesses = unnamed;
     // The members a HashAgg's segment runs below and above it.
     let mut members = Vec::new();
-    for &id in &pushed {
-        actual.push("Push");
-        witnesses.push(("Push", id));
-    }
     for event in events {
         let Some((stage, details)) = event
             .strip_prefix("TiForth experimental SQL ")

@@ -3829,17 +3829,13 @@ fn hashjoin_route_units_at_native_workers() {
     println!("units: {observed:?}");
 }
 
-/// #refine:#49 B2 PR4: an empty build side (every build key NULL, so its
-/// reader returns no row). Native V1 then reads no probe row; native V2
-/// reads the probe's first chunk F before it sees the empty build and
-/// charges it to its reader and its join. The route's probe side ends
-/// without a read when the build delivered no row and the join type's
-/// output is then empty (an inner join, the route's only one): V1's join
-/// and reader equal native's (0), V2's are native's less F (at most one
-/// reader chunk). Everything else is equal. A join of any other type keeps
-/// reading its probe side (the type forced on the route; TiForth still
-/// joins it as inner, so its result is empty too). Run with
-/// `TIDB_TIFORTH_ENABLED=on`.
+/// #refine:#49 B2 PR4, #refine:#202: an empty build side (every build key
+/// NULL, so its reader returns no row). Go reads the probe's first chunk F
+/// before it sees the empty build, V1 and V2 alike, and an inner join then
+/// reads no more: so do the TiForth join, whose units equal native V2's, and
+/// native V2. Native V1 reads no probe row, which is not Go's: the TiForth
+/// join's V1 units are F where native's are 0. Everything else is equal. Run
+/// with `TIDB_TIFORTH_ENABLED=on`.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the hash join route switch set"]
@@ -3860,7 +3856,6 @@ fn hashjoin_route_empty_build_units() {
         json!("CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)"),
         json!("CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)"),
     ];
-    let probe = 24000;
     for part in 0..24 {
         // No NULL probe key: the probe reader's chunks are full.
         let rows =
@@ -3900,24 +3895,18 @@ fn hashjoin_route_empty_build_units() {
             let (route_join, route_reader) =
                 (units(&route, region), units(&route, "TableReaderExecutor"));
             let shown = format!("{at}: native {} route {}", native.units, route.units);
-            if v2 {
-                // F: native V2's first probe chunk, at most one reader chunk.
-                let f = native_join;
-                assert!((1..=JOINED_MAX_CHUNK as u64).contains(&f), "{shown}");
-                assert_eq!(native_reader, f, "{shown}");
-                assert_eq!(
-                    (route_join, route_reader),
-                    (native_join - f, native_reader - f),
-                    "{shown}"
-                );
-            } else {
-                assert_eq!((native_join, native_reader), (0, 0), "{shown}");
-                assert_eq!(
-                    (route_join, route_reader),
-                    (native_join, native_reader),
-                    "{shown}"
-                );
-            }
+            // F: the first probe chunk, at most one reader chunk.
+            assert!(
+                (1..=JOINED_MAX_CHUNK as u64).contains(&route_join),
+                "{shown}"
+            );
+            assert_eq!(route_reader, route_join, "{shown}");
+            let native_first = if v2 { route_join } else { 0 };
+            assert_eq!(
+                (native_join, native_reader),
+                (native_first, native_first),
+                "{shown}"
+            );
             let rest = |joined: &Joined| {
                 let mut units = joined.units.as_object().unwrap().clone();
                 units.remove(region);
@@ -3926,27 +3915,6 @@ fn hashjoin_route_empty_build_units() {
             };
             assert_eq!(rest(&route), rest(&native), "{shown}");
             observed.push(shown);
-            // Any other join type reads the whole probe side: no
-            // short-circuit it was not decided for.
-            use tidb_planner_core_base::LogicalJoinType::*;
-            for join_type in [
-                LeftOuter,
-                RightOuter,
-                Semi,
-                AntiSemi,
-                LeftOuterSemi,
-                AntiLeftOuterSemi,
-            ] {
-                let _forced = crate::driver::route_join_type_for_test(join_type);
-                let other = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
-                let shown = format!("{at} as {join_type:?}: {}", other.units);
-                assert!(
-                    other.error.is_none() && other.rows.is_empty(),
-                    "{shown}: {:?}",
-                    other.error
-                );
-                assert_eq!(units(&other, "TableReaderExecutor"), probe, "{shown}");
-            }
         }
     }
     println!("empty build units: {observed:#?}");

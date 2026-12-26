@@ -2191,7 +2191,7 @@ fn push_range_failed_refill_preserves_earlier_handoffs() {
 type CopStep = Result<QueryResultSubset, QueryResponseError>;
 
 #[derive(Debug, Clone)]
-struct ScriptedCop(Arc<Mutex<mpsc::Receiver<CopStep>>>);
+pub(super) struct ScriptedCop(pub(super) Arc<Mutex<mpsc::Receiver<CopStep>>>);
 
 impl Client for ScriptedCop {
     fn send(&self, _: &TransportRequest) -> Box<dyn Response + Send> {
