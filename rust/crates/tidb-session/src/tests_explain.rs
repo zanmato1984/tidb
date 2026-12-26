@@ -7821,6 +7821,10 @@ fn an_index_lookup_charges_its_tasks_like_go() {
 /// ```
 #[test]
 fn a_stream_aggregate_charges_its_partial_results_like_go() {
+    // Go's own partial results, which only the native aggregates lay out.
+    if ran_natively("tests_explain::a_stream_aggregate_charges_its_partial_results_like_go") {
+        return;
+    }
     let mut session = Session::new();
     for sql in [
         "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",
@@ -7871,6 +7875,10 @@ fn a_stream_aggregate_charges_its_partial_results_like_go() {
 /// them: 12.6 KB for `sum(a)`, 13.5 KB for `b, count(a) ... group by b`.
 #[test]
 fn a_hash_aggregate_charges_its_workers_like_go() {
+    // Go's own partial results, which only the native aggregates lay out.
+    if ran_natively("tests_explain::a_hash_aggregate_charges_its_workers_like_go") {
+        return;
+    }
     let mut session = Session::new();
     for sql in [
         "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",

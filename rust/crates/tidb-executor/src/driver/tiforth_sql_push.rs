@@ -4370,6 +4370,10 @@ impl SqlWindow {
 }
 
 impl Executor for SqlWindow {
+    fn agg_tree_input_empty(&self) -> bool {
+        lock(&self.source).reader.agg_tree_input_empty()
+    }
+
     fn open(&mut self) -> Result<(), ExecError> {
         if self.runner.is_some() {
             self.close()?;

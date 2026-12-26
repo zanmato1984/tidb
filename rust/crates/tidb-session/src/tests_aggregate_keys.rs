@@ -1,0 +1,136 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! DISTINCT aggregates and StreamAgg grouping keys of every type on TiForth
+//! (#refine:#203). Expected rows are computed by hand under Go's rules.
+
+use crate::tests_support::{assert_tiforth_route, row_text};
+use crate::Session;
+
+/// Rows 1 and 2 share every key, as do 4 and 5; 3 and 6 are NULL.
+fn fixture() -> Session {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, k BIGINT, d DECIMAL(10,4), r DOUBLE, f FLOAT, \
+         dt DATE, ts TIMESTAMP, t TIME, y YEAR, b BIT(10), e ENUM('b','a'), st SET('y','x'))",
+        "INSERT INTO a VALUES \
+         (1, 1, 1.5, 0.5, 0.5, '2026-01-02', '2026-01-02 03:04:05', '-01:00:00', 2001, 1, 'b', 'x,y'), \
+         (2, 0, 1.5, 0.5, 0.5, '2026-01-02', '2026-01-02 03:04:05', '-01:00:00', 2001, 1, 'b', 'x,y'), \
+         (3, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), \
+         (4, 0, -2.25, -2, -2, '2025-12-31', '2025-12-31 03:04:05', '10:00:00', 1999, 512, 'a', ''), \
+         (5, 1, 1.5, -2, -2, '2025-12-31', '2025-12-31 03:04:05', '10:00:00', 1999, 512, 'a', ''), \
+         (6, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    session
+}
+
+#[test]
+fn distinct_aggregates_return_go_rows() {
+    // The results of the groups k = 0 and k = 1.
+    const CASES: &[(&str, [&str; 2])] = &[
+        ("SUM(DISTINCT d)", ["-0.7500", "1.5000"]),
+        ("AVG(DISTINCT d)", ["-0.37500000", "1.50000000"]),
+        ("MAX(DISTINCT d)", ["1.5000", "1.5000"]),
+        ("MIN(DISTINCT d)", ["-2.2500", "1.5000"]),
+        ("SUM(DISTINCT d / 3)", ["-0.25000000", "0.50000000"]),
+        ("AVG(DISTINCT d / 3)", ["-0.125000000000", "0.500000000000"]),
+        ("SUM(DISTINCT k)", ["0", "1"]),
+        ("SUM(DISTINCT r)", ["-1.5", "-1.5"]),
+        ("AVG(DISTINCT r)", ["-0.75", "-0.75"]),
+        ("SUM(DISTINCT f)", ["-1.5", "-1.5"]),
+        ("MAX(DISTINCT e)", ["b", "b"]),
+        // SUM keeps the digits past its scale for a parent, as in Go; the
+        // others round first.
+        (
+            "SUM(DISTINCT d / 7) * 1000000000",
+            ["-107142857.00000000", "214285714.00000000"],
+        ),
+        (
+            "AVG(DISTINCT d / 7) * 1000000000",
+            ["-53571428.500000000000", "214285714.000000000000"],
+        ),
+        (
+            "MAX(DISTINCT d / 7) * 1000000000",
+            ["214285710.00000000", "214285710.00000000"],
+        ),
+        (
+            "MIN(DISTINCT d / 7) * 1000000000",
+            ["-321428570.00000000", "214285710.00000000"],
+        ),
+    ];
+    let mut session = fixture();
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        for (call, expected) in CASES {
+            let sql =
+                format!("SELECT /*+ {hint} */ k, COUNT(*), {call} FROM a GROUP BY k ORDER BY k");
+            let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+            assert_eq!(
+                row_text(result),
+                [["0", "3", expected[0]], ["1", "3", expected[1]]],
+                "{sql}"
+            );
+            assert_tiforth_route(&routes, operator);
+        }
+    }
+}
+
+#[test]
+fn stream_agg_groups_every_ordered_key_type() {
+    let mut session = fixture();
+    for key in ["d", "r", "f", "dt", "ts", "t", "y", "b", "e", "st"] {
+        let sql = format!(
+            "SELECT /*+ STREAM_AGG() */ MIN(id), COUNT(*) FROM a GROUP BY {key} \
+                 ORDER BY MIN(id)"
+        );
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+        let expected = if key == "d" {
+            [["1", "3"], ["3", "2"], ["4", "1"]]
+        } else {
+            [["1", "2"], ["3", "2"], ["4", "2"]]
+        };
+        assert_eq!(row_text(result), expected, "{sql}");
+        assert_tiforth_route(&routes, "StreamAgg");
+    }
+}
+
+/// A StreamAgg compares every key by value where one of them is JSON; the
+/// DECIMAL ones come in their working form.
+#[test]
+fn stream_agg_groups_a_json_key_with_a_decimal_one() {
+    let mut session = fixture();
+    session
+        .run("CREATE TABLE jd (id BIGINT PRIMARY KEY, j JSON, d DECIMAL(10,4))")
+        .unwrap();
+    session
+        .run(
+            "INSERT INTO jd VALUES (1, '1', 1.5), (2, '1', 1.50), (3, '1', -2.25), \
+             (4, NULL, 1.5), (5, '{\"a\": 1}', NULL), (6, '{\"a\": 1}', NULL)",
+        )
+        .unwrap();
+    for keys in ["j, d", "d, j"] {
+        let sql = format!(
+            "SELECT /*+ STREAM_AGG() */ MIN(id), COUNT(*) FROM jd GROUP BY {keys} \
+             ORDER BY MIN(id)"
+        );
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+        assert_eq!(
+            row_text(result),
+            [["1", "2"], ["3", "1"], ["4", "1"], ["5", "2"]],
+            "{sql}"
+        );
+        assert_tiforth_route(&routes, "StreamAgg");
+    }
+}

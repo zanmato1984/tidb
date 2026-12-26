@@ -101,12 +101,16 @@ impl Pages {
     }
 }
 
-impl SourceOperator<Types> for Pages {
+impl SourceOperator<TiForthTypes> for Pages {
     fn name(&self) -> &str {
         "test pages"
     }
 
-    fn source(&self, _: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+    fn source(
+        &self,
+        _: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         self.pulls[thread].fetch_add(1, Ordering::SeqCst);
         if self.ended[thread].load(Ordering::SeqCst) {
             return Ok(OpOutput::Finished(None));
@@ -117,13 +121,13 @@ impl SourceOperator<Types> for Pages {
 }
 
 /// One `SpillingInput::source` call of `task`, as BP makes it.
-fn pull(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) -> OpOutput<Batch> {
+fn pull(input: &SpillingInput, ctx: &TaskContext<TiForthTypes>, task: usize) -> OpOutput<Batch> {
     input.source(ctx, task).unwrap()
 }
 
 /// `task` pulled a page.
 #[track_caller]
-fn page(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) {
+fn page(input: &SpillingInput, ctx: &TaskContext<TiForthTypes>, task: usize) {
     let output = pull(input, ctx, task);
     assert!(
         matches!(output, OpOutput::SourcePipeHasMore(_)),
@@ -133,7 +137,7 @@ fn page(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) {
 
 /// `task` waits for the open generation to close, on the returned resumer.
 #[track_caller]
-fn blocked(input: &SpillingInput, ctx: &TaskContext<Types>, task: usize) -> SharedResumer {
+fn blocked(input: &SpillingInput, ctx: &TaskContext<TiForthTypes>, task: usize) -> SharedResumer {
     match pull(input, ctx, task) {
         OpOutput::Blocked(resumer) => {
             assert!(!resumer.is_resumed(), "task {task}");
@@ -159,7 +163,7 @@ fn spilling_generations_ask_each_task_until_every_write_ends() {
     ));
     let pages = Pages::new(3);
     let input = pages.input(&generations);
-    let ctx = context::<Types>();
+    let ctx = context::<TiForthTypes>();
     assert!((0..3).all(|task| !generations.requested(task)));
     assert!(!generations.requested(3), "no such task");
     (0..3).for_each(|task| page(&input, &ctx, task));
@@ -249,7 +253,7 @@ fn spilling_generation_waiters_wake_at_the_close() {
     ));
     let pages = Pages::new(4);
     let input = pages.input(&generations);
-    let ctx = context::<Types>();
+    let ctx = context::<TiForthTypes>();
 
     flag.store(true, Ordering::SeqCst);
     assert!((0..3).all(|task| generations.requested(task)));
@@ -302,7 +306,7 @@ fn spilling_generations_from_concurrent_tasks() {
         NonZeroUsize::new(TASKS).unwrap(),
     ));
     let input = Pages::new(TASKS).input(&generations);
-    let ctx = context::<Types>();
+    let ctx = context::<TiForthTypes>();
     let taken: Vec<AtomicU64> = (0..TASKS).map(|_| AtomicU64::new(0)).collect();
     let stop = AtomicBool::new(false);
     // Stop the pollers also when an assertion below fails, so the scope
@@ -445,7 +449,7 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
     let other = statement.operator_tracker(5);
     let pages = Pages::new(TASKS);
     let input = pages.input(&generations);
-    let ctx = context::<Types>();
+    let ctx = context::<TiForthTypes>();
     // The extra small runs, and the rows each task fed since it was last
     // asked to spill.
     let mut runs = 0;
@@ -579,7 +583,7 @@ fn spilling_registers_the_native_flag_action() {
         unreachable!();
     };
     let input = Pages::new(2).input(&generations);
-    let ctx = context::<Types>();
+    let ctx = context::<TiForthTypes>();
 
     // Another operator past the soft limit while this aggregate is below
     // the native minimum resident fraction asks for nothing.

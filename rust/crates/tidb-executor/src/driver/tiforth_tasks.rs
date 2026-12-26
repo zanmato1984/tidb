@@ -23,12 +23,9 @@ pub(super) enum NativeWorkers {
     Projection(usize),
     /// HashAgg ([`super::NativeHashAgg`]): its partial and final workers,
     /// `None` on the unparallel path, and the spill action it registers.
-    /// `global_group_concat`: the route binds TiForth's `GlobalGroupConcat`
-    /// (a bounded GROUP_CONCAT(DISTINCT) or GROUP_CONCAT(.. ORDER BY)).
     HashAgg {
         workers: Option<(usize, usize)>,
         spill: NativeAggSpill,
-        global_group_concat: bool,
     },
     /// HashJoin's workers: the plan's concurrency, fixed when it was
     /// planned, and whether it runs as V2 ([`super::native_hash_join_uses_v2`]).
@@ -57,6 +54,9 @@ pub(super) struct TaskPlan {
     pub(super) tasks: NonZeroUsize,
     /// HashJoin's build tasks; the same as `tasks` for every other operator.
     pub(super) build_tasks: NonZeroUsize,
+    /// HashAgg's merge tasks, which also hand up its result and run the
+    /// members above it in its segment; one for every other operator.
+    pub(super) merge_tasks: NonZeroUsize,
     /// The native executor keeps its input's order across its workers, so
     /// the route must deliver in input order too.
     pub(super) ordered: bool,
@@ -65,6 +65,7 @@ pub(super) struct TaskPlan {
 
 pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
     let mut build = None;
+    let mut merge = 1;
     let mut spill = SpillKind::None;
     let (workers, ordered) = match native {
         NativeWorkers::Serial => (1, true),
@@ -76,7 +77,6 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
         NativeWorkers::HashAgg {
             workers,
             spill: native_spill,
-            global_group_concat,
         } => {
             // The spill kind follows the native action at this position,
             // not the task count: at partial concurrency 1 and final
@@ -87,22 +87,11 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
                 NativeAggSpill::Parallel => SpillKind::Spilling,
                 NativeAggSpill::None => SpillKind::None,
             };
-            let tasks = match workers {
-                // TiForth's GlobalGroupConcat runs one task: it binds its
-                // DISTINCT HashAgg and its concatenation at one task
-                // (`group_concat.rs`, `let serial = NonZeroUsize::MIN`). Native
-                // runs it on its parallel path when the concurrencies allow;
-                // the concatenation order is not fixed there either, so one
-                // task is one native outcome. It stays on the route.
-                Some(_) if global_group_concat => 1,
-                // The partial workers consume the input. TiForth's HashAgg
-                // merges in one task: it has no parallel final stage, so the
-                // final workers are narrowed to one here (#refine:#50: the
-                // merge's task count from the host).
-                Some((partial, _final)) => partial,
-                None => 1,
-            };
-            (tasks, false)
+            // The partial workers consume the input, the final workers merge
+            // it and hand up the result.
+            let (partial, final_) = workers.unwrap_or((1, 1));
+            merge = final_;
+            (partial, false)
         }
         // V1 builds on the session thread (`JoinExec::build_table`) and
         // probes on `concurrency` workers, releasing in probe-input order.
@@ -117,17 +106,25 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
     TaskPlan {
         tasks,
         build_tasks: build.and_then(NonZeroUsize::new).unwrap_or(tasks),
+        merge_tasks: NonZeroUsize::new(merge).unwrap_or(NonZeroUsize::MIN),
         ordered: ordered || workers <= 1,
         spill,
     }
 }
 
 impl TaskPlan {
-    /// A HashAgg route can take its position: TiForth has the spill route
-    /// for the native action there. ScalarAgg has none, so a scalar
-    /// aggregate with a native spill action stays native.
-    pub(super) fn hash_agg_routes(&self, grouped: bool) -> bool {
-        self.spill == SpillKind::None || grouped
+    /// The plan of an aggregate without grouping keys, which runs resident:
+    /// its one group is in memory at the end whatever spills. The native
+    /// serial action spills only rows of new groups once one exists, so it
+    /// writes nothing here. The parallel one writes the partial workers'
+    /// states and reads them back into that group. One native final worker
+    /// has the group.
+    pub(super) fn ungrouped(self) -> Self {
+        Self {
+            spill: SpillKind::None,
+            merge_tasks: NonZeroUsize::MIN,
+            ..self
+        }
     }
 }
 
@@ -140,17 +137,14 @@ mod tests {
         TaskPlan {
             tasks,
             build_tasks: tasks,
+            merge_tasks: NonZeroUsize::MIN,
             ordered,
             spill: SpillKind::None,
         }
     }
 
     fn hash_agg(workers: Option<(usize, usize)>, spill: NativeAggSpill) -> NativeWorkers {
-        NativeWorkers::HashAgg {
-            workers,
-            spill,
-            global_group_concat: false,
-        }
+        NativeWorkers::HashAgg { workers, spill }
     }
 
     #[test]
@@ -162,8 +156,14 @@ mod tests {
         assert_eq!(tiforth_tasks(NativeWorkers::Projection(5)), plan(5, true));
         let none = NativeAggSpill::None;
         assert_eq!(tiforth_tasks(hash_agg(None, none)), plan(1, true));
-        assert_eq!(tiforth_tasks(hash_agg(Some((4, 2)), none)), plan(4, false));
-        assert_eq!(tiforth_tasks(hash_agg(Some((1, 5)), none)), plan(1, true));
+        for (partial, final_) in [(4, 2), (1, 5), (4, 1)] {
+            let expected = TaskPlan {
+                merge_tasks: NonZeroUsize::new(final_).unwrap(),
+                ..plan(partial, partial == 1)
+            };
+            let native = hash_agg(Some((partial, final_)), none);
+            assert_eq!(tiforth_tasks(native), expected);
+        }
     }
 
     /// V1 builds serially and probes on `concurrency` workers in probe
@@ -229,9 +229,9 @@ mod tests {
 
     /// The HashAgg route's matrix, from the native builder's own value
     /// (`native_hash_agg`): serial or parallel, the native spill action,
-    /// DISTINCT, and grouped or scalar. The spill kind follows the native
-    /// action, never the task count; a scalar aggregate has no TiForth
-    /// spill route, so with a native action it stays native.
+    /// and DISTINCT. The spill kind follows the native action, never the
+    /// task count; without grouping keys the route runs resident at the same
+    /// tasks.
     #[test]
     fn the_hash_agg_route_matrix() {
         use tidb_datatype::{FieldType, FieldTypeCode};
@@ -249,24 +249,24 @@ mod tests {
             AggFuncDesc::new(&tidb_exprctx::NoColumns, names::COUNT, vec![column()], true).unwrap();
         use SpillKind::{None as Resident, SerialSpill, Spilling};
         // (partial, final), DISTINCT, temporary storage
-        //   -> tasks, spill kind, grouped routes, scalar routes
-        for ((partial, final_), has_distinct, tmp, tasks, spill, grouped, scalar) in [
+        //   -> tasks, spill kind
+        for ((partial, final_), has_distinct, tmp, tasks, spill) in [
             // Serial position: `serial_spill` at one task under tmp.
-            ((1, 1), false, true, 1, SerialSpill, true, false),
-            ((1, 1), true, true, 1, SerialSpill, true, false),
-            ((1, 1), false, false, 1, Resident, true, true),
+            ((1, 1), false, true, 1, SerialSpill),
+            ((1, 1), true, true, 1, SerialSpill),
+            ((1, 1), false, false, 1, Resident),
             // Parallel: `spilling` at P tasks under tmp without DISTINCT.
-            ((5, 5), false, true, 5, Spilling, true, false),
-            ((4, 1), false, true, 4, Spilling, true, false),
-            ((5, 5), false, false, 5, Resident, true, true),
+            ((5, 5), false, true, 5, Spilling),
+            ((4, 1), false, true, 4, Spilling),
+            ((5, 5), false, false, 5, Resident),
             // (1, F>1) is the native parallel path: `spilling` at one task.
-            ((1, 5), false, true, 1, Spilling, true, false),
-            ((1, 5), false, false, 1, Resident, true, true),
+            ((1, 5), false, true, 1, Spilling),
+            ((1, 5), false, false, 1, Resident),
             // Parallel DISTINCT registers nothing even under tmp: resident
             // at P tasks, the hard limit applies (CANCEL 8175, LOG runs on).
-            ((5, 5), true, true, 5, Resident, true, true),
-            ((1, 5), true, true, 1, Resident, true, true),
-            ((4, 1), true, false, 4, Resident, true, true),
+            ((5, 5), true, true, 5, Resident),
+            ((1, 5), true, true, 1, Resident),
+            ((4, 1), true, false, 4, Resident),
         ] {
             let ctx = crate::StmtContext::for_query()
                 .with_hashagg_concurrency_values(partial, final_)
@@ -280,7 +280,6 @@ mod tests {
             let plan = tiforth_tasks(NativeWorkers::HashAgg {
                 workers: native.workers,
                 spill: native.spill(&ctx),
-                global_group_concat: false,
             });
             let at = format!("({partial},{final_}) distinct {has_distinct} tmp {tmp}");
             assert_eq!(
@@ -289,33 +288,11 @@ mod tests {
                 "{at}"
             );
             assert_eq!(plan.build_tasks, plan.tasks, "{at}");
-            assert_eq!(
-                (plan.hash_agg_routes(true), plan.hash_agg_routes(false)),
-                (grouped, scalar),
-                "{at}"
-            );
-        }
-    }
-
-    /// TiForth's GlobalGroupConcat runs one task whatever the native
-    /// workers; its spill kind still follows the native action.
-    #[test]
-    fn a_global_group_concat_runs_one_task() {
-        for (workers, spill, kind) in [
-            (Some((5, 5)), NativeAggSpill::None, SpillKind::None),
-            (Some((4, 1)), NativeAggSpill::Parallel, SpillKind::Spilling),
-            (Some((1, 5)), NativeAggSpill::None, SpillKind::None),
-            (None, NativeAggSpill::Serial, SpillKind::SerialSpill),
-        ] {
-            let plan = tiforth_tasks(NativeWorkers::HashAgg {
-                workers,
-                spill,
-                global_group_concat: true,
-            });
-            assert_eq!((plan.tasks.get(), plan.spill), (1, kind), "{workers:?}");
-            // The same position without it runs the partial workers.
-            let partial = workers.map_or(1, |(partial, _)| partial);
-            assert_eq!(tiforth_tasks(hash_agg(workers, spill)).tasks.get(), partial);
+            assert_eq!(plan.merge_tasks.get(), final_, "{at}");
+            let ungrouped = plan.ungrouped();
+            assert_eq!(ungrouped.spill, Resident, "{at}");
+            assert_eq!(ungrouped.tasks, plan.tasks, "{at}");
+            assert_eq!(ungrouped.merge_tasks.get(), 1, "{at}");
         }
     }
 

@@ -1601,47 +1601,6 @@ mod child_chunk_draws {
         assert_eq!(capacities(&draws(Some((4, 5)))), [0_usize; 4]);
     }
 
-    // The HashAgg route that covers the HashAgg's parent Projection: after
-    // the serial HashAgg's two chunks, the chunk of the HashAgg's output
-    // the native ProjectionExec takes at Open on its serial path; none on
-    // its parallel path.
-    #[test]
-    fn a_hash_agg_route_takes_the_chunk_of_its_covered_serial_projection() {
-        let statement = crate::StatementMemory::default();
-        let (_, meta) = fixture(&statement);
-        // The HashAgg's output: other types than its child's.
-        let agg = window_meta(&meta);
-        let counts = Arc::new(Counts::default());
-        for workers in [0, 3] {
-            let routed = Arc::new(DrawnPool::default());
-            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
-            let mut chunks =
-                crate::driver::physical_builder::tiforth_sql_count::hash_agg_route_chunks(
-                    None,
-                    &pooled_meta(&routed, &agg),
-                    Some((&pooled_meta(&routed, &agg), workers)),
-                );
-            let read = chunks.take_read(&child);
-            let held = chunks.take_held(&child);
-            drop((read, held));
-            let native = Arc::new(DrawnPool::default());
-            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
-            // The serial HashAgg's `childResult` and `tmpChkForSpill`.
-            let hash_agg = (child.new_chunk(), child.new_chunk());
-            // Its parent, over the HashAgg's output.
-            let output = ChildRows::new(&pooled_meta(&native, &agg), &counts, 0);
-            let mut projection = projection(&agg, Box::new(output), &statement, workers);
-            run(projection.as_mut());
-            drop(hash_agg);
-            assert_eq!(routed.draws(), native.draws(), "workers {workers}");
-            assert_eq!(
-                routed.draws().len(),
-                2 + usize::from(workers == 0),
-                "workers {workers}"
-            );
-        }
-    }
-
     // The fused Selection + Projection over a recursive CTE's delta: each
     // round, the native SelectionExec's chunk from the pool at Open, which
     // CTETable replaces by its copy on every read, and the serial native

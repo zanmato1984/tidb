@@ -135,28 +135,61 @@ fn apply_empty_outer_aggregate_uses_outer_mismatch() {
         if outer_row {
             tk.exec("insert into t values (1)");
         }
-        for (hint, aggregate) in [("HASH_AGG", "HashAgg"), ("STREAM_AGG", "StreamAgg")] {
+        // Over the derived table the filter runs in TiDB, below the aggregate.
+        for from in ["t", "(select a from t limit 10) t"] {
+            for (hint, aggregate) in [("HASH_AGG", "HashAgg"), ("STREAM_AGG", "StreamAgg")] {
+                let sql = format!(
+                    "select /*+ {hint}() */ count(1), \
+                     (select /*+ NO_DECORRELATE() */ count(1) from s where s.a > t.a) as sub \
+                     from {from} where t.a = 1"
+                );
+                for parallel in [false, true] {
+                    tk.exec(&format!("set tidb_enable_parallel_apply={parallel}"));
+                    let plan = tk.rows(&format!("explain analyze {sql}"));
+                    let apply = plan
+                        .iter()
+                        .find(|row| row[0].contains("Apply_"))
+                        .unwrap_or_else(|| panic!("no Apply: {sql}: {plan:?}"));
+                    let concurrency = if parallel {
+                        "Concurrency:3"
+                    } else {
+                        "concurrency:OFF"
+                    };
+                    assert!(apply.join(" ").contains(concurrency), "{sql}: {plan:?}");
+                    assert!(
+                        plan.iter()
+                            .any(|row| row[0].contains(aggregate) && row[0].contains("(Build)")),
+                        "{sql}: {plan:?}"
+                    );
+                    tk.check(&sql, false, &[expected]);
+                }
+            }
+        }
+    }
+
+    // The outer aggregate below a Projection, and over another aggregate:
+    // the tree is empty wherever the empty aggregate is.
+    tk.exec("delete from t where a = 1");
+    for (outer_row, expected) in [(false, ["1 <nil>", "1 <nil>"]), (true, ["2 1", "1 2"])] {
+        if outer_row {
+            tk.exec("insert into t values (1)");
+        }
+        for (from, expected) in [
+            "select count(1) + 1 c from t where a = 1",
+            "select count(c) c from (select count(1) c from t where a = 1) y",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
             let sql = format!(
-                "select /*+ {hint}() */ count(1), \
-                 (select /*+ NO_DECORRELATE() */ count(1) from s where s.a > t.a) as sub \
-                 from t where t.a = 1"
+                "select x.c, (select /*+ NO_DECORRELATE() */ count(1) from s where s.a > x.c) \
+                 from ({from}) x"
             );
             for parallel in [false, true] {
                 tk.exec(&format!("set tidb_enable_parallel_apply={parallel}"));
-                let plan = tk.rows(&format!("explain analyze {sql}"));
-                let apply = plan
-                    .iter()
-                    .find(|row| row[0].contains("Apply_"))
-                    .unwrap_or_else(|| panic!("no Apply: {sql}: {plan:?}"));
-                let concurrency = if parallel {
-                    "Concurrency:3"
-                } else {
-                    "concurrency:OFF"
-                };
-                assert!(apply.join(" ").contains(concurrency), "{sql}: {plan:?}");
+                let plan = tk.rows(&format!("explain {sql}"));
                 assert!(
-                    plan.iter()
-                        .any(|row| row[0].contains(aggregate) && row[0].contains("(Build)")),
+                    plan.iter().any(|row| row[0].contains("Apply_")),
                     "{sql}: {plan:?}"
                 );
                 tk.check(&sql, false, &[expected]);

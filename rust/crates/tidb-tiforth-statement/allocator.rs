@@ -17,7 +17,6 @@ use tikv_jemalloc_sys as ffi;
 
 /// The native-to-Arrow conversion sites shared by the allocator and driver.
 pub mod input_sites {
-    pub const COUNT_KEYS: u16 = 0x4903;
     pub const VALUES: u16 = 0x4904;
     pub const VALIDITY: u16 = 0x4905;
     pub const BYTE_OFFSETS: u16 = 0x4906;

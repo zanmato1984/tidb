@@ -1279,6 +1279,3 @@ pub(crate) use physical_builder::{
     kept_read_probe, native_reads_here, record_next_rows, route_join_type_for_test,
     run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,
 };
-
-#[cfg(feature = "tiforth-count-test")]
-pub use physical_builder::inject_count_write_failure;

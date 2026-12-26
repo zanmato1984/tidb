@@ -79,8 +79,6 @@ mod tiforth_sql_trace;
 #[cfg(feature = "tiforth")]
 #[path = "tiforth_sql_count.rs"]
 mod tiforth_sql_count;
-#[cfg(feature = "tiforth-count-test")]
-pub use tiforth_sql_count::inject_count_write_failure;
 #[cfg(feature = "tiforth")]
 #[path = "tiforth_route_stats.rs"]
 mod tiforth_route_stats;

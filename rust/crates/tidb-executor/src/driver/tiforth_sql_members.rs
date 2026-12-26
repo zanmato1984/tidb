@@ -16,20 +16,13 @@ pub(in crate::driver::physical_builder) struct InputMembers(SqlFragment);
 /// The members above it, lowered for one execution.
 pub(in crate::driver::physical_builder) struct ResultMembers {
     fragment: SqlFragment,
-    result: AggregateResult,
+    /// The scales the aggregate's DECIMAL results are rounded to as they
+    /// leave it (`decimal_output_scales`).
+    decimal_scales: Box<[(usize, i32)]>,
     /// The aggregate's basic stats and its native executor's RU v2
     /// recording: the segment's root is above it.
     stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
     meter: Option<ruv2::Ruv2NextCache>,
-}
-
-/// How the aggregate's result pages hold its plan's outputs.
-pub(in crate::driver::physical_builder) struct AggregateResult {
-    /// The page's column of each output, where not its own.
-    pub(in crate::driver::physical_builder) order: Option<[usize; 2]>,
-    /// The scales its DECIMAL results are rounded to as they leave it
-    /// (`decimal_output_scales`).
-    pub(in crate::driver::physical_builder) decimal_scales: Box<[(usize, i32)]>,
 }
 
 /// The fragment of `members`, the top one first, over `child`, on `tasks`
@@ -129,6 +122,10 @@ fn open_members(
 }
 
 impl InputMembers {
+    pub(in crate::driver::physical_builder) fn agg_tree_input_empty(&self) -> bool {
+        self.0.agg_tree_input_empty()
+    }
+
     /// `members`, the top one first, over `child`, on the aggregate's
     /// `tasks` input tasks (`lower_members`).
     #[allow(clippy::too_many_arguments)]
@@ -194,13 +191,15 @@ impl InputMembers {
 
 impl ResultMembers {
     /// `members`, the top one first, over the `result` of the aggregate
-    /// `agg`, whose native executor's meta is `agg_meta` (`lower_members`).
+    /// `agg`, whose native executor's meta is `agg_meta`, on its `tasks`
+    /// merge tasks (`lower_members`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::driver::physical_builder) fn lower(
         members: &[FragmentMember<'_>],
         agg: &PhysicalPlan,
+        tasks: NonZeroUsize,
         agg_meta: ExecutorMeta,
-        result: AggregateResult,
+        decimal_scales: Box<[(usize, i32)]>,
         ctx: &crate::StmtContext,
         state: &BuildState,
         boundary: &Arc<Boundary>,
@@ -209,7 +208,7 @@ impl ResultMembers {
         let (fragment, route) = lower_members(
             members,
             Box::new(inner::PlannedReader(agg_meta)),
-            NonZeroUsize::MIN,
+            tasks,
             Place::AboveHashAgg,
             ctx,
             state,
@@ -219,7 +218,7 @@ impl ResultMembers {
         let stats = state.segment_stats(agg.id());
         let members = Self {
             fragment,
-            result,
+            decimal_scales,
             stats: stats.clone(),
             meter: ruv2::Ruv2NextCache::new("*aggregate.HashAggExec", ctx.ruv2_metrics()),
         };
@@ -242,9 +241,9 @@ impl ResultMembers {
         let aggregate = Arc::new(MemberMeter {
             cache: self.meter.clone(),
             above: members.meters.first().cloned(),
-            inputs: vec![Default::default()],
+            inputs: (0..fragment.tasks).map(|_| Default::default()).collect(),
             parent: Default::default(),
-            charge: None,
+            charge: opening.charge.clone(),
             stats: self.stats.clone(),
             // As the members' (`SqlFragment::configure`).
             loops: match fragment.binding.filling_selection() {
@@ -259,8 +258,7 @@ impl ResultMembers {
             0,
             Arc::new(ResultPages {
                 schema: opening.schema,
-                order: self.result.order,
-                decimal_scales: self.result.decimal_scales.clone(),
+                decimal_scales: self.decimal_scales.clone(),
                 memory: opening.memory,
                 meter: aggregate.clone(),
             }),
@@ -269,6 +267,7 @@ impl ResultMembers {
             members,
             aggregate,
             delivered: opening.delivered,
+            charge: opening.charge,
             ended: false,
             held: HeldError::default(),
         })
@@ -294,7 +293,12 @@ impl ResultMembers {
         let ctx = &fragment.binding.statement_policy.1;
         open.held.release(ctx);
         let limit = req.required_rows().max(1);
-        open.members.begin_next(ruv2::current_next_io_acc());
+        let next_io = ruv2::current_next_io_acc();
+        let _charged = open
+            .charge
+            .clone()
+            .map(|charge| charge.begin(next_io.clone()));
+        open.members.begin_next(next_io);
         fragment
             .statement
             .check()
@@ -369,6 +373,8 @@ pub(in crate::driver::physical_builder) struct OpenResult {
     aggregate: Arc<MemberMeter>,
     // The delivered pages' owner: the top Projection's outputs.
     delivered: Arc<ProjectionOutputMemory>,
+    // Several tasks: the writer's Next their work counts toward.
+    charge: Option<Arc<NextCharge>>,
     ended: bool,
     held: HeldError,
 }
@@ -489,7 +495,6 @@ impl MemberFailure {
 /// ([`MemberOutput::reads`]).
 struct ResultPages {
     schema: SchemaRef,
-    order: Option<[usize; 2]>,
     decimal_scales: Box<[(usize, i32)]>,
     memory: HostMemory,
     /// The aggregate's.
@@ -510,15 +515,15 @@ impl PipeOperator<TiForthTypes> for ResultPages {
         let input = input.ok_or_else(|| {
             ArrowError::ComputeError("an aggregate result pipe has no input".into())
         })?;
-        let page = input.page();
+        // An aggregate writes every column of its results out.
+        let page = input.page().dense_part();
         let output = PageOutput::aggregate(&self.schema, &self.decimal_scales);
         let columns = (0..self.schema.fields().len())
             .map(|index| {
-                let slot = self.order.map_or(index, |order| order[index]);
-                let column = page.column(slot);
+                let column = page.column(index);
                 match self.schema.field(index).data_type() {
                     DataType::FixedSizeBinary(_) => tiforth_window_values::decimal_words(
-                        page.schema_ref().field(slot),
+                        page.schema_ref().field(index),
                         column.as_ref(),
                         output.decimal_write(index),
                         &self.memory,

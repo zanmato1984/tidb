@@ -37,7 +37,6 @@ use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_sqlkiller::KillSignal;
 use tidb_vardef::OomAction;
 
-
 /// Groups per side. Enough that a quota below the resident peak makes both
 /// HashAggs spill.
 const GROUPS: i64 = 2000;
@@ -1381,6 +1380,119 @@ fn nested_v2_build_lane_hashagg_refunds_before_eof_and_after_kill() {
     assert!(killed.rows.is_empty());
     assert!(killed.disk_peak > 0);
     assert_clean(&fixture, &killed, "kill during spill seal");
+}
+
+/// The `writes` of the one spilling aggregate of `run`, if it has one.
+fn aggregate_writes(run: &Run) -> Option<u64> {
+    let line = run
+        .events
+        .iter()
+        .find(|event| event.starts_with("TiForth BP native spill aggregate="))?;
+    line.split(' ')
+        .find_map(|field| field.strip_prefix("writes="))
+        .map(|writes| writes.parse().unwrap())
+}
+
+/// The merge tasks of the one TiForth aggregate of `run`.
+fn merge_tasks(run: &Run) -> usize {
+    run.events
+        .iter()
+        .find_map(|event| event.split_once(" merge_tasks="))
+        .map_or(1, |(_, tasks)| tasks.parse().unwrap())
+}
+
+/// The HashAgg merges on the native final workers' tasks, which also run
+/// the members above it: the native rows in memory and spilled, whatever
+/// the two concurrencies.
+#[test]
+fn a_hash_agg_merges_on_the_native_final_workers() {
+    let mut fixture = Fixture::new();
+    for (sql, distinct) in [
+        ("SELECT /*+ HASH_AGG() */ a, COUNT(v), SUM(w), MAX(v) FROM t GROUP BY a", false),
+        // Members above it.
+        (
+            "SELECT /*+ HASH_AGG() */ a + 1, COUNT(v) * 2, MAX(v) / 0 FROM t GROUP BY a HAVING MIN(v) > 9",
+            false,
+        ),
+        ("SELECT /*+ HASH_AGG() */ a, COUNT(DISTINCT v), COUNT(w) FROM t GROUP BY a", true),
+    ] {
+        for partial in [1, 4, 5] {
+            for final_ in [1, 4, 5] {
+                fixture.hashagg = Some((partial, final_));
+                let at = format!("({partial}, {final_}) {sql}");
+                let run = |quota, switch| {
+                    let ctx = fixture.ctx(false, quota);
+                    let run = fixture.run_with(sql, &ctx, switch);
+                    (run, ctx.take_warnings().len())
+                };
+                let (native, warnings) = run(1 << 30, false);
+                assert!(native.rows.len() > 1900, "{at}");
+                let (resident, on_warnings) = run(1 << 30, true);
+                assert_eq!(resident.rows, native.rows, "{at}");
+                assert_eq!(on_warnings, warnings, "{at}");
+                assert_eq!(merge_tasks(&resident), final_, "{at}: {:#?}", resident.events);
+                assert_eq!(aggregate_writes(&resident).unwrap_or(0), 0, "{at}");
+                assert_clean(&fixture, &resident, &at);
+                let (spilled, on_warnings) = run(resident.peak / 4, true);
+                assert_eq!(spilled.rows, native.rows, "{at}: over the quota");
+                assert_eq!(on_warnings, warnings, "{at}: over the quota");
+                assert_eq!(merge_tasks(&spilled), final_, "{at}");
+                // A parallel native DISTINCT registers no spill action.
+                if distinct && (partial, final_) != (1, 1) {
+                    assert_eq!(aggregate_writes(&spilled), None, "{at}");
+                } else {
+                    assert!(aggregate_writes(&spilled) > Some(0), "{at}: {:#?}", spilled.events);
+                }
+                assert_clean(&fixture, &spilled, &at);
+            }
+        }
+    }
+}
+
+/// A LIMIT with its rows, an early close, a KILL and the quota end the
+/// aggregate's merge tasks, in memory and while they restore.
+#[test]
+fn a_hash_agg_of_several_merge_tasks_stops_early() {
+    let mut fixture = Fixture::new();
+    fixture.hashagg = Some((4, 5));
+    let sql = "SELECT /*+ HASH_AGG() */ a, COUNT(v) FROM t GROUP BY a";
+    let native = fixture.run_with(sql, &fixture.ctx(false, 1 << 30), false);
+    let peak = fixture
+        .run_with(sql, &fixture.ctx(false, 1 << 30), true)
+        .peak;
+    for quota in [1 << 30, peak / 4] {
+        for limit in [1, 7, 1999, 3000] {
+            let limited = format!("{sql} LIMIT {limit}");
+            let run = fixture.run_with(&limited, &fixture.ctx(false, quota), true);
+            assert_eq!(run.rows.len(), limit.min(native.rows.len()), "{limited}");
+            assert!(
+                run.rows
+                    .iter()
+                    .all(|row| native.rows.binary_search(row).is_ok()),
+                "{limited}: {:?}",
+                run.rows
+            );
+            assert_eq!(merge_tasks(&run), 5, "{limited}");
+            assert_clean(&fixture, &run, &limited);
+        }
+        let ctx = fixture.ctx(false, quota);
+        let early = fixture.run_in_context(sql, &ctx, true, Fetch::FirstChunk);
+        assert_eq!((early.rows.len(), early.error.as_ref()), (32, None));
+        assert_clean(&fixture, &early, "early close");
+    }
+    let ctx = fixture.ctx(false, peak / 4);
+    let killed = fixture.run_in_context(sql, &ctx, true, Fetch::KillAtSpillSeal);
+    let error = killed
+        .error
+        .as_ref()
+        .map(|(code, state, _)| (*code, *state));
+    assert_eq!(error, Some((1317, *b"70100")));
+    assert_clean(&fixture, &killed, "kill");
+    let sql = "SELECT /*+ HASH_AGG() */ a, COUNT(DISTINCT v) FROM t GROUP BY a";
+    let ctx = fixture.apply_ctx(false, peak / 4, false, OomAction::Cancel);
+    let over = fixture.run_in_context(sql, &ctx, true, Fetch::All);
+    assert_eq!(over.error.as_ref().map(|error| error.0), Some(8175));
+    assert_clean(&fixture, &over, "over the quota");
 }
 
 #[test]

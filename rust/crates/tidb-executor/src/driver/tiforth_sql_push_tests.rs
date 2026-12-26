@@ -2930,6 +2930,7 @@ fn first_a(page: &Batch) -> Option<i64> {
             RecordBatchRows::Gather(rows) => rows.value(0) as usize,
         };
         page.page()
+            .dense_part()
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()

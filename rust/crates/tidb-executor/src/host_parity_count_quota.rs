@@ -42,7 +42,7 @@ fn execute(fixture: &Fixture, spec: &Value, cap: i64, selected: bool) -> Value {
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     let opened = events
         .iter()
-        .filter(|event| event.starts_with("TiForth experimental SQL COUNT opened "))
+        .filter(|event| event.starts_with("TiForth experimental SQL HashAgg opened "))
         .count();
     assert_eq!(opened, usize::from(selected), "{events:?}");
     #[cfg(feature = "tiforth")]
@@ -179,11 +179,8 @@ impl Tasked {
         self.events.iter().any(|event| event.starts_with(needle))
     }
 
-    /// The key-only COUNT's route opened: alone, or with the Projection that
-    /// orders its outputs in its segment.
     fn opened_count(&self) -> bool {
-        self.opened("TiForth experimental SQL COUNT opened ")
-            || self.opened("TiForth experimental SQL CountProjection opened ")
+        self.opened("TiForth experimental SQL HashAgg opened ")
     }
 
     fn event(&self, prefix: &str) -> Option<&str> {

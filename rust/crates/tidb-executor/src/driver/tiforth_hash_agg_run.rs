@@ -1,45 +1,41 @@
 //! Run the statement's aggregate pipelines on the adapter's runner.
 
-use super::input::Input;
+use super::super::tiforth_route_stats::Boundary;
+use super::super::tiforth_sql_projection::input_page;
+use super::super::tiforth_sql_projection::tiforth_sql_push::window::json_aggregate_error;
+use super::typed::{GroupConcatCut, InputValues};
 use crate::ExecError;
+use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{
-    CompileError, OpOutput, PipeOperator, Pipeline, PipelineChannel, PipelineTypes, SharedPipeOp,
-    SharedResumer, SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext, ThreadId,
+    OpOutput, PipeOperator, Pipeline, PipelineChannel, SharedPipeOp, SharedResumer, SharedSinkOp,
+    SharedSourceOp, SourceOperator, TaskContext, ThreadId,
 };
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use tidb_datatype::Datum;
 use tidb_executor_aggregate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction};
 use tidb_memory::{ActionOnExceed, ArcAction, Tracker};
 use tiforth_collation::CollationError;
-use tiforth_functions::{
-    aggregate::{AggregateCall, CountArgument, CountMode, DistinctCountError},
-    cast::CivilTimeZone,
-    sql_key::SqlKeyError,
-};
+use tiforth_functions::{aggregate::DistinctCountError, sql_key::SqlKeyError};
 use tiforth_memory::HostMemory;
 use tiforth_operator::{
     aggregate::AggregateError,
     expression_program::ProgramError,
-    hash_agg::{
-        GlobalGroupConcat, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute,
-        HashAggSerialSpill, HashAggShape, HashAggSpill,
-    },
+    hash_agg::{HashAgg, HashAggRoute, HashAggSerialSpill, HashAggShape, HashAggSpill},
     limit::Limit,
     ordered_agg::OrderedAgg,
-    ordering::OrderingError,
     scalar_agg::ScalarAgg,
-    slot_projection::SlotProjection,
     Batch, TiForthTypes,
 };
-use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
+use tiforth_types::{BatchPage, PageColumn};
 
 use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
 };
 
-use super::{spill_io, SpillKind};
+use super::{spill_io, tiforth_tasks::TaskPlan, SpillKind};
 #[cfg(test)]
 pub(crate) use spill_io::pause_next_spill_seal;
 
@@ -348,8 +344,8 @@ impl SpillGenerations {
     fn next_input(
         &self,
         task: usize,
-        ctx: &TaskContext<Types>,
-    ) -> Result<Option<SharedResumer>, Error> {
+        ctx: &TaskContext<TiForthTypes>,
+    ) -> Result<Option<SharedResumer>, ArrowError> {
         let Some(seen) = self.seen.get(task) else {
             return Ok(None);
         };
@@ -449,16 +445,20 @@ impl SpillGenerations {
 /// task whose input ended no longer holds the open generation
 /// (`SpillGenerations::finish`).
 struct SpillingInput {
-    input: SharedSourceOp<Types>,
+    input: SharedSourceOp<TiForthTypes>,
     generations: Arc<SpillGenerations>,
 }
 
-impl SourceOperator<Types> for SpillingInput {
+impl SourceOperator<TiForthTypes> for SpillingInput {
     fn name(&self) -> &str {
         self.input.name()
     }
 
-    fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+    fn source(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         if let Some(resumer) = self.generations.next_input(thread, ctx)? {
             return Ok(OpOutput::Blocked(resumer));
         }
@@ -469,73 +469,44 @@ impl SourceOperator<Types> for SpillingInput {
         Ok(output)
     }
 
-    fn frontend(&self) -> Vec<broken_pipeline::TaskGroup<Types>> {
+    fn frontend(&self) -> Vec<broken_pipeline::TaskGroup<TiForthTypes>> {
         self.input.frontend()
     }
 
-    fn backend(&self) -> Option<broken_pipeline::TaskGroup<Types>> {
+    fn backend(&self) -> Option<broken_pipeline::TaskGroup<TiForthTypes>> {
         self.input.backend()
     }
 }
 
-#[derive(Debug)]
-pub(super) enum Error {
-    Operator(AggregateError),
-    Arrow(ArrowError),
-    Protocol(&'static str),
-    /// An operator output broke the BP protocol (`PipelineTypes::protocol_error`).
-    ProtocolViolation(String),
-    /// BP's `compile` rejected an aggregate pipeline.
-    Compile(CompileError),
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Operator(error) => error.fmt(f),
-            Self::Arrow(error) => error.fmt(f),
-            Self::Protocol(error) => f.write_str(error),
-            Self::ProtocolViolation(message) => {
-                write!(f, "operator protocol violation: {message}")
-            }
-            Self::Compile(error) => write!(f, "BP rejected the pipeline: {error}"),
-        }
+/// What the native executor reports for `error`, a failure of the
+/// aggregate's run (`From<AggregateError> for ArrowError`), where it is not a
+/// diagnostic of the route.
+pub(super) fn native_error(error: &ArrowError) -> Option<ExecError> {
+    let error = match error {
+        ArrowError::ExternalError(error) => error.as_ref(),
+        ArrowError::IoError(_, error) => return Some(ExecError::SpillFailed(error.to_string())),
+        _ => return None,
+    };
+    if let Some(cut) = error.downcast_ref::<GroupConcatCut>() {
+        return Some(ExecError::Eval(cut.0.clone()));
     }
-}
-
-impl Error {
-    /// The failure of a member of the aggregate's segment: its pipe's, or
-    /// one a page of its rows carried into the aggregate or the outlet
-    /// (`DeferredError`). `Err` where the aggregate itself failed.
-    pub(super) fn into_member_failure(self) -> Result<ArrowError, Self> {
-        match self {
-            Self::Arrow(error) | Self::Operator(AggregateError::Arrow(error)) => Ok(error),
-            error => Err(error),
-        }
+    if let Some(error) = error.downcast_ref::<tidb_chunk::chunk_in_disk::DiskError>() {
+        return Some(ExecError::SpillFailed(error.to_string()));
     }
-
-    pub(super) fn native_error(&self) -> Option<ExecError> {
-        match self {
-            // Match the native executor's 1105/HY000 for a failed DISTINCT
-            // or group key. Neither the wrapper nor the Rust variant is
-            // client text.
-            Self::Operator(
-                AggregateError::Distinct(DistinctCountError::Collation(error))
-                | AggregateError::Key(SqlKeyError::Collation(error)),
-            ) => Some(ExecError::internal(match error {
-                CollationError::UnimplementedPinyinKey => "implement me",
-            })),
-            Self::Operator(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
-                tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()),
-            )),
-            Self::Operator(AggregateError::Arrow(ArrowError::ExternalError(error))) => error
-                .downcast_ref::<tidb_chunk::chunk_in_disk::DiskError>()
-                .map(|error| ExecError::SpillFailed(error.to_string())),
-            Self::Operator(AggregateError::Arrow(ArrowError::IoError(_, error))) => {
-                Some(ExecError::SpillFailed(error.to_string()))
-            }
-            _ => None,
-        }
+    match error.downcast_ref::<AggregateError>() {
+        // Match the native executor's 1105/HY000 for a failed DISTINCT
+        // or group key. Neither the wrapper nor the Rust variant is
+        // client text.
+        Some(
+            AggregateError::Distinct(DistinctCountError::Collation(error))
+            | AggregateError::Key(SqlKeyError::Collation(error)),
+        ) => Some(ExecError::internal(match error {
+            CollationError::UnimplementedPinyinKey => "implement me",
+        })),
+        Some(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
+            tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()),
+        )),
+        _ => json_aggregate_error(error),
     }
 }
 
@@ -547,155 +518,89 @@ fn key_collation_errors_keep_native_client_text() {
             AggregateError::Key(SqlKeyError::Collation(error)),
         ] {
             assert!(matches!(
-                Error::Operator(failure).native_error(),
+                native_error(&failure.into()),
                 Some(ExecError::Internal(text)) if text == expected
             ));
         }
     }
-    let other = Error::Operator(AggregateError::Distinct(DistinctCountError::EmptyArguments));
-    assert!(other.native_error().is_none());
+    let other = AggregateError::Distinct(DistinctCountError::EmptyArguments);
+    assert!(native_error(&other.into()).is_none());
 }
 
-impl From<AggregateError> for Error {
-    fn from(error: AggregateError) -> Self {
-        Self::Operator(error)
-    }
+/// Appends an opening's [`InputValues`] to each input page as constant
+/// columns. The first page makes their one-row arrays.
+pub(super) struct ValueColumns {
+    values: InputValues,
+    row: Vec<Datum>,
+    memory: HostMemory,
+    /// Of the values' own columns.
+    schema: SchemaRef,
+    aliases: Arc<[Option<usize>]>,
+    constants: OnceLock<Arc<RecordBatch>>,
 }
 
-impl From<OrderingError> for Error {
-    fn from(error: OrderingError) -> Self {
-        Self::Arrow(error.into())
-    }
-}
-
-impl From<ProgramError> for Error {
-    fn from(error: ProgramError) -> Self {
-        Self::Arrow(error.into())
-    }
-}
-
-impl From<ArrowError> for Error {
-    fn from(error: ArrowError) -> Self {
-        Self::Arrow(error)
-    }
-}
-
-impl From<tiforth_memory::MemoryError> for Error {
-    fn from(error: tiforth_memory::MemoryError) -> Self {
-        Self::Operator(error.into())
-    }
-}
-
-impl HostError for Error {
-    fn host(message: &'static str) -> Self {
-        Self::Protocol(message)
-    }
-
-    fn compile(error: CompileError) -> Self {
-        Self::Compile(error)
-    }
-}
-
-pub(super) struct Types;
-impl PipelineTypes for Types {
-    type Batch = Batch;
-    type Error = Error;
-    type Context = ();
-
-    fn protocol_error(message: &str) -> Option<Error> {
-        Some(Error::ProtocolViolation(message.to_owned()))
-    }
-}
-
-/// A member of the aggregate's segment as a pipe of the aggregate's
-/// pipelines: a fragment's pipe fails with the `ArrowError` of
-/// `TiForthTypes`. A Selection, a Limit and a Projection have no implicit
-/// source.
-struct MemberPipe {
-    pipe: SharedPipeOp<TiForthTypes>,
-    context: Arc<TaskContext<TiForthTypes>>,
-}
-
-impl MemberPipe {
-    /// `ctx` as the member's own: every run's resumers are of one kind
-    /// (`host_run::context`).
-    fn context(&self, ctx: &TaskContext<Types>) -> TaskContext<TiForthTypes> {
-        match ctx.input_id() {
-            Some(input) => self.context.with_input_id(input),
-            None => (*self.context).clone(),
-        }
-    }
-}
-
-impl PipeOperator<Types> for MemberPipe {
-    fn name(&self) -> &str {
-        self.pipe.name()
-    }
-
-    fn pipe(
-        &self,
-        ctx: &TaskContext<Types>,
-        thread: ThreadId,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
-        Ok(self.pipe.pipe(&self.context(ctx), thread, input)?)
-    }
-
-    fn has_drain(&self) -> bool {
-        self.pipe.has_drain()
-    }
-
-    fn drain(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
-        Ok(self.pipe.drain(&self.context(ctx), thread)?)
-    }
-}
-
-/// `members`, the pipes of the aggregate's segment's other members.
-pub(super) fn member_pipes(members: Vec<SharedPipeOp<TiForthTypes>>) -> Vec<SharedPipeOp<Types>> {
-    let context = context::<TiForthTypes>();
-    members
-        .into_iter()
-        .map(|pipe| -> SharedPipeOp<Types> {
-            Arc::new(MemberPipe {
-                pipe,
-                context: context.clone(),
-            })
-        })
-        .collect()
-}
-
-pub(super) struct CountProjection {
-    plan: SlotProjection<Types>,
-    pages: AtomicUsize,
-}
-
-impl CountProjection {
-    pub(super) fn new(slots: Box<[usize]>) -> Self {
+impl ValueColumns {
+    /// Reads `values` for the opening that starts now.
+    pub(super) fn new(values: &InputValues, memory: HostMemory) -> Self {
+        let fields = values.schema.fields();
+        let child = fields.len() - values.native.len();
         Self {
-            plan: SlotProjection::select(slots),
-            pages: AtomicUsize::new(0),
+            row: values.open(),
+            memory,
+            schema: Arc::new(arrow_schema::Schema::new(fields[child..].to_vec())),
+            aliases: (0..fields.len())
+                .map(|at| (at < child).then_some(at))
+                .collect(),
+            constants: OnceLock::new(),
+            values: values.clone(),
         }
     }
 
-    pub(super) fn pages(&self) -> usize {
-        self.pages.load(Ordering::Relaxed)
+    fn constants(&self) -> Result<&RecordBatch, ArrowError> {
+        if let Some(constants) = self.constants.get() {
+            return Ok(constants);
+        }
+        let native = &self.values.native;
+        let mut chunk = tidb_chunk::chunk::Chunk::new(native, 1, 1);
+        for (at, value) in self.row.iter().enumerate() {
+            chunk.append_datum(at, value);
+        }
+        // This is no row of the child: the route's input does not count it.
+        let boundary = Boundary::default();
+        let page = input_page(
+            &chunk,
+            &self.schema,
+            native,
+            &self.memory,
+            boundary.inlet(0),
+        )?;
+        Ok(self.constants.get_or_init(|| page))
+    }
+
+    pub(super) fn append(&self, input: &Batch) -> Result<Batch, ArrowError> {
+        let page = input.page();
+        let values = self.constants()?.columns().iter().cloned();
+        let columns = page.columns().map(PageColumn::cloned);
+        let columns = columns.chain(values.map(PageColumn::Constant)).collect();
+        let page = BatchPage::try_new(self.values.schema.clone(), columns, page.num_rows())?;
+        let output = input.with_page(page).map_err(ProgramError::Layout)?;
+        Ok(output.with_shared_columns(input, &self.aliases))
     }
 }
 
-impl PipeOperator<Types> for CountProjection {
+impl PipeOperator<TiForthTypes> for ValueColumns {
     fn name(&self) -> &str {
-        self.plan.name()
+        "aggregate values"
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<Types>,
-        thread: ThreadId,
+        _ctx: &TaskContext<TiForthTypes>,
+        _thread: ThreadId,
         input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, Error> {
-        let output = self.plan.pipe(ctx, thread, input)?;
-        self.pages.fetch_add(1, Ordering::Relaxed);
-        Ok(output)
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let input = input.ok_or(ProgramError::MissingInput)?;
+        Ok(OpOutput::PipeEven(self.append(&input)?))
     }
 }
 
@@ -703,18 +608,54 @@ impl PipeOperator<Types> for CountProjection {
 pub(super) struct Proof {
     pub(super) merges: AtomicUsize,
     pub(super) output_calls: AtomicUsize,
+    /// Set by the first row the aggregate reads ([`InputRows`]).
+    input_rows: AtomicBool,
+}
+
+impl Proof {
+    /// Go's `IsChildReturnEmpty`, once the aggregate has a result: whether
+    /// no row reached it.
+    pub(super) fn input_empty(&self) -> bool {
+        !self.input_rows.load(Ordering::Relaxed)
+    }
+}
+
+/// The aggregate's last input pipe: notes that a row reached the aggregate.
+struct InputRows(Arc<Proof>);
+
+impl PipeOperator<TiForthTypes> for InputRows {
+    fn name(&self) -> &str {
+        "aggregate input rows"
+    }
+
+    fn pipe(
+        &self,
+        _ctx: &TaskContext<TiForthTypes>,
+        _thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let input = input.ok_or(ProgramError::MissingInput)?;
+        if !input.is_empty() {
+            self.0.input_rows.store(true, Ordering::Relaxed);
+        }
+        Ok(OpOutput::PipeEven(input))
+    }
 }
 
 /// The aggregate's result, until a Limit among the result pipes has its
 /// rows.
-struct ResultSource(SharedSourceOp<Types>, Arc<Proof>, Vec<Arc<Limit>>);
+struct ResultSource(SharedSourceOp<TiForthTypes>, Arc<Proof>, Vec<Arc<Limit>>);
 
-impl SourceOperator<Types> for ResultSource {
+impl SourceOperator<TiForthTypes> for ResultSource {
     fn name(&self) -> &str {
         self.0.name()
     }
 
-    fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+    fn source(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
         if self.2.iter().any(|limit| limit.remaining_input() == 0) {
             return Ok(OpOutput::Finished(None));
         }
@@ -729,91 +670,26 @@ fn check_statement(statement: &crate::StatementMemory) -> Result<(), ArrowError>
         .map_err(|stop| ArrowError::ComputeError(stop.to_mysql_error().to_string()))
 }
 
-pub(super) fn hash_agg_shape(tasks: NonZeroUsize, spill: SpillKind) -> HashAggShape {
-    let route = match spill {
+pub(super) fn hash_agg_shape(plan: TaskPlan) -> HashAggShape {
+    let route = match plan.spill {
         SpillKind::None => HashAggRoute::Resident,
         SpillKind::SerialSpill => HashAggRoute::SerialSpill,
         SpillKind::Spilling => HashAggRoute::Spill,
     };
     HashAggShape {
+        input_tasks: plan.tasks,
+        merge_tasks: plan.merge_tasks,
+        // Each merge task restores spilled partitions, as each native final
+        // worker does (Go `HashAggFinalWorker.restoreDataFromDisk`).
+        restore_tasks: None,
         route,
-        ..HashAggShape::resident(tasks)
     }
-}
-
-/// Bind the COUNT key route. The logical key is nullable, as every TiForth
-/// input field (`input_fields_from`): a physical NULL forms one NULL group,
-/// and the result's receiver checks the plan's declaration
-/// (`SqlCountExec`'s exit check;
-/// docs/requirements.md#declared-not-null-at-host-receipt). A non-key COUNT
-/// column counts by the validity `input` carries as its second field.
-pub(super) fn bind(
-    input: &Input,
-    argument: CountArgument,
-    native_key: usize,
-    time_zone: CivilTimeZone,
-    shape: HashAggShape,
-) -> Result<HashAgg, Error> {
-    let argument = match argument {
-        CountArgument::Column(slot) if slot == native_key => CountArgument::Column(0),
-        // Declared NOT NULL, it may still store a NULL (`Input::new`).
-        CountArgument::Column(_) => CountArgument::Column(1),
-        CountArgument::Rows | CountArgument::Null => argument,
-    };
-    let schema = input.schema();
-    let bigint = SqlType::new(SqlKind::Signed {
-        original_bits: 64,
-        display_width: None,
-    })
-    .map_err(AggregateError::from)?;
-    let field = [
-        LogicalField {
-            id: 0,
-            name: "key",
-            nullable: true,
-            sql_type: bigint,
-        },
-        LogicalField {
-            id: 1,
-            name: "argument",
-            nullable: true,
-            sql_type: bigint,
-        },
-    ];
-    let field = &field[..schema.fields().len()];
-    let plan = HashAggPlan {
-        groups: vec![0],
-        calls: vec![AggregateCall::Count {
-            mode: CountMode::Complete,
-            argument,
-        }],
-        outputs: vec![
-            HashAggOutput {
-                column: HashAggColumn::Group(0),
-                name: "key".into(),
-            },
-            HashAggOutput {
-                column: HashAggColumn::Aggregate(0),
-                name: "count".into(),
-            },
-        ],
-    };
-    Ok(HashAgg::bind_plan(
-        schema,
-        LogicalSchema::new(field).map_err(AggregateError::from)?,
-        plan,
-        time_zone,
-        NonZeroUsize::new(32).unwrap(),
-    )?
-    .with_shape(shape)?)
 }
 
 /// The result schema the host checks when it receives aggregate pages.
 pub(super) fn declared_output(bound: &BoundAggregate) -> SchemaRef {
     let schema = bound.output_schema();
-    let Some(types) = bound.output_types() else {
-        return schema.clone();
-    };
+    let types = bound.output_types();
     if schema
         .fields()
         .iter()
@@ -838,7 +714,6 @@ pub(super) enum BoundAggregate {
     Single(HashAgg),
     Scalar(ScalarAgg),
     Ordered(OrderedAgg),
-    GlobalGroupConcat(GlobalGroupConcat),
 }
 
 impl BoundAggregate {
@@ -847,16 +722,14 @@ impl BoundAggregate {
             Self::Single(bound) => bound.output_schema(),
             Self::Scalar(bound) => bound.output_schema(),
             Self::Ordered(bound) => bound.output_schema(),
-            Self::GlobalGroupConcat(bound) => bound.output_schema(),
         }
     }
 
-    pub(super) fn output_types(&self) -> Option<&[tiforth_functions::scalar::ResultType]> {
+    pub(super) fn output_types(&self) -> &[tiforth_functions::scalar::ResultType] {
         match self {
-            Self::Single(bound) => Some(bound.output_types()),
-            Self::Scalar(bound) => Some(bound.output_types()),
-            Self::Ordered(bound) => Some(bound.output_types()),
-            Self::GlobalGroupConcat(_) => None,
+            Self::Single(bound) => bound.output_types(),
+            Self::Scalar(bound) => bound.output_types(),
+            Self::Ordered(bound) => bound.output_types(),
         }
     }
 
@@ -865,7 +738,6 @@ impl BoundAggregate {
             Self::Single(_) => "HashAgg",
             Self::Scalar(_) => "ScalarAgg",
             Self::Ordered(_) => "OrderedAgg",
-            Self::GlobalGroupConcat(_) => "GlobalGroupConcat",
         }
     }
 }
@@ -874,12 +746,12 @@ impl BoundAggregate {
 /// return the source of the sink's result.
 async fn complete_sink(
     host: &RunHost,
-    context: &Arc<TaskContext<Types>>,
-    source: SharedSourceOp<Types>,
-    pipes: Vec<SharedPipeOp<Types>>,
-    sink: SharedSinkOp<Types>,
+    context: &Arc<TaskContext<TiForthTypes>>,
+    source: SharedSourceOp<TiForthTypes>,
+    pipes: Vec<SharedPipeOp<TiForthTypes>>,
+    sink: SharedSinkOp<TiForthTypes>,
     input_tasks: NonZeroUsize,
-) -> Result<SharedSourceOp<Types>, Error> {
+) -> Result<SharedSourceOp<TiForthTypes>, ArrowError> {
     let feed = Pipeline::new(
         "statement HashAgg input",
         vec![PipelineChannel::new(source, pipes)],
@@ -887,39 +759,45 @@ async fn complete_sink(
     );
     host.run(&feed, input_tasks.get(), context)
         .await?
-        .ok_or(Error::Protocol("bound aggregate has no output"))
+        .ok_or_else(|| ArrowError::host("bound aggregate has no output"))
 }
 
 /// The aggregate's producer: its pipelines, in order, from the native
 /// input to the SQL outlet. `input_pipes` run on the native input before
 /// the aggregate consumes it, on the tasks that consume it; `result_pipes`,
 /// with the Limits `limits` among them, run on the aggregate's result before
-/// the outlet (the members above it in its segment, or a fused output
-/// Projection: one `CountProjection`).
+/// the outlet (the members above it in its segment), on the tasks that merge
+/// it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn produce(
     bound: BoundAggregate,
-    input: SharedSourceOp<Types>,
-    input_pipes: Vec<SharedPipeOp<Types>>,
+    input: SharedSourceOp<TiForthTypes>,
+    mut input_pipes: Vec<SharedPipeOp<TiForthTypes>>,
     memory: HostMemory,
     spill: Option<SpillBinding>,
-    result_pipes: Vec<SharedPipeOp<Types>>,
+    result_pipes: Vec<SharedPipeOp<TiForthTypes>>,
     limits: Vec<Arc<Limit>>,
     proof: Arc<Proof>,
     host: &RunHost,
-) -> Result<(), Error> {
+) -> Result<(), ArrowError> {
     let statement = host.statement().clone();
     let check = move || check_statement(&statement);
-    let context = context::<Types>();
-    let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, &memory, None);
+    let context = context::<TiForthTypes>();
+    let result_tasks = match &bound {
+        BoundAggregate::Single(bound) => bound.output_tasks().get(),
+        BoundAggregate::Scalar(_) | BoundAggregate::Ordered(_) => 1,
+    };
+    let downstream: SharedSinkOp<TiForthTypes> =
+        host.outlet::<TiForthTypes>(result_tasks, &memory, None);
+    input_pipes.push(Arc::new(InputRows(proof.clone())));
     let (source, pipes, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
-            let sink = bound.sink_with_cancel::<Types>(memory, check)?;
+            let sink = bound.sink_with_cancel::<TiForthTypes>(memory, check)?;
             (input, input_pipes, sink, bound.input_tasks())
         }
         BoundAggregate::Ordered(bound) => {
             // The aggregate is itself a pipe: the result pipes follow it.
-            let pipe = bound.pipe::<Types>(0, memory, check)?;
+            let pipe = bound.pipe::<TiForthTypes>(0, memory, check)?;
             let pipes = input_pipes
                 .into_iter()
                 .chain(std::iter::once(pipe))
@@ -930,8 +808,7 @@ pub(super) async fn produce(
                 vec![PipelineChannel::new(input, pipes)],
                 downstream,
             );
-            host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
-                .await?;
+            host.run(&pipeline, result_tasks, &context).await?;
             return Ok(());
         }
         BoundAggregate::Single(bound) => {
@@ -941,39 +818,27 @@ pub(super) async fn produce(
                     // The native serial position runs one task
                     // (`tiforth_tasks`); `serial_spill` takes no other.
                     if tasks != NonZeroUsize::MIN {
-                        return Err(Error::Protocol("serial spill runs one input task"));
+                        return Err(ArrowError::host("serial spill runs one input task"));
                     }
                     (
                         input,
-                        bound.sink_with_serial_spill::<Types>(memory, spill, check)?,
+                        bound.sink_with_serial_spill::<TiForthTypes>(memory, spill, check)?,
                     )
                 }
                 Some(SpillBinding::Spilling(spill, generations)) => {
-                    let input: SharedSourceOp<Types> =
+                    let input: SharedSourceOp<TiForthTypes> =
                         Arc::new(SpillingInput { input, generations });
-                    (input, bound.sink_with_spill::<Types>(memory, spill, check)?)
+                    (
+                        input,
+                        bound.sink_with_spill::<TiForthTypes>(memory, spill, check)?,
+                    )
                 }
-                None => (input, bound.sink_with_cancel::<Types>(memory, check)?),
+                None => (
+                    input,
+                    bound.sink_with_cancel::<TiForthTypes>(memory, check)?,
+                ),
             };
             (input, input_pipes, sink, tasks)
-        }
-        BoundAggregate::GlobalGroupConcat(bound) => {
-            let prepare = bound.preparation_sink::<Types>(memory.clone(), check.clone())?;
-            let prepared = complete_sink(
-                host,
-                &context,
-                input,
-                input_pipes,
-                prepare,
-                NonZeroUsize::MIN,
-            )
-            .await?;
-            sql_proof_trace!(
-                "TiForth BP GROUP_CONCAT prepared source={}",
-                prepared.name()
-            );
-            let sink = bound.concat_sink::<Types>(memory, check)?;
-            (prepared, Vec::new(), sink, NonZeroUsize::MIN)
         }
     };
     let output = complete_sink(host, &context, source, pipes, sink, input_tasks).await?;
@@ -984,8 +849,7 @@ pub(super) async fn produce(
         vec![PipelineChannel::new(output, result_pipes)],
         downstream,
     );
-    host.run(&pipeline, NonZeroUsize::MIN.get(), &context)
-        .await?;
+    host.run(&pipeline, result_tasks, &context).await?;
     Ok(())
 }
 

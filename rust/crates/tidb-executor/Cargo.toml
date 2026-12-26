@@ -10,16 +10,13 @@ description = "TiDB executor: the wired execution engine spine (Executor trait +
 autotests = false
 
 [features]
-# Only the server test harness supplies a fault injector across the crate boundary.
-# It also carries the HashJoin route's host-parity switches
+# Only the server test harness: the HashJoin route's host-parity switches
 # (`TIFORTH_HASHJOIN_FAIL_BUILD`, `_FORCE_SPILL`, `_SPILL_TARGET`) and the
 # statement allocator's hooks they arm (#216).
 tiforth-count-test = ["tiforth", "tidb-tiforth-statement/test-util"]
-tiforth-product-hash-agg = ["dep:arrow-data"]
 tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
 tiforth = [
-    "tiforth-product-hash-agg",
-    "dep:arrow-array", "dep:arrow-schema", "dep:broken-pipeline",
+    "dep:arrow-array", "dep:arrow-data", "dep:arrow-schema", "dep:broken-pipeline",
     "dep:tiforth-memory", "dep:tiforth-collation",
     "dep:tidb-tiforth-statement", "dep:broken-pipeline-schedule",
     "dep:tiforth-functions", "dep:arrow-buffer", "dep:tiforth-operator", "dep:tiforth-expression", "dep:tiforth-types", "dep:tiforth-host-binding", "tidb-expr/tiforth-binding",

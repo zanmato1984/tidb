@@ -1723,6 +1723,41 @@ fn range_compare_row(
     Ok(chunk)
 }
 
+/// Go's error for a value, a key or a document that a JSON aggregate refuses.
+pub(in crate::driver::physical_builder) fn json_aggregate_error(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<ExecError> {
+    use tidb_datatype::types_errors as errors;
+    use tiforth_functions::aggregate::JsonArrayError;
+
+    let error = if let Some(value) = error.downcast_ref::<UnsupportedJsonArrayValue>() {
+        errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE
+            .gen_with_stack_by_args(&[value.0.clone().into()])
+    } else {
+        match error.downcast_ref::<JsonArrayError>()? {
+            JsonArrayError::TooDeep => {
+                errors::ERR_JSON_DOCUMENT_TOO_DEEP.gen_with_stack_by_args(&[])
+            }
+            JsonArrayError::KeyTooLong => {
+                errors::ERR_JSON_OBJECT_KEY_TOO_LONG.gen_with_stack_by_args(&[])
+            }
+            JsonArrayError::BinaryKey => errors::ERR_INVALID_JSON_CHARSET
+                .gen_with_stack_by_args(&["binary".to_owned().into()]),
+            // Go records no warning beside this one.
+            JsonArrayError::NullKey => {
+                let error = errors::ERR_JSON_DOCUMENT_NULL_KEY.gen_with_stack_by_args(&[]);
+                return Some(ExecError::Mysql(
+                    tidb_terror::MysqlError::from_terror(&error).from_evaluation(),
+                ));
+            }
+            _ => return None,
+        }
+    };
+    Some(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
+        &error,
+    )))
+}
+
 pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowError) -> ExecError {
     if let Err(stop) = statement.check() {
         return ExecError::Mysql(stop.to_mysql_error());
@@ -1742,19 +1777,8 @@ pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowE
                 &tidb_datatype::types_errors::ERR_OVERFLOW.generate(text.to_string()),
             ));
         }
-        if let Some(value) = error.downcast_ref::<UnsupportedJsonArrayValue>() {
-            return ExecError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE
-                    .gen_with_stack_by_args(&[value.0.clone().into()]),
-            ));
-        }
-        if error.downcast_ref::<tiforth_functions::aggregate::JsonArrayError>()
-            == Some(&tiforth_functions::aggregate::JsonArrayError::TooDeep)
-        {
-            return ExecError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_JSON_DOCUMENT_TOO_DEEP
-                    .gen_with_stack_by_args(&[]),
-            ));
+        if let Some(error) = json_aggregate_error(error.as_ref()) {
+            return error;
         }
         return diagnostic(statement, error);
     }

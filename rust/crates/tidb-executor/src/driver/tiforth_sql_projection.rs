@@ -62,6 +62,7 @@ use tiforth_types::{
     statement::RenderedCondition, DecimalIntermediateLayout, LogicalField, LogicalSchema,
     PhysicalLayout, SqlKind,
 };
+pub(super) use tiforth_window_values::{describe_enum_or_set, describe_vector};
 
 /// The TiForth input fields of what `reader` returns: its schema and
 /// result types, declared as [`input_fields_from`] declares them.
@@ -193,11 +194,16 @@ fn declared_input<'a>(fields: &'a [LogicalField<'a>]) -> Option<LogicalSchema<'a
 }
 
 /// Whether TiForth declares the child output `input_schema` with result
-/// types `input_types` as a binder reads it, page layouts included (R24
-/// where not): the input a member that binds no expression reads, and the
-/// one the typed aggregate binding builds (`input_fields_from`).
-pub(super) fn input_declared(input_schema: &Schema, input_types: &[FieldType]) -> bool {
-    let Some(fields) = input_fields_from(input_schema, input_types, field_type) else {
+/// types `input_types` as a binder reads it, each by `resolve`, page layouts
+/// included (R24 where not): the input a member that binds no expression
+/// reads, and the one the typed aggregate binding builds
+/// (`input_fields_from`).
+pub(super) fn input_declared(
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
+) -> bool {
+    let Some(fields) = input_fields_from(input_schema, input_types, resolve) else {
         return false;
     };
     let Some(input) = declared_input(&fields) else {
@@ -1710,7 +1716,7 @@ impl Binding {
         tasks: usize,
     ) -> SqlFragment {
         debug_assert!(
-            tasks == 1 || self.first_projection().is_some() || self.place == Place::BelowHashAgg,
+            tasks == 1 || self.first_projection().is_some() || self.place != Place::Whole,
             "a Selection fragment runs one task"
         );
         if let Some(root) = self.stages.last_mut() {
@@ -2516,26 +2522,6 @@ pub(super) fn input_page(
     input_selection_page(chunk, schema, native, memory, inlet)
 }
 
-fn checked_average_subtotal_count(count: u64) -> Result<i64, ArrowError> {
-    i64::try_from(count).map_err(|_| {
-        ArrowError::ArithmeticOverflow("native AVG subtotal count exceeds signed BIGINT".into())
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn unsigned_average_subtotal_count_is_narrowed_without_wrapping() {
-    assert_eq!(checked_average_subtotal_count(0).unwrap(), 0);
-    assert_eq!(
-        checked_average_subtotal_count(i64::MAX as u64).unwrap(),
-        i64::MAX
-    );
-    assert!(matches!(
-        checked_average_subtotal_count(i64::MAX as u64 + 1),
-        Err(ArrowError::ArithmeticOverflow(_))
-    ));
-}
-
 fn vector_payload(cell: &[u8]) -> Result<&[u8], ArrowError> {
     let invalid = || ArrowError::ComputeError("invalid VectorFloat32 Chunk cell".into());
     let (count, values) = cell.split_first_chunk::<4>().ok_or_else(invalid)?;
@@ -2856,19 +2842,6 @@ fn convert_input_page(
             DataType::UInt8 => narrowed!(u8, UInt8Array),
             DataType::UInt16 => narrowed!(u16, UInt16Array),
             DataType::UInt32 => narrowed!(u32, UInt32Array),
-            // Only a bound aggregate subtotal requests an Int64 Arrow
-            // carrier for a native unsigned LongLong declaration.
-            DataType::Int64 if ty.code() == FieldTypeCode::LongLong && ty.is_unsigned() => {
-                let mut values = admitted::<i64>(rows, memory, input_sites::VALUES)?;
-                for (row, dst) in values.as_mut_bytes().chunks_exact_mut(8).enumerate() {
-                    let row = chunk.get_row(row);
-                    if !row.is_null(slot) {
-                        let count = checked_average_subtotal_count(row.get_uint64(slot))?;
-                        dst.copy_from_slice(&count.to_ne_bytes());
-                    }
-                }
-                Arc::new(Int64Array::new(values.freeze(), valid))
-            }
             DataType::Int64 => primitive!(i64, Int64Array),
             DataType::UInt64 => primitive!(u64, UInt64Array),
             DataType::Float32 => primitive!(f32, Float32Array),
@@ -3189,11 +3162,14 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                 if pending_input.lock().unwrap().is_some() {
                     return Err(ProgramError::PendingBatch.into());
                 }
-                let objects = metadata_bytes(batch.page());
+                // This host offers no constant column, so the dense part is
+                // the whole page, here and in the output.
+                let page = batch.page().dense_part();
+                let objects = metadata_bytes(page);
                 let metadata = retain(objects.0, PROJECTION_INPUT_OBJECTS)?;
                 (
                     RetainedSqlPage {
-                        batch: batch.page().clone(),
+                        batch: page.clone(),
                         metadata,
                     },
                     Some(batch),
@@ -3228,7 +3204,7 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                 )));
             }
         };
-        let (output_bytes, output_columns) = metadata_bytes(output.page());
+        let (output_bytes, output_columns) = metadata_bytes(output.page().dense_part());
         let transferred = output_columns
             .iter()
             .filter(|(column, _)| input_columns.contains_key(column))
@@ -3240,7 +3216,7 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
         );
         let mut metadata = retain(output_bytes - transferred, PROJECTION_OUTPUT_OBJECTS)?;
         input.metadata.transfer_to(&mut metadata, transferred);
-        self.outputs.remember(output.page(), metadata);
+        self.outputs.remember(output.page().dense_part(), metadata);
         if ahead {
             ahead_of_error.store(true, Ordering::Relaxed);
             return Ok(OpOutput::SourcePipeHasMore(output));
@@ -3396,7 +3372,8 @@ enum DecimalOutput<'a> {
 
 // Indexed by output position, independent of group-key and input positions.
 // Go 455ad14a rounds at AppendFinalResult2Chunk, after merging work
-// values. Partial SUM and AVG subtotals still feed another aggregate.
+// values. Partial SUM and AVG subtotals still feed another aggregate, and
+// SUM(DISTINCT) returns its sum as added (func_sum.go:430).
 pub(super) fn decimal_output_scales(descriptors: &[AggFuncDesc]) -> Box<[(usize, i32)]> {
     use tidb_expression_aggregation::names;
 
@@ -3411,7 +3388,7 @@ pub(super) fn decimal_output_scales(descriptors: &[AggFuncDesc]) -> Box<[(usize,
             let round = match descriptor.base.name.as_str() {
                 names::FIRST_ROW => true,
                 names::SUM | names::AVG | names::MAX | names::MIN => {
-                    !descriptor.has_distinct
+                    !(descriptor.has_distinct && descriptor.base.name == names::SUM)
                         && matches!(
                             descriptor.mode,
                             AggFunctionMode::Complete | AggFunctionMode::Final
@@ -4777,8 +4754,9 @@ impl SqlFragment {
         let filling = self.binding.filling_selection();
         let fill = filling.is_some();
         // Several tasks: the writer's Next their work counts toward. An
-        // aggregate's work only while its Next waits.
-        let charge = (tasks > 1 && place == Place::Whole).then(|| Arc::new(NextCharge::default()));
+        // aggregate reads its input only while its Next waits.
+        let charge =
+            (tasks > 1 && place != Place::BelowHashAgg).then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
@@ -5456,6 +5434,13 @@ impl Drop for SqlFragment {
 }
 
 impl Executor for SqlFragment {
+    fn agg_tree_input_empty(&self) -> bool {
+        lock_read(&self.reader)
+            .reader
+            .as_ref()
+            .is_some_and(|child| child.agg_tree_input_empty())
+    }
+
     fn open(&mut self) -> Result<(), ExecError> {
         if self.inner.is_none() {
             return self.start(inner::Bindings::default());

@@ -89,6 +89,15 @@ impl Run {
             .map_or(1, |(_, tasks)| tasks.parse().unwrap())
     }
 
+    /// The merge tasks of the HashAgg `node`.
+    fn merge_tasks(&self, node: &Row) -> usize {
+        let prefix = format!("TiForth BP aggregate={} merge_tasks=", node.node);
+        self.events
+            .iter()
+            .find_map(|event| event.strip_prefix(&prefix))
+            .map_or(1, |tasks| tasks.parse().unwrap())
+    }
+
     /// The RU of the hand-built layers. The native UNION ALL of [`SOURCE`]
     /// reads ahead on its own thread, so how many rows it charges below it
     /// when a LIMIT stops the chain depends on timing: 1 RU a row for its
@@ -134,9 +143,7 @@ impl Fixture {
 
     fn ctx(&self, on: bool) -> crate::StmtContext {
         self.ctx_with(
-            // An aggregate without GROUP BY that may spill stays native (R31).
             crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
-                .with_tmp_storage_on_oom(false)
                 .with_tiforth_enabled(on),
         )
     }
@@ -913,6 +920,25 @@ fn a_hash_agg_of_several_tasks_over_a_host_service_records_its_cut() {
     two_segments(sql, &on, aggregate(sql, &on), "segment.chain_session");
 }
 
+/// So does a member above an aggregate of several merge tasks.
+#[test]
+fn a_host_service_over_several_merge_tasks_records_its_cut() {
+    let sql = "SELECT /*+ HASH_AGG() */ w, @chain := MAX(v) FROM t GROUP BY w ORDER BY 1";
+    let mut fixture = Fixture::new();
+    for (workers, cut) in [((1, 1), false), ((3, 1), false), ((3, 2), true)] {
+        fixture.hashagg_concurrency = workers;
+        let on = fixture.sql_parity(sql);
+        let aggregate = aggregate(sql, &on);
+        assert_eq!(
+            aggregate_uppers(sql, &on).is_empty(),
+            cut,
+            "{sql} {workers:?}: {:?}",
+            on.routes
+        );
+        assert_eq!(on.merge_tasks(aggregate), workers.1, "{:?}", on.events);
+    }
+}
+
 /// The BIGINT to DECIMAL cast the planner adds below SUM and AVG and to the
 /// operands of `/` is TiForth's own and asks no host service: a HashAgg of
 /// several input tasks reads it in its segment, on all of them.
@@ -1029,7 +1055,7 @@ fn a_member_above_a_hash_agg_fails_after_the_rows_before() {
     assert_eq!(before, all[..failing]);
 }
 
-/// A Limit over a HashAgg counts the rows of its one result task.
+/// A Limit over a HashAgg counts the rows of all its result tasks.
 #[test]
 fn a_limit_over_a_hash_agg_counts_its_result() {
     let mut fixture = Fixture::new();

@@ -413,12 +413,9 @@ fn run_session_subject(
         session
             .session_memory_ref()
             .set_route_statement(Some(format!("{}:1", spec.id).into()));
-        let fault = (env::var("TIFORTH_COUNT_TEST_MODE").as_deref() == Ok("fail-before-write"))
-            .then(tidb_executor::driver::inject_count_write_failure);
         eprintln!("TIFORTH_ROW_BEGIN {}", spec.id);
         let mut observed = observe(&mut session, &spec.sql, spec.prepared, chunk);
         eprintln!("TIFORTH_ROW_END {}", spec.id);
-        drop(fault);
         session.session_memory_ref().set_route_statement(None);
         if spec.show_warnings {
             observed["show_warnings"] = observe(&mut session, "SHOW WARNINGS", false, chunk);

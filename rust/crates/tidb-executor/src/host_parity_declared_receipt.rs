@@ -397,26 +397,22 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
     // Stages (#refine:#216): a statement whose select list reorders the
     // aggregate's output keeps a root Projection (the planner removes only
     // an identity one, `eliminate_physical_projection`). That Projection
-    // runs in the aggregate's segment (#refine:#189): fused into the COUNT
-    // route's CountProjection when `build_count` may project (key-only
-    // COUNT(*), statement quota at least the default), otherwise as a member
-    // above the HashAgg. `check_shared_opens` counts both as the aggregate
-    // and a Projection, so both give the same list.
+    // runs in the aggregate's segment (#refine:#189), as a member above the
+    // HashAgg.
     vec![
-        // The COUNT key route.
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ k AS k, COUNT(*) AS n FROM {table} GROUP BY k"),
-            stages: vec!["COUNT", "Projection"],
+            stages: vec!["HashAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.rows])),
         },
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ k AS k, COUNT(k) AS n FROM {table} GROUP BY k"),
-            stages: vec!["COUNT", "Projection"],
+            stages: vec!["HashAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.keys])),
         },
-        // The typed HashAgg route: the NULL key forms a NULL group, which
+        // The NULL key forms a NULL group, which
         // the host rejects where it receives it in the NOT NULL `k`. Before
         // the key took its NULLs from the page, the page was refused at
         // input ("HashAgg input: NullabilityViolation").
@@ -697,7 +693,7 @@ fn argument_k(i: i64) -> Option<i64> {
 
 /// COUNT of a non-key column declared NOT NULL that stores a NULL counts
 /// only its non-NULL rows, as Go TiDB 455ad14a does (`[9, 0]` and
-/// `[NULL, 0]`), both natively and on the COUNT key route.
+/// `[NULL, 0]`), both natively and through TiForth.
 #[test]
 fn count_argument_counts_its_non_null_rows() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
@@ -707,7 +703,7 @@ fn count_argument_counts_its_non_null_rows() {
     let case = GroupedCase {
         sql: "SELECT /*+ HASH_AGG() */ k AS k, COUNT(v) AS n FROM count_argument GROUP BY k"
             .to_owned(),
-        stages: vec!["COUNT", "Projection"],
+        stages: vec!["HashAgg", "Projection"],
         rejected: None,
         expected: groups
             .iter()
