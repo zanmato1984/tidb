@@ -233,13 +233,9 @@ fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
 /// An aggregate argument as far as the shared binding reads it.
 fn aggregate_argument(argument: &Expression) -> AggregateArgument {
     match argument {
-        Expression::Constant(value)
-            if value.param_marker.is_none() && value.deferred_expr.is_none() =>
-        {
-            AggregateArgument::Constant {
-                null: value.value.is_null(),
-            }
-        }
+        Expression::Constant(value) => AggregateArgument::Constant {
+            null: value.value.is_null(),
+        },
         _ => slot(argument).map_or(AggregateArgument::Other, AggregateArgument::Column),
     }
 }
@@ -257,16 +253,13 @@ impl std::fmt::Display for GroupConcatCut {
 
 impl std::error::Error for GroupConcatCut {}
 
-/// The text of a constant GROUP_CONCAT argument, which the planner cast to
-/// a string; `Some(None)` is NULL.
+/// The text of a constant GROUP_CONCAT argument; `Some(None)` is NULL. The
+/// planner casts it to a string, except a hexadecimal literal, an ENUM and a
+/// SET; the text of the last two is their name.
 fn constant_text(value: &tidb_expr::constant::Constant) -> Option<Option<Vec<u8>>> {
-    if value.param_marker.is_some() || value.deferred_expr.is_some() {
-        return None;
-    }
     match &value.value {
         Datum::Null => Some(None),
-        text @ (Datum::String(_) | Datum::Bytes(_)) => text.sql_bytes().ok().map(Some),
-        _ => None,
+        text => text.sql_bytes().ok().map(Some),
     }
 }
 
