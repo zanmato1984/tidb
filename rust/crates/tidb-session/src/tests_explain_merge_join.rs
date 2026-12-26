@@ -491,8 +491,8 @@ fn merge_join_json_boundary_uses_encoded_identity() {
             assert_eq!(physical.iter().any(|row| row.contains("Shuffle")), concurrency > 1);
             // Pinned Go retains only the first encoded inner group, although
             // JSON 1 and 1.0 compare equal within the same chunk. TiForth
-            // compares values everywhere; below a Shuffle the join is native.
-            let encoded = size == 32 && !(tiforth && concurrency == 1);
+            // compares values everywhere.
+            let encoded = size == 32 && !tiforth;
             let expected = if encoded { vec![vec!["32", "528"]] } else { vec![vec!["33", "561"]] };
             assert_eq!(row_text(session.run(sql)), expected, "chunk size {size} TiForth {tiforth}: {sql}");
         }
