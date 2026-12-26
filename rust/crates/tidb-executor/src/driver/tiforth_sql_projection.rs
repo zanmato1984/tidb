@@ -31,11 +31,11 @@ pub(super) mod tiforth_sql_push;
 #[path = "tiforth_window_values.rs"]
 mod tiforth_window_values;
 use arrow_schema::ArrowError;
-use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
+use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::{input_sites, ChargeFloor, PROJECTION_OUTPUT_OBJECTS};
 use tiforth_collation::charset::CharsetCondition;
-use tiforth_expression::{BoundExpression, EvaluationMode, OutputEffectOrder};
+use tiforth_expression::BoundExpression;
 use tiforth_functions::{
     cast::{IntegerCondition, NumericCondition},
     scalar::{ConditionLevel, FunctionRequirements, KernelError, SessionEffect, UnsupportedCall},
@@ -302,7 +302,6 @@ enum StageOperator {
     Projection {
         outputs: Vec<(String, BoundExpression)>,
         requirements: FunctionRequirements,
-        output_effect_order: OutputEffectOrder,
     },
 }
 
@@ -498,7 +497,6 @@ pub(super) struct PlannedBinding {
     computed_outputs: Vec<bool>,
     input_layouts: Vec<PhysicalLayout>,
     signatures: Vec<ScalarFuncSig>,
-    output_effect_order: OutputEffectOrder,
     correlated: Option<tiforth_binding::CorrelatedSlots>,
     parameters: tiforth_binding::ParameterSlots,
     /// A Projection's: the output it hands the member above it, as the cut
@@ -609,63 +607,23 @@ impl PlannedBinding {
         }
     }
 
-    /// The bound operator, each expression in the evaluation mode the session
-    /// gives `plan`'s (D2: the vectorized switch is read for each execution);
-    /// as bound when no plan is given.
-    fn stage_operator(
-        &self,
-        plan: Option<(&PhysicalPlan, &crate::StmtContext)>,
-    ) -> Result<StageOperator, DriverError> {
-        let projection = |outputs| StageOperator::Projection {
-            outputs,
-            requirements: self.requirements.clone(),
-            output_effect_order: self.output_effect_order,
-        };
-        Ok(match (&self.operator, plan) {
-            (PlannedOperator::Projection { outputs }, None) => projection(outputs.clone()),
-            (PlannedOperator::Selection { predicate }, None) => StageOperator::Selection {
+    /// The bound operator, for one execution.
+    fn stage_operator(&self) -> StageOperator {
+        match &self.operator {
+            PlannedOperator::Projection { outputs } => StageOperator::Projection {
+                outputs: outputs.clone(),
+                requirements: self.requirements.clone(),
+            },
+            PlannedOperator::Selection { predicate } => StageOperator::Selection {
                 predicate: predicate.clone(),
             },
-            (
-                PlannedOperator::Projection { outputs },
-                Some((PhysicalPlan::Projection(plan), ctx)),
-            ) => {
-                let vectorizable = tidb_expr::evaluator::vectorizable(&plan.exprs);
-                projection(
-                    outputs
-                        .iter()
-                        .zip(&plan.exprs)
-                        .map(|((name, bound), expr)| {
-                            let mode = projection_mode(ctx, vectorizable, expr);
-                            (name.clone(), bound.clone().with_evaluation_mode(mode))
-                        })
-                        .collect(),
-                )
-            }
-            (
-                PlannedOperator::Selection { predicate },
-                Some((PhysicalPlan::Selection(selection), ctx)),
-            ) => {
-                let mode = selection_mode(ctx, &selection.conditions);
-                StageOperator::Selection {
-                    predicate: predicate
-                        .iter()
-                        .map(|bound| bound.clone().with_evaluation_mode(mode))
-                        .collect(),
-                }
-            }
-            _ => {
-                return Err(DriverError::from(ExecError::internal(
-                    "a TiForth segment member is not the plan node it was bound for",
-                )))
-            }
-        })
+        }
     }
 
     /// This binding alone, as bound, for an execution of `ctx`'s statement.
     fn with_statement(&self, ctx: &crate::StmtContext) -> Result<Binding, DriverError> {
         Ok(Binding {
-            stages: vec![FragmentStage::new(0, self.stage_operator(None)?)],
+            stages: vec![FragmentStage::new(0, self.stage_operator())],
             output_schema: self.output_schema.clone(),
             computed_outputs: self.computed_outputs.clone(),
             input_layouts: self.input_layouts.clone(),
@@ -721,7 +679,7 @@ pub(super) fn fragment_binding(
             }
             (_, Some(planned)) => {
                 signatures.extend_from_slice(&planned.signatures);
-                planned.stage_operator(Some((plan, ctx)))?
+                planned.stage_operator()
             }
             (_, None) => return Err(internal("a TiForth fragment member has no binding")),
         };
@@ -1037,10 +995,6 @@ impl std::fmt::Debug for PlannedBinding {
             .field("computed_outputs", &self.computed_outputs)
             .field("input_layouts", &self.input_layouts.len())
             .field("signatures", &self.signatures)
-            .field(
-                "output_major",
-                &(self.output_effect_order == OutputEffectOrder::OutputMajor),
-            )
             .field("reopenable", &reopenable(&self.requirements))
             .field("correlated", &self.correlated)
             .field("parameters", &self.parameters)
@@ -1283,13 +1237,6 @@ fn bind_projection_traced(
         tiforth_routes::note("projection.output_count");
         return Ok(None);
     }
-    // Native EvaluatorSuite chooses the order of whole output columns
-    // independently of the setting that chooses each expression's kernel.
-    let output_effect_order = if tidb_expr::evaluator::vectorizable(expressions) {
-        OutputEffectOrder::OutputMajor
-    } else {
-        OutputEffectOrder::RowMajor
-    };
     let input_layouts =
         declared.map_or_else(|| page_layouts(input), |declared| declared.layouts.clone());
     let Some(input) = input
@@ -1327,16 +1274,14 @@ fn bind_projection_traced(
     }) else {
         return Ok(None);
     };
-    let vectorizable = output_effect_order == OutputEffectOrder::OutputMajor;
     let output_nullable: Vec<_> = outputs.iter().map(|(_, field)| nullable(field)).collect();
     let Ok(outputs) = outputs
         .into_iter()
         .zip(expressions.iter().zip(bound))
         .enumerate()
         .map(|(index, ((name, native), (expr, bound)))| {
-            let mode = projection_mode(ctx, vectorizable, expr);
             tiforth_binding::compatible_output(index, expr, &bound, &native)
-                .map(|()| (name, bound.with_evaluation_mode(mode)))
+                .map(|()| (name, bound))
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|refusal| {
@@ -1373,7 +1318,6 @@ fn bind_projection_traced(
             .collect(),
         input_layouts,
         signatures: trace_signatures(expressions),
-        output_effect_order,
         correlated,
         parameters: parameters.as_deref().cloned().unwrap_or_default(),
         declared_output: None,
@@ -1518,7 +1462,6 @@ pub(super) fn plan_selection(
     else {
         return Ok(None);
     };
-    let mode = selection_mode(ctx, filters);
     let Some(predicate) = bind_predicate(
         input_schema,
         input_types,
@@ -1529,7 +1472,6 @@ pub(super) fn plan_selection(
         plan_expressions(plan),
         slots.correlated.as_mut(),
         Some(&mut slots.parameters),
-        mode,
     ) else {
         return Ok(None);
     };
@@ -1548,41 +1490,10 @@ pub(super) fn plan_selection(
         ),
         input_layouts,
         signatures: trace_signatures(filters),
-        output_effect_order: OutputEffectOrder::RowMajor,
         correlated: slots.correlated,
         parameters: slots.parameters,
         declared_output: None,
     }))
-}
-
-/// Go 455ad14a `defaultEvaluator.run`: an output of a vectorizable list runs
-/// in vector form when the session enables it and the whole tree has one.
-/// Every output of a list that is not vectorizable runs by row.
-fn projection_mode(
-    ctx: &crate::StmtContext,
-    vectorizable: bool,
-    expr: &Expression,
-) -> EvaluationMode {
-    if vectorizable && ctx.enable_vectorized_expression() && tidb_expr::evaluator::vectorized(expr)
-    {
-        EvaluationMode::Vector
-    } else {
-        EvaluationMode::Row
-    }
-}
-
-/// Go 455ad14a `SelectionExec`: a list that is not vectorizable runs
-/// `EvalBool` by row. `VectorizedFilterConsiderNull` evaluates the others in
-/// vector form only when the session enables it and every filter has one.
-fn selection_mode(ctx: &crate::StmtContext, filters: &[Expression]) -> EvaluationMode {
-    if ctx.enable_vectorized_expression()
-        && tidb_expr::evaluator::vectorizable(filters)
-        && filters.iter().all(tidb_expr::evaluator::vectorized)
-    {
-        EvaluationMode::Vector
-    } else {
-        EvaluationMode::Row
-    }
 }
 
 /// The Selection's `filters` over `input`, the TiForth fields of its child
@@ -1598,7 +1509,6 @@ fn bind_predicate(
     plan: Option<&[Expression]>,
     correlated: Option<&mut tiforth_binding::CorrelatedSlots>,
     parameters: Option<&mut tiforth_binding::ParameterSlots>,
-    mode: EvaluationMode,
 ) -> Option<Vec<BoundExpression>> {
     if output
         .columns
@@ -1635,7 +1545,7 @@ fn bind_predicate(
     };
     predicates
         .into_iter()
-        .map(|predicate| predicate_truth(predicate).map(|truth| truth.with_evaluation_mode(mode)))
+        .map(predicate_truth)
         .collect::<Result<Vec<_>, _>>()
         .or_decline("selection.predicate_truth")
 }
@@ -1711,19 +1621,6 @@ impl Binding {
     /// The lowest Projection stage, if any.
     fn first_projection(&self) -> Option<usize> {
         self.stages.iter().position(FragmentStage::is_projection)
-    }
-
-    /// Whether the Selection at stage `at` hands up its survivors in row
-    /// order, one per handoff: under a Projection, where its predicate or
-    /// one of the Projections above it may report a condition.
-    fn row_ordered(&self, at: usize) -> bool {
-        let mut projections = self.stages[at..]
-            .iter()
-            .filter(|stage| stage.is_projection())
-            .peekable();
-        projections.peek().is_some()
-            && (self.stages[at].operator.may_report()
-                || projections.any(|stage| stage.operator.may_report()))
     }
 
     /// The Selection stage whose native SelectionExec fills its parent's
@@ -1806,17 +1703,6 @@ impl Binding {
         }
     }
 
-    /// The order the root Projection evaluates its outputs in.
-    fn output_effect_order(&self) -> OutputEffectOrder {
-        match self.stages.last().map(|stage| &stage.operator) {
-            Some(StageOperator::Projection {
-                output_effect_order,
-                ..
-            }) => *output_effect_order,
-            _ => OutputEffectOrder::RowMajor,
-        }
-    }
-
     fn can_push(&self) -> bool {
         self.pushed().is_some() && self.stages.iter().all(|stage| stage.operator.can_push())
     }
@@ -1882,15 +1768,10 @@ impl Binding {
         input: LogicalSchema<'_>,
         memory: HostMemory,
     ) -> Result<Projection<TiForthTypes>, String> {
-        let StageOperator::Projection {
-            outputs,
-            output_effect_order,
-            ..
-        } = &self.stages[at].operator
-        else {
+        let StageOperator::Projection { outputs, .. } = &self.stages[at].operator else {
             return Err("a TiForth fragment stage is no Projection".into());
         };
-        let projection = self.over_input(at, input, |input| {
+        self.over_input(at, input, |input| {
             if at >= self.below_root() && self.place == Place::Whole {
                 let output_nullable: Vec<_> = self
                     .output_schema
@@ -1902,8 +1783,7 @@ impl Binding {
             } else {
                 Projection::build_bound_for_fragment(outputs, input, memory, 0)
             }
-        })?;
-        Ok(projection.with_output_effect_order(*output_effect_order))
+        })
     }
 
     /// `config` with the session services a Projection of `requirements`
@@ -4273,98 +4153,6 @@ fn write_selection_page(
     Ok(())
 }
 
-struct NativeBatchSelection {
-    pipe: selection_pipe::SelectionPipe,
-    at_input_end: Arc<AtomicBool>,
-    // A fused Projection above it: the single task's extra read stops here.
-    hold: Option<Arc<PrimeHold>>,
-}
-
-/// The extra read a full parent makes at the end of a child chunk, for a
-/// fused FilterProjection with one task (#17). The native SelectionExec
-/// reads its child's next chunk and evaluates its filter there; the
-/// ProjectionExec above it evaluates the survivors in its next Next. While
-/// the writer primes that read, the Selection holds its output and parks,
-/// so the run stops before the Projection; the next Next resumes it first.
-#[derive(Default)]
-struct PrimeHold(Mutex<HoldState>);
-
-#[derive(Default)]
-struct HoldState {
-    priming: bool,
-    held: Option<OpOutput<Batch>>,
-    resumer: Option<SharedResumer>,
-}
-
-impl PrimeHold {
-    fn priming(&self, priming: bool) {
-        self.0.lock().unwrap().priming = priming;
-    }
-
-    /// The Selection holds the primed read's output.
-    fn parked(&self) -> bool {
-        self.0.lock().unwrap().resumer.is_some()
-    }
-
-    /// Resume a parked Selection: BP re-enters it and its output goes on.
-    fn release(&self) {
-        let resumer = self.0.lock().unwrap().resumer.take();
-        if let Some(resumer) = resumer {
-            resumer.resume();
-        }
-    }
-
-    /// The run is closing: drop the held page and resume nothing.
-    fn clear(&self) {
-        let mut state = self.0.lock().unwrap();
-        state.held = None;
-        state.resumer = None;
-    }
-}
-
-impl PipeOperator<TiForthTypes> for NativeBatchSelection {
-    fn name(&self) -> &str {
-        PipeOperator::<TiForthTypes>::name(&self.pipe)
-    }
-
-    fn pipe(
-        &self,
-        ctx: &TaskContext<TiForthTypes>,
-        task: ThreadId,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, ArrowError> {
-        if let Some(held) = self
-            .hold
-            .as_ref()
-            .and_then(|hold| hold.0.lock().unwrap().held.take())
-        {
-            // Resumed by the next Next: BP re-enters a parked pipe with no input.
-            debug_assert!(input.is_none());
-            return Ok(held);
-        }
-        let output = self.pipe.pipe(ctx, task, input)?;
-        // A run ending before a rejected row still leaves a physical row
-        // for SelectionExec's full-parent check.
-        self.at_input_end
-            .store(matches!(output, OpOutput::PipeEven(_)), Ordering::Relaxed);
-        if let Some(hold) = &self.hold {
-            let mut state = hold.0.lock().unwrap();
-            if state.priming
-                && matches!(
-                    output,
-                    OpOutput::PipeEven(_) | OpOutput::SourcePipeHasMore(_)
-                )
-            {
-                let resumer = ctx.make_resumer()?;
-                state.held = Some(output);
-                state.resumer = Some(resumer.clone());
-                return Ok(OpOutput::Blocked(resumer));
-            }
-        }
-        Ok(output)
-    }
-}
-
 struct Run {
     // Joined before the child's input is released.
     run: Option<StatementRound>,
@@ -4377,9 +4165,6 @@ struct Run {
     pages: usize,
     reported_eof: bool,
     held: HeldError,
-    native_batch_end: Option<Arc<AtomicBool>>,
-    // A fused Projection's Selection, where that end's read stops.
-    prime_hold: Option<Arc<PrimeHold>>,
     // The writer fills its chunk across pages (a batched native Selection).
     fill: bool,
     // The child is read in full chunks whatever the writer's demand: into
@@ -4397,9 +4182,6 @@ struct Run {
 
 impl Drop for Run {
     fn drop(&mut self) {
-        if let Some(hold) = &self.prime_hold {
-            hold.clear();
-        }
         // No step of the run, and so no read, runs after the producer joins.
         drop(self.run.take());
         lock_read(&self.reader).input = None;
@@ -5263,8 +5045,6 @@ struct Opening {
     // As in `Run`.
     fill: bool,
     full_reads: bool,
-    native_batch_end: Option<Arc<AtomicBool>>,
-    prime_hold: Option<Arc<PrimeHold>>,
     charge: Option<Arc<NextCharge>>,
     meters: Vec<Arc<MemberMeter>>,
     delivered: Arc<ProjectionOutputMemory>,
@@ -5327,18 +5107,6 @@ impl SqlFragment {
         let place = self.binding.place;
         let filling = self.binding.filling_selection();
         let fill = filling.is_some();
-        // With one task, also the read a full parent makes at the end of a
-        // child chunk, where the Selection that fills it reads the child
-        // itself. Several tasks read ahead of the writer, as the native
-        // ProjectionExec's fetcher does.
-        let native_batch_end = (filling == Some(0)
-            && tasks == 1
-            && place == Place::Whole
-            && !self.binding.row_ordered(0))
-        .then(|| Arc::new(AtomicBool::new(false)));
-        // Under a Projection that read stops after the Selection.
-        let prime_hold = (native_batch_end.is_some() && self.binding.first_projection().is_some())
-            .then(|| Arc::new(PrimeHold::default()));
         // Several tasks: the writer's Next their work counts toward. An
         // aggregate's work only while its Next waits.
         let charge = (tasks > 1 && place == Place::Whole).then(|| Arc::new(NextCharge::default()));
@@ -5390,18 +5158,8 @@ impl SqlFragment {
                     delivered = Arc::new(ProjectionOutputMemory::with_floor(
                         charges.floors[at].clone(),
                     ));
-                    let row_ordered = self.binding.row_ordered(at);
-                    full_reads |= row_ordered || at > 0;
-                    let pipe: SharedPipeOp<TiForthTypes> = match &native_batch_end {
-                        Some(at_input_end) if at == 0 && !row_ordered => {
-                            Arc::new(NativeBatchSelection {
-                                pipe,
-                                at_input_end: at_input_end.clone(),
-                                hold: prime_hold.clone(),
-                            })
-                        }
-                        _ => Arc::new(pipe),
-                    };
+                    full_reads |= at > 0;
+                    let pipe: SharedPipeOp<TiForthTypes> = Arc::new(pipe);
                     #[cfg(test)]
                     let pipe = tiforth_sql_push::hooked(pipe, self.hooks.selection.as_ref());
                     pipe
@@ -5479,8 +5237,6 @@ impl SqlFragment {
             own_columns: own_columns.and_then(|mut stages| stages.pop()),
             fill,
             full_reads,
-            native_batch_end,
-            prime_hold,
             charge,
             meters,
             delivered,
@@ -5691,8 +5447,6 @@ impl SqlFragment {
             memory,
             fill,
             full_reads,
-            native_batch_end,
-            prime_hold,
             charge,
             meters,
             delivered,
@@ -5777,8 +5531,6 @@ impl SqlFragment {
             pages: 0,
             reported_eof: false,
             held: HeldError::default(),
-            native_batch_end,
-            prime_hold,
             fill,
             full_reads,
             charge,
@@ -5813,16 +5565,15 @@ impl SqlFragment {
             );
         }
         // The external-UDF session fixtures (TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on)
-        // also need the owning session and the output visitation order of this
-        // operator; they match this line to the one above by its ids and outputs.
+        // also need the owning session of this operator; they match this line
+        // to the one above by its ids and outputs.
         if std::env::var("TIFORTH_EXPERIMENT_SQL_SESSION_TRACE").as_deref() == Ok("on") {
             sql_proof_trace!(
-                "TiForth experimental SQL {} session {} outputs={} session={:?} order={:?}",
+                "TiForth experimental SQL {} session {} outputs={} session={:?}",
                 self.label,
                 self.ids,
                 outputs,
                 tidb_exprctx::Columns::connection_id(&self.binding.statement_policy.1),
-                self.binding.output_effect_order(),
             );
         }
         Ok(())
@@ -5878,11 +5629,6 @@ impl SqlFragment {
         if std::mem::take(&mut run.reads_held_until_next) {
             // The first Next: the tasks start reading, with its read limit.
             run.input.unlimit_reads();
-        }
-        if let Some(hold) = &run.prime_hold {
-            // The last Next's read stopped after the Selection: its output
-            // goes on to the Projection in this Next, as native's does.
-            hold.release();
         }
         let statement_run = run.run.as_mut().expect("an open run");
         let own_rows = {
@@ -5975,34 +5721,6 @@ impl SqlFragment {
                 break;
             }
             let Some(demand) = NonZeroUsize::new(limit.get().saturating_sub(req.num_rows())) else {
-                // Native Selection checks a full parent before the next
-                // physical row. At the end of a child chunk it reads and
-                // evaluates one new mask before that check can run again:
-                // the run goes on with one read at most, and its output
-                // waits for the next Next.
-                if run
-                    .native_batch_end
-                    .as_ref()
-                    .is_some_and(|end| end.load(Ordering::Relaxed))
-                {
-                    run.input.limit_reads(1);
-                    let reported = ctx.warning_count();
-                    let (input, hold) = (&run.input, run.prime_hold.as_deref());
-                    if let Some(hold) = hold {
-                        hold.priming(true);
-                    }
-                    let primed = statement_run
-                        .prime(&|| input.reads_held() || hold.is_some_and(PrimeHold::parked));
-                    if let Some(hold) = hold {
-                        hold.priming(false);
-                    }
-                    run.input.unlimit_reads();
-                    if let Err(error) = primed {
-                        let rows = req.num_rows();
-                        run.held
-                            .hold(error, rows, reported, read_failed(), statement, ctx)?;
-                    }
-                }
                 break;
             };
             remaining = demand;
@@ -6984,10 +6702,7 @@ mod batch_page_tests {
                 tidb_tiforth_statement::bind_page_floor(&statement, floor.clone()).unwrap();
             let nullable = result.result_type().nullable;
             let outputs = [
-                (
-                    "computed".into(),
-                    result.with_evaluation_mode(EvaluationMode::Vector),
-                ),
+                ("computed".into(), result),
                 ("borrowed".into(), number.clone()),
             ];
             let projection = Projection::<TiForthTypes>::build_bound(

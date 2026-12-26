@@ -183,7 +183,7 @@ enum Planning {
 /// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: whether it routes (R31) and the bound aggregate's shape. |
 /// | `tidb_enable_tmp_storage_on_oom` | snapshot | It decides the same spill action; the spill store itself is the lowering's. |
 /// | `tidb_max_chunk_size` | execution | Chunk sizes are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
-/// | `tidb_enable_vectorized_expression` | execution | The native executors read it per build; the lowering sets each bound expression's evaluation mode. |
+/// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | The HashAgg binding computes AVG's division with it; bound result types stay the plan's (README v2 item 7). |
 /// | session function capabilities (user variables, digest lookup) | snapshot | A call needing an absent service does not bind. |
 /// | page budget (the statement not registered with the memory arbitrator) | snapshot | Without it a route takes no page (R16). |

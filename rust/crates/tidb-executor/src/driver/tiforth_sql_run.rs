@@ -818,8 +818,7 @@ struct ReadService {
     // error its task's failure in input order (`NativeInput::in_order`).
     ordered: AtomicBool,
     // Lock order: the reader, then the run's outlet, then this state.
-    // Nothing calls into the outlet while holding it (`Outlet::prime` asks
-    // `held` under the outlet lock).
+    // Nothing calls into the outlet while holding it.
     state: Mutex<InputState>,
     dispatch: Arc<HostDispatch>,
     scope: Arc<ReaderScope>,
@@ -975,8 +974,8 @@ where
         }
         // The input number this task takes, recorded with the outlet once
         // the state lock is released: lock order is the outlet, then the
-        // read service (`Outlet::prime` asks `held` under the outlet lock),
-        // so nothing here calls into the outlet under `state`. Recording it
+        // read service, so nothing here calls into the outlet under
+        // `state`. Recording it
         // later is safe: no other task can finish this number, and this
         // task publishes nothing of it before it returns.
         let mut took = None;
@@ -1172,6 +1171,7 @@ impl<T> NativeInput<T> {
     }
 
     /// Whether a request waits for a read that the limit holds back.
+    #[cfg(test)]
     pub(in crate::driver::physical_builder) fn reads_held(&self) -> bool {
         lock(&self.service.state).held > 0
     }
@@ -1626,19 +1626,6 @@ impl StatementRound {
         self.step_scope.0.flush();
         let taken = taken?;
         Ok(taken.map(|(page, rows)| (page.batch.clone(), rows)))
-    }
-
-    /// Lets an on-demand run go on without taking a page, until a page is
-    /// there, the run ends, or `held()`: the run waits for a read its writer
-    /// holds back. Returns only once no step of the run runs; the run's
-    /// failure once it has ended.
-    pub(in crate::driver::physical_builder) fn prime(
-        &mut self,
-        held: &dyn Fn() -> bool,
-    ) -> Result<(), ExecError> {
-        let primed = self.run.scope.outlet.prime(held);
-        self.step_scope.0.flush();
-        primed
     }
 
     /// Writes the next delivered rows into `req`, counted in the route's
@@ -3724,25 +3711,14 @@ mod tests {
         }
     }
 
-    /// Pages 1..=`pages`, then the end. Counts reads; the read with ordinal
-    /// `hold.0` reports that it is inside the child and waits there until
-    /// released.
-    struct CountedRead {
+    /// Pages 1..=`pages`, then the end.
+    struct PageRead {
         pages: usize,
         served: usize,
-        reads: Arc<AtomicUsize>,
-        hold: Option<(usize, mpsc::Sender<()>, mpsc::Receiver<()>)>,
     }
 
-    impl NativeRead for CountedRead {
+    impl NativeRead for PageRead {
         fn read(&mut self) -> Result<Option<Page>, ExecError> {
-            let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Some((at, inside, release)) = &self.hold {
-                if *at == read {
-                    inside.send(()).unwrap();
-                    release.recv_timeout(TIMEOUT).unwrap();
-                }
-            }
             if self.served == self.pages {
                 return Ok(None);
             }
@@ -3757,184 +3733,6 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap()
             .value(0)
-    }
-
-    /// Passes the pages whose value `0` accepts, as a Selection that may
-    /// reject a whole page.
-    struct Keep(fn(i64) -> bool);
-
-    impl broken_pipeline::PipeOperator<TiForthTypes> for Keep {
-        fn name(&self) -> &str {
-            "keep"
-        }
-
-        fn pipe(
-            &self,
-            _: &TaskContext<TiForthTypes>,
-            _: TaskId,
-            input: Option<Batch>,
-        ) -> Result<OpOutput<Batch>, ArrowError> {
-            let page = input.expect("an input page");
-            Ok(if (self.0)(value(page.page())) {
-                OpOutput::PipeEven(page)
-            } else {
-                OpOutput::PipeSinkNeedsMore
-            })
-        }
-    }
-
-    /// An on-demand run of one task over `reader` and `pipe`, as the pull
-    /// route runs.
-    fn pull_run(
-        reader: CountedRead,
-        pipe: broken_pipeline::SharedPipeOp<TiForthTypes>,
-    ) -> (StatementRound, Arc<NativeInput<TiForthTypes>>) {
-        let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, on_demand());
-        let host = run.host("tidb-tiforth-pull-test", 1);
-        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(reader));
-        let input = host.input::<TiForthTypes>("pull child", reader);
-        let source = input.clone();
-        let sink = host.statement_outlet::<TiForthTypes>(1);
-        run.spawn(async move {
-            let pipeline = Pipeline::new(
-                "pull-test",
-                vec![PipelineChannel::new(source, vec![pipe])],
-                sink,
-            );
-            let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
-            drop(pipeline);
-            host.join().await;
-            result
-                .map(drop)
-                .map_err(|error| ExecError::internal(error.to_string()))
-        });
-        (run, input)
-    }
-
-    fn prime(run: &mut StatementRound, input: &NativeInput<TiForthTypes>) -> Result<(), ExecError> {
-        input.limit_reads(1);
-        let primed = run.prime(&|| input.reads_held());
-        input.unlimit_reads();
-        primed
-    }
-
-    fn running(run: &StatementRound) -> usize {
-        lock(&run.run.scope.outlet.state)
-            .help
-            .as_ref()
-            .map_or(0, |help| help.running)
-    }
-
-    // The batched Selection's prime: one read, whose page (if any survives)
-    // waits for the next take; a rejected page leaves the run waiting for
-    // a read that prime holds back. Nothing runs between the calls.
-    #[test]
-    fn prime_releases_one_read_and_delivers_nothing() {
-        for no_inline in [false, true] {
-            let reads = Arc::new(AtomicUsize::new(0));
-            let reader = CountedRead {
-                pages: 5,
-                served: 0,
-                reads: reads.clone(),
-                hold: None,
-            };
-            // Odd values survive.
-            let (mut run, input) = pull_run(reader, Arc::new(Keep(|value| value % 2 == 1)));
-            run.run
-                .scope
-                .outlet
-                .jobs
-                .no_inline
-                .store(no_inline, Ordering::SeqCst);
-            let settled = |run: &StatementRound, wanted: usize, what: &str| {
-                std::thread::sleep(Duration::from_millis(5));
-                assert_eq!(reads.load(Ordering::SeqCst), wanted, "{what}");
-                assert_eq!(running(run), 0, "{what}: a step still runs");
-            };
-            let (first, _) = run.take(1).unwrap().unwrap();
-            assert_eq!(value(&first), 1);
-            settled(&run, 1, "the first take");
-            // Read 2 is rejected: the run then waits for read 3.
-            prime(&mut run, &input).unwrap();
-            settled(&run, 2, "prime released one read");
-            assert!(lock(&run.run.scope.outlet.state).page.is_none());
-            let (third, _) = run.take(1).unwrap().unwrap();
-            assert_eq!(value(&third), 3);
-            settled(&run, 3, "the held read ran in the next take");
-            prime(&mut run, &input).unwrap();
-            settled(&run, 4, "prime released one read");
-            let (fifth, _) = run.take(1).unwrap().unwrap();
-            assert_eq!(value(&fifth), 5);
-            // Read 6 is the end: the run finishes in prime.
-            prime(&mut run, &input).unwrap();
-            settled(&run, 6, "prime read the end");
-            assert!(run.take(1).unwrap().is_none());
-            settled(&run, 6, "no read after the end");
-        }
-        // A surviving page stops prime and waits for the next take.
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reader = CountedRead {
-            pages: 3,
-            served: 0,
-            reads: reads.clone(),
-            hold: None,
-        };
-        let (mut run, input) = pull_run(reader, Arc::new(Keep(|_| true)));
-        let (first, _) = run.take(1).unwrap().unwrap();
-        assert_eq!(value(&first), 1);
-        prime(&mut run, &input).unwrap();
-        assert_eq!(reads.load(Ordering::SeqCst), 2);
-        assert!(
-            lock(&run.run.scope.outlet.state).page.is_some(),
-            "the page waits"
-        );
-        let (second, _) = run.take(1).unwrap().unwrap();
-        assert_eq!(value(&second), 2);
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "take delivered the primed page"
-        );
-    }
-
-    // A kill while prime's read is inside the native child: prime returns
-    // the kill only once the read has returned, whether the read runs on
-    // the waiting writer or on the run's lane.
-    #[test]
-    fn a_kill_during_prime_waits_for_the_running_read() {
-        for no_inline in [false, true] {
-            let (inside, entered) = mpsc::channel();
-            let (release, held) = mpsc::channel();
-            let reader = CountedRead {
-                pages: 5,
-                served: 0,
-                reads: Arc::default(),
-                hold: Some((2, inside, held)),
-            };
-            let (mut run, input) = pull_run(reader, Arc::new(Keep(|_| true)));
-            let outlet = run.run.scope.outlet.clone();
-            outlet.jobs.no_inline.store(no_inline, Ordering::SeqCst);
-            run.take(1).unwrap().unwrap();
-            let returned = Arc::new(AtomicBool::new(false));
-            let seen = returned.clone();
-            let killer = std::thread::spawn(move || {
-                entered.recv_timeout(TIMEOUT).unwrap();
-                outlet.interrupt(ExecError::internal("killed"));
-                std::thread::sleep(Duration::from_millis(50));
-                let early = seen.load(Ordering::SeqCst);
-                release.send(()).unwrap();
-                early
-            });
-            let primed = prime(&mut run, &input);
-            returned.store(true, Ordering::SeqCst);
-            assert!(
-                !killer.join().unwrap(),
-                "prime returned while its read was inside the child"
-            );
-            assert!(primed.is_err(), "prime did not return the kill");
-            assert_eq!(running(&run), 0);
-        }
     }
 
     // A native page allocated by the statement's TiForth allocator, as a
@@ -4389,18 +4187,36 @@ mod tests {
         }
     }
 
+    /// An on-demand run of one task over one page and [`External`], as the
+    /// pull route runs.
     fn external_run(delay: Option<Duration>) -> StatementRound {
-        let reader = CountedRead {
+        let statement = crate::StatementMemory::default();
+        let run = StatementRound::open(&statement, 7, on_demand());
+        let host = run.host("tidb-tiforth-pull-test", 1);
+        let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(PageRead {
             pages: 1,
             served: 0,
-            reads: Arc::default(),
-            hold: None,
-        };
-        let external = External {
+        }));
+        let input = host.input::<TiForthTypes>("pull child", reader);
+        let sink = host.statement_outlet::<TiForthTypes>(1);
+        let external: broken_pipeline::SharedPipeOp<TiForthTypes> = Arc::new(External {
             delay,
             parked: Mutex::default(),
-        };
-        pull_run(reader, Arc::new(external)).0
+        });
+        run.spawn(async move {
+            let pipeline = Pipeline::new(
+                "pull-test",
+                vec![PipelineChannel::new(input, vec![external])],
+                sink,
+            );
+            let result = host.run(&pipeline, 1, &context::<TiForthTypes>()).await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| ExecError::internal(error.to_string()))
+        });
+        run
     }
 
     // The event wakes the run: the waiting writer polls the producer once

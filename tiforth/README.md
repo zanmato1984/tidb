@@ -57,7 +57,7 @@ The fixture observers only act when their harness enables them.
 | `tidb-executor/src/tiforth_window_tcp_probe.rs` | `TIFORTH_WINDOW_TCP_TRACE` (cancel arm: `TIFORTH_WINDOW_TCP_CANCEL`) |
 | `tidb-executor/src/tiforth_hashjoin_tcp_probe.rs` | `TIFORTH_HASHJOIN_TCP_TRACE` (cancel arm: `TIFORTH_HASHJOIN_TCP_CANCEL`) |
 | `TIFORTH_HASHJOIN_PHYSICAL` trace line | inside a traced row-corpus subject |
-| the session line after each `... opened ...` route line (`TiForth experimental SQL <label> session <ids> outputs=<n> session=... order=...`) | `TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on` (external-UDF session fixtures) |
+| the session line after each `... opened ...` route line (`TiForth experimental SQL <label> session <ids> outputs=<n> session=...`) | `TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on` (external-UDF session fixtures) |
 | row executor, budget and wire traces | `TIFORTH_ROW_*`, `TIFORTH_WIRE_*` of TiForth's host-test runners |
 
 ## Further reading

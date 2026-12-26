@@ -215,7 +215,6 @@ fn projection_stage(id: i32, outputs: Vec<(String, BoundExpression)>) -> Fragmen
     let operator = StageOperator::Projection {
         outputs,
         requirements: Default::default(),
-        output_effect_order: OutputEffectOrder::RowMajor,
     };
     FragmentStage::new(id, operator)
 }
@@ -3539,7 +3538,7 @@ fn pull_reopen_without_close_joins_the_previous_run() {
             rows
         };
         executor.open().unwrap();
-        // Part of the input: a primed read may still be running.
+        // Part of the input.
         let first = drain(&mut executor, Some(1));
         executor.open().unwrap();
         let second = drain(&mut executor, None);

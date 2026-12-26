@@ -748,13 +748,12 @@ impl Drop for HelpMarks {
     }
 }
 
-/// The waiting writer's demand on an outlet, from `take` or `prime` until
-/// it returns. It opens an on-demand run's gate while no page is there, and
-/// the writer counts as an idle waiting thread while it can take the run's
-/// work. Withdrawing it, under the lock that decides to return or on drop,
-/// hands what was left to this thread to the lanes and the pool in that
-/// lock (an on-demand run's gate is closed then: it waits for the next
-/// `take`).
+/// The waiting writer's demand on an outlet, from `take` until it returns.
+/// It opens an on-demand run's gate while no page is there, and the writer
+/// counts as an idle waiting thread while it can take the run's work.
+/// Withdrawing it, under the lock that decides to return or on drop, hands
+/// what was left to this thread to the lanes and the pool in that lock (an
+/// on-demand run's gate is closed then: it waits for the next `take`).
 struct WriterDemand<'a> {
     outlet: Option<&'a Outlet>,
     // Counted in `RunHelp::idle`. A waiting thread counted there must take
@@ -1708,70 +1707,6 @@ impl Outlet {
             if state.pending_releases.is_empty() && state.killed_pages.is_none() {
                 return;
             }
-        }
-    }
-
-    /// The writer lets an on-demand run go on without taking a page: as
-    /// [`Self::take`] waits, but it returns, leaving any page for the next
-    /// `take`, once a page is there, the run has ended, or `held()`: the run
-    /// waits for a read the writer holds back. Like `take` it returns only
-    /// once no step of the run runs. A run that failed returns its error.
-    fn prime(&self, held: &dyn Fn() -> bool) -> Result<(), ExecError> {
-        // As in `take`: the demand is withdrawn under the lock that decides
-        // to return, so no step starts after that, and on every return.
-        let mut demand = WriterDemand::enter(self);
-        let mut state = lock(&self.state);
-        loop {
-            if let Some(missing) = self.deficit(&mut state) {
-                drop(state);
-                missing.submit();
-                state = lock(&self.state);
-                continue;
-            }
-            let delivered = state.holds_rows();
-            let terminal = state.finished || state.closed;
-            // Lock order: the outlet, then the read service's state
-            // (`ReadService::state`).
-            let stop = delivered || terminal || held();
-            if stop {
-                if state
-                    .help
-                    .as_ref()
-                    .is_some_and(|help| help.on_demand && help.running > 0)
-                {
-                    // As in `take`: this wait takes no work.
-                    if let Some(handoff) = demand.stand_by(&mut state) {
-                        drop(state);
-                        handoff.submit();
-                        state = lock(&self.state);
-                        continue;
-                    }
-                    state = self
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    continue;
-                }
-                let handoff = demand.withdraw(&mut state);
-                let error = (terminal && !delivered)
-                    .then(|| state.error.clone())
-                    .flatten();
-                drop(state);
-                if let Some(handoff) = handoff {
-                    handoff.submit();
-                }
-                return error.map_or(Ok(()), |error| Err(Arc::unwrap_or_clone(error)));
-            }
-            demand.resume(&mut state);
-            let helped;
-            (state, helped) = self.help(state);
-            if helped {
-                continue;
-            }
-            state = self
-                .changed
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 

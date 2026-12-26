@@ -128,6 +128,23 @@ fn read_all(executor: &mut dyn Executor) -> Vec<(i64, i64)> {
     }
 }
 
+/// `binding` as one Selection of the child rows whose first column is below
+/// `cut`.
+fn keep_below(binding: &mut Binding, child: &ChildRows, cut: BoundExpression) {
+    let fields = input_fields(child).unwrap();
+    let input = LogicalSchema::new(&fields).unwrap();
+    let below = [BoundExpression::column(0, input).unwrap(), cut];
+    let predicate = BoundExpression::call(ScalarFunction::LtI64, below).unwrap();
+    binding.output_schema = Arc::new(input_schema(&fields));
+    binding.stages = vec![selection_stage(3, vec![predicate])];
+}
+
+/// The value `keep_below` compares with.
+fn cut_at(child: &ChildRows, cut: i64) -> BoundExpression {
+    let ty = input_fields(child).unwrap()[0].sql_type;
+    BoundExpression::literal(ty, Scalar::I64(Some(cut))).unwrap()
+}
+
 fn retained() -> Result<(Child, Bindings), ExecError> {
     Ok((Child::Retained, Bindings::default()))
 }
@@ -204,11 +221,9 @@ fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
                 let mut page = executor.new_chunk();
                 executor.next(&mut page).unwrap();
                 assert_eq!(writer_rows(&page).collect::<Vec<_>>(), expected[..32]);
-                // Row 32 fills the parent exactly at the child chunk boundary.
-                // Native SelectionExec reads and filters the next chunk before
-                // it checks the full parent at the next physical row. The
-                // fused path holds that chunk before Projection until Next.
-                assert_eq!(counts.seen(), [1, 2, 0, 0]);
+                // Row 32 fills the parent: the next chunk waits for the next
+                // Next.
+                assert_eq!(counts.seen(), [1, 1, 0, 0]);
             } else {
                 assert_eq!(read_all(&mut *executor), expected, "round {round}");
             }
@@ -222,13 +237,13 @@ fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
             // One floor, one child chunk, no new attached trackers per open.
             assert_eq!(trackers(), initial + 2);
             if round == 0 {
-                assert_eq!(counts.seen(), [1, 2, 1, 0]);
+                assert_eq!(counts.seen(), [1, 1, 1, 0]);
             }
         }
         drop(executor);
         // Early close makes no further request. Each complete round reads
-        // two chunks, observes EOF while priming and asks again on Next.
-        assert_eq!(counts.seen(), [257, 2 + 256 * 4, 257, 1]);
+        // two chunks and the end.
+        assert_eq!(counts.seen(), [257, 1 + 256 * 3, 257, 1]);
         assert_eq!(lock(&counts.lanes).len(), 1);
     });
 }
@@ -331,24 +346,16 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
     let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let child = ChildRows::new(&meta, &counts, 0);
-    let fields = input_fields(&child).unwrap();
-    let input = LogicalSchema::new(&fields).unwrap();
     let bound = BoundExpression::runtime_input(
         RuntimeInputKind::Correlated,
         0,
         ResultType {
-            sql_type: fields[0].sql_type,
+            sql_type: input_fields(&child).unwrap()[0].sql_type,
             nullable: false,
         },
     )
     .unwrap();
-    let lt = BoundExpression::call(
-        ScalarFunction::LtI64,
-        [BoundExpression::column(0, input).unwrap(), bound],
-    )
-    .unwrap();
-    binding.output_schema = Arc::new(input_schema(&fields));
-    binding.stages = vec![selection_stage(3, vec![lt])];
+    keep_below(&mut binding, &child, bound);
     let mut cut = -20;
     let before = inner::build_counts();
     let mut executor = binding.reopenable_executor(
@@ -386,10 +393,12 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
 #[test]
 fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     let statement = crate::StatementMemory::default();
-    let (binding, meta) = fixture(&statement);
+    let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let mut child = ChildRows::new(&meta, &counts, 0);
     child.fail_on_read = Some(4);
+    let cut = cut_at(&child, 40);
+    keep_below(&mut binding, &child, cut);
     let mut executor = binding.reopenable_executor(
         Some(Box::new(child)),
         Box::new(retained),
@@ -401,10 +410,11 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     let baseline = statement.bytes_consumed();
     executor.open().unwrap();
     let mut req = executor.new_chunk();
-    for _ in 0..2 {
+    for rows in [32, 8] {
         executor.next(&mut req).unwrap();
-        assert_eq!(req.num_rows(), 32);
+        assert_eq!(req.num_rows(), rows);
     }
+    // The second Next read the child to its end to fill its chunk.
     assert_eq!(counts.seen(), [1, 3, 0, 0]);
     let error = executor.next(&mut req).unwrap_err();
     assert!(format!("{error:?}").contains("inner input data error"));
@@ -412,7 +422,7 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     assert_eq!(counts.seen(), [1, 4, 1, 0]);
     assert_eq!(statement.bytes_consumed(), baseline);
     executor.open().unwrap();
-    assert_eq!(read_all(&mut *executor).len(), 64);
+    assert_eq!(read_all(&mut *executor).len(), 40);
     executor.close().unwrap();
     assert_eq!(counts.seen(), [2, 8, 2, 0]);
     assert_eq!(statement.bytes_consumed(), baseline);
@@ -423,11 +433,13 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
 #[test]
 fn a_failed_read_fails_the_next_that_holds_rows() {
     let statement = crate::StatementMemory::default();
-    let (binding, meta) = fixture(&statement);
+    let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let mut child = ChildRows::new(&meta, &counts, 0);
-    // The read after the first 32 rows, in the same Next.
+    // The first read leaves 20 rows; the second is in the same Next.
     child.fail_on_read = Some(2);
+    let cut = cut_at(&child, 20);
+    keep_below(&mut binding, &child, cut);
     let mut executor = binding.reopenable_executor(
         Some(Box::new(child)),
         Box::new(retained),

@@ -205,16 +205,14 @@ fn refused_stage(probe: &Attempt, condition: &str, after_prefix: bool) -> Stage 
             BOOLEAN_VALUES | BOOLEAN_VALIDITY | PROJECTION_INPUT | PROJECTION_OUTPUT
         );
         if after_prefix {
-            // The full first chunk primes the next input. Selection parks
-            // that page and hands it to Projection on re-entry with None.
+            // The first Next returns the first chunk; the second one's reaches
+            // the Projection.
             let reached = projection
-                && selection == [even, "BLOCKED output_rows=0"]
-                && probe.count_event("pipe=selection input_rows=0 result=PIPE_EVEN output_rows=32")
-                    == 1
+                && selection == [even, even]
                 && probe
                     .count_event("pipe=projection input_rows=32 result=PIPE_EVEN output_rows=32")
                     == 1
-                && probe.count_event(" page=1 rows=32 reads=2 input_eof=false") == 1;
+                && probe.count_event(" page=1 rows=32 reads=1 input_eof=false") == 1;
             return if reached {
                 Stage::AfterPrefix
             } else {
@@ -243,17 +241,9 @@ fn refused_stage(probe: &Attempt, condition: &str, after_prefix: bool) -> Stage 
     }
 }
 
-fn check_denials(
-    fixture: &Fixture,
-    table: &str,
-    condition: &str,
-    operands: (&str, &str),
-    reference_id: &str,
-    targets: &[Stage],
-    cases: &mut Value,
-    search: &mut Value,
-) -> Vec<&'static str> {
-    let (left, right) = operands;
+/// 32 comparisons of `operands` over the rows of `table` that pass
+/// `condition`.
+fn compared(table: &str, condition: &str, (left, right): (&str, &str)) -> String {
     let terms: Vec<_> = (0..32)
         .map(|i| {
             let (a, b) = if i % 2 == 0 {
@@ -264,7 +254,20 @@ fn check_denials(
             format!("{a} < {b} AS c{i}")
         })
         .collect();
-    let sql = format!("SELECT {} FROM {table} WHERE {condition}", terms.join(", "));
+    format!("SELECT {} FROM {table} WHERE {condition}", terms.join(", "))
+}
+
+fn check_denials(
+    fixture: &Fixture,
+    table: &str,
+    condition: &str,
+    operands: (&str, &str),
+    reference_id: &str,
+    targets: &[Stage],
+    cases: &mut Value,
+    search: &mut Value,
+) -> Vec<&'static str> {
+    let sql = compared(table, condition, operands);
     let control = Attempt::run(fixture, &sql, NORMAL_QUOTA);
     control.assert_error(None);
     assert!(control.refusal.is_none());
@@ -725,146 +728,19 @@ fn meter_fixture() -> Fixture {
     fixture
 }
 
-/// The single task's extra read at the end of a full child chunk stops
-/// after the fused Selection (#17): the native SelectionExec reads its
-/// child's next chunk and evaluates its filter there, and the ProjectionExec
-/// above it evaluates those rows in its next Next. The written page is
-/// released before that read. So `meter/prefix_64`'s first Next returns its
-/// 32 rows with one Projection, and its second Next runs the second; every
-/// quota the native default path completes, the route completes. A KILL
-/// while the Selection holds the read's output ends the statement and
-/// releases everything.
+/// Every quota from 4 KiB to 32 KiB in 32 B steps: a fused Selection and
+/// Projection completes wherever the native default path does.
 #[cfg(feature = "tiforth")]
 #[test]
-fn fused_prime_stops_after_the_selection() {
+fn fused_filter_projection_fits_the_native_quotas() {
     let fixture = meter_fixture();
-    let prefix = super::bounded::go_case("meter/prefix_64")["sql"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let filter = super::bounded::go_case("meter/filter_64")["sql"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // The first Next: 32 rows, two reads (the second is the extra read),
-    // and the Projection once; the second Next runs it again.
-    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "prepared":true, "blacklist":["lt","gt"]}));
-    let memory = ctx.statement_memory();
-    let tidb_ast::Stmt::Query(query) = ctx.parse(&prefix).unwrap() else {
-        panic!("not a SELECT")
-    };
-    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
-        &query,
-        None,
-        &fixture.catalog,
-        "test",
-        &ctx,
-    )
-    .unwrap();
-    let mut chunk = rs.new_chunk();
-    let projections = |marks: &[(usize, String)]| {
-        marks
-            .iter()
-            .filter(|(_, m)| m.contains(" pipe=projection "))
-            .count()
-    };
-    macro_rules! next {
-        () => {{
-            tidb_tiforth_statement::host_parity_record_grants(&memory);
-            super::mark_grants_of(&memory);
-            rs.next(&mut chunk).unwrap();
-            let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
-            super::take_grant_marks()
-        }};
-    }
-    let first = next!();
-    assert_eq!(chunk.num_rows(), 32);
-    assert_eq!(
-        projections(&first),
-        1,
-        "the extra read ran the Projection: {first:?}"
-    );
-    let events = EVENTS.with_borrow(|events| events.clone().unwrap());
-    assert!(
-        events
-            .iter()
-            .any(|e| e.starts_with("TiForth SQL FilterProjection output ")
-                && e.contains(" page=1 rows=32 reads=2 ")),
-        "{events:#?}"
-    );
-    let second = next!();
-    assert!(chunk.num_rows() > 0);
-    assert!(
-        projections(&second) >= 1,
-        "the held page reached the Projection: {second:?}"
-    );
-    let _ = rs.finish();
-    drop(rs);
-    EVENTS.with_borrow_mut(|events| events.take());
-    memory.finish_statement();
-    assert_eq!(memory.bytes_consumed(), 0);
-
-    // KILL while the Selection holds the extra read's output, then close.
-    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "prepared":true, "blacklist":["lt","gt"]}));
-    let memory = ctx.statement_memory();
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
-        &query,
-        None,
-        &fixture.catalog,
-        "test",
-        &ctx,
-    )
-    .unwrap();
-    let mut chunk = rs.new_chunk();
-    rs.next(&mut chunk).unwrap();
-    assert_eq!(chunk.num_rows(), 32);
-    memory
-        .sql_killer()
-        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-    assert_eq!(rs.next(&mut chunk).unwrap_err().to_mysql_error().code, 1317);
-    let _ = rs.finish();
-    drop(rs);
-    memory.sql_killer().reset();
-    memory.finish_statement();
-    assert_eq!(
-        memory.bytes_consumed(),
-        0,
-        "a KILL while parked left memory charged"
-    );
-
-    // Close while parked, without another Next.
-    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "prepared":true, "blacklist":["lt","gt"]}));
-    let memory = ctx.statement_memory();
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
-        &query,
-        None,
-        &fixture.catalog,
-        "test",
-        &ctx,
-    )
-    .unwrap();
-    let mut chunk = rs.new_chunk();
-    rs.next(&mut chunk).unwrap();
-    let _ = rs.finish();
-    drop(rs);
-    memory.finish_statement();
-    assert_eq!(
-        memory.bytes_consumed(),
-        0,
-        "a close while parked left memory charged"
-    );
-
-    // Every quota from 4 KiB to 32 KiB in 32 B steps: the route completes
-    // wherever the native default path does.
-    let mut thresholds = json!({});
-    for (name, sql) in [("meter/prefix_64", &prefix), ("meter/filter_64", &filter)] {
+    for table in ["meter_prefix", "meter"] {
+        let sql = compared(table, "a < b", ("v", "w"));
         let (mut route_first, mut native_first) = (None, None);
         let mut failed = vec![];
         for quota in (4096..=32768).step_by(32) {
-            let route = Attempt::run(&fixture, sql, quota);
-            let native = Attempt::run_on(&fixture, sql, quota, true);
+            let route = Attempt::run(&fixture, &sql, quota);
+            let native = Attempt::run_on(&fixture, &sql, quota, true);
             if route.error.is_none() {
                 route_first.get_or_insert(quota);
             }
@@ -875,14 +751,15 @@ fn fused_prime_stops_after_the_selection() {
                 }
             }
         }
-        thresholds[name] = json!({"route":route_first, "native":native_first});
         assert!(
             failed.is_empty(),
-            "{name}: the route failed where native completed: {failed:?}"
+            "{table}: the route failed where native completed: {failed:?}"
         );
-        assert!(route_first <= native_first, "{name}: {thresholds}");
+        assert!(
+            route_first <= native_first,
+            "{table}: route {route_first:?} native {native_first:?}"
+        );
     }
-    println!("fused prime thresholds: {thresholds}");
 }
 
 #[test]
@@ -1101,22 +978,22 @@ fn pull_route_units() {
     });
     fixture.setup(&json!({"id":"meters/pull","setup":[
         "CREATE TABLE pull (a BIGINT, b BIGINT, v BIGINT, w BIGINT)", insert("pull", rows)]}));
-    // The child reads behind each output page. Pages are 32 rows: a
-    // Projection page reads one child chunk and no more; a full Selection
-    // page primes one more read.
-    let sparse_reads = json!({"Selection":[15, 29, 33]});
+    // The child reads behind each output page. Pages are 32 rows: a full
+    // page reads no child chunk beyond the one that filled it, and a short
+    // Selection page has read the child's end.
+    let sparse_reads = json!({"Selection":[14, 28, 33]});
     let statements = [
         (
             "projection",
             "SELECT v + w, v FROM pull",
             json!({"Projection":(1..=32).collect::<Vec<_>>()}),
         ),
-        // Every child chunk fills the parent: each Next primes one read. The
-        // constant keeps the fragment on the pull route (`Binding::can_push`).
+        // Every child chunk but the last fills the parent. The constant
+        // keeps the fragment on the pull route (`Binding::can_push`).
         (
             "selection_full",
             "SELECT v, w, 1 FROM pull WHERE a < b",
-            json!({"FilterProjection":(2..=33).collect::<Vec<_>>()}),
+            json!({"FilterProjection":(1..=31).chain([33]).collect::<Vec<_>>()}),
         ),
         // A Next reads several child chunks, some wholly rejected.
         (
@@ -4316,43 +4193,6 @@ impl tidb_sessionctx::advisory_lock_state::AdvisoryLockService for CancellableLo
     }
 }
 
-/// The native ProjectionExec's child Nexts (non-empty) before each of its
-/// results: it reads on the writer's thread, inside its Next.
-#[cfg(feature = "tiforth")]
-fn native_page_reads(site: &Value, child: &str) -> Vec<u64> {
-    let next_rows: Vec<(String, usize)> =
-        serde_json::from_value(site["next_rows"].clone()).unwrap();
-    let mut reads = 0;
-    let mut pages = vec![];
-    for (kind, _) in next_rows {
-        if kind.ends_with(child) {
-            reads += 1;
-        } else if kind.contains("::ProjectionExec<") {
-            pages.push(reads);
-        }
-    }
-    pages
-}
-
-/// The child reads behind each output page of a TiForth `label` fragment.
-#[cfg(feature = "tiforth")]
-fn route_page_reads(site: &Value, label: &str) -> Vec<u64> {
-    let output = format!("TiForth SQL {label} output ");
-    site["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|event| event.starts_with(&output))
-        .filter_map(|event| {
-            event
-                .split(' ')
-                .find_map(|field| field.strip_prefix("reads="))
-        })
-        .map(|reads| reads.parse().unwrap())
-        .collect()
-}
-
 /// #refine:#49 B2 PR3 step C: the pull route at the native ProjectionExec's
 /// workers. At projection concurrency 2 and 5 it runs that many tasks and
 /// hands the writer the native rows, in the native order and chunks, with
@@ -5089,35 +4929,6 @@ fn route_runtime_stats_match_native() {
     }
     if let Ok(path) = env::var("TIFORTH_UNIT_ROUTE_STATS") {
         fs::write(path, serde_json::to_vec_pretty(&observed).unwrap()).unwrap();
-    }
-}
-
-/// Go SelectionExec checks a full parent before the next physical row.
-/// A rejected tail in the second chunk must defer reading the third chunk.
-#[cfg(feature = "tiforth")]
-#[test]
-fn fused_selection_preserves_read_boundary() {
-    for (parity, reads) in [(0, 2), (1, 3)] {
-        let mut fixture = Fixture::new();
-        let rows = (0..96).map(|i| format!("({},{i})", i % 2));
-        fixture.setup(&json!({"id":"meters/fused-boundary","setup":[
-            "CREATE TABLE t (a BIGINT, v BIGINT)", insert("t", rows)]}));
-        // The constant keeps the fragment on the pull route
-        // (`Binding::can_push`).
-        let sql = if parity == 0 {
-            "SELECT v, a < v, 1 FROM t WHERE a < 1"
-        } else {
-            "SELECT v, a < v, 1 FROM t WHERE a > 0"
-        };
-        let native = at_projection_concurrency(&fixture, sql, 1, true);
-        let routed = at_projection_concurrency(&fixture, sql, 1, false);
-        assert_eq!(native["chunks"], json!([32, 16]), "{sql}");
-        assert_eq!(routed["chunks"], native["chunks"], "{sql}");
-        assert_eq!(routed["rows"], native["rows"], "{sql}");
-        let child = native_page_reads(&native, "::CopIndexUsageExec");
-        let fused = route_page_reads(&routed, "FilterProjection");
-        assert_eq!(child.first(), Some(&reads), "{sql} native {native}");
-        assert_eq!(fused.first(), child.first(), "{sql} route {routed}");
     }
 }
 

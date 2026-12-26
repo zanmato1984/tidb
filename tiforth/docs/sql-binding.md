@@ -184,12 +184,8 @@ host Chunk between the two. The native writer produces MySQL fields and rows.
 Native RU metrics count the width of the Selection's input even when the
 output width differs.
 
-When a full parent chunk ends at the child batch boundary, the writer
-releases the copied page before reading one more batch. For a batched
-Selection under Projection, this read stops after Selection. Any survivors
-stay with Selection until the next `Next` resumes the pipe and runs
-Projection. Closing the run releases a parked batch even when the caller
-never asks for more rows.
+A full parent chunk ends the `Next`: no further batch is read before the next
+`Next` asks for rows.
 
 ## A once-started SELECT with bounded result delivery
 
