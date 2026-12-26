@@ -164,6 +164,22 @@ impl SinkOperator<TiForthTypes> for TracedBuild {
 struct TracedProbe {
     probe: HashJoinProbe,
     trace: GroupTrace,
+    // The rows it handed on while probing. The rows of the partitions it
+    // wrote leave later, from its implicit source, which restores them.
+    handed_on: Arc<AtomicUsize>,
+}
+
+impl TracedProbe {
+    fn count(&self, output: &Result<OpOutput<Batch>, ArrowError>) {
+        if let Ok(
+            OpOutput::PipeEven(page)
+            | OpOutput::SourcePipeHasMore(page)
+            | OpOutput::Finished(Some(page)),
+        ) = output
+        {
+            self.handed_on.fetch_add(page.len(), Ordering::Relaxed);
+        }
+    }
 }
 
 impl PipeOperator<TiForthTypes> for TracedProbe {
@@ -178,7 +194,9 @@ impl PipeOperator<TiForthTypes> for TracedProbe {
         page: Option<Batch>,
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let spent = self.trace.times.as_ref().map(|times| &times.probe);
-        TaskTimes::timed(spent, task, || self.probe.pipe(ctx, task, page))
+        let output = TaskTimes::timed(spent, task, || self.probe.pipe(ctx, task, page));
+        self.count(&output);
+        output
     }
 
     fn has_drain(&self) -> bool {
@@ -191,7 +209,9 @@ impl PipeOperator<TiForthTypes> for TracedProbe {
         task: ThreadId,
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let spent = self.trace.times.as_ref().map(|times| &times.probe);
-        TaskTimes::timed(spent, task, || self.probe.drain(ctx, task))
+        let output = TaskTimes::timed(spent, task, || self.probe.drain(ctx, task));
+        self.count(&output);
+        output
     }
 
     fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
@@ -703,6 +723,7 @@ fn executor(
         tracker: None,
         reopened: reopen.then(ReopenRounds::default),
         spill: None,
+        handed_on: Arc::default(),
         meta,
         opened: false,
         run: None,
@@ -737,6 +758,8 @@ struct SqlHashJoin {
     tracker: Option<Arc<tidb_memory::Tracker>>,
     reopened: Option<ReopenRounds>,
     spill: Option<Arc<NativeSpill>>,
+    // `TracedProbe::handed_on`, this open's.
+    handed_on: Arc<AtomicUsize>,
     meta: ExecutorMeta,
     opened: bool,
     run: Option<StatementRound>,
@@ -901,6 +924,8 @@ impl Executor for SqlHashJoin {
         let statement = host.statement().clone();
         let template = self.template.clone();
         let warnings = self.warnings.clone();
+        self.handed_on = Arc::default();
+        let handed_on = self.handed_on.clone();
         let producer = async move {
             let produced = async {
                 let spilling = spill.map(|service| {
@@ -969,6 +994,7 @@ impl Executor for SqlHashJoin {
                 pipes.push(Arc::new(TracedProbe {
                     probe,
                     trace: trace(Stage::Probe),
+                    handed_on,
                 }));
                 let pipeline = Pipeline::new(
                     "join-probe",
@@ -1047,8 +1073,9 @@ impl Executor for SqlHashJoin {
             service.drain();
             let (writes, reads, peak, live) = service.stats();
             eprintln!(
-                "HASHJOIN spill id={} writes={writes} reads={reads} peak={peak} live={live}",
-                self.id
+                "HASHJOIN spill id={} writes={writes} reads={reads} peak={peak} live={live} before_restore={}",
+                self.id,
+                self.handed_on.load(Ordering::Relaxed)
             );
         }
         let account = self.statement.tiforth_account();
