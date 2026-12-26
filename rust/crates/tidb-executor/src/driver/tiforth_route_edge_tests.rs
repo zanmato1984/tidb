@@ -943,76 +943,131 @@ fn concurrent_projection_builds_share_the_native_registry() {
     });
 }
 
-/// One prepared statement whose HashAgg reads a parameter as a COUNT
-/// argument, grouped by a key a parameter computes, executed with other
-/// values each time (#refine:#189 D1): each execution's rows are those of
-/// the switch-off run with its values. The cached plan keeps no aggregate
-/// binding of an earlier execution's value (`PlannedAggregate::per_execution`),
-/// and the key's Projection reads its parameter as a runtime input.
+/// Prepared statements whose HashAgg reads parameters, executed with other
+/// values each time (#refine:#189 D1): each execution's rows and warnings are
+/// those of the switch-off run with its values. The cached plan keeps where it
+/// reads a value, not the value or a statement, and the aggregate binds again
+/// only for values it binds in another way.
 #[test]
 fn a_cached_hash_agg_reads_each_executions_parameters() {
-    const SQL: &str = "SELECT k, COUNT(?) FROM (SELECT b + ? AS k FROM t) s GROUP BY k ORDER BY k";
+    let int = Datum::Int;
+    let text = |text: &str| Datum::new_string_datum(text);
+    // Per execution: its values, and whether its HashAgg is bound for it.
+    let cases = [
+        // A COUNT binds by whether its value is NULL. The key's Projection
+        // reads its own parameter.
+        (
+            "SELECT k, COUNT(?) FROM (SELECT b + ? AS k FROM t) s GROUP BY k ORDER BY k",
+            2,
+            [
+                (vec![int(7), int(0)], true),
+                (vec![int(8), int(10)], false),
+                (vec![Datum::Null, int(20)], true),
+            ],
+        ),
+        // Two parameters that are equal in the execution that binds them.
+        (
+            "SELECT /*+ HASH_AGG() */ b, MAX(?), MIN(?) FROM (SELECT b FROM t LIMIT 10) s GROUP BY b ORDER BY b",
+            2,
+            [
+                (vec![int(5), int(5)], true),
+                (vec![int(5), int(6)], false),
+                (vec![int(8), int(7)], false),
+            ],
+        ),
+        // The aggregate holds its percentage. Each execution warns of a text
+        // that is no integer.
+        (
+            "SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(b, ?) FROM t",
+            1,
+            [
+                (vec![text("50x")], true),
+                (vec![text("50x")], false),
+                (vec![text("99x")], true),
+            ],
+        ),
+        // Each execution warns of its own cut result.
+        (
+            "SELECT /*+ HASH_AGG() */ GROUP_CONCAT(b, ?) FROM (SELECT b FROM t LIMIT 10) s",
+            1,
+            [
+                (vec![int(5)], true),
+                (vec![int(6)], true),
+                (vec![int(6)], true),
+            ],
+        ),
+    ];
     let mut fixture = Fixture::new();
-    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 45);
-    let ctx = fixture.ctx_with(Tune::default(), session.statement());
+    let ctx = fixture.ctx(Tune::default());
     let rows = "INSERT INTO t VALUES (1, 1, 0, 0), (2, 1, 0, 0), (3, 2, 0, 0)";
     crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
     ctx.statement_memory().finish_statement();
     let environment = crate::PreparedPlanCacheEnvironment::default();
-    let stmt = tidb_parser::parse(SQL).unwrap();
-    let prepare = || {
-        let plan = crate::build_prepared_select_plan(&stmt, 2, &fixture.catalog, "test", &ctx);
-        Arc::new(plan.unwrap())
-    };
-    // The rows of one execution with `values`, the switch `on`; whether the
-    // plan came from the cache; whether TiForth ran the HashAgg.
-    let execute = |cache: &crate::SessionPlanCache,
-                   plan: &Arc<crate::PreparedSelectPlan>,
-                   values: &[Datum],
-                   on: bool| {
-        let ctx = fixture
-            .ctx_with(Tune::default(), session.statement())
-            .with_tiforth_enabled(on);
-        let execution = plan
-            .bind(cache, values, &fixture.catalog, "test", &ctx, &environment)
-            .unwrap();
-        let (meta, routes) = capture::rows(|| {
-            crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx).unwrap()
-        });
-        ctx.statement_memory().finish_statement();
-        let aggregated = routes
-            .iter()
-            .any(|row| row.operator == "HashAgg" && row.engine == "tiforth");
-        (meta.1, execution.cache_hit(), aggregated)
-    };
-    let (on_cache, on_plan) = (crate::SessionPlanCache::default(), prepare());
-    let (off_cache, off_plan) = (crate::SessionPlanCache::default(), prepare());
-    for (round, values) in [
-        vec![Datum::Int(7), Datum::Int(0)],
-        vec![Datum::Int(8), Datum::Int(10)],
-        vec![Datum::Null, Datum::Int(20)],
-    ]
-    .iter()
-    .enumerate()
-    {
-        let (off, ..) = execute(&off_cache, &off_plan, values, false);
-        let (on, hit, aggregated) = execute(&on_cache, &on_plan, values, true);
-        assert_eq!(on, off, "execution {round} with {values:?}");
-        assert!(aggregated, "execution {round}: TiForth ran no HashAgg");
-        if round == 1 {
-            assert!(hit, "the second execution reuses the cached plan");
+    for (sql, count, executions) in &cases {
+        let stmt = tidb_parser::parse(sql).unwrap();
+        // The rows and warnings of each execution, the switch `on`.
+        let run = |on: bool| {
+            let ctx = fixture.ctx(Tune::default()).with_tiforth_enabled(on);
+            let plan =
+                crate::build_prepared_select_plan(&stmt, *count, &fixture.catalog, "test", &ctx);
+            let plan = Arc::new(plan.unwrap());
+            let cache = crate::SessionPlanCache::default();
+            let mut results = Vec::new();
+            for (round, (values, binds)) in executions.iter().enumerate() {
+                let label = format!("{sql} #{round}, switch on: {on}");
+                let ctx = fixture
+                    .ctx(Tune::default())
+                    .with_group_concat_max_len(4)
+                    .with_tiforth_enabled(on);
+                let bound = tiforth_sql_count::BOUND.get();
+                let execution = plan
+                    .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
+                    .unwrap();
+                let (meta, routes) = capture::rows(|| {
+                    crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                        .unwrap()
+                });
+                if round == 1 {
+                    assert!(execution.cache_hit(), "{label}");
+                }
+                let aggregated = routes
+                    .iter()
+                    .any(|row| row.operator == "HashAgg" && row.engine == "tiforth");
+                assert_eq!(aggregated, on, "{label}");
+                let bound = tiforth_sql_count::BOUND.get() - bound;
+                assert_eq!(bound > 0, on && *binds, "{label}: {bound}");
+                let warnings: Vec<_> = ctx
+                    .take_warnings()
+                    .iter()
+                    .map(|warning| (warning.code(), warning.message().to_owned()))
+                    .collect();
+                results.push((meta.1, warnings));
+                let memory = ctx.statement_memory();
+                memory.finish_statement();
+                let tracker = Arc::downgrade(memory.stmt_tracker());
+                drop((execution, ctx, memory));
+                assert!(tracker.upgrade().is_none(), "{label}: a plan holds a statement");
+            }
+            results
+        };
+        let (on, off) = (run(true), run(false));
+        assert_eq!(on, off, "{sql}");
+        let warned = off.iter().filter(|(_, warnings)| !warnings.is_empty());
+        let warns = sql.contains("PERCENTILE") || sql.contains("CONCAT");
+        assert_eq!(warned.count(), if warns { 3 } else { 0 }, "{sql}: {off:?}");
+        if sql.contains("MIN") {
+            let row = |b: i64, max: i64, min: i64| vec![int(b), int(max), int(min)];
+            let rows: Vec<_> = off.into_iter().map(|(rows, _)| rows).collect();
+            assert_eq!(
+                rows,
+                [
+                    vec![row(1, 5, 5), row(2, 5, 5)],
+                    vec![row(1, 5, 6), row(2, 5, 6)],
+                    vec![row(1, 8, 7), row(2, 8, 7)],
+                ]
+            );
         }
     }
-    // The switch-off rows of the last execution: a NULL COUNT argument counts
-    // nothing, and each key is the offset one.
-    let (last, ..) = execute(&off_cache, &off_plan, &[Datum::Null, Datum::Int(20)], false);
-    assert_eq!(
-        last,
-        vec![
-            vec![Datum::Int(21), Datum::Int(0)],
-            vec![Datum::Int(22), Datum::Int(0)],
-        ]
-    );
 }
 
 /// A parameter, or a constant folded over parameters, that is NULL in one
