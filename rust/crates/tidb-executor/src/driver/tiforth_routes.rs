@@ -285,7 +285,7 @@ pub(super) struct Decisions {
     plans: HashMap<i32, Decision>,
     label: Option<Arc<str>>,
     detached_index_child: bool,
-    // The capture of the test that builds this statement.
+    // Of a worker: the capture of the test that built its statement.
     #[cfg(any(test, feature = "test-util"))]
     captured: Option<capture::Rows>,
 }
@@ -300,7 +300,7 @@ impl Default for Decisions {
             label,
             detached_index_child: false,
             #[cfg(any(test, feature = "test-util"))]
-            captured: capture::current(),
+            captured: None,
         }
     }
 }
@@ -321,10 +321,16 @@ impl Decisions {
     /// Whether the nodes of this build are recorded.
     fn recording(&self) -> bool {
         #[cfg(any(test, feature = "test-util"))]
-        if self.captured.is_some() {
+        if self.captured().is_some() {
             return true;
         }
         recording()
+    }
+
+    /// The capture of the test that builds this statement.
+    #[cfg(any(test, feature = "test-util"))]
+    fn captured(&self) -> Option<capture::Rows> {
+        self.captured.clone().or_else(capture::current)
     }
 
     pub(super) fn worker(&self) -> Self {
@@ -333,7 +339,7 @@ impl Decisions {
             label: self.label.clone(),
             detached_index_child: self.detached_index_child,
             #[cfg(any(test, feature = "test-util"))]
-            captured: self.captured.clone(),
+            captured: self.captured(),
         }
     }
 
@@ -487,7 +493,7 @@ impl Decisions {
         let enabled = cfg!(feature = "tiforth") && memory.tiforth_enabled();
         let decision = self.plans.remove(&plan.id()).unwrap_or_default();
         #[cfg(any(test, feature = "test-util"))]
-        if let Some(captured) = &self.captured {
+        if let Some(captured) = self.captured() {
             captured.push(decision.rows(plan, enabled));
         }
         let lines = sink()

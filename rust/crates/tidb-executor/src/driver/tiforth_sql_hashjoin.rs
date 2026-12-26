@@ -13,6 +13,7 @@ use broken_pipeline::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tidb_planner_core_operator_physicalop::PhysicalHashJoin;
+use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_operator::hash_join::{
     BuildSide, HashJoin, HashJoinError, HashJoinExecution, HashJoinPlan, HashJoinProbe,
     HashJoinSpill, HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, OutputColumn,

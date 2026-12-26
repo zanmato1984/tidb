@@ -2047,12 +2047,19 @@ fn writer_rows(output: &Chunk) -> impl Iterator<Item = (i64, i64)> + '_ {
     })
 }
 
+/// The next chunk holds the row `(b - 1, b, 1)` for every `b` of `wanted`:
+/// [`window_with_native_reader`]'s `(a, b, rn)` over [`rows_from`]'s rows.
 fn assert_writer_rows(executor: &mut SqlWindow, wanted: RangeInclusive<i64>, required: isize) {
     let mut req = executor.new_chunk();
     req.set_required_rows(required, executor.max_chunk_size());
     executor.next(&mut req).unwrap();
-    let observed: Vec<_> = writer_rows(&req).collect();
-    assert_eq!(observed, wanted.map(|b| (b, 1)).collect::<Vec<_>>());
+    let observed: Vec<_> = (0..req.num_rows())
+        .map(|index| {
+            let row = req.get_row(index);
+            [0, 1, 2].map(|column| row.get_int64(column))
+        })
+        .collect();
+    assert_eq!(observed, wanted.map(|b| [b - 1, b, 1]).collect::<Vec<_>>());
 }
 
 // A window's filled outlet accepts a page only while its writer waits for more
