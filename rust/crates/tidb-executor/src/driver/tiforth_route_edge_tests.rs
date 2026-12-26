@@ -839,7 +839,7 @@ Union_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Calle
 CTEFullScan_17 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=host
   Projection_11 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=tiforth
     TableDual_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-  Projection_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R26:projection.catalog:castintasint
+  Projection_13 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=tiforth
     Selection_14 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=native:R15:selection.recursive_composition
       CTETable_15 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Reopened pull=Caller route=host
 == recursive_cte_over_table

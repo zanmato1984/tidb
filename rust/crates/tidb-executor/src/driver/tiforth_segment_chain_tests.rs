@@ -532,6 +532,28 @@ fn chains_run_as_one_segment() {
     }
 }
 
+/// CAST AS UNSIGNED of a negative number is above every BIGINT, and a
+/// difference of its result below 0 is out of range.
+#[test]
+fn chains_cast_integers_to_unsigned() {
+    let fixture = Fixture::new();
+    let lower = "IF(CAST(x - 5 AS UNSIGNED) > 3, x, 0), y";
+    for (name, layers) in shapes(
+        lower,
+        "CAST(x - 9 AS UNSIGNED) > 3",
+        "CAST(y - 5 AS UNSIGNED) > 0, x",
+    ) {
+        let on = fixture.parity(&name, &layers, None);
+        assert_eq!(on.error, None, "{name}");
+        one_segment(&name, &on, layers.len() - 1);
+    }
+    for (name, layers) in shapes(lower, "CAST(y AS UNSIGNED) - 3 > 0", "CAST(y AS UNSIGNED) - 3 > 0, x") {
+        let on = fixture.parity(&name, &layers, None);
+        assert_eq!(on.error.as_ref().map(|error| error.0), Some(1690), "{name}");
+        one_segment(&name, &on, layers.len() - 1);
+    }
+}
+
 /// Division by zero in the lower and the upper member: every warning, as
 /// often.
 #[test]

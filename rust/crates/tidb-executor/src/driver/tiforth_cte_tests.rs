@@ -377,7 +377,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
 }
 
 #[test]
-fn literal_seed_keeps_the_union_cast_native() {
+fn a_literal_seeds_union_cast_runs_in_tiforth() {
     let f = fixture();
     let sql =
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<5) SELECT n FROM r";
@@ -397,9 +397,14 @@ fn literal_seed_keeps_the_union_cast_native() {
     let to = cast.ret_type.as_ref().unwrap();
     assert!(cast.cast_in_union());
     assert_eq!((from.flen(), to.flen()), (20, 1));
-    let run = compare(&f, sql, &["1", "2", "3", "4", "5"], false);
-    assert!(run
-        .events
-        .iter()
-        .any(|e| e.contains("signature=castintasint") && e.contains("CatalogRejected")));
+    compare(&f, sql, &["1", "2", "3", "4", "5"], true);
+    // Under an UNSIGNED seed the UNION rule makes -5 0, as Go does (TiForth
+    // tests/host-parity/host-tests/go_sql/cast_in_union_test.go).
+    compare(
+        &f,
+        "WITH RECURSIVE c(n,d) AS (SELECT CAST(1 AS UNSIGNED),0 UNION ALL SELECT d-5,d+1 FROM c WHERE d<1)
+        SELECT n,d FROM c ORDER BY d",
+        &["1 0", "0 1"],
+        true,
+    );
 }
