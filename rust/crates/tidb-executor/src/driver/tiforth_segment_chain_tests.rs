@@ -60,6 +60,8 @@ struct Fixture {
     projection_concurrency: f64,
     /// The native HashAgg's partial and final workers.
     hashagg_concurrency: (usize, usize),
+    /// The HashJoin's workers, and whether it is the native V2.
+    hash_join: (usize, bool),
     /// The expression the store may not evaluate, which keeps a Selection of
     /// it over the reader.
     root_only: Option<&'static str>,
@@ -128,6 +130,7 @@ impl Fixture {
             store: Default::default(),
             projection_concurrency: 1.0,
             hashagg_concurrency: (1, 1),
+            hash_join: (1, false),
             root_only: None,
         };
         for sql in SETUP {
@@ -152,6 +155,8 @@ impl Fixture {
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = 1.0;
         env.session.projection_concurrency = self.projection_concurrency;
+        env.session.hash_join_concurrency = self.hash_join.0 as f64;
+        env.session.use_hash_join_v2 = self.hash_join.1;
         let root_only: HashMap<String, u32> = self
             .root_only
             .iter()
@@ -1241,14 +1246,24 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
     // CONCAT stays above the reader: each of its pages is larger than all the
     // statement reads.
     fixture.root_only = Some("concat");
-    let create = "CREATE TABLE texts (a BIGINT, s VARCHAR(1024))";
-    crate::run_create_table_on(create, &mut fixture.catalog).unwrap();
-    let values: Vec<_> = (0..24)
-        .map(|i| format!("({}, '{}')", i % 6, "x".repeat(1000 + i)))
-        .collect();
-    let insert = format!("INSERT INTO texts VALUES {}", values.join(","));
-    let ctx = fixture.ctx(false);
-    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    let texts = (0..24).map(|i| format!("({}, '{}')", i % 6, "x".repeat(1000 + i)));
+    let pairs = (0..1024).map(|i| format!("({i}, {})", i * 7 % 1024));
+    for (create, values) in [
+        (
+            "CREATE TABLE texts (a BIGINT, s VARCHAR(1024))",
+            texts.collect::<Vec<_>>(),
+        ),
+        (
+            "CREATE TABLE pairs (id BIGINT NOT NULL PRIMARY KEY CLUSTERED, k BIGINT)",
+            pairs.collect(),
+        ),
+    ] {
+        crate::run_create_table_on(create, &mut fixture.catalog).unwrap();
+        let table = create.split(' ').nth(2).unwrap();
+        let insert = format!("INSERT INTO {table} VALUES {}", values.join(","));
+        let ctx = fixture.ctx(false);
+        crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    }
 
     // Three child chunks, of eight rows each.
     let source = [0, 2, 4]
@@ -1258,17 +1273,27 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
     let grouped = |hint: &str| {
         format!("SELECT /*+ {hint}() */ a, MAX({long}), COUNT(s) FROM ({source}) x GROUP BY a")
     };
-    for (operator, workers, sql) in [
+    let joined = "SELECT /*+ HASH_JOIN(l, r) */ * FROM pairs l JOIN pairs r ON l.k = r.k";
+    // It reads its rows in the order of the key.
+    let window = "SELECT id, JSON_ARRAYAGG(k) OVER (ORDER BY id ROWS BETWEEN 63 PRECEDING AND CURRENT ROW) AS j FROM pairs";
+    for (operator, workers, v2, sql) in [
         (
             "Projection",
             1,
+            false,
             format!("SELECT a, {long} FROM ({source}) x"),
         ),
-        ("HashAgg", 1, grouped("HASH_AGG")),
-        ("HashAgg", 3, grouped("HASH_AGG")),
-        ("StreamAgg", 1, grouped("STREAM_AGG")),
+        ("HashAgg", 1, false, grouped("HASH_AGG")),
+        ("HashAgg", 3, false, grouped("HASH_AGG")),
+        ("StreamAgg", 1, false, grouped("STREAM_AGG")),
+        ("HashJoin", 1, false, joined.to_owned()),
+        ("HashJoin", 3, false, joined.to_owned()),
+        ("HashJoin", 1, true, joined.to_owned()),
+        ("HashJoin", 3, true, joined.to_owned()),
+        ("Window", 1, false, window.to_owned()),
     ] {
         fixture.hashagg_concurrency = (workers, workers);
+        fixture.hash_join = (workers, v2);
         let sorted = |mut run: Run| {
             run.rows.sort();
             run
@@ -1279,7 +1304,7 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
         // TiForth allocation had asked for the memory.
         let (mut ended, mut refused) = (0, 0);
         for bits in 13..=26 {
-            let name = format!("{operator}, {workers} workers, limit 1 << {bits}");
+            let name = format!("{operator}, {workers} workers, v2 {v2}, limit 1 << {bits}");
             let arbitrator =
                 tidb_memory::MemArbitrator::new(1 << bits, 4, 3, 0, Box::new(NoSavedState));
             assert!(arbitrator.auto_run(
@@ -1321,7 +1346,7 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
             }
         }
         assert!(ended > 0, "{operator}: no limit ended it");
-        if operator != "StreamAgg" && workers == 1 {
+        if matches!(operator, "Projection" | "HashAgg") && workers == 1 {
             assert!(
                 refused > 0,
                 "{operator}: ended {ended} times, never in TiForth"
