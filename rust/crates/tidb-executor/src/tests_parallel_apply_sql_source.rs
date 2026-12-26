@@ -170,10 +170,7 @@ fn apply_empty_outer_aggregate_uses_outer_mismatch() {
     // The outer aggregate below a Projection, and over another aggregate:
     // the tree is empty wherever the empty aggregate is.
     tk.exec("delete from t where a = 1");
-    for (outer_row, expected) in [
-        (false, ["1 <nil>", "1 <nil>"]),
-        (true, ["2 1", "1 2"]),
-    ] {
+    for (outer_row, expected) in [(false, ["1 <nil>", "1 <nil>"]), (true, ["2 1", "1 2"])] {
         if outer_row {
             tk.exec("insert into t values (1)");
         }

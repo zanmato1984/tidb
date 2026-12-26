@@ -191,11 +191,13 @@ impl InputMembers {
 
 impl ResultMembers {
     /// `members`, the top one first, over the `result` of the aggregate
-    /// `agg`, whose native executor's meta is `agg_meta` (`lower_members`).
+    /// `agg`, whose native executor's meta is `agg_meta`, on its `tasks`
+    /// merge tasks (`lower_members`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::driver::physical_builder) fn lower(
         members: &[FragmentMember<'_>],
         agg: &PhysicalPlan,
+        tasks: NonZeroUsize,
         agg_meta: ExecutorMeta,
         decimal_scales: Box<[(usize, i32)]>,
         ctx: &crate::StmtContext,
@@ -206,7 +208,7 @@ impl ResultMembers {
         let (fragment, route) = lower_members(
             members,
             Box::new(inner::PlannedReader(agg_meta)),
-            NonZeroUsize::MIN,
+            tasks,
             Place::AboveHashAgg,
             ctx,
             state,
@@ -239,9 +241,9 @@ impl ResultMembers {
         let aggregate = Arc::new(MemberMeter {
             cache: self.meter.clone(),
             above: members.meters.first().cloned(),
-            inputs: vec![Default::default()],
+            inputs: (0..fragment.tasks).map(|_| Default::default()).collect(),
             parent: Default::default(),
-            charge: None,
+            charge: opening.charge.clone(),
             stats: self.stats.clone(),
             // As the members' (`SqlFragment::configure`).
             loops: match fragment.binding.filling_selection() {
@@ -265,6 +267,7 @@ impl ResultMembers {
             members,
             aggregate,
             delivered: opening.delivered,
+            charge: opening.charge,
             ended: false,
             held: HeldError::default(),
         })
@@ -290,7 +293,12 @@ impl ResultMembers {
         let ctx = &fragment.binding.statement_policy.1;
         open.held.release(ctx);
         let limit = req.required_rows().max(1);
-        open.members.begin_next(ruv2::current_next_io_acc());
+        let next_io = ruv2::current_next_io_acc();
+        let _charged = open
+            .charge
+            .clone()
+            .map(|charge| charge.begin(next_io.clone()));
+        open.members.begin_next(next_io);
         fragment
             .statement
             .check()
@@ -365,6 +373,8 @@ pub(in crate::driver::physical_builder) struct OpenResult {
     aggregate: Arc<MemberMeter>,
     // The delivered pages' owner: the top Projection's outputs.
     delivered: Arc<ProjectionOutputMemory>,
+    // Several tasks: the writer's Next their work counts toward.
+    charge: Option<Arc<NextCharge>>,
     ended: bool,
     held: HeldError,
 }

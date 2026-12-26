@@ -54,6 +54,9 @@ pub(super) struct TaskPlan {
     pub(super) tasks: NonZeroUsize,
     /// HashJoin's build tasks; the same as `tasks` for every other operator.
     pub(super) build_tasks: NonZeroUsize,
+    /// HashAgg's merge tasks, which also hand up its result and run the
+    /// members above it in its segment; one for every other operator.
+    pub(super) merge_tasks: NonZeroUsize,
     /// The native executor keeps its input's order across its workers, so
     /// the route must deliver in input order too.
     pub(super) ordered: bool,
@@ -62,6 +65,7 @@ pub(super) struct TaskPlan {
 
 pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
     let mut build = None;
+    let mut merge = 1;
     let mut spill = SpillKind::None;
     let (workers, ordered) = match native {
         NativeWorkers::Serial => (1, true),
@@ -84,15 +88,11 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
                 NativeAggSpill::Parallel => SpillKind::Spilling,
                 NativeAggSpill::None => SpillKind::None,
             };
-            let tasks = match workers {
-                // The partial workers consume the input. TiForth's HashAgg
-                // merges in one task: it has no parallel final stage, so the
-                // final workers are narrowed to one here (#refine:#50: the
-                // merge's task count from the host).
-                Some((partial, _final)) => partial,
-                None => 1,
-            };
-            (tasks, false)
+            // The partial workers consume the input, the final workers merge
+            // it and hand up the result.
+            let (partial, final_) = workers.unwrap_or((1, 1));
+            merge = final_;
+            (partial, false)
         }
         // V1 builds on the session thread (`JoinExec::build_table`) and
         // probes on `concurrency` workers, releasing in probe-input order.
@@ -107,6 +107,7 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
     TaskPlan {
         tasks,
         build_tasks: build.and_then(NonZeroUsize::new).unwrap_or(tasks),
+        merge_tasks: NonZeroUsize::new(merge).unwrap_or(NonZeroUsize::MIN),
         ordered: ordered || workers <= 1,
         spill,
     }
@@ -117,10 +118,12 @@ impl TaskPlan {
     /// its one group is in memory at the end whatever spills. The native
     /// serial action spills only rows of new groups once one exists, so it
     /// writes nothing here. The parallel one writes the partial workers'
-    /// states and reads them back into that group.
+    /// states and reads them back into that group. One native final worker
+    /// has the group.
     pub(super) fn ungrouped(self) -> Self {
         Self {
             spill: SpillKind::None,
+            merge_tasks: NonZeroUsize::MIN,
             ..self
         }
     }
@@ -135,16 +138,14 @@ mod tests {
         TaskPlan {
             tasks,
             build_tasks: tasks,
+            merge_tasks: NonZeroUsize::MIN,
             ordered,
             spill: SpillKind::None,
         }
     }
 
     fn hash_agg(workers: Option<(usize, usize)>, spill: NativeAggSpill) -> NativeWorkers {
-        NativeWorkers::HashAgg {
-            workers,
-            spill,
-        }
+        NativeWorkers::HashAgg { workers, spill }
     }
 
     #[test]
@@ -156,8 +157,14 @@ mod tests {
         assert_eq!(tiforth_tasks(NativeWorkers::Projection(5)), plan(5, true));
         let none = NativeAggSpill::None;
         assert_eq!(tiforth_tasks(hash_agg(None, none)), plan(1, true));
-        assert_eq!(tiforth_tasks(hash_agg(Some((4, 2)), none)), plan(4, false));
-        assert_eq!(tiforth_tasks(hash_agg(Some((1, 5)), none)), plan(1, true));
+        for (partial, final_) in [(4, 2), (1, 5), (4, 1)] {
+            let expected = TaskPlan {
+                merge_tasks: NonZeroUsize::new(final_).unwrap(),
+                ..plan(partial, partial == 1)
+            };
+            let native = hash_agg(Some((partial, final_)), none);
+            assert_eq!(tiforth_tasks(native), expected);
+        }
     }
 
     /// V1 builds serially and probes on `concurrency` workers in probe
@@ -282,9 +289,11 @@ mod tests {
                 "{at}"
             );
             assert_eq!(plan.build_tasks, plan.tasks, "{at}");
+            assert_eq!(plan.merge_tasks.get(), final_, "{at}");
             let ungrouped = plan.ungrouped();
             assert_eq!(ungrouped.spill, Resident, "{at}");
             assert_eq!(ungrouped.tasks, plan.tasks, "{at}");
+            assert_eq!(ungrouped.merge_tasks.get(), 1, "{at}");
         }
     }
 

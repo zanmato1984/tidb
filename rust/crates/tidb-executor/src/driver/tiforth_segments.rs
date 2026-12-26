@@ -575,7 +575,7 @@ struct Open {
 ///   Selection or Limit above one decides how many of its rows it
 ///   evaluates; and TiForth runs a member that asks for a host service, a
 ///   session effect or not, on one task, which a HashAgg of several input
-///   tasks above it is not.
+///   tasks above it, or of several merge tasks below it, is not.
 /// - `segment.chain_shape`: a HashAgg over another one's result.
 #[cfg(feature = "tiforth")]
 pub(super) const CHAIN_CUTS: [&str; 4] = [
@@ -664,8 +664,18 @@ impl Open {
         &self.members[aggregate.map_or(0, |at| at + 1)..]
     }
 
+    fn aggregate(&self) -> Option<&tiforth_sql_count::PlannedAggregate> {
+        self.members
+            .iter()
+            .rev()
+            .find_map(|member| match &member.bound {
+                BoundMember::HashAgg(aggregate) => Some(aggregate),
+                _ => None,
+            })
+    }
+
     fn has_aggregate(&self) -> bool {
-        self.fragment().len() != self.members.len()
+        self.aggregate().is_some()
     }
 
     /// The bindings of its top fragment's Selections and Projections, from
@@ -1166,11 +1176,13 @@ impl Cutter<'_> {
                 Join::Cut("segment.chain_declaration")
             });
         };
-        let (reports, reopens) = match &member {
-            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
-                (binding.may_report(), binding.can_reopen())
-            }
-            _ => (false, true),
+        let (reports, reopens, one_task) = match &member {
+            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => (
+                binding.may_report(),
+                binding.can_reopen(),
+                binding.on_one_task(),
+            ),
+            _ => (false, true, false),
         };
         // Where the fragment opens again for each task or iteration, a
         // reporting expression sees each of the native Selection's chunks
@@ -1196,6 +1208,13 @@ impl Cutter<'_> {
                 [_] => Join::Demoted("R20", "selection.kept_under_session_projection"),
                 _ => Join::Cut("segment.chain_session"),
             });
+        }
+        if one_task
+            && open
+                .aggregate()
+                .is_some_and(|below| below.result_tasks().get() > 1)
+        {
+            return Ok(Join::Cut("segment.chain_session"));
         }
         if let BoundMember::Projection { binding, tasks, .. } = &member {
             if tasks.tasks.get() > 1
