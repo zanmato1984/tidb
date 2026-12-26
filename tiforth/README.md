@@ -48,17 +48,13 @@ the input and output edges it converted pages over, and its pages and
 time each way. A failed receipt write returns an error.
 The shared validator is in TiForth's `tests/host-parity/routes.py`.
 
-The fixture observers only act when their harness enables them.
+A test process may set these too:
 
-| Observer | Enabled by |
+| Variable | Record |
 | --- | --- |
-| `tidb-executor/src/tiforth_window_probe.rs` (window fixture) | an active `tiforth_window_probe::begin` scope in the fixture session |
-| its partition-window additions: `charged_at_partition_stop`, the sort-input stop, the pipe and reader traces | `TIFORTH_PARTITION_WINDOW_TRACE=on` |
-| `tidb-executor/src/tiforth_window_tcp_probe.rs` | `TIFORTH_WINDOW_TCP_TRACE` (cancel arm: `TIFORTH_WINDOW_TCP_CANCEL`) |
-| `tidb-executor/src/tiforth_hashjoin_tcp_probe.rs` | `TIFORTH_HASHJOIN_TCP_TRACE` (cancel arm: `TIFORTH_HASHJOIN_TCP_CANCEL`) |
-| `TIFORTH_HASHJOIN_PHYSICAL` trace line | inside a traced row-corpus subject |
-| the session line after each `... opened ...` route line (`TiForth experimental SQL <label> session <ids> outputs=<n> session=...`) | `TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on` (external-UDF session fixtures) |
-| row executor, budget and wire traces | `TIFORTH_ROW_*`, `TIFORTH_WIRE_*` of TiForth's host-test runners |
+| `TIFORTH_HASHJOIN_TCP_TRACE` | the HashJoin page events of `tidb-executor/src/tiforth_hashjoin_tcp_probe.rs`; `TIFORTH_HASHJOIN_TCP_CANCEL` selects the cancel arm |
+| `TIFORTH_ROW_BUDGET_TRACE` | each charge and refund of a statement's TiForth budget (test builds) |
+| `TIFORTH_WIRE_COP_TRACE` | the committed keys and coprocessor requests of the unit test cluster, appended to the named file |
 
 ## Further reading
 

@@ -178,9 +178,8 @@ fn reopened(table: &[record::Entry], kind: &str) -> i32 {
     ids[0]
 }
 
-/// The opens of a TiForth route executor at node `id` (the Window route's
-/// SQL Push executor, the StreamAgg route's aggregate): its
-/// `open_plan <id> <type>` events with a TiForth type.
+/// The opens of the TiForth route rooted at node `id`: its
+/// `open_plan <id> <operator> tiforth` events.
 fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
@@ -188,7 +187,7 @@ fn route_opens(events: &[String], id: i32) -> usize {
         .filter(|event| {
             event
                 .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.contains("::tiforth_"))
+                .is_some_and(|node| node.ends_with(" tiforth"))
         })
         .count()
 }
@@ -289,6 +288,44 @@ fn parallel_apply_reopens_stream_aggregate_for_each_outer_row() {
     }));
 }
 
+/// The first Apply of `plan`.
+fn apply_in(
+    plan: &mut PhysicalPlan,
+) -> Option<&mut tidb_planner_core_operator_physicalop::PhysicalApply> {
+    match plan {
+        PhysicalPlan::Apply(apply) => Some(apply),
+        _ => plan
+            .base_mut()
+            .children_mut()
+            .iter_mut()
+            .find_map(apply_in),
+    }
+}
+
+/// `inner` as the inner side of a serial Apply runs it, to build that side
+/// alone: cut and prepared below the Apply of a whole plan.
+pub(super) fn prepared_below_apply(
+    inner: PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> PhysicalPlan {
+    use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
+    let sql = "SELECT a, (SELECT /*+ NO_DECORRELATE() */ SUM(v) FROM u WHERE u.a = t.a) AS s FROM t";
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("not a query: {sql}")
+    };
+    let mut plan = crate::driver::optimize_query_stmt(&query, catalog, "test", ctx).unwrap();
+    let apply = apply_in(&mut plan).expect("an Apply");
+    let index = apply.hash_join.inner_child_idx;
+    apply.hash_join.base.children_mut()[index] = inner;
+    Segmenter::new(ctx, StatementRole::Query)
+        .cut(&mut plan)
+        .unwrap();
+    prepare_execution_plan(&mut plan, catalog, ctx).unwrap();
+    let apply = apply_in(&mut plan).expect("an Apply");
+    apply.hash_join.base.children_mut().swap_remove(index)
+}
+
 #[test]
 fn apply_inner_hash_join_refunds_each_reopened_round() {
     use super::tiforth_route_edge::{Open, Route, RouteSet};
@@ -314,10 +351,9 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("expected a SELECT");
     };
-    let mut physical =
+    let physical =
         crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-    prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
-    tiforth_segments::cut_as_apply_inner(&mut physical, &ctx).unwrap();
+    let physical = prepared_below_apply(physical, &fixture.catalog, &ctx);
     let mut state = query_build_state(&ctx);
     let mut executor = build_with_apply_reopen(
         &physical,
@@ -400,7 +436,7 @@ fn route_roots_report_their_boundary_conversions() {
                 .iter()
                 .filter_map(|entry| {
                     let id = entry.plan.rsplit_once('_')?.1.parse().ok()?;
-                    let boundary = TiForthBoundary::reported(&coll, id)?;
+                    let boundary = tiforth_route_stats::TiForthBoundary::reported(&coll, id)?;
                     Some((entry.plan.clone(), id, boundary))
                 })
                 .collect();

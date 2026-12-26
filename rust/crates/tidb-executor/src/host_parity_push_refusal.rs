@@ -9,9 +9,6 @@ fn probe(fixture: &Fixture, sql: &str, quota: i64, prefix: usize) -> Value {
         .ctx(&json!({"quota":quota, "blacklist":["lt","gt"]}))
         .with_ruv2_metrics(Some(metrics.clone()));
     assert_eq!(ctx.statement_memory().quota(), quota);
-    // The producer and allocator can run on a worker. These boundaries let the
-    // report match their native trace events to this particular statement.
-    eprintln!("bounded refusal begin prefix={prefix} quota={quota}");
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     let error = collect_query(
@@ -27,12 +24,9 @@ fn probe(fixture: &Fixture, sql: &str, quota: i64, prefix: usize) -> Value {
     .map(|err| err.to_mysql_error().code);
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     ctx.statement_memory().finish_statement();
-    eprintln!("bounded refusal end prefix={prefix} quota={quota}");
     assert!(
-        events
-            .iter()
-            .any(|e| e.ends_with("::tiforth_sql_push::SqlPush")),
-        "bounded push did not open at {quota}: {events:?}"
+        events.iter().any(|e| e.ends_with(" Projection tiforth")),
+        "TiForth did not run the Projection at {quota}: {events:?}"
     );
     json!({"sql":sql,"quota":quota,"error":error,"rows":rows,"chunks":chunks,"ruv2":ru(&metrics),"route":"tiforth"})
 }

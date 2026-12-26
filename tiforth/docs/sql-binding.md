@@ -125,9 +125,11 @@ The external-UDF function registry adds only `Registry`.
 | `ExpressionVariant` | | The expression kind has no bound form. |
 | `ResultIncompatible` | | The bound result type or nullability differs from the host field. |
 
-When an enabled stage falls back for one of these
-reasons, the adapter logs one line. The `sql_proof_trace!` form, which the
-host unit suite records as an event, is (from `declared/catalog_refusal_detail`):
+When an enabled stage falls back for one of these reasons, the adapter emits
+one `tracing::info!` event with the fields `stage`, `reason`, `rule`, `path`
+and `node`, and for `CatalogRejected` also the resolved `signature`, the
+catalog's `cause` and the `error` text. The host unit suite records the same
+refusal as this text (from `declared/catalog_refusal_detail`):
 
 ```text
 TiForth experimental SQL Projection fallback reason=CatalogRejected path=1 node="eq(cast(test.declared_reals.f, var_string(87)), 12.35)" signature=eqstring cause=TypeMismatch error="TiForth does not support the resolved call eqstring with these types or call options"
@@ -139,10 +141,6 @@ retries the standalone adapter, nor an output refusal when the root
 Projection retries the standalone adapter; each retry logs its own refusal.
 Binding can move a literal's bytes, so the logged node text is rendered from
 the plan node's untouched expressions.
-
-The same refusal is a `tracing::info!` event with the fields `stage`,
-`reason`, `rule`, `path` and `node`, and for `CatalogRejected` also the
-resolved `signature`, the catalog's `cause` and the `error` text.
 
 A DECIMAL constant binds at exactly its declared scale. A stored value with
 fewer fractional digits is padded. One with more digits is

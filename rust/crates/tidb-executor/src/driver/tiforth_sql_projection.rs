@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
+#[cfg(test)]
 use tidb_proto::tipb::ScalarFuncSig;
 #[path = "tiforth_sql_inner.rs"]
 pub(super) mod inner;
@@ -242,6 +243,8 @@ pub(super) struct Binding {
     computed_outputs: Vec<bool>,
     input_layouts: Vec<PhysicalLayout>,
     statement_policy: (Arc<StatementContext>, crate::StmtContext),
+    // The bound calls, for the event of a host parity test.
+    #[cfg(test)]
     signatures: Vec<ScalarFuncSig>,
     // The correlated columns a binding for reopening reads; each build
     // resolves them to its own cells (`executor_at`).
@@ -496,6 +499,7 @@ pub(super) struct PlannedBinding {
     output_schema: SchemaRef,
     computed_outputs: Vec<bool>,
     input_layouts: Vec<PhysicalLayout>,
+    #[cfg(test)]
     signatures: Vec<ScalarFuncSig>,
     correlated: Option<tiforth_binding::CorrelatedSlots>,
     parameters: tiforth_binding::ParameterSlots,
@@ -628,6 +632,7 @@ impl PlannedBinding {
             computed_outputs: self.computed_outputs.clone(),
             input_layouts: self.input_layouts.clone(),
             statement_policy: (statement_context(ctx)?, ctx.clone()),
+            #[cfg(test)]
             signatures: self.signatures.clone(),
             correlated: self.correlated.clone(),
             place: Place::Whole,
@@ -658,7 +663,13 @@ pub(super) fn fragment_binding(
         .copied()
         .ok_or_else(|| internal("an empty TiForth segment"))?;
     let mut stages: Vec<FragmentStage> = Vec::with_capacity(members.len());
-    let mut signatures = Vec::new();
+    #[cfg(test)]
+    let signatures = members
+        .iter()
+        .rev()
+        .filter_map(|(_, planned)| *planned)
+        .flat_map(|planned| planned.signatures.iter().copied())
+        .collect();
     for (plan, planned) in members.iter().rev() {
         let operator = match (plan, planned) {
             (PhysicalPlan::Limit(limit), None) => {
@@ -677,10 +688,7 @@ pub(super) fn fragment_binding(
                     })?,
                 }
             }
-            (_, Some(planned)) => {
-                signatures.extend_from_slice(&planned.signatures);
-                planned.stage_operator()
-            }
+            (_, Some(planned)) => planned.stage_operator(),
             (_, None) => return Err(internal("a TiForth fragment member has no binding")),
         };
         let below_root = place == Place::BelowHashAgg || stages.len() + 1 < members.len();
@@ -775,6 +783,7 @@ pub(super) fn fragment_binding(
         computed_outputs,
         input_layouts,
         statement_policy: (statement_context(ctx)?, ctx.clone()),
+        #[cfg(test)]
         signatures,
         correlated: top.and_then(|top| top.correlated.clone()),
         place,
@@ -926,14 +935,12 @@ pub(super) fn lower_fragment(
             if let Some(cause) = chain_cut {
                 state.decisions.segment_cut(root, cause);
             }
-            let mut checked = checked_executor_with_stats(
+            return Ok(checked_executor_with_stats(
                 executor,
                 ctx.statement_memory(),
                 state.covered_stats(root.id()),
                 state.decisions.take(root, &ctx.statement_memory()),
-            );
-            checked.host_parity_plan_id = i64::from(root.id());
-            return Ok(checked);
+            ));
         }
     }
     let covered = binding.cover(|id| state.segment_stats(id));
@@ -994,7 +1001,6 @@ impl std::fmt::Debug for PlannedBinding {
             .field("output_schema", &self.output_schema)
             .field("computed_outputs", &self.computed_outputs)
             .field("input_layouts", &self.input_layouts.len())
-            .field("signatures", &self.signatures)
             .field("reopenable", &reopenable(&self.requirements))
             .field("correlated", &self.correlated)
             .field("parameters", &self.parameters)
@@ -1070,25 +1076,6 @@ pub(super) fn session_capabilities(
     tiforth_sql_functions::capabilities(ctx)
 }
 
-fn check_projection_catalog_calls(expressions: &mut [Expression]) -> Result<(), DriverError> {
-    tiforth_binding::plan_unplanned(expressions);
-    let rejection = tiforth_binding::first_projection_rejection(expressions);
-    if let Some(error) = rejection {
-        sql_proof_trace!("TiForth experimental SQL Projection rejected {error}");
-        let state = UnsupportedCall::SQLSTATE
-            .as_bytes()
-            .try_into()
-            .expect("the shared SQLSTATE has five bytes");
-        return Err(tidb_terror::MysqlError::from_parts(
-            UnsupportedCall::ERROR_CODE,
-            state,
-            error.to_string(),
-        )
-        .into());
-    }
-    Ok(())
-}
-
 /// Records the binder's `refusal` of a delegation that stays native.
 /// Binding can move a literal's bytes out of the resolved expressions, so
 /// the node text comes from the untouched `plan` expressions.
@@ -1131,36 +1118,20 @@ pub(super) fn trace_fallback(stage: &str, refusal: &tiforth_binding::Refusal) {
     );
 }
 
-fn trace_signatures(expressions: &[Expression]) -> Vec<ScalarFuncSig> {
+/// The calls of `expressions`, each before its arguments.
+#[cfg(test)]
+fn call_signatures(expressions: &[Expression]) -> Vec<ScalarFuncSig> {
     fn collect(expr: &Expression, signatures: &mut Vec<ScalarFuncSig>) {
         if let Expression::ScalarFunction(f) = expr {
             signatures.push(f.pb_code());
-            for (slot, child) in f.args.iter().enumerate() {
-                let typed_operand = child.static_type().and_then(field_type).filter(|ty| {
-                    matches!(
-                        ty.kind,
-                        tiforth_types::SqlKind::Bit { .. }
-                            | tiforth_types::SqlKind::Enum(_)
-                            | tiforth_types::SqlKind::Set(_)
-                    )
-                });
-                if let Some(ty) = typed_operand {
-                    sql_proof_trace!(
-                        "TiForth experimental SQL bound typed operand {} slot={} kind={:?}",
-                        f.pb_code().as_str_name(),
-                        slot,
-                        ty.kind
-                    );
-                }
+            for child in f.args.iter() {
                 collect(child, signatures);
             }
         }
     }
     let mut signatures = Vec::new();
-    if std::env::var("TIFORTH_EXPERIMENT_TRACE_BINDINGS").as_deref() == Ok("on") {
-        for expr in expressions {
-            collect(expr, &mut signatures);
-        }
+    for expr in expressions {
+        collect(expr, &mut signatures);
     }
     signatures
 }
@@ -1247,27 +1218,16 @@ fn bind_projection_traced(
         return Ok(None);
     };
     tiforth_sql_functions::install();
-    let capabilities = tiforth_sql_functions::capabilities(ctx);
-    let Ok((bound, requirements)) = (match (parameters.as_deref_mut(), correlated.as_mut()) {
-        (Some(parameters), correlated) => tiforth_binding::attach_projection_planned(
-            expressions,
-            input,
-            moved_bytes,
-            capabilities,
-            correlated,
-            parameters,
-        ),
-        (None, Some(bindings)) => tiforth_binding::attach_projection_reopened(
-            expressions,
-            input,
-            moved_bytes,
-            capabilities,
-            bindings,
-        ),
-        (None, None) => {
-            tiforth_binding::attach_projection(expressions, input, moved_bytes, capabilities)
-        }
-    })
+    let Ok((bound, requirements)) = tiforth_binding::attach(
+        expressions,
+        input,
+        moved_bytes,
+        tiforth_binding::AttachOptions {
+            capabilities: Some(tiforth_sql_functions::capabilities(ctx)),
+            correlated: correlated.as_mut(),
+            parameters: parameters.as_deref_mut(),
+        },
+    )
     .map_err(|refusal| {
         tiforth_routes::note_refusal("projection", &refusal);
         record_fallback("Projection", refusal, plan)
@@ -1317,7 +1277,8 @@ fn bind_projection_traced(
             })
             .collect(),
         input_layouts,
-        signatures: trace_signatures(expressions),
+        #[cfg(test)]
+        signatures: call_signatures(expressions),
         correlated,
         parameters: parameters.as_deref().cloned().unwrap_or_default(),
         declared_output: None,
@@ -1463,7 +1424,8 @@ pub(super) fn plan_selection(
             |declared| declared.computed.clone(),
         ),
         input_layouts,
-        signatures: trace_signatures(filters),
+        #[cfg(test)]
+        signatures: call_signatures(filters),
         correlated: slots.correlated,
         parameters: slots.parameters,
         declared_output: None,
@@ -1500,17 +1462,18 @@ fn bind_predicate(
     if filters.is_empty() {
         return tiforth_routes::decline("selection.no_conditions");
     }
-    let attached = match (parameters, correlated) {
-        (Some(parameters), correlated) => {
-            tiforth_binding::attach_planned(filters, input, moved_bytes, correlated, parameters)
-        }
-        (None, Some(bindings)) => {
-            tiforth_binding::attach_reopened(filters, input, moved_bytes, bindings)
-        }
-        (None, None) => tiforth_binding::attach(filters, input, moved_bytes),
-    };
+    let attached = tiforth_binding::attach(
+        filters,
+        input,
+        moved_bytes,
+        tiforth_binding::AttachOptions {
+            correlated,
+            parameters,
+            ..tiforth_binding::AttachOptions::default()
+        },
+    );
     let predicates = match attached {
-        Ok(predicates) => predicates,
+        Ok((predicates, _)) => predicates,
         Err(refusal) => {
             tiforth_routes::note_refusal("selection", &refusal);
             record_fallback("Selection", refusal, plan);
@@ -1721,10 +1684,6 @@ impl Binding {
         // chunks and warnings are those of the native workers, which
         // release in input order too.
         if self.requires_ordered_lane(child, ctx)? {
-            sql_proof_trace!(
-                "TiForth SQL Projection {} runs its ordered lane: one task for {tasks} native workers",
-                self.stages.last().map_or(0, |stage| stage.id)
-            );
             return Ok(1);
         }
         Ok(tasks)
@@ -1981,7 +1940,6 @@ impl Binding {
             statement,
             label,
             ids,
-            operator_id,
             sql_error: Default::default(),
             run: None,
             output_check: OutputCheck::default(),
@@ -3150,17 +3108,6 @@ fn convert_input_page(
                 )));
             }
         };
-        if matches!(ty.code(), FieldTypeCode::Enum | FieldTypeCode::Set) {
-            sql_proof_trace!(
-                "TiForth experimental SQL Projection Arrow input slot={} native={:?} array={:?} packed={:?} rows={} nulls={}",
-                slot,
-                ty.code(),
-                column.data_type(),
-                tiforth_types::TiDbEnumSet::is_arrow_field(field),
-                column.len(),
-                column.null_count(),
-            );
-        }
         columns.push(column);
     }
     let stamp = if relaxed {
@@ -3293,8 +3240,7 @@ enum Receipt {
 struct RetainedSqlPage {
     // Drop the owned page before refunding its object capacity.
     batch: Arc<RecordBatch>,
-    // None for a delivery whose route does not charge its Arrow objects.
-    metadata: Option<tidb_tiforth_statement::RetainedBytes>,
+    metadata: RetainedBytes,
 }
 
 type RetainedBytes = tidb_tiforth_statement::RetainedBytes;
@@ -3387,17 +3333,7 @@ impl RetainedSqlPage {
                 .retain(statement, metadata_bytes(&batch).0, DELIVERY_OBJECTS)
                 .map_err(|error| diagnostic(statement, error))?,
         };
-        Ok(Self {
-            batch,
-            metadata: Some(metadata),
-        })
-    }
-
-    fn uncharged(batch: Arc<RecordBatch>) -> Self {
-        Self {
-            batch,
-            metadata: None,
-        }
+        Ok(Self { batch, metadata })
     }
 }
 
@@ -3411,7 +3347,6 @@ struct SqlProjectionPipe {
     // Per BP task: the Projection handed on the rows before a row's error
     // (#refine:#187) and raises that error when BP re-enters it with `None`.
     ahead_of_error: Vec<AtomicBool>,
-    session_id: Option<u64>,
 }
 
 // The push receipt distinguishes Projection's exit from the host's later
@@ -3478,7 +3413,6 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                 .pipe(ctx, thread, None)
                 .map_err(|error| projection_diagnostic(self.push, error));
         }
-        let first_call = input.is_some();
         let (mut input, handoff, (input_bytes, input_columns)) = match input {
             Some(batch) => {
                 if pending_input.lock().unwrap().is_some() {
@@ -3492,7 +3426,7 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                 (
                     RetainedSqlPage {
                         batch: batch.page().clone(),
-                        metadata: Some(metadata),
+                        metadata,
                     },
                     Some(batch),
                     objects,
@@ -3515,12 +3449,6 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
             // The rows before a row's error, carrying it (#refine:#187).
             OpOutput::SourcePipeHasMore(output) => (output, true),
             OpOutput::Blocked(resumer) => {
-                sql_proof_trace!(
-                    "TiForth SQL Projection external blocked first_call={} input_rows={} session={:?}",
-                    first_call,
-                    input.batch.num_rows(),
-                    self.session_id,
-                );
                 let previous = pending_input.lock().unwrap().replace(input);
                 debug_assert!(previous.is_none());
                 return Ok(OpOutput::Blocked(resumer));
@@ -3544,11 +3472,7 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
             self.statement.bytes_consumed(),
         );
         let mut metadata = retain(output_bytes - transferred, PROJECTION_OUTPUT_OBJECTS)?;
-        input
-            .metadata
-            .as_mut()
-            .expect("a projection input charges its objects")
-            .transfer_to(&mut metadata, transferred);
+        input.metadata.transfer_to(&mut metadata, transferred);
         self.outputs.remember(output.page(), metadata);
         if ahead {
             ahead_of_error.store(true, Ordering::Relaxed);
@@ -4484,7 +4408,6 @@ struct SqlFragment {
     statement: crate::StatementMemory,
     label: &'static str,
     ids: Arc<str>,
-    operator_id: i32,
     sql_error: Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
     run: Option<Run>,
     output_check: OutputCheck,
@@ -4576,17 +4499,6 @@ fn integer_warning_operand(value: &[u8]) -> &[u8] {
     &value[..length]
 }
 
-struct OperandHex<'a>(&'a [u8]);
-
-impl std::fmt::Display for OperandHex<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in self.0 {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
 fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlError> {
     use tidb_datatype::types_errors::{
         ERR_CAST_AS_SIGNED_OVERFLOW, ERR_INVALID_JSON_TEXT, ERR_OVERFLOW, ERR_TRUNCATED,
@@ -4611,12 +4523,6 @@ fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlEr
     let error = if let Some(condition) = IntegerCondition::from_report(report) {
         match condition {
             IntegerCondition::Truncated(value) => {
-                if std::str::from_utf8(value).is_err() {
-                    sql_proof_trace!(
-                        "TiForth SQL condition 1292 operand_hex={}",
-                        OperandHex(value)
-                    );
-                }
                 // Apply the catalog's operand precision before the wire
                 // carrier can expand a valid escape-range rune. Keep the
                 // prototype's redaction and omit its already-applied precision.
@@ -4640,12 +4546,6 @@ fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlEr
     } else if let Some(condition) = NumericCondition::from_report(report) {
         match condition {
             NumericCondition::TruncatedReal { kind, value } => {
-                if std::str::from_utf8(value).is_err() {
-                    sql_proof_trace!(
-                        "TiForth SQL condition 1292 operand_hex={}",
-                        OperandHex(value)
-                    );
-                }
                 let kind = std::str::from_utf8(kind).ok()?;
                 let value = tidb_hack::raw_bytes::bytes_to_str(value);
                 ERR_TRUNCATED_WRONG_VAL.fast_gen(
@@ -4927,30 +4827,22 @@ impl Drop for ChargedNext {
 }
 
 // Observe the real callbacks, including Selection's re-entry with None.
-// This evidence belongs to the host experiment, not the computation pipes.
-// `meter`: the member's, below the root.
-fn observe(
+/// `pipe`, a member's below the root, counting in `meter` what it hands on.
+fn metered(
     pipe: SharedPipeOp<TiForthTypes>,
-    member: &'static str,
-    meter: Option<Arc<MemberMeter>>,
-    label: &'static str,
-    ids: Arc<str>,
+    meter: Arc<MemberMeter>,
 ) -> SharedPipeOp<TiForthTypes> {
-    struct Observed {
+    struct Metered {
         pipe: SharedPipeOp<TiForthTypes>,
-        member: &'static str,
-        meter: Option<Arc<MemberMeter>>,
-        label: &'static str,
-        ids: Arc<str>,
+        meter: Arc<MemberMeter>,
     }
-    impl Observed {
+    impl Metered {
         fn handoff(&self, thread: ThreadId, batch: &Batch) {
-            if let Some(meter) = &self.meter {
-                meter.handoff(thread, batch.len(), batch.page().num_columns());
-            }
+            self.meter
+                .handoff(thread, batch.len(), batch.page().num_columns());
         }
     }
-    impl PipeOperator<TiForthTypes> for Observed {
+    impl PipeOperator<TiForthTypes> for Metered {
         fn name(&self) -> &str {
             self.pipe.name()
         }
@@ -4960,24 +4852,10 @@ fn observe(
             thread: ThreadId,
             input: Option<Batch>,
         ) -> Result<OpOutput<Batch>, ArrowError> {
-            let rows = input.as_ref().map_or(0, |batch| batch.len());
             let output = self.pipe.pipe(ctx, thread, input)?;
-            let page = match &output {
-                OpOutput::PipeEven(b) | OpOutput::SourcePipeHasMore(b) => Some(b),
-                _ => None,
-            };
-            if let Some(batch) = page {
+            if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &output {
                 self.handoff(thread, batch);
             }
-            sql_proof_trace!(
-                "TiForth SQL {} stage {} pipe={} input_rows={} result={} output_rows={}",
-                self.label,
-                self.ids,
-                self.member,
-                rows,
-                output.label(),
-                page.map_or(0, |batch| batch.len())
-            );
             Ok(output)
         }
         fn has_drain(&self) -> bool {
@@ -4998,13 +4876,7 @@ fn observe(
             self.pipe.implicit_source()
         }
     }
-    Arc::new(Observed {
-        pipe,
-        member,
-        meter,
-        label,
-        ids,
-    })
+    Arc::new(Metered { pipe, meter })
 }
 
 /// One opening of a fragment's members (`SqlFragment::configure`): their
@@ -5184,25 +5056,15 @@ impl SqlFragment {
                         outputs: delivered.clone(),
                         pending_input: (0..tasks).map(|_| Mutex::default()).collect(),
                         ahead_of_error: (0..tasks).map(|_| AtomicBool::new(false)).collect(),
-                        session_id: tidb_exprctx::Columns::connection_id(
-                            &self.binding.statement_policy.1,
-                        ),
                     });
                     #[cfg(test)]
                     let pipe = tiforth_sql_push::hooked(pipe, self.hooks.projection.as_ref());
                     pipe
                 }
             };
-            pipes.push(if below_root == 0 {
-                pipe
-            } else {
-                observe(
-                    pipe,
-                    stage.operator.name(),
-                    meters.get(at).cloned(),
-                    self.label,
-                    self.ids.clone(),
-                )
+            pipes.push(match meters.get(at) {
+                Some(meter) if below_root > 0 => metered(pipe, meter.clone()),
+                _ => pipe,
             });
         }
         Ok(Opening {
@@ -5392,8 +5254,6 @@ impl SqlFragment {
         let tasks = self.tasks;
         let options = || host_run::RunOptions {
             on_demand: tasks == 1,
-            quiet: true,
-            report_help: false,
             step_events: true,
             fill: 0,
         };
@@ -5402,7 +5262,7 @@ impl SqlFragment {
         let prepared = self
             .inner
             .as_mut()
-            .map(|inner| inner.begin(&self.statement, self.operator_id, options()))
+            .map(|inner| inner.begin(&self.statement, options()))
             .transpose()?;
         // A supplied child arrives opened (`inner::Child::Fresh`).
         let fresh = self.inner.as_mut().is_some_and(|inner| {
@@ -5451,7 +5311,7 @@ impl SqlFragment {
         // than native while the writer is outside Next.
         let (statement_run, host) = prepared.unwrap_or_else(|| {
             let run_statement = self.statement.clone().with_coprocessor_worker_scope();
-            let round = StatementRound::open(&run_statement, self.operator_id, options());
+            let round = StatementRound::open(&run_statement, options());
             let host = round.host("tidb-tiforth-reader", 1);
             (round, host)
         });
@@ -5516,8 +5376,9 @@ impl SqlFragment {
             floors,
             first_next_floors,
         });
+        #[cfg(test)]
         if !self.binding.signatures.is_empty() {
-            sql_proof_trace!(
+            crate::host_parity::trace(format_args!(
                 "TiForth SQL bound {} calls={}",
                 self.ids,
                 self.binding
@@ -5526,32 +5387,19 @@ impl SqlFragment {
                     .map(ScalarFuncSig::as_str_name)
                     .collect::<Vec<_>>()
                     .join(",")
-            );
+            ));
         }
-        let outputs = self.binding.output_schema.fields().len();
         sql_proof_trace!(
             "TiForth experimental SQL {} opened {} outputs={}",
             self.label,
             self.ids,
-            outputs
+            self.binding.output_schema.fields().len()
         );
         if tasks > 1 {
             sql_proof_trace!(
                 "TiForth experimental SQL {} tasks {} tasks={tasks}",
                 self.label,
                 self.ids
-            );
-        }
-        // The external-UDF session fixtures (TIFORTH_EXPERIMENT_SQL_SESSION_TRACE=on)
-        // also need the owning session of this operator; they match this line
-        // to the one above by its ids and outputs.
-        if std::env::var("TIFORTH_EXPERIMENT_SQL_SESSION_TRACE").as_deref() == Ok("on") {
-            sql_proof_trace!(
-                "TiForth experimental SQL {} session {} outputs={} session={:?}",
-                self.label,
-                self.ids,
-                outputs,
-                tidb_exprctx::Columns::connection_id(&self.binding.statement_policy.1),
             );
         }
         Ok(())
@@ -5921,9 +5769,6 @@ mod diagnostic_tests {
     }
 }
 
-#[path = "host_parity_row_bound_projection.rs"]
-mod row_bound;
-pub use row_bound::row_bound_projection;
 #[cfg(test)]
 pub(crate) use tiforth_sql_push::host_run::{
     native_reads_here, run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,
@@ -6710,10 +6555,7 @@ mod batch_page_tests {
                 .map(|buffer| buffer.capacity() as i64)
                 .sum::<i64>();
             assert!(expected > 0, "{name}");
-            let usage = floor.boundary_usage();
-            assert_eq!(usage.input_peak, 0, "{name}");
-            assert_eq!(usage.output_live, expected, "{name}");
-            assert_eq!(usage.output_peak, expected, "{name}");
+            assert_eq!(floor.charges(), (0, expected, expected), "{name}");
             match name {
                 "nullable addition" => assert_eq!(output.column(0).null_count(), 2),
                 "concat" | "working decimal" => assert_eq!(output.column(0).null_count(), 1),
@@ -6722,7 +6564,6 @@ mod batch_page_tests {
             // The test holds the delivered column too; release it with the batch.
             drop(column);
             drop(output);
-            assert_eq!(floor.boundary_usage().output_live, 0, "{name}");
             assert_eq!(floor.charges(), (0, 0, 0), "{name}");
         }
     }
@@ -6767,6 +6608,7 @@ mod batch_page_tests {
                 .collect::<Vec<_>>(),
         ));
         let native = native_chunk(&types, &appends);
+        tidb_tiforth_statement::host_parity_record_grants(&statement);
         let page = input_selection_page(
             &native,
             &schema,
@@ -6779,11 +6621,27 @@ mod batch_page_tests {
         let (_, live, charged) = floor.charges();
         assert!(live > 0);
         assert_eq!(live, charged);
-        assert_eq!(floor.boundary_usage().input_live, charged);
-        assert_eq!(floor.boundary_usage().peak_without_input, 0);
+        let grants = tidb_tiforth_statement::host_parity_take_grants(&statement);
+        assert!(!grants.is_empty());
+        for (site, _, _) in grants {
+            assert!(
+                [
+                    input_sites::VALUES,
+                    input_sites::VALIDITY,
+                    input_sites::BYTE_OFFSETS,
+                    input_sites::BYTE_VALUES,
+                    input_sites::PACKED_CIVIL,
+                    input_sites::CIVIL_STATUS,
+                    input_sites::VECTOR_OFFSETS,
+                    input_sites::NARROWED_INTEGERS,
+                ]
+                .map(SiteId::host)
+                .contains(&site),
+                "{site}"
+            );
+        }
 
         drop(page);
-        assert_eq!(floor.boundary_usage().input_live, 0);
         assert_eq!(floor.charges(), (0, 0, 0));
         assert_eq!(statement.bytes_consumed(), 0);
     }

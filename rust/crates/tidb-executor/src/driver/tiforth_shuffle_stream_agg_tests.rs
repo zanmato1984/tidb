@@ -195,8 +195,8 @@ fn below_shuffle(table: &[record::Entry], kind: &str) -> Vec<i32> {
         .collect()
 }
 
-/// The opens of a TiForth route executor at node `id`: its
-/// `open_plan <id> <type>` events with a TiForth type.
+/// The opens of the TiForth route rooted at node `id`: its
+/// `open_plan <id> <operator> tiforth` events.
 fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
@@ -204,7 +204,7 @@ fn route_opens(events: &[String], id: i32) -> usize {
         .filter(|event| {
             event
                 .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.contains("::tiforth_"))
+                .is_some_and(|node| node.ends_with(" tiforth"))
         })
         .count()
 }
@@ -213,7 +213,7 @@ fn route_opens(events: &[String], id: i32) -> usize {
 fn any_route_opens(events: &[String]) -> Vec<&String> {
     events
         .iter()
-        .filter(|event| event.starts_with("open_plan ") && event.contains("::tiforth_"))
+        .filter(|event| event.starts_with("open_plan ") && event.ends_with(" tiforth"))
         .collect()
 }
 
@@ -597,13 +597,13 @@ fn cte_once_rows() -> Vec<String> {
     rows
 }
 
-/// The ids of node kinds whose native executor `type_fragment` opened.
-fn native_open_ids(events: &[String], type_fragment: &str) -> Vec<i32> {
+/// The ids of the `operator` nodes that opened natively.
+fn native_open_ids(events: &[String], operator: &str) -> Vec<i32> {
+    let native = format!("{operator} native");
     let mut ids: Vec<i32> = events
         .iter()
-        .filter_map(|event| event.strip_prefix("open_plan "))
-        .filter(|rest| rest.contains(type_fragment) && !rest.contains("::tiforth_"))
-        .filter_map(|rest| rest.split(' ').next()?.parse().ok())
+        .filter_map(|event| event.strip_prefix("open_plan ")?.split_once(' '))
+        .filter_map(|(id, node)| node.starts_with(&native).then(|| id.parse().ok())?)
         .collect();
     ids.sort();
     ids.dedup();
@@ -642,7 +642,7 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
         "no MergeJoin below the Shuffle:\n{}",
         plan_text(&off.table)
     );
-    let shuffle_ids = native_open_ids(&off.events, "::ShuffleExec<");
+    let shuffle_ids = native_open_ids(&off.events, "Shuffle");
     assert!(!shuffle_ids.is_empty(), "{:#?}", off.events);
     // Opened once per round that reads a delta, not once per statement.
     assert!(
@@ -687,7 +687,7 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
         "{}",
         plan_text(&off.table)
     );
-    let ids = native_open_ids(&off.events, "::StreamAggExec<");
+    let ids = native_open_ids(&off.events, "StreamAgg");
     assert_eq!(ids.len(), 1, "{:#?}", off.events);
     assert_eq!(
         plan_opens(&off.events, ids[0]),
@@ -704,7 +704,7 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
         on.events
     );
     assert_eq!(
-        native_open_ids(&on.events, "::StreamAggExec<"),
+        native_open_ids(&on.events, "StreamAgg"),
         Vec::<i32>::new(),
         "{:#?}",
         on.events

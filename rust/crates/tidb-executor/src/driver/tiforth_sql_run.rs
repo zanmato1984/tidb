@@ -148,13 +148,10 @@ impl<F> Drop for DispatchTicket<F> {
 }
 
 /// What a host worker takes on for one of the statement's steps: its
-/// profiler labels, its trace subject and, in host parity, its recorder.
+/// profiler labels and, in host parity, its recorder.
 #[derive(Clone)]
 pub(in crate::driver::physical_builder) struct StepScope {
     labels: Option<labels::LabelSet>,
-    // Whether a step joins its statement's trace subject, decided once at
-    // capture (`row_executor_trace::joins_subject`), not on every step.
-    joins: bool,
     #[cfg(test)]
     forward: Option<crate::host_parity::Forward>,
     // The steps' events are dropped rather than handed over.
@@ -170,10 +167,9 @@ impl StepScope {
     /// Capture on the thread that opens the run. Without `events`, what the
     /// steps record is dropped, wherever they run.
     #[cfg_attr(not(test), allow(unused_variables))]
-    pub(super) fn capture(subject: Option<&crate::StatementMemory>, events: bool) -> Self {
+    pub(super) fn capture(events: bool) -> Self {
         Self {
             labels: labels::goroutine_labels(),
-            joins: subject.is_some_and(super::row_executor_trace::joins_subject),
             #[cfg(test)]
             forward: crate::host_parity::forward(events),
             #[cfg(test)]
@@ -185,7 +181,6 @@ impl StepScope {
 
     pub(super) fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         with_worker_labels(self.labels.as_ref(), || {
-            let _subject = super::row_executor_trace::join(self.joins);
             #[cfg(test)]
             return crate::driver::physical_builder::with_next_rows_recording(
                 self.next_rows.as_ref(),
@@ -576,16 +571,6 @@ impl RunHost {
         name: &'static str,
         reader: Arc<Mutex<dyn NativeRead>>,
     ) -> Arc<NativeInput<T>> {
-        self.input_with_pulls(name, reader, None)
-    }
-
-    /// As [`Self::input`], telling `pulled` what each task takes.
-    pub(in crate::driver::physical_builder) fn input_with_pulls<T: 'static>(
-        &self,
-        name: &'static str,
-        reader: Arc<Mutex<dyn NativeRead>>,
-        pulled: Option<Pulled>,
-    ) -> Arc<NativeInput<T>> {
         let service = Arc::new(ReadService {
             reader,
             next_seq: AtomicU64::new(0),
@@ -593,7 +578,6 @@ impl RunHost {
             state: Mutex::default(),
             dispatch: self.dispatch.clone(),
             scope: self.scope.clone(),
-            pulled,
             #[cfg(test)]
             after_read: Mutex::default(),
         });
@@ -805,8 +789,6 @@ pub(in crate::driver::physical_builder) struct NativeInput<T> {
     _types: PhantomData<fn() -> T>,
 }
 
-type Pulled = Arc<dyn Fn(usize) + Send + Sync>;
-
 struct ReadService {
     // The read service's lock: the only thing that orders native calls.
     reader: Arc<Mutex<dyn NativeRead>>,
@@ -822,10 +804,6 @@ struct ReadService {
     state: Mutex<InputState>,
     dispatch: Arc<HostDispatch>,
     scope: Arc<ReaderScope>,
-    // Told the rows of each page the child returns, under the reader's lock
-    // so that nothing the child traces comes between them, and 0 for each
-    // end a task takes, whether or not it calls the child.
-    pulled: Option<Pulled>,
     // Tests: a stop point after the child returns, before the state lock.
     #[cfg(test)]
     after_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
@@ -872,9 +850,6 @@ impl ReadService {
             // Recorded before the next step can take the reader: the child
             // is not called after its end or a failure.
             lock(&self.state).ended = true;
-        }
-        if let (Ok(Some(page)), Some(pulled)) = (&result, &self.pulled) {
-            pulled(page.num_rows());
         }
         let result = result
             .map(|page| page.map(|page| (self.next_seq.fetch_add(1, Ordering::Relaxed), page)));
@@ -1030,9 +1005,6 @@ where
             drop(state);
             if let Some(seq) = took {
                 service.scope.outlet.order_take(task, seq);
-            }
-            if let (None, Some(pulled)) = (&page, &service.pulled) {
-                pulled(0);
             }
             return Ok(match page {
                 Some(page) => OpOutput::SourcePipeHasMore(Batch::all(page)),
@@ -1232,7 +1204,7 @@ where
             let statement = self.statement.clone();
             *slot = Some(Box::pin(async move {
                 let rows = page.num_rows();
-                match outlet.publish_from(page, &statement, Some(task)).await {
+                match outlet.publish_from(page, Some(task)).await {
                     Ok(_) => Ok(rows),
                     Err(error) => {
                         // The writer receives the delivery's own error.
@@ -1264,11 +1236,6 @@ where
 pub(in crate::driver::physical_builder) struct RunOptions {
     /// Steps run only while the writer waits for a page.
     pub(in crate::driver::physical_builder) on_demand: bool,
-    /// Without the SQL Push lines and the per-page delivery charge.
-    pub(in crate::driver::physical_builder) quiet: bool,
-    /// With the line counting what the waiting thread ran. The window and
-    /// push routes did not print it before they ran here.
-    pub(in crate::driver::physical_builder) report_help: bool,
     /// The host-parity events of the run's steps reach the statement's
     /// recorder. The window and push routes ran their steps on host workers,
     /// whose events were not recorded.
@@ -1309,13 +1276,12 @@ impl StatementRun {
     pub(in crate::driver::physical_builder) fn begin(
         &mut self,
         statement: &crate::StatementMemory,
-        id: i32,
         options: RunOptions,
     ) -> Result<(StatementRound, RunHost), ExecError> {
         // A round owns its own generation under the worker. Closing a
         // sibling must neither renew nor cancel this scope.
         let local = statement.clone().with_coprocessor_worker_scope();
-        self.begin_scoped(&local, id, options)
+        self.begin_scoped(&local, options)
     }
 
     /// Use the private scope also installed in this worker's native readers.
@@ -1323,11 +1289,10 @@ impl StatementRun {
     pub(in crate::driver::physical_builder) fn begin_scoped(
         &mut self,
         statement: &crate::StatementMemory,
-        id: i32,
         options: RunOptions,
     ) -> Result<(StatementRound, RunHost), ExecError> {
         self.check()?;
-        let round = StatementRound::open(statement, id, options);
+        let round = StatementRound::open(statement, options);
         let scope = round.run.scope.clone();
         let failure = LaneFailure {
             failed: self.failed.clone(),
@@ -1513,27 +1478,19 @@ pub(super) struct RunReport {
 impl StatementRound {
     pub(in crate::driver::physical_builder) fn open(
         statement: &crate::StatementMemory,
-        id: i32,
         options: RunOptions,
     ) -> Self {
-        Self::open_with(statement, id, options, RunReport::default())
+        Self::open_with(statement, options, RunReport::default())
     }
 
     pub(super) fn open_with(
         statement: &crate::StatementMemory,
-        id: i32,
         options: RunOptions,
         report: RunReport,
     ) -> Self {
-        let mut outlet = Outlet::new(id, report.projection_output);
+        let mut outlet = Outlet::new(report.projection_output);
         if options.on_demand {
             outlet = outlet.on_demand();
-        }
-        if options.quiet {
-            outlet = outlet.quiet();
-        }
-        if !options.report_help {
-            outlet = outlet.without_help_report();
         }
         if options.fill > 0 {
             outlet = outlet.filled(options.fill);
@@ -1570,7 +1527,6 @@ impl StatementRound {
         });
         Self {
             run: Run {
-                tcp_probe: None,
                 scope,
                 kill_subscription: Some(kill_subscription),
                 done,
@@ -1578,7 +1534,7 @@ impl StatementRound {
                 window: None,
             },
             group,
-            step_scope: FlushOnDrop(StepScope::capture(Some(statement), options.step_events)),
+            step_scope: FlushOnDrop(StepScope::capture(options.step_events)),
         }
     }
 
@@ -1608,13 +1564,12 @@ impl StatementRound {
         producer: impl Future<Output = Result<(), ExecError>> + Send + 'static,
     ) {
         let statement = self.run.scope.statement.clone();
-        let scope = self.step_scope.0.clone();
-        let producer = scope.clone().wrap(async move {
+        let producer = self.step_scope.0.clone().wrap(async move {
             producer
                 .await
                 .map_err(|error| check(&statement).err().unwrap_or(error))
         });
-        self.group.spawn(scope, producer);
+        self.group.spawn(producer);
     }
 
     /// The next delivered rows, at most `required_rows` (at least one).
@@ -1625,7 +1580,7 @@ impl StatementRound {
         let taken = self.run.scope.outlet.take(required_rows);
         self.step_scope.0.flush();
         let taken = taken?;
-        Ok(taken.map(|(page, rows)| (page.batch.clone(), rows)))
+        Ok(taken)
     }
 
     /// Writes the next delivered rows into `req`, counted in the route's
@@ -1697,14 +1652,6 @@ impl StatementRound {
     pub(super) fn per_read(&self) {
         self.run.scope.outlet.per_read();
     }
-
-    /// The Window TCP fixture's probe, disarmed when the writer stops.
-    pub(in crate::driver::physical_builder) fn set_tcp_probe(
-        &mut self,
-        probe: Option<Arc<crate::tiforth_window_tcp_probe::Probe>>,
-    ) {
-        self.run.tcp_probe = probe;
-    }
 }
 
 #[cfg(test)]
@@ -1722,24 +1669,21 @@ mod tests {
     #[test]
     fn nested_step_discards_only_its_own_events() {
         let (_, events) = crate::host_parity::record_events(|| {
-            let outer = StepScope::capture(None, true);
+            let outer = StepScope::capture(true);
             outer.enter(|| {
-                crate::host_parity::observed("outer-before");
-                let hidden = StepScope::capture(None, false);
-                hidden.enter(|| crate::host_parity::observed("hidden"));
+                crate::host_parity::trace(format_args!("outer-before"));
+                let hidden = StepScope::capture(false);
+                hidden.enter(|| crate::host_parity::trace(format_args!("hidden")));
                 hidden.flush();
 
-                let visible = StepScope::capture(None, true);
-                visible.enter(|| crate::host_parity::observed("visible"));
+                let visible = StepScope::capture(true);
+                visible.enter(|| crate::host_parity::trace(format_args!("visible")));
                 visible.flush();
-                crate::host_parity::observed("outer-after");
+                crate::host_parity::trace(format_args!("outer-after"));
             });
             outer.flush();
         });
-        assert_eq!(
-            events,
-            ["open outer-before", "open visible", "open outer-after"]
-        );
+        assert_eq!(events, ["outer-before", "visible", "outer-after"]);
     }
 
     /// A native child that counts what the read service's invariants forbid.
@@ -1958,7 +1902,7 @@ mod tests {
         mut between_takes: impl FnMut(&ReadProbe) + Send + 'static,
     ) -> usize {
         let statement = crate::StatementMemory::default();
-        let mut run = StatementRound::open(&statement, 7, options);
+        let mut run = StatementRound::open(&statement, options);
         let host = run.host("tidb-tiforth-read-service-test", 2);
         let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(FakeRead {
             pages,
@@ -2100,8 +2044,6 @@ mod tests {
                 4,
                 RunOptions {
                     on_demand: false,
-                    quiet: true,
-                    report_help: true,
                     step_events: true,
                     fill: 0,
                 },
@@ -2149,8 +2091,6 @@ mod tests {
                 1,
                 RunOptions {
                     on_demand: false,
-                    quiet: true,
-                    report_help: true,
                     step_events: true,
                     fill: 0,
                 },
@@ -2201,8 +2141,6 @@ mod tests {
             dop,
             RunOptions {
                 on_demand: true,
-                quiet: true,
-                report_help: true,
                 step_events: true,
                 fill: 0,
             },
@@ -2244,8 +2182,6 @@ mod tests {
     fn on_demand() -> RunOptions {
         RunOptions {
             on_demand: true,
-            quiet: true,
-            report_help: true,
             step_events: true,
             fill: 0,
         }
@@ -2254,8 +2190,6 @@ mod tests {
     fn read_ahead() -> RunOptions {
         RunOptions {
             on_demand: false,
-            quiet: true,
-            report_help: true,
             step_events: true,
             fill: 0,
         }
@@ -2353,7 +2287,7 @@ mod tests {
         const ROUNDS: usize = 50;
         for _ in 0..10 {
             let statement = crate::StatementMemory::default();
-            let mut run = StatementRound::open(&statement, 7, on_demand());
+            let mut run = StatementRound::open(&statement, on_demand());
             let outlet = run.run.scope.outlet.clone();
             let host = run.host("tidb-tiforth-inline-wake-test", 2);
             run.spawn(async move {
@@ -2410,7 +2344,7 @@ mod tests {
     #[test]
     fn a_pull_asked_for_on_the_io_lane_runs_after_its_step() {
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         let outlet = run.run.scope.outlet.clone();
         outlet.jobs.no_inline.store(true, Ordering::SeqCst);
         let host = run.host("tidb-tiforth-lane-repost-test", 1);
@@ -2480,7 +2414,7 @@ mod tests {
     fn a_pool_thread_polls_the_producer_its_step_woke() {
         for carry in [true, false] {
             let statement = crate::StatementMemory::default();
-            let run = StatementRound::open(&statement, 7, read_ahead());
+            let run = StatementRound::open(&statement, read_ahead());
             let outlet = run.run.scope.outlet.clone();
             outlet.jobs.no_inline.store(true, Ordering::SeqCst);
             outlet.jobs.no_carry.store(!carry, Ordering::SeqCst);
@@ -2545,7 +2479,7 @@ mod tests {
     #[test]
     fn a_wake_during_a_pulled_step_goes_to_the_pool() {
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         let outlet = run.run.scope.outlet.clone();
         outlet.jobs.no_inline.store(true, Ordering::SeqCst);
         let host = run.host("tidb-tiforth-carry-test", 1);
@@ -2643,7 +2577,7 @@ mod tests {
     fn a_pool_thread_polls_a_producer_at_most_16_times_in_a_row() {
         assert_eq!(super::CARRIED_POLLS, 16);
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         let outlet = run.run.scope.outlet.clone();
         let (finished, done) = mpsc::channel();
         run.spawn(self_waking(move |n| {
@@ -2669,7 +2603,7 @@ mod tests {
     #[test]
     fn a_kill_during_carried_polls_ends_the_statement() {
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         let outlet = run.run.scope.outlet.clone();
         let (ended, done) = mpsc::channel();
         let killed = statement.clone();
@@ -2695,155 +2629,6 @@ mod tests {
             "the statement did not end with the kill"
         );
         assert!(statement.check().is_err());
-    }
-
-    // A step the writer runs inline keeps the writer's trace subject even
-    // when the step's statement is not the subject session's (the row
-    // corpus's bound projection opens its own `StmtContext`); a writer
-    // outside the subject does not enter it for such a statement.
-    #[test]
-    fn an_inline_step_keeps_the_writers_trace_subject() {
-        for subject in [true, false] {
-            let statement = crate::StatementMemory::default();
-            let mut run = StatementRound::open(&statement, 7, on_demand());
-            let outlet = run.run.scope.outlet.clone();
-            let host = run.host("tidb-tiforth-inline-subject-test", 2);
-            let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
-            let record = seen.clone();
-            run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
-                let record = record.clone();
-                DispatchHost::<TiForthTypes>::dispatch(
-                    &*host.dispatch,
-                    TaskHintType::Cpu,
-                    move || {
-                        lock(&record).push(super::super::row_executor_trace::enabled());
-                        TaskStatus::Finished
-                    },
-                )
-                .await
-                .map_err(|error| ExecError::internal(error.to_string()))?;
-                Ok(())
-            });
-            let (sender, done) = mpsc::channel();
-            let writer = std::thread::spawn(move || {
-                let _subject = super::super::row_executor_trace::test_subject(subject);
-                let taken = run.take(1024).map(|page| page.is_none());
-                drop(run);
-                let after = super::super::row_executor_trace::enabled();
-                let _ = sender.send((taken, after));
-            });
-            let (taken, after) = done.recv_timeout(TIMEOUT).expect("the run did not end");
-            writer.join().unwrap();
-            assert!(taken.unwrap(), "the run delivered a page");
-            assert_eq!(
-                outlet.jobs.inline_steps.load(Ordering::SeqCst),
-                1,
-                "the step was queued"
-            );
-            assert_eq!(*lock(&seen), [subject], "subject {subject}");
-            assert_eq!(after, subject, "the writer's subject after the run");
-        }
-    }
-
-    /// A step that runs off the writer, on a pool thread or a lane, joins its
-    /// statement's trace subject as the run decided when it opened: exactly
-    /// when the statement belongs to the subject session.
-    #[test]
-    fn a_step_off_the_writer_joins_its_statements_subject() {
-        let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
-        let _observed = super::super::row_executor_trace::test_session_subject(&session);
-        for (statement, subject) in [
-            (session.statement(), true),
-            (crate::StatementMemory::default(), false),
-        ] {
-            super::writer_takes_no_steps(true);
-            let mut run = StatementRound::open(&statement, 7, on_demand());
-            super::writer_takes_no_steps(false);
-            let outlet = run.run.scope.outlet.clone();
-            let host = run.host("tidb-tiforth-step-subject-test", 2);
-            let seen: Arc<Mutex<Vec<(bool, std::thread::ThreadId)>>> = Arc::default();
-            let record = seen.clone();
-            run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
-                let record = record.clone();
-                DispatchHost::<TiForthTypes>::dispatch(
-                    &*host.dispatch,
-                    TaskHintType::Cpu,
-                    move || {
-                        lock(&record).push((
-                            super::super::row_executor_trace::enabled(),
-                            std::thread::current().id(),
-                        ));
-                        TaskStatus::Finished
-                    },
-                )
-                .await
-                .map_err(|error| ExecError::internal(error.to_string()))?;
-                Ok(())
-            });
-            let (sender, done) = mpsc::channel();
-            let writer = std::thread::spawn(move || {
-                let _subject = super::super::row_executor_trace::test_subject(false);
-                let taken = run.take(1024).map(|page| page.is_none());
-                drop(run);
-                let _ = sender.send((taken, std::thread::current().id()));
-            });
-            let (taken, writer_id) = done.recv_timeout(TIMEOUT).expect("the run did not end");
-            writer.join().unwrap();
-            assert!(taken.unwrap(), "the run delivered a page");
-            assert_eq!(
-                outlet.jobs.inline_steps.load(Ordering::SeqCst),
-                0,
-                "the step ran inline"
-            );
-            let seen = lock(&seen).clone();
-            assert_eq!(seen.len(), 1, "subject {subject}: {seen:?}");
-            assert_ne!(seen[0].1, writer_id, "the writer ran the step");
-            assert_eq!(seen[0].0, subject, "subject {subject}");
-        }
-    }
-
-    /// The producer retires in its statement's trace subject, as its steps
-    /// run, wherever its last poll runs: the run's end lines belong to the
-    /// statement exactly when it belongs to the subject session.
-    #[test]
-    fn a_producer_retires_in_its_statements_subject_off_the_writer() {
-        let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1);
-        let _observed = super::super::row_executor_trace::test_session_subject(&session);
-        for (statement, subject) in [
-            (session.statement(), true),
-            (crate::StatementMemory::default(), false),
-        ] {
-            super::writer_takes_no_steps(true);
-            let mut run = StatementRound::open(&statement, 7, on_demand());
-            super::writer_takes_no_steps(false);
-            let outlet = run.run.scope.outlet.clone();
-            let host = run.host("tidb-tiforth-retire-subject-test", 2);
-            run.spawn(async move {
-                DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
-                DispatchHost::<TiForthTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, || {
-                    TaskStatus::Finished
-                })
-                .await
-                .map_err(|error| ExecError::internal(error.to_string()))?;
-                Ok(())
-            });
-            let (sender, done) = mpsc::channel();
-            let writer = std::thread::spawn(move || {
-                let _subject = super::super::row_executor_trace::test_subject(!subject);
-                let taken = run.take(1024).map(|page| page.is_none());
-                drop(run);
-                let _ = sender.send((taken, std::thread::current().id()));
-            });
-            let (taken, writer_id) = done.recv_timeout(TIMEOUT).expect("the run did not end");
-            writer.join().unwrap();
-            assert!(taken.unwrap(), "the run delivered a page");
-            let retired = lock(&outlet.state).retired_in_subject.clone();
-            assert_eq!(retired.len(), 1, "subject {subject}: {retired:?}");
-            assert_ne!(retired[0].1, writer_id, "the writer polled the producer");
-            assert_eq!(retired[0].0, subject, "subject {subject}");
-        }
     }
 
     /// A source with a backend group whose one step waits, on its thread,
@@ -2902,7 +2687,7 @@ mod tests {
         const PAGES: usize = 20;
         for _ in 0..10 {
             let statement = crate::StatementMemory::default();
-            let mut run = StatementRound::open(&statement, 7, on_demand());
+            let mut run = StatementRound::open(&statement, on_demand());
             let outlet = run.run.scope.outlet.clone();
             let host = run.host("tidb-tiforth-backend-test", 2);
             let starved = Arc::new(AtomicUsize::new(0));
@@ -2991,7 +2776,7 @@ mod tests {
         // As `Kill`, held after the kill's signal is stored and before the
         // run's own subscription interrupts the outlet.
         HeldKill,
-        // The outlet's charge for a page exceeds the statement's quota.
+        // The statement's quota refuses a BP sink step an allocation.
         Memory,
         // The native child panics in a read.
         Panic,
@@ -3018,7 +2803,7 @@ mod tests {
         reads_after_failure: usize,
     }
 
-    /// Counts pages and injects `Step` or `Kill` at the third.
+    /// Counts pages and injects every fault but the child's at the third.
     struct FaultSink {
         fault: Fault,
         statement: crate::StatementMemory,
@@ -3095,7 +2880,16 @@ mod tests {
                             std::thread::yield_now();
                         }
                     }
-                    Fault::Read | Fault::Memory | Fault::Panic => {}
+                    Fault::Memory => {
+                        let refused = tidb_tiforth_statement::retain_bytes(
+                            &self.statement,
+                            4096,
+                            DELIVERY_OBJECTS,
+                        );
+                        let error = refused.err().expect("a quota of one byte");
+                        return Err(ArrowError::ComputeError(error.to_string()));
+                    }
+                    Fault::Read | Fault::Panic => {}
                 }
             }
             Ok(OpOutput::PipeSinkNeedsMore)
@@ -3113,15 +2907,12 @@ mod tests {
         // inline run does run its steps inline.
         let options = RunOptions {
             on_demand: true,
-            // The outlet charges pages only when not quiet.
-            quiet: !matches!(fault, Fault::Memory),
-            report_help: true,
             step_events: true,
             fill: 0,
         };
         let hold = Arc::new(KillHold::default());
         let _held = matches!(fault, Fault::HeldKill).then(|| hold.subscribe(&statement));
-        let mut run = StatementRound::open(&statement, 7, options);
+        let mut run = StatementRound::open(&statement, options);
         let outlet = run.run.scope.outlet.clone();
         outlet
             .jobs
@@ -3149,15 +2940,12 @@ mod tests {
             after_failure: after_failure.clone(),
         }));
         let input = host.input::<TiForthTypes>("fake native child", reader);
-        let sink: Arc<dyn SinkOperator<TiForthTypes>> = match fault {
-            Fault::Memory => host.statement_outlet::<TiForthTypes>(1),
-            _ => Arc::new(FaultSink {
-                fault,
-                statement: statement.clone(),
-                pages: AtomicUsize::new(0),
-                hold: hold.clone(),
-            }),
-        };
+        let sink = Arc::new(FaultSink {
+            fault,
+            statement: statement.clone(),
+            pages: AtomicUsize::new(0),
+            hold: hold.clone(),
+        });
         run.spawn(async move {
             let pipeline = Pipeline::new(
                 "inline-fault-test",
@@ -3266,7 +3054,7 @@ mod tests {
     fn a_sink_protocol_violation_fails_the_statement_and_ends_the_other_task() {
         for _ in 0..5 {
             let statement = crate::StatementMemory::default();
-            let mut run = StatementRound::open(&statement, 7, read_ahead());
+            let mut run = StatementRound::open(&statement, read_ahead());
             let outlet = run.run.scope.outlet.clone();
             outlet.jobs.no_inline.store(true, Ordering::SeqCst);
             let host = run.host("tidb-tiforth-protocol-violation-test", 2);
@@ -3525,7 +3313,7 @@ mod tests {
             let (sender, done) = mpsc::channel();
             std::thread::spawn(move || {
                 let statement = crate::StatementMemory::default();
-                let run = StatementRound::open(&statement, 7, options());
+                let run = StatementRound::open(&statement, options());
                 let host = run.host("tidb-tiforth-unspawned-test", 1);
                 drop(host);
                 drop(run);
@@ -3617,7 +3405,7 @@ mod tests {
         lane: &'static str,
         reader: Arc<Mutex<dyn NativeRead>>,
     ) -> StatementRound {
-        let run = StatementRound::open(statement, 7, options);
+        let run = StatementRound::open(statement, options);
         let host = run.host(lane, 1);
         let input = host.input::<TiForthTypes>("fake native child", reader);
         let sink = host.statement_outlet::<TiForthTypes>(1);
@@ -3805,7 +3593,7 @@ mod tests {
     ) -> DirectInput {
         let statement = crate::StatementMemory::default();
         let held = kill_hold.map(|kill_hold| kill_hold.subscribe(&statement));
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         // A lane per task: a task's `source` never waits for a lane.
         let host = run.host("tidb-tiforth-kill-test", 4);
         let reads = Arc::new(AtomicUsize::new(0));
@@ -4191,7 +3979,7 @@ mod tests {
     /// pull route runs.
     fn external_run(delay: Option<Duration>) -> StatementRound {
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, on_demand());
+        let run = StatementRound::open(&statement, on_demand());
         let host = run.host("tidb-tiforth-pull-test", 1);
         let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(PageRead {
             pages: 1,
@@ -4349,7 +4137,7 @@ mod tests {
     /// sinks before this returns.
     fn ordered_run(tasks: usize, fail_at: Option<usize>, waiting: usize) -> OrderedRun {
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         let host = run.host("tidb-tiforth-ordered-test", 1);
         let reads = Arc::new(AtomicUsize::new(0));
         let (fail, failing) = mpsc::channel();
@@ -4472,7 +4260,7 @@ mod tests {
         let mut values = Vec::new();
         loop {
             match run.outlet().take_rows(256) {
-                Ok(Some(pages)) => values.extend(pages.iter().map(|(page, _)| value(&page.batch))),
+                Ok(Some(pages)) => values.extend(pages.iter().map(|(page, _)| value(&page))),
                 Ok(None) => panic!("the run ended without its error after {values:?}"),
                 Err(error) => return (values, error),
             }
@@ -4551,7 +4339,7 @@ mod tests {
     /// One task is unordered, as the routes run it.
     fn second_read_error_run(tasks: usize, hold: bool) -> OrderedRun {
         let statement = crate::StatementMemory::default();
-        let run = StatementRound::open(&statement, 7, read_ahead());
+        let run = StatementRound::open(&statement, read_ahead());
         let host = run.host("tidb-tiforth-read-error-test", 1);
         let reads = Arc::new(AtomicUsize::new(0));
         // The second read fails as soon as it is made.
@@ -4686,7 +4474,7 @@ mod tests {
         tasks: usize,
         after_read: Option<Box<dyn FnMut() + Send>>,
     ) -> StatementRound {
-        let run = StatementRound::open(statement, 7, read_ahead());
+        let run = StatementRound::open(statement, read_ahead());
         let host = run.host("tidb-stale-read", tasks);
         let input = host.input::<TiForthTypes>("native child", Arc::new(Mutex::new(reader)));
         *lock(&input.service.after_read) = after_read;
@@ -4946,7 +4734,7 @@ mod tests {
             fill: if fill { 256 } else { 0 },
             ..read_ahead()
         };
-        let run = StatementRound::open(&statement, 7, options);
+        let run = StatementRound::open(&statement, options);
         let host = run.host("tidb-tiforth-tail-test", 1);
         let reads = Arc::new(AtomicUsize::new(0));
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
@@ -5045,7 +4833,7 @@ mod tests {
     fn delivered_values(run: &StatementRound) -> Result<Vec<i64>, ExecError> {
         let mut values = Vec::new();
         while let Some(pages) = run.outlet().take_rows(256)? {
-            values.extend(pages.iter().map(|(page, _)| value(&page.batch)));
+            values.extend(pages.iter().map(|(page, _)| value(&page)));
         }
         Ok(values)
     }
@@ -5155,7 +4943,7 @@ mod tests {
     fn reusable_lane_unwind_fails_the_round_and_all_future_opens() {
         let statement = crate::StatementMemory::default();
         let mut worker = StatementRun::new();
-        let (mut round, host) = worker.begin(&statement, 7, read_ahead()).unwrap();
+        let (mut round, host) = worker.begin(&statement, read_ahead()).unwrap();
         let token = host.statement().coprocessor_request_cancellation();
         let dispatch = host.dispatch.clone();
         let (peer, seen) = mpsc::channel();
@@ -5177,7 +4965,7 @@ mod tests {
         drop(round);
         assert!(worker.wait().is_err());
         for _ in 0..2 {
-            let error = worker.begin(&statement, 7, on_demand()).err().unwrap();
+            let error = worker.begin(&statement, on_demand()).err().unwrap();
             assert!(format!("{error:?}").contains("inner I/O lane failed"));
         }
     }
@@ -5203,7 +4991,7 @@ mod tests {
         let parent = statement.coprocessor_request_cancellation();
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
         let mut worker = StatementRun::new();
-        let (round, host) = worker.begin(&statement, 7, read_ahead()).unwrap();
+        let (round, host) = worker.begin(&statement, read_ahead()).unwrap();
         let request = host.statement().coprocessor_request_cancellation();
         let reads = Arc::new(AtomicUsize::new(0));
         let (inside, entered) = mpsc::channel();
@@ -5237,7 +5025,7 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 1);
         assert_eq!(statement.bytes_consumed(), baseline);
         assert!(!parent.is_cancelled());
-        let (mut round, host) = worker.begin(&statement, 7, on_demand()).unwrap();
+        let (mut round, host) = worker.begin(&statement, on_demand()).unwrap();
         start_reader(
             &round,
             host,
@@ -5260,8 +5048,8 @@ mod tests {
         statement.renew_coprocessor_worker_scope();
         let mut left = StatementRun::new();
         let mut right = StatementRun::new();
-        let (a, ha) = left.begin(&statement, 7, on_demand()).unwrap();
-        let (mut b, hb) = right.begin(&statement, 7, on_demand()).unwrap();
+        let (a, ha) = left.begin(&statement, on_demand()).unwrap();
+        let (mut b, hb) = right.begin(&statement, on_demand()).unwrap();
         let request = hb.statement().coprocessor_request_cancellation();
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
         let reader = || ChargedRead {
@@ -5275,7 +5063,7 @@ mod tests {
         left.wait().unwrap();
         assert!(!request.is_cancelled());
         assert_eq!(value(&b.take(256).unwrap().unwrap().0), 1);
-        let (mut a, ha) = left.begin(&statement, 7, on_demand()).unwrap();
+        let (mut a, ha) = left.begin(&statement, on_demand()).unwrap();
         let reopened = ha.statement().coprocessor_request_cancellation();
         start_reader(&a, ha, reader());
         statement
@@ -5338,7 +5126,7 @@ mod tests {
                         let statement = crate::StatementMemory::default();
                         let mut worker = StatementRun::new();
                         writer_takes_no_steps(true);
-                        let (mut round, host) = worker.begin(&statement, 7, read_ahead()).unwrap();
+                        let (mut round, host) = worker.begin(&statement, read_ahead()).unwrap();
                         writer_takes_no_steps(false);
                         start_reader(
                             &round,
@@ -5450,13 +5238,13 @@ mod tests {
     fn quota_kill_with_a_charging_read_on_the_only_lane() {
         const QUOTA: i64 = 1 << 20;
         let statement = crate::StatementMemory::new(QUOTA, tidb_vardef::OomAction::Cancel, 1);
-        let outlet = Arc::new(Outlet::new(3, Arc::default()).on_demand());
+        let outlet = Arc::new(Outlet::new(Arc::default()).on_demand());
         let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
         let _subscription = scope.subscribe();
         let lane = Arc::new(LanePool::new("tidb-tiforth-quota-kill-test", 1));
         let _dispatch = HostDispatch::with_io(
             lane.clone(),
-            StepScope::capture(None, false),
+            StepScope::capture(false),
             outlet.clone(),
             None,
         );

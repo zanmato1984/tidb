@@ -17,8 +17,6 @@ use tikv_jemalloc_sys as ffi;
 
 /// The native-to-Arrow conversion sites shared by the allocator and driver.
 pub mod input_sites {
-    use tiforth_memory::SiteId;
-
     pub const COUNT_KEYS: u16 = 0x4903;
     pub const VALUES: u16 = 0x4904;
     pub const VALIDITY: u16 = 0x4905;
@@ -29,23 +27,6 @@ pub mod input_sites {
     pub const VECTOR_OFFSETS: u16 = 0x490b;
     pub const PROJECTION_OBJECTS: u16 = 0x4910;
     pub const NARROWED_INTEGERS: u16 = 0x4913;
-
-    pub(super) fn contains(site: SiteId) -> bool {
-        site.version() == SiteId::host(0).version()
-            && matches!(
-                site.site(),
-                COUNT_KEYS
-                    | VALUES
-                    | VALIDITY
-                    | BYTE_OFFSETS
-                    | BYTE_VALUES
-                    | PACKED_CIVIL
-                    | CIVIL_STATUS
-                    | VECTOR_OFFSETS
-                    | PROJECTION_OBJECTS
-                    | NARROWED_INTEGERS
-            )
-    }
 }
 
 /// Newly owned objects in a Projection's output page.
@@ -77,35 +58,18 @@ impl Owner {
         }
     }
 
-    fn boundary_bytes(&self, site: SiteId, bytes: i64) -> BoundaryBytes {
-        // The Projection floor owns its import, including that of a linked
-        // Selection. Only the root Projection marks its result allocations.
-        // Other owners charge the native tracker directly.
-        let mut boundary = BoundaryBytes::default();
-        if matches!(self, Self::Floor(_)) {
-            if input_sites::contains(site) {
-                boundary.input = bytes;
-            } else if matches!(site, SiteId::DELIVERED_COLUMN | PROJECTION_OUTPUT_OBJECTS) {
-                boundary.output = bytes;
-            }
-        }
-        boundary
-    }
-
     /// What the tracker is charged for `bytes` more live bytes: all of them,
     /// or what a floor charges beyond what it charged before.
-    fn grow(&self, bytes: i64, boundary: BoundaryBytes) -> i64 {
+    fn grow(&self, bytes: i64) -> i64 {
         match self {
-            Self::Floor(floor) => floor.change_live(bytes, boundary.input, boundary.output),
+            Self::Floor(floor) => floor.change_live(bytes),
             _ => bytes,
         }
     }
 
-    fn release(&self, statement: &Arc<Tracker>, bytes: i64, boundary: BoundaryBytes) {
+    fn release(&self, statement: &Arc<Tracker>, bytes: i64) {
         match self {
-            Self::Floor(floor) => {
-                floor.adjust(floor.change_live(-bytes, -boundary.input, -boundary.output));
-            }
+            Self::Floor(floor) => floor.adjust(floor.change_live(-bytes)),
             _ => self.tracker(statement).release(bytes),
         }
     }
@@ -137,26 +101,6 @@ struct FloorState {
     floor: i64,
     live: i64,
     charged: i64,
-    boundary: ProjectionBoundaryUsage,
-}
-
-#[derive(Default, Clone, Copy)]
-struct BoundaryBytes {
-    input: i64,
-    output: i64,
-}
-
-/// Conversion bytes and adjusted high-water marks under the Projection
-/// tracker's existing quota charge. Both adjusted peaks preserve the floor
-/// at every sample.
-#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
-pub struct ProjectionBoundaryUsage {
-    pub input_live: i64,
-    pub input_peak: i64,
-    pub output_live: i64,
-    pub output_peak: i64,
-    pub peak_without_input: i64,
-    pub peak_without_boundaries: i64,
 }
 
 impl ChargeFloor {
@@ -182,26 +126,11 @@ impl ChargeFloor {
         let target = state.floor.max(state.live);
         let delta = target - state.charged;
         state.charged = target;
-        let floor = state.floor;
-        let live_without_input = state.live - state.boundary.input_live;
-        let boundary = &mut state.boundary;
-        boundary.input_peak = boundary.input_peak.max(boundary.input_live);
-        boundary.output_peak = boundary.output_peak.max(boundary.output_live);
-        boundary.peak_without_input = boundary
-            .peak_without_input
-            .max(floor.max(live_without_input));
-        boundary.peak_without_boundaries = boundary
-            .peak_without_boundaries
-            .max(floor.max(live_without_input - boundary.output_live));
         delta
     }
 
-    fn change_live(&self, bytes: i64, input_bytes: i64, output_bytes: i64) -> i64 {
-        self.change(|state| {
-            state.live += bytes;
-            state.boundary.input_live += input_bytes;
-            state.boundary.output_live += output_bytes;
-        })
+    fn change_live(&self, bytes: i64) -> i64 {
+        self.change(|state| state.live += bytes)
     }
 
     fn adjust(&self, delta: i64) {
@@ -214,7 +143,7 @@ impl ChargeFloor {
 
     /// `bytes` more (negative: fewer) live bytes.
     pub fn consume_live(&self, bytes: i64) {
-        self.adjust(self.change_live(bytes, 0, 0));
+        self.adjust(self.change_live(bytes));
     }
 
     /// Sets the floor: the native executor's up-front charge, or 0 once it
@@ -267,14 +196,6 @@ impl ChargeFloor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.floor, state.live, state.charged)
-    }
-
-    #[must_use]
-    pub fn boundary_usage(&self) -> ProjectionBoundaryUsage {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .boundary
     }
 
     #[must_use]
@@ -480,7 +401,7 @@ fn consume_limited(statement: &StatementMemory, tracker: &Arc<Tracker>, grow: i6
 // environment or logs.
 #[cfg(any(test, feature = "test-util"))]
 macro_rules! row_budget_event {
-    ($phase:literal, $bytes:expr, $tracker:ident, $boundary:expr) => {{
+    ($phase:literal, $bytes:expr, $tracker:ident) => {{
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ENABLED.get_or_init(|| std::env::var_os("TIFORTH_ROW_BUDGET_TRACE").is_some()) {
             eprintln!(
@@ -492,23 +413,12 @@ macro_rules! row_budget_event {
                 $tracker.max_consumed(),
                 $tracker.bytes_released()
             );
-            // Other replay readers consume the original line positionally.
-            let boundary = $boundary;
-            if boundary.input != 0 || boundary.output != 0 {
-                eprintln!(
-                    "TIFORTH_ROW_BOUNDARY_ALLOCATION {} {} input {} output {}",
-                    $phase,
-                    $tracker.label(),
-                    boundary.input,
-                    boundary.output,
-                );
-            }
         }
     }};
 }
 #[cfg(not(any(test, feature = "test-util")))]
 macro_rules! row_budget_event {
-    ($phase:literal, $bytes:expr, $tracker:ident, $boundary:expr) => {};
+    ($phase:literal, $bytes:expr, $tracker:ident) => {};
 }
 
 // Each refusal: its session, and its site and bytes.
@@ -604,7 +514,6 @@ struct Origin {
     account: AssertUnwindSafe<Arc<TiForthStatementAccount>>,
     owner: AssertUnwindSafe<Owner>,
     bytes: i64,
-    boundary: BoundaryBytes,
 }
 
 /// A charge for existing executor-owned objects, released with their owner.
@@ -614,29 +523,17 @@ pub struct RetainedBytes {
 
 impl RetainedBytes {
     /// Move accounting for objects shared by two pages on the same statement.
-    /// Projection calls this with the input page as the source, so the
-    /// shared objects have one original attribution. The receiving page
-    /// can hold both imported objects and the objects it created.
     pub fn transfer_to(&mut self, target: &mut Self, bytes: usize) {
         assert!(Arc::ptr_eq(&self._origin.account, &target._origin.account));
         assert!(self._origin.owner.same(&target._origin.owner));
         let bytes = i64::try_from(bytes).expect("retained object bytes fit the tracker");
         assert!(bytes <= self._origin.bytes);
-        assert_eq!(self._origin.boundary.output, 0);
-        let input_bytes = if self._origin.boundary.input == 0 {
-            0
-        } else {
-            assert_eq!(self._origin.boundary.input, self._origin.bytes);
-            bytes
-        };
         target._origin.bytes = target
             ._origin
             .bytes
             .checked_add(bytes)
             .expect("retained owner bytes");
-        target._origin.boundary.input += input_bytes;
         self._origin.bytes -= bytes;
-        self._origin.boundary.input -= input_bytes;
     }
 }
 
@@ -662,7 +559,6 @@ pub fn retain_bytes_on(
         account: AssertUnwindSafe(Arc::clone(&account)),
         owner: AssertUnwindSafe(owner.clone()),
         bytes: 0,
-        boundary: BoundaryBytes::default(),
     };
     account.with_tracker(|statement_tracker| {
         let tracker = owner.tracker(statement_tracker);
@@ -678,12 +574,11 @@ pub fn retain_bytes_on(
                 .ok_or(MemoryError::InvalidLayout)?;
         }
         origin.bytes = bytes;
-        origin.boundary = owner.boundary_bytes(site, bytes);
-        let grow = owner.grow(bytes, origin.boundary);
+        let grow = owner.grow(bytes);
         if grow != 0 {
             tracker.consume(grow);
         }
-        row_budget_event!("charge", grow, tracker, origin.boundary);
+        row_budget_event!("charge", grow, tracker);
         let outcome = statement.check().map_err(|_| MemoryError::Denied);
         #[cfg(any(test, feature = "test-util"))]
         if outcome.is_err() {
@@ -714,7 +609,6 @@ pub fn try_spill_buffer(
         account: AssertUnwindSafe(account.clone()),
         owner: AssertUnwindSafe(Owner::Statement),
         bytes: 0,
-        boundary: BoundaryBytes::default(),
     };
     let admitted = account.try_with_tracker_alone(|tracker| {
         if statement.is_finished() {
@@ -738,7 +632,7 @@ pub fn try_spill_buffer(
         // Keep the ordinary accounting and OOM actions on both paths.
         origin.bytes = bytes;
         tracker.consume(bytes);
-        row_budget_event!("charge", bytes, tracker, origin.boundary);
+        row_budget_event!("charge", bytes, tracker);
         if statement.check().is_err() {
             #[cfg(any(test, feature = "test-util"))]
             record_refusal(statement, site, bytes);
@@ -771,11 +665,10 @@ impl Drop for Origin {
     fn drop(&mut self) {
         if self.bytes != 0 {
             self.account.with_tracker(|statement_tracker| {
-                self.owner
-                    .release(statement_tracker, self.bytes, self.boundary);
+                self.owner.release(statement_tracker, self.bytes);
                 #[cfg(any(test, feature = "test-util"))]
                 let tracker = self.owner.tracker(statement_tracker);
-                row_budget_event!("refund", self.bytes, tracker, self.boundary);
+                row_budget_event!("refund", self.bytes, tracker);
             });
         }
     }
@@ -830,7 +723,6 @@ impl HostAllocator for StatementAllocator {
             account: AssertUnwindSafe(Arc::clone(&account)),
             owner: AssertUnwindSafe(self.1.clone()),
             bytes: 0,
-            boundary: BoundaryBytes::default(),
         };
         let charge_here = |statement_tracker: &Arc<Tracker>| {
             let tracker = self.1.tracker(statement_tracker);
@@ -849,10 +741,9 @@ impl HostAllocator for StatementAllocator {
                     .ok_or(MemoryError::InvalidLayout)?;
             }
             charge.bytes = class;
-            charge.boundary = self.1.boundary_bytes(site, class);
             // A floor charges only what the grant adds above it. A grant it
             // absorbs adds nothing to the statement: no limit can refuse it.
-            let grow = self.1.grow(class, charge.boundary);
+            let grow = self.1.grow(class);
 
             #[cfg(any(test, feature = "test-util"))]
             let armed = grow > 0 && take_limit_next_grant(statement, site);
@@ -870,7 +761,7 @@ impl HostAllocator for StatementAllocator {
             if grow != 0 {
                 tracker.consume(grow);
             }
-            row_budget_event!("charge", grow, tracker, charge.boundary);
+            row_budget_event!("charge", grow, tracker);
             #[cfg(any(test, feature = "test-util"))]
             record_grant(statement, site, class, grow);
             if statement.check().is_err() {
@@ -1246,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn floor_input_usage_survives_projection_metadata_transfer() {
+    fn floor_charge_survives_projection_metadata_transfer() {
         let stmt =
             StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
         let floor = ChargeFloor::new(stmt.operator_tracker(9));
@@ -1272,69 +1163,19 @@ mod tests {
             floor.charges(),
             (2 * class, 2 * class + 192, 2 * class + 192)
         );
-        assert_eq!(
-            floor.boundary_usage(),
-            ProjectionBoundaryUsage {
-                input_live: class + 128,
-                input_peak: class + 128,
-                output_live: 64,
-                output_peak: 64,
-                peak_without_input: 2 * class,
-                peak_without_boundaries: 2 * class,
-            }
-        );
-
         input_metadata.transfer_to(&mut output_metadata, 64);
         drop((input, input_metadata));
-        assert_eq!(floor.boundary_usage().input_live, 64);
         assert_eq!(floor.charges(), (2 * class, class + 128, 2 * class));
 
-        // The peak includes internal storage and preserves the floor even
-        // when the input conversion is the larger concurrent allocation.
+        // Without the floor, the live bytes alone are the charge.
         floor.set_floor(0);
         let internal = host.try_allocate(request, SITE).unwrap();
-        assert_eq!(floor.boundary_usage().peak_without_input, 2 * class + 64);
+        assert_eq!(
+            floor.charges(),
+            (0, 2 * class + 128, 2 * class + 128)
+        );
         drop((internal, output_metadata));
         floor.consume_live(-class);
-        assert_eq!(floor.boundary_usage().input_live, 0);
-        assert_eq!(floor.charges(), (0, 0, 0));
-        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
-    }
-
-    #[test]
-    fn floor_samples_output_during_allocation_and_refunds_its_original_class() {
-        let stmt =
-            StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
-        let floor = ChargeFloor::new(stmt.operator_tracker(9));
-        let host = bind_page_floor(&stmt, floor.clone()).unwrap();
-        let request = RetainedLayout::new(1024, 8, 0).unwrap();
-        let class = charged_bytes(request).unwrap();
-        floor.set_floor(class);
-        floor.consume_live(class);
-        let input = host
-            .try_allocate(request, SiteId::host(input_sites::VALUES))
-            .unwrap();
-        let internal = host.try_allocate(request, SITE).unwrap();
-        let output = host
-            .try_allocate(request, SiteId::DELIVERED_COLUMN)
-            .unwrap();
-        assert_eq!(floor.charges(), (class, 4 * class, 4 * class));
-        assert_eq!(
-            floor.boundary_usage(),
-            ProjectionBoundaryUsage {
-                input_live: class,
-                input_peak: class,
-                output_live: class,
-                output_peak: class,
-                peak_without_input: 3 * class,
-                peak_without_boundaries: 2 * class,
-            }
-        );
-        drop((input, internal, output));
-        assert_eq!(floor.boundary_usage().input_live, 0);
-        assert_eq!(floor.boundary_usage().output_live, 0);
-        floor.consume_live(-class);
-        floor.set_floor(0);
         assert_eq!(floor.charges(), (0, 0, 0));
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
     }

@@ -704,5 +704,3 @@ mod tests {
         rows.close().unwrap();
     }
 }
-
-pub use tidb_distsql::select_response::{row_parity_replay_consumed, row_parity_replay_response};

@@ -115,11 +115,14 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
     .unwrap();
     install();
     let schema = LogicalSchema::new(&[]).unwrap();
-    let (bound, required) = tiforth_binding::attach_projection(
+    let (bound, required) = tiforth_binding::attach(
         &mut [call],
         schema,
         &mut false,
-        super::capabilities(&host_a.ctx),
+        tiforth_binding::AttachOptions {
+            capabilities: Some(super::capabilities(&host_a.ctx)),
+            ..tiforth_binding::AttachOptions::default()
+        },
     )
     .unwrap();
     assert!(required.may_suspend());

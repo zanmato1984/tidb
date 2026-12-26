@@ -906,7 +906,7 @@ mod child_chunk_draws {
             page_schema(LogicalSchema::new(&fields).unwrap())
         };
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let outlet = Outlet::new(3, Arc::default());
+        let outlet = Outlet::new(Arc::default());
         source.open(&statement, 2).unwrap();
         let mut rows = 0;
         while let Some(page) = source.read(&schema, &memory, &statement, &outlet).unwrap() {

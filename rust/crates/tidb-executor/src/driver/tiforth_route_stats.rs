@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 use arrow_array::RecordBatch;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
-use tidb_execdetails::runtime_stats::{
-    ExecutorRuntimeStats, ExecutorRuntimeStatsSource, RuntimeStatsColl,
-};
+#[cfg(test)]
+use tidb_execdetails::runtime_stats::RuntimeStatsColl;
+use tidb_execdetails::runtime_stats::{ExecutorRuntimeStats, ExecutorRuntimeStatsSource};
 use tidb_executor_internal_exec::Executor;
 use tidb_expr::schema::Schema;
 
@@ -289,8 +289,8 @@ impl TiForthBoundary {
 
     /// The boundary the route rooted at `plan_id` registered in `coll`,
     /// summed over its Closes; `None` when it registered none.
-    #[must_use]
-    pub fn reported(coll: &RuntimeStatsColl, plan_id: i32) -> Option<Self> {
+    #[cfg(test)]
+    pub(super) fn reported(coll: &RuntimeStatsColl, plan_id: i32) -> Option<Self> {
         let plan_id = i64::from(plan_id);
         if !coll.exists_root_stats(plan_id) {
             return None;
@@ -577,11 +577,6 @@ struct RouteStatsExec {
 }
 
 impl Executor for RouteStatsExec {
-    /// Not an executor of Go's: the trace names the route's.
-    fn host_parity_type(&self) -> &'static str {
-        self.child.host_parity_type()
-    }
-
     fn detach(&mut self) -> bool {
         self.child.detach()
     }
@@ -755,7 +750,6 @@ mod tests {
             calls: 0,
         };
         let mut route = route.wrap(Box::new(pages));
-        assert!(route.host_parity_type().ends_with("::Pages"));
         route.open().unwrap();
         let mut req = route.new_chunk();
         let mut rows = vec![];

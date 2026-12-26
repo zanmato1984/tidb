@@ -245,6 +245,7 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-expr = { path = "../tidb-expr", features = ["tiforth-plan-check"] }
 # This crate's host-parity tests arm and read the statement allocator's hooks
 # (#216); the test build only.
+tidb-executor-join = { path = "../tidb-executor-join", features = ["test-util"] }
 tidb-tiforth-statement = { path = "../tidb-tiforth-statement", features = ["test-util"] }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-session = { path = "../tidb-session" }
@@ -266,20 +267,6 @@ workspace = true
 [[test]]
 name = "all"
 path = "tests/all.rs"
-
-# Release timing of the ROW_NUMBER window route against the native window
-# (#refine:#36); #[ignore]d, built against a plain TiForth checkout.
-[[test]]
-name = "tiforth_row_number_timing"
-path = "tests/tiforth_row_number_timing.rs"
-required-features = ["tiforth"]
-
-# Paired Release timing of the HashAgg-child and nullable-input shapes
-# (#refine:#155); #[ignore]d, built against a plain TiForth checkout.
-[[test]]
-name = "tiforth_hash_agg_child_timing"
-path = "tests/tiforth_hash_agg_child_timing.rs"
-required-features = ["tiforth", "test-util"]
 
 [[bench]]
 name = "partition_pruning"

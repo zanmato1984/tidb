@@ -10874,7 +10874,10 @@ fn zeroed_session() -> Session {
 
 /// The one list of duration fields both sides zero (zero_fields.txt);
 /// a present message stays present.
-fn zero_cop_durations(response: &mut tikv_client::proto::coprocessor::Response) {
+fn zero_cop_durations(
+    _: &tikv_client::proto::coprocessor::Request,
+    response: &mut tikv_client::proto::coprocessor::Response,
+) {
     use tikv_client::proto::kvrpcpb;
     fn time_detail(detail: Option<&mut kvrpcpb::TimeDetail>) {
         if let Some(d) = detail {

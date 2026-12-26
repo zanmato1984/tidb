@@ -105,13 +105,12 @@ impl<T: Template> Worker<T> {
     pub(in crate::driver::physical_builder) fn begin(
         &mut self,
         statement: &crate::StatementMemory,
-        id: i32,
         options: host_run::RunOptions,
     ) -> Result<(StatementRound, host_run::RunHost), ExecError> {
         if self.scoped_child {
-            self.rounds.begin_scoped(statement, id, options)
+            self.rounds.begin_scoped(statement, options)
         } else {
-            self.rounds.begin(statement, id, options)
+            self.rounds.begin(statement, options)
         }
     }
 
@@ -136,19 +135,17 @@ impl ReopenRounds {
     pub(in crate::driver::physical_builder) fn begin(
         &mut self,
         statement: &crate::StatementMemory,
-        id: i32,
         options: host_run::RunOptions,
     ) -> Result<(StatementRound, host_run::RunHost), ExecError> {
-        self.worker_run().begin(statement, id, options)
+        self.worker_run().begin(statement, options)
     }
 
     pub(in crate::driver::physical_builder) fn begin_scoped(
         &mut self,
         statement: &crate::StatementMemory,
-        id: i32,
         options: host_run::RunOptions,
     ) -> Result<(StatementRound, host_run::RunHost), ExecError> {
-        self.worker_run().begin_scoped(statement, id, options)
+        self.worker_run().begin_scoped(statement, options)
     }
 
     fn worker_run(&mut self) -> &mut host_run::StatementRun {
@@ -448,11 +445,6 @@ impl IndexJoinShape {
                 if !is_leaf_reader(reader) {
                     return None;
                 }
-                sql_proof_trace!(
-                    "TiForth SQL index join inner fragment root={} reader={}",
-                    node.id(),
-                    reader.id()
-                );
                 return Some(Self {
                     root: node.clone(),
                     folded: members
@@ -528,8 +520,6 @@ pub(in crate::driver::physical_builder) struct IndexJoinFragment {
     supplied: Supplied,
     meta: ExecutorMeta,
     root: i32,
-    /// The statement's host-parity recorder (`DataReaderBuilder`).
-    events: super::super::index_join_events::Events,
     /// The folded members' basic stats, as their native executors'.
     folded_stats: Vec<Arc<super::super::tiforth_route_stats::SegmentStats>>,
     /// The statement's runtime stats, where each task reports the worker
@@ -548,7 +538,6 @@ impl IndexJoinFragment {
             &Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
         >,
         closes: Option<super::super::tiforth_routes::Closes>,
-        events: super::super::index_join_events::Events,
     ) -> Result<Self, ExecError> {
         let internal = |error: DriverError| ExecError::internal(error.to_string());
         let members =
@@ -596,7 +585,6 @@ impl IndexJoinFragment {
             supplied,
             meta,
             root: shape.root.id(),
-            events,
             folded_stats,
             runtime_stats: runtime_stats.cloned(),
             closes,
@@ -609,7 +597,6 @@ impl IndexJoinFragment {
         &self,
         reader: Box<dyn Executor>,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        sql_proof_trace!("TiForth SQL index join task root={}", self.root);
         *lock_supplied(&self.supplied) = Some(reader);
         let opened = lock_fragment(&self.fragment).open();
         // Refused before the round took it (a failed template or lane).
@@ -623,7 +610,6 @@ impl IndexJoinFragment {
         let task = Box::new(TaskFragment {
             fragment: self.fragment.clone(),
             meta: self.meta.clone(),
-            events: self.events.clone(),
             open: true,
         });
         let boundary = lock_fragment(&self.fragment).boundary.clone();
@@ -658,7 +644,6 @@ fn lock_fragment(fragment: &Mutex<SqlFragment>) -> std::sync::MutexGuard<'_, Sql
 struct TaskFragment {
     fragment: Arc<Mutex<SqlFragment>>,
     meta: ExecutorMeta,
-    events: super::super::index_join_events::Events,
     open: bool,
 }
 
@@ -670,18 +655,14 @@ impl Executor for TaskFragment {
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        super::super::index_join_events::with(&self.events, || {
-            lock_fragment(&self.fragment).next(req)
-        })
+        lock_fragment(&self.fragment).next(req)
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
         if !std::mem::take(&mut self.open) {
             return Ok(());
         }
-        super::super::index_join_events::with(&self.events, || {
-            lock_fragment(&self.fragment).close()
-        })
+        lock_fragment(&self.fragment).close()
     }
 
     fn schema(&self) -> &Schema {

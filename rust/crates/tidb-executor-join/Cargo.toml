@@ -10,6 +10,10 @@ description = "TiDB pkg/executor/join (Rust)."
 [lints]
 workspace = true
 
+[features]
+# `join_chunk_waits`, for tests that must Close while an inner worker waits.
+test-util = []
+
 [dependencies]
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-variable = { path = "../tidb-variable" }

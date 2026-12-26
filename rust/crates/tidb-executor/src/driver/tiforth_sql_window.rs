@@ -504,19 +504,6 @@ impl WindowBinding {
         }
     }
 
-    /// The Window pipe the run drives, with the window probes attached.
-    pub(super) fn run_pipe(
-        &self,
-        memory: &HostMemory,
-        statement: &crate::StatementMemory,
-        probe: Option<&Arc<crate::tiforth_window_tcp_probe::Probe>>,
-        tasks: NonZeroUsize,
-    ) -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
-        let pip = self.pipe(memory, statement, tasks)?;
-        let pip = crate::tiforth_window_probe::wrap(pip, statement);
-        Ok(crate::tiforth_window_tcp_probe::wrap(pip, probe))
-    }
-
     pub(super) fn json_binding(&self) -> Option<&FramedAggregateBinding> {
         match &self.function {
             Function::JsonArrayAgg(binding) => Some(binding),

@@ -869,24 +869,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             self.cursor_4_group_key = 0;
             self.mem_tracker.replace_bytes_used(0);
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
-                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let trace = self.spill_action.is_some()
-                    && *TRACE.get_or_init(|| {
-                        std::env::var_os("TIFORTH_ROW_COUNT_SPILL_TRACE").is_some()
-                    });
-                let disk_before = trace.then(|| data_in_disk.disk_tracker().bytes_consumed());
-                let file = trace.then(|| data_in_disk.file_path().cloned()).flatten();
                 data_in_disk.close();
-                if let Some(disk_before) = disk_before {
-                    eprintln!(
-                        "TIFORTH_ROW_COUNT_SPILL_NATIVE plan_id={} written_chunks={} written_rows={} read_chunks={} disk_before={} disk_after={} file_removed={} mem_after={}",
-                        self.meta.id(), data_in_disk.num_chunks(), data_in_disk.num_rows(),
-                        self.offset_of_spilled_chks, disk_before,
-                        data_in_disk.disk_tracker().bytes_consumed(),
-                        file.as_ref().is_some_and(|path| !path.exists()),
-                        self.mem_tracker.bytes_consumed(),
-                    );
-                }
             }
             if let Some(action) = self.spill_action.take() {
                 action.set_finished();

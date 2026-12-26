@@ -251,6 +251,10 @@ fn sink() -> Option<&'static Sink> {
 }
 
 pub(super) fn recording() -> bool {
+    #[cfg(test)]
+    if crate::host_parity::observing() {
+        return true;
+    }
     sink().is_some() || capture::on()
 }
 
@@ -261,6 +265,9 @@ pub(super) struct Decisions {
     plans: HashMap<i32, Decision>,
     label: Option<Arc<str>>,
     detached_index_child: bool,
+    // The capture of the test that builds this statement.
+    #[cfg(any(test, feature = "test-util"))]
+    captured: Option<capture::Rows>,
 }
 
 impl Default for Decisions {
@@ -272,6 +279,8 @@ impl Default for Decisions {
             plans: HashMap::new(),
             label,
             detached_index_child: false,
+            #[cfg(any(test, feature = "test-util"))]
+            captured: capture::current(),
         }
     }
 }
@@ -289,11 +298,22 @@ struct Decision {
 }
 
 impl Decisions {
+    /// Whether the nodes of this build are recorded.
+    fn recording(&self) -> bool {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.captured.is_some() {
+            return true;
+        }
+        recording()
+    }
+
     pub(super) fn worker(&self) -> Self {
         Self {
             plans: HashMap::new(),
             label: self.label.clone(),
             detached_index_child: self.detached_index_child,
+            #[cfg(any(test, feature = "test-util"))]
+            captured: self.captured.clone(),
         }
     }
 
@@ -307,7 +327,7 @@ impl Decisions {
     pub(super) fn delegated(&mut self, owner: &PhysicalPlan, folded: &[&PhysicalPlan]) {
         #[cfg(feature = "tiforth")]
         forget();
-        if recording() {
+        if self.recording() {
             self.plans.insert(
                 owner.id(),
                 Decision {
@@ -344,7 +364,7 @@ impl Decisions {
         reason: &'static str,
         cause: impl Into<Cause>,
     ) {
-        if recording() {
+        if self.recording() {
             self.plans.insert(
                 plan.id(),
                 Decision {
@@ -388,7 +408,7 @@ impl Decisions {
     ) {
         // A parent that offered this node its route first (a HashJoin's or
         // Projection's aggregate attempt) recorded why it declined.
-        if !recording() || self.plans.contains_key(&plan.id()) {
+        if !self.recording() || self.plans.contains_key(&plan.id()) {
             return;
         }
         let route = match plan {
@@ -441,22 +461,27 @@ impl Decisions {
         plan: &PhysicalPlan,
         memory: &crate::StatementMemory,
     ) -> Opens {
-        if !recording() {
+        if !self.recording() {
             return Opens::default();
         }
         let enabled = cfg!(feature = "tiforth") && memory.tiforth_enabled();
-        if capture::on() {
-            let decision = self.plans.remove(&plan.id()).unwrap_or_default();
-            capture::push(decision.rows(plan, enabled));
-            return Opens::default();
-        }
-        let Some(stmt) = memory.lifetime.route_statement().or(self.label.as_deref()) else {
-            self.plans.remove(&plan.id());
-            return Opens::default();
-        };
         let decision = self.plans.remove(&plan.id()).unwrap_or_default();
-        let lines = decision.lines(plan, stmt, enabled);
-        Opens::new(lines)
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(captured) = &self.captured {
+            captured.push(decision.rows(plan, enabled));
+        }
+        let lines = sink()
+            .and_then(|_| memory.lifetime.route_statement().or(self.label.as_deref()))
+            .map(|stmt| decision.lines(plan, stmt, enabled));
+        Opens {
+            lines: lines.map(|lines| Box::new(Mutex::new(Some(lines)))),
+            #[cfg(test)]
+            events: if crate::host_parity::observing() {
+                decision.rows(plan, enabled).iter().map(Row::event).collect()
+            } else {
+                Vec::new()
+            },
+        }
     }
 
     #[cfg(feature = "tiforth")]
@@ -494,24 +519,6 @@ pub(super) struct Closes {
 
 #[cfg(feature = "tiforth")]
 impl Closes {
-    /// [`Opens::decoded`]'s Projection.
-    pub(super) fn decoded(memory: &crate::StatementMemory) -> Option<Self> {
-        if capture::on() {
-            return Some(Self {
-                stmt: None,
-                plan_id: "decoded/2".to_owned(),
-            });
-        }
-        let stmt = memory
-            .lifetime
-            .route_statement()
-            .filter(|_| sink().is_some())?;
-        Some(Self {
-            stmt: Some(stmt.into()),
-            plan_id: "decoded/2".to_owned(),
-        })
-    }
-
     /// Writes the record of one Close: `boundary`, what the route
     /// converted since its last Close.
     pub(super) fn record(
@@ -560,41 +567,44 @@ pub(super) struct Closed {
 }
 
 #[derive(Default)]
-pub(super) struct Opens(Option<Box<Mutex<Option<String>>>>);
+pub(super) struct Opens {
+    // Only a traced instance carries state. DML's open takes a shared reference.
+    lines: Option<Box<Mutex<Option<String>>>>,
+    // The node's rows as the events a host parity test records.
+    #[cfg(test)]
+    events: Vec<String>,
+}
 
 impl Opens {
-    // Only a traced instance carries state. DML's open takes a shared reference.
     #[cfg(test)]
     pub(super) fn pending(&self) -> bool {
-        self.0.as_ref().is_some_and(|p| p.lock().unwrap().is_some())
+        self.lines
+            .as_ref()
+            .is_some_and(|p| p.lock().unwrap().is_some())
     }
 
+    #[cfg(test)]
     pub(super) fn new(lines: String) -> Self {
-        Self(Some(Box::new(Mutex::new(Some(lines)))))
+        Self {
+            lines: Some(Box::new(Mutex::new(Some(lines)))),
+            events: Vec::new(),
+        }
     }
 
-    // The bound-expression probe allocates its own two executor IDs outside
-    // the SQL planner. Keep them distinct from its input query's plan IDs.
-    #[cfg(feature = "tiforth")]
-    pub(super) fn decoded(memory: &crate::StatementMemory, projection: bool) -> Self {
-        let Some(stmt) = memory.lifetime.route_statement().filter(|_| recording()) else {
-            return Self::default();
-        };
-        let (id, operator, engine) = if projection {
-            ("decoded/2", "Projection", "tiforth")
-        } else {
-            ("decoded/1", "MemTable", "host")
-        };
-        let children: &[&str] = if projection { &["decoded/1"] } else { &[] };
-        let row = json!({
-            "host": "rust-tidb", "stmt": stmt, "plan_id": id, "children": children,
-            "operator": operator, "engine": engine,
-            "switch": if memory.tiforth_enabled() { "on" } else { "off" },
-        });
-        Self::new(format!("{row}\n"))
+    /// The operator and engine of the node, as its events name them.
+    #[cfg(test)]
+    pub(super) fn node(&self) -> Option<String> {
+        let mut event = self.events.first()?.split(' ').skip(2);
+        Some(format!("{} {}", event.next()?, event.next()?))
     }
 
+    /// Records a successful open: its receipt lines the first time, its
+    /// events every time.
     pub(super) fn record(&self) -> Result<(), crate::ExecError> {
+        #[cfg(test)]
+        for event in &self.events {
+            crate::host_parity::trace(format_args!("{event}"));
+        }
         self.record_with(|lines| {
             sink()
                 .ok_or_else(|| std::io::Error::other("missing route sink"))?
@@ -606,7 +616,7 @@ impl Opens {
         &self,
         write: impl FnOnce(&str) -> std::io::Result<()>,
     ) -> Result<(), crate::ExecError> {
-        let Some(pending) = &self.0 else {
+        let Some(pending) = &self.lines else {
             return Ok(());
         };
         let mut pending = pending
@@ -700,6 +710,22 @@ pub(super) struct Row {
     pub(super) folded_into: Option<String>,
     /// A TiForth root's: why its segment did not chain onto the one below.
     pub(super) segment_cut: Option<Cause>,
+}
+
+#[cfg(test)]
+impl Row {
+    /// `open_plan <id> <operator> <engine>`, with the root a member runs in
+    /// and why a node is native.
+    fn event(&self) -> String {
+        let mut event = format!("open_plan {} {} {}", self.node, self.operator, self.engine);
+        if let Some(root) = &self.folded_into {
+            event.push_str(&format!(" in={root}"));
+        }
+        if let Some((_, cause)) = self.reason.as_ref().filter(|(_, cause)| !cause.is_empty()) {
+            event.push_str(&format!(" cause={cause}"));
+        }
+        event
+    }
 }
 
 impl Decision {
@@ -869,9 +895,22 @@ impl Decision {
 pub(super) mod capture {
     use super::{Closed, Row};
     use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    /// The rows one `rows` captures. An index join's workers record the
+    /// nodes of their tasks in it too.
+    #[derive(Clone, Default)]
+    pub(super) struct Rows(Arc<Mutex<Vec<Row>>>);
+
+    #[cfg(any(test, feature = "test-util"))]
+    impl Rows {
+        pub(super) fn push(&self, rows: Vec<Row>) {
+            self.0.lock().unwrap().extend(rows);
+        }
+    }
 
     thread_local! {
-        static ROWS: RefCell<Option<Vec<Row>>> = const { RefCell::new(None) };
+        static ROWS: RefCell<Option<Rows>> = const { RefCell::new(None) };
         static CLOSES: RefCell<Option<Vec<Closed>>> = const { RefCell::new(None) };
     }
 
@@ -880,12 +919,10 @@ pub(super) mod capture {
             && (ROWS.with_borrow(Option::is_some) || CLOSES.with_borrow(Option::is_some))
     }
 
-    pub(super) fn push(rows: Vec<Row>) {
-        ROWS.with_borrow_mut(|captured| {
-            if let Some(captured) = captured {
-                captured.extend(rows);
-            }
-        });
+    /// The capture of this thread's builds.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) fn current() -> Option<Rows> {
+        ROWS.with_borrow(Clone::clone)
     }
 
     #[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
@@ -907,12 +944,14 @@ pub(super) mod capture {
         (result, closes)
     }
 
-    /// The rows the builds in `run` record on this thread.
+    /// The rows the statements built in `run` on this thread record.
     #[cfg(any(test, feature = "test-util"))]
     pub(in super::super) fn rows<T>(run: impl FnOnce() -> T) -> (T, Vec<Row>) {
-        let previous = ROWS.replace(Some(Vec::new()));
+        let captured = Rows::default();
+        let previous = ROWS.replace(Some(captured.clone()));
         let result = run();
-        let rows = ROWS.replace(previous).unwrap_or_default();
+        ROWS.replace(previous);
+        let rows = std::mem::take(&mut *captured.0.lock().unwrap());
         (result, rows)
     }
 }

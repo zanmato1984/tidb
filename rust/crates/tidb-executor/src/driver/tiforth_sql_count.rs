@@ -88,7 +88,7 @@ pub(super) fn mode() -> Mode {
         _ => {}
     }
     #[cfg(feature = "tiforth-count-test")]
-    if row_executor_trace::enabled() && COUNT_FAILURE.load(std::sync::atomic::Ordering::Acquire) {
+    if COUNT_FAILURE.load(std::sync::atomic::Ordering::Acquire) {
         return Mode::FailBeforeWrite;
     }
     Mode::Run
@@ -1828,8 +1828,6 @@ impl Executor for SqlCountExec {
         // Demand drives the run as it drives the native serial aggregate.
         let options = || RunOptions {
             on_demand: true,
-            quiet: true,
-            report_help: true,
             step_events: true,
             fill: 0,
         };
@@ -1839,7 +1837,7 @@ impl Executor for SqlCountExec {
             .map(|reopened| {
                 reopened
                     .rounds
-                    .begin_scoped(&self.run_statement, self.agg_id, options())
+                    .begin_scoped(&self.run_statement, options())
             })
             .transpose()?;
         let opened = match &mut self.input {
@@ -1896,7 +1894,7 @@ impl Executor for SqlCountExec {
             .map(|config| Arc::new(CountProjection::new(config.slots.clone())));
         let proof = Arc::new(Proof::default());
         let (run, host) = prepared.unwrap_or_else(|| {
-            let run = StatementRound::open(&self.run_statement, self.agg_id, options());
+            let run = StatementRound::open(&self.run_statement, options());
             let host = run.host("tidb-tiforth-aggregate-io", 2);
             (run, host)
         });
@@ -2006,7 +2004,6 @@ impl Executor for SqlCountExec {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
-        crate::tiforth_window_probe::aggregate_next(self.agg_id);
         let limit = NonZeroUsize::new(req.required_rows().max(1)).unwrap();
         let run = self
             .run

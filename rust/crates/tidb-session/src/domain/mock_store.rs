@@ -128,6 +128,13 @@ impl MockStoreDomain {
         &self.stack.factory
     }
 
+    /// The client every session of this domain reaches the store with. A
+    /// test installs its request and response hooks there.
+    #[must_use]
+    pub fn rpc(&self) -> &tidb_unistore::rpc::RpcClient {
+        &self.stack.rpc
+    }
+
     fn boot(
         config: NodeConfig,
         users: Arc<ConfiguredUserStore>,

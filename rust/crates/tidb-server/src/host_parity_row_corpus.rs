@@ -1,12 +1,10 @@
 //! Run the shared SQL inputs through the jemalloc server's real session API.
 use super::{GeneralExecuteOutcome, QueryResult, QuerySession};
-use prost::Message;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, fs, io::Write};
 use tidb_datatype::{Datum, FieldType};
 use tidb_executor::stmt_ctx_build::StmtCtxSession;
-use tidb_expr::EvalErrorSql;
 use tidb_session::{
     domain::{mock_store::MockStoreDomain, resultset_source::ResultSetSource},
     Session,
@@ -41,17 +39,11 @@ struct Input {
     setup: Vec<String>,
     scans: BTreeMap<String, String>,
     #[serde(default)]
-    edge_trace: bool,
-    #[serde(default)]
     show_warnings: bool,
     #[serde(default)]
     readback: String,
     #[serde(default)]
     defaults: String,
-    #[serde(default)]
-    bound_expr: String,
-    #[serde(default)]
-    scan_sql: String,
     /// `SET GLOBAL name = value` before the subject's session opens, so the
     /// session starts from them (a session-read-only variable such as
     /// `max_allowed_packet` can only change this way). Each is restored after
@@ -218,114 +210,6 @@ pub(super) fn observe(session: &mut Session, sql: &str, prepared: bool, chunk: u
         })
         .collect();
     json!({"sql":sql,"rows":rows,"bytes_hex":bytes_hex,"fields":fields,"pages":pages,"conditions":conditions,"error":error.map(error_value)})
-}
-
-fn bound_rows(session: &mut Session, spec: &Input, chunk: usize) -> Result<Value, MysqlError> {
-    let data: Vec<_> = spec
-        .bound_expr
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect();
-    assert_eq!(data.len() * 2, spec.bound_expr.len());
-    let pb = tidb_proto::tipb::Expr::decode(data.as_slice()).unwrap();
-    let mut scan = open(session, &spec.scan_sql, false)?.expect("bound expression scan");
-    let source = scan.source();
-    let field_types = source.field_types().to_vec();
-    let names: Vec<_> = source
-        .fields()?
-        .into_iter()
-        .map(|field| field.name)
-        .collect();
-    let mut input_rows = Vec::new();
-    loop {
-        let batches = source.next_batch(chunk)?;
-        if batches.is_empty() {
-            break;
-        }
-        input_rows.extend(batches);
-    }
-    source.finish()?;
-    source.close()?;
-    drop(scan);
-    let ctx = tidb_sessionctx::StmtContext::for_query_with_memory(
-        session.session_memory_ref().statement(),
-    );
-    let enabled = ctx.statement_memory().tiforth_enabled();
-    let mut rows = Vec::new();
-    let mut bytes_hex = Vec::new();
-    let mut emit = |row: Vec<Datum>| {
-        let (values, bytes): (Vec<_>, Vec<_>) = row.into_iter().map(cell).unzip();
-        rows.push(values);
-        bytes_hex.push(bytes);
-    };
-    let mut fields = Vec::new();
-    let decoded = if enabled {
-        tidb_expr::distsql_builtin::row_bound_locate(&pb, &field_types)
-    } else {
-        tidb_expr::distsql_builtin::pb_to_expr(&pb, &field_types)
-    };
-    let error = match decoded {
-        Ok(expr) => {
-            fields.push(field_value(
-                "",
-                expr.static_type().expect("bound field type"),
-            ));
-            if enabled {
-                tidb_executor::driver::row_bound_projection(
-                    expr,
-                    &names,
-                    &field_types,
-                    input_rows,
-                    chunk,
-                    &ctx,
-                    &mut emit,
-                )
-                .err()
-            } else {
-                let mut row = tidb_chunk::mutrow::MutRow::mut_row_from_types(&field_types);
-                let mut terminal = None;
-                for values in input_rows {
-                    row.set_datums(&values);
-                    match expr.eval(&ctx, row.to_row()) {
-                        Ok(value) => emit(vec![value]),
-                        Err(error) => {
-                            terminal = Some(error.to_mysql_error());
-                            break;
-                        }
-                    }
-                }
-                terminal
-            }
-        }
-        Err(error) => Some(MysqlError::from(error)),
-    };
-    let conditions: Vec<_> = ctx
-        .row_parity_local_warnings(0)
-        .iter()
-        .map(|entry| {
-            diagnostic_message(
-                json!({"code":entry.code(),"level":entry.level,
-            "sqlstate":tidb_mysql::errors::mysql_state(entry.code())}),
-                entry.message(),
-            )
-        })
-        .collect();
-    let codec = if enabled {
-        "tidb_expr::distsql_builtin::row_bound_locate"
-    } else {
-        "tidb_expr::distsql_builtin::pb_to_expr"
-    };
-    let executable = if enabled {
-        "TiForth SQL projection adapter"
-    } else {
-        "Rust TiDB Expression::eval"
-    };
-    Ok(
-        json!({"sql":spec.sql,"scan_sql":spec.scan_sql,"bound_expr":spec.bound_expr,
-        "bound_codec":codec,"bound_executor":executable,
-        "rows":rows,"bytes_hex":bytes_hex,"fields":fields,"conditions":conditions,"error":error.map(error_value)}),
-    )
 }
 
 fn command(session: &mut Session, sql: &str) -> Result<(), Value> {
@@ -518,6 +402,7 @@ fn run_session_subject(
                 ids.push(id);
             }
             Some(cop_capture::Capture::for_subject(
+                domain,
                 &spec.id,
                 session.connection_id(),
                 ids,
@@ -528,23 +413,12 @@ fn run_session_subject(
         session
             .session_memory_ref()
             .set_route_statement(Some(format!("{}:1", spec.id).into()));
-        let subject = tidb_executor::driver::begin_subject(session.session_memory_ref());
-        eprintln!("TIFORTH_ROW_BEGIN {}\tsession", spec.id);
-        tidb_executor::driver::set_edge_capture(spec.edge_trace);
-        tidb_executor::driver::set_budget_capture(
-            spec.quota > 0 && env::var_os("TIFORTH_ROW_BUDGET_TRACE").is_some(),
-        );
-        let mut observed = if spec.bound_expr.is_empty() {
-            observe(&mut session, &spec.sql, spec.prepared, chunk)
-        } else {
-            bound_rows(&mut session, spec, chunk).unwrap_or_else(|error| {
-                json!({"sql":spec.sql,"bound_expr":spec.bound_expr,"bound_execution_error":error_value(error)})
-            })
-        };
-        tidb_executor::driver::set_budget_capture(false);
-        tidb_executor::driver::set_edge_capture(false);
+        let fault = (env::var("TIFORTH_COUNT_TEST_MODE").as_deref() == Ok("fail-before-write"))
+            .then(tidb_executor::driver::inject_count_write_failure);
+        eprintln!("TIFORTH_ROW_BEGIN {}", spec.id);
+        let mut observed = observe(&mut session, &spec.sql, spec.prepared, chunk);
         eprintln!("TIFORTH_ROW_END {}", spec.id);
-        drop(subject);
+        drop(fault);
         session.session_memory_ref().set_route_statement(None);
         if spec.show_warnings {
             observed["show_warnings"] = observe(&mut session, "SHOW WARNINGS", false, chunk);
@@ -632,8 +506,6 @@ fn run_session_subject(
 #[test]
 #[ignore = "run by the jemalloc SQL host harness"]
 fn go_row_corpus() {
-    let _fault = (env::var("TIFORTH_COUNT_TEST_MODE").as_deref() == Ok("fail-before-write"))
-        .then(tidb_executor::driver::inject_count_write_failure);
     let inputs: Vec<Input> =
         serde_json::from_slice(&fs::read(env::var_os("TIFORTH_ROW_INPUT").unwrap()).unwrap())
             .unwrap();
@@ -670,7 +542,7 @@ fn go_row_corpus() {
 }
 
 #[test]
-#[ignore = "run with the host parity adapter and route trace enabled"]
+#[ignore = "run.sh reads the route receipt of its statements"]
 fn selection_catalog_decline_uses_native_predicate() {
     let domain = MockStoreDomain::create().unwrap();
     let mut session = domain.new_session().unwrap();
@@ -684,27 +556,33 @@ fn selection_catalog_decline_uses_native_predicate() {
     ] {
         command(&mut session, sql).unwrap();
     }
-    for (sql, expected) in [
+    for (id, sql, expected) in [
         (
+            "selection-decline/root:1",
             "SELECT * FROM declined_filter WHERE id - 3 > 0",
             json!([[5, "five"]]),
         ),
         (
+            "selection-decline/composed:1",
             "SELECT id + 7 AS v FROM declined_filter WHERE id - 3 > 0",
             json!([[12]]),
         ),
     ] {
-        let _subject = tidb_executor::driver::begin_subject(session.session_memory_ref());
+        session
+            .session_memory_ref()
+            .set_route_statement(Some(id.into()));
         let result = observe(&mut session, sql, false, 32);
+        session.session_memory_ref().set_route_statement(None);
         assert_eq!(result["error"], Value::Null, "{result}");
         assert_eq!(result["rows"], expected, "{result}");
         assert_eq!(result["conditions"], json!([]), "{result}");
     }
 }
 
+/// The advisory locks a filtered scan takes, over more rows than one page,
+/// are its session's: another session gets none before their release.
 #[test]
-#[ignore = "run the second TableReader fault and successful handoff on the pinned host"]
-fn advisory_wait_observes_the_native_selection_delivery_boundary() {
+fn advisory_locks_of_a_filtered_scan_belong_to_its_session() {
     let domain = MockStoreDomain::create().unwrap();
     let mut subject = domain.new_session().unwrap();
     let mut peer = domain.new_session().unwrap();
@@ -714,7 +592,7 @@ fn advisory_wait_observes_the_native_selection_delivery_boundary() {
         "USE session_boundary",
         "SET tidb_init_chunk_size=32,tidb_max_chunk_size=32,tidb_opt_projection_push_down=0,tidb_projection_concurrency=1,tidb_executor_concurrency=1,tidb_enable_collect_execution_info=OFF",
         "CREATE TABLE input_rows (id BIGINT PRIMARY KEY, lock_name VARCHAR(64) NOT NULL, n VARCHAR(8) NOT NULL, h VARCHAR(8) NOT NULL, p BIGINT NOT NULL)",
-        "INSERT INTO mysql.expr_pushdown_blacklist VALUES ('locate','tikv','session-boundary proof')",
+        "INSERT INTO mysql.expr_pushdown_blacklist VALUES ('locate','tikv','host-parity')",
         "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
     ];
     for sql in setup {
@@ -731,58 +609,16 @@ fn advisory_wait_observes_the_native_selection_delivery_boundary() {
     .unwrap();
 
     let query = "SELECT GET_LOCK(lock_name,0) AS acquired FROM input_rows WHERE LOCATE(n,h,p)>0";
-    let plan = observe(&mut subject, &format!("EXPLAIN {query}"), false, 32);
-    assert!(plan["error"].is_null(), "{plan}");
-    let fault = env::var_os("TIFORTH_ROW_SECOND_READ_FAILURE").is_some();
-    let subject_scope = tidb_executor::driver::begin_subject(subject.session_memory_ref());
-    tidb_executor::driver::set_edge_capture(true);
     let observed = observe(&mut subject, query, false, 32);
-    tidb_executor::driver::set_edge_capture(false);
-    drop(subject_scope);
-
-    if fault {
-        assert_eq!(observed["error"]["code"], 1105, "{observed}");
-        assert_eq!(
-            observed["error"]["message"], "injected native reader failure after the first chunk",
-            "{observed}"
-        );
-        assert_eq!(observed["rows"], json!([]), "{observed}");
-        assert_eq!(observed["pages"], json!([]), "{observed}");
-    } else {
-        assert!(observed["error"].is_null(), "{observed}");
-        assert_eq!(observed["rows"], json!(vec![[1]; 40]), "{observed}");
-    }
+    assert!(observed["error"].is_null(), "{observed}");
+    assert_eq!(observed["rows"], json!(vec![[1]; 40]), "{observed}");
     let peer_sql = "SELECT GET_LOCK('selection-boundary',0)";
-    let peer_initial = observe(&mut peer, peer_sql, false, 32);
-    assert_eq!(
-        peer_initial["rows"],
-        json!([[i64::from(fault)]]),
-        "{peer_initial}"
-    );
-    let peer_after_release = if fault {
-        peer_initial.clone()
-    } else {
-        let released = observe(&mut subject, "SELECT RELEASE_ALL_LOCKS()", false, 32);
-        assert!(released["error"].is_null(), "{released}");
-        observe(&mut peer, peer_sql, false, 32)
-    };
-    assert_eq!(
-        peer_after_release["rows"],
-        json!([[1]]),
-        "{peer_after_release}"
-    );
-    eprintln!(
-        "TIFORTH_SESSION_BOUNDARY {}",
-        json!({
-            "fault": fault,
-            "statement": observed,
-            "plan": plan,
-            "subject_connection": subject.connection_id(),
-            "peer_connection": peer.connection_id(),
-            "peer_initial": peer_initial,
-            "peer_after_release": peer_after_release,
-        })
-    );
+    let refused = observe(&mut peer, peer_sql, false, 32);
+    assert_eq!(refused["rows"], json!([[0]]), "{refused}");
+    let released = observe(&mut subject, "SELECT RELEASE_ALL_LOCKS()", false, 32);
+    assert!(released["error"].is_null(), "{released}");
+    let acquired = observe(&mut peer, peer_sql, false, 32);
+    assert_eq!(acquired["rows"], json!([[1]]), "{acquired}");
 }
 
 /// The concurrency a statement runs under (#refine:#49 B2), from

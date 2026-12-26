@@ -60,11 +60,8 @@ fn observe_in(fixture: &Fixture, ctx: crate::StmtContext, sql: &str) -> Observed
     let aggs: Vec<i64> = events
         .iter()
         .filter_map(|event| {
-            event
-                .strip_prefix("plan ")?
-                .strip_suffix(" HashAgg")?
-                .parse()
-                .ok()
+            let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
+            node.starts_with("HashAgg ").then(|| id.parse().ok())?
         })
         .collect();
     let agg_peak = ctx

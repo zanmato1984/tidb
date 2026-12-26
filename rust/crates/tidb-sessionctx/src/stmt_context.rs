@@ -8199,13 +8199,3 @@ pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode 
         strict_mode: mode.has_strict_mode(),
     }
 }
-
-impl StmtContext {
-    pub fn row_parity_local_warnings(&self, offset: usize) -> Vec<SqlWarn> {
-        let warnings = self
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        warnings.iter().skip(offset).cloned().collect()
-    }
-}

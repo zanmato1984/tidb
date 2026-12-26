@@ -2,7 +2,8 @@
 use prost::Message;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use tidb_unistore_tikv::row_cop_observer::{observe, Registration, ScanReq};
+use tidb_proto::kvrpcpb::ScanRequest;
+use tidb_session::domain::mock_store::MockStoreDomain;
 
 const TIKV_TEST: &str = "coprocessor::endpoint::tests::tiforth_sql_storage_requests";
 
@@ -55,8 +56,14 @@ fn endpoint(
 }
 
 pub(super) struct Capture {
-    _registration: Registration,
+    domain: Arc<MockStoreDomain>,
     requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.domain.rpc().set_cop_response_hook(None);
+    }
 }
 
 impl Capture {
@@ -67,7 +74,12 @@ impl Capture {
         }
     }
 
-    pub(super) fn for_subject(id: &str, connection: u64, tables: Vec<i64>) -> Self {
+    pub(super) fn for_subject(
+        domain: &Arc<MockStoreDomain>,
+        id: &str,
+        connection: u64,
+        tables: Vec<i64>,
+    ) -> Self {
         assert_ne!(
             connection, 0,
             "the subject must have a native SQL connection ID"
@@ -81,7 +93,9 @@ impl Capture {
         let id = id.to_owned();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let collected = Arc::clone(&requests);
-        let registration = observe(Arc::new(move |request, reader| {
+        let rpc = domain.rpc();
+        let store = Arc::clone(rpc.handler());
+        rpc.set_cop_response_hook(Some(Arc::new(move |request, response| {
             let range_tables: Vec<_> = request
                 .ranges
                 .iter()
@@ -92,22 +106,25 @@ impl Capture {
                 || range_tables.is_empty()
                 || !range_tables.iter().all(|id| tables.contains(id))
             {
-                return None;
+                return;
             }
             let dag = tidb_proto::tipb::DagRequest::decode(request.data.as_slice())
                 .expect("decode the SQL-issued DAG");
             if !dag.executors.iter().any(|op| op.selection.is_some()) {
-                return None;
+                return;
             }
             let mut records = std::collections::BTreeMap::new();
             for range in &request.ranges {
-                for pair in reader.scan(&ScanReq {
+                let scan = store.lock().unwrap().kv_scan(&ScanRequest {
+                    context: request.context.clone(),
                     start_key: range.start.clone(),
                     end_key: range.end.clone(),
                     version: request.start_ts,
                     limit: u32::MAX,
-                    ..ScanReq::default()
-                }) {
+                    ..ScanRequest::default()
+                });
+                assert!(scan.region_error.is_none(), "{:?}", scan.region_error);
+                for pair in scan.pairs {
                     assert!(
                         pair.error.is_none(),
                         "unexpected locked row in read-only SQL fixture"
@@ -129,28 +146,27 @@ impl Capture {
                 "connection_id":request.connection_id, "sql_connection_id":connection,
                 "table_ids":range_tables, "prewrite_ts":1, "commit_ts":2,
             });
-            let result = binary.as_ref().map(|binary| {
+            if let Some(binary) = &binary {
                 assert!(
                     request.tasks.is_empty(),
                     "the unit endpoint expects a regular unary request"
                 );
-                let (pair, response) = endpoint(binary, &id, &observed, mode);
+                let (pair, answer) = endpoint(binary, &id, &observed, mode);
                 observed["endpoint"] = pair;
                 observed["delivered_mode"] = json!(mode);
-                observed["delivered_data_hex"] = json!(super::hex(&response.data));
-                response
-            });
+                observed["delivered_data_hex"] = json!(super::hex(&answer.data));
+                *response = answer;
+            }
             collected.lock().unwrap().push(observed);
-            result
-        }));
+        })));
         Self {
-            _registration: registration,
+            domain: Arc::clone(domain),
             requests,
         }
     }
 
     pub(super) fn finish(self) -> Vec<Value> {
-        drop(self._registration);
+        self.domain.rpc().set_cop_response_hook(None);
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 }

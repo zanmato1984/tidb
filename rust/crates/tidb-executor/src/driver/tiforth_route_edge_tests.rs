@@ -301,7 +301,10 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
         let state = query_build_state(&ctx);
-        let (built, entries) = record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state));
+        // Built while events are recorded, so its open reports its nodes.
+        let ((built, entries), _) = crate::host_parity::record_events(|| {
+            record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state))
+        });
         let mut executor = built.unwrap();
         let readers: Vec<_> = entries
             .iter()
@@ -343,7 +346,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         assert_eq!(
             events
                 .iter()
-                .filter(|e| e.starts_with("open ") && e.contains("::ShuffleExec"))
+                .filter(|e| e.contains(" Shuffle native"))
                 .count(),
             1
         );
@@ -351,18 +354,11 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         // Nothing inside Shuffle may route.
         let routes: Vec<_> = events
             .iter()
-            .filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_"))
+            .filter(|e| e.starts_with("open_plan ") && e.ends_with(" tiforth"))
             .collect();
         if switch {
-            assert_eq!(routes.len(), 1, "{events:#?}");
-            assert!(
-                routes[0].starts_with(&format!("open_plan {} ", plan.id())),
-                "{events:#?}"
-            );
-            assert!(
-                routes[0].ends_with("::tiforth_sql_projection::SqlFragment"),
-                "{events:#?}"
-            );
+            let root = format!("open_plan {} Projection tiforth", plan.id());
+            assert_eq!(routes, [&root], "{events:#?}");
         } else {
             assert!(routes.is_empty(), "{events:#?}");
         }
@@ -931,14 +927,15 @@ fn concurrent_projection_builds_share_the_native_registry() {
                         .unwrap();
                 prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
                 let state = query_build_state(&ctx);
-                let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
                 let ((), events) = crate::host_parity::record_events(|| {
+                    let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
                     executor.open().unwrap();
                     executor.close().unwrap();
                 });
                 assert!(
-                    events.iter().any(|line| line.starts_with("open_plan ")
-                        && line.contains("::tiforth_sql_projection::")),
+                    events
+                        .iter()
+                        .any(|line| line.ends_with(" Projection tiforth")),
                     "{events:?}"
                 );
             });

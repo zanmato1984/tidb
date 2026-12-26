@@ -946,6 +946,7 @@ impl Tracker {
     /// reaches this tracker's hard limit uses. For a test hook that refuses
     /// one charge as a reached quota without changing a limit other
     /// consumers read.
+    #[cfg(feature = "test-util")]
     pub fn run_limit_actions(self: &Arc<Self>) {
         self.action_for_hard_limit.try_action(self);
         self.action_for_soft_limit.try_action(self);

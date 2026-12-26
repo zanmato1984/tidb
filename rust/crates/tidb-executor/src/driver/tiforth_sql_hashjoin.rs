@@ -838,8 +838,6 @@ impl Executor for SqlHashJoin {
         };
         let options = RunOptions {
             on_demand: false,
-            quiet: super::untraced(),
-            report_help: true,
             step_events: true,
             // Several probe tasks each flush a page per probe input;
             // the native join hands its parent chunks it filled (V1
@@ -853,9 +851,9 @@ impl Executor for SqlHashJoin {
             },
         };
         let (run, host) = if let Some(reopened) = &mut self.reopened {
-            reopened.begin_scoped(&self.statement, id, options)?
+            reopened.begin_scoped(&self.statement, options)?
         } else {
-            let run = StatementRound::open(&self.statement, id, options);
+            let run = StatementRound::open(&self.statement, options);
             let host = run.host("tidb-tiforth-hashjoin-reader", 2);
             (run, host)
         };

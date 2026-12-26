@@ -335,33 +335,6 @@ fn cut(
     role: StatementRole,
     planning: Planning,
 ) -> Result<(), DriverError> {
-    cut_in(plan, ctx, role, planning, Context::root())
-}
-
-/// Cuts `plan` as an Apply's inner side: what the cut of a whole plan
-/// decides for it below the Apply. For a test that builds the inner side
-/// alone.
-#[cfg(all(test, feature = "tiforth"))]
-pub(super) fn cut_as_apply_inner(
-    plan: &mut PhysicalPlan,
-    ctx: &crate::StmtContext,
-) -> Result<(), DriverError> {
-    let inner = Context {
-        reopen: Some(Reopen::ApplyInner),
-        ..Context::root()
-    };
-    cut_in(plan, ctx, StatementRole::Query, Planning::Execution, inner)
-}
-
-/// [`cut`] of a plan run in `context`.
-#[cfg(feature = "tiforth")]
-fn cut_in(
-    plan: &mut PhysicalPlan,
-    ctx: &crate::StmtContext,
-    role: StatementRole,
-    planning: Planning,
-    context: Context,
-) -> Result<(), DriverError> {
     let inputs = Arc::new(CutInputs::of(plan, ctx, role, planning));
     let cutter = Cutter {
         ctx,
@@ -371,7 +344,7 @@ fn cut_in(
         inputs,
         locked: std::cell::Cell::new(false),
     };
-    cutter.visit_closed(plan, context)
+    cutter.visit_closed(plan, Context::root())
 }
 
 /// Where a node runs, as the plan above it decides.

@@ -5,9 +5,9 @@
 //! Each case runs a statement with the routes off and on, with small
 //! `tidb_index_join_batch_size` so the inner workers run many tasks, and
 //! compares the rows. The route is decided when the join is built: with the
-//! routes on, every task of a routed case runs the fragment
-//! (`TiForth SQL index join task` events, one per task reader) and no task
-//! of a native case does.
+//! routes on, every task of a routed case runs the fragment and no task of
+//! a native case does. The route receipt says so: the inner workers record
+//! every node of each task they build.
 use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
@@ -44,37 +44,46 @@ struct Fixture {
 struct Run {
     rows: Vec<String>,
     table: Vec<record::Entry>,
-    events: Vec<String>,
+    routes: Vec<tiforth_routes::Row>,
+    /// The index join's inner plan: its reader, and all its nodes.
+    reader: i32,
+    inner: Vec<i32>,
 }
 
 impl Run {
-    /// Tasks that ran the fragment rooted at `root` (any root when `None`).
-    fn routed_tasks(&self, root: Option<i32>) -> usize {
-        self.events
+    fn new(
+        rows: Vec<String>,
+        table: Vec<record::Entry>,
+        routes: Vec<tiforth_routes::Row>,
+        plan: &PhysicalPlan,
+    ) -> Self {
+        let plan = index_join_inner(plan).expect("an index join");
+        let mut inner = vec![];
+        collect_ids(plan, &mut inner);
+        Self {
+            rows,
+            table,
+            routes,
+            reader: inner_reader(plan).expect("an inner reader"),
+            inner,
+        }
+    }
+
+    /// The nodes the inner tasks ran as the roots of TiForth fragments: one
+    /// per task whose chain is one fragment.
+    fn routed_roots(&self) -> Vec<i32> {
+        self.routes
             .iter()
-            .filter(
-                |event| match event.strip_prefix("TiForth SQL index join task root=") {
-                    Some(id) => root.is_none_or(|root| id == root.to_string()),
-                    None => false,
-                },
-            )
-            .count()
+            .filter(|row| row.engine == "tiforth" && row.folded_into.is_none())
+            .filter_map(|row| row.node.parse().ok())
+            .filter(|node| self.inner.contains(node))
+            .collect()
     }
 
     /// Task readers the inner workers built.
     fn task_readers(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|event| event.starts_with("index join task reader="))
-            .count()
-    }
-
-    /// The fragment root the build decided (`IndexJoinShape::of`).
-    fn fragment_root(&self) -> Option<i32> {
-        self.events.iter().find_map(|event| {
-            let rest = event.strip_prefix("TiForth SQL index join inner fragment root=")?;
-            rest.split_once(' ')?.0.parse().ok()
-        })
+        let reader = self.reader.to_string();
+        self.routes.iter().filter(|row| row.node == reader).count()
     }
 }
 
@@ -176,7 +185,7 @@ impl Fixture {
     }
 
     fn run_in(&self, sql: &str, ctx: &crate::StmtContext) -> Run {
-        let ((rows, table), events) = crate::host_parity::record_events(|| {
+        let ((rows, table), routes) = tiforth_routes::capture::rows(|| {
             let (mut executor, table) = self.build(sql, ctx);
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
@@ -199,11 +208,7 @@ impl Fixture {
             ctx.statement_memory().finish_statement();
             (rows, table)
         });
-        Run {
-            rows,
-            table,
-            events,
-        }
+        Run::new(rows, table, routes, &self.physical(sql, ctx).1)
     }
 }
 
@@ -396,9 +401,8 @@ fn index_join_inner_fragments_match_native() {
     for &(name, sql, routed) in CASES {
         let off = fixture.run(sql, false);
         assert!(!off.rows.is_empty(), "{name}: no rows");
-        assert_eq!(
-            off.routed_tasks(None),
-            0,
+        assert!(
+            off.routed_roots().is_empty(),
             "{name}: routed with the routes off"
         );
         let on = fixture.run(sql, true);
@@ -425,20 +429,17 @@ fn index_join_inner_fragments_match_native() {
             tasks >= if sql == ORDERED { 3 } else { 2 },
             "{name}: {tasks} tasks"
         );
-        match routed {
+        // Every task of a routed case runs the fragment.
+        let roots = match routed {
             Some(kind) => {
                 let inner_plan =
                     index_join_inner(&physical).unwrap_or_else(|| panic!("{name}: no index join"));
                 let root = plan_id(inner_plan, kind).unwrap_or_else(|| panic!("{name}: no {kind}"));
-                assert_eq!(on.fragment_root(), Some(root), "{name}: {:#?}", on.events);
-                // Every task runs the fragment.
-                assert_eq!(on.routed_tasks(Some(root)), tasks, "{name}");
+                vec![root; tasks]
             }
-            None => {
-                assert_eq!(on.fragment_root(), None, "{name}");
-                assert_eq!(on.routed_tasks(None), 0, "{name}");
-            }
-        }
+            None => vec![],
+        };
+        assert_eq!(on.routed_roots(), roots, "{name}: {:#?}", on.routes);
     }
 }
 
@@ -471,13 +472,11 @@ fn index_join_under_apply() {
         // first has none in `uncorrelated_inner`).
         let tasks = on.task_readers();
         assert!(tasks >= 11, "{name}: {tasks} tasks");
-        if routed {
-            assert!(on.fragment_root().is_some(), "{name}");
-            assert_eq!(on.routed_tasks(None), tasks, "{name}");
-        } else {
-            assert_eq!(on.fragment_root(), None, "{name}");
-            assert_eq!(on.routed_tasks(None), 0, "{name}");
-        }
+        assert_eq!(
+            on.routed_roots().len(),
+            if routed { tasks } else { 0 },
+            "{name}"
+        );
     }
 }
 
@@ -517,7 +516,7 @@ fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
     let off = fixture.run(sql, false);
     let on = fixture.run_in(sql, &switched());
     assert_eq!(on.rows, off.rows);
-    assert_eq!(on.routed_tasks(None), 0);
+    assert!(on.routed_roots().is_empty());
 }
 
 /// Each case's inner reader loops, `(routed, native)`. Go's
@@ -564,18 +563,14 @@ fn inner_runtime_stats_match_native() {
             let run = fixture.run_in(sql, &ctx);
             // The routed run's tasks run the fragment, the native run's none.
             assert_eq!(
-                run.routed_tasks(None) > 0,
+                !run.routed_roots().is_empty(),
                 on,
                 "{name}: switch on: {on}"
             );
-            let (_, physical) = fixture.physical(sql, &ctx);
-            let inner = index_join_inner(&physical).unwrap();
-            let reader = inner_reader(inner).unwrap_or_else(|| panic!("{name}: no reader"));
-            let mut ids = vec![];
-            collect_ids(inner, &mut ids);
-            let stats = ids
-                .into_iter()
-                .map(|id| {
+            let stats = run
+                .inner
+                .iter()
+                .map(|&id| {
                     let info = coll.root_runtime_info(i64::from(id)).unwrap_or_default();
                     let loops = info
                         .split(", ")
@@ -584,7 +579,7 @@ fn inner_runtime_stats_match_native() {
                     (id, loops, coll.get_plan_act_rows(i64::from(id)))
                 })
                 .collect::<Vec<_>>();
-            (stats, reader)
+            (stats, run.reader)
         };
         let (mut on, reader) = stats(true);
         let (mut off, _) = stats(false);
@@ -650,7 +645,7 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
         )
         .with_executor_chunk_sizes(1, 1);
     let waits = tidb_executor_join::join::join_chunk_waits::Watch::new(memory.stmt_tracker());
-    let ((), events) = crate::host_parity::record_events(|| {
+    let ((), routes) = tiforth_routes::capture::rows(|| {
         let (mut executor, _) = fixture.build(sql, &ctx);
         executor.open().unwrap();
         let mut chunk = executor.new_chunk();
@@ -698,8 +693,6 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
                 );
             }
         }
-        // The executor comes back to be dropped here, where its events
-        // reach this statement's recorder.
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let closer = std::thread::spawn(move || {
             let closed = executor.close();
@@ -714,8 +707,8 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
         }
         drop(executor);
     });
-    let (_, physical) = fixture.physical(sql, &ctx);
-    let reader = i64::from(inner_reader(index_join_inner(&physical).unwrap()).unwrap());
+    let run = Run::new(vec![], vec![], routes, &fixture.physical(sql, &ctx).1);
+    let reader = i64::from(run.reader);
     let tracker = memory.stmt_tracker();
     let reader_trackers: Vec<_> = tracker
         .get_children_for_test()
@@ -736,14 +729,7 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
         reader_trackers,
         finished: memory.session_tracker().bytes_consumed(),
     };
-    (
-        left,
-        Run {
-            rows: vec![],
-            table: vec![],
-            events,
-        },
-    )
+    (left, run)
 }
 
 /// The statements the memory runs use: each inner task reads an
@@ -779,7 +765,7 @@ fn full_runs_leave_the_native_memory() {
     for &(name, sql) in MEMORY_CASES {
         let (on, run) = memory_run(&fixture, sql, true, End::Full);
         let (off, _) = memory_run(&fixture, sql, false, End::Full);
-        assert!(run.routed_tasks(None) > 0, "{name}: not routed");
+        assert!(!run.routed_roots().is_empty(), "{name}: not routed");
         assert_eq!(on.total, off.total, "{name}: {on:?} {off:?}");
         assert_eq!((on.finished, off.finished), (0, 0), "{name}");
     }
@@ -800,7 +786,10 @@ fn early_close_and_kill_return_every_instance() {
         for &(name, sql) in MEMORY_CASES {
             let (on, run_on) = memory_run(&fixture, sql, true, end);
             let (off, run_off) = memory_run(&fixture, sql, false, end);
-            assert!(run_on.routed_tasks(None) > 0, "{name} {end:?}: not routed");
+            assert!(
+                !run_on.routed_roots().is_empty(),
+                "{name} {end:?}: not routed"
+            );
             assert_eq!(
                 on.unreleased, off.unreleased,
                 "{name} {end:?}: {on:?} {off:?}"
@@ -963,7 +952,6 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
         &ctx,
         None,
         None,
-        Default::default(),
     )
     .unwrap();
     let mut routed = fragment
@@ -1082,7 +1070,7 @@ fn a_prepared_execution_plans_its_parameter_calls_once() {
                     &environment,
                 )
                 .unwrap_or_else(|| panic!("{name}: execution {execution} did not bind"));
-            let ((_, rows), events) = crate::host_parity::record_events(|| {
+            let ((_, rows), routes) = tiforth_routes::capture::rows(|| {
                 crate::run_prepared_select_for_test(&bound, &fixture.catalog, "test", &ctx)
                     .unwrap_or_else(|e| panic!("{name}: {e:?}"))
             });
@@ -1118,11 +1106,11 @@ fn a_prepared_execution_plans_its_parameter_calls_once() {
             // The expressions were copied more than once in this execution.
             match name {
                 "index_join" | "not_null" => {
-                    let readers = events
-                        .iter()
-                        .filter(|event| event.starts_with("index join task reader="))
-                        .count();
-                    assert!(readers > 2, "{name} #{execution}: {readers} task readers");
+                    // The inner reader is built for each task, every other
+                    // node of the join once.
+                    let built = |node: &str| routes.iter().filter(|row| row.node == node).count();
+                    let tasks = routes.iter().map(|row| built(&row.node)).max().unwrap();
+                    assert!(tasks > 2, "{name} #{execution}: {tasks} inner tasks");
                     assert!(!rows.is_empty(), "{name}");
                 }
                 _ => assert_eq!(rows.len(), O_ROWS, "{name}"),

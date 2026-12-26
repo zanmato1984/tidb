@@ -542,7 +542,6 @@ impl SessionMemory {
             private_budget: !registered_with_arbitrator,
             query_oom_action: config.oom_action,
             query_quota: self.session.get_bytes_limit(),
-            restricted_sql: false,
             killer,
             coprocessor_scope: None,
         }
@@ -580,9 +579,6 @@ pub struct StatementMemory {
     private_budget: bool,
     query_oom_action: OomAction,
     query_quota: i64,
-    /// Go `StmtCtx.InRestrictedSQL`: the server's own SQL (what an internal
-    /// session runs), not a client's.
-    restricted_sql: bool,
     /// Shared final-clone cleanup for this statement's tracker children.
     /// Operators clone `StatementMemory`; only the last handle may detach.
     pub lifetime: Arc<StatementLifetime>,
@@ -779,20 +775,6 @@ impl StatementMemory {
     pub fn with_tmp_storage_on_oom(mut self, enabled: bool) -> Self {
         self.set_tmp_storage_on_oom(enabled);
         self
-    }
-
-    /// Marks the statement as restricted SQL (Go `StmtCtx.InRestrictedSQL`).
-    #[must_use]
-    pub fn with_restricted_sql(mut self, restricted: bool) -> Self {
-        self.restricted_sql = restricted;
-        self
-    }
-
-    /// Whether the statement is restricted SQL: the server's own, not a
-    /// client's.
-    #[must_use]
-    pub fn in_restricted_sql(&self) -> bool {
-        self.restricted_sql
     }
 
     /// Changes spill policy without replacing the statement's tracker owner.

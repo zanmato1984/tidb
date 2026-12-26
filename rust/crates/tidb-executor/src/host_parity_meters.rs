@@ -602,11 +602,9 @@ fn open_charges(fixture: &Fixture, sql: &str, quota: i64, arm: Arm) -> Value {
     );
     let projection_id = |events: &[String]| {
         events.iter().find_map(|event| {
-            event
-                .strip_prefix("plan ")?
-                .strip_suffix(" Projection")?
-                .parse::<i64>()
-                .ok()
+            let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
+            node.starts_with("Projection ")
+                .then(|| id.parse::<i64>().ok())?
         })
     };
     let arm_name = match arm {
@@ -826,7 +824,7 @@ fn selection_handoffs() {
         ordinary
             .events
             .iter()
-            .filter(|event| { event.starts_with("open_plan ") && event.ends_with("::SqlPush") })
+            .filter(|event| event.ends_with(" Projection tiforth"))
             .count(),
         usize::from(selected),
         "{:?}",
@@ -1114,7 +1112,7 @@ fn push_route_step_events() {
             assert!(
                 events
                     .iter()
-                    .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlPush")),
+                    .any(|event| event.starts_with("open_plan ") && event.ends_with(" tiforth")),
                 "{name} runs on the push route: {events:?}"
             );
             assert!(
@@ -1155,7 +1153,7 @@ fn native_units(fixture: &Fixture, sql: &str, ctx: crate::StmtContext) -> Value 
 /// Runs each statement with its steps inline and off the writer, and returns
 /// what both runs agree on: rows, chunks, the RUv2 detail and its executor
 /// units, and the units of the native run (`native_l2`). `route` is the
-/// `open_plan` suffix the statement must open. The reads of a `read_ahead`
+/// operator and engine the statement must open. The reads of a `read_ahead`
 /// statement vary by run: its sites agree on all but its reader's units and
 /// the RUv2 detail, and its case lists each site's reader units
 /// (`site_reads`) for the caller to bound.
@@ -1298,7 +1296,7 @@ fn push_route_units() {
     let fixture = route_fixture("meters/push-units");
     let cases = route_units(
         &fixture,
-        "::SqlPush",
+        "tiforth",
         &[
             ("selection", "SELECT v, a < b FROM t WHERE a > 5"),
             ("limit", "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10"),
@@ -1345,7 +1343,7 @@ fn window_route_units() {
     fixture.setup(&json!({"id":"meters/window-units","setup":[
         "CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
         insert("w", rows), mixed_table, mixed_rows]}));
-    let cases = route_units(&fixture, "::SqlPush", &[
+    let cases = route_units(&fixture, "Window tiforth", &[
         ("row_number", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id"),
         ("json_arrayagg", "SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 24 FOLLOWING) AS j FROM w ORDER BY g, id"),
         ("under_limit", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id LIMIT 40"),
@@ -1376,7 +1374,7 @@ fn window_route_units() {
         .collect();
     let relaxed_cases = route_units(
         &fixture,
-        "::SqlPush",
+        "Window tiforth",
         &relaxed_statements,
         &limited,
         json!({}),
@@ -1386,7 +1384,7 @@ fn window_route_units() {
     wide_fixture.setup(&json!({"id":"meters/window-wide-limit","setup":[
         "CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
         insert("w", rows)]}));
-    let wide = route_units(&wide_fixture, "::SqlPush", &[
+    let wide = route_units(&wide_fixture, "Window tiforth", &[
         ("wide_limit", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id LIMIT 40"),
     ], &["wide_limit"], json!({"chunk_rows":1024}));
     // Under a LIMIT both sites read no more than the native window.
@@ -1648,7 +1646,7 @@ fn window_route_reads_against_native() {
             ctx.statement_memory().finish_statement();
             let routed = events
                 .iter()
-                .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlPush"));
+                .any(|event| event.ends_with(" Window tiforth"));
             assert_eq!(routed, !native, "{name} (native: {native}): {events:#?}");
             (rows, executor_units(&metrics, "l2"))
         };
@@ -1796,7 +1794,7 @@ fn json_arrayagg_range_frames_compare_natively() {
         let routed = |events: &[String]| {
             events
                 .iter()
-                .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlPush"))
+                .any(|event| event.ends_with(" Window tiforth"))
         };
         assert_eq!(routed(&events), enabled, "{name}: {events:#?}");
         assert!(!routed(&native_events), "{name}: {native_events:#?}");
@@ -1883,8 +1881,8 @@ fn window_routes_at_native_concurrency() {
             };
             let at = format!("{name} at {executor}/{projection}/{window}");
             let shuffle = sorts && window > 1;
-            assert_eq!(opened("open_plan ", "::SqlPush"), usize::from(!shuffle), "{at}: {events:#?}");
-            assert_eq!(opened("open ", "::ShuffleExec"), usize::from(shuffle), "{at}: {events:#?}");
+            assert_eq!(opened("open_plan ", " Window tiforth"), usize::from(!shuffle), "{at}: {events:#?}");
+            assert_eq!(opened("open_plan ", " Shuffle native"), usize::from(shuffle), "{at}: {events:#?}");
             if shuffle {
                 assert_eq!(opened("TiForth SQL Push group ", ""), 0, "{at}: {events:#?}");
             } else if sorts {
@@ -1945,14 +1943,14 @@ fn partition_window_route_units() {
             let before = crate::driver::native_reads_here();
             crate::driver::record_next_rows(true);
             let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
-            let route_chunks = route_chunks(crate::driver::record_next_rows(false), "::SqlPush");
+            let route_chunks = route_chunks(crate::driver::record_next_rows(false), "Window tiforth");
             let on_writer = crate::driver::native_reads_here() - before;
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
             crate::driver::writer_takes_no_steps(false);
             ctx.statement_memory().finish_statement();
             assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
             assert!(
-                events.iter().any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlPush")),
+                events.iter().any(|event| event.ends_with(" Window tiforth")),
                 "{name} opens the push route: {events:?}"
             );
             if lanes_only {
@@ -2208,21 +2206,21 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
     assert_eq!(route.rows, native.rows, "{at}");
     assert_eq!((route.concurrency, native.concurrency), (1, 1), "{at}");
     assert_eq!((route.shuffle, native.shuffle), (None, None), "{at}");
-    // The route: one SqlPush opened as the Window, no ShuffleExec.
+    // The route: opened as the Window, no Shuffle.
     assert_eq!(
-        route.opened("open_plan ", "::SqlPush"),
+        route.opened("open_plan ", " Window tiforth"),
         1,
         "{at}: {:#?}",
         route.events
     );
     assert_eq!(
-        route.opened(&format!("open_plan {} ", route.window), "::SqlPush"),
+        route.opened(&format!("open_plan {} Window tiforth", route.window), ""),
         1,
         "{at}: {:#?}",
         route.events
     );
     assert_eq!(
-        route.opened("open ", "::ShuffleExec"),
+        route.opened("open_plan ", " Shuffle native"),
         0,
         "{at}: {:#?}",
         route.events
@@ -2243,13 +2241,13 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
     );
     assert_eq!(route.opened(&opened, ""), 1, "{at}: {:#?}", route.events);
     assert_eq!(
-        native.opened("open_plan ", "::SqlPush"),
+        native.opened("open_plan ", " Window tiforth"),
         0,
         "{at}: {:#?}",
         native.events
     );
     assert_eq!(
-        native.opened("open ", "::ShuffleExec"),
+        native.opened("open_plan ", " Shuffle native"),
         0,
         "{at}: {:#?}",
         native.events
@@ -2295,13 +2293,13 @@ fn partition_window_route_at_one_task() {
     let native = shuffle_run_on(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false, true);
     assert_serial_route(&route, &native, "window concurrency 1, switch off");
     assert_eq!(
-        native.opened("open_plan ", "::tiforth_"),
+        native.opened("open_plan ", " tiforth"),
         0,
         "{:#?}",
         native.events
     );
     assert_eq!(
-        route.opened("open_plan ", "::SqlFragment"),
+        route.opened("open_plan ", " Projection tiforth"),
         1,
         "{:#?}",
         route.events
@@ -2575,9 +2573,8 @@ const NOPASS_PEAKS: [(&str, bool, i64, &[i64]); 2] = [
 // release (the page retires before its output goes out): it holds 0, 176,
 // 8368, then 8192. Nothing else: ids and stream state are bound at open,
 // the page ring at page 1, no start bits (partitions end on page ends), no
-// validity (NOT NULL), no delivery charge (a quiet outlet: no route trace,
-// not a host-parity subject). It frees nothing it did not grant, so the pin
-// is a floor. pipelined: the step starts after the moment opens (KEPT
+// validity (NOT NULL), no delivery charge. It frees nothing it did not
+// grant, so the pin is a floor. pipelined: the step starts after the moment opens (KEPT
 // r_{k+1}) and the writer only releases until it closes, so the step adds
 // its running max: 0, 176 or 8368. whole_partition: the step for page 4
 // (7) is handed off when page 3's take returns, before the writer writes
@@ -2608,17 +2605,6 @@ const NOPASS_PEAKS: [(&str, bool, i64, &[i64]); 2] = [
 #[cfg(feature = "tiforth")]
 #[test]
 fn window_route_without_passthrough_peaks() {
-    // Preconditions of the pool-step bounds: a quiet outlet (no delivery
-    // charge after the step's release).
-    assert_ne!(
-        env::var("TIFORTH_EXPERIMENT_SQL_ROUTE_TRACE").as_deref(),
-        Ok("on"),
-        "precondition: TIFORTH_EXPERIMENT_SQL_ROUTE_TRACE=on charges the outlet's delivery"
-    );
-    assert!(
-        crate::driver::route_runs_untraced(),
-        "precondition: under a host parity subject the outlet is traced and charges its delivery"
-    );
     let mut fixture = Fixture::new();
     let partition = 3 * NOPASS_PAGE_ROWS;
     let rows = (0..3 * partition).map(|i| format!("({},{i})", i / partition));
@@ -2656,12 +2642,12 @@ fn window_route_without_passthrough_peaks() {
             // The plain window route opened as the Window (planned directly
             // over its TableReader, `window_peak_run`), not the partition
             // window; the switch-off run opened none.
-            let plan = format!("open_plan {} ", routed.window);
+            let open = format!("open_plan {} Window tiforth", routed.window);
             assert_eq!(
                 routed
                     .events
                     .iter()
-                    .filter(|event| event.starts_with(&plan) && event.contains("::SqlPush"))
+                    .filter(|event| **event == open)
                     .count(),
                 1,
                 "{case}: {:#?}",
@@ -2692,7 +2678,7 @@ fn window_route_without_passthrough_peaks() {
             !native
                 .events
                 .iter()
-                .any(|event| event.starts_with("open_plan ") && event.contains("::SqlPush")),
+                .any(|event| event.contains(" Window tiforth")),
             "{case}: {:#?}",
             native.events
         );
@@ -2746,8 +2732,8 @@ fn shuffle_window_and_stream_agg_worker_roots() {
         let native = shuffle_run(&fixture, sql, (4, 1), None, true);
         for run in [&declined, &native] {
             assert_eq!(run.concurrency, 4, "{name}");
-            assert_eq!(run.opened("open ", "::ShuffleExec"), 1, "{name}: {:#?}", run.events);
-            assert_eq!(run.opened("open_plan ", "::SqlPush"), 0, "{name}: {:#?}", run.events);
+            assert_eq!(run.opened("open_plan ", " Shuffle native"), 1, "{name}: {:#?}", run.events);
+            assert_eq!(run.opened("open_plan ", " Window tiforth"), 0, "{name}: {:#?}", run.events);
             assert_eq!(run.opened("TiForth SQL Push group", ""), 0, "{name}: {:#?}", run.events);
         }
         let (mut rows, mut expected) = (declined.rows.clone(), native.rows.clone());
@@ -2768,19 +2754,19 @@ fn shuffle_window_and_stream_agg_worker_roots() {
     let declined = shuffle_run(&fixture, sql, (1, 4), None, false);
     assert_eq!(declined.concurrency, 4);
     assert_eq!(
-        declined.opened("open ", "::ShuffleExec"),
+        declined.opened("open_plan ", " Shuffle native"),
         1,
         "{:#?}",
         declined.events
     );
     assert_eq!(
-        declined.opened("open ", "::StreamAggExec"),
+        declined.opened("open_plan ", " StreamAgg native"),
         0,
         "{:#?}",
         declined.events
     );
     assert_eq!(
-        declined.opened("open ", "::SqlCountExec"),
+        declined.opened("open_plan ", " StreamAgg tiforth"),
         4,
         "one route per worker: {:#?}",
         declined.events
@@ -2827,13 +2813,13 @@ fn shuffle_windows_stay_native() {
             assert_eq!(run.act_rows, (1000, 1000), "{at}");
             assert!(run.trackers.iter().all(|(label, _)| *label != id), "{at}");
             assert_eq!(
-                run.opened("open ", "::ShuffleExec"),
+                run.opened("open_plan ", " Shuffle native"),
                 1,
                 "{at}: {:#?}",
                 run.events
             );
             assert_eq!(
-                run.opened("open_plan ", "::SqlPush"),
+                run.opened("open_plan ", " Window tiforth"),
                 0,
                 "{at}: {:#?}",
                 run.events
@@ -2853,7 +2839,7 @@ fn shuffle_windows_stay_native() {
     // Window concurrency 1 plans no Shuffle: the serial route is unaffected.
     let serial = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
     assert_eq!(
-        serial.opened("open_plan ", "::SqlPush"),
+        serial.opened("open_plan ", " Window tiforth"),
         1,
         "{:#?}",
         serial.events
@@ -2877,7 +2863,7 @@ fn hashjoin_route_units() {
         insert("lhs", lhs), insert("rhs", rhs)]}));
     let cases = route_units(
         &fixture,
-        "::SqlHashJoin",
+        "HashJoin tiforth",
         &[("reordered", HASHJOIN_REORDERED), ("direct", JOINED)],
         &[],
         json!({}),
@@ -2927,7 +2913,7 @@ fn one_join_units(fixture: &Fixture, sql: &str, v2: bool, native: bool) -> Value
     assert!(outcome.is_ok(), "{sql}: {:?}", outcome.err());
     let routed = events
         .iter()
-        .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"));
+        .any(|event| event.ends_with(" HashJoin tiforth"));
     assert_eq!(routed, !native, "{sql}: {events:?}");
     executor_units(&metrics, "l2")
 }
@@ -2950,7 +2936,7 @@ impl Joined {
     fn routed(&self) -> bool {
         self.events
             .iter()
-            .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"))
+            .any(|event| event.ends_with(" HashJoin tiforth"))
     }
 
     fn event(&self, prefix: &str) -> Option<&str> {
@@ -3829,7 +3815,7 @@ fn joined_killed(
     memory.finish_statement();
     let routed = events
         .iter()
-        .any(|event| event.starts_with("open_plan ") && event.ends_with("::SqlHashJoin"));
+        .any(|event| event.ends_with(" HashJoin tiforth"));
     assert_eq!(routed, !native, "{events:#?}");
     (delivered, executor_units(&metrics, "l2"))
 }
@@ -4514,30 +4500,30 @@ fn no_route_below_a_shuffle() {
         let opened = |name: &str| {
             events
                 .iter()
-                .filter(|event| event.starts_with("open ") && event.contains(name))
+                .filter(|event| event.starts_with("open_plan ") && event.contains(name))
                 .count()
         };
         if concurrency == 1 {
-            assert_eq!(opened("::ShuffleExec"), 0, "{events:#?}");
-            assert_eq!(opened("::SqlCountExec"), 1, "{events:#?}");
+            assert_eq!(opened(" Shuffle native"), 0, "{events:#?}");
+            assert_eq!(opened(" StreamAgg tiforth"), 1, "{events:#?}");
         } else {
-            assert_eq!(opened("::ShuffleExec"), 1, "{events:#?}");
+            assert_eq!(opened(" Shuffle native"), 1, "{events:#?}");
             // The worker roots: one route each, no native StreamAgg.
-            assert_eq!(opened("::StreamAggExec"), 0, "{events:#?}");
-            assert_eq!(opened("::SqlCountExec"), concurrency, "{events:#?}");
+            assert_eq!(opened(" StreamAgg native"), 0, "{events:#?}");
+            assert_eq!(opened(" StreamAgg tiforth"), concurrency, "{events:#?}");
             // The other route must be the parent Projection consuming
             // the Shuffle, never a worker child. Check both plan IDs.
             let opened_id = |kind: &str| {
                 let mut ids = events.iter().filter_map(|event| {
-                    let (id, implementation) = event.strip_prefix("open_plan ")?.split_once(' ')?;
-                    implementation.contains(kind).then_some(id)
+                    let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
+                    (node.split(" cause=").next() == Some(kind)).then_some(id)
                 });
                 let id = ids.next().expect("missing open plan");
                 assert_eq!(ids.next(), None, "{kind}: {events:#?}");
                 id
             };
-            let shuffle = opened_id("::ShuffleExec");
-            let projection = opened_id("::tiforth_sql_projection::SqlFragment");
+            let shuffle = opened_id("Shuffle native");
+            let projection = opened_id("Projection tiforth");
             assert_ne!(shuffle, projection);
             let parent = format!(
                 "TiForth experimental SQL Projection opened reader={shuffle} projection={projection} outputs=3"
@@ -4549,9 +4535,9 @@ fn no_route_below_a_shuffle() {
             );
             let routes = events.iter().filter(|event| {
                 (event.starts_with("open_plan ")
-                    && event.contains("::tiforth_")
-                    && !event.ends_with("::SqlCountExec")
-                    && !event.ends_with("::tiforth_sql_projection::SqlFragment"))
+                    && event.ends_with(" tiforth")
+                    && !event.ends_with(" StreamAgg tiforth")
+                    && !event.ends_with(" Projection tiforth"))
                     || event.starts_with("TiForth SQL Push group")
             });
             assert_eq!(
@@ -4858,7 +4844,7 @@ fn route_runtime_stats_match_native() {
     let tiforth = |events: &[String]| {
         events
             .iter()
-            .any(|event| event.starts_with("TiForth") || event.contains("::tiforth_sql_"))
+            .any(|event| event.starts_with("TiForth") || event.ends_with(" tiforth"))
     };
     let mut observed = json!({});
     for (name, sql, routed_shape, hashagg) in cases {

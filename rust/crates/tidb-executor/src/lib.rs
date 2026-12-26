@@ -396,15 +396,6 @@ pub mod brie;
 mod host_parity;
 
 #[cfg(feature = "tiforth")]
-pub mod tiforth_window_probe;
-
-#[cfg(feature = "tiforth")]
-pub use driver::physical_builder::TiForthBoundary;
-
-#[cfg(feature = "tiforth")]
-mod tiforth_window_tcp_probe;
-
-#[cfg(feature = "tiforth")]
 mod tiforth_hashjoin_tcp_probe;
 
 /// Whether this build carries the TiForth adapter (`tiforth` feature): a

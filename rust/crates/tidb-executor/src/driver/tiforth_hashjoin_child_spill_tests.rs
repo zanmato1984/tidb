@@ -7,9 +7,8 @@
 //! child on the shared CPU pool, whose threads hand the spill I/O to the
 //! lane (#34 PR 2). Each case runs the statement at a quota below the
 //! resident peak with the routes off and on, asserts which HashAgg node the
-//! route opens (its `open_plan` event with a TiForth type) and that each
-//! routed one wrote spill pages, and compares the rows with the expected
-//! rows.
+//! route opens (its `open_plan` event) and that each routed one wrote spill
+//! pages, and compares the rows with the expected rows.
 //!
 //! The statements run under the LOG action. The join and the readers hold
 //! memory no spill releases: under CANCEL the native V1 statement fails
@@ -29,6 +28,7 @@
 //! keeps its spilled build rows and some statement memory until the drop;
 //! the routes are compared with that round by round. The expected rows are
 //! computed from the fixture data.
+use super::tiforth_reopened_route_tests::prepared_below_apply;
 use super::tiforth_route_edge::record;
 use super::*;
 use std::time::Duration;
@@ -376,8 +376,8 @@ fn join_aggs(table: &[record::Entry]) -> Vec<(i32, super::tiforth_route_edge::Pu
         .collect()
 }
 
-/// The opens of a TiForth route executor at node `id`: its
-/// `open_plan <id> <type>` events with a TiForth type.
+/// The opens of the TiForth route rooted at node `id`: its
+/// `open_plan <id> <operator> tiforth` events.
 fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
@@ -385,7 +385,7 @@ fn route_opens(events: &[String], id: i32) -> usize {
         .filter(|event| {
             event
                 .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.contains("::tiforth_"))
+                .is_some_and(|node| node.ends_with(" tiforth"))
         })
         .count()
 }
@@ -1070,10 +1070,9 @@ fn refund_after_each_round(arm: &str, switch: bool) -> Rounds {
     let tidb_ast::Stmt::Query(query) = ctx.parse(SQL).unwrap() else {
         panic!("not a query: {SQL}")
     };
-    let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
+    let physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
         .unwrap_or_else(|e| panic!("{SQL}: {e:?}"));
-    prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
-    tiforth_segments::cut_as_apply_inner(&mut physical, &ctx).unwrap();
+    let physical = prepared_below_apply(physical, &fixture.catalog, &ctx);
     let files = || fixture.dir.path().read_dir().unwrap().count();
     let expected = rows();
     let ((ids, rounds), events) = crate::host_parity::record_events(|| {
@@ -1427,10 +1426,9 @@ fn check_reopened_v2_hashjoin_build_spill(
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("expected SELECT");
         };
-        let mut plan =
+        let plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        tiforth_segments::cut_as_apply_inner(&mut plan, &ctx).unwrap();
+        let plan = prepared_below_apply(plan, &fixture.catalog, &ctx);
         let edge = RouteEdge {
             open: Open::Reopened,
             grants: RouteSet::of(&[
@@ -1442,8 +1440,12 @@ fn check_reopened_v2_hashjoin_build_spill(
             ..RouteEdge::root()
         };
         let mut state = query_build_state(&ctx);
-        let mut executor =
-            build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true).unwrap();
+        // Built while events are recorded, so each round's open reports its
+        // nodes.
+        let (built, _) = crate::host_parity::record_events(|| {
+            build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true)
+        });
+        let mut executor = built.unwrap();
         let types = executor.ret_field_types().to_vec();
         let mut previous_disk_peak = 0;
         let mut previous_tracker = None;

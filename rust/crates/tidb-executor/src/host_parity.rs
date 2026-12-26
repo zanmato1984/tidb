@@ -94,16 +94,15 @@ fn push_event(event: String) {
     });
 }
 
-pub(crate) fn observed(name: &str) {
-    if FORWARD.with_borrow(Option::is_some) || recording() {
-        push_event(format!("open {name}"));
-    }
+/// Whether this thread's events are recorded.
+pub(crate) fn observing() -> bool {
+    FORWARD.with_borrow(Option::is_some) || recording()
 }
 
 pub(crate) fn trace(message: fmt::Arguments<'_>) {
     #[cfg(feature = "tiforth")]
     mark_grants(message);
-    if FORWARD.with_borrow(Option::is_some) || recording() {
+    if observing() {
         push_event(message.to_string());
     }
 }
@@ -174,33 +173,27 @@ fn route_checks() -> bool {
 fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usize {
     let mut planned = HashMap::new();
     let mut opened = HashMap::new();
-    let mut pushed = Vec::new();
     for event in events {
-        if let Some(node) = event.strip_prefix("plan ") {
-            let (id, kind) = node.split_once(' ').unwrap();
-            planned.entry(id).or_insert(kind);
-        } else if let Some(executor) = event.strip_prefix("open_plan ") {
-            let (id, kind) = executor.split_once(' ').unwrap();
-            if kind.ends_with("::tiforth_sql_push::SqlPush") {
-                // The push route logs no stage open of its own: its
-                // Selection and Projection run as one push executor.
-                pushed.push(id);
-            } else if kind.contains("::tiforth_sql_") {
-                assert!(
-                    opened.insert(id, kind).is_none(),
-                    "{label}: repeated shared open for physical node {id}"
-                );
-            }
+        let Some((id, node)) = event
+            .strip_prefix("open_plan ")
+            .and_then(|event| event.split_once(' '))
+        else {
+            continue;
+        };
+        let (operator, engine) = node.split_once(' ').unwrap();
+        planned.entry(id).or_insert(operator);
+        // A segment's root: its members name the root they run in.
+        if engine == "tiforth" {
+            assert!(
+                opened.insert(id, operator).is_none(),
+                "{label}: repeated shared open for physical node {id}"
+            );
         }
     }
     let mut actual = Vec::new();
     let mut witnesses = Vec::new();
     // The members a HashAgg's segment runs below and above it.
     let mut members = Vec::new();
-    for &id in &pushed {
-        actual.push("Push");
-        witnesses.push(("Push", id));
-    }
     for event in events {
         let Some((stage, details)) = event
             .strip_prefix("TiForth experimental SQL ")
@@ -229,7 +222,7 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             .filter_map(|(key, id)| {
                 let (name, kinds): (_, &[_]) = match key {
                     "selection" => ("Selection", &["Selection"]),
-                    "projection" => ("Projection", &["Projection", "ColumnMapping"]),
+                    "projection" => ("Projection", &["Projection"]),
                     "limit" => ("Limit", &["Limit"]),
                     _ => return None,
                 };
@@ -244,47 +237,32 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             let &(_, root) = nodes
                 .last()
                 .unwrap_or_else(|| panic!("{label}: no member in {event}"));
-            (root, "::tiforth_sql_projection::SqlFragment")
+            root
         };
-        let (owner, implementation) = match stage {
+        let owner = match stage {
             // One executor runs the segment, at its root's node.
             "COUNT" | "HashAgg" => {
                 id_for("aggregate", &["HashAgg"]);
                 members.extend(nodes.iter().map(|&(name, _)| name));
-                let root = id_for(
-                    "root",
-                    &[
-                        "HashAgg",
-                        "Selection",
-                        "Projection",
-                        "ColumnMapping",
-                        "Limit",
-                    ],
-                );
-                (root, "::tiforth_sql_count::SqlCountExec")
+                id_for("root", &["HashAgg", "Selection", "Projection", "Limit"])
             }
             // The StreamAgg route logs its bound operator.
-            "OrderedAgg" | "ScalarAgg" => (
-                id_for("aggregate", &["StreamAgg"]),
-                "::tiforth_sql_count::SqlCountExec",
-            ),
+            "OrderedAgg" | "ScalarAgg" => id_for("aggregate", &["StreamAgg"]),
             "CountProjection" => {
                 let aggregate = id_for("aggregate", &["HashAgg"]);
-                let projection = id_for("projection", &["Projection", "ColumnMapping"]);
+                let projection = id_for("projection", &["Projection"]);
                 assert_ne!(
                     aggregate, projection,
                     "{label}: fused COUNT and Projection IDs"
                 );
-                (projection, "::tiforth_sql_count::SqlCountExec")
+                projection
             }
             // A chain of members is one stage, which its label names.
             "Selection" | "Projection" | "FilterProjection" | "Limit" => fragment_root(),
             _ => panic!("{label}: unknown shared stage {stage}"),
         };
         assert!(
-            opened
-                .remove(owner)
-                .is_some_and(|kind| kind.ends_with(implementation)),
+            opened.remove(owner).is_some(),
             "{label}: {stage} at {owner} has no matching successful executor, {events:?}"
         );
         if stage == "CountProjection" {
@@ -294,10 +272,16 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         }
         witnesses.push((stage, owner));
     }
-    assert!(
-        opened.is_empty(),
-        "{label}: unaccounted shared executor opens {opened:?}"
-    );
+    for (id, operator) in opened {
+        // The push route logs no stage open of its own: its Selection and
+        // Projection run as one push executor.
+        assert!(
+            matches!(operator, "Selection" | "Projection" | "Limit" | "Window"),
+            "{label}: unaccounted shared executor open {operator} {id}"
+        );
+        actual.push("Push");
+        witnesses.push(("Push", id));
+    }
     actual.extend(members);
     actual.sort_unstable();
     let mut expected = expected.to_vec();
@@ -813,13 +797,15 @@ fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> V
         .map(|w| json!([w.level, w.code(), w.message()]))
         .collect();
     ctx.statement_memory().finish_statement();
-    // Whether events show a TiForth route, and the native HashAggExec.
+    // Whether events show a TiForth route, and the native HashAgg.
     let route = |events: &[String]| {
         (
             events
                 .iter()
-                .any(|event| event.contains("TiForth") || event.contains("::tiforth_sql_")),
-            events.iter().any(|event| event.contains("::HashAggExec<")),
+                .any(|event| event.contains("TiForth") || event.ends_with(" tiforth")),
+            events
+                .iter()
+                .any(|event| event.contains(" HashAgg native")),
         )
     };
     // The same SELECT run as ordinary execution, collecting execution info.
@@ -1126,12 +1112,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
             .unwrap(),
         );
     }
-    let mut refusals = events.iter().filter_map(|event| {
-        event
-            .strip_prefix("TiForth experimental SQL Projection rejected ")
-            .or_else(|| event.strip_prefix("TiForth experimental SQL COUNT rejected "))
-            .or_else(|| event.strip_prefix("TiForth experimental SQL Selection rejected "))
-    });
+    let mut refusals = events
+        .iter()
+        .filter_map(|event| event.strip_prefix("TiForth experimental SQL COUNT rejected "));
     let core_message = refusals.next();
     assert!(
         refusals.next().is_none(),
@@ -1247,7 +1230,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     let bp_opens = check_shared_opens(&events, &expected_stages, &format!("{id}/{mode}"));
     let native_calls = events
         .iter()
-        .filter(|s| s.starts_with("open_plan ") && !s.contains("::tiforth_sql_"))
+        .filter(|s| s.starts_with("open_plan ") && !s.contains(" tiforth"))
         .count();
     if core_message.is_some() {
         assert_eq!(
@@ -1260,9 +1243,9 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     }
     if id == "count/joined" && route_checks() {
         for (kind, expected) in [
-            ("::HashJoinV2Executor<", 1),
-            ("::HashAggExec<", if joined_count { 0 } else { 2 }),
-            ("::CopIndexUsageExec", 2),
+            (" HashJoin native", 1),
+            (" HashAgg native", if joined_count { 0 } else { 2 }),
+            (" TableReader host", 2),
         ] {
             let opened = events
                 .iter()
@@ -1470,7 +1453,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         );
         let native_count = events
             .iter()
-            .filter(|event| event.starts_with("open_plan ") && event.contains("::HashAggExec<"))
+            .filter(|event| event.contains(" HashAgg native"))
             .count();
         assert_eq!(
             native_count,

@@ -169,7 +169,7 @@ fn sql_shapes() {
         assert_eq!(opens, stages.len(), "{id} opens: {events:?}");
         let native = events
             .iter()
-            .any(|e| e.contains("::projection::ProjectionExec<"));
+            .any(|e| e.contains(" Projection native"));
         assert_eq!(native, !routed, "{id} result operator: {events:?}");
         observations.push(json!({
             "id":format!("bounded/{id}"), "sql":sql, "route":if opens > 0 {"tiforth"} else {"native"},

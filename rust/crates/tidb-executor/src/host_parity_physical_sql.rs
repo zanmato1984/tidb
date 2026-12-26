@@ -53,24 +53,10 @@ fn go_unistore_row_value(key: &[u8], value: Vec<u8>) -> Vec<u8> {
     encoded
 }
 
-// Observe the actual physical reader of this SQL statement before Selection.
-static READER_PAGES: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
-
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub(crate) fn capturing() -> bool {
+fn capturing() -> bool {
     RECORDING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub(crate) fn is_source_reader(owner: &str) -> bool {
-    capturing() && owner.ends_with("::index_usage_reporter::CopIndexUsageExec")
-}
-
-pub(crate) fn reader_page(owner: &str, page: &Value) {
-    READER_PAGES
-        .lock()
-        .unwrap()
-        .push(json!({"owner":owner,"page":page}));
 }
 
 #[test]
@@ -164,11 +150,9 @@ fn archived_selection() {
         let sql = input["sql"].as_str().unwrap();
         let trace_path = env::var_os("TIFORTH_WIRE_COP_TRACE").unwrap();
         fs::write(&trace_path, "").unwrap();
-        assert!(READER_PAGES.lock().unwrap().is_empty());
         RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
         let result = statement_replay::observe(&fixture, &fixture.ctx(&settings), sql, None);
         RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
-        let scan_pages = std::mem::take(&mut *READER_PAGES.lock().unwrap());
         let mut requests = Vec::new();
         let mut mutations = Vec::new();
         let mut committed = Vec::new();
@@ -195,8 +179,14 @@ fn archived_selection() {
             }
         }
         assert!(mutations.is_empty());
+        let bare_scan = statement_replay::observe(
+            &fixture,
+            &fixture.ctx(&settings),
+            "SELECT id, a, b, c, d FROM predicates",
+            None,
+        );
         subjects[id] = json!({"id":id,"sql":sql,"ddl":ddl,"catalog_create_sql":allocated_ddl,"retired_columns":retired,"registered_table_id":observed_id, "registered_database":observed_db,"registered_table":observed_name,"columns":fields,
-                              "readback":readback,"selection":result,"reader_pages":scan_pages,"switch_values":switches,"cop_requests":requests,"source_range":input["range"]});
+                              "readback":readback,"selection":result,"bare_scan":bare_scan,"switch_values":switches,"cop_requests":requests,"source_range":input["range"]});
     }
     fs::write(
         env::var_os("TIFORTH_WIRE_SQL_OUTPUT").unwrap(),

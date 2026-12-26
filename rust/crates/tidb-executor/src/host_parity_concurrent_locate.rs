@@ -137,19 +137,14 @@ fn read_thread(
         drop(rs);
         let after_close = memory.bytes_consumed();
         let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        // Only the plan event records a successful open. The ordinary open
-        // event is emitted before attempting the same executor.
-        let opened = events
-            .iter()
-            .filter_map(|event| event.strip_prefix("open_plan "))
-            .map(|event| event.split_once(' ').unwrap().1);
-        let native = opened
-            .clone()
-            .filter(|executor| executor.contains("::projection::ProjectionExec<"))
-            .count();
-        let bp = opened
-            .filter(|executor| executor.ends_with("::tiforth_sql_projection::SqlFragment"))
-            .count();
+        let opened = |node: &str| {
+            events
+                .iter()
+                .filter(|event| event.starts_with("open_plan ") && event.contains(node))
+                .count()
+        };
+        let native = opened(" Projection native");
+        let bp = opened(" Projection tiforth");
         assert_eq!(
             (native, bp),
             (usize::from(!enabled), usize::from(enabled)),

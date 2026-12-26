@@ -1574,26 +1574,6 @@ pub fn install_functions(install: impl FnOnce(&mut FunctionRegistry)) {
     });
 }
 
-/// Find the first catalog refusal in a row-bound Projection. Native scalars
-/// bind through the Projection registry and do not use their planned call.
-/// The caller plans unplanned calls first ([`plan_unplanned`]).
-pub fn first_projection_rejection(expressions: &[Expression]) -> Option<&UnsupportedCall> {
-    expressions.iter().find_map(|expr| {
-        let Expression::ScalarFunction(call) = expr else {
-            return None;
-        };
-        first_projection_rejection(&call.args).or_else(|| {
-            if NativeScalar::resolved(call).is_some() {
-                return None;
-            }
-            match call.tiforth_call.as_ref()? {
-                Err(PlanRefusal::Catalog(error)) => Some(error.as_ref()),
-                _ => None,
-            }
-        })
-    })
-}
-
 /// A DECIMAL value at exactly the declared scale. Padding to a larger scale
 /// is exact; a value with more fractional digits than declared, or one
 /// whose coefficient needs more digits than the declared precision, is not
@@ -2266,48 +2246,43 @@ impl Attachments<'_> {
     }
 }
 
-/// Attach a whole set of host expressions to one reader layout. The expression
-/// slice keeps all planned identities alive until the local memo is discarded.
+/// What a set of expressions may bind besides the columns of its input.
+#[derive(Default)]
+pub struct AttachOptions<'a> {
+    /// The session's capabilities, for the outputs of a Projection: only
+    /// they may call the host's functions.
+    pub capabilities: Option<SessionCapabilities>,
+    /// For a fragment that reopens: each correlated column the expressions
+    /// read binds to its slot here.
+    pub correlated: Option<&'a mut CorrelatedSlots>,
+    /// For a binding made for a plan (#refine:#189 D1): the expressions keep
+    /// their parameter markers, and each parameter or deferred constant
+    /// binds as a runtime input, its slot here.
+    pub parameters: Option<&'a mut ParameterSlots>,
+}
+
+/// Attach a whole set of host expressions to one reader layout, with what
+/// they require of the session. The expression slice keeps all planned
+/// identities alive until the local memo is discarded.
 pub fn attach(
     expressions: &mut [Expression],
     input: LogicalSchema<'_>,
     moved_bytes: &mut bool,
-) -> Result<Vec<BoundExpression>, Refusal> {
-    Attachments::default().attach_all(expressions, input, moved_bytes)
-}
-
-/// As [`attach`], for a fragment that reopens: each correlated column the
-/// expressions read binds to its slot in `correlated`.
-pub fn attach_reopened(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    correlated: &mut CorrelatedSlots,
-) -> Result<Vec<BoundExpression>, Refusal> {
-    Attachments {
-        correlated: Some(correlated),
+    options: AttachOptions<'_>,
+) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
+    let registry = options
+        .capabilities
+        .is_some()
+        .then(|| BINDING.read().unwrap());
+    let mut bindings = Attachments {
+        registry: registry.as_deref(),
+        correlated: options.correlated,
+        parameters: options.parameters,
+        capabilities: options.capabilities.unwrap_or_default(),
         ..Attachments::default()
-    }
-    .attach_all(expressions, input, moved_bytes)
-}
-
-/// As [`attach`] and [`attach_reopened`], for a binding made for a plan
-/// (#refine:#189 D1): the expressions keep their parameter markers, and each
-/// parameter or deferred constant binds as a runtime input, its slot in
-/// `parameters`.
-pub fn attach_planned(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    correlated: Option<&mut CorrelatedSlots>,
-    parameters: &mut ParameterSlots,
-) -> Result<Vec<BoundExpression>, Refusal> {
-    Attachments {
-        correlated,
-        parameters: Some(parameters),
-        ..Attachments::default()
-    }
-    .attach_all(expressions, input, moved_bytes)
+    };
+    let bound = bindings.attach_all(expressions, input, moved_bytes)?;
+    Ok((bound, bindings.requirements))
 }
 
 fn bind_native(
@@ -2325,74 +2300,6 @@ fn bind_native(
     registry
         .bind_host_function(kind.name(), &arguments, result, function, capabilities)
         .map_err(|_| Refusal::Registry(Site::UNLOCATED))
-}
-
-pub fn attach_projection(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(expressions, input, moved_bytes, capabilities, None, None)
-}
-
-/// As [`attach_projection`], for a binding made for a plan: see
-/// [`attach_planned`].
-pub fn attach_projection_planned(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-    correlated: Option<&mut CorrelatedSlots>,
-    parameters: &mut ParameterSlots,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(
-        expressions,
-        input,
-        moved_bytes,
-        capabilities,
-        correlated,
-        Some(parameters),
-    )
-}
-
-/// As [`attach_projection`], for a fragment that reopens: each correlated
-/// column the expressions read binds to its slot in `correlated`.
-pub fn attach_projection_reopened(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-    correlated: &mut CorrelatedSlots,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(
-        expressions,
-        input,
-        moved_bytes,
-        capabilities,
-        Some(correlated),
-        None,
-    )
-}
-
-fn attach_projection_with_bindings(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-    correlated: Option<&mut CorrelatedSlots>,
-    parameters: Option<&mut ParameterSlots>,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    let registry = BINDING.read().unwrap();
-    let mut bindings = Attachments {
-        registry: Some(&registry),
-        correlated,
-        parameters,
-        capabilities,
-        ..Attachments::default()
-    };
-    let outputs = bindings.attach_all(expressions, input, moved_bytes)?;
-    Ok((outputs, bindings.requirements))
 }
 
 /// An output can have more conservative native/wire nullability than the
@@ -2460,6 +2367,16 @@ mod tests {
                 "expression type {raw}"
             );
         }
+    }
+
+    /// Expressions that bind nothing but the columns of their input.
+    fn attach(
+        expressions: &mut [Expression],
+        input: LogicalSchema<'_>,
+        moved_bytes: &mut bool,
+    ) -> Result<Vec<BoundExpression>, Refusal> {
+        super::attach(expressions, input, moved_bytes, AttachOptions::default())
+            .map(|(bound, _)| bound)
     }
 
     thread_local! {
@@ -2566,7 +2483,16 @@ mod tests {
             Err(Refusal::ExpressionVariant(_)),
         ));
         let mut correlated = CorrelatedSlots::default();
-        let bound = attach_reopened(&mut expressions, schema, &mut moved, &mut correlated).unwrap();
+        let (bound, _) = super::attach(
+            &mut expressions,
+            schema,
+            &mut moved,
+            AttachOptions {
+                correlated: Some(&mut correlated),
+                ..AttachOptions::default()
+            },
+        )
+        .unwrap();
         let program = CompiledExpressions::from_bound(&bound, schema).unwrap();
         let cells = correlated.resolve(&expressions).unwrap();
         left.bind(Datum::new_bytes_datum(vec![0, 255]));
@@ -3158,7 +3084,13 @@ mod tests {
         }];
         let input = LogicalSchema::new(&fields).unwrap();
         let refused = mixed_signedness_if_int(&signed);
-        let first = first_projection_rejection(std::slice::from_ref(&refused)).unwrap();
+        let Expression::ScalarFunction(call) = &refused else {
+            unreachable!()
+        };
+        let Some(Err(PlanRefusal::Catalog(first))) = &call.tiforth_call else {
+            unreachable!()
+        };
+        let first = first.as_ref();
         assert_eq!(first.signature(), "ifint");
         assert_eq!(first.cause(), Some(SignatureError::TypeMismatch));
 
@@ -3172,17 +3104,11 @@ mod tests {
                 Expression::Constant(Constant::new(Datum::new_bytes_datum(vec![1]), bytes)),
             ];
             let mut moved = false;
-            let refusal = if projection {
-                attach_projection(
-                    &mut roots,
-                    input,
-                    &mut moved,
-                    SessionCapabilities::default(),
-                )
-                .unwrap_err()
-            } else {
-                attach(&mut roots, input, &mut moved).unwrap_err()
+            let options = AttachOptions {
+                capabilities: projection.then(SessionCapabilities::default),
+                ..AttachOptions::default()
             };
+            let refusal = super::attach(&mut roots, input, &mut moved, options).unwrap_err();
             assert_eq!(refusal.site().path, ExprPath(vec![0]));
             assert_eq!(refusal.catalog_error(), Some(first));
             assert!(!moved);
@@ -3626,12 +3552,14 @@ mod tests {
         plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap();
         let mut planned = expr.clone();
         let mut slots = ParameterSlots::default();
-        let bound = attach_planned(
+        let (bound, _) = super::attach(
             std::slice::from_mut(&mut planned),
             input,
             &mut false,
-            None,
-            &mut slots,
+            AttachOptions {
+                parameters: Some(&mut slots),
+                ..AttachOptions::default()
+            },
         )
         .unwrap_or_else(|refusal| panic!("the parameter operand binds: {refusal:?}"));
         assert!(!slots.is_empty());
@@ -3946,12 +3874,14 @@ mod tests {
         let mut deferred = decimal_constant("0.625", 6, 2);
         deferred.deferred_expr = Some(Box::new(Expression::Constant(decimal_parameter("1.25"))));
         let bind = |constant: &Constant| {
-            attach_planned(
+            super::attach(
                 &mut [Expression::Constant(constant.clone())],
                 LogicalSchema::new(&[]).unwrap(),
                 &mut false,
-                None,
-                &mut ParameterSlots::default(),
+                AttachOptions {
+                    parameters: Some(&mut ParameterSlots::default()),
+                    ..AttachOptions::default()
+                },
             )
             .map(drop)
         };

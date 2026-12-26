@@ -1140,8 +1140,7 @@ impl KvHandler {
             regions: &self.regions,
             store_id: req_ctx.store_id,
         };
-        let mut resp = crate::row_cop_observer::response(req, &reader)
-            .unwrap_or_else(|| tidb_unistore_cophandler::handle_cop_request(&reader, req));
+        let mut resp = tidb_unistore_cophandler::handle_cop_request(&reader, req);
         resp.batch_responses = self.store_batch_coprocessor(req);
         resp
     }

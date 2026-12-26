@@ -3,8 +3,8 @@
 //! same statement with it off (the native window), and the shapes
 //! it still leaves native.
 //!
-//! Each routed statement must open the window route (`SqlPush` at the
-//! Window's plan id) and return the native rows in the native order. Each
+//! Each routed statement must open the window route (its root the Window)
+//! and return the native rows in the native order. Each
 //! declined one must open the native window with the switch on and return
 //! the same rows. Every statement ends with no statement memory charged.
 use super::*;
@@ -242,22 +242,14 @@ struct Run {
 impl Run {
     /// The window route's opens at the Window.
     fn routed(&self) -> bool {
-        let prefix = format!("open_plan {} ", self.window);
-        self.events.iter().any(|event| {
-            event
-                .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.ends_with("::SqlPush"))
-        })
+        let open = format!("open_plan {} Window tiforth", self.window);
+        self.events.contains(&open)
     }
 
     /// The native window's opens at the Window.
     fn native(&self) -> bool {
-        let prefix = format!("open_plan {} ", self.window);
-        self.events.iter().any(|event| {
-            event
-                .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.contains("tidb_executor_windows::"))
-        })
+        let open = format!("open_plan {} Window native", self.window);
+        self.events.iter().any(|event| event.starts_with(&open))
     }
 }
 

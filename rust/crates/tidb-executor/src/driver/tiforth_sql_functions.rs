@@ -129,9 +129,8 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 arguments,
                 result,
                 requirements,
-                move |args, active, context| {
-                    start_lock(state(context)?, &function, args, active)
-                        .map(RowCallProgress::Pending)
+                move |args, _, context| {
+                    start_lock(state(context)?, &function, args).map(RowCallProgress::Pending)
                 },
             )
         }
@@ -150,7 +149,6 @@ fn state<'call>(
 
 struct LockLease {
     native: AdvisoryLockAcknowledgement,
-    session_id: Option<u64>,
     error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
 }
 
@@ -164,11 +162,7 @@ fn native_error(
 
 impl ScalarCallAcknowledgement for LockLease {
     fn accept(self: Box<Self>) -> Result<(), KernelError> {
-        let Self {
-            native,
-            session_id,
-            error,
-        } = *self;
+        let Self { native, error } = *self;
         native.accept().map_err(|failure| {
             failure
                 .into_eval_error()
@@ -176,7 +170,6 @@ impl ScalarCallAcknowledgement for LockLease {
                     native_error(failure, &error)
                 })
         })?;
-        sql_proof_trace!("TiForth SQL GET_LOCK permit accepted session={session_id:?}");
         Ok(())
     }
 }
@@ -211,12 +204,9 @@ fn start_lock<'a>(
     host: &mut NativeFunctionContext,
     function: &ScalarFunction,
     arguments: &mut dyn Iterator<Item = Scalar<'a>>,
-    active: usize,
 ) -> Result<ScalarCallFuture, KernelError> {
     let (name, timeout) = tiforth_scalar::advisory_arguments(function, arguments, &host.ctx)
         .map_err(|error| map_error(host, error))?;
-    let session_id = host.ctx.connection_id();
-    sql_proof_trace!("TiForth SQL GET_LOCK started session={session_id:?} row={active}");
     let wait = host.ctx.start_advisory_lock(name, timeout);
     let error = host.error.clone();
     Ok(Box::pin(async move {
@@ -226,13 +216,8 @@ fn start_lock<'a>(
         };
         match permit {
             Ok(native) => {
-                sql_proof_trace!("TiForth SQL GET_LOCK permit ready session={session_id:?}");
                 ScalarCallCompletion::new(Ok(Scalar::I64(Some(1))), Vec::new())
-                    .with_acknowledgement(Box::new(LockLease {
-                        native,
-                        session_id,
-                        error,
-                    }))
+                    .with_acknowledgement(Box::new(LockLease { native, error }))
             }
             Err(failure) => lock_failure(failure, &error),
         }
