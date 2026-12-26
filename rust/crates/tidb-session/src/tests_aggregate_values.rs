@@ -112,7 +112,10 @@ fn null_columns_return_go_rows() {
         ("MAX(x)", "NULL"),
         ("BIT_OR(x)", "0"),
         ("COUNT(x)", "0"),
+        // `id` is unique, so the planner drops the DISTINCT, and Go's COUNT
+        // then reads its first argument only.
         ("COUNT(DISTINCT x, id)", "0"),
+        ("COUNT(DISTINCT id, x)", "3"),
         ("GROUP_CONCAT(x)", "NULL"),
         ("GROUP_CONCAT(DISTINCT id, x)", "NULL"),
         ("JSON_ARRAYAGG(x)", "[null, null, null]"),
