@@ -1327,30 +1327,32 @@ fn a_prepared_filter_over_the_dual_table_runs() {
     each_executions_parameter(&Fixture::new(), sql, [1, 0], "Projection", "Selection");
 }
 
-fn each_executions_parameter(
+/// The rows or the error of `sql`, prepared once with the switch `on`, for
+/// each of `values`, with the routes it took.
+fn executions(
     fixture: &Fixture,
     sql: &str,
-    values: [i64; 2],
-    operator: &str,
-    below: &str,
-) {
+    values: &[i64],
+    on: bool,
+) -> Vec<(Result<Vec<Vec<Datum>>, String>, Vec<Row>)> {
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 46)
         .with_tmp_storage_on_oom(false);
     let environment = crate::PreparedPlanCacheEnvironment::default();
     let stmt = tidb_parser::parse(sql).unwrap();
-    let execute = |on: bool| {
-        let statement = || {
-            fixture
-                .ctx_with(session.statement())
-                .with_tiforth_enabled(on)
-        };
-        let ctx = statement();
-        let plan = Arc::new(
-            crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
-        );
-        ctx.statement_memory().finish_statement();
-        let cache = crate::SessionPlanCache::default();
-        values.map(|value| {
+    let statement = || {
+        fixture
+            .ctx_with(session.statement())
+            .with_tiforth_enabled(on)
+    };
+    let ctx = statement();
+    let plan = Arc::new(
+        crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
+    );
+    ctx.statement_memory().finish_statement();
+    let cache = crate::SessionPlanCache::default();
+    values
+        .iter()
+        .map(|&value| {
             let ctx = statement();
             let execution = plan
                 .bind(
@@ -1362,16 +1364,71 @@ fn each_executions_parameter(
                     &environment,
                 )
                 .unwrap();
-            let (meta, routes) = capture::rows(|| {
+            let (result, routes) = capture::rows(|| {
                 crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
-                    .unwrap()
+                    .map(|meta| meta.1)
+                    .map_err(|error| error.to_string())
             });
             ctx.statement_memory().finish_statement();
-            (meta.1, routes)
+            (result, routes)
         })
-    };
+        .collect()
+}
+
+/// A plan bound once names, in an overflow, the value of the execution that
+/// failed: Go's `Constant.StringWithCtx` reads the statement's parameters.
+#[test]
+fn an_overflow_names_each_executions_parameter() {
+    let mut fixture = Fixture::new();
+    fixture.root_only = Some("plus");
+    for (sql, operator) in [
+        ("SELECT v + ? FROM t", "Projection"),
+        ("SELECT a FROM t WHERE v + ? > 0", "Selection"),
+        (
+            "SELECT /*+ HASH_JOIN(l, r) */ l.a FROM t l JOIN t r ON l.a = r.a AND l.v + r.v + ? > 0",
+            "HashJoin",
+        ),
+        (
+            "SELECT /*+ HASH_JOIN(l, r) */ l.a FROM t l LEFT JOIN t r ON l.a = r.a AND l.v + ? > 0",
+            "HashJoin",
+        ),
+    ] {
+        let values = [1, i64::MAX, i64::MAX - 1, 2];
+        let native = executions(&fixture, sql, &values, false);
+        let cuts = tiforth_segments::EXECUTION_CUTS.get();
+        let ran = executions(&fixture, sql, &values, true);
+        assert_eq!(tiforth_segments::EXECUTION_CUTS.get() - cuts, 1, "{sql}");
+        // A join of several tasks leaves its rows' order open.
+        let sorted = |mut rows: Vec<Vec<Datum>>| {
+            rows.sort_by_key(|row| format!("{row:?}"));
+            rows
+        };
+        for ((value, (got, routes)), (expected, _)) in values.iter().zip(ran).zip(native) {
+            let [got, expected] = [got, expected].map(|rows| rows.map(sorted));
+            assert_eq!(got, expected, "{sql}: {value}");
+            let named = got.is_err_and(|error| error.contains(&format!("+ {value})")));
+            assert_eq!(named, *value > 2, "{sql}: {value}: {expected:?}");
+            assert!(
+                routes
+                    .iter()
+                    .any(|row| row.operator == operator && row.engine == "tiforth"),
+                "{sql}: {routes:?}"
+            );
+        }
+    }
+}
+
+fn each_executions_parameter(
+    fixture: &Fixture,
+    sql: &str,
+    values: [i64; 2],
+    operator: &str,
+    below: &str,
+) {
+    let execute = |on| executions(fixture, sql, &values, on);
     let off = execute(false);
     for ((rows, routes), (expected, _)) in execute(true).into_iter().zip(off) {
+        assert!(rows.is_ok(), "{sql}: {rows:?}");
         assert_eq!(rows, expected);
         let on = Run {
             rows: vec![],

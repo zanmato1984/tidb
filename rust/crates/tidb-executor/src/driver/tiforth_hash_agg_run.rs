@@ -80,7 +80,7 @@ pub(super) enum SpillBinding {
 impl Spill {
     /// For the native serial position (`SpillKind::SerialSpill`).
     pub(super) fn serial(statement: &crate::StatementMemory, id: i64) -> Self {
-        let service = Arc::new(spill_io::NativeSpill::for_hash_agg(statement, id));
+        let service = Arc::new(spill_io::NativeSpill::new(statement, id));
         let tracker = statement.operator_tracker(id);
         // The native serial action owns the soft-limit request and its
         // spill-round cap. The existing Session hard-limit action still
@@ -106,7 +106,7 @@ impl Spill {
         id: i64,
         tasks: NonZeroUsize,
     ) -> Self {
-        let service = Arc::new(spill_io::NativeSpill::for_hash_agg(statement, id));
+        let service = Arc::new(spill_io::NativeSpill::new(statement, id));
         let tracker = statement.operator_tracker(id);
         let (action, flag) = ParallelAggSpillDiskAction::new(&tracker);
         statement

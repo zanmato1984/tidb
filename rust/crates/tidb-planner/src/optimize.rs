@@ -684,9 +684,9 @@ pub fn physical_optimize<C: OptimizeContext>(
 }
 
 /// Plan the calls TiForth can evaluate in a final physical plan: a root
-/// Projection's expressions and a root Selection's conditions (the two
-/// TiForth route binders read no other plan), in `plan` and in the CTE parts
-/// it holds, which are cut with it. A reader's pushed-down plan is a field
+/// Projection's expressions and a root Selection's or HashJoin's conditions
+/// (TiForth's binders read no other plan), in `plan` and in the CTE parts it
+/// holds, which are cut with it. A reader's pushed-down plan is a field
 /// of the reader, not a child, so it is never visited; another operator's
 /// expressions are not planned. A DML statement's source plan and a scalar
 /// subquery's plan are optimized, and planned, on their own. The
@@ -707,6 +707,15 @@ fn plan_final_calls(plan: &mut PhysicalPlan) {
         PhysicalPlan::Selection(selection) => {
             tidb_expr::plan_tiforth_calls(&mut selection.conditions);
         }
+        PhysicalPlan::HashJoin(join) => {
+            for conditions in [
+                &mut join.left_conditions,
+                &mut join.right_conditions,
+                &mut join.other_conditions,
+            ] {
+                tidb_expr::plan_tiforth_calls(conditions);
+            }
+        }
         PhysicalPlan::CTE(cte) => {
             plan_final_calls(cte.seed_plan.as_mut());
             if let Some(recursive) = cte.recur_plan.as_deref_mut() {
@@ -722,9 +731,9 @@ fn plan_final_calls(plan: &mut PhysicalPlan) {
 
 /// Plan again, for the execution about to run `plan`, the TiForth calls
 /// planned over a parameter or a deferred constant (#refine:#172): each
-/// root Projection's expressions and root Selection's conditions, in
-/// `plan` and in the parts optimized on their own that it holds (a CTE's
-/// seed and recursive plans, a DML statement's source plan). The executor
+/// root Projection's expressions and root Selection's and HashJoin's
+/// conditions, in `plan` and in the parts optimized on their own that it
+/// holds (a CTE's seed and recursive plans, a DML statement's source plan). The executor
 /// runs this once per execution, once the execution's values are in the
 /// plan (a cached plan's rebuilt by the plan cache) and before it builds
 /// the executor tree (`prepare_execution_plan`). The executor's copies of
@@ -753,6 +762,15 @@ fn plan_execution_calls(
         }
         PhysicalPlan::Selection(selection) => {
             tidb_expr::plan_tiforth_calls_for_execution(&mut selection.conditions, statement)?;
+        }
+        PhysicalPlan::HashJoin(join) => {
+            for conditions in [
+                &mut join.left_conditions,
+                &mut join.right_conditions,
+                &mut join.other_conditions,
+            ] {
+                tidb_expr::plan_tiforth_calls_for_execution(conditions, statement)?;
+            }
         }
         PhysicalPlan::CTE(cte) => {
             plan_execution_calls(cte.seed_plan.as_mut(), statement)?;

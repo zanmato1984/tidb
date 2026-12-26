@@ -363,8 +363,6 @@ struct OrderState {
     // The tasks whose publication waits in the tail, in arrival order. The
     // first goes on once the inputs ended; the next once it was accepted.
     tail: VecDeque<usize>,
-    // The tail rows accepted so far (`Outlet::ordered_tail_rows`).
-    tail_rows: u64,
 }
 
 impl OrderState {
@@ -377,7 +375,6 @@ impl OrderState {
             issued: None,
             read_failed: false,
             tail: VecDeque::new(),
-            tail_rows: 0,
         }
     }
 
@@ -438,11 +435,9 @@ impl OrderState {
         self.inputs_ended() && !self.read_failed && self.tail.front() == Some(&task)
     }
 
-    /// The tail's first publication was accepted with `rows`: the next one
-    /// goes on.
-    fn pass_tail(&mut self, rows: usize) -> Option<Waker> {
+    /// The tail's first publication was accepted: the next one goes on.
+    fn pass_tail(&mut self) -> Option<Waker> {
         self.tail.pop_front();
-        self.tail_rows += rows as u64;
         let next = *self.tail.front()?;
         self.waiting[next].take()
     }
@@ -1225,15 +1220,6 @@ impl Outlet {
         }
     }
 
-    /// The rows the unsequenced tail of an ordered run delivered so far;
-    /// None for a run without an order.
-    fn ordered_tail_rows(&self) -> Option<u64> {
-        lock(&self.state)
-            .order
-            .as_ref()
-            .map(|order| order.tail_rows)
-    }
-
     /// Task `task` of an ordered run failed on its current input with
     /// `error`: the run fails with it once every earlier input is done, as
     /// the native ProjectionExec takes its workers' outputs in input order
@@ -1355,10 +1341,8 @@ impl Outlet {
                 }
             }
             // The next tail publication, woken once this one is accepted.
-            let pass_tail = |state: &mut OutletState| {
-                tail.then(|| state.order.as_mut()?.pass_tail(rows))
-                    .flatten()
-            };
+            let pass_tail =
+                |state: &mut OutletState| tail.then(|| state.order.as_mut()?.pass_tail()).flatten();
             if state.fill > 0 {
                 // Invariant: a publication is accepted only while the writer
                 // waits (`wanted > 0`, set and cleared under this lock) and
