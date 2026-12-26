@@ -208,6 +208,10 @@ impl StepScope {
 }
 
 /// Dispatches a run's steps to the host CPU pool and the run's I/O lane.
+///
+/// A CPU step may wait on that pool for the memory arbitrator, as the native
+/// HashAgg's and Projection's workers do on the same process-wide pool: it
+/// adds no new way to starve it.
 pub(in crate::driver::physical_builder) struct HostDispatch {
     io: Arc<LanePool>,
     failure: Option<LaneFailure>,
