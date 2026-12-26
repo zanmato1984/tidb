@@ -14,7 +14,7 @@ use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
 #[cfg(test)]
@@ -23,7 +23,6 @@ use tidb_proto::tipb::ScalarFuncSig;
 pub(super) mod inner;
 #[path = "tiforth_sql_members.rs"]
 pub(super) mod members;
-use inner::Template;
 #[path = "tiforth_sql_functions.rs"]
 mod tiforth_sql_functions;
 #[path = "tiforth_sql_push.rs"]
@@ -48,7 +47,7 @@ use tiforth_memory::{AdmittedScalars, BitmapLayout, HostMemory, ScalarLayout, Si
 use tiforth_operator::{
     batch_rows::materialize,
     expression_program::{ExpressionConfig, ProgramError},
-    projection::Projection,
+    projection::{OutputDeclaration, Projection, ProjectionPlan},
     selection as selection_pipe,
     slot_projection::SlotProjection,
     spill::{poll_spill, SpillFuture, SpillPoll},
@@ -278,9 +277,7 @@ struct StageOutput {
 }
 
 enum StageOperator {
-    Selection {
-        predicate: Vec<BoundExpression>,
-    },
+    Selection(Arc<BoundSelection>),
     /// OFFSET and count: the fragment runs one task and stops reading once
     /// it is satisfied.
     Limit {
@@ -288,10 +285,56 @@ enum StageOperator {
         count: u64,
         columns: LimitColumns,
     },
-    Projection {
+    Projection(Arc<BoundProjection>),
+}
+
+/// A Selection's conditions as a plan binds them, and their program. The
+/// first opening compiles it; every execution of the plan, each of its
+/// workers and all their openings share it. Neither holds anything of a
+/// statement.
+struct BoundSelection {
+    predicate: Vec<BoundExpression>,
+    program: OnceLock<Result<Arc<selection_pipe::SelectionPlan>, String>>,
+}
+
+impl BoundSelection {
+    fn new(predicate: Vec<BoundExpression>) -> Arc<Self> {
+        Arc::new(Self {
+            predicate,
+            program: OnceLock::new(),
+        })
+    }
+
+    fn may_report(&self) -> bool {
+        self.predicate.iter().any(BoundExpression::may_report)
+    }
+}
+
+/// A Projection's outputs as a plan binds them, and their program, shared as
+/// a [`BoundSelection`]'s.
+struct BoundProjection {
+    outputs: Vec<(String, BoundExpression)>,
+    requirements: FunctionRequirements,
+    program: OnceLock<Result<ProjectionPlan, String>>,
+}
+
+impl BoundProjection {
+    fn new(
         outputs: Vec<(String, BoundExpression)>,
         requirements: FunctionRequirements,
-    },
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            outputs,
+            requirements,
+            program: OnceLock::new(),
+        })
+    }
+
+    fn may_report(&self) -> bool {
+        self.outputs
+            .iter()
+            .any(|(_, expression)| expression.may_report())
+    }
 }
 
 impl StageOperator {
@@ -315,9 +358,9 @@ impl StageOperator {
     /// Whether an expression it evaluates may report a condition.
     fn may_report(&self) -> bool {
         match self {
-            Self::Selection { predicate, .. } => predicate.iter().any(BoundExpression::may_report),
+            Self::Selection(selection) => selection.may_report(),
             Self::Limit { .. } => false,
-            Self::Projection { outputs, .. } => outputs.iter().any(|(_, e)| e.may_report()),
+            Self::Projection(projection) => projection.may_report(),
         }
     }
 }
@@ -458,7 +501,6 @@ impl MemberOutput {
 /// and no execution state. The outer-row columns and the parameters its
 /// expressions read are slots each execution supplies the values of (D1).
 pub(super) struct PlannedBinding {
-    requirements: FunctionRequirements,
     operator: PlannedOperator,
     output_schema: SchemaRef,
     computed_outputs: Vec<bool>,
@@ -473,38 +515,38 @@ pub(super) struct PlannedBinding {
 }
 
 enum PlannedOperator {
-    Projection {
-        outputs: Vec<(String, BoundExpression)>,
-    },
-    Selection {
-        predicate: Vec<BoundExpression>,
-    },
+    Projection(Arc<BoundProjection>),
+    Selection(Arc<BoundSelection>),
 }
 
 impl PlannedBinding {
     /// Whether a fragment of it can open again for each outer row, task or
     /// iteration: it depends on no session effect and never suspends.
     pub(super) fn can_reopen(&self) -> bool {
-        reopenable(&self.requirements)
+        match &self.operator {
+            PlannedOperator::Projection(projection) => reopenable(&projection.requirements),
+            PlannedOperator::Selection(_) => true,
+        }
     }
 
     /// Whether TiForth runs it on its first task only: a call of it asks for
     /// a host service (`Projection::requires_ordered_lane`,
     /// `Binding::projection_config`), be it a session effect or not.
     pub(super) fn on_one_task(&self) -> bool {
-        !self.requirements.services().is_empty()
+        match &self.operator {
+            PlannedOperator::Projection(projection) => {
+                !projection.requirements.services().is_empty()
+            }
+            PlannedOperator::Selection(_) => false,
+        }
     }
 
     /// Whether an expression it evaluates may report a condition (a warning
     /// or an error) as it evaluates a row.
     pub(super) fn may_report(&self) -> bool {
         match &self.operator {
-            PlannedOperator::Projection { outputs } => outputs
-                .iter()
-                .any(|(_, expression)| expression.may_report()),
-            PlannedOperator::Selection { predicate, .. } => {
-                predicate.iter().any(BoundExpression::may_report)
-            }
+            PlannedOperator::Projection(projection) => projection.may_report(),
+            PlannedOperator::Selection(selection) => selection.may_report(),
         }
     }
 
@@ -519,9 +561,10 @@ impl PlannedBinding {
     }
 
     fn output_declaration(&self, plan: &PhysicalPlan) -> Option<MemberOutput> {
-        let PlannedOperator::Projection { outputs } = &self.operator else {
+        let PlannedOperator::Projection(projection) = &self.operator else {
             return None;
         };
+        let outputs = &projection.outputs;
         let schema = plan.schema()?;
         if schema.columns.len() != outputs.len() {
             return None;
@@ -555,13 +598,8 @@ impl PlannedBinding {
     /// The bound operator, for one execution.
     fn stage_operator(&self) -> StageOperator {
         match &self.operator {
-            PlannedOperator::Projection { outputs } => StageOperator::Projection {
-                outputs: outputs.clone(),
-                requirements: self.requirements.clone(),
-            },
-            PlannedOperator::Selection { predicate } => StageOperator::Selection {
-                predicate: predicate.clone(),
-            },
+            PlannedOperator::Projection(bound) => StageOperator::Projection(bound.clone()),
+            PlannedOperator::Selection(bound) => StageOperator::Selection(bound.clone()),
         }
     }
 
@@ -869,19 +907,19 @@ impl std::fmt::Debug for PlannedBinding {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut binding = f.debug_struct("PlannedBinding");
         match &self.operator {
-            PlannedOperator::Projection { outputs } => binding.field(
-                "outputs",
-                &outputs.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-            ),
-            PlannedOperator::Selection { predicate } => {
-                binding.field("predicates", &predicate.len())
+            PlannedOperator::Projection(projection) => {
+                let names = projection.outputs.iter().map(|(name, _)| name);
+                binding.field("outputs", &names.collect::<Vec<_>>())
+            }
+            PlannedOperator::Selection(selection) => {
+                binding.field("predicates", &selection.predicate.len())
             }
         };
         binding
             .field("output_schema", &self.output_schema)
             .field("computed_outputs", &self.computed_outputs)
             .field("input_layouts", &self.input_layouts.len())
-            .field("reopenable", &reopenable(&self.requirements))
+            .field("reopenable", &self.can_reopen())
             .field("correlated", &self.correlated)
             .field("parameters", &self.parameters)
             .finish()
@@ -1134,8 +1172,7 @@ fn bind_projection_traced(
         .map_err(|error| ExecError::internal(format!("TiForth Projection output: {error}")))?;
     let output_schema = with_plan_nullability(&output_schema, output_nullable);
     Ok(Some(PlannedBinding {
-        requirements,
-        operator: PlannedOperator::Projection { outputs },
+        operator: PlannedOperator::Projection(BoundProjection::new(outputs, requirements)),
         output_schema: Arc::new(output_schema),
         computed_outputs: expressions
             .iter()
@@ -1229,8 +1266,7 @@ pub(super) fn plan_selection(
         return Ok(None);
     };
     Ok(Some(PlannedBinding {
-        requirements: FunctionRequirements::default(),
-        operator: PlannedOperator::Selection { predicate },
+        operator: PlannedOperator::Selection(BoundSelection::new(predicate)),
         // The Selection's output is its input columns, under the plan's
         // nullability (`bind_predicate` checks they are the child's).
         output_schema: Arc::new(with_plan_nullability(
@@ -1474,34 +1510,52 @@ impl Binding {
         Ok(tasks)
     }
 
-    /// The Projection at stage `at`, over the fragment's native `input`. A
-    /// fragment that is its segment declares its root's output to the host;
-    /// any other Projection's rows feed the member above it, which sees
-    /// physical validity. Above a HashAgg the host checks the declared
+    /// The program of `projection`, the member at stage `at`, over the
+    /// fragment's native `input`, which every execution of the plan reads
+    /// alike. A fragment that is its segment declares its root's output to
+    /// the host; any other Projection's rows feed the member above it, which
+    /// sees physical validity. Above a HashAgg the host checks the declared
     /// output as it receives the rows (`page_output`), as it does the
     /// aggregate's own.
-    fn compile_projection(
+    fn projection_program<'a>(
         &self,
         at: usize,
+        projection: &'a BoundProjection,
         input: LogicalSchema<'_>,
-        memory: HostMemory,
-    ) -> Result<Projection<TiForthTypes>, String> {
-        let StageOperator::Projection { outputs, .. } = &self.stages[at].operator else {
-            return Err("a TiForth fragment stage is no Projection".into());
-        };
-        self.over_input(at, input, |input| {
-            if at >= self.below_root() && self.place == Place::Whole {
-                let output_nullable: Vec<_> = self
-                    .output_schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.is_nullable())
-                    .collect();
-                Projection::build_bound(outputs, input, memory, 0, &output_nullable)
+    ) -> Result<&'a ProjectionPlan, String> {
+        let program = projection.program.get_or_init(|| {
+            #[cfg(test)]
+            inner::count_program();
+            let fields = self.output_schema.fields();
+            let nullable: Vec<_> = fields.iter().map(|field| field.is_nullable()).collect();
+            let declaration = if at >= self.below_root() && self.place == Place::Whole {
+                OutputDeclaration::Host(&nullable)
             } else {
-                Projection::build_bound_for_fragment(outputs, input, memory, 0)
-            }
-        })
+                OutputDeclaration::Fragment
+            };
+            self.over_input(at, input, |input| {
+                ProjectionPlan::compile(&projection.outputs, input, declaration, None)
+            })
+        });
+        program.as_ref().map_err(Clone::clone)
+    }
+
+    /// The program of `selection`, the member at stage `at`, as
+    /// [`Self::projection_program`].
+    fn selection_program<'a>(
+        &self,
+        at: usize,
+        selection: &'a BoundSelection,
+        input: LogicalSchema<'_>,
+    ) -> Result<&'a Arc<selection_pipe::SelectionPlan>, String> {
+        let program = selection.program.get_or_init(|| {
+            #[cfg(test)]
+            inner::count_program();
+            self.over_input(at, input, |input| {
+                selection_pipe::SelectionPlan::compile(&selection.predicate, input)
+            })
+        });
+        program.as_ref().map_err(Clone::clone)
     }
 
     /// `config` with the session services a Projection of `requirements`
@@ -1525,7 +1579,7 @@ impl Binding {
 
     /// Whether TiForth runs one of this binding's Projections on its first
     /// task only (`Projection::requires_ordered_lane`), asked of the
-    /// Projections a run over `child` builds. One TiForth refuses to build
+    /// Projections a run over `child` builds. One TiForth refuses to compile
     /// is not refused here: its run's open reports that refusal, as at one
     /// task.
     fn requires_ordered_lane(
@@ -1543,16 +1597,17 @@ impl Binding {
             return Ok(false);
         };
         Ok(self.stages.iter().enumerate().any(|(at, stage)| {
-            let StageOperator::Projection { requirements, .. } = &stage.operator else {
+            let StageOperator::Projection(projection) = &stage.operator else {
                 return false;
             };
             let config = self.projection_config(
-                requirements,
+                &projection.requirements,
                 ExpressionConfig::default(),
                 Default::default(),
             );
-            self.compile_projection(at, input, memory.clone())
+            self.projection_program(at, projection, input)
                 .ok()
+                .map(|plan| Projection::<TiForthTypes>::from_bound(plan, memory.clone(), 0))
                 .and_then(|projection| projection.with_config(config).ok())
                 .is_some_and(|projection| projection.requires_ordered_lane())
         }))
@@ -1713,6 +1768,7 @@ impl Binding {
             inner: None,
             cte_delta: false,
             binding: self,
+            template: None,
             reader: Arc::new(Mutex::new(FragmentRead {
                 reader,
                 statement: statement.clone(),
@@ -3884,8 +3940,10 @@ impl NativeRead for FragmentRead {
 
 struct SqlFragment {
     cte_delta: bool,
-    inner: Option<Box<inner::Worker<inner::Expressions>>>,
+    inner: Option<Box<inner::Worker>>,
     binding: Binding,
+    // Made by the first opening, for all of them.
+    template: Option<Result<inner::Template, ExecError>>,
     reader: Arc<Mutex<FragmentRead>>,
     meta: ExecutorMeta,
     statement: crate::StatementMemory,
@@ -4427,7 +4485,6 @@ fn metered(
 /// pipes, from the lowest up, and what drives, charges and records them.
 struct Opening {
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
-    charges: inner::Charges,
     // The native input's pages: their schema, and the lowest member's
     // memory.
     schema: SchemaRef,
@@ -4447,36 +4504,39 @@ struct Opening {
 }
 
 impl SqlFragment {
-    /// This opening's pipes over the child's output, reading `values`.
-    fn configure(&mut self, values: inner::Bindings) -> Result<Opening, ExecError> {
+    /// The child and the values of the opening that starts now. An executor
+    /// whose template failed opens no more.
+    fn opening_input(&mut self) -> Result<(inner::Child, inner::Bindings), ExecError> {
+        if let Some(Err(error)) = &self.template {
+            return Err(error.clone());
+        }
+        match &mut self.inner {
+            Some(inner) => inner.input(),
+            None => Ok((inner::Child::Retained, inner::Bindings::default())),
+        }
+    }
+
+    /// Makes the template at the first opening. A child supplied for a later
+    /// one must have the fields it was made for.
+    fn make_template(&mut self) -> Result<(), ExecError> {
+        let fresh = self.inner.as_ref().is_some_and(|inner| inner.fresh);
+        if self.template.is_some() && !fresh {
+            return Ok(());
+        }
         let child = lock_read(&self.reader);
         let fields = input_fields(child.child())
             .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
         let input = LogicalSchema::new(&fields)
             .and_then(|schema| schema.with_layouts(&self.binding.input_layouts))
             .map_err(|e| diagnostic(&self.statement, format!("{e:?}")))?;
-        let schema = page_schema(input);
-        let own_columns = self.binding.own_columns(fields.len());
-        let tasks = self.tasks;
-        let binding = &self.binding;
-        let inner::Pipes {
-            config,
-            operators,
-            charges,
-        } = match &mut self.inner {
-            Some(inner) => {
-                let template = inner
-                    .compile(|| inner::Expressions::compile(binding, input, &self.statement))?;
-                template.check_input(input)?;
-                template.instance(values, tasks)
-            }
-            None => {
-                inner::Expressions::compile(binding, input, &self.statement)?.pipes(values, tasks)
-            }
-        };
-        // The input's pages are the lowest member's.
-        let memory = charges.memory[0].clone();
-        let (statement, stmt) = self.binding.statement_policy.clone();
+        if let Some(Ok(template)) = &self.template {
+            return template.check_input(input);
+        }
+        #[cfg(test)]
+        if self.inner.is_some() {
+            inner::count_template();
+        }
+        let stmt = self.binding.statement_policy.1.clone();
         let sql_error = self.sql_error.clone();
         let report = move |_: usize, level, condition: RenderedCondition<'_>| {
             let error = mysql_condition(condition).ok_or(KernelError::TypeMismatch)?;
@@ -4494,7 +4554,31 @@ impl SqlFragment {
             }
             Ok(())
         };
-        let config = config.context(statement).diagnostics(report);
+        let template = inner::Template::compile(&self.binding, input, &self.statement, report);
+        self.template = Some(template);
+        Ok(())
+    }
+
+    fn template(&self) -> Result<&inner::Template, ExecError> {
+        match &self.template {
+            Some(template) => template.as_ref().map_err(Clone::clone),
+            None => Err(ExecError::internal("a TiForth fragment has no template")),
+        }
+    }
+
+    /// This opening's pipes over the child's output, reading `values`.
+    fn configure(&mut self, values: inner::Bindings) -> Result<Opening, ExecError> {
+        self.make_template()?;
+        let template = self.template()?;
+        #[cfg(test)]
+        if self.inner.is_some() {
+            inner::count_instance();
+        }
+        // The last opening's run has ended.
+        *self.sql_error.lock().unwrap() = None;
+        let tasks = self.tasks;
+        let config = template.config(values);
+        let own_columns = &template.own_columns;
         let stages = &self.binding.stages;
         let below_root = self.binding.below_root();
         let place = self.binding.place;
@@ -4538,7 +4622,7 @@ impl SqlFragment {
         let mut limits = Vec::new();
         let mut bounding = Vec::new();
         let mut full_reads = false;
-        for (at, (stage, operator)) in stages.iter().zip(operators).enumerate() {
+        for (at, (stage, operator)) in stages.iter().zip(template.pipes(tasks)).enumerate() {
             let pipe: SharedPipeOp<TiForthTypes> = match operator {
                 inner::StagePipe::Selection(pipe) => {
                     let pipe = pipe
@@ -4563,13 +4647,13 @@ impl SqlFragment {
                     limit
                 }
                 inner::StagePipe::Projection(projection) => {
-                    let StageOperator::Projection { requirements, .. } = &stage.operator else {
+                    let StageOperator::Projection(bound) = &stage.operator else {
                         return Err(ExecError::internal(
                             "a TiForth fragment stage is no Projection",
                         ));
                     };
                     let config = self.binding.projection_config(
-                        requirements,
+                        &bound.requirements,
                         config.clone(),
                         self.sql_error.clone(),
                     );
@@ -4596,12 +4680,14 @@ impl SqlFragment {
         }
         Ok(Opening {
             pipes,
-            charges,
-            schema,
-            memory,
+            schema: template.schema.clone(),
+            // The input's pages are the lowest member's.
+            memory: template.charges.memory[0].clone(),
             limits,
             bounding,
-            own_columns: own_columns.and_then(|mut stages| stages.pop()),
+            own_columns: own_columns
+                .as_ref()
+                .and_then(|stages| stages.last().cloned()),
             fill,
             full_reads,
             charge,
@@ -4625,7 +4711,7 @@ impl SqlFragment {
         // a Selection's below it is the native SelectionExec's, charged at
         // Open.
         let stages = &self.binding.stages;
-        let charges = &opening.charges;
+        let charges = &self.template()?.charges;
         let first_projection = self.binding.first_projection();
         let chunk_charge = match (&charges.chunk, first_projection) {
             (Some(tracker), _) => ChunkCharge::Tracker(tracker.clone()),
@@ -5172,8 +5258,8 @@ impl Executor for SqlFragment {
             return self.start(inner::Bindings::default());
         }
         self.finish_inner()?;
+        let (child, values) = self.opening_input()?;
         let inner = self.inner.as_mut().unwrap();
-        let (child, values) = inner.input()?;
         {
             let mut reader = lock_read(&self.reader);
             match child {
@@ -5193,7 +5279,6 @@ impl Executor for SqlFragment {
             }
         }
         self.output_check = OutputCheck::default();
-        self.sql_error = Default::default();
         let result = self.start(values);
         if result.is_err() {
             let _ = self.finish_inner();
@@ -5386,14 +5471,13 @@ mod carried_page_tests {
             )
             .unwrap()
             .expect("the native output declaration admits this bound call");
-            let StageOperator::Projection { outputs, .. } = &binding.stages[0].operator else {
+            let StageOperator::Projection(bound) = &binding.stages[0].operator else {
                 panic!("expected Projection");
             };
-            assert!(outputs[0].1.result_type().nullable);
+            assert!(bound.outputs[0].1.result_type().nullable);
             assert_eq!(binding.output_schema.field(0).is_nullable(), is_nullable);
-            let projection = binding
-                .compile_projection(0, logical, memory.clone())
-                .unwrap();
+            let plan = binding.projection_program(0, bound, logical).unwrap();
+            let projection = Projection::<TiForthTypes>::from_bound(plan, memory.clone(), 0);
             let projected = projection.project(&input);
             if is_nullable {
                 let page = projected.unwrap();
@@ -6061,7 +6145,6 @@ mod batch_page_tests {
         ] {
             let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
             let floor = ChargeFloor::new(statement.operator_tracker(9));
-            let template_memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
             let result_memory =
                 tidb_tiforth_statement::bind_page_floor(&statement, floor.clone()).unwrap();
             let nullable = result.result_type().nullable;
@@ -6069,17 +6152,16 @@ mod batch_page_tests {
                 ("computed".into(), result),
                 ("borrowed".into(), number.clone()),
             ];
-            let projection = Projection::<TiForthTypes>::build_bound(
+            let plan = ProjectionPlan::compile(
                 &outputs,
                 schema,
-                template_memory,
-                0,
-                &[nullable, false],
+                OutputDeclaration::Host(&[nullable, false]),
+                None,
             )
-            .unwrap()
-            .instance(result_memory, 0)
-            .with_config(ExpressionConfig::default().context(context.clone()))
             .unwrap();
+            let projection = Projection::<TiForthTypes>::from_bound(&plan, result_memory, 0)
+                .with_config(ExpressionConfig::default().context(context.clone()))
+                .unwrap();
             let output = projection.project(&input).unwrap();
             assert_eq!(output.num_rows(), RESULTS, "{name}");
             assert_eq!(

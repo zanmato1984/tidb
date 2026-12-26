@@ -340,6 +340,66 @@ fn retained_child_takes_new_correlated_and_parameter_slots_each_time() {
     assert_eq!(counts.seen(), [2, 6, 2, 1]);
 }
 
+/// The first opening compiles a member's program for every execution of its
+/// plan. The plan keeps nothing of their statements.
+#[test]
+fn a_plan_compiles_once_and_holds_no_statement() {
+    let (_, meta) = fixture(&crate::StatementMemory::default());
+    let counts = Arc::new(Counts::default());
+    let mut columns = meta.schema().columns.clone();
+    for (index, column) in (0..).zip(&mut columns) {
+        column.index = index;
+    }
+    columns.reverse();
+    let planned = {
+        let child = ChildRows::new(&meta, &counts, 0);
+        let fields = input_fields(&child).unwrap();
+        let outputs = columns
+            .iter()
+            .map(|column| (column.orig_name.clone(), column.ret_type.clone().unwrap()))
+            .collect();
+        let mut expressions: Vec<_> = columns.iter().cloned().map(Expression::Column).collect();
+        bind_projection_traced(
+            &mut expressions,
+            outputs,
+            LogicalSchema::new(&fields).unwrap(),
+            &crate::StmtContext::for_query(),
+            &mut false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("two columns bind")
+    };
+    let output = ExecutorMeta::new(Schema::new(columns), 3, 32, 32);
+    let before = inner::program_count();
+    for first in [0, 100] {
+        let statement = crate::StatementMemory::default();
+        let tracker = Arc::downgrade(statement.stmt_tracker());
+        let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
+        let mut executor = planned.with_statement(&ctx).unwrap().executor(
+            Box::new(ChildRows::new(&meta, &counts, first)),
+            output.clone(),
+            statement.clone(),
+            1,
+            3,
+            1,
+            &Arc::default(),
+        );
+        let expected: Vec<_> = (first..first + 64).map(|n| (n + 1, n)).collect();
+        for _ in 0..2 {
+            executor.open().unwrap();
+            assert_eq!(read_all(&mut *executor), expected);
+            executor.close().unwrap();
+        }
+        drop((executor, ctx, statement));
+        assert!(tracker.upgrade().is_none(), "the plan holds a statement");
+    }
+    assert_eq!(inner::program_count() - before, 1);
+}
+
 #[test]
 fn standalone_selection_rebinds_its_filter_without_compiling_again() {
     let statement = crate::StatementMemory::default();
@@ -752,7 +812,7 @@ fn fused_cte_follows_the_native_copy_charge_within_a_round() {
         ));
     }));
     fragment.open().unwrap();
-    let template = fragment.inner.as_ref().unwrap().bound().unwrap();
+    let template = fragment.template().unwrap();
     let selection = template.charges.chunk.clone().unwrap();
     let floor = template.charges.floors[1].clone().unwrap();
     assert!(owners.set((selection.clone(), floor.clone())).is_ok());
@@ -1658,16 +1718,7 @@ mod child_chunk_draws {
             assert_eq!(run(native_projection.as_mut()), rows as usize);
             let baseline = statement.bytes_consumed();
             fragment.open().unwrap();
-            let selection = fragment
-                .inner
-                .as_ref()
-                .unwrap()
-                .bound()
-                .unwrap()
-                .charges
-                .chunk
-                .clone()
-                .unwrap();
+            let selection = fragment.template().unwrap().charges.chunk.clone().unwrap();
             let expected: Vec<_> = (1..=rows).map(|b| (b, 1)).collect();
             // The request chunk comes from outside the pool, as `run`'s
             // for the native operators: only the route's own chunks count.
