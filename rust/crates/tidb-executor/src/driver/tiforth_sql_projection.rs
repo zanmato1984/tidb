@@ -4457,14 +4457,14 @@ impl Drop for Run {
 /// sees neither the error nor the conditions reported on the way to it, held
 /// here.
 #[derive(Default)]
-struct HeldError(Vec<tidb_context::SqlWarn>);
+pub(super) struct HeldError(Vec<tidb_context::SqlWarn>);
 
 impl HeldError {
     /// Holds `error`, met with `rows` rows filled and `reported` conditions
     /// in `ctx`, or returns it. A stopped statement fails at once, and so
     /// does a failed read of the child: the server repeats a statement whose
     /// read failed only while the client has no row of it.
-    fn hold(
+    pub(super) fn hold(
         &mut self,
         error: ExecError,
         rows: usize,
@@ -4481,7 +4481,7 @@ impl HeldError {
     }
 
     /// The next Next: the conditions precede the error it is about to get.
-    fn release(&mut self, ctx: &crate::StmtContext) {
+    pub(super) fn release(&mut self, ctx: &crate::StmtContext) {
         if !self.0.is_empty() {
             ctx.extend_warnings(std::mem::take(&mut self.0));
         }

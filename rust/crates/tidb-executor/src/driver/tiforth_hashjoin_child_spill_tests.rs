@@ -1508,6 +1508,49 @@ fn a_hash_agg_of_several_merge_tasks_stops_early() {
     assert_clean(&fixture, &over, "over the quota");
 }
 
+/// A StreamAgg hands up the groups before a failing one, and a LIMIT they
+/// satisfy never sees its error, whether the aggregate fails (its member name
+/// is NULL) or its argument does.
+#[test]
+fn a_stream_agg_hands_up_the_groups_before_a_failing_one() {
+    let fixture = Fixture::new();
+    let member = "JSON_OBJECTAGG(IF(a = 40, NULL, v), w)";
+    let argument = "SUM(v * IF(a = 40, 9223372036854775807, 1))";
+    // A failed read of the child also drops the rows of its own Next, past
+    // the first 32; and the last group before it is still open.
+    for (call, code, limit, rows, failed) in [
+        (member, 3158, "", 39, true),
+        (member, 3158, " LIMIT 40", 39, true),
+        (member, 3158, " LIMIT 39", 39, false),
+        (member, 3158, " LIMIT 1", 1, false),
+        (argument, 1690, "", 32, true),
+        (argument, 1690, " LIMIT 39", 32, true),
+        (argument, 1690, " LIMIT 38", 38, false),
+        (argument, 1690, " LIMIT 1", 1, false),
+    ] {
+        let sql = format!("SELECT /*+ STREAM_AGG() */ a, {call} FROM t GROUP BY a{limit}");
+        let ctx = fixture.ctx(false, 1 << 30);
+        let run = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::All);
+        let error = run.error.as_ref().map(|(code, ..)| *code);
+        assert_eq!(error, failed.then_some(code), "{sql}");
+        let mut keys: Vec<i64> = run
+            .rows
+            .iter()
+            .map(|row| row.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        keys.sort();
+        assert!(keys.iter().copied().eq(1..=rows), "{sql}: {keys:?}");
+        assert!(
+            run.events
+                .iter()
+                .any(|event| event.contains("physical=StreamAgg")),
+            "{sql}: {:#?}",
+            run.events
+        );
+        assert_clean(&fixture, &run, &sql);
+    }
+}
+
 #[test]
 fn reopened_v2_hashjoin_build_spill_matches_native() {
     let sql = nested_build_lane_sql("direct", COUNT_SIDE);
