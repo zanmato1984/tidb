@@ -13,9 +13,7 @@ use std::{
     fmt,
     sync::{Arc, LazyLock, RwLock},
 };
-use tidb_datatype::{
-    Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone,
-};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone};
 use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_expression::{BoundExpression, ExpressionError, RuntimeInputKind};
 use tiforth_functions::{
@@ -245,10 +243,7 @@ fn wire_constant<'a>(
 }
 
 /// The value Go evaluates for `value` declared `ty`, and its type.
-pub fn constant_value(
-    value: &Datum,
-    ty: &FieldType,
-) -> Result<(SqlType, Scalar<'static>), String> {
+pub fn constant_value(value: &Datum, ty: &FieldType) -> Result<(SqlType, Scalar<'static>), String> {
     let mut encoded = Vec::new();
     wire_constant(value, &mut encoded)?
         .value(&evaluated(ty))
@@ -271,11 +266,9 @@ pub type InputType = (ResultType, PhysicalLayout);
 fn constant_type(value: &Datum, ty: &FieldType) -> Result<InputType, String> {
     let (sql_type, scalar) = match value {
         // The bytes of a string are not copied for its type.
-        Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_) => {
-            WireConstant::Bytes(&[])
-                .value(&wire(ty))
-                .map_err(|error| error.to_string())?
-        }
+        Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_) => WireConstant::Bytes(&[])
+            .value(&wire(ty))
+            .map_err(|error| error.to_string())?,
         _ => constant_value(value, ty)?,
     };
     let nullable = scalar.is_null();
@@ -1461,8 +1454,8 @@ fn bind_call(
             result.collate = collate(call.collation.charset_and_collation().1);
         }
     }
-    let read = call_operands(sig, args, &operands, &result)
-        .map_err(|_| PlanRule::OperandContract)?;
+    let read =
+        call_operands(sig, args, &operands, &result).map_err(|_| PlanRule::OperandContract)?;
     let arguments = args
         .iter()
         .zip(&operands)
@@ -2552,7 +2545,11 @@ mod tests {
                 Scalar::I64(Some(20_240_229)),
             ),
             // Go evaluates a FLOAT as a double.
-            (Datum::Float32(real), declared(Float), Scalar::F64(Some(real))),
+            (
+                Datum::Float32(real),
+                declared(Float),
+                Scalar::F64(Some(real)),
+            ),
             (Datum::Real(1.1), declared(Float), Scalar::F64(Some(1.1))),
             (Datum::Real(1.1), declared(Double), Scalar::F64(Some(1.1))),
             (
@@ -4047,9 +4044,8 @@ mod tests {
             column.index = index as i64;
             Expression::Column(column)
         };
-        let constant = |value, code| {
-            Expression::Constant(Constant::new(value, FieldType::new(code)))
-        };
+        let constant =
+            |value, code| Expression::Constant(Constant::new(value, FieldType::new(code)));
         let mut roots = [
             special_form("bitneg", vec![column(0)]),
             special_form(
@@ -4543,10 +4539,7 @@ mod tests {
         assert_eq!(refusal.reason(), "Constant");
         assert_eq!(refusal.site().path, ExprPath(vec![0]));
         let text = refusal.to_string();
-        assert!(
-            text.starts_with("reason=Constant path=0 node=\""),
-            "{text}"
-        );
+        assert!(text.starts_with("reason=Constant path=0 node=\""), "{text}");
         assert!(text.contains(" error=\"constant "), "{text}");
         let site = Site {
             path: ExprPath(vec![2, 1]),

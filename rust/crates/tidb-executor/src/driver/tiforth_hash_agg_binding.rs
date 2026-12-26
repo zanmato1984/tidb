@@ -119,8 +119,8 @@ impl InputValue {
         if single {
             read.sql_type.kind = SqlKind::Float64;
         }
-        let value = input_value(value, &self.native, (read, layout))
-            .map_err(ArrowError::ComputeError)?;
+        let value =
+            input_value(value, &self.native, (read, layout)).map_err(ArrowError::ComputeError)?;
         let row = |_: usize| match value {
             Scalar::F64(Some(value)) if single => Ok(Scalar::F32(value as f32)),
             _ if value.is_null() => Scalar::null_for_type(ty.sql_type),
@@ -678,7 +678,11 @@ fn bind_typed(
         }
     }));
     let values = lifted.values.iter().map(|value| &value.native);
-    let native = input_types.iter().chain(values).cloned().collect::<Vec<_>>();
+    let native = input_types
+        .iter()
+        .chain(values)
+        .cloned()
+        .collect::<Vec<_>>();
     let logical = LogicalSchema::new(&fields)
         .map_err(|error| malformed(format!("input schema: {error:?}")))?;
     // The page layouts preserve every MyDecimal word for keys, DISTINCT and

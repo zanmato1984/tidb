@@ -1048,8 +1048,7 @@ fn bind_projection(
     input: LogicalSchema<'_>,
     ctx: &crate::StmtContext,
 ) -> Result<Option<Binding>, DriverError> {
-    let Some(planned) =
-        bind_projection_traced(expressions, outputs, input, ctx, None, None, None)?
+    let Some(planned) = bind_projection_traced(expressions, outputs, input, ctx, None, None, None)?
     else {
         return Ok(None);
     };

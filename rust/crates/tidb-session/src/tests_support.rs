@@ -287,7 +287,11 @@ pub(crate) fn execute_binary_values(
 ) -> StmtOutput {
     use crate::domain::resultset_source::ResultSetSource;
     use crate::domain::session_api::GeneralExecuteOutcome;
-    match session.node_conn().execute_general(prepared, values).unwrap() {
+    match session
+        .node_conn()
+        .execute_general(prepared, values)
+        .unwrap()
+    {
         GeneralExecuteOutcome::Write(outcome) => StmtOutput::Affected(outcome.affected_rows),
         GeneralExecuteOutcome::Rows(mut result) => {
             let source = result.source();

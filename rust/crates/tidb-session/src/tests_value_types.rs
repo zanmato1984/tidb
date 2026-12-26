@@ -135,10 +135,7 @@ fn parameters_of_every_type_follow_each_execution() {
     let mut session = fixture();
     for (sql, executions) in [
         ("SELECT ?, id FROM t", [(Int(-7), "-7"), (Int(8), "8")]),
-        (
-            "SELECT a + ?, id FROM t",
-            [(Int(-7), "-5"), (Int(5), "7")],
-        ),
+        ("SELECT a + ?, id FROM t", [(Int(-7), "-5"), (Int(5), "7")]),
         (
             "SELECT ?, id FROM t",
             [(Uint(u64::MAX), "18446744073709551615"), (Uint(3), "3")],
@@ -398,7 +395,12 @@ fn a_product_keeps_the_digits_it_does_not_show() {
     let products = "(SELECT d * (1/3) AS x, id FROM p LIMIT 5) q";
     let sql = format!("SELECT x * 3 FROM {products} WHERE x < 3.32966667 AND id < 3");
     for operator in ["Selection", "Projection"] {
-        check(&mut session, &sql, operator, &[&["9.9890000"], &["9.9890000"]]);
+        check(
+            &mut session,
+            &sql,
+            operator,
+            &[&["9.9890000"], &["9.9890000"]],
+        );
     }
     let sql = format!(
         "SELECT (SELECT /*+ NO_DECORRELATE() */ q.x * 3 FROM t) FROM {products} ORDER BY id"
@@ -465,10 +467,14 @@ fn null_columns_pass_every_operator() {
         "Projection",
         &[&["1", "NULL", "1"], &["2", "NULL", "2"]],
     );
-    let sql = format!(
-        "SELECT /*+ HASH_AGG() */ n, MAX(n), COUNT(n), SUM(id) FROM {nulls} GROUP BY n"
+    let sql =
+        format!("SELECT /*+ HASH_AGG() */ n, MAX(n), COUNT(n), SUM(id) FROM {nulls} GROUP BY n");
+    check(
+        &mut session,
+        &sql,
+        "HashAgg",
+        &[&["NULL", "NULL", "0", "3"]],
     );
-    check(&mut session, &sql, "HashAgg", &[&["NULL", "NULL", "0", "3"]]);
 }
 
 /// The bit functions read a YEAR, a BIT and an ENUM as their integers, and a
@@ -540,9 +546,8 @@ fn a_cast_to_year_keeps_its_number() {
     let casts = "(SELECT id, CAST(i AS YEAR) AS c FROM n LIMIT 5) l";
     let sql = format!("SELECT id, c + 1 FROM {casts} WHERE c + 1 > 65536");
     check(&mut session, &sql, "Selection", &[&["1", "70001"]]);
-    let sql = format!(
-        "SELECT (SELECT /*+ NO_DECORRELATE() */ l.c + 1 FROM t) FROM {casts} ORDER BY id"
-    );
+    let sql =
+        format!("SELECT (SELECT /*+ NO_DECORRELATE() */ l.c + 1 FROM t) FROM {casts} ORDER BY id");
     let expected: &[&[&str]] = &[&["70001"], &["1"], &["NULL"]];
     check(&mut session, &sql, "Projection", expected);
     for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
