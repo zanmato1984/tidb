@@ -1934,12 +1934,9 @@ impl Binding {
         Ok(tasks)
     }
 
-    /// The Projection at stage `at`, over the fragment's native `input`. A
-    /// fragment that is its segment declares its root's output to the host;
-    /// any other Projection's rows feed the member above it, which sees
-    /// physical validity. Above a HashAgg the host checks the declared
-    /// output as it receives the rows (`page_output`), as it does the
-    /// aggregate's own.
+    /// The Projection at stage `at`, over the fragment's native `input`. The
+    /// member above it sees physical validity, and the host checks the
+    /// declared output as it receives the rows (`write_page`).
     fn compile_projection(
         &self,
         at: usize,
@@ -1955,17 +1952,7 @@ impl Binding {
             return Err("a TiForth fragment stage is no Projection".into());
         };
         let projection = self.over_input(at, input, |input| {
-            if at >= self.below_root() && self.place == Place::Whole {
-                let output_nullable: Vec<_> = self
-                    .output_schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.is_nullable())
-                    .collect();
-                Projection::build_bound(outputs, input, memory, 0, &output_nullable)
-            } else {
-                Projection::build_bound_for_fragment(outputs, input, memory, 0)
-            }
+            Projection::build_bound(outputs, input, memory, 0)
         })?;
         Ok(projection.with_output_effect_order(*output_effect_order))
     }
@@ -7052,7 +7039,6 @@ mod batch_page_tests {
             let template_memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
             let result_memory =
                 tidb_tiforth_statement::bind_page_floor(&statement, floor.clone()).unwrap();
-            let nullable = result.result_type().nullable;
             let outputs = [
                 (
                     "computed".into(),
@@ -7065,7 +7051,6 @@ mod batch_page_tests {
                 schema,
                 template_memory,
                 0,
-                &[nullable, false],
             )
             .unwrap()
             .instance(result_memory, 0)

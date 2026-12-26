@@ -292,18 +292,17 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         let stages: &[&str] = if enabled { &["Push"] } else { &[] };
         check_shared_opens(&observed.events, stages, sql);
         if enabled && survives {
-            // The push Projection's own exit check (TiForth projection.rs,
-            // `slice_as_declared` on its declared output) stops the NULL
-            // before the host's `write_page` check would.
+            let rejection = Rejection::Output(1);
             assert!(
-                observed.error.as_deref().is_some_and(
-                    |text| text.contains("expression projection: Layout(NullabilityViolation)")
-                ),
+                observed
+                    .error
+                    .as_deref()
+                    .is_some_and(|text| text.contains(rejection.error(true))),
                 "{sql}: unexpected rejection {:?}",
                 observed.error
             );
             assert!(
-                Rejection::Output(1).accepts(&expected, &observed.rows, false),
+                rejection.accepts(&expected, &observed.rows, false),
                 "{sql}: delivered prefix {:?}",
                 observed.rows
             );
