@@ -266,7 +266,6 @@ impl ResultMembers {
         Ok(OpenResult {
             members,
             aggregate,
-            delivered: opening.delivered,
             charge: opening.charge,
             ended: false,
             held: HeldError::default(),
@@ -319,10 +318,9 @@ impl ResultMembers {
                     break;
                 }
             };
-            let page = RetainedSqlPage::new(page, &fragment.statement, &open.delivered)?;
             write_page(
-                &page.batch,
-                0..page.batch.num_rows(),
+                &page,
+                0..page.num_rows(),
                 fragment.binding.page_output(),
                 fragment.meta.ret_field_types(),
                 req,
@@ -371,8 +369,6 @@ pub(in crate::driver::physical_builder) struct OpenResult {
     pub(in crate::driver::physical_builder) members: OpenMembers,
     /// The aggregate's own: its input is its child's rows.
     aggregate: Arc<MemberMeter>,
-    // The delivered pages' owner: the top Projection's outputs.
-    delivered: Arc<ProjectionOutputMemory>,
     // Several tasks: the writer's Next their work counts toward.
     charge: Option<Arc<NextCharge>>,
     ended: bool,

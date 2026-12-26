@@ -172,10 +172,9 @@ pub(super) struct Charges {
     /// What the stage's pages are allocated from.
     pub(super) memory: Vec<HostMemory>,
     /// The stage's own charge, `max(floor, live)` on its tracker: a
-    /// Projection's, its pages, their retained objects, those of the
-    /// members below it over the native input, and (with no Selection
-    /// lowest) the child chunk being live bytes of it; and that of a
-    /// Selection above another member.
+    /// Projection's, its pages, those of the members below it over the
+    /// native input, and (with no Selection lowest) the child chunk being
+    /// live bytes of it; and that of a Selection above another member.
     pub(super) floors: Vec<Option<Arc<ChargeFloor>>>,
     /// The native child chunk's tracker: the lowest Selection's, or, with
     /// no Projection, the lowest member's; `None` where the chunk is live

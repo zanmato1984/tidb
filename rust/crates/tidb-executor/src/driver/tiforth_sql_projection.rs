@@ -14,8 +14,8 @@ use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
 #[cfg(test)]
@@ -34,7 +34,7 @@ mod tiforth_window_values;
 use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
-use tidb_tiforth_statement::{input_sites, ChargeFloor, PROJECTION_OUTPUT_OBJECTS};
+use tidb_tiforth_statement::{input_sites, ChargeFloor};
 use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::BoundExpression;
 use tiforth_functions::{
@@ -45,9 +45,7 @@ use tiforth_functions::{
 use tiforth_host_binding::{
     predicate_truth, settings_from_session, WireSessionSettings, WireTimeZone,
 };
-use tiforth_memory::{
-    AdmittedScalars, BitmapLayout, HostMemory, MemoryError, ScalarLayout, SiteId,
-};
+use tiforth_memory::{AdmittedScalars, BitmapLayout, HostMemory, ScalarLayout, SiteId};
 use tiforth_operator::{
     batch_rows::materialize,
     expression_program::{ExpressionConfig, ProgramError},
@@ -1761,8 +1759,8 @@ impl Binding {
 /// How the native ProjectionExec a TiForth Projection route stands for
 /// charges its own chunks (`projection.rs`). The route charges that as the
 /// floor of its one charge (`ChargeFloor`): `max(floor, live)`, live being
-/// what the route itself holds (the Projection's own child chunk, its
-/// pages and their retained objects), so it never adds the two.
+/// what the route itself holds (the Projection's own child chunk and its
+/// pages), so it never adds the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NativeCharge {
     /// The serial path (Go `isUnparallelExec`: no worker, or no output
@@ -2997,229 +2995,6 @@ enum Receipt {
     Fragment,
 }
 
-struct RetainedSqlPage {
-    // Drop the owned page before refunding its object capacity.
-    batch: Arc<RecordBatch>,
-    metadata: RetainedBytes,
-}
-
-type RetainedBytes = tidb_tiforth_statement::RetainedBytes;
-
-const PROJECTION_INPUT_OBJECTS: SiteId = SiteId::host(input_sites::PROJECTION_OBJECTS);
-const DELIVERY_OBJECTS: SiteId = SiteId::host(0x4912);
-
-#[derive(Default)]
-struct ProjectionOutputMemory {
-    // BP passes the Arrow batch between stages. A weak reference lets the
-    // terminal pick up its charge without keeping a discarded page alive.
-    pending: Mutex<HashMap<usize, (Weak<RecordBatch>, RetainedBytes)>>,
-    // A Projection run's charge (`ProjectionCharge`): the retained bytes of
-    // its pages count toward it.
-    floor: Option<Arc<ChargeFloor>>,
-}
-
-impl ProjectionOutputMemory {
-    fn with_floor(floor: Option<Arc<ChargeFloor>>) -> Self {
-        Self {
-            pending: Mutex::default(),
-            floor,
-        }
-    }
-
-    fn retain(
-        &self,
-        statement: &crate::StatementMemory,
-        bytes: usize,
-        site: SiteId,
-    ) -> Result<RetainedBytes, MemoryError> {
-        tidb_tiforth_statement::retain_bytes_on(statement, bytes, site, self.floor.as_ref())
-    }
-
-    fn prune(&self) {
-        self.pending
-            .lock()
-            .unwrap()
-            .retain(|_, (batch, _)| batch.strong_count() != 0);
-    }
-
-    fn remember(&self, batch: &Arc<RecordBatch>, metadata: RetainedBytes) {
-        let key = Arc::as_ptr(batch) as usize;
-        let previous = self
-            .pending
-            .lock()
-            .unwrap()
-            .insert(key, (Arc::downgrade(batch), metadata));
-        assert!(previous.is_none());
-    }
-
-    fn take(&self, batch: &Arc<RecordBatch>) -> Option<RetainedBytes> {
-        self.prune();
-        self.pending
-            .lock()
-            .unwrap()
-            .remove(&(Arc::as_ptr(batch) as usize))
-            .map(|(_, metadata)| metadata)
-    }
-}
-
-fn metadata_bytes(batch: &RecordBatch) -> (usize, HashMap<*const (), usize>) {
-    // HostMemory already charges the backing buffers. Repeated columns may
-    // reference the same Array object.
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|array| {
-            (
-                Arc::as_ptr(array) as *const (),
-                std::mem::size_of_val(array.as_ref()),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    let bytes = std::mem::size_of_val(batch)
-        + std::mem::size_of_val(batch.columns())
-        + columns.values().sum::<usize>();
-    (bytes, columns)
-}
-
-impl RetainedSqlPage {
-    fn new(
-        batch: Arc<RecordBatch>,
-        statement: &crate::StatementMemory,
-        allocated: &ProjectionOutputMemory,
-    ) -> Result<Self, ExecError> {
-        let metadata = match allocated.take(&batch) {
-            Some(metadata) => metadata,
-            None => allocated
-                .retain(statement, metadata_bytes(&batch).0, DELIVERY_OBJECTS)
-                .map_err(|error| diagnostic(statement, error))?,
-        };
-        Ok(Self { batch, metadata })
-    }
-}
-
-struct SqlProjectionPipe {
-    projection: Projection<TiForthTypes>,
-    statement: crate::StatementMemory,
-    outputs: Arc<ProjectionOutputMemory>,
-    // Per BP task: the input its Projection returned Blocked on.
-    pending_input: Vec<Mutex<Option<RetainedSqlPage>>>,
-    // Per BP task: the Projection handed on the rows before a row's error
-    // (#refine:#187) and raises that error when BP re-enters it with `None`.
-    ahead_of_error: Vec<AtomicBool>,
-}
-
-/// The variant of a BP output, for an error that names it.
-fn op_output_kind(output: &OpOutput<Batch>) -> &'static str {
-    match output {
-        OpOutput::PipeSinkNeedsMore => "PipeSinkNeedsMore",
-        OpOutput::PipeEven(_) => "PipeEven",
-        OpOutput::SourcePipeHasMore(_) => "SourcePipeHasMore",
-        OpOutput::Blocked(_) => "Blocked",
-        OpOutput::PipeYield => "PipeYield",
-        OpOutput::PipeYieldBack => "PipeYieldBack",
-        OpOutput::Finished(_) => "Finished",
-        OpOutput::Cancelled => "Cancelled",
-    }
-}
-
-impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
-    fn name(&self) -> &str {
-        self.projection.name()
-    }
-
-    fn pipe(
-        &self,
-        ctx: &TaskContext<TiForthTypes>,
-        thread: ThreadId,
-        input: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, ArrowError> {
-        self.outputs.prune();
-        let pending_input = self
-            .pending_input
-            .get(thread)
-            .ok_or_else(|| ArrowError::ComputeError(format!("no projection task {thread}")))?;
-        let retain = |bytes, site| {
-            self.outputs
-                .retain(&self.statement, bytes, site)
-                .map_err(|error| ArrowError::MemoryError(error.to_string()))
-        };
-        let ahead_of_error = self
-            .ahead_of_error
-            .get(thread)
-            .ok_or_else(|| ArrowError::ComputeError(format!("no projection task {thread}")))?;
-        if input.is_none() && ahead_of_error.swap(false, Ordering::Relaxed) {
-            // The rows before the error went on; the Projection now raises
-            // it, unless a later operator settled it.
-            return self.projection.pipe(ctx, thread, None);
-        }
-        let (mut input, handoff, (input_bytes, input_columns)) = match input {
-            Some(batch) => {
-                if pending_input.lock().unwrap().is_some() {
-                    return Err(ProgramError::PendingBatch.into());
-                }
-                // This host offers no constant column, so the dense part is
-                // the whole page, here and in the output.
-                let page = batch.page().dense_part();
-                let objects = metadata_bytes(page);
-                let metadata = retain(objects.0, PROJECTION_INPUT_OBJECTS)?;
-                (
-                    RetainedSqlPage {
-                        batch: page.clone(),
-                        metadata,
-                    },
-                    Some(batch),
-                    objects,
-                )
-            }
-            None => {
-                let input = pending_input
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .ok_or(ProgramError::MissingInput)?;
-                let objects = metadata_bytes(&input.batch);
-                (input, None, objects)
-            }
-        };
-        let progress = self.projection.pipe(ctx, thread, handoff)?;
-        let (output, ahead) = match progress {
-            OpOutput::PipeEven(output) => (output, false),
-            // The rows before a row's error, carrying it (#refine:#187).
-            OpOutput::SourcePipeHasMore(output) => (output, true),
-            OpOutput::Blocked(resumer) => {
-                let previous = pending_input.lock().unwrap().replace(input);
-                debug_assert!(previous.is_none());
-                return Ok(OpOutput::Blocked(resumer));
-            }
-            other => {
-                return Err(ArrowError::ComputeError(format!(
-                    "TiForth SQL Projection: unexpected {} from {} (one batch per input, or the rows before its error)",
-                    op_output_kind(&other),
-                    self.projection.name(),
-                )));
-            }
-        };
-        let (output_bytes, output_columns) = metadata_bytes(output.page().dense_part());
-        let transferred = output_columns
-            .iter()
-            .filter(|(column, _)| input_columns.contains_key(column))
-            .map(|(_, bytes)| *bytes)
-            .sum();
-        sql_proof_trace!(
-            "TiForth SQL Projection live objects input_bytes={input_bytes} output_bytes={output_bytes} shared_bytes={transferred} statement_before={}",
-            self.statement.bytes_consumed(),
-        );
-        let mut metadata = retain(output_bytes - transferred, PROJECTION_OUTPUT_OBJECTS)?;
-        input.metadata.transfer_to(&mut metadata, transferred);
-        self.outputs.remember(output.page().dense_part(), metadata);
-        if ahead {
-            ahead_of_error.store(true, Ordering::Relaxed);
-            return Ok(OpOutput::SourcePipeHasMore(output));
-        }
-        Ok(OpOutput::PipeEven(output))
-    }
-}
-
 /// A pipe of a run of several tasks whose failure fails the run in the
 /// order of the inputs (`host_run::InputOrderedFailure`): the native
 /// ProjectionExec takes its workers' outputs in input order, so it returns
@@ -3790,8 +3565,6 @@ struct Run {
     run: Option<StatementRound>,
     input: Arc<NativeInput<TiForthTypes>>,
     reader: Arc<Mutex<FragmentRead>>,
-    // The delivered pages' owner: the top Projection's outputs.
-    delivered: Arc<ProjectionOutputMemory>,
     // Of each member below the root, from the lowest up.
     meters: Vec<Arc<MemberMeter>>,
     pages: usize,
@@ -4688,7 +4461,6 @@ struct Opening {
     full_reads: bool,
     charge: Option<Arc<NextCharge>>,
     meters: Vec<Arc<MemberMeter>>,
-    delivered: Arc<ProjectionOutputMemory>,
     // Set as the input is taken (`SqlFragment::take_input`).
     floors: Vec<Arc<ChargeFloor>>,
     first_next_floors: Vec<(Arc<ChargeFloor>, i64)>,
@@ -4781,13 +4553,11 @@ impl SqlFragment {
         }
         meters.reverse();
         // The pipes, from the lowest member up. Each Projection charges its
-        // own tracker and attributes its own outputs; the top one's pages
-        // are those the writer takes.
+        // own tracker.
         let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::with_capacity(stages.len());
         let mut limits = Vec::new();
         let mut bounding = Vec::new();
         let mut full_reads = false;
-        let mut delivered = Arc::new(ProjectionOutputMemory::default());
         for (at, (stage, operator)) in stages.iter().zip(operators).enumerate() {
             let pipe: SharedPipeOp<TiForthTypes> = match operator {
                 inner::StagePipe::Selection(pipe) => {
@@ -4795,11 +4565,6 @@ impl SqlFragment {
                         .with_compacted_survivors()
                         .with_config(config.clone())
                         .map_err(|e| diagnostic(&self.statement, e))?;
-                    // Its pages are the delivered ones, where no Projection
-                    // is above it.
-                    delivered = Arc::new(ProjectionOutputMemory::with_floor(
-                        charges.floors[at].clone(),
-                    ));
                     full_reads |= at > 0;
                     let pipe: SharedPipeOp<TiForthTypes> = Arc::new(pipe);
                     #[cfg(test)]
@@ -4838,16 +4603,7 @@ impl SqlFragment {
                     let projection = projection
                         .with_config(config)
                         .map_err(|e| diagnostic(&self.statement, e))?;
-                    delivered = Arc::new(ProjectionOutputMemory::with_floor(
-                        charges.floors[at].clone(),
-                    ));
-                    let pipe: SharedPipeOp<TiForthTypes> = Arc::new(SqlProjectionPipe {
-                        projection,
-                        statement: self.statement.clone(),
-                        outputs: delivered.clone(),
-                        pending_input: (0..tasks).map(|_| Mutex::default()).collect(),
-                        ahead_of_error: (0..tasks).map(|_| AtomicBool::new(false)).collect(),
-                    });
+                    let pipe: SharedPipeOp<TiForthTypes> = Arc::new(projection);
                     #[cfg(test)]
                     let pipe = hooked(pipe, self.hooks.projection.as_ref());
                     pipe
@@ -4870,7 +4626,6 @@ impl SqlFragment {
             full_reads,
             charge,
             meters,
-            delivered,
             floors: Vec::new(),
             first_next_floors: Vec::new(),
         })
@@ -5085,7 +4840,6 @@ impl SqlFragment {
             full_reads,
             charge,
             meters,
-            delivered,
             floors,
             first_next_floors,
             ..
@@ -5161,7 +4915,6 @@ impl SqlFragment {
             run: Some(statement_run),
             input,
             reader,
-            delivered,
             meters,
             pages: 0,
             reported_eof: false,
@@ -5309,14 +5062,12 @@ impl SqlFragment {
                 ));
                 break;
             }
-            let page = RetainedSqlPage::new(page, statement, &run.delivered)?;
             #[cfg(test)]
             crate::host_parity::trace(format_args!(
                 "TiForth SQL {} handoff rows={} relaxed={}",
                 self.label,
-                page.batch.num_rows(),
-                page.batch
-                    .schema()
+                page.num_rows(),
+                page.schema()
                     .fields()
                     .iter()
                     .zip(self.binding.output_schema.fields().iter())
@@ -5329,8 +5080,8 @@ impl SqlFragment {
                     .join(","),
             ));
             write_page(
-                &page.batch,
-                0..page.batch.num_rows(),
+                &page,
+                0..page.num_rows(),
                 self.binding.page_output(),
                 self.meta.ret_field_types(),
                 req,

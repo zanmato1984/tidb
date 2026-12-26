@@ -2398,7 +2398,7 @@ impl Source {
             .tracker
             .consume(input.chunk.memory_usage() - read.memory_usage());
         kept._charge = Some(
-            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_KEPT_READ, None)
+            tidb_tiforth_statement::retain_bytes(statement, bytes, WINDOW_KEPT_READ)
                 .map_err(|error| diagnostic(statement, error))?,
         );
         kept.charged = bytes;
@@ -3416,7 +3416,7 @@ impl RangeFetches {
     /// `WINDOW_LOOK_AHEAD`; a page's charge goes with the page.
     fn charge(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
         let retain = |bytes: usize| {
-            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_LOOK_AHEAD, None)
+            tidb_tiforth_statement::retain_bytes(statement, bytes, WINDOW_LOOK_AHEAD)
                 .map_err(|error| diagnostic(statement, error))
         };
         for page in self.pages.iter_mut().filter(|page| page._charge.is_none()) {
@@ -3599,7 +3599,7 @@ impl WindowDelivery {
             .unwrap_or(0)
             .saturating_sub(result.charged);
         result._ahead = Some(
-            tidb_tiforth_statement::retain_bytes_on(statement, bytes, WINDOW_LOOK_AHEAD, None)
+            tidb_tiforth_statement::retain_bytes(statement, bytes, WINDOW_LOOK_AHEAD)
                 .map_err(|error| diagnostic(statement, error))?,
         );
         self.ahead.filled.push_back(result);
@@ -4608,8 +4608,7 @@ mod passthrough_tests {
             let before = statement.bytes_consumed();
             let mut kept = WindowResult::of(Chunk::new(&types, 0, rows), &mut read, rows).unwrap();
             kept._charge = Some(
-                tidb_tiforth_statement::retain_bytes_on(&statement, bytes, WINDOW_KEPT_READ, None)
-                    .unwrap(),
+                tidb_tiforth_statement::retain_bytes(&statement, bytes, WINDOW_KEPT_READ).unwrap(),
             );
             let charged = statement.bytes_consumed() - before;
             assert!(

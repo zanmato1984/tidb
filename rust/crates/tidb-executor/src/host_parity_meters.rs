@@ -19,10 +19,6 @@ const SOURCE_VALUES: [u16; 2] = site_key(SiteId::host(0x4904));
 #[cfg(feature = "tiforth")]
 const SOURCE_VALIDITY: [u16; 2] = site_key(SiteId::host(0x4905));
 #[cfg(feature = "tiforth")]
-const PROJECTION_INPUT: [u16; 2] = site_key(SiteId::host(0x4910));
-#[cfg(feature = "tiforth")]
-const PROJECTION_OUTPUT: [u16; 2] = site_key(SiteId::host(0x4911));
-#[cfg(feature = "tiforth")]
 const BOOLEAN_VALUES: [u16; 2] = site_key(BOOLEAN_VALUES_SITE);
 #[cfg(feature = "tiforth")]
 const BOOLEAN_VALIDITY: [u16; 2] = site_key(BOOLEAN_VALIDITY_SITE);
@@ -200,10 +196,7 @@ fn refused_stage(probe: &Attempt, condition: &str, after_prefix: bool) -> Stage 
         assert_eq!(probe.count_event("FilterProjection opened "), 1);
         let even = "PIPE_EVEN output_rows=32";
         let rejected = "PIPE_SINK_NEEDS_MORE output_rows=0";
-        let projection = matches!(
-            site,
-            BOOLEAN_VALUES | BOOLEAN_VALIDITY | PROJECTION_INPUT | PROJECTION_OUTPUT
-        );
+        let projection = matches!(site, BOOLEAN_VALUES | BOOLEAN_VALIDITY);
         if after_prefix {
             // The first Next returns the first chunk; the second one's reaches
             // the Projection.

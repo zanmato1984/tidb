@@ -24,12 +24,8 @@ pub mod input_sites {
     pub const PACKED_CIVIL: u16 = 0x4908;
     pub const CIVIL_STATUS: u16 = 0x4909;
     pub const VECTOR_OFFSETS: u16 = 0x490b;
-    pub const PROJECTION_OBJECTS: u16 = 0x4910;
     pub const NARROWED_INTEGERS: u16 = 0x4913;
 }
-
-/// Newly owned objects in a Projection's output page.
-pub const PROJECTION_OUTPUT_OBJECTS: SiteId = SiteId::host(0x4911);
 
 /// A statement binding: its statement, where its grants are charged, and,
 /// for a spill binding, the lock that orders its growth requests.
@@ -72,24 +68,15 @@ impl Owner {
             _ => self.tracker(statement).release(bytes),
         }
     }
-
-    fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Statement, Self::Statement) => true,
-            (Self::Tracker(a), Self::Tracker(b)) => Arc::ptr_eq(a, b),
-            (Self::Floor(a), Self::Floor(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
 }
 
 /// One operator's charge of `max(floor, live)` on its own tracker, attached
 /// to the statement tracker: `live` is what the operator holds (its native
-/// chunk and the grants and retained bytes bound to this floor), `floor`
-/// what the native executor it stands for charges up front (the native
-/// ProjectionExec's chunks, `projection.rs`). The charge is one amount,
-/// adjusted by the change of the maximum: live bytes under the floor charge
-/// nothing more, and the floor is never added to them.
+/// chunk and the grants bound to this floor), `floor` what the native
+/// executor it stands for charges up front (the native ProjectionExec's
+/// chunks, `projection.rs`). The charge is one amount, adjusted by the
+/// change of the maximum: live bytes under the floor charge nothing more,
+/// and the floor is never added to them.
 pub struct ChargeFloor {
     tracker: Arc<Tracker>,
     state: std::sync::Mutex<FloorState>,
@@ -521,10 +508,9 @@ pub struct RetainedBytes {
 }
 
 impl RetainedBytes {
-    /// Move accounting for objects shared by two pages on the same statement.
+    /// Move `bytes` of this charge to `target`, a charge on the same statement.
     pub fn transfer_to(&mut self, target: &mut Self, bytes: usize) {
         assert!(Arc::ptr_eq(&self._origin.account, &target._origin.account));
-        assert!(self._origin.owner.same(&target._origin.owner));
         let bytes = i64::try_from(bytes).expect("retained object bytes fit the tracker");
         assert!(bytes <= self._origin.bytes);
         target._origin.bytes = target
@@ -541,26 +527,14 @@ pub fn retain_bytes(
     bytes: usize,
     site: SiteId,
 ) -> Result<RetainedBytes, MemoryError> {
-    retain_bytes_on(statement, bytes, site, None)
-}
-
-/// As [`retain_bytes`], charged to `floor` when given.
-pub fn retain_bytes_on(
-    statement: &StatementMemory,
-    bytes: usize,
-    site: SiteId,
-    floor: Option<&Arc<ChargeFloor>>,
-) -> Result<RetainedBytes, MemoryError> {
     let bytes = i64::try_from(bytes).map_err(|_| MemoryError::InvalidLayout)?;
     let account = statement.tiforth_account();
-    let owner = floor.map_or(Owner::Statement, |floor| Owner::Floor(floor.clone()));
     let mut origin = Origin {
         account: AssertUnwindSafe(Arc::clone(&account)),
-        owner: AssertUnwindSafe(owner.clone()),
+        owner: AssertUnwindSafe(Owner::Statement),
         bytes: 0,
     };
-    account.with_tracker(|statement_tracker| {
-        let tracker = owner.tracker(statement_tracker);
+    account.with_tracker(|tracker| {
         if statement.is_finished() {
             return Err(MemoryError::HostClosing);
         }
@@ -573,11 +547,8 @@ pub fn retain_bytes_on(
                 .ok_or(MemoryError::InvalidLayout)?;
         }
         origin.bytes = bytes;
-        let grow = owner.grow(bytes);
-        if grow != 0 {
-            tracker.consume(grow);
-        }
-        row_budget_event!("charge", grow, tracker);
+        tracker.consume(bytes);
+        row_budget_event!("charge", bytes, tracker);
         let outcome = statement.check().map_err(|_| MemoryError::Denied);
         #[cfg(any(test, feature = "test-util"))]
         if outcome.is_err() {
@@ -1086,9 +1057,9 @@ mod tests {
         }
     }
 
-    // A floor's grants and retained bytes charge `max(floor, live)`: under
-    // the floor nothing more, above it only the excess; a grant it absorbs
-    // cannot be refused, the next one that grows the statement is.
+    // A floor's grants charge `max(floor, live)`: under the floor nothing
+    // more, above it only the excess; a grant it absorbs cannot be refused,
+    // the next one that grows the statement is.
     #[test]
     fn floor_charges_the_maximum_of_floor_and_live() {
         let stmt =
@@ -1100,7 +1071,7 @@ mod tests {
         floor.set_floor(4 * class);
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 4 * class);
         let first = host.try_allocate(request, SITE).unwrap();
-        let retained = retain_bytes_on(&stmt, class as usize, SITE, Some(&floor)).unwrap();
+        let kept = host.try_allocate(request, SITE).unwrap();
         assert_eq!(floor.charges(), (4 * class, 2 * class, 4 * class));
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 4 * class);
         host_parity_limit_next_grant(&stmt);
@@ -1122,7 +1093,7 @@ mod tests {
             "not the live bytes above the floor"
         );
         floor.set_floor(0);
-        drop((second, third, retained));
+        drop((second, third, kept));
         assert_eq!(floor.charges(), (0, 0, 0));
         assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
         floor.set_floor(class);
@@ -1133,50 +1104,6 @@ mod tests {
             0,
             "a dropped floor stays charged"
         );
-    }
-
-    #[test]
-    fn floor_charge_survives_projection_metadata_transfer() {
-        let stmt =
-            StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
-        let floor = ChargeFloor::new(stmt.operator_tracker(9));
-        let host = bind_page_floor(&stmt, floor.clone()).unwrap();
-        let request = RetainedLayout::new(1024, 8, 0).unwrap();
-        let class = charged_bytes(request).unwrap();
-        floor.set_floor(2 * class);
-        floor.consume_live(class);
-
-        let input = host
-            .try_allocate(request, SiteId::host(input_sites::NARROWED_INTEGERS))
-            .unwrap();
-        let mut input_metadata = retain_bytes_on(
-            &stmt,
-            128,
-            SiteId::host(input_sites::PROJECTION_OBJECTS),
-            Some(&floor),
-        )
-        .unwrap();
-        let mut output_metadata =
-            retain_bytes_on(&stmt, 64, PROJECTION_OUTPUT_OBJECTS, Some(&floor)).unwrap();
-        assert_eq!(
-            floor.charges(),
-            (2 * class, 2 * class + 192, 2 * class + 192)
-        );
-        input_metadata.transfer_to(&mut output_metadata, 64);
-        drop((input, input_metadata));
-        assert_eq!(floor.charges(), (2 * class, class + 128, 2 * class));
-
-        // Without the floor, the live bytes alone are the charge.
-        floor.set_floor(0);
-        let internal = host.try_allocate(request, SITE).unwrap();
-        assert_eq!(
-            floor.charges(),
-            (0, 2 * class + 128, 2 * class + 128)
-        );
-        drop((internal, output_metadata));
-        floor.consume_live(-class);
-        assert_eq!(floor.charges(), (0, 0, 0));
-        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
     }
 
     // A recorded grant under a floor charges 0; the one above it, its excess.

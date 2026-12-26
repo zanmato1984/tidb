@@ -16,6 +16,7 @@ use broken_pipeline_schedule::detail::CallbackResumer;
 use std::any::Any;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Weak;
 use tiforth_operator::spill::{poll_spill, SpillFuture, SpillPoll};
 
 use super::pipeline_run::{DispatchError, DispatchHost, GroupNotify, GroupWait, PipelineRun};
@@ -2855,7 +2856,7 @@ mod tests {
                         let refused = tidb_tiforth_statement::retain_bytes(
                             &self.statement,
                             4096,
-                            DELIVERY_OBJECTS,
+                            SiteId::host(input_sites::VALUES),
                         );
                         let error = refused.err().expect("a quota of one byte");
                         return Err(ArrowError::ComputeError(error.to_string()));
