@@ -17,10 +17,10 @@
 //! below a Shuffle, pulled from the shared CPU pool, opened again while an
 //! ancestor runs (an Apply's inner side, an index join's inner side, a
 //! recursive CTE's recursive part). Going up, it checks each
-//! Selection, Projection, Limit and HashAgg against the statement's switch
-//! and role ([`StatementRole`]), then against its context, then binds it
-//! over its child's plan schema with the route's binder; a node that fails
-//! a check runs natively, with the reason and cause the check noted
+//! Selection, Projection, Limit and HashAgg against the statement's
+//! switch, then against its context, then binds it over its child's plan
+//! schema with the route's binder; a node that fails a check runs natively,
+//! with the reason and cause the check noted
 //! ([`tiforth_routes::noted`]). A bound node joins its child's segment when
 //! its child is bound, else it starts a segment that reads its child
 //! natively. A segment is one fragment: a chain of Selections, Projections,
@@ -214,7 +214,7 @@ enum Planning {
 /// | Input | Column | Why |
 /// |---|---|---|
 /// | TiForth switch (the statement's snapshot, `StatementMemory::tiforth_enabled`) | snapshot | Off marks every node native. |
-/// | statement role | snapshot | It decides which operators the policy admits; a plan is always run in the role that planned it. |
+/// | statement role | snapshot | A write's Projections run one task; a plan is always run in the role that planned it. |
 /// | `tidb_projection_concurrency`, `tidb_hashagg_*_concurrency` | snapshot | They decide the native workers, hence each pipeline's tasks. |
 /// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: the bound aggregate's shape. |
 /// | `tidb_enable_tmp_storage_on_oom` | snapshot | It decides the same spill action; the spill store itself is the lowering's. |
@@ -549,31 +549,6 @@ impl Operator {
             Self::HashJoin => "R41",
             Self::MergeJoin => "R52",
         }
-    }
-}
-
-#[cfg(feature = "tiforth")]
-impl StatementRole {
-    /// Whether the role's policy takes `operator`; the reason and cause
-    /// where not.
-    fn admits(self, operator: Operator) -> Result<(), (&'static str, &'static str)> {
-        match self {
-            Self::Query => Ok(()),
-            Self::InsertSource => match operator {
-                Operator::Selection | Operator::Projection => Ok(()),
-                Operator::Limit | Operator::HashAgg | Operator::HashJoin | Operator::MergeJoin => {
-                    Err(("R10", "policy.dml_source"))
-                }
-            },
-            Self::UpdateDeleteSource => Err(("R10", "policy.update_delete_source")),
-            Self::Standalone => Err(("R10", "policy.standalone_build")),
-        }
-    }
-
-    /// Whether a Projection may run the native ProjectionExec's workers: Go
-    /// keeps every Projection serial inside INSERT, UPDATE and DELETE.
-    const fn projection_workers(self) -> bool {
-        matches!(self, Self::Query | Self::Standalone)
     }
 }
 
@@ -1165,7 +1140,7 @@ impl Cutter<'_> {
         context: Context,
         below: Option<&Open>,
     ) -> Result<(Decision, Option<(&'static str, &'static str)>), DriverError> {
-        if let Some(decision) = self.decided_unbound(operator, context) {
+        if let Some(decision) = self.decided_unbound(context) {
             return Ok((decision, None));
         }
         let child = only_child(plan)?;
@@ -1213,10 +1188,10 @@ impl Cutter<'_> {
         ))
     }
 
-    /// The decision for a `operator` in `context` that needs no binding: the
-    /// cut binds nothing, or the statement, its role or the context keeps it
+    /// The decision for a node in `context` that needs no binding: the cut
+    /// binds nothing, or the statement's switch or the context keeps it
     /// native.
-    fn decided_unbound(&self, operator: Operator, context: Context) -> Option<Decision> {
+    fn decided_unbound(&self, context: Context) -> Option<Decision> {
         let refuse = |(reason, cause): (&'static str, &'static str)| {
             Decision::Native(reason, tiforth_routes::Cause::Borrowed(cause))
         };
@@ -1226,8 +1201,7 @@ impl Cutter<'_> {
         if !self.inputs.switch {
             return Some(refuse((SWITCH_OFF, "")));
         }
-        let admitted = self.inputs.role.admits(operator);
-        admitted.and_then(|()| context.admits()).err().map(refuse)
+        context.admits().err().map(refuse)
     }
 
     /// A `operator` whose binder declined at the check it `noted`.
@@ -1248,7 +1222,7 @@ impl Cutter<'_> {
         operator: Operator,
         context: Context,
     ) -> Result<Decision, DriverError> {
-        if let Some(decision) = self.decided_unbound(operator, context) {
+        if let Some(decision) = self.decided_unbound(context) {
             return Ok(decision);
         }
         #[cfg(test)]

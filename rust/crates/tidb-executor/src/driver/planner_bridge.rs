@@ -1227,8 +1227,7 @@ enum QueryBuild {
     Statement,
     /// The read of a DML, which Go builds inside the DML's `PlanBuilder`:
     /// the DML's plan is no logical plan, so its one round is the only one.
-    /// It runs in `role`, the write's source.
-    DmlRead(StatementRole),
+    DmlRead,
 }
 
 impl QueryBuild {
@@ -1236,7 +1235,7 @@ impl QueryBuild {
     const fn role(self) -> StatementRole {
         match self {
             Self::Statement => StatementRole::Query,
-            Self::DmlRead(role) => role,
+            Self::DmlRead => StatementRole::WriteSource,
         }
     }
 }
@@ -1658,8 +1657,7 @@ pub(crate) fn physical_query_plan_with_scalar_subqueries(
 /// Builds a query below a non-query physical root using that statement's
 /// plan and column allocators. Go's DML builders allocate the write root and
 /// its `SelectPlan` from the same session counters; keeping those counters
-/// shared preserves both tree ownership and explain identities. `role` is
-/// the source the write runs it as.
+/// shared preserves both tree ownership and explain identities.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn physical_query_plan_with_allocators(
     query: &tidb_ast::QueryStmt,
@@ -1670,7 +1668,6 @@ pub(crate) fn physical_query_plan_with_allocators(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
     visits: BuildVisits<'_>,
-    role: StatementRole,
 ) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
     planner_physical_query_with_allocators(
         query,
@@ -1681,7 +1678,7 @@ pub(crate) fn physical_query_plan_with_allocators(
         plan_ids,
         column_ids,
         visits,
-        QueryBuild::DmlRead(role),
+        QueryBuild::DmlRead,
     )
     .map(|(_, physical)| physical)
 }
@@ -1932,7 +1929,7 @@ fn subquery_evaluator<'a>(
             column_ids,
             catalog,
             ctx,
-            Some(StatementRole::Standalone),
+            Some(StatementRole::Query),
         )?;
         // Go allocates `outputColIDs` from `np.Schema()` before it runs the
         // child, so the ids precede any execution-time allocation.
@@ -2157,7 +2154,7 @@ fn planner_optimized_query_with_allocators(
 ) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
     let mut checked = false;
     let mut best_plan = None;
-    if matches!(build, QueryBuild::DmlRead(_)) || !ctx.enable_alternative_logical_plans() {
+    if matches!(build, QueryBuild::DmlRead) || !ctx.enable_alternative_logical_plans() {
         return build_logical_plan_and_do_optimize(
             query,
             catalog,
@@ -2452,7 +2449,7 @@ pub(crate) fn physical_show_plan(
         &column_ids,
         catalog,
         ctx,
-        Some(StatementRole::Standalone),
+        Some(StatementRole::Query),
     )
     .map(|physical| (tidb_planner::common_plans::Plan::Physical(physical), visits))
 }
@@ -2581,7 +2578,7 @@ pub(crate) fn physical_admin_show_ddl_jobs_plan(
         &column_ids,
         catalog,
         ctx,
-        Some(StatementRole::Standalone),
+        Some(StatementRole::Query),
     )
 }
 
@@ -2957,7 +2954,7 @@ pub(crate) fn insert_plan(
                     &column_ids,
                     catalog,
                     ctx,
-                    Some(StatementRole::InsertSource),
+                    Some(StatementRole::WriteSource),
                 )
             },
             |target, on_duplicate_columns| {
@@ -3237,7 +3234,7 @@ pub(crate) fn physical_dml_source_plan_with_allocators(
         catalog,
         ctx,
         &col_ref_from_update_plan,
-        Some(StatementRole::UpdateDeleteSource),
+        Some(StatementRole::WriteSource),
     )?;
     let schema = physical.schema().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("physical DML source has no schema")

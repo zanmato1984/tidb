@@ -3868,6 +3868,8 @@ mod tests_window;
 #[cfg(test)]
 mod tests_write_conversion;
 #[cfg(test)]
+mod tests_write_reads;
+#[cfg(test)]
 mod tests_zero_date;
 pub mod mysql_bootstrap;
 pub mod upgrade_def;
