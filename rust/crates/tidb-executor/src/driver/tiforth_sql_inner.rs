@@ -225,6 +225,30 @@ impl Charges {
     }
 }
 
+/// The fields of a fragment's native input, as its members were compiled
+/// over them.
+pub(super) struct InputFields(Vec<(String, tiforth_types::SqlType, bool)>);
+
+impl InputFields {
+    pub(super) fn of(input: LogicalSchema<'_>) -> Self {
+        let fields = input.fields().iter();
+        Self(
+            fields
+                .map(|f| (f.name.to_owned(), f.sql_type, f.nullable))
+                .collect(),
+        )
+    }
+
+    /// Whether they are the fields of `input`.
+    pub(super) fn matches(&self, input: LogicalSchema<'_>) -> bool {
+        let fields = input.fields().iter();
+        self.0
+            .iter()
+            .map(|(name, ty, nullable)| (name.as_str(), *ty, *nullable))
+            .eq(fields.map(|f| (f.name, f.sql_type, f.nullable)))
+    }
+}
+
 /// What a fragment's executor keeps for all its openings: its members, each
 /// compiled over the output of the one below it, their charges, and what
 /// their configuration and their input's pages do not take from an opening.
@@ -237,7 +261,7 @@ pub(super) struct Template {
     pub(super) own_columns: Option<Vec<Vec<usize>>>,
     /// The statement and the reporter of its conditions.
     config: ExpressionConfig,
-    fields: Vec<(String, tiforth_types::SqlType, bool)>,
+    input: InputFields,
 }
 
 enum Operator {
@@ -295,11 +319,6 @@ impl Template {
             })
             .collect::<Result<_, String>>()
             .map_err(|e| diagnostic(statement, e))?;
-        let fields = input
-            .fields()
-            .iter()
-            .map(|f| (f.name.to_owned(), f.sql_type, f.nullable))
-            .collect();
         Ok(Self {
             operators,
             charges,
@@ -308,7 +327,7 @@ impl Template {
             config: ExpressionConfig::default()
                 .context(binding.statement_policy.0.clone())
                 .diagnostics(report),
-            fields,
+            input: InputFields::of(input),
         })
     }
 
@@ -341,15 +360,7 @@ impl Template {
     }
 
     pub(super) fn check_input(&self, input: LogicalSchema<'_>) -> Result<(), ExecError> {
-        if !self
-            .fields
-            .iter()
-            .map(|(name, ty, nul)| (name.as_str(), *ty, *nul))
-            .eq(input
-                .fields()
-                .iter()
-                .map(|f| (f.name, f.sql_type, f.nullable)))
-        {
+        if !self.input.matches(input) {
             return Err(ExecError::internal(
                 "TiForth inner child changed its bound fields",
             ));

@@ -294,7 +294,7 @@ enum StageOperator {
 /// statement.
 struct BoundSelection {
     predicate: Vec<BoundExpression>,
-    program: OnceLock<Result<Arc<selection_pipe::SelectionPlan>, String>>,
+    program: ProgramOnce<Arc<selection_pipe::SelectionPlan>>,
 }
 
 impl BoundSelection {
@@ -315,7 +315,7 @@ impl BoundSelection {
 struct BoundProjection {
     outputs: Vec<(String, BoundExpression)>,
     requirements: FunctionRequirements,
-    program: OnceLock<Result<ProjectionPlan, String>>,
+    program: ProgramOnce<ProjectionPlan>,
 }
 
 impl BoundProjection {
@@ -335,6 +335,38 @@ impl BoundProjection {
             .iter()
             .any(|(_, expression)| expression.may_report())
     }
+}
+
+/// A member's program, and the native input of its fragment when it was
+/// compiled. The types of that input decide what the program computes, and
+/// a page does not show all of them, such as a collation.
+struct Program<P> {
+    input: inner::InputFields,
+    plan: P,
+}
+
+type ProgramOnce<P> = OnceLock<Result<Program<P>, String>>;
+
+/// The program `once` holds, which the first call compiles. An execution
+/// whose native `input` has other fields than that call's fails.
+fn compiled<'a, P>(
+    once: &'a ProgramOnce<P>,
+    input: LogicalSchema<'_>,
+    compile: impl FnOnce() -> Result<P, String>,
+) -> Result<&'a P, String> {
+    let program = once.get_or_init(|| {
+        #[cfg(test)]
+        inner::count_program();
+        compile().map(|plan| Program {
+            input: inner::InputFields::of(input),
+            plan,
+        })
+    });
+    let program = program.as_ref().map_err(Clone::clone)?;
+    if !program.input.matches(input) {
+        return Err("the input differs from the one its plan was compiled for".into());
+    }
+    Ok(&program.plan)
 }
 
 impl StageOperator {
@@ -1520,14 +1552,11 @@ impl Binding {
         projection: &'a BoundProjection,
         input: LogicalSchema<'_>,
     ) -> Result<&'a ProjectionPlan, String> {
-        let program = projection.program.get_or_init(|| {
-            #[cfg(test)]
-            inner::count_program();
+        compiled(&projection.program, input, || {
             self.over_input(at, input, |input| {
                 ProjectionPlan::compile(&projection.outputs, input)
             })
-        });
-        program.as_ref().map_err(Clone::clone)
+        })
     }
 
     /// The program of `selection`, the member at stage `at`, as
@@ -1538,14 +1567,11 @@ impl Binding {
         selection: &'a BoundSelection,
         input: LogicalSchema<'_>,
     ) -> Result<&'a Arc<selection_pipe::SelectionPlan>, String> {
-        let program = selection.program.get_or_init(|| {
-            #[cfg(test)]
-            inner::count_program();
+        compiled(&selection.program, input, || {
             self.over_input(at, input, |input| {
                 selection_pipe::SelectionPlan::compile(&selection.predicate, input)
             })
-        });
-        program.as_ref().map_err(Clone::clone)
+        })
     }
 
     /// `config` with the session services a Projection of `requirements`
