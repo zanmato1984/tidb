@@ -167,7 +167,14 @@ fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capaci
     let (enabled, actual, measured, opens) = observe(true);
     assert_eq!(baseline_routes, 0);
     assert!(native > 0);
-    assert_eq!(opens, native, "{sql}");
+    // Only the opens on this thread are recorded. A reader on its own thread
+    // may run some of the rounds: a TiForth join reads its probe side's first
+    // page while the build runs, as Go's V2 does. `measured` counts them all.
+    if enabled.table.iter().any(|e| e.edge.pull == Pull::Thread) {
+        assert!(opens <= native, "{sql}: {opens} of {native} opens");
+    } else {
+        assert_eq!(opens, native, "{sql}");
+    }
     assert_eq!(actual, if routed { native } else { 0 }, "{sql}");
     assert_eq!(measured, baseline, "{sql}");
     enabled
