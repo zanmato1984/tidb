@@ -100,7 +100,7 @@ impl Test {
 
     fn reopen(&mut self, pipes: Vec<SharedPipeOp<TiForthTypes>>) {
         let memory = tidb_tiforth_statement::bind_page(&self.statement).unwrap();
-        self.run.open(None, pipes, memory).unwrap();
+        self.run.open(Vec::new(), pipes, memory).unwrap();
     }
 
     /// With a pipe that holds each page until what the receiver gets is

@@ -242,13 +242,16 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             // One executor runs the segment, at its root's node. A
             // StreamAgg's logs its bound operator.
             "HashAgg" | "OrderedAgg" | "ScalarAgg" => {
-                let (kind, root) = match stage {
-                    "HashAgg" => ("HashAgg", "root"),
-                    _ => ("StreamAgg", "stream"),
+                let kind = match stage {
+                    "HashAgg" => "HashAgg",
+                    _ => "StreamAgg",
                 };
                 id_for("aggregate", &[kind]);
                 members.extend(nodes.iter().map(|&(name, _)| name));
-                id_for(root, &[kind, "Selection", "Projection", "Limit"])
+                id_for(
+                    "root",
+                    &["HashAgg", "StreamAgg", "Selection", "Projection", "Limit"],
+                )
             }
             // A chain of members is one stage, which its label names.
             "Selection" | "Projection" | "FilterProjection" | "Limit" => fragment_root(),

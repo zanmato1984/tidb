@@ -360,10 +360,10 @@ pub(super) struct RouteStats {
     /// Projection: the statement's stats, the plan id and the native
     /// ProjectionExec's workers. One for each Projection of the route.
     concurrency: Vec<(Arc<dyn ExecutorRuntimeStatsSource>, i64, usize)>,
-    /// Go `HashAggExec.Close`'s `HashAggRuntimeStats` of the parallel
+    /// Go `HashAggExec.Close`'s `HashAggRuntimeStats` of each parallel
     /// HashAgg a route replaces: the statement's stats, the plan id and the
     /// native partial and final workers.
-    hash_agg: Option<(Arc<dyn ExecutorRuntimeStatsSource>, i64, (usize, usize))>,
+    hash_aggs: Vec<(Arc<dyn ExecutorRuntimeStatsSource>, i64, (usize, usize))>,
     /// The route's [`Boundary`], taken at each Close.
     boundary: Option<RootBoundary>,
 }
@@ -424,12 +424,12 @@ impl RouteStats {
         workers: Option<(usize, usize)>,
     ) -> Self {
         if !state.untraced {
-            self.hash_agg = workers.and_then(|workers| {
+            self.hash_aggs.extend(workers.and_then(|workers| {
                 state
                     .executor_runtime_stats_source
                     .clone()
                     .map(|source| (source, i64::from(plan_id), workers))
-            });
+            }));
         }
         self
     }
@@ -478,7 +478,7 @@ impl RouteStats {
         if self.mirrors.is_empty()
             && self.segments.is_empty()
             && self.concurrency.is_empty()
-            && self.hash_agg.is_none()
+            && self.hash_aggs.is_empty()
             && self.boundary.is_none()
         {
             return executor;
@@ -487,7 +487,7 @@ impl RouteStats {
             child: executor,
             timed: !(self.mirrors.is_empty()
                 && self.segments.is_empty()
-                && self.hash_agg.is_none()),
+                && self.hash_aggs.is_empty()),
             stats: self,
             total: Duration::ZERO,
         })
@@ -535,7 +535,7 @@ impl RouteStats {
             )]);
             source.register_stats(*plan_id, Box::new(stats));
         }
-        if let Some((source, plan_id, (partial, final_))) = &self.hash_agg {
+        for (source, plan_id, (partial, final_)) in &self.hash_aggs {
             use tidb_executor_aggregate::stats::HashAggRuntimeStats;
             let stats = HashAggRuntimeStats::new(*partial, *final_);
             for _ in 0..*partial {
@@ -798,7 +798,7 @@ mod tests {
             route.mirrors.is_empty()
                 && route.segments.is_empty()
                 && route.concurrency.is_empty()
-                && route.hash_agg.is_none()
+                && route.hash_aggs.is_empty()
                 && route.boundary.is_none()
         );
     }

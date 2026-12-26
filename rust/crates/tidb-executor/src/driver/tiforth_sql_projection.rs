@@ -245,11 +245,26 @@ pub(super) struct Binding {
 pub(super) enum Place {
     /// The native input and the host: they are the segment.
     Whole,
-    /// The native input and the segment's aggregate, whose input pipes they
-    /// are.
+    /// The native input and the segment's lowest aggregate, whose input
+    /// pipes they are.
     BelowAggregate,
-    /// The segment's aggregate, whose result pipes they are, and the host.
+    /// Two aggregates: pipes from the result of one to the other.
+    BetweenAggregates,
+    /// The segment's top aggregate, whose result pipes they are, and the
+    /// host.
     AboveAggregate,
+}
+
+impl Place {
+    /// Whether they read an aggregate's result.
+    fn reads_aggregate(self) -> bool {
+        matches!(self, Self::BetweenAggregates | Self::AboveAggregate)
+    }
+
+    /// Whether an aggregate reads what they hand up.
+    fn feeds_aggregate(self) -> bool {
+        matches!(self, Self::BelowAggregate | Self::BetweenAggregates)
+    }
 }
 
 /// A member of a fragment, lowered for one execution.
@@ -705,7 +720,7 @@ pub(super) fn fragment_binding(
             (_, Some(planned)) => planned.stage_operator(),
             (_, None) => return Err(internal("a TiForth fragment member has no binding")),
         };
-        let below_root = place == Place::BelowAggregate || stages.len() + 1 < members.len();
+        let below_root = place.feeds_aggregate() || stages.len() + 1 < members.len();
         let output = match (plan, planned) {
             (PhysicalPlan::Projection(_), Some(planned)) if below_root => Some(StageOutput {
                 declared: planned.declared_output.clone().ok_or_else(|| {
@@ -1361,9 +1376,9 @@ fn bind_predicate(
 impl Binding {
     /// The number of its stages below the segment's root.
     fn below_root(&self) -> usize {
-        match self.place {
-            Place::Whole | Place::AboveAggregate => self.stages.len().saturating_sub(1),
-            Place::BelowAggregate => self.stages.len(),
+        match self.place.feeds_aggregate() {
+            true => self.stages.len(),
+            false => self.stages.len().saturating_sub(1),
         }
     }
 
@@ -1453,7 +1468,7 @@ impl Binding {
             demands.push(asked);
         }
         demands.reverse();
-        let mut exact = self.place == Place::AboveAggregate;
+        let mut exact = self.place.reads_aggregate();
         for (demand, stage) in demands[1..].iter_mut().zip(&self.stages) {
             exact |= matches!(stage.operator, StageOperator::Selection { .. });
             *demand = demand.filter(|_| exact);
@@ -4630,12 +4645,13 @@ impl SqlFragment {
         // Several tasks: the writer's Next their work counts toward. An
         // aggregate reads its input only while its Next waits.
         let charge =
-            (tasks > 1 && place != Place::BelowAggregate).then(|| Arc::new(NextCharge::default()));
+            (tasks > 1 && !place.feeds_aggregate()).then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
         // each Next that filled it. An aggregate's result comes in smaller
-        // pages than the chunks its native executor fills.
+        // pages than the chunks its native executor fills, and no writer
+        // fills one between two aggregates.
         let filled = || MemberLoops::filled(&self.meta);
         let demands = self.binding.demands();
         let mut meters: Vec<Arc<MemberMeter>> = Vec::with_capacity(below_root);
@@ -4649,6 +4665,7 @@ impl SqlFragment {
                 stats: stage.stats.clone(),
                 loops: match (place, filling.is_none_or(|filling| at >= filling)) {
                     (Place::BelowAggregate, true) if fill => filled(),
+                    (Place::BetweenAggregates, _) => filled(),
                     (Place::Whole, true) if fill => MemberLoops::WriterNext,
                     (Place::AboveAggregate, true) => MemberLoops::WriterNext,
                     (Place::AboveAggregate, false) => filled(),
@@ -4974,7 +4991,7 @@ impl SqlFragment {
             // One task reads only while the writer waits for its page.
             self.serial
                 .get_or_insert_with(|| SerialRun::new("expression fragment", &self.statement))
-                .open(None, pipes, memory)
+                .open(Vec::new(), pipes, memory)
                 .map_err(|error| run_error(&self.statement, error))?;
         } else {
             // Several read ahead of it, as the native ProjectionExec's

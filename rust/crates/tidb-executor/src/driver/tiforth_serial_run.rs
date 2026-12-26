@@ -58,17 +58,17 @@ impl SerialRun {
         }
     }
 
-    /// Opens the run with this opening's operators: `breaker`, which reads
-    /// the native input, and `pipes`, which read its result; without one
+    /// Opens the run with this opening's operators: `breakers`, the first of
+    /// which reads the native input and each other one the result of the one
+    /// before it, and `pipes`, which read the last one's; without a breaker
     /// they read the native input. Nothing runs before the first Next.
     pub(in crate::driver::physical_builder) fn open(
         &mut self,
-        breaker: Option<Breaker<TiForthTypes>>,
+        breakers: Vec<Breaker<TiForthTypes>>,
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
         memory: HostMemory,
     ) -> Result<(), ArrowError> {
         self.close();
-        let breakers = Vec::from_iter(breaker);
         match &mut self.run {
             Some(run) => run.reopen(breakers, pipes)?,
             None => self.run = Some(PushRun::new(self.name, (), 1, breakers, pipes)),

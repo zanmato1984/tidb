@@ -1,9 +1,12 @@
-//! The aggregate of a segment (`tiforth_segments`), a HashAgg or a StreamAgg:
-//! binds it for its plan and runs it.
+//! The aggregates of a segment (`tiforth_segments`), each a HashAgg or a
+//! StreamAgg: binds each for its plan and runs the segment they are in.
 
 use super::tiforth_sql_projection::{
     inner::ReopenRounds,
-    members::{InputMembers, MemberFailure, OpenInput, OpenMembers, OpenResult, ResultMembers},
+    members::{
+        AggregateResult, InputMembers, MemberFailure, MiddleMembers, OpenInput, OpenMembers,
+        OpenMiddle, OpenResult, ResultMembers,
+    },
     serial::SerialRun,
     tiforth_sql_push::host_run::{NativeRead, RunHost, RunOptions, StatementRound},
     FragmentMember, MemberOutput,
@@ -37,10 +40,6 @@ pub(crate) use product::pause_next_spill_seal;
 struct AggregateSettings {
     division_increment: u8,
     time_zone: tiforth_functions::cast::CivilTimeZone,
-    /// The most groups one HashAgg result page holds: a host chunk's rows, as
-    /// the native final workers fill theirs. Each page crosses from a task to
-    /// the reading thread, so small pages cost a handover every few groups.
-    result_page_rows: NonZeroUsize,
 }
 
 impl AggregateSettings {
@@ -66,8 +65,6 @@ impl AggregateSettings {
         Ok(Self {
             division_increment: u8::try_from(ctx.div_precision_increment()).unwrap_or(u8::MAX),
             time_zone,
-            result_page_rows: NonZeroUsize::new(ctx.executor_chunk_sizes().1)
-                .unwrap_or(NonZeroUsize::MIN),
         })
     }
 }
@@ -217,18 +214,61 @@ fn bind_plan(
     }))
 }
 
-/// The executor of an aggregate's segment over `child`, its built native
-/// input: rooted at `owner`, which is `agg_plan` or the top one of `above`,
-/// the segment's members over it, for an execution of `ctx`'s statement.
-/// `members`: those below the aggregate, the top one first. `chain_cut`: why
-/// the segment chained no further, for its receipt. `reopen`: it is an
-/// Apply's inner side, `ctx` scoped to its round.
+/// An aggregate of a segment and the members directly above it.
+pub(super) struct SegmentAggregate<'a> {
+    pub(super) plan: &'a PhysicalPlan,
+    pub(super) planned: &'a PlannedAggregate,
+    /// Up to the next aggregate or the segment's root, the top one first.
+    pub(super) above: Vec<FragmentMember<'a>>,
+}
+
+impl SegmentAggregate<'_> {
+    /// Its binding for an execution of `ctx`'s statement.
+    fn bind(&self, ctx: &crate::StmtContext) -> Result<typed::TypedAggregate, DriverError> {
+        let mut binding = match &self.planned.binding {
+            Some(binding) => binding.clone(),
+            None => {
+                let input_plan = only_child(self.plan)?;
+                let input = meta(
+                    ctx,
+                    input_plan,
+                    super::tiforth_segments::executor_schema(input_plan)?,
+                );
+                bind_plan(
+                    self.plan,
+                    input.schema(),
+                    input.ret_field_types(),
+                    ctx,
+                    self.planned.member.clone(),
+                )?
+                .and_then(|planned| planned.binding)
+                .ok_or_else(|| {
+                    DriverError::from(ExecError::internal(
+                        "a TiForth aggregate with a GROUP_CONCAT no longer binds for this execution",
+                    ))
+                })?
+            }
+        };
+        // A result page holds a host chunk's rows, as the native final
+        // workers fill theirs. Each page crosses from a task to the reading
+        // thread, so small pages cost a handover every few groups.
+        if let Some(rows) = NonZeroUsize::new(ctx.executor_chunk_sizes().1) {
+            binding.bound = binding.bound.with_page_rows(rows);
+        }
+        Ok(binding)
+    }
+}
+
+/// The executor of a segment with `aggregates`, the lowest first, over
+/// `child`, its built native input, for an execution of `ctx`'s statement.
+/// `owner` is its root: the top aggregate, or the top member above it.
+/// `members`: those below the lowest aggregate, the top one first.
+/// `chain_cut`: why the segment chained no further, for its receipt.
+/// `reopen`: it is an Apply's inner side, `ctx` scoped to its round.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower(
-    agg_plan: &PhysicalPlan,
     owner: &PhysicalPlan,
-    planned: &PlannedAggregate,
-    above: &[FragmentMember<'_>],
+    aggregates: &[SegmentAggregate<'_>],
     members: &[FragmentMember<'_>],
     chain_cut: Option<&'static str>,
     child: Box<dyn Executor>,
@@ -236,82 +276,81 @@ pub(super) fn lower(
     state: &mut BuildState,
     reopen: bool,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    let agg = typed::Planned::of(agg_plan)?;
     let statement = ctx.statement_memory();
-    // The native HashAgg's; a StreamAgg has none.
-    let workers = if agg.stream {
-        None
-    } else {
-        native_hash_agg_workers(agg.calls, ctx)
-    };
-    let tasks = planned.tasks;
-    let input_plan = only_child(agg_plan)?;
-    let binding = match &planned.binding {
-        Some(binding) => binding.clone(),
-        None => {
-            let input = meta(
-                ctx,
-                input_plan,
-                super::tiforth_segments::executor_schema(input_plan)?,
-            );
-            bind_plan(
-                agg_plan,
-                input.schema(),
-                input.ret_field_types(),
-                ctx,
-                planned.member.clone(),
-            )?
-            .and_then(|planned| planned.binding)
-            .ok_or_else(|| {
-                DriverError::from(ExecError::internal(
-                    "a TiForth aggregate with a GROUP_CONCAT no longer binds for this execution",
-                ))
-            })?
-        }
-    };
-    // A parallel native HashAgg builds a partial and a final function.
-    let builds = if workers.is_some() { 2 } else { 1 };
-    typed::report_percentages(agg, builds, ctx)?;
-    let values = binding.read_values(agg, ctx)?;
-    let agg_schema = plan_schema(agg_plan)?;
-    // The replaced executor's, now that the route is built.
-    let agg_meta = meta(ctx, agg_plan, agg_schema);
-    let default_val = super::default_val(&agg_meta, agg.groups.is_empty(), agg.calls);
     let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-    let input_tasks = planned.input_tasks();
     let mut route = tiforth_route_stats::RouteStats::default();
-    let mut result = None;
-    if !above.is_empty() {
-        let (members, with_members) = ResultMembers::lower(
-            above,
-            agg_plan,
-            planned.result_tasks(),
-            agg_meta.clone(),
-            binding.decimal_output_scales.clone(),
-            ctx,
-            state,
-            &boundary,
-            route,
-        )?;
-        route = with_members;
-        result = Some(members);
-    }
-    let owner_meta = match &result {
-        Some(result) => result.meta().clone(),
-        None => agg_meta,
-    };
-    let input = if !members.is_empty() {
-        let (members, with_members) =
-            InputMembers::lower(members, child, input_tasks, ctx, state, &boundary, route)?;
-        route = with_members;
-        // A StreamAgg takes the one it reads into; a HashAgg's are those of
-        // `hash_agg_chunks`.
-        let held = match workers {
-            _ if agg.stream => (1, ChunkCap::Child),
-            None => (2, ChunkCap::Child),
-            Some((partial, _)) => (partial, ChunkCap::Rows(0)),
+    let mut stages: Vec<Stage> = Vec::with_capacity(aggregates.len());
+    // The result of the aggregate below, and the members above it.
+    let mut result: Option<(AggregateResult, &SegmentAggregate<'_>)> = None;
+    for aggregate in aggregates {
+        let SegmentAggregate { plan, planned, .. } = aggregate;
+        let agg = typed::Planned::of(plan)?;
+        let workers = native_workers(agg, ctx);
+        let binding = aggregate.bind(ctx)?;
+        // A parallel native HashAgg builds a partial and a final function.
+        let builds = if workers.is_some() { 2 } else { 1 };
+        typed::report_percentages(agg, builds, ctx)?;
+        let values = binding.read_values(agg, ctx)?;
+        // The replaced executor's, now that the route is built.
+        let agg_meta = meta(ctx, plan, plan_schema(plan)?);
+        let default_val = super::default_val(&agg_meta, agg.groups.is_empty(), agg.calls);
+        let below = match result.take() {
+            Some((result, below)) => {
+                let (members, with_members) = MiddleMembers::lower(
+                    &below.above,
+                    result,
+                    below.planned.result_tasks(),
+                    &binding.schema,
+                    held_chunks(agg.stream, workers),
+                    ctx,
+                    state,
+                    &boundary,
+                    route,
+                )?;
+                route = with_members;
+                Some(members)
+            }
+            None => None,
         };
-        AggInput::Members(members, held)
+        let scales = binding.decimal_output_scales.clone();
+        let own = AggregateResult::new(plan, agg_meta, scales, ctx, state);
+        result = Some((own, aggregate));
+        // The native HashAgg's worker stats, when it would run parallel (#17).
+        route = route.hash_agg_workers(state, plan.id(), workers);
+        stages.push(Stage {
+            id: plan.id(),
+            stream: agg.stream,
+            binding,
+            values,
+            spill: planned.tasks.spill,
+            tasks: planned.input_tasks(),
+            merge_tasks: planned.result_tasks(),
+            below,
+            chunk_tracker: None,
+            _default_val: default_val,
+        });
+    }
+    let (Some(lowest), Some((own, top))) = (aggregates.first(), result) else {
+        return Err(ExecError::internal("a TiForth aggregate segment has no aggregate").into());
+    };
+    let (result, owner_meta) = if top.above.is_empty() {
+        (None, own.into_meta())
+    } else {
+        let tasks = top.planned.result_tasks();
+        let (members, with_members) =
+            ResultMembers::lower(&top.above, own, tasks, ctx, state, &boundary, route)?;
+        route = with_members;
+        let meta = members.meta().clone();
+        (Some(members), meta)
+    };
+    let agg = typed::Planned::of(lowest.plan)?;
+    let workers = native_workers(agg, ctx);
+    let input = if !members.is_empty() {
+        let tasks = lowest.planned.input_tasks();
+        let (members, with_members) =
+            InputMembers::lower(members, child, tasks, ctx, state, &boundary, route)?;
+        route = with_members;
+        AggInput::Members(members, held_chunks(agg.stream, workers))
     } else {
         let chunks = if agg.stream {
             // Go `StreamAggExec.Open`: `childResult` from the pool.
@@ -323,36 +362,30 @@ pub(super) fn lower(
     };
     let exec = SqlCountExec {
         input,
+        stages,
+        result,
+        stream: typed::Planned::of(top.plan)?.stream.then(|| ctx.clone()),
         meta: owner_meta,
-        _default_val: default_val,
         run_statement: run_statement(ctx, reopen),
         statement,
-        reader_id: input_plan.id(),
-        agg_id: agg_plan.id(),
-        parent_id: owner.id(),
-        stream: agg.stream.then(|| ctx.clone()),
-        result,
-        binding,
-        values,
-        spill: tasks.spill,
-        tasks: input_tasks,
-        merge_tasks: planned.result_tasks(),
-        reopened: reopen.then(ReopenedAggregate::default),
+        reader_id: only_child(lowest.plan)?.id(),
+        root_id: owner.id(),
+        reopened: reopen.then(ReopenRounds::default),
         serial: None,
         run: None,
         output_check: Default::default(),
         boundary: boundary.clone(),
     };
-    let mut executor: Box<dyn Executor> = Box::new(exec);
-    // The native HashAgg's worker stats, when it would run parallel (#17).
-    route = route
-        .hash_agg_workers(state, agg_plan.id(), workers)
-        .boundary(state, &ctx.statement_memory(), owner.id(), &boundary);
-    executor = route.wrap(executor);
-    let folded: Vec<&PhysicalPlan> = above
+    let executor = route
+        .boundary(state, &ctx.statement_memory(), owner.id(), &boundary)
+        .wrap(Box::new(exec));
+    let folded: Vec<&PhysicalPlan> = aggregates
         .iter()
-        .map(|(plan, _)| *plan)
-        .chain([agg_plan])
+        .rev()
+        .flat_map(|aggregate| {
+            let above = aggregate.above.iter().map(|(plan, _)| *plan);
+            above.chain([aggregate.plan])
+        })
         .chain(members.iter().map(|(plan, _)| *plan))
         .filter(|plan| plan.id() != owner.id())
         .collect();
@@ -364,36 +397,79 @@ pub(super) fn lower(
     Ok(state.meter(owner, executor, ctx.statement_memory()))
 }
 
+/// The partial and final workers of the native HashAgg `agg` stands for, when
+/// it runs parallel; a StreamAgg has none.
+fn native_workers(agg: typed::Planned<'_>, ctx: &crate::StmtContext) -> Option<(usize, usize)> {
+    (!agg.stream)
+        .then(|| native_hash_agg_workers(agg.calls, ctx))
+        .flatten()
+}
+
+/// The chunks of its child's rows that a native aggregate over a member takes
+/// at Open, how many, the one it reads into included, and their capacity: a
+/// StreamAgg takes the one it reads into; a HashAgg's are those of
+/// [`hash_agg_chunks`].
+fn held_chunks(stream: bool, workers: Option<(usize, usize)>) -> (usize, ChunkCap) {
+    match workers {
+        _ if stream => (1, ChunkCap::Child),
+        None => (2, ChunkCap::Child),
+        Some((partial, _)) => (partial, ChunkCap::Rows(0)),
+    }
+}
+
 struct Run {
-    proof: Arc<Proof>,
+    /// Of each aggregate, the lowest first.
+    stages: Vec<OpenStage>,
     // Several tasks: their run, joined before the input is released and the
     // spill service closes. One task runs in `SqlCountExec::serial`.
     round: Option<StatementRound>,
     input: RunInput,
     // What the segment's members report of a failure.
     failures: Arc<[MemberFailure]>,
-    spill: Option<product::Spill>,
-    // The segment's members above the aggregate (`SqlCountExec::result`),
-    // and the Limits among them.
+    // The segment's members above the top aggregate
+    // (`SqlCountExec::result`).
     result: Option<OpenResult>,
+    // One task: the Limits its reads stop for.
     limits: Vec<Arc<Limit>>,
-    // A StreamAgg, which hands up groups before its input has ended.
-    stream: bool,
     finished: bool,
     // A StreamAgg's with no member above it.
     held: HeldError,
+}
+
+/// [`Stage`] open.
+struct OpenStage {
+    stream: bool,
+    proof: Arc<Proof>,
+    spill: Option<product::Spill>,
+    below: Option<OpenMiddle>,
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
         // No step of the run can be running after the producer joins.
         drop(self.round.take());
-        self.result = None;
-        self.input.release();
+        self.release();
     }
 }
 
-/// What the aggregate reads: its segment's native input.
+impl Run {
+    /// Releases the members' chunks and charges, once the run has joined.
+    fn release(&mut self) {
+        self.result = None;
+        for stage in &mut self.stages {
+            stage.below = None;
+        }
+        self.input.release();
+    }
+
+    /// Whether it hands up rows before its input has ended: every aggregate
+    /// is a StreamAgg.
+    fn streams(&self) -> bool {
+        self.stages.iter().all(|stage| stage.stream)
+    }
+}
+
+/// What the lowest aggregate reads: the segment's native input.
 enum AggInput {
     /// Its own native child.
     Native(Arc<Mutex<AggRead>>),
@@ -615,6 +691,11 @@ impl Run {
         if self.finished {
             return Ok(None);
         }
+        // Each aggregate's child hands it rows; the lowest reads the input.
+        let below = self.stages.iter_mut().rev();
+        let meter = below
+            .filter_map(|stage| stage.below.as_mut())
+            .fold(meter, |meter, below| below.begin_next(meter));
         match &mut self.input {
             RunInput::Native(reader) => lock_input(reader).meter = Some(meter),
             RunInput::Members(input) => input.members.begin_next(meter),
@@ -626,8 +707,7 @@ impl Run {
                 rows,
                 || {
                     // As the native LimitExec stops pulling.
-                    let satisfied = |limit: &Arc<Limit>| limit.remaining_input() == 0;
-                    if self.limits.iter().any(satisfied) {
+                    if product::satisfied(&self.limits) {
                         return Ok(None);
                     }
                     self.input.read()
@@ -637,8 +717,15 @@ impl Run {
             (None, None) => return Err(ExecError::internal("TiForth aggregate is not open")),
         };
         // A HashAgg hands up rows once its input has ended.
-        if !self.stream || taken.is_none() {
-            if let RunInput::Members(input) = &mut self.input {
+        let mut ended = taken.is_none();
+        for stage in self.stages.iter_mut().rev() {
+            ended |= !stage.stream;
+            if let Some(below) = stage.below.as_mut().filter(|_| ended) {
+                below.input.members.end();
+            }
+        }
+        if let RunInput::Members(input) = &mut self.input {
+            if ended {
                 input.members.end();
             }
         }
@@ -671,27 +758,11 @@ fn fill_aggregate_chunk(
     Ok(())
 }
 
-#[derive(Default)]
-struct ReopenedAggregate {
-    rounds: ReopenRounds,
-    // The statement retains attached trackers even after all bytes are
-    // refunded. Keep one for this worker's native input chunk.
-    chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
-}
-
-struct SqlCountExec {
-    meta: ExecutorMeta,
-    input: AggInput,
-    statement: crate::StatementMemory,
-    run_statement: crate::StatementMemory,
-    reader_id: i32,
-    agg_id: i32,
-    parent_id: i32,
-    /// A StreamAgg, with the statement whose conditions it reports.
-    stream: Option<crate::StmtContext>,
-    /// The segment's members above the aggregate, its result pipes, whose
-    /// top one is this executor's plan node.
-    result: Option<ResultMembers>,
+/// One aggregate of the segment, lowered for one execution.
+struct Stage {
+    id: i32,
+    /// A StreamAgg.
+    stream: bool,
     binding: typed::TypedAggregate,
     /// This execution's `binding.values`.
     values: Vec<typed::InputValue>,
@@ -701,7 +772,119 @@ struct SqlCountExec {
     tasks: NonZeroUsize,
     /// Its merge tasks: the native final workers.
     merge_tasks: NonZeroUsize,
-    reopened: Option<ReopenedAggregate>,
+    /// How it reads the aggregate below it. `None` for the lowest one, which
+    /// reads [`SqlCountExec::input`].
+    below: Option<MiddleMembers>,
+    /// Of its child's chunk, for all openings of an Apply's inner side: the
+    /// statement keeps an attached tracker even after all its bytes are
+    /// refunded.
+    chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
+    /// The native aggregate's `DefaultVal` (`physical_builder::default_val`),
+    /// taken from the pool when the route is built, as native takes it when
+    /// the executor is built, and held as long. The run answers the default
+    /// row itself.
+    _default_val: Option<Chunk>,
+}
+
+/// What an opening of a [`Stage`] takes before its child opens.
+struct StageMemory {
+    spill: Option<product::Spill>,
+    memory: HostMemory,
+    chunk_tracker: Arc<tidb_memory::Tracker>,
+}
+
+impl Stage {
+    /// Whether one task runs the whole aggregate.
+    fn is_serial(&self) -> bool {
+        self.spill != SpillKind::Spilling
+            && self.binding.bound.tasks() == (NonZeroUsize::MIN, NonZeroUsize::MIN)
+    }
+
+    fn trace_name(&self) -> &'static str {
+        match self.stream {
+            true => self.binding.bound.name(),
+            false => "HashAgg",
+        }
+    }
+
+    fn take_memory(
+        &mut self,
+        statement: &crate::StatementMemory,
+        reopened: bool,
+    ) -> Result<StageMemory, ExecError> {
+        let id = i64::from(self.id);
+        let spill = match self.spill {
+            SpillKind::SerialSpill => Some(product::Spill::serial(statement, id)),
+            SpillKind::Spilling => Some(product::Spill::spilling(statement, id, self.tasks)),
+            SpillKind::None => None,
+        };
+        let memory = if let Some(spill) = &spill {
+            tidb_tiforth_statement::bind_spill_groups(statement, spill.tracker.clone())
+        } else {
+            // A StreamAgg, and a HashAgg position where native registers no
+            // spill action (`SpillKind::None`), spill nothing: the
+            // statement's hard limit applies to both.
+            tidb_tiforth_statement::bind_page(statement)
+        };
+        let chunk_tracker = if reopened {
+            self.chunk_tracker
+                .get_or_insert_with(|| statement.operator_tracker(id))
+                .clone()
+        } else {
+            statement.operator_tracker(id)
+        };
+        Ok(StageMemory {
+            spill,
+            memory: memory.map_err(|e| diagnostic(statement, e))?,
+            chunk_tracker,
+        })
+    }
+
+    /// Closes `open`, this opening of it, whose run has joined.
+    fn close(&self, open: &mut OpenStage, statement: &crate::StatementMemory) {
+        use std::sync::atomic::Ordering;
+        sql_proof_trace!(
+            "TiForth BP aggregate={} merges={} output_calls={}",
+            self.id,
+            open.proof.merges.load(Ordering::Relaxed),
+            open.proof.output_calls.load(Ordering::Relaxed)
+        );
+        let Some(spill) = open.spill.take() else {
+            return;
+        };
+        if let Some(chunk) = &self.chunk_tracker {
+            chunk.attach_to(statement.stmt_tracker());
+        }
+        // The SELECT driver and connection worker close this native
+        // pull terminal before retiring the original disk-account tree.
+        let (requests, writes, reads, peak, live) = spill.close();
+        sql_proof_trace!(
+            "TiForth BP native spill aggregate={} kind={} requests={requests} writes={writes} reads={reads} peak={peak} live={live} memory_peak={} memory_after={}",
+            self.id,
+            spill.kind(),
+            spill.tracker.max_consumed(),
+            spill.tracker.bytes_consumed(),
+        );
+    }
+}
+
+struct SqlCountExec {
+    meta: ExecutorMeta,
+    input: AggInput,
+    /// The segment's aggregates, the lowest first.
+    stages: Vec<Stage>,
+    /// The segment's members above the top aggregate, its result pipes,
+    /// whose top one is this executor's plan node.
+    result: Option<ResultMembers>,
+    /// The top aggregate is a StreamAgg: the statement whose conditions it
+    /// reports.
+    stream: Option<crate::StmtContext>,
+    statement: crate::StatementMemory,
+    run_statement: crate::StatementMemory,
+    reader_id: i32,
+    root_id: i32,
+    /// Of an Apply's inner side.
+    reopened: Option<ReopenRounds>,
     /// The run of one task, for all openings. Its pages are dropped before
     /// `run` releases the input.
     serial: Option<SerialRun>,
@@ -710,11 +893,6 @@ struct SqlCountExec {
     /// The route's conversions in and out, which its root reports
     /// (`RouteStats::boundary`).
     boundary: Arc<tiforth_route_stats::Boundary>,
-    /// The native aggregate's `DefaultVal` (`physical_builder::default_val`),
-    /// taken from the pool when the route is built, as native takes it when
-    /// the executor is built, and held as long. The run answers the default
-    /// row itself.
-    _default_val: Option<Chunk>,
 }
 
 /// Demand drives a round as it drives the native serial aggregate.
@@ -725,31 +903,44 @@ const ON_DEMAND: RunOptions = RunOptions {
 };
 
 impl SqlCountExec {
-    /// The segment's members below and above the aggregate in its trace,
-    /// from the lowest up.
-    fn member_ids(&self) -> String {
-        let below = match &self.input {
-            AggInput::Members(members, _) => Some(members.ids()),
-            AggInput::Native(_) => None,
-        };
-        let above = self.result.as_ref().map(ResultMembers::ids);
-        below
-            .into_iter()
-            .chain(above)
-            .map(|ids| format!(" {ids}"))
-            .collect()
+    fn top(&self) -> &Stage {
+        self.stages.last().expect("an aggregate of this segment")
     }
 
-    /// Whether one task runs the whole aggregate: on the thread that calls
-    /// Next, as a native serial aggregate does.
+    /// The segment's other members than its lowest aggregate in its trace:
+    /// those below that one, and then those above it, from the lowest up.
+    fn member_ids(&self) -> String {
+        let mut ids = String::new();
+        let mut add = |members: &str| {
+            if !members.is_empty() {
+                ids.push(' ');
+                ids.push_str(members);
+            }
+        };
+        if let AggInput::Members(members, _) = &self.input {
+            add(members.ids());
+        }
+        for stage in &self.stages {
+            if let Some(below) = &stage.below {
+                add(below.ids());
+                add(&format!("aggregate={}", stage.id));
+            }
+        }
+        if let Some(result) = &self.result {
+            add(result.ids());
+        }
+        ids
+    }
+
+    /// Whether one task runs the whole segment: on the thread that calls
+    /// Next, as native serial aggregates do.
     fn is_serial(&self) -> bool {
-        self.spill != SpillKind::Spilling
-            && self.binding.bound.tasks() == (NonZeroUsize::MIN, NonZeroUsize::MIN)
+        self.stages.iter().all(Stage::is_serial)
     }
 
     /// Runs `stages` over the opened input of `self.run`: in the thread that
     /// calls Next, or as the producer of a round, `prepared` or a new one.
-    /// Nothing is read before the first Next.
+    /// Nothing is read before the first Next. `memory`: the top aggregate's.
     fn start(
         &mut self,
         stages: Result<product::Stages, ArrowError>,
@@ -757,6 +948,7 @@ impl SqlCountExec {
         prepared: Option<(StatementRound, RunHost)>,
     ) -> Result<(), ExecError> {
         let is_serial = self.is_serial();
+        let result_tasks = self.top().binding.bound.tasks().1;
         let run = self.run.as_mut().expect("the run of this opening");
         let failures = run.failures.clone();
         let failed = |error| producer_error(&self.statement, error, &failures);
@@ -765,9 +957,9 @@ impl SqlCountExec {
             let serial = self
                 .serial
                 .get_or_insert_with(|| SerialRun::new("statement aggregate", &self.statement));
-            return serial
-                .open(stages.breaker, stages.result, memory)
-                .map_err(failed);
+            run.limits = stages.input_limits().to_vec();
+            let (breakers, result) = stages.serial();
+            return serial.open(breakers, result, memory).map_err(failed);
         }
         let (round, host) = prepared.unwrap_or_else(|| {
             let round = StatementRound::open(&self.run_statement, ON_DEMAND);
@@ -776,11 +968,13 @@ impl SqlCountExec {
         });
         let reader = run.input.reader();
         let source = host.input::<TiForthTypes>("statement-backed TiDB reader", reader);
-        // A StreamAgg, whose groups go on as it reads, has one task and no round.
-        source.read_to_end();
-        let tasks = self.binding.bound.tasks();
+        // Some HashAgg has its whole input before a row goes to the host: a
+        // segment of StreamAggs alone has one task and no round.
+        if stages.input_limits().is_empty() {
+            source.read_to_end();
+        }
         round.spawn(async move {
-            let produced = product::produce(stages, tasks, source, memory, &host).await;
+            let produced = product::produce(stages, result_tasks, source, memory, &host).await;
             host.join().await;
             produced.map_err(|error| producer_error(host.statement(), error, &failures))
         });
@@ -788,11 +982,112 @@ impl SqlCountExec {
         Ok(())
     }
 
+    /// Opens the native input and the members around the aggregates, whose
+    /// memory is `memories`: the input, what each aggregate reads the one
+    /// below it through, and the members above the top one.
+    #[allow(clippy::type_complexity)]
+    fn open_sides(
+        &mut self,
+        memories: &[StageMemory],
+    ) -> Result<(RunInput, Vec<Option<OpenMiddle>>, Option<OpenResult>), ExecError> {
+        let mut input = match &mut self.input {
+            AggInput::Native(reader) => {
+                lock_input(reader).reader.open()?;
+                RunInput::Native(reader.clone())
+            }
+            AggInput::Members(members, held) => RunInput::Members(members.open(*held)?),
+        };
+        for taken in memories {
+            if let Some(spill) = &taken.spill {
+                // Keep the Chunk's unwind-safe independent charge while its
+                // tracked bytes contribute to native aggregate spill pressure.
+                taken.chunk_tracker.attach_to(&spill.tracker);
+            }
+        }
+        let (lowest, taken) = (&self.stages[0].binding, &memories[0]);
+        match &mut input {
+            RunInput::Members(members) => members.charge_chunk(taken.chunk_tracker.clone()),
+            RunInput::Native(reader) => {
+                let mut reader = lock_input(reader);
+                // The native reader chunk remains live while BP consumes the
+                // Arrow keys. Its column capacities belong to this aggregate
+                // until the run closes. It and the chunks only held are taken as
+                // the native aggregate takes them at its Open (`ChildChunks`).
+                let chunk = reader.chunks.take_read(reader.reader.as_ref());
+                let reader = &mut *reader;
+                let held = reader.chunks.take_held(reader.reader.as_ref());
+                reader._held = held;
+                taken.chunk_tracker.consume(chunk.memory_usage());
+                reader.input = Some(input::Input::new(
+                    taken.memory.clone(),
+                    lowest.schema.clone(),
+                    lowest.native.clone(),
+                ));
+                reader.read_failed = false;
+                reader.chunk = Some(chunk);
+                reader.chunk_tracker = Some(taken.chunk_tracker.clone());
+            }
+        }
+        let mut open_rest = || {
+            let mut opened = Vec::with_capacity(memories.len());
+            for (stage, taken) in self.stages.iter_mut().zip(memories) {
+                let mut below = None;
+                if let Some(members) = &mut stage.below {
+                    let mut open = members.open(&taken.memory)?;
+                    open.input.charge_chunk(taken.chunk_tracker.clone());
+                    below = Some(open);
+                }
+                opened.push(below);
+            }
+            let result = self.result.as_mut().map(ResultMembers::open).transpose()?;
+            Ok::<_, ExecError>((opened, result))
+        };
+        match open_rest() {
+            Ok((below, result)) => Ok((input, below, result)),
+            Err(error) => {
+                input.release();
+                Err(error)
+            }
+        }
+    }
+
+    fn trace_open(&self) {
+        for stage in &self.stages {
+            if stage.tasks.get() > 1 {
+                sql_proof_trace!("TiForth BP aggregate={} tasks={}", stage.id, stage.tasks);
+            }
+            if stage.merge_tasks.get() > 1 {
+                sql_proof_trace!(
+                    "TiForth BP aggregate={} merge_tasks={}",
+                    stage.id,
+                    stage.merge_tasks
+                );
+            }
+        }
+        let lowest = &self.stages[0];
+        sql_proof_trace!(
+            "TiForth experimental SQL {} opened reader={} aggregate={} root={}{}",
+            lowest.trace_name(),
+            self.reader_id,
+            lowest.id,
+            self.root_id,
+            self.member_ids()
+        );
+        for stage in &self.stages {
+            sql_proof_trace!(
+                "TiForth BP aggregate_strategy={} physical={} aggregate={}",
+                stage.binding.bound.name(),
+                if stage.stream { "StreamAgg" } else { "HashAgg" },
+                stage.id
+            );
+        }
+    }
+
     /// Joins and closes what a failed Open of a reopened aggregate opened;
     /// any other's owner closes it.
     fn abandon_open(&mut self) {
         if let Some(reopened) = &self.reopened {
-            let _ = reopened.rounds.wait();
+            let _ = reopened.wait();
             let _ = self.input.close();
         }
     }
@@ -811,7 +1106,10 @@ impl Executor for SqlCountExec {
         // Go asks the child first: an aggregate over an empty one reads its
         // default row, and the tree is still empty.
         self.input.agg_tree_input_empty()
-            || self.run.as_ref().is_some_and(|run| run.proof.input_empty())
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.stages.iter().any(|stage| stage.proof.input_empty()))
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
@@ -819,129 +1117,86 @@ impl Executor for SqlCountExec {
             self.close()?;
         }
         if let Some(reopened) = &self.reopened {
-            reopened.rounds.check()?;
+            reopened.check()?;
             self.output_check = Default::default();
         }
-        let id = i64::from(self.agg_id);
-        let spill = match self.spill {
-            SpillKind::SerialSpill => Some(product::Spill::serial(&self.statement, id)),
-            SpillKind::Spilling => Some(product::Spill::spilling(&self.statement, id, self.tasks)),
-            SpillKind::None => None,
-        };
-        let memory = if let Some(spill) = &spill {
-            tidb_tiforth_statement::bind_spill_groups(&self.statement, spill.tracker.clone())
-        } else {
-            // A StreamAgg, and a HashAgg position where native registers no
-            // spill action (`SpillKind::None`), spill nothing: the
-            // statement's hard limit applies to both.
-            tidb_tiforth_statement::bind_page(&self.statement)
-        };
-        let memory = memory.map_err(|e| diagnostic(&self.statement, e))?;
-        let input = input::Input::new(
-            memory.clone(),
-            self.binding.schema.clone(),
-            self.binding.native.clone(),
-        );
-        let chunk_tracker = if let Some(reopened) = &mut self.reopened {
-            reopened
-                .chunk_tracker
-                .get_or_insert_with(|| self.statement.operator_tracker(id))
-                .clone()
-        } else {
-            self.statement.operator_tracker(id)
-        };
+        let reopened = self.reopened.is_some();
+        // From the lowest up: the native one above registers its spill action
+        // over that of its child.
+        let mut memories = Vec::with_capacity(self.stages.len());
+        for stage in &mut self.stages {
+            memories.push(stage.take_memory(&self.statement, reopened)?);
+        }
         let is_serial = self.is_serial();
         let prepared = self
             .reopened
             .as_mut()
             .filter(|_| !is_serial)
-            .map(|reopened| reopened.rounds.begin_scoped(&self.run_statement, ON_DEMAND))
+            .map(|rounds| rounds.begin_scoped(&self.run_statement, ON_DEMAND))
             .transpose()?;
-        let opened = match &mut self.input {
-            AggInput::Native(reader) => lock_input(reader)
-                .reader
-                .open()
-                .map(|()| RunInput::Native(reader.clone())),
-            AggInput::Members(members, held) => members.open(*held).map(RunInput::Members),
-        };
-        let mut run_input = match opened {
-            Ok(input) => input,
+        let sides = match self.open_sides(&memories) {
+            Ok(sides) => sides,
             Err(error) => {
                 drop(prepared);
                 self.abandon_open();
                 return Err(error);
             }
         };
-        if let Some(spill) = &spill {
-            // Keep the Chunk's unwind-safe independent charge while its
-            // tracked bytes contribute to native aggregate spill pressure.
-            chunk_tracker.attach_to(&spill.tracker);
-        }
-        if let RunInput::Members(members) = &mut run_input {
-            members.charge_chunk(chunk_tracker);
-        } else if let RunInput::Native(reader) = &run_input {
-            let mut reader = lock_input(reader);
-            // The native reader chunk remains live while BP consumes the
-            // Arrow keys. Its column capacities belong to this aggregate
-            // until the run closes. It and the chunks only held are taken as
-            // the native aggregate takes them at its Open (`ChildChunks`).
-            let chunk = reader.chunks.take_read(reader.reader.as_ref());
-            let reader = &mut *reader;
-            let held = reader.chunks.take_held(reader.reader.as_ref());
-            reader._held = held;
-            chunk_tracker.consume(chunk.memory_usage());
-            reader.input = Some(input);
-            reader.read_failed = false;
-            reader.chunk = Some(chunk);
-            reader.chunk_tracker = Some(chunk_tracker);
-        }
-        let result = self.result.as_mut().map(ResultMembers::open).transpose();
-        let mut result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                drop(prepared);
-                run_input.release();
-                self.abandon_open();
-                return Err(error);
-            }
-        };
-        let proof = Arc::new(Proof::default());
+        let (mut run_input, below, mut result) = sides;
         let mut failures = Vec::new();
         let mut pipes = |members: &mut OpenMembers| {
             failures.push(members.failure());
-            members.take_pipes()
+            (members.take_pipes(), members.limits().to_vec())
         };
+        // The reads of the native input stop for the Limits below the lowest
+        // aggregate themselves.
         let mut input_pipes = match &mut run_input {
-            RunInput::Members(input) => pipes(&mut input.members),
+            RunInput::Members(input) => pipes(&mut input.members).0,
             RunInput::Native(_) => Vec::new(),
         };
-        if let Some(values) = &self.binding.values {
-            let values = product::ValueColumns::new(values, &self.values, memory.clone());
-            input_pipes.push(Arc::new(values));
+        let mut limits = Vec::new();
+        let mut opened = Vec::with_capacity(self.stages.len());
+        let mut aggregates = Vec::with_capacity(self.stages.len());
+        let mut memory = None;
+        for ((stage, taken), mut below) in self.stages.iter().zip(memories).zip(below) {
+            if let Some(below) = &mut below {
+                (input_pipes, limits) = pipes(&mut below.input.members);
+            }
+            if let Some(values) = &stage.binding.values {
+                let values =
+                    product::ValueColumns::new(values, &stage.values, taken.memory.clone());
+                input_pipes.push(Arc::new(values));
+            }
+            let proof = Arc::new(Proof::default());
+            aggregates.push(product::OpenAggregate {
+                bound: &stage.binding.bound,
+                input: std::mem::take(&mut input_pipes),
+                limits: std::mem::take(&mut limits),
+                memory: taken.memory.clone(),
+                spill: taken.spill.as_ref().map(product::Spill::binding),
+                proof: proof.clone(),
+            });
+            opened.push(OpenStage {
+                stream: stage.stream,
+                proof,
+                spill: taken.spill,
+                below,
+            });
+            memory = Some(taken.memory);
         }
+        let memory = memory.expect("an aggregate of this segment");
         let (result_pipes, limits) = match &mut result {
-            Some(result) => (pipes(&mut result.members), result.members.limits().to_vec()),
+            Some(result) => pipes(&mut result.members),
             None => Default::default(),
         };
-        let stages = product::stages(
-            &self.binding.bound,
-            input_pipes,
-            memory.clone(),
-            spill.as_ref().map(product::Spill::binding),
-            result_pipes,
-            limits.clone(),
-            &proof,
-            &self.statement,
-        );
+        let stages = product::stages(aggregates, result_pipes, limits, &self.statement);
         self.run = Some(Run {
-            proof,
+            stages: opened,
             round: None,
             input: run_input,
             failures: failures.into(),
-            spill,
             result,
-            limits,
-            stream: self.stream.is_some(),
+            limits: Vec::new(),
             finished: false,
             held: Default::default(),
         });
@@ -951,37 +1206,7 @@ impl Executor for SqlCountExec {
             }
             return Err(error);
         }
-        if self.tasks.get() > 1 {
-            sql_proof_trace!("TiForth BP aggregate={} tasks={}", self.agg_id, self.tasks);
-        }
-        if self.merge_tasks.get() > 1 {
-            sql_proof_trace!(
-                "TiForth BP aggregate={} merge_tasks={}",
-                self.agg_id,
-                self.merge_tasks
-            );
-        }
-        let strategy = self.binding.bound.name();
-        let (physical, trace_name, parent) = if self.stream.is_some() {
-            ("StreamAgg", strategy, "stream")
-        } else {
-            ("HashAgg", "HashAgg", "root")
-        };
-        sql_proof_trace!(
-            "TiForth experimental SQL {} opened reader={} aggregate={} {}={}{}",
-            trace_name,
-            self.reader_id,
-            self.agg_id,
-            parent,
-            self.parent_id,
-            self.member_ids()
-        );
-        sql_proof_trace!(
-            "TiForth BP aggregate_strategy={} physical={} aggregate={}",
-            strategy,
-            physical,
-            self.agg_id
-        );
+        self.trace_open();
         Ok(())
     }
 
@@ -998,20 +1223,22 @@ impl Executor for SqlCountExec {
                 run.next_page(serial, statement, limit, meter)
                     .map_err(|error| {
                         // A HashAgg's input has ended before its first row.
-                        let read_failed = run.stream && run.input.read_failed();
+                        let read_failed = run.streams() && run.input.read_failed();
                         (error, read_failed)
                     })
             });
             run.result = Some(open);
             return filled;
         }
+        let top = self.stages.last().expect("an aggregate of this segment");
+        let binding = &top.binding;
         let write = |req: &mut Chunk, page: &RecordBatch| {
             super::tiforth_sql_projection::write_page(
                 page,
                 0..page.num_rows(),
                 super::tiforth_sql_projection::PageOutput::aggregate(
-                    &self.binding.declared_output,
-                    &self.binding.decimal_output_scales,
+                    &binding.declared_output,
+                    &binding.decimal_output_scales,
                 ),
                 self.meta.ret_field_types(),
                 req,
@@ -1022,9 +1249,9 @@ impl Executor for SqlCountExec {
         // Every kind at every task count fills the caller's demand until
         // EOF, as native does: serial HashAgg (spilling or not) and
         // StreamAgg fill it, and native parallel HashAgg answers each Next
-        // with a final worker's chunk filled to the max chunk size, while
-        // TiForth's result pages are 32 rows. BP can emit a shorter page
-        // between groups.
+        // with a final worker's chunk filled to the max chunk size. A TiForth
+        // page can hold fewer rows: a StreamAgg's are small, and each merge
+        // task of a HashAgg ends with what it has left.
         let Some(ctx) = &self.stream else {
             let read = |demand| run.next_page(serial, statement, demand, InputMeter::of_next());
             return fill_aggregate_chunk(req, limit, read, write);
@@ -1052,7 +1279,7 @@ impl Executor for SqlCountExec {
         }
         sql_proof_trace!(
             "TiForth BP stream aggregate={} requested={} rows={}",
-            self.agg_id,
+            top.id,
             limit,
             req.num_rows()
         );
@@ -1070,43 +1297,11 @@ impl Executor for SqlCountExec {
         if let Some(mut run) = self.run.take() {
             drop(run.round.take());
             if let Some(reopened) = &self.reopened {
-                joined = reopened.rounds.wait();
+                joined = reopened.wait();
             }
-            run.result = None;
-            run.input.release();
-            if run.spill.is_some() {
-                if let Some(chunk) = self
-                    .reopened
-                    .as_ref()
-                    .and_then(|reopened| reopened.chunk_tracker.as_ref())
-                {
-                    chunk.attach_to(self.statement.stmt_tracker());
-                }
-            }
-            let (merges, outputs) = {
-                use std::sync::atomic::Ordering;
-                (
-                    run.proof.merges.load(Ordering::Relaxed),
-                    run.proof.output_calls.load(Ordering::Relaxed),
-                )
-            };
-            sql_proof_trace!(
-                "TiForth BP aggregate={} merges={} output_calls={}",
-                self.agg_id,
-                merges,
-                outputs
-            );
-            if let Some(spill) = run.spill.take() {
-                // The SELECT driver and connection worker close this native
-                // pull terminal before retiring the original disk-account tree.
-                let (requests, writes, reads, peak, live) = spill.close();
-                sql_proof_trace!(
-                    "TiForth BP native spill aggregate={} kind={} requests={requests} writes={writes} reads={reads} peak={peak} live={live} memory_peak={} memory_after={}",
-                    self.agg_id,
-                    spill.kind(),
-                    spill.tracker.max_consumed(),
-                    spill.tracker.bytes_consumed(),
-                );
+            run.release();
+            for (stage, open) in self.stages.iter().zip(&mut run.stages) {
+                stage.close(open, &self.statement);
             }
         }
         let closed = self.input.close();

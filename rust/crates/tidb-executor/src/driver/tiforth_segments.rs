@@ -25,11 +25,10 @@
 //! ([`tiforth_routes::noted`]). A bound node joins its child's segment when
 //! its child is bound, else it starts a segment that reads its child
 //! natively. A segment is one fragment: a chain of Selections, Projections,
-//! Limits and at most one HashAgg or StreamAgg, each bound over the output
-//! of the one below it. The members below the aggregate are its input pipes,
-//! those above it its result pipes. A member that cannot join the chain
-//! below it starts its own segment over that one and records why
-//! ([`CHAIN_CUTS`]).
+//! Limits, HashAggs and StreamAggs, each bound over the output of the one
+//! below it. The members below an aggregate are its input pipes, those above
+//! it its result pipes. A member that cannot join the chain below it starts
+//! its own segment over that one and records why ([`CHAIN_CUTS`]).
 //!
 //! A segment holds no statement: it keeps the bound members, the correlated
 //! columns and parameters they read as slots (D1), and the inputs the cut
@@ -187,7 +186,7 @@ enum Planning {
 /// | `tidb_projection_concurrency`, `tidb_hashagg_*_concurrency` | snapshot | They decide the native workers, hence each pipeline's tasks. |
 /// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: the bound aggregate's shape. |
 /// | `tidb_enable_tmp_storage_on_oom` | snapshot | It decides the same spill action; the spill store itself is the lowering's. |
-/// | `tidb_max_chunk_size` | execution | Chunk sizes are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
+/// | `tidb_max_chunk_size` | execution | Chunk sizes, and the rows of a HashAgg's result pages, are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
 /// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | An aggregate's binding computes AVG's division with it; bound result types stay the plan's (README v2 item 7). |
 /// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
@@ -519,7 +518,8 @@ struct Open {
 ///   HashAgg of several input tasks over a Limit. The tasks would pass
 ///   their rows on in no order, and TiForth's Limit counts rows, and its
 ///   StreamAgg closes groups, as they come; one task would take the native
-///   workers' parallelism away.
+///   workers' parallelism away. Or an aggregate over another one that hands
+///   up its result on other tasks than the upper one reads it on.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
 /// - `segment.chain_session`: a Projection that depends on a session effect
@@ -530,13 +530,11 @@ struct Open {
 ///   TiForth runs a member that asks for a host service, a session effect
 ///   or not, on one task, which a HashAgg of several input tasks above it,
 ///   or of several merge tasks below it, is not.
-/// - `segment.chain_shape`: an aggregate over another one's result.
 #[cfg(feature = "tiforth")]
-pub(super) const CHAIN_CUTS: [&str; 4] = [
+pub(super) const CHAIN_CUTS: [&str; 3] = [
     "segment.chain_tasks",
     "segment.chain_declaration",
     "segment.chain_session",
-    "segment.chain_shape",
 ];
 
 /// How a node meets the segment below it.
@@ -608,16 +606,19 @@ enum Decision {
 
 #[cfg(feature = "tiforth")]
 impl Open {
-    /// The members a member over them joins into one fragment: those above
-    /// its aggregate, if it has one.
-    fn fragment(&self) -> &[Member] {
-        let aggregate = self
-            .members
-            .iter()
-            .rposition(|member| matches!(member.bound, BoundMember::Aggregate(_)));
-        &self.members[aggregate.map_or(0, |at| at + 1)..]
+    /// Its members above the last one that is `below`.
+    fn above(&self, below: impl Fn(&BoundMember) -> bool) -> &[Member] {
+        let last = self.members.iter().rposition(|member| below(&member.bound));
+        &self.members[last.map_or(0, |at| at + 1)..]
     }
 
+    /// The members a member over them joins into one fragment: those above
+    /// its top aggregate, if it has one.
+    fn fragment(&self) -> &[Member] {
+        self.above(|member| matches!(member, BoundMember::Aggregate(_)))
+    }
+
+    /// Its top aggregate.
     fn aggregate(&self) -> Option<&tiforth_sql_count::PlannedAggregate> {
         self.members
             .iter()
@@ -632,8 +633,8 @@ impl Open {
         self.aggregate().is_some()
     }
 
-    /// Whether its aggregate is a StreamAgg, which hands up groups while it
-    /// reads.
+    /// Whether its top aggregate is a StreamAgg, which hands up groups while
+    /// it reads.
     fn has_stream_agg(&self) -> bool {
         self.aggregate().is_some_and(|below| below.is_stream())
     }
@@ -641,15 +642,16 @@ impl Open {
     /// Whether a member evaluates session effects while the segment hands up
     /// rows: a HashAgg has read its whole input before.
     fn has_session_effects(&self) -> bool {
-        let running = if self.has_stream_agg() {
-            &self.members[..]
-        } else {
-            self.fragment()
-        };
-        running.iter().any(|member| match &member.bound {
-            BoundMember::Projection { binding, .. } => !binding.can_reopen(),
+        let hash_agg = |member: &BoundMember| match member {
+            BoundMember::Aggregate(aggregate) => !aggregate.is_stream(),
             _ => false,
-        })
+        };
+        self.above(hash_agg)
+            .iter()
+            .any(|member| match &member.bound {
+                BoundMember::Projection { binding, .. } => !binding.can_reopen(),
+                _ => false,
+            })
     }
 
     /// The bindings of its top fragment's Selections and Projections, from
@@ -694,9 +696,9 @@ impl Open {
         slots
     }
 
-    /// Whether the fragment runs several tasks: a Projection's native
-    /// executor has several workers, and neither a Limit nor an aggregate,
-    /// whose result one task emits, makes it one.
+    /// Whether a segment without an aggregate runs several tasks: a
+    /// Projection's native executor has several workers, and no Limit makes
+    /// it one.
     fn several_tasks(&self) -> bool {
         self.members.iter().any(|member| {
             matches!(&member.bound, BoundMember::Projection { tasks, .. } if tasks.tasks.get() > 1)
@@ -1066,9 +1068,6 @@ impl Cutter<'_> {
         input: &ExecutorMeta,
     ) -> Result<Join, DriverError> {
         if matches!(operator, Operator::HashAgg | Operator::StreamAgg) {
-            if open.has_aggregate() {
-                return Ok(Join::Cut("segment.chain_shape"));
-            }
             if operator == Operator::StreamAgg && open.several_tasks() {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
@@ -1170,8 +1169,9 @@ impl Cutter<'_> {
         }))
     }
 
-    /// The aggregate `plan` over the members of `open`, which become its
-    /// input pipes, as [`Self::chain`].
+    /// The aggregate `plan` over the members of `open`, as [`Self::chain`]:
+    /// those above the aggregate of `open`, or all of them without one,
+    /// become its input pipes.
     fn chain_aggregate(
         &self,
         plan: &PhysicalPlan,
@@ -1184,8 +1184,17 @@ impl Cutter<'_> {
         let Some(aggregate) = self.bind_aggregate(plan, input, Some(declared))? else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
+        // The tasks that emit the result of the one below read it for this
+        // one.
+        if open
+            .aggregate()
+            .is_some_and(|below| below.result_tasks() != aggregate.input_tasks())
+        {
+            return Ok(Join::Cut("segment.chain_tasks"));
+        }
         if aggregate.input_tasks().get() > 1 {
-            if open.has_limit() {
+            // The Limits over a HashAgg count its groups, in any order.
+            if open.has_limit() && !open.has_aggregate() {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
             // TiForth runs such a member on one task only, which its own
@@ -1539,19 +1548,10 @@ impl Segment {
         &'a self,
         root: &'a PhysicalPlan,
     ) -> Option<Vec<tiforth_sql_projection::FragmentMember<'a>>> {
-        Self::fragment_of(&self.nodes(root).ok()?, &self.members)
-    }
-
-    /// The fragment `members` of the nodes `nodes` with their bindings;
-    /// `None` when one is an aggregate.
-    fn fragment_of<'a>(
-        nodes: &[&'a PhysicalPlan],
-        members: &'a [Member],
-    ) -> Option<Vec<tiforth_sql_projection::FragmentMember<'a>>> {
-        nodes
-            .iter()
-            .copied()
-            .zip(members)
+        self.nodes(root)
+            .ok()?
+            .into_iter()
+            .zip(&self.members)
             .map(|(node, member)| match &member.bound {
                 BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
                     Some((node, Some(binding)))
@@ -1646,30 +1646,19 @@ pub(super) fn lower(
         .ok_or_else(|| internal("a TiForth segment root holds another segment"))?;
     let nodes = segment.nodes(root)?;
     let input_plan = only_child(nodes[nodes.len() - 1])?;
-    let aggregate =
-        segment
-            .members
-            .iter()
-            .enumerate()
-            .find_map(|(at, member)| match &member.bound {
-                BoundMember::Aggregate(aggregate) => Some((at, aggregate)),
-                _ => None,
-            });
     // Each member's edge, as its parent hands it, and the native input's.
     let mut edges = vec![edge];
     for (at, parent) in nodes.iter().copied().enumerate() {
         let child = nodes.get(at + 1).copied().unwrap_or(input_plan);
         let above = edges[at];
-        let (role, routes) = match (parent, aggregate) {
+        let (role, routes) = match parent {
             // The aggregate reads its reader itself, on an edge that grants
             // it no route; any other child is built on the HashAgg's own
             // child edge.
-            (PhysicalPlan::HashAgg(_), Some(_))
-                if matches!(child, PhysicalPlan::TableReader(_)) =>
-            {
+            PhysicalPlan::HashAgg(_) if matches!(child, PhysicalPlan::TableReader(_)) => {
                 (Role::RouteReader, RouteSet::EMPTY)
             }
-            (PhysicalPlan::HashAgg(agg), _) => (
+            PhysicalPlan::HashAgg(agg) => (
                 Role::HashAggChild {
                     parallel: native_hash_agg_workers(&agg.agg_funcs, ctx).is_some(),
                 },
@@ -1684,10 +1673,7 @@ pub(super) fn lower(
     let scoped =
         (reopen == Some(Reopen::ApplyInner)).then(|| ctx.clone().with_coprocessor_worker_scope());
     let ctx = scoped.as_ref().unwrap_or(ctx);
-    let Some((at, aggregate)) = aggregate else {
-        let members = segment
-            .fragment(root)
-            .ok_or_else(|| internal("a TiForth segment holds an unsupported member"))?;
+    if let Some(members) = segment.fragment(root) {
         let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
         let reopen = match reopen {
             Some(Reopen::ApplyInner) => Some(tiforth_sql_projection::FragmentReopen::ApplyInner),
@@ -1709,19 +1695,35 @@ pub(super) fn lower(
             ctx,
             state,
         );
-    };
-    let fragment = |nodes, members| {
-        Segment::fragment_of(nodes, members)
-            .ok_or_else(|| internal("a TiForth segment holds an unsupported member chain"))
-    };
-    let above = fragment(&nodes[..at], &segment.members[..at])?;
-    let members = fragment(&nodes[at + 1..], &segment.members[at + 1..])?;
+    }
+    // From the lowest up: each aggregate, and the members above it.
+    let mut aggregates: Vec<tiforth_sql_count::SegmentAggregate<'_>> = Vec::new();
+    let mut members = Vec::new();
+    for (&plan, member) in nodes.iter().zip(&segment.members).rev() {
+        let above = aggregates.last_mut().map(|aggregate| &mut aggregate.above);
+        match &member.bound {
+            BoundMember::Aggregate(planned) => {
+                aggregates.push(tiforth_sql_count::SegmentAggregate {
+                    plan,
+                    planned,
+                    above: Vec::new(),
+                });
+            }
+            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
+                above.unwrap_or(&mut members).push((plan, Some(binding)));
+            }
+            BoundMember::Limit { .. } => above.unwrap_or(&mut members).push((plan, None)),
+        }
+    }
+    // A fragment's members are listed root first.
+    members.reverse();
+    for aggregate in &mut aggregates {
+        aggregate.above.reverse();
+    }
     let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
     tiforth_sql_count::lower(
-        nodes[at],
         root,
-        aggregate,
-        &above,
+        &aggregates,
         &members,
         segment.chain_cut,
         child,

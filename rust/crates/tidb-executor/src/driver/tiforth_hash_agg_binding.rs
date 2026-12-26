@@ -791,7 +791,8 @@ fn bind_typed(
                 logical,
                 plan,
                 settings.time_zone,
-                settings.result_page_rows,
+                // Each execution sets its own (`BoundAggregate::with_page_rows`).
+                NonZeroUsize::MIN,
             )
             .and_then(|bound| bound.with_shape(shape))
             .map_err(|error| malformed(error.to_string()))?,

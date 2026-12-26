@@ -683,9 +683,9 @@ impl SinkOperator<TiForthTypes> for ResultSink {
     }
 }
 
-/// The aggregate's result, until a Limit among the result pipes has its
-/// rows. An aggregate that published none fails here: a driver would take
-/// it for a run without a result.
+/// The aggregate's result, until a Limit among the pipes it goes through has
+/// its rows. An aggregate that published none fails here: a driver would
+/// take it for a run without a result.
 struct ResultSource {
     source: Option<SharedSourceOp<TiForthTypes>>,
     proof: Arc<Proof>,
@@ -707,12 +707,48 @@ impl SourceOperator<TiForthTypes> for ResultSource {
         thread: ThreadId,
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let source = self.source.as_ref().ok_or_else(no_result)?;
-        let satisfied = |limit: &Arc<Limit>| limit.remaining_input() == 0;
-        if self.limits.iter().any(satisfied) {
+        if satisfied(&self.limits) {
             return Ok(OpOutput::Finished(None));
         }
         self.proof.output_calls.fetch_add(1, Ordering::Relaxed);
         source.source(ctx, thread)
+    }
+}
+
+/// Whether one of `limits` has its rows: what goes through it needs no more.
+pub(super) fn satisfied(limits: &[Arc<Limit>]) -> bool {
+    limits.iter().any(|limit| limit.remaining_input() == 0)
+}
+
+/// The native input, until a Limit above the StreamAggs that read it has its
+/// rows.
+struct LimitedInput {
+    input: SharedSourceOp<TiForthTypes>,
+    limits: Vec<Arc<Limit>>,
+}
+
+impl SourceOperator<TiForthTypes> for LimitedInput {
+    fn name(&self) -> &str {
+        self.input.name()
+    }
+
+    fn source(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        if satisfied(&self.limits) {
+            return Ok(OpOutput::Finished(None));
+        }
+        self.input.source(ctx, thread)
+    }
+
+    fn frontend(&self) -> Vec<broken_pipeline::TaskGroup<TiForthTypes>> {
+        self.input.frontend()
+    }
+
+    fn backend(&self) -> Option<broken_pipeline::TaskGroup<TiForthTypes>> {
+        self.input.backend()
     }
 }
 
@@ -785,6 +821,15 @@ impl BoundAggregate {
         }
     }
 
+    /// It with result pages of at most `rows` rows. A ScalarAgg has one row,
+    /// and an OrderedAgg's pages stay small (`ORDERED_PAGE_ROWS`).
+    pub(super) fn with_page_rows(self, rows: NonZeroUsize) -> Self {
+        match self {
+            Self::Single(bound) => Self::Single(bound.with_output_page_rows(rows)),
+            bound => bound,
+        }
+    }
+
     /// The tasks that consume its input, and those that merge it.
     pub(super) fn tasks(&self) -> (NonZeroUsize, NonZeroUsize) {
         const ONE: NonZeroUsize = NonZeroUsize::MIN;
@@ -804,82 +849,142 @@ impl BoundAggregate {
     }
 }
 
-/// An aggregate's run as its driver takes it: the pipelines, in order, from
-/// the native input to the host.
-pub(super) struct Stages {
-    /// The pipes below the aggregate and the aggregate they feed. `None` for
-    /// an OrderedAgg, which is a pipe of `result`.
-    pub(super) breaker: Option<Breaker<TiForthTypes>>,
-    /// The pipes of the pipeline whose rows the host receives.
-    pub(super) result: Vec<SharedPipeOp<TiForthTypes>>,
-    /// Those the input tasks finish (`SpillKind::Spilling`).
+/// One aggregate of a segment, opened, for [`stages`].
+pub(super) struct OpenAggregate<'a> {
+    pub(super) bound: &'a BoundAggregate,
+    /// The pipes below it, up to the aggregate below or the native input,
+    /// and the Limits among them that its source stops for.
+    pub(super) input: Vec<SharedPipeOp<TiForthTypes>>,
+    pub(super) limits: Vec<Arc<Limit>>,
+    pub(super) memory: HostMemory,
+    pub(super) spill: Option<SpillBinding>,
+    pub(super) proof: Arc<Proof>,
+}
+
+/// A HashAgg or a ScalarAgg in a segment's run, which has its whole input
+/// before it hands up a row.
+struct Stage {
+    breaker: Breaker<TiForthTypes>,
+    /// The tasks that consume its input.
+    tasks: NonZeroUsize,
+    /// Those these tasks finish (`SpillKind::Spilling`).
     generations: Option<Arc<SpillGenerations>>,
 }
 
-/// The stages of `bound`. The tasks that consume its input run `input`, the
-/// pipes below it. The tasks that merge it run `result`, the pipes above it
-/// in its segment, with the Limits `limits` among them: once one has its
-/// rows, a breaker hands up no more, and the driver of an OrderedAgg reads no
-/// more.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn stages(
-    bound: &BoundAggregate,
-    mut input: Vec<SharedPipeOp<TiForthTypes>>,
-    memory: HostMemory,
-    spill: Option<SpillBinding>,
+/// A segment's run as its driver takes it: the pipelines, in order, from the
+/// native input to the host. Each stage reads the result of the one before
+/// it. An OrderedAgg is no stage: it is a pipe of the pipeline it stands in.
+pub(super) struct Stages {
+    stages: Vec<Stage>,
+    /// The pipes of the pipeline whose rows the host receives.
     result: Vec<SharedPipeOp<TiForthTypes>>,
+    /// The Limits above the OrderedAggs that read the native input: once one
+    /// has its rows, the driver reads no more.
     limits: Vec<Arc<Limit>>,
-    proof: &Arc<Proof>,
+}
+
+impl Stages {
+    /// The Limits its driver stops reading the native input for.
+    pub(super) fn input_limits(&self) -> &[Arc<Limit>] {
+        &self.limits
+    }
+
+    /// For the driver of one task: its breakers and its result pipes.
+    pub(super) fn serial(self) -> (Vec<Breaker<TiForthTypes>>, Vec<SharedPipeOp<TiForthTypes>>) {
+        let breakers = self.stages.into_iter().map(|stage| stage.breaker);
+        (breakers.collect(), self.result)
+    }
+}
+
+/// The stages of `aggregates`, the lowest first. The tasks that consume an
+/// aggregate's input run the pipes below it; those that merge the top one
+/// run `result`, the pipes above it, with the Limits `limits` among them.
+pub(super) fn stages(
+    aggregates: Vec<OpenAggregate<'_>>,
+    result: Vec<SharedPipeOp<TiForthTypes>>,
+    mut limits: Vec<Arc<Limit>>,
     statement: &crate::StatementMemory,
 ) -> Result<Stages, ArrowError> {
-    let statement = statement.clone();
-    let check = move || check_statement(&statement);
-    input.push(Arc::new(InputRows(proof.clone())));
-    let mut generations = None;
-    let sink = match bound {
-        BoundAggregate::Ordered(bound) => {
-            input.push(bound.pipe::<TiForthTypes>(0, memory, check)?);
-            input.extend(result);
-            return Ok(Stages {
-                breaker: None,
-                result: input,
-                generations,
-            });
-        }
-        BoundAggregate::Scalar(bound) => bound.sink_with_cancel::<TiForthTypes>(memory, check)?,
-        BoundAggregate::Single(bound) => match spill {
-            Some(SpillBinding::Serial(spill)) => {
-                // The native serial position runs one task
-                // (`tiforth_tasks`); `serial_spill` takes no other.
-                if bound.input_tasks() != NonZeroUsize::MIN {
-                    return Err(ArrowError::host("serial spill runs one input task"));
+    // The Limits each aggregate's result goes through before the next breaker
+    // or the host, from the top one down, and then the native input's.
+    let mut above = Vec::with_capacity(aggregates.len());
+    for aggregate in aggregates.iter().rev() {
+        let mut below = aggregate.limits.clone();
+        // A breaker has its whole input before a Limit above it counts a row,
+        // but for a Limit of no rows nothing below it runs.
+        let ordered = matches!(aggregate.bound, BoundAggregate::Ordered(_));
+        let reaches = |limit: &&Arc<Limit>| ordered || limit.remaining_input() == 0;
+        below.extend(limits.iter().filter(reaches).cloned());
+        above.push(std::mem::replace(&mut limits, below));
+    }
+    let mut stages = Vec::with_capacity(aggregates.len());
+    // Of the pipeline that the next breaker, or the host, takes the rows of.
+    let mut pipes = Vec::new();
+    for (aggregate, above) in aggregates.into_iter().zip(above.into_iter().rev()) {
+        let OpenAggregate {
+            bound,
+            input,
+            memory,
+            spill,
+            proof,
+            ..
+        } = aggregate;
+        let statement = statement.clone();
+        let check = move || check_statement(&statement);
+        pipes.extend(input);
+        pipes.push(Arc::new(InputRows(proof.clone())) as SharedPipeOp<TiForthTypes>);
+        let mut generations = None;
+        let sink = match bound {
+            BoundAggregate::Ordered(bound) => {
+                pipes.push(bound.pipe::<TiForthTypes>(0, memory, check)?);
+                continue;
+            }
+            BoundAggregate::Scalar(bound) => {
+                bound.sink_with_cancel::<TiForthTypes>(memory, check)?
+            }
+            BoundAggregate::Single(bound) => match spill {
+                Some(SpillBinding::Serial(spill)) => {
+                    // The native serial position runs one task
+                    // (`tiforth_tasks`); `serial_spill` takes no other.
+                    if bound.input_tasks() != NonZeroUsize::MIN {
+                        return Err(ArrowError::host("serial spill runs one input task"));
+                    }
+                    bound.sink_with_serial_spill::<TiForthTypes>(memory, spill, check)?
                 }
-                bound.sink_with_serial_spill::<TiForthTypes>(memory, spill, check)?
-            }
-            Some(SpillBinding::Spilling(spill, finished)) => {
-                generations = Some(finished);
-                bound.sink_with_spill::<TiForthTypes>(memory, spill, check)?
-            }
-            None => bound.sink_with_cancel::<TiForthTypes>(memory, check)?,
-        },
-    };
-    let sink = Arc::new(ResultSink {
-        sink,
-        proof: proof.clone(),
-        limits,
-    });
+                Some(SpillBinding::Spilling(spill, finished)) => {
+                    generations = Some(finished);
+                    bound.sink_with_spill::<TiForthTypes>(memory, spill, check)?
+                }
+                None => bound.sink_with_cancel::<TiForthTypes>(memory, check)?,
+            },
+        };
+        let sink = Arc::new(ResultSink {
+            sink,
+            proof,
+            limits: above,
+        });
+        stages.push(Stage {
+            breaker: Breaker {
+                pipes: std::mem::take(&mut pipes),
+                sink,
+            },
+            tasks: bound.tasks().0,
+            generations,
+        });
+    }
+    pipes.extend(result);
     Ok(Stages {
-        breaker: Some(Breaker { pipes: input, sink }),
-        result,
-        generations,
+        stages,
+        result: pipes,
+        limits,
     })
 }
 
-/// The producer of an aggregate on several tasks: runs `stages` from the
-/// native `input` to the SQL outlet.
+/// The producer of a segment of several tasks: runs `stages` from the native
+/// `input` to the SQL outlet, the last pipeline on `result_tasks` tasks.
 pub(super) async fn produce(
     stages: Stages,
-    (input_tasks, result_tasks): (NonZeroUsize, NonZeroUsize),
+    result_tasks: NonZeroUsize,
     input: SharedSourceOp<TiForthTypes>,
     memory: HostMemory,
     host: &RunHost,
@@ -887,20 +992,27 @@ pub(super) async fn produce(
     let context = context::<TiForthTypes>();
     let outlet = host.outlet::<TiForthTypes>(result_tasks.get(), &memory, None);
     let mut source = input;
-    if let Some(Breaker { pipes, sink }) = stages.breaker {
-        if let Some(generations) = stages.generations {
+    if !stages.limits.is_empty() {
+        source = Arc::new(LimitedInput {
+            input: source,
+            limits: stages.limits,
+        });
+    }
+    for stage in stages.stages {
+        if let Some(generations) = stage.generations {
             source = Arc::new(SpillingInput {
                 input: source,
                 generations,
             });
         }
+        let Breaker { pipes, sink } = stage.breaker;
         let feed = Pipeline::new(
             "statement aggregate input",
             vec![PipelineChannel::new(source, pipes)],
             sink,
         );
         source = host
-            .run(&feed, input_tasks.get(), &context)
+            .run(&feed, stage.tasks.get(), &context)
             .await?
             .ok_or_else(no_result)?;
     }
