@@ -277,7 +277,7 @@ impl SourceOperator<TiForthTypes> for TracedInput {
                 .event(format_args!("phase=read event=blocked task={task}")),
             OpOutput::SourcePipeHasMore(page) => {
                 if self.trace.enabled {
-                    let page = page.page();
+                    let page = page.page().dense_part();
                     let keys = self.keys.map(|slot| {
                         page.column(slot)
                             .as_any()

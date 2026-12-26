@@ -3697,11 +3697,14 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                         ProgramError::PendingBatch.into(),
                     ));
                 }
-                let objects = metadata_bytes(batch.page());
+                // This host offers no constant column, so the dense part is
+                // the whole page, here and in the output.
+                let page = batch.page().dense_part();
+                let objects = metadata_bytes(page);
                 let metadata = retain(objects.0, PROJECTION_INPUT_OBJECTS)?;
                 (
                     RetainedSqlPage {
-                        batch: batch.page().clone(),
+                        batch: page.clone(),
                         metadata: Some(metadata),
                     },
                     Some(batch),
@@ -3743,7 +3746,7 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                 )));
             }
         };
-        let (output_bytes, output_columns) = metadata_bytes(output.page());
+        let (output_bytes, output_columns) = metadata_bytes(output.page().dense_part());
         let transferred = output_columns
             .iter()
             .filter(|(column, _)| input_columns.contains_key(column))
@@ -3759,7 +3762,7 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
             .as_mut()
             .expect("a projection input charges its objects")
             .transfer_to(&mut metadata, transferred);
-        self.outputs.remember(output.page(), metadata);
+        self.outputs.remember(output.page().dense_part(), metadata);
         if ahead {
             ahead_of_error.store(true, Ordering::Relaxed);
             return Ok(OpOutput::SourcePipeHasMore(output));

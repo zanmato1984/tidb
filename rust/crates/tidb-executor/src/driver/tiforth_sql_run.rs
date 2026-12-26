@@ -3809,7 +3809,7 @@ mod tests {
             input: Option<Batch>,
         ) -> Result<OpOutput<Batch>, ArrowError> {
             let page = input.expect("an input page");
-            Ok(if (self.0)(value(page.page())) {
+            Ok(if (self.0)(value(page.page().dense_part())) {
                 OpOutput::PipeEven(page)
             } else {
                 OpOutput::PipeSinkNeedsMore
@@ -4532,7 +4532,7 @@ mod tests {
             input: Option<Batch>,
         ) -> Result<OpOutput<Batch>, ArrowError> {
             let page = input.expect("an input page");
-            if value(page.page()) == 1 {
+            if value(page.page().dense_part()) == 1 {
                 let _ = lock(&self.inside).send(());
                 let _ = lock(&self.release).recv_timeout(TIMEOUT);
             }
@@ -5045,7 +5045,7 @@ mod tests {
             let OpOutput::SourcePipeHasMore(page) = run.source(0).unwrap() else {
                 panic!("expected one completed page");
             };
-            assert_eq!(value(page.page()), expected);
+            assert_eq!(value(page.page().dense_part()), expected);
         };
 
         let first = blocked();
@@ -5113,7 +5113,7 @@ mod tests {
             input: Option<Batch>,
         ) -> Result<OpOutput<Batch>, ArrowError> {
             let page = input.expect("an input page");
-            match value(page.page()) {
+            match value(page.page().dense_part()) {
                 1 => {
                     let _ = lock(&self.inside).send(());
                     let _ = lock(&self.release).recv_timeout(TIMEOUT);

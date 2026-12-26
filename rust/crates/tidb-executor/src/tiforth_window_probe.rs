@@ -142,7 +142,9 @@ impl Observed {
             | OpOutput::SourcePipeHasMore(page)
             | OpOutput::Finished(Some(page)) => {
                 events.outputs.push(page.len());
-                events.output_owners.push(Arc::downgrade(page.page()));
+                events
+                    .output_owners
+                    .push(Arc::downgrade(page.page().dense_part()));
                 events.result_field.get_or_insert_with(|| {
                     let schema = page.schema();
                     let field = schema.fields().last().unwrap();
@@ -171,7 +173,9 @@ impl PipeOperator<TiForthTypes> for Observed {
         if let Some(page) = &input {
             let mut events = self.probe.events.lock().unwrap();
             events.inputs.push(page.len());
-            events.input_owners.push(Arc::downgrade(page.page()));
+            events
+                .input_owners
+                .push(Arc::downgrade(page.page().dense_part()));
         }
         if std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on") {
             eprintln!(
