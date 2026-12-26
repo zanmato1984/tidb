@@ -527,6 +527,9 @@ pub fn retain_bytes(
     bytes: usize,
     site: SiteId,
 ) -> Result<RetainedBytes, MemoryError> {
+    // Host parity records a refusal at `site` (`record_refusal`).
+    #[cfg(not(any(test, feature = "test-util")))]
+    let _ = site;
     let bytes = i64::try_from(bytes).map_err(|_| MemoryError::InvalidLayout)?;
     let account = statement.tiforth_account();
     let mut origin = Origin {
