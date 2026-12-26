@@ -228,7 +228,7 @@ impl Observed {
             | OpOutput::SourcePipeHasMore(page)
             | OpOutput::Finished(Some(page)) => {
                 pages.output_sizes.push(page.len());
-                pages.outputs.push(Arc::downgrade(page.page()));
+                pages.outputs.push(Arc::downgrade(page.page().dense_part()));
             }
             OpOutput::PipeYield => {
                 pages.yields += 1;
@@ -258,7 +258,7 @@ impl PipeOperator<TiForthTypes> for Observed {
         if let Some(input) = &input {
             let mut pages = self.probe.pages.lock().unwrap();
             pages.input_sizes.push(input.len());
-            pages.inputs.push(Arc::downgrade(input.page()));
+            pages.inputs.push(Arc::downgrade(input.page().dense_part()));
         }
         let output = self.pipe.pipe(ctx, task, input)?;
         self.output(&output);

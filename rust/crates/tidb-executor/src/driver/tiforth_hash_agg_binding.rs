@@ -844,8 +844,8 @@ fn test_page_memory() -> (crate::StatementMemory, tiforth_memory::HostMemory) {
     (statement, memory)
 }
 
-/// `SUM(5)` and `MAX(NULL)`: each value is one column of a full page, made
-/// at the opening's first page. Later pages, longer ones included, slice it.
+/// `SUM(5)` and `MAX(NULL)`: each value is a constant column of every page,
+/// made at the opening's first page.
 #[test]
 fn values_make_their_columns_once_an_opening() {
     use tidb_exprctx::NoColumns;
@@ -897,7 +897,7 @@ fn values_make_their_columns_once_an_opening() {
         binding.schema.clone(),
         binding.native.clone(),
     );
-    let columns = product::ValueColumns::new(values, 8, memory);
+    let columns = product::ValueColumns::new(values, memory);
     let mut first = None;
     for rows in [3, 8, 1] {
         let mut chunk = Chunk::new(&binding.native, 8, 8);
@@ -913,20 +913,15 @@ fn values_make_their_columns_once_an_opening() {
         let output = columns.append(&tiforth_operator::Batch::all(page)).unwrap();
         let output = output.page();
         assert_eq!(output.num_rows(), rows as usize);
-        assert_eq!(output.column(2).null_count(), rows as usize);
-        let fives = output.column(1);
-        assert_eq!(fives.null_count(), 0);
-        let data = fives.to_data();
-        assert_eq!(
-            data.buffers()[0].typed_data::<i64>()[data.offset()..][..rows as usize],
-            vec![5; rows as usize]
-        );
-        let start = data.buffers()[0].as_ptr();
-        assert_eq!(
-            *first.get_or_insert(start),
-            start,
-            "one array for every page"
-        );
+        assert!(!output.column(0).is_constant());
+        let (fives, nulls) = (output.column(1), output.column(2));
+        assert!(fives.is_constant() && nulls.is_constant());
+        assert_eq!(nulls.into_array().null_count(), 1);
+        let fives = fives.into_array();
+        let words = fives.as_any().downcast_ref::<arrow_array::Int64Array>();
+        assert_eq!(words.unwrap().values(), &[5]);
+        let first = first.get_or_insert_with(|| fives.clone());
+        assert!(Arc::ptr_eq(first, fives), "one array for every page");
     }
 }
 
