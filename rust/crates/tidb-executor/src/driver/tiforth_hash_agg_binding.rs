@@ -643,8 +643,7 @@ fn bind_typed(
     let child_columns = fields.len();
     for (at, ty) in lifted.native.iter().enumerate() {
         fields.push(LogicalField {
-            // No child column has it: a repeated slot's id names an earlier one.
-            id: u64::MAX - at as u64,
+            id: (child_columns + at) as u64,
             name: "value",
             nullable: true,
             sql_type: field_type(ty)

@@ -217,15 +217,11 @@ pub enum LiteralRule {
     Unrepresentable,
 }
 
-/// The column does not name the matching slot of the reader layout.
+/// The column has no slot in the reader layout, or one of another type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotRule {
     /// The column's index is negative or past the reader layout.
     Index,
-    /// A virtual (generated) column has no stored slot.
-    Virtual,
-    /// The slot holds another column.
-    Identity,
     /// The slot's SQL type or nullability differs from the column's.
     Declaration,
 }
@@ -1767,38 +1763,13 @@ fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &Fiel
     // `declared`, which the callers derive from `field`.
 }
 
-/// Native unique IDs are nonnegative i64. A repeated slot uses the high
-/// bit and two plan indices so that binding can still validate the identity
-/// against the first slot, even for three or more references.
-pub fn input_field_id(unique_id: i64, first: usize, index: usize) -> Option<u64> {
-    let id = u64::try_from(unique_id).ok()?;
-    if first == index {
-        return Some(id);
-    }
-    if first > index || first > i32::MAX as usize {
-        return None;
-    }
-    Some((1 << 63) | ((first as u64) << 32) | u64::from(u32::try_from(index).ok()?))
-}
-
+/// The reader slot of `column`: its index decides, as in the native
+/// evaluator.
 fn slot(column: &Column, schema: LogicalSchema<'_>) -> Result<usize, Refusal> {
     let refuse = |rule| Refusal::ColumnSlot(Site::UNLOCATED, rule);
     let index = usize::try_from(column.index).map_err(|_| refuse(SlotRule::Index))?;
     let field = schema.fields().get(index).ok_or(refuse(SlotRule::Index))?;
     let ty = column_type(column)?;
-    if column.virtual_expr.is_some() {
-        return Err(refuse(SlotRule::Virtual));
-    }
-    let first = if field.id >> 63 == 0 {
-        index
-    } else {
-        ((field.id >> 32) & 0x7fff_ffff) as usize
-    };
-    if input_field_id(column.unique_id, first, index) != Some(field.id)
-        || u64::try_from(column.unique_id).ok() != Some(schema.fields()[first].id)
-    {
-        return Err(refuse(SlotRule::Identity));
-    }
     // Every TiForth input is declared nullable, where the plan's column is
     // NOT NULL too ([`column_type`]).
     if field.sql_type != ty.sql_type || field.nullable != ty.nullable {
@@ -2599,35 +2570,38 @@ mod tests {
         }
     }
 
+    /// The index names the slot, for a virtual column and for one column the
+    /// reader hands up twice too.
     #[test]
-    fn repeated_input_slots_still_validate_the_planner_identity() {
-        let ty = FieldType::new(FieldTypeCode::LongLong);
-        let make_field = |id| LogicalField {
+    fn a_column_reads_the_slot_of_its_index() {
+        let bigint = FieldType::new(FieldTypeCode::LongLong);
+        let double = FieldType::new(FieldTypeCode::Double);
+        let fields = [(0, &bigint), (1, &bigint), (2, &double)].map(|(id, ty)| LogicalField {
             id,
             name: "",
-            sql_type: field_type(&ty).unwrap(),
+            sql_type: field_type(ty).unwrap(),
             nullable: true,
-        };
-        let fields = [
-            1,
-            10,
-            input_field_id(10, 1, 2).unwrap(),
-            input_field_id(10, 1, 3).unwrap(),
-        ]
-        .map(make_field);
+        });
         let input = LogicalSchema::new(&fields).unwrap();
-        for index in 1..=3 {
-            let mut col = Column::new(10, ty.clone());
-            col.index = index;
-            assert_eq!(slot(&col, input).unwrap(), index as usize);
-            col.unique_id = 1;
-            assert!(matches!(
-                slot(&col, input),
-                Err(Refusal::ColumnSlot(_, SlotRule::Identity))
-            ));
+        let mut column = Column::new(10, bigint);
+        for virtual_expr in [None, Some(Expression::Column(column.clone()))] {
+            column.virtual_expr = virtual_expr.map(Box::new);
+            for index in 0..2 {
+                column.index = index;
+                assert_eq!(slot(&column, input).unwrap(), index as usize);
+            }
         }
-        assert_eq!(input_field_id(-1, 1, 2), None);
-        assert_eq!(input_field_id(10, 2, 1), None);
+        for (index, expected) in [
+            (-1, SlotRule::Index),
+            (3, SlotRule::Index),
+            (2, SlotRule::Declaration),
+        ] {
+            column.index = index;
+            match slot(&column, input) {
+                Err(Refusal::ColumnSlot(_, rule)) => assert_eq!(rule, expected, "{index}"),
+                other => panic!("{index}: {other:?}"),
+            }
+        }
     }
 
     #[test]

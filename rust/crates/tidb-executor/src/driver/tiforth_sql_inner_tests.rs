@@ -577,7 +577,7 @@ fn a_different_child_schema_is_rejected_closed_and_does_not_rebind() {
     let (binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let mut other = meta.schema().clone();
-    other.columns[0].unique_id += 100;
+    other.columns[0].orig_name = "other".into();
     let other = ExecutorMeta::new(other, 1, 32, 32);
     let mut children = [
         ChildRows::new(&meta, &counts, 0),

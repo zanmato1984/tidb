@@ -12,7 +12,6 @@ use arrow_array::{
 };
 use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -85,18 +84,13 @@ pub(super) fn input_fields_from<'a>(
     if columns.len() != types.len() {
         return tiforth_routes::decline_as("R24", "input.column_count");
     }
-    // The planner can carry one aggregate twice, once as the displayed
-    // output and once for ORDER BY. Both slots retain the column identity.
-    let mut first = HashMap::new();
     columns
         .iter()
         .zip(types)
         .enumerate()
         .map(|(index, (col, ty))| {
-            let original = *first.entry(col.unique_id).or_insert(index);
             Some(LogicalField {
-                id: tiforth_binding::input_field_id(col.unique_id, original, index)
-                    .or_decline_as("R24", "input.field_id")?,
+                id: index as u64,
                 name: &col.orig_name,
                 nullable: true,
                 sql_type: resolve(ty).or_decline_as("R24", "input.field_type")?,
@@ -180,15 +174,11 @@ pub(super) fn page_schema(input: LogicalSchema<'_>) -> SchemaRef {
 }
 
 /// `fields` as the logical schema a binder reads, where TiForth can declare
-/// it (R24): a field TiForth cannot type or two fields with one id decline.
+/// it (R24).
 fn declared_input<'a>(fields: &'a [LogicalField<'a>]) -> Option<LogicalSchema<'a>> {
-    match LogicalSchema::new(fields) {
-        Ok(schema) => Some(schema),
-        Err(tiforth_types::ErrorCode::DuplicateFieldId) => {
-            tiforth_routes::decline_as("R24", "input.field_id")
-        }
-        Err(_) => tiforth_routes::decline_as("R24", "input.field_type"),
-    }
+    LogicalSchema::new(fields)
+        .ok()
+        .or_decline_as("R24", "input.field_type")
 }
 
 /// Whether TiForth declares the child output `input_schema` with result
@@ -380,14 +370,14 @@ fn limit_columns_pipe(columns: LimitColumns) -> Option<SharedPipeOp<TiForthTypes
 
 /// The output a fragment member hands the member above it, as TiForth
 /// declares it inside the fragment (#refine:#189 C1b; survey 4.2 step 2c):
-/// per output the field id (the plan column's, as `input_fields_from` makes
-/// it), its name and declared SQL type (the binder checks a column against
-/// its plan declaration, `tiforth_binding::slot`), its physical layout, and
-/// whether it is computed rather than a native input cell passed through.
+/// per output its name and declared SQL type (the binder checks a column
+/// against its plan declaration, `tiforth_binding::slot`), its physical
+/// layout, and whether it is computed rather than a native input cell passed
+/// through.
 /// Every field is nullable: the member above sees physical validity.
 #[derive(Clone, Debug)]
 pub(super) struct MemberOutput {
-    fields: Vec<(u64, String, tiforth_types::SqlType)>,
+    fields: Vec<(String, tiforth_types::SqlType)>,
     layouts: Vec<PhysicalLayout>,
     computed: Vec<bool>,
 }
@@ -400,8 +390,9 @@ impl MemberOutput {
     pub(super) fn logical_fields(&self) -> Vec<LogicalField<'_>> {
         self.fields
             .iter()
-            .map(|(id, name, sql_type)| LogicalField {
-                id: *id,
+            .enumerate()
+            .map(|(index, (name, sql_type))| LogicalField {
+                id: index as u64,
                 name,
                 sql_type: *sql_type,
                 nullable: true,
@@ -430,21 +421,11 @@ impl MemberOutput {
             )
     }
 
-    /// What a Limit over it that hands up `columns` hands the member above:
-    /// `output` is the Limit's schema.
-    pub(super) fn limited(&self, columns: &[usize], output: &Schema) -> Option<Self> {
-        let mut first = HashMap::new();
-        let fields = output
-            .columns
+    /// What a Limit over it that hands up `columns` hands the member above.
+    pub(super) fn limited(&self, columns: &[usize]) -> Option<Self> {
+        let fields = columns
             .iter()
-            .zip(columns)
-            .enumerate()
-            .map(|(index, (column, &at))| {
-                let original = *first.entry(column.unique_id).or_insert(index);
-                let id = tiforth_binding::input_field_id(column.unique_id, original, index)?;
-                let (_, name, sql_type) = self.fields.get(at)?;
-                Some((id, name.clone(), *sql_type))
-            })
+            .map(|&at| self.fields.get(at).cloned())
             .collect::<Option<Vec<_>>>()?;
         // No layouts at all are the default ones.
         let layout = |&at: &usize| self.layouts.get(at).copied().unwrap_or_default();
@@ -467,7 +448,7 @@ impl MemberOutput {
             computed: vec![false; fields.len()],
             fields: fields
                 .iter()
-                .map(|field| (field.id, field.name.to_owned(), field.sql_type))
+                .map(|field| (field.name.to_owned(), field.sql_type))
                 .collect(),
             layouts,
         })
@@ -547,21 +528,18 @@ impl PlannedBinding {
         if schema.columns.len() != outputs.len() {
             return None;
         }
-        let mut first = HashMap::new();
         let mut declared = MemberOutput {
             fields: Vec::with_capacity(outputs.len()),
             layouts: Vec::with_capacity(outputs.len()),
             computed: self.computed_outputs.clone(),
         };
-        for (index, (column, (name, bound))) in schema.columns.iter().zip(outputs).enumerate() {
-            let original = *first.entry(column.unique_id).or_insert(index);
-            let id = tiforth_binding::input_field_id(column.unique_id, original, index)?;
+        for (column, (name, bound)) in schema.columns.iter().zip(outputs) {
             let sql_type = field_type(column.ret_type.as_ref()?)?;
             if bound.result_type().sql_type != sql_type {
                 return None;
             }
             // The name its pages carry, which an aggregate over it checks.
-            declared.fields.push((id, name.clone(), sql_type));
+            declared.fields.push((name.clone(), sql_type));
             declared.layouts.push(bound.physical_layout());
         }
         Some(declared)
@@ -669,18 +647,22 @@ pub(super) fn fragment_binding(
                     columns: Some(columns),
                     ..
                 } => {
-                    let schema = super::tiforth_segments::executor_schema(plan)?;
                     let below = stages.iter().rev().find_map(|stage| stage.output.as_ref());
                     let declared = match below {
-                        Some(below) => below.declared.limited(columns, &schema),
+                        Some(below) => below.declared.limited(columns),
                         None => MemberOutput::of_input(input.schema(), input.ret_field_types())
-                            .and_then(|input| input.limited(columns, &schema)),
+                            .and_then(|input| input.limited(columns)),
                     };
                     Some(StageOutput {
                         declared: declared.ok_or_else(|| {
                             internal("a TiForth fragment member below another declared no output")
                         })?,
-                        meta: limit_meta(ctx, plan, limit.count, schema),
+                        meta: limit_meta(
+                            ctx,
+                            plan,
+                            limit.count,
+                            super::tiforth_segments::executor_schema(plan)?,
+                        ),
                     })
                 }
                 _ => None,
@@ -5683,7 +5665,7 @@ mod carried_page_tests {
     fn physical_validity_schema_relaxes_only_not_null_fields_that_store_a_null() {
         let declared = Arc::new(ArrowSchema::new_with_metadata(
             bigints([false, true]).fields().clone(),
-            HashMap::from([("schema".to_owned(), "declared".to_owned())]),
+            std::collections::HashMap::from([("schema".to_owned(), "declared".to_owned())]),
         ));
         let asked = std::cell::RefCell::new(Vec::new());
         let kept = physical_validity_schema(&declared, |index| {

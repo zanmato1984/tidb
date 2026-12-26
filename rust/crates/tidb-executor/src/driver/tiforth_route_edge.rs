@@ -355,9 +355,10 @@ pub(super) fn child_edge(
     let mut grants = RouteSet::EMPTY;
     match (parent, role) {
         (PhysicalPlan::Projection(projection), Role::Child) => {
-            let direct = projection.exprs.iter().all(
-                |expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()),
-            );
+            let direct = projection
+                .exprs
+                .iter()
+                .all(|expr| matches!(expr, Expression::Column(_)));
             let to_selection = matches!(child, PhysicalPlan::Selection(_));
             let to_projection = matches!(child, PhysicalPlan::Projection(_));
             let to_join = matches!(child, PhysicalPlan::HashJoin(_));

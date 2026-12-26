@@ -1443,7 +1443,7 @@ fn handed_up(
         BoundMember::Limit { .. } => {
             let output = executor_schema(plan).ok()?;
             match tiforth_sql_projection::limit_columns(&output, input)? {
-                Some(columns) => read.limited(&columns, &output),
+                Some(columns) => read.limited(&columns),
                 None => Some(read),
             }
         }

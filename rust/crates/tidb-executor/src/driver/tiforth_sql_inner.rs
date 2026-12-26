@@ -229,7 +229,7 @@ impl Charges {
 pub(super) struct Expressions {
     operators: Vec<Operator>,
     pub(super) charges: Charges,
-    fields: Vec<(u64, String, tiforth_types::SqlType, bool)>,
+    fields: Vec<(String, tiforth_types::SqlType, bool)>,
 }
 
 enum Operator {
@@ -303,7 +303,7 @@ impl Expressions {
         let fields = input
             .fields()
             .iter()
-            .map(|f| (f.id, f.name.to_owned(), f.sql_type, f.nullable))
+            .map(|f| (f.name.to_owned(), f.sql_type, f.nullable))
             .collect();
         Ok(Self {
             operators,
@@ -349,11 +349,11 @@ impl Expressions {
         if !self
             .fields
             .iter()
-            .map(|(id, name, ty, nul)| (*id, name.as_str(), *ty, *nul))
+            .map(|(name, ty, nul)| (name.as_str(), *ty, *nul))
             .eq(input
                 .fields()
                 .iter()
-                .map(|f| (f.id, f.name, f.sql_type, f.nullable)))
+                .map(|f| (f.name, f.sql_type, f.nullable)))
         {
             return Err(ExecError::internal(
                 "TiForth inner child changed its bound fields",
