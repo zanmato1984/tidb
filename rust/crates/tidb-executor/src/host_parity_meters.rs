@@ -4393,10 +4393,10 @@ fn route_limit_reads_at_native_concurrency() {
 
 // With `tidb_streamagg_concurrency` above 1 a StreamAgg over a Sort becomes
 // a Shuffle whose workers each build their own StreamAgg and the Projection
-// that casts SUM's argument. Both run in TiForth in each worker, over a
-// native Sort (`tiforth_shuffle_stream_agg_tests` has the other shapes below
-// a Shuffle), and so does the Projection above the native Shuffle. At
-// concurrency 1 the same statement runs without a Shuffle.
+// that casts SUM's argument. Both run in TiForth in each worker, as one
+// segment over a native Sort (`tiforth_shuffle_stream_agg_tests` has the
+// other shapes below a Shuffle), and so does the Projection above the native
+// Shuffle. At concurrency 1 the same statement runs without a Shuffle.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the stream agg route switch set"]
@@ -4453,21 +4453,26 @@ fn shuffle_workers_run_in_tiforth() {
             let [shuffle] = ids("Shuffle native")[..] else {
                 panic!("one Shuffle: {events:#?}");
             };
-            // One Projection reads the Shuffle; the others are the workers'.
+            // One Projection reads the Shuffle; the others are members of
+            // the workers' segments.
             assert_eq!(opened(" Projection native"), 0, "{events:#?}");
-            let projections = ids("Projection tiforth");
-            assert_eq!(projections.len(), 1 + concurrency, "{events:#?}");
-            let above = projections.iter().filter(|projection| {
+            let [projection] = ids("Projection tiforth")[..] else {
+                panic!("one Projection above the Shuffle: {events:#?}");
+            };
+            assert!(
                 events.contains(&format!(
                     "TiForth experimental SQL Projection opened reader={shuffle} projection={projection} outputs=3"
-                ))
-            });
-            assert_eq!(above.count(), 1, "{events:#?}");
+                )),
+                "{events:#?}"
+            );
+            let aggregate = ids("StreamAgg tiforth")[0];
+            let members = ids(&format!("Projection tiforth in={aggregate}"));
+            assert_eq!(members.len(), concurrency, "{events:#?}");
             let routes = events.iter().filter(|event| {
                 (event.starts_with("open_plan ")
-                    && event.ends_with(" tiforth")
-                    && !event.ends_with(" StreamAgg tiforth")
-                    && !event.ends_with(" Projection tiforth"))
+                    && event.contains(" tiforth")
+                    && !event.contains(" StreamAgg tiforth")
+                    && !event.contains(" Projection tiforth"))
                     || event.starts_with("TiForth SQL Partition Window tasks")
             });
             assert_eq!(routes.count(), 0, "another TiForth route: {events:#?}");

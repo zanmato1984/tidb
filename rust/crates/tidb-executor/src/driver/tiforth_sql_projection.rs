@@ -245,11 +245,11 @@ pub(super) struct Binding {
 pub(super) enum Place {
     /// The native input and the host: they are the segment.
     Whole,
-    /// The native input and the segment's HashAgg, whose input pipes they
+    /// The native input and the segment's aggregate, whose input pipes they
     /// are.
-    BelowHashAgg,
-    /// The segment's HashAgg, whose result pipes they are, and the host.
-    AboveHashAgg,
+    BelowAggregate,
+    /// The segment's aggregate, whose result pipes they are, and the host.
+    AboveAggregate,
 }
 
 /// A member of a fragment, lowered for one execution.
@@ -705,7 +705,7 @@ pub(super) fn fragment_binding(
             (_, Some(planned)) => planned.stage_operator(),
             (_, None) => return Err(internal("a TiForth fragment member has no binding")),
         };
-        let below_root = place == Place::BelowHashAgg || stages.len() + 1 < members.len();
+        let below_root = place == Place::BelowAggregate || stages.len() + 1 < members.len();
         let output = match (plan, planned) {
             (PhysicalPlan::Projection(_), Some(planned)) if below_root => Some(StageOutput {
                 declared: planned.declared_output.clone().ok_or_else(|| {
@@ -1362,8 +1362,8 @@ impl Binding {
     /// The number of its stages below the segment's root.
     fn below_root(&self) -> usize {
         match self.place {
-            Place::Whole | Place::AboveHashAgg => self.stages.len().saturating_sub(1),
-            Place::BelowHashAgg => self.stages.len(),
+            Place::Whole | Place::AboveAggregate => self.stages.len().saturating_sub(1),
+            Place::BelowAggregate => self.stages.len(),
         }
     }
 
@@ -1453,7 +1453,7 @@ impl Binding {
             demands.push(asked);
         }
         demands.reverse();
-        let mut exact = self.place == Place::AboveHashAgg;
+        let mut exact = self.place == Place::AboveAggregate;
         for (demand, stage) in demands[1..].iter_mut().zip(&self.stages) {
             exact |= matches!(stage.operator, StageOperator::Selection { .. });
             *demand = demand.filter(|_| exact);
@@ -3845,6 +3845,11 @@ impl FragmentRead {
     fn child(&self) -> &dyn Executor {
         self.reader.as_deref().expect("a supplied fragment child")
     }
+
+    /// The last read of the child failed.
+    fn read_failed(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| input.read_failed)
+    }
 }
 
 impl NativeRead for FragmentRead {
@@ -4259,10 +4264,9 @@ struct MemberMeter {
     // task hands off only after its own read returned, so no read counts
     // toward a handoff it missed (#refine:#49 B2 PR3).
     inputs: Vec<std::sync::Mutex<Arc<ruv2::NextIoAcc>>>,
-    // The RU input meter of the Next the handoff is for, set for each Next:
-    // a step may run on another thread. Of a run that only a waiting Next
-    // drives.
-    parent: std::sync::Mutex<Option<Arc<ruv2::NextIoAcc>>>,
+    // What the handoff counts toward, set for each Next: a step may run on
+    // another thread. Of a run that only a waiting Next drives.
+    parent: std::sync::Mutex<InputMeter>,
     // Several tasks: where their handoffs count instead of `parent`.
     charge: Option<Arc<NextCharge>>,
     // Its basic stats, when collected (#17).
@@ -4376,7 +4380,7 @@ impl MemberMeter {
             (Some(above), _) => above.inputs[task].lock().unwrap().add_input(rows, width),
             (None, Some(charge)) => charge.add_input(rows, width),
             (None, None) => {
-                if let Some(parent) = self.parent.lock().unwrap().clone() {
+                if let Some(parent) = self.parent.lock().unwrap().current() {
                     parent.add_input(rows, width);
                 }
             }
@@ -4391,6 +4395,32 @@ impl MemberMeter {
                 inputs.in_cells(),
                 ruv2::calc_cell_count(rows, width),
             );
+        }
+    }
+}
+
+/// The RU input meter of the operator that reads some rows.
+pub(super) struct InputMeter(InputOf);
+
+enum InputOf {
+    /// The Next that waits for them, if it has a meter.
+    Next(Option<Arc<ruv2::NextIoAcc>>),
+    /// The aggregate of the segment. A StreamAgg goes on reading after it
+    /// handed groups to the member above it, for its next handoff.
+    Aggregate(Arc<MemberMeter>),
+}
+
+impl InputMeter {
+    /// Of the Next that runs on this thread.
+    pub(super) fn of_next() -> Self {
+        Self(InputOf::Next(ruv2::current_next_io_acc()))
+    }
+
+    /// Where rows read now count.
+    pub(super) fn current(&self) -> Option<Arc<ruv2::NextIoAcc>> {
+        match &self.0 {
+            InputOf::Next(meter) => meter.clone(),
+            InputOf::Aggregate(meter) => Some(meter.inputs[0].lock().unwrap().clone()),
         }
     }
 }
@@ -4612,7 +4642,7 @@ impl SqlFragment {
         // Several tasks: the writer's Next their work counts toward. An
         // aggregate reads its input only while its Next waits.
         let charge =
-            (tasks > 1 && place != Place::BelowHashAgg).then(|| Arc::new(NextCharge::default()));
+            (tasks > 1 && place != Place::BelowAggregate).then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
@@ -4626,14 +4656,14 @@ impl SqlFragment {
                 cache: stage.meter.clone(),
                 above: meters.last().cloned(),
                 inputs: (0..tasks).map(|_| Default::default()).collect(),
-                parent: Default::default(),
+                parent: Mutex::new(InputMeter(InputOf::Next(None))),
                 charge: charge.clone(),
                 stats: stage.stats.clone(),
                 loops: match (place, filling.is_none_or(|filling| at >= filling)) {
-                    (Place::BelowHashAgg, true) if fill => filled(),
+                    (Place::BelowAggregate, true) if fill => filled(),
                     (Place::Whole, true) if fill => MemberLoops::WriterNext,
-                    (Place::AboveHashAgg, true) => MemberLoops::WriterNext,
-                    (Place::AboveHashAgg, false) => filled(),
+                    (Place::AboveAggregate, true) => MemberLoops::WriterNext,
+                    (Place::AboveAggregate, false) => filled(),
                     _ => MemberLoops::Handoff,
                 },
                 asked: demands[at + 1].map(AtomicUsize::new),
@@ -5101,7 +5131,7 @@ impl SqlFragment {
             .clone()
             .map(|charge| charge.begin(next_io.clone()));
         if let Some(meter) = run.meters.last() {
-            *meter.parent.lock().unwrap() = next_io;
+            *meter.parent.lock().unwrap() = InputMeter(InputOf::Next(next_io));
         }
         let first = std::mem::take(&mut run.reads_held_until_next);
         if let Some((_, input)) = run.round.as_ref().filter(|_| first) {
@@ -5117,10 +5147,7 @@ impl SqlFragment {
         // asks for: the rows of one child chunk.
         let selects = self.binding.stages.iter().any(FragmentStage::is_selection);
         let mut remaining = if selects { limit } else { NonZeroUsize::MAX };
-        let read_failed = || {
-            let reader = lock_read(&run.reader);
-            reader.input.as_ref().is_some_and(|input| input.read_failed)
-        };
+        let read_failed = || lock_read(&run.reader).read_failed();
         let mut take = |rows| match (&mut run.round, &mut self.serial) {
             (Some((round, _)), _) => round.take(rows),
             (None, Some(serial)) => serial.take(

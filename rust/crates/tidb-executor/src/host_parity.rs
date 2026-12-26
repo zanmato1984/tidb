@@ -191,7 +191,7 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
     }
     let mut actual = Vec::new();
     let mut witnesses = Vec::new();
-    // The members a HashAgg's segment runs below and above it.
+    // The members an aggregate's segment runs below and above it.
     let mut members = Vec::new();
     for event in events {
         let Some((stage, details)) = event
@@ -239,14 +239,17 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
             root
         };
         let owner = match stage {
-            // One executor runs the segment, at its root's node.
-            "HashAgg" => {
-                id_for("aggregate", &["HashAgg"]);
+            // One executor runs the segment, at its root's node. A
+            // StreamAgg's logs its bound operator.
+            "HashAgg" | "OrderedAgg" | "ScalarAgg" => {
+                let (kind, root) = match stage {
+                    "HashAgg" => ("HashAgg", "root"),
+                    _ => ("StreamAgg", "stream"),
+                };
+                id_for("aggregate", &[kind]);
                 members.extend(nodes.iter().map(|&(name, _)| name));
-                id_for("root", &["HashAgg", "Selection", "Projection", "Limit"])
+                id_for(root, &[kind, "Selection", "Projection", "Limit"])
             }
-            // The StreamAgg route logs its bound operator.
-            "OrderedAgg" | "ScalarAgg" => id_for("aggregate", &["StreamAgg"]),
             // A chain of members is one stage, which its label names.
             "Selection" | "Projection" | "FilterProjection" | "Limit" => fragment_root(),
             _ => panic!("{label}: unknown shared stage {stage}"),

@@ -1,9 +1,9 @@
-//! The members of a HashAgg's segment above and below the aggregate
-//! (#refine:#189 C1b): each side is a fragment that runs in the aggregate's
-//! own run. Those below run as its input pipes, on the tasks that consume
-//! its input, over the segment's native input. Those above run as its result
-//! pipes, on the one task that emits its result, and the host receives
-//! their rows.
+//! The members of an aggregate's segment above and below the HashAgg or the
+//! StreamAgg (#refine:#189 C1b): each side is a fragment that runs in the
+//! aggregate's own run. Those below run as its input pipes, on the tasks
+//! that consume its input, over the segment's native input. Those above run
+//! as its result pipes, on the tasks that emit its result, and the host
+//! receives their rows.
 
 use super::*;
 use crate::driver::physical_builder::tiforth_route_stats::RouteStats;
@@ -134,7 +134,7 @@ impl InputMembers {
         boundary: &Arc<Boundary>,
         route: RouteStats,
     ) -> Result<(Self, RouteStats), DriverError> {
-        let place = Place::BelowHashAgg;
+        let place = Place::BelowAggregate;
         let (fragment, route) =
             lower_members(members, child, tasks, place, ctx, state, boundary, route)?;
         Ok((Self(fragment), route))
@@ -144,27 +144,24 @@ impl InputMembers {
         member_ids(&self.0)
     }
 
-    /// Opens the native input and the members over it. The native HashAgg
-    /// they feed runs `workers` (`native_hash_agg_workers`): the chunks it
-    /// takes of its child's rows are held beside the members' own.
+    /// Opens the native input and the members over it. Beside the members'
+    /// own chunks, `chunks` of `cap` are held: those the native aggregate
+    /// they feed takes of its child's rows.
     pub(in crate::driver::physical_builder) fn open(
         &mut self,
-        workers: Option<(usize, usize)>,
+        (chunks, cap): (usize, ChunkCap),
     ) -> Result<OpenInput, ExecError> {
         let top = self.0.meta.clone();
         let (members, _) = open_members(
             &mut self.0,
             |child| child.open(),
-            |chunks| {
-                // The rows it reads into, and a serial one's spill chunk; a
-                // parallel one's partial workers', of no capacity
-                // (`hash_agg_chunks`).
-                let (rows, count) = match workers {
-                    None => (top.init_cap(), 2),
-                    Some((partial, _)) => (0, partial),
+            |held| {
+                let rows = match cap {
+                    ChunkCap::Child => top.init_cap(),
+                    ChunkCap::Rows(rows) => rows,
                 };
-                (0..count).fold(chunks, |chunks, _| {
-                    chunks.holding_typed(&top, top.ret_field_types().to_vec(), rows)
+                (0..chunks).fold(held, |held, _| {
+                    held.holding_typed(&top, top.ret_field_types().to_vec(), rows)
                 })
             },
         )?;
@@ -205,18 +202,22 @@ impl ResultMembers {
             members,
             Box::new(inner::PlannedReader(agg_meta)),
             tasks,
-            Place::AboveHashAgg,
+            Place::AboveAggregate,
             ctx,
             state,
             boundary,
             route,
         )?;
         let stats = state.segment_stats(agg.id());
+        let native = match agg {
+            PhysicalPlan::StreamAgg(_) => "*aggregate.StreamAggExec",
+            _ => "*aggregate.HashAggExec",
+        };
         let members = Self {
             fragment,
             decimal_scales,
             stats: stats.clone(),
-            meter: ruv2::Ruv2NextCache::new("*aggregate.HashAggExec", ctx.ruv2_metrics()),
+            meter: ruv2::Ruv2NextCache::new(native, ctx.ruv2_metrics()),
         };
         Ok((members, route.segment(stats)))
     }
@@ -238,7 +239,7 @@ impl ResultMembers {
             cache: self.meter.clone(),
             above: members.meters.first().cloned(),
             inputs: (0..fragment.tasks).map(|_| Default::default()).collect(),
-            parent: Default::default(),
+            parent: Mutex::new(InputMeter(InputOf::Next(None))),
             charge: opening.charge.clone(),
             stats: self.stats.clone(),
             // As the members' (`SqlFragment::configure`).
@@ -270,15 +271,16 @@ impl ResultMembers {
 
     /// The root's Next: fills `req` with the rows of the pages `take` takes
     /// of the run, at most the rows it is given, while the aggregate's own
-    /// input counts toward the meter it is given.
+    /// input counts toward the meter it is given. With an error it says
+    /// whether the read of the native input failed.
     pub(in crate::driver::physical_builder) fn next(
         &self,
         open: &mut OpenResult,
         req: &mut Chunk,
         mut take: impl FnMut(
             NonZeroUsize,
-            Option<Arc<ruv2::NextIoAcc>>,
-        ) -> Result<Option<Arc<RecordBatch>>, ExecError>,
+            InputMeter,
+        ) -> Result<Option<Arc<RecordBatch>>, (ExecError, bool)>,
     ) -> Result<(), ExecError> {
         let fragment = &self.fragment;
         req.grow_and_reset(fragment.meta.max_chunk_size());
@@ -293,7 +295,7 @@ impl ResultMembers {
             .charge
             .clone()
             .map(|charge| charge.begin(next_io.clone()));
-        open.members.begin_next(next_io);
+        open.members.begin_next(InputMeter(InputOf::Next(next_io)));
         fragment
             .statement
             .check()
@@ -301,16 +303,15 @@ impl ResultMembers {
         // The aggregate's pages are smaller than the chunks of the native
         // executors: the writer fills its chunk across them.
         while let Some(demand) = NonZeroUsize::new(limit.saturating_sub(req.num_rows())) {
-            let input = open.aggregate.inputs[0].lock().unwrap().clone();
+            let input = InputMeter(InputOf::Aggregate(open.aggregate.clone()));
             let reported = ctx.warning_count();
-            let page = match take(demand, Some(input)) {
+            let page = match take(demand, input) {
                 Ok(Some(page)) => page,
                 Ok(None) => break,
-                Err(error) => {
-                    // The aggregate read its whole input before its first row.
+                Err((error, read_failed)) => {
                     let (rows, statement) = (req.num_rows(), &fragment.statement);
                     open.held
-                        .hold(error, rows, reported, false, statement, ctx)?;
+                        .hold(error, rows, reported, read_failed, statement, ctx)?;
                     break;
                 }
             };
@@ -354,7 +355,7 @@ pub(in crate::driver::physical_builder) struct OpenMembers {
 /// [`InputMembers`] open.
 pub(in crate::driver::physical_builder) struct OpenInput {
     pub(in crate::driver::physical_builder) members: OpenMembers,
-    /// The bytes of the chunk the native HashAgg reads its child into, and
+    /// The bytes of the chunk the native aggregate reads its child into, and
     /// the tracker charged for them.
     chunk: i64,
     chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -384,7 +385,7 @@ impl OpenInput {
         lock_read(&self.members.reader).read()
     }
 
-    /// Charges `tracker`, the aggregate's, for the chunk the native HashAgg
+    /// Charges `tracker`, the aggregate's, for the chunk the native one
     /// reads its child into, which no row of the segment passes through.
     pub(in crate::driver::physical_builder) fn charge_chunk(
         &mut self,
@@ -423,23 +424,25 @@ impl OpenMembers {
         &self.limits
     }
 
+    /// The last read of their native child failed.
+    pub(in crate::driver::physical_builder) fn read_failed(&self) -> bool {
+        lock_read(&self.reader).read_failed()
+    }
+
     /// What the members report of a failure of the run.
     pub(in crate::driver::physical_builder) fn failure(&self) -> MemberFailure {
         MemberFailure(self.sql_error.clone())
     }
 
     /// The Next of the operator above them runs: what they hand it meanwhile
-    /// counts toward `next_io`, and the first charges the chunks a native
+    /// counts toward `meter`, and the first charges the chunks a native
     /// parallel ProjectionExec takes then.
-    pub(in crate::driver::physical_builder) fn begin_next(
-        &mut self,
-        next_io: Option<Arc<ruv2::NextIoAcc>>,
-    ) {
+    pub(in crate::driver::physical_builder) fn begin_next(&mut self, meter: InputMeter) {
         for (floor, first) in self.first_next_floors.drain(..) {
             floor.charge_floor(&self.statement, first);
         }
         if let Some(top) = self.meters.last() {
-            *top.parent.lock().unwrap() = next_io;
+            *top.parent.lock().unwrap() = meter;
         }
     }
 
@@ -488,7 +491,7 @@ impl MemberFailure {
 }
 
 /// The first result pipe: the aggregate's pages as the pages a member over
-/// the native HashAgg reads. Its DECIMAL results leave rounded, as
+/// the native aggregate reads. Its DECIMAL results leave rounded, as
 /// [`write_page`] rounds those the host receives, each in the words a Chunk
 /// cell keeps; every other column has the layout of a page
 /// ([`MemberOutput::reads`]).

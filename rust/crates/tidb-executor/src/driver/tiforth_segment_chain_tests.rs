@@ -1,5 +1,5 @@
-//! Projections, Selections, Limits and a HashAgg over one another in one
-//! TiForth segment (#refine:#189 C1b).
+//! Projections, Selections, Limits and a HashAgg or a StreamAgg over one
+//! another in one TiForth segment (#refine:#189 C1b).
 //!
 //! Each case runs with the statement's switch off and on and compares the
 //! rows in order, the warnings (in any order: TiForth
@@ -81,7 +81,7 @@ struct Run {
 
 impl Run {
     /// The tasks of the chain rooted at `node`, or of the input of the
-    /// HashAgg `node`: a run traces them when there are several, after its
+    /// aggregate `node`: a run traces them when there are several, after its
     /// members' ids, the root's last.
     fn tasks(&self, node: &Row) -> usize {
         self.events
@@ -456,18 +456,21 @@ fn folded(name: &str, run: &Run, upper: &Row) {
     );
 }
 
-/// The one HashAgg of `run`, on TiForth.
+/// The one HashAgg or StreamAgg of `run`, on TiForth.
 fn aggregate<'r>(name: &str, run: &'r Run) -> &'r Row {
-    let mut aggregates = run.routes.iter().filter(|row| row.operator == "HashAgg");
+    let mut aggregates = run
+        .routes
+        .iter()
+        .filter(|row| matches!(row.operator.as_str(), "HashAgg" | "StreamAgg"));
     let (Some(aggregate), None) = (aggregates.next(), aggregates.next()) else {
-        panic!("{name}: not one HashAgg: {:?}", run.routes)
+        panic!("{name}: not one aggregate: {:?}", run.routes)
     };
     assert_eq!(aggregate.engine, "tiforth", "{name}: {:?}", run.routes);
     aggregate
 }
 
-/// The operators of its segment below the one HashAgg of `run`, the top one
-/// first.
+/// The operators of its segment below the one aggregate of `run`, the top
+/// one first.
 fn aggregate_members<'r>(name: &str, run: &'r Run) -> Vec<&'r str> {
     let mut at = aggregate(name, run);
     let root = at.folded_into.as_deref().unwrap_or(&at.node);
@@ -482,7 +485,7 @@ fn aggregate_members<'r>(name: &str, run: &'r Run) -> Vec<&'r str> {
     members
 }
 
-/// The operators of its segment above the one HashAgg of `run`, the root
+/// The operators of its segment above the one aggregate of `run`, the root
 /// first.
 fn aggregate_uppers<'r>(name: &str, run: &'r Run) -> Vec<&'r str> {
     let aggregate = aggregate(name, run);
@@ -772,6 +775,16 @@ fn explain_analyze_shows_each_members_memory() {
             "SELECT /*+ HASH_AGG() */ v, MAX(w) + 1 FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s GROUP BY v",
             "Projection",
             "HashAgg",
+        ),
+        (
+            "SELECT /*+ STREAM_AGG() */ v, MAX(w * 2) FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s GROUP BY v",
+            "StreamAgg",
+            "Projection",
+        ),
+        (
+            "SELECT /*+ STREAM_AGG() */ v, MAX(w) + 1 FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s GROUP BY v",
+            "Projection",
+            "StreamAgg",
         ),
     ] {
         let fixture = Fixture::new();
@@ -1092,38 +1105,257 @@ fn a_limit_over_a_hash_agg_counts_its_result() {
     }
 }
 
-/// One aggregate runs in a segment: a HashAgg over the result of another
-/// reads its segment, the member between them that one's.
-#[test]
-fn a_hash_agg_over_a_hash_agg_records_its_cut() {
-    let sql = format!(
-        "SELECT /*+ HASH_AGG() */ m, COUNT(v) FROM (SELECT /*+ HASH_AGG() */ v, MAX(w) + 1 AS m FROM {DERIVED} GROUP BY v) x GROUP BY m ORDER BY m"
-    );
-    let on = Fixture::new().sql_parity(&sql);
-    // The lower one reads the TopN.
-    let uppers = stacked(&on, "HashAgg", "Projection");
-    let [upper] = uppers.as_slice() else {
-        panic!(
-            "{sql}: not one HashAgg over the other's Projection: {:?}",
-            on.routes
-        )
+/// The one `upper` node of `run` directly over a `lower`.
+fn one_stacked<'r>(name: &str, run: &'r Run, upper: &str, lower: &str) -> &'r Row {
+    let uppers = stacked(run, upper, lower);
+    let [one] = uppers.as_slice() else {
+        panic!("{name}: not one {upper} over a {lower}: {:?}", run.routes)
     };
-    two_segments(&sql, &on, upper, "segment.chain_shape");
+    one
 }
 
-/// A StreamAgg is a segment of its own, over its argument's Projection and
-/// under the one over its result.
+/// One aggregate runs in a segment: one over the result of another reads its
+/// segment, the member between them that one's.
 #[test]
-fn a_stream_agg_records_its_cuts() {
-    let sql = format!("SELECT /*+ STREAM_AGG() */ SUM(v + w) + 1 FROM {DERIVED}");
-    let on = Fixture::new().sql_parity(&sql);
-    for (upper, lower) in [("StreamAgg", "Projection"), ("Projection", "StreamAgg")] {
-        let uppers = stacked(&on, upper, lower);
-        let [upper] = uppers.as_slice() else {
-            panic!("{sql}: not one {upper} over a {lower}: {:?}", on.routes)
-        };
-        two_segments(&sql, &on, upper, "segment.chain_shape");
+fn an_aggregate_over_another_records_its_cut() {
+    for (hint, upper, list, rest) in [
+        (
+            "HASH_AGG",
+            "HashAgg",
+            "m, COUNT(v)",
+            "GROUP BY m ORDER BY m",
+        ),
+        ("STREAM_AGG", "StreamAgg", "COUNT(v), MAX(m)", ""),
+    ] {
+        for lower in ["HASH_AGG", "STREAM_AGG"] {
+            let sql = format!(
+                "SELECT /*+ {hint}() */ {list} FROM (SELECT /*+ {lower}() */ v, MAX(w) + 1 AS m FROM {DERIVED} GROUP BY v) x {rest}"
+            );
+            let on = Fixture::new().sql_parity(&sql);
+            // The lower one reads the TopN, or its Sort.
+            let upper = one_stacked(&sql, &on, upper, "Projection");
+            two_segments(&sql, &on, upper, "segment.chain_shape");
+        }
     }
+}
+
+/// A StreamAgg reads the members of its segment below it, with keys and
+/// without: the rows, the warnings and the error are those of the native
+/// operators.
+#[test]
+fn a_stream_agg_reads_its_segments_members() {
+    let fixture = Fixture::new();
+    for (list, source, rest, members) in [
+        // Over a Selection that drops NULLs, or every row.
+        (
+            "COUNT(v), MAX(w)",
+            DERIVED,
+            "WHERE w > 2",
+            &["Selection"][..],
+        ),
+        ("COUNT(v), MAX(w)", DERIVED, "WHERE w > 200", &["Selection"]),
+        (
+            "a, MAX(v)",
+            DERIVED,
+            "WHERE w > 2 GROUP BY a",
+            &["Selection"],
+        ),
+        (
+            "a, MAX(v)",
+            DERIVED,
+            "WHERE w > 200 GROUP BY a",
+            &["Selection"],
+        ),
+        ("COUNT(v), MAX(w)", LIMITED, "", &["Limit"]),
+        (
+            "SUM(v), AVG(w)",
+            LIMITED,
+            "WHERE w > 2",
+            &["Projection", "Selection", "Limit"],
+        ),
+        // Over NULL keys and arguments, sorted by the key.
+        ("v, MAX(w * 2)", DERIVED, "GROUP BY v", &["Projection"]),
+        ("GROUP_CONCAT(v * 2)", DERIVED, "", &["Projection"]),
+        // A warning for each row, from both members.
+        (
+            "COUNT(v / 0), MAX(w)",
+            DERIVED,
+            "WHERE w / 0 IS NULL",
+            &["Projection", "Selection"],
+        ),
+        // Out of range from v = 11, the last row.
+        (
+            "COUNT(v * 850000000000000000)",
+            DERIVED,
+            "",
+            &["Projection"],
+        ),
+        (
+            "a, MAX(v * 850000000000000000)",
+            DERIVED,
+            "GROUP BY a",
+            &["Projection"],
+        ),
+        // It reads its input in order, on one task.
+        (
+            "COUNT(k), MAX(k)",
+            "(SELECT @chain := v AS k FROM t) s",
+            "",
+            &["Projection"],
+        ),
+    ] {
+        let sql = format!("SELECT /*+ STREAM_AGG() */ {list} FROM {source} {rest}");
+        let on = fixture.sql_parity(&sql);
+        assert_eq!(aggregate(&sql, &on).operator, "StreamAgg", "{sql}");
+        assert_eq!(
+            aggregate_members(&sql, &on),
+            members,
+            "{sql}: {:?}",
+            on.routes
+        );
+    }
+}
+
+/// Members over a StreamAgg read its groups, as over a HashAgg.
+#[test]
+fn members_over_a_stream_agg_read_its_result() {
+    let fixture = Fixture::new();
+    for (list, rest, uppers, members) in [
+        ("v, MAX(w) + 1", "GROUP BY v", &["Projection"][..], &[][..]),
+        // The average is rounded first, and the arguments cast to DECIMAL.
+        (
+            "w, AVG(v) * 3, SUM(v) / 7",
+            "WHERE a < 9 GROUP BY w",
+            &["Projection"],
+            &["Projection"],
+        ),
+        ("AVG(v) * 11, AVG(w)", "", &["Projection"], &["Projection"]),
+        // The default row over no row.
+        (
+            "IFNULL(MAX(w), -1), COUNT(*) + 1",
+            "WHERE w > 200",
+            &["Projection"],
+            &["Selection"],
+        ),
+        (
+            "v, MAX(w * 2) + 1",
+            "GROUP BY v HAVING MAX(w * 2) > 6",
+            &["Projection", "Selection"],
+            &["Projection"],
+        ),
+        // A warning for each group.
+        ("v, MAX(w) / 0 IS NULL", "GROUP BY v", &["Projection"], &[]),
+        // Out of range for the last group, and over the one group, whose
+        // argument's error is the statement's.
+        (
+            "a, MAX(v) * 850000000000000000",
+            "GROUP BY a",
+            &["Projection"],
+            &[],
+        ),
+        (
+            "COUNT(v), MAX(v * 850000000000000000) * 900000000000000000",
+            "",
+            &["Projection"],
+            &["Projection"],
+        ),
+    ] {
+        let sql = format!("SELECT /*+ STREAM_AGG() */ {list} FROM {DERIVED} {rest}");
+        let on = fixture.sql_parity(&sql);
+        assert_eq!(aggregate(&sql, &on).operator, "StreamAgg", "{sql}");
+        assert_eq!(
+            aggregate_uppers(&sql, &on),
+            uppers,
+            "{sql}: {:?}",
+            on.routes
+        );
+        assert_eq!(
+            aggregate_members(&sql, &on),
+            members,
+            "{sql}: {:?}",
+            on.routes
+        );
+    }
+}
+
+/// A StreamAgg reads no more once a Limit above it has its rows, as the
+/// native one: RU counts what it reads.
+#[test]
+fn a_limit_over_a_stream_agg_stops_it() {
+    let fixture = Fixture::new();
+    // Out of range for the last row, in the third child chunk.
+    let query = |limit| {
+        format!(
+            "SELECT /*+ STREAM_AGG() */ a, MAX(v * 850000000000000000) FROM {DERIVED} GROUP BY a LIMIT {limit}"
+        )
+    };
+    for (limit, rows) in [("3", 3), ("2, 5", 5)] {
+        let sql = query(limit);
+        let on = fixture.sql_parity(&sql);
+        assert_eq!((&on.error, on.rows.len()), (&None, rows), "{sql}");
+        let uppers = aggregate_uppers(&sql, &on);
+        assert!(uppers.contains(&"Limit"), "{sql}: {:?}", on.routes);
+        let members = aggregate_members(&sql, &on);
+        assert_eq!(members, ["Projection"], "{sql}: {:?}", on.routes);
+    }
+    // The chunk that ends the last group it returns holds the failing row:
+    // the LIMIT settles its error (docs/requirements.md, "Rows delivered
+    // before an evaluation error").
+    let sql = query("8");
+    let on = fixture.run_sql(&sql, true);
+    assert_eq!((&on.error, on.rows.len()), (&None, 8), "{sql}");
+    let on = fixture.run_sql(&query("9"), true);
+    let code = on.error.map(|(code, _)| code);
+    assert_eq!((code, on.rows.len()), (Some(1690), 8));
+}
+
+/// A StreamAgg reads its input in order: a Projection of several tasks below
+/// it, or above it, keeps them in a segment of its own.
+#[test]
+fn a_stream_agg_and_several_tasks_record_their_cut() {
+    let mut fixture = Fixture::new();
+    fixture.projection_concurrency = 3.0;
+    let sql =
+        format!("SELECT /*+ STREAM_AGG() */ a, MAX(v * 2) + 1 FROM {DERIVED} GROUP BY a");
+    let on = fixture.sql_parity(&sql);
+    for (upper, lower) in [("StreamAgg", "Projection"), ("Projection", "StreamAgg")] {
+        let node = one_stacked(&sql, &on, upper, lower);
+        two_segments(&sql, &on, node, "segment.chain_tasks");
+        let projection = match upper {
+            "Projection" => node,
+            _ => receipt(&on, &node.children[0]),
+        };
+        assert_eq!(on.tasks(projection), 3, "{sql}: {:?}", on.events);
+    }
+    // The Projection over one row runs one task anyway.
+    let sql = format!("SELECT /*+ STREAM_AGG() */ COUNT(v), MAX(v * 2) + 1 FROM {DERIVED}");
+    let on = fixture.sql_parity(&sql);
+    two_segments(&sql, &on, aggregate(&sql, &on), "segment.chain_tasks");
+    let uppers = aggregate_uppers(&sql, &on);
+    assert_eq!(uppers, ["Projection"], "{sql}: {:?}", on.routes);
+}
+
+/// The native StreamAgg reads on until its chunk of groups is full. What it
+/// then evaluated below a Selection that needs no more, and what a member
+/// above it assigned meanwhile, is the statement's.
+#[test]
+fn a_session_effect_around_a_stream_agg_records_its_cut() {
+    let fixture = Fixture::new();
+    // The rows of the third chunk read what the groups of the first assigned.
+    let sql = "SELECT /*+ STREAM_AGG() */ a, COUNT(p), @chain := MAX(v) FROM (SELECT a, v, @chain AS p FROM t ORDER BY a LIMIT 10) s GROUP BY a";
+    let on = fixture.sql_parity(sql);
+    let upper = one_stacked(sql, &on, "Projection", "StreamAgg");
+    two_segments(sql, &on, upper, "segment.chain_session");
+    let mut counts = on.rows.iter().map(|row| row.split(' ').nth(1));
+    assert!(counts.any(|count| count == Some("1")), "{:?}", on.rows);
+    // The Limit has its row in the first chunk, the StreamAgg its groups in
+    // the second: RU counts what the assigning Projection evaluated.
+    let sql = "SELECT /*+ STREAM_AGG() */ a, MAX(k) FROM (SELECT a, @chain := v AS k FROM (SELECT a, v FROM t ORDER BY a LIMIT 10) i) s GROUP BY a HAVING MAX(k) > 1 LIMIT 1";
+    let on = fixture.sql_parity(sql);
+    let upper = one_stacked(sql, &on, "Selection", "StreamAgg");
+    two_segments(sql, &on, upper, "segment.chain_session");
+    let members = aggregate_members(sql, &on);
+    assert_eq!(members, ["Projection"], "{:?}", on.routes);
 }
 
 /// A comparison is a BOOLEAN in TiForth and a BIGINT in the plan: a HashAgg
@@ -1391,6 +1623,16 @@ fn a_chain_reopens_for_each_outer_row() {
             "Limit",
             "HashAgg",
         ),
+        (
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() STREAM_AGG() */ SUM(x.y + t.a) FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x) AS r FROM t WHERE a <= 3",
+            "StreamAgg",
+            "Projection",
+        ),
+        (
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() STREAM_AGG() */ SUM(x.y) + t.a FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x) AS r FROM t WHERE a <= 3",
+            "Projection",
+            "StreamAgg",
+        ),
     ] {
         let on = Fixture::new().sql_parity(sql);
         let uppers = stacked(&on, operator, below);
@@ -1466,6 +1708,20 @@ fn a_chain_reads_each_executions_parameter() {
             fixture.projection_concurrency = hashagg_concurrency.0 as f64;
             each_executions_parameter(&fixture, sql, [2, 40], operator, below);
         }
+    }
+    for (sql, operator, below) in [
+        (
+            "SELECT /*+ STREAM_AGG() */ COUNT(w), MAX(v + ?) FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s",
+            "StreamAgg",
+            "Projection",
+        ),
+        (
+            "SELECT /*+ STREAM_AGG() */ COUNT(w), MAX(v) + ? FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s",
+            "Projection",
+            "StreamAgg",
+        ),
+    ] {
+        each_executions_parameter(&Fixture::new(), sql, [2, 40], operator, below);
     }
 }
 

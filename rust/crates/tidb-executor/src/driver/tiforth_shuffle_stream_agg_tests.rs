@@ -309,7 +309,8 @@ fn a_shuffles_data_source_runs_in_tiforth() {
     assert_eq!(on.after_close, 0);
 }
 
-/// A Projection between the StreamAgg and its Sort in each worker's copy.
+/// A Projection between the StreamAgg and its Sort in each worker's copy:
+/// a member of the StreamAgg's segment.
 #[test]
 fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
     let fixture = Fixture::new();
@@ -325,11 +326,13 @@ fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
     assert_eq!(off.rows.as_ref().unwrap(), &expected);
     let on = fixture.run(sql, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
-    let projections = below_shuffle(&on.table, "Projection");
-    assert!(!projections.is_empty(), "{}", plan_text(&on.table));
+    let projections = below_shuffle(&off.table, "Projection");
+    assert!(!projections.is_empty(), "{}", plan_text(&off.table));
+    let root = worker_roots(&on.table, "StreamAgg")[0];
     for id in projections {
+        let member = format!("open_plan {id} Projection tiforth in={root}");
         assert_eq!(
-            route_opens(&on.events, id),
+            on.events.iter().filter(|event| **event == member).count(),
             plan_opens(&off.events, id),
             "Projection_{id}: {:#?}",
             on.events
