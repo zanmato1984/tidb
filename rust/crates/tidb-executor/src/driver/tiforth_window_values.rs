@@ -843,15 +843,7 @@ fn decimal_words_write_native_negative_wide_value_and_null() {
     ];
     let value = DecimalIntermediate::from_words(true, 45, 3, 5, words).unwrap();
     let field = DecimalIntermediateLayout::Words
-        .arrow_field(
-            "sum",
-            true,
-            SqlType::new(SqlKind::Decimal {
-                precision: 65,
-                scale: 5,
-            })
-            .unwrap(),
-        )
+        .arrow_field("sum", true, SqlType::new(SqlKind::decimal(65, 5)).unwrap())
         .unwrap();
     let mut values = FixedSizeBinaryBuilder::with_capacity(3, DecimalIntermediate::WIDTH as i32);
     values.append_null();
@@ -886,11 +878,7 @@ fn decimal_words_write_native_negative_wide_value_and_null() {
 fn decimal_packed_is_rejected_before_writing_any_rows() {
     use arrow_array::builder::FixedSizeBinaryBuilder;
 
-    let ty = SqlType::new(SqlKind::Decimal {
-        precision: 10,
-        scale: 2,
-    })
-    .unwrap();
+    let ty = SqlType::new(SqlKind::decimal(10, 2)).unwrap();
     let field = DecimalIntermediateLayout::Packed
         .arrow_field("sum", true, ty)
         .unwrap();

@@ -1810,9 +1810,12 @@ fn scalar_input(value: &Datum, ty: SqlType) -> Result<Scalar<'static>, Refusal> 
         (Datum::Int(n), SqlKind::Signed { .. }) => Scalar::I64(Some(*n)),
         (Datum::UInt(n), SqlKind::Unsigned { .. }) => Scalar::U64(Some(*n)),
         (Datum::Real(n), SqlKind::Float64) => Scalar::F64(Some(*n)),
-        (Datum::Decimal(value), SqlKind::Decimal { precision, scale }) => {
-            decimal_slot(value, precision, scale).map_err(|rule| LiteralValue(HERE, rule))?
-        }
+        (
+            Datum::Decimal(value),
+            SqlKind::Decimal {
+                precision, scale, ..
+            },
+        ) => decimal_slot(value, precision, scale).map_err(|rule| LiteralValue(HERE, rule))?,
         (Datum::Float32(n) | Datum::Real(n), SqlKind::Float32) => Scalar::F32(*n as f32),
         (Datum::Time(t), SqlKind::Date) => Scalar::Date(packed(t, 0)?),
         (Datum::Time(t), SqlKind::Timestamp { fsp }) => Scalar::Timestamp(packed(t, fsp)?),
