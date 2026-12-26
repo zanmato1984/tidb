@@ -99,25 +99,50 @@ pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option
     None
 }
 
-/// Notes the binder's `refusal` of an `operator` (`projection`, `selection`,
-/// ...) under the inventory reason of its kind: `<operator>.catalog:<signature>`
-/// for a call the TiForth catalog refused, else `<operator>.<refusal>[:<rule>]`.
+/// The inventory reason of the binder's `refusal`; `None` for one that no
+/// plan leads to.
 #[cfg(feature = "tiforth")]
-pub(super) fn note_refusal(operator: &str, refusal: &tidb_expr::tiforth_binding::Refusal) {
-    use tidb_expr::tiforth_binding::Refusal;
-    if !noting() {
-        return;
-    }
-    let reason = match refusal {
+fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'static str> {
+    use tidb_expr::tiforth_binding::{PlanRule, Refusal};
+    Some(match refusal {
+        Refusal::ColumnSlot(..)
+        | Refusal::ResultIncompatible(_)
+        | Refusal::CallNotPlanned(
+            _,
+            PlanRule::Unplanned
+            | PlanRule::CallOption
+            | PlanRule::Arity
+            | PlanRule::OperandContract
+            | PlanRule::Statement,
+        ) => return None,
         Refusal::FieldType(_) => "R24",
         Refusal::CallNotPlanned(..) | Refusal::CatalogRejected(..) => "R26",
-        Refusal::DeferredConstant(_)
-        | Refusal::LiteralType(_)
-        | Refusal::LiteralValue(..)
-        | Refusal::ColumnSlot(..) => "R27",
-        Refusal::ExpressionVariant(_) | Refusal::ResultIncompatible(_) => "R28",
+        Refusal::DeferredConstant(_) | Refusal::LiteralType(_) | Refusal::LiteralValue(..) => "R27",
+        Refusal::ExpressionVariant(_) => "R28",
         Refusal::Registry(_) => "R29",
+    })
+}
+
+/// Notes the binder's `refusal` of a `stage` (`Projection` or `Selection`)
+/// under the inventory reason of its kind, the operator in snake case:
+/// `<operator>.catalog:<signature>` for a call the TiForth catalog refused,
+/// else `<operator>.<refusal>[:<rule>]`.
+///
+/// # Errors
+///
+/// A refusal that no plan leads to is an internal error of the statement.
+#[cfg(feature = "tiforth")]
+pub(super) fn note_refusal(
+    stage: &str,
+    refusal: &tidb_expr::tiforth_binding::Refusal,
+) -> Result<(), crate::ExecError> {
+    let Some(reason) = refusal_reason(refusal) else {
+        return Err(crate::ExecError::internal(format!("TiForth {stage}: {refusal}")));
     };
+    if !noting() {
+        return Ok(());
+    }
+    let operator = snake(stage);
     let cause = match (refusal.catalog_error(), refusal.rule()) {
         (Some(call), _) => format!("{operator}.catalog:{}", call.signature()),
         (None, Some(rule)) => format!(
@@ -128,6 +153,7 @@ pub(super) fn note_refusal(operator: &str, refusal: &tidb_expr::tiforth_binding:
         (None, None) => format!("{operator}.{}", snake(refusal.reason())),
     };
     note_as(reason, cause);
+    Ok(())
 }
 
 /// `CamelCase` as `camel_case`.
@@ -975,9 +1001,10 @@ mod tests {
         use tidb_expr::tiforth_binding::{PlanRule, Refusal, Site};
         let ((), rows) = capture::rows(|| {
             note_refusal(
-                "projection",
+                "Projection",
                 &Refusal::CallNotPlanned(Site::UNLOCATED, PlanRule::Unspecified),
-            );
+            )
+            .unwrap();
             assert_eq!(
                 declined(),
                 Some((
@@ -988,6 +1015,26 @@ mod tests {
             assert_eq!(declined(), None);
         });
         assert!(rows.is_empty());
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn a_refusal_that_no_plan_leads_to_is_an_error() {
+        use tidb_expr::tiforth_binding::{ExprPath, Refusal, Site, SlotRule};
+        let site = Site {
+            path: ExprPath(vec![0, 1]),
+            node: Some("test.t.a".to_owned()),
+        };
+        let error =
+            note_refusal("Selection", &Refusal::ColumnSlot(site, SlotRule::Index)).unwrap_err();
+        let crate::ExecError::Internal(message) = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            message,
+            "TiForth Selection: reason=ColumnSlot rule=Index path=0.1 node=\"test.t.a\""
+        );
+        assert_eq!(declined(), None);
     }
 
     #[cfg(feature = "tiforth")]

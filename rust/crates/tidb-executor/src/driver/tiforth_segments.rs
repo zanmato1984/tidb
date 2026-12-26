@@ -450,16 +450,6 @@ impl Operator {
             Self::HashAgg => "R38",
         }
     }
-
-    /// The operator's name in a cause.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Selection => "selection",
-            Self::Projection => "projection",
-            Self::Limit => "limit",
-            Self::HashAgg => "hash_agg",
-        }
-    }
 }
 
 #[cfg(feature = "tiforth")]
@@ -1259,11 +1249,7 @@ impl Cutter<'_> {
         let PhysicalPlan::Selection(selection) = plan else {
             return Ok(None);
         };
-        let Some(mut filters) =
-            self.expressions(Operator::Selection, &selection.conditions, input.schema())
-        else {
-            return Ok(None);
-        };
+        let mut filters = self.expressions(&selection.conditions, input.schema())?;
         let output = executor_schema(plan)?;
         let bound = tiforth_sql_projection::plan_selection(
             plan,
@@ -1289,11 +1275,7 @@ impl Cutter<'_> {
         let PhysicalPlan::Projection(projection) = plan else {
             return Ok(None);
         };
-        let Some(mut expressions) =
-            self.expressions(Operator::Projection, &projection.exprs, input.schema())
-        else {
-            return Ok(None);
-        };
+        let mut expressions = self.expressions(&projection.exprs, input.schema())?;
         let output = meta(self.ctx, plan, plan_schema(plan)?);
         let bound = tiforth_sql_projection::plan_projection(
             plan,
@@ -1374,30 +1356,23 @@ impl Cutter<'_> {
     /// child's plan `schema` as the executor resolves them. A parameter keeps
     /// its marker and binds as a runtime input (D1), unless the plan is not
     /// cached: its planning is then this execution's, and it binds as the
-    /// literal it holds. `None` where a column has no slot in `schema`
-    /// (R27 `<operator>.column_slot:index`): the native builder resolves it
-    /// against its built child, whose schema can differ from the plan's.
+    /// literal it holds.
     fn expressions(
         &self,
-        operator: Operator,
         expressions: &[Expression],
         schema: &Schema,
-    ) -> Option<Vec<Expression>> {
-        let resolved = expressions
+    ) -> Result<Vec<Expression>, DriverError> {
+        expressions
             .iter()
             .cloned()
             .map(|mut expression| {
                 if self.inputs.literal_parameters {
                     super::super::planner_bridge::materialize_physical_expression(&mut expression);
                 }
-                resolve_by_identity_or_bound_position(&mut expression, schema).ok()?;
-                Some(expression)
+                resolve_by_identity_or_bound_position(&mut expression, schema)?;
+                Ok(expression)
             })
-            .collect::<Option<Vec<_>>>();
-        if resolved.is_none() {
-            tiforth_routes::note_as("R27", format!("{}.column_slot:index", operator.name()));
-        }
-        resolved
+            .collect()
     }
 
     /// Closes the segments `plan`'s children root.

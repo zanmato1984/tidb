@@ -81,9 +81,7 @@ pub(super) fn input_fields_from<'a>(
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
 ) -> Option<Vec<LogicalField<'a>>> {
     let columns = &schema.columns;
-    if columns.len() != types.len() {
-        return tiforth_routes::decline_as("R24", "input.column_count");
-    }
+    debug_assert_eq!(columns.len(), types.len(), "`ExecutorMeta` types each column");
     columns
         .iter()
         .zip(types)
@@ -958,18 +956,22 @@ pub(super) fn session_capabilities(
     tiforth_sql_functions::capabilities(ctx)
 }
 
-/// Records the binder's `refusal` of a delegation that stays native.
-/// Binding can move a literal's bytes out of the resolved expressions, so
-/// the node text comes from the untouched `plan` expressions.
-fn record_fallback(
+/// The end of a binding whose binder refused an expression of its `stage`:
+/// the stage stays native, or the statement fails
+/// ([`tiforth_routes::note_refusal`]). Binding can move a literal's bytes out
+/// of the resolved expressions, so the node text comes from the untouched
+/// `plan` expressions.
+fn refused<T>(
     stage: &'static str,
     mut refusal: tiforth_binding::Refusal,
     plan: Option<&[Expression]>,
-) {
+) -> Result<Option<T>, DriverError> {
     if let Some(plan) = plan {
         refusal.describe_from(plan);
     }
+    tiforth_routes::note_refusal(stage, &refusal)?;
     tiforth_routes::report_fallback(stage, refusal);
+    Ok(None)
 }
 
 /// The untouched expressions a Projection or Selection plan node holds.
@@ -1100,7 +1102,7 @@ fn bind_projection_traced(
         return Ok(None);
     };
     tiforth_sql_functions::install();
-    let Ok((bound, requirements)) = tiforth_binding::attach(
+    let attached = tiforth_binding::attach(
         expressions,
         input,
         moved_bytes,
@@ -1109,15 +1111,13 @@ fn bind_projection_traced(
             correlated: correlated.as_mut(),
             parameters: parameters.as_deref_mut(),
         },
-    )
-    .map_err(|refusal| {
-        tiforth_routes::note_refusal("projection", &refusal);
-        record_fallback("Projection", refusal, plan)
-    }) else {
-        return Ok(None);
+    );
+    let (bound, requirements) = match attached {
+        Ok(attached) => attached,
+        Err(refusal) => return refused("Projection", refusal, plan),
     };
     let output_nullable: Vec<_> = outputs.iter().map(|(_, field)| nullable(field)).collect();
-    let Ok(outputs) = outputs
+    let outputs = outputs
         .into_iter()
         .zip(expressions.iter().zip(bound))
         .enumerate()
@@ -1125,21 +1125,13 @@ fn bind_projection_traced(
             tiforth_binding::compatible_output(index, expr, &bound, &native)
                 .map(|()| (name, bound))
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|refusal| {
-            tiforth_routes::note_refusal("projection.output", &refusal);
-            record_fallback("Projection", refusal, plan)
-        })
-    else {
-        return Ok(None);
+        .collect::<Result<Vec<_>, _>>();
+    let outputs = match outputs {
+        Ok(outputs) => outputs,
+        Err(refusal) => return refused("Projection", refusal, plan),
     };
-    // An output layout TiForth cannot declare as an Arrow field.
-    let Some(output_schema) = Projection::<TiForthTypes>::bound_output_schema(&outputs)
-        .ok()
-        .or_decline_as("R28", "projection.output.result_incompatible")
-    else {
-        return Ok(None);
-    };
+    let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
+        .map_err(|error| ExecError::internal(format!("TiForth Projection output: {error}")))?;
     let output_schema = with_plan_nullability(&output_schema, output_nullable);
     Ok(Some(PlannedBinding {
         requirements,
@@ -1232,7 +1224,8 @@ pub(super) fn plan_selection(
         plan_expressions(plan),
         slots.correlated.as_mut(),
         Some(&mut slots.parameters),
-    ) else {
+    )?
+    else {
         return Ok(None);
     };
     Ok(Some(PlannedBinding {
@@ -1266,8 +1259,8 @@ fn every_row() -> BoundExpression {
 }
 
 /// The Selection's `filters` over `input`, the TiForth fields of its child
-/// output `input_schema` and `input_types`. A Selection binds only when its
-/// `output` is that child output unchanged.
+/// output `input_schema` and `input_types`. Its `output` is that child output
+/// unchanged.
 fn bind_predicate(
     input_schema: &Schema,
     input_types: &[FieldType],
@@ -1278,7 +1271,7 @@ fn bind_predicate(
     plan: Option<&[Expression]>,
     correlated: Option<&mut tiforth_binding::CorrelatedSlots>,
     parameters: Option<&mut tiforth_binding::ParameterSlots>,
-) -> Option<Vec<BoundExpression>> {
+) -> Result<Option<Vec<BoundExpression>>, DriverError> {
     if output
         .columns
         .iter()
@@ -1290,10 +1283,10 @@ fn bind_predicate(
             .map(|c| c.ret_type.as_ref())
             .ne(input_types.iter().map(Some))
     {
-        return tiforth_routes::decline("selection.output_not_input");
+        return Err(ExecError::internal("TiForth Selection: its output is not its input").into());
     }
     if filters.is_empty() {
-        return Some(vec![every_row()]);
+        return Ok(Some(vec![every_row()]));
     }
     let attached = tiforth_binding::attach(
         filters,
@@ -1307,17 +1300,14 @@ fn bind_predicate(
     );
     let predicates = match attached {
         Ok((predicates, _)) => predicates,
-        Err(refusal) => {
-            tiforth_routes::note_refusal("selection", &refusal);
-            record_fallback("Selection", refusal, plan);
-            return None;
-        }
+        Err(refusal) => return refused("Selection", refusal, plan),
     };
-    predicates
+    let predicates = predicates
         .into_iter()
         .map(predicate_truth)
         .collect::<Result<Vec<_>, _>>()
-        .or_decline("selection.predicate_truth")
+        .map_err(|error| ExecError::internal(format!("TiForth Selection condition: {error:?}")))?;
+    Ok(Some(predicates))
 }
 
 impl Binding {
@@ -5321,6 +5311,7 @@ mod carried_page_tests {
             None,
             None,
         )
+        .unwrap()
         .unwrap();
         let page = RecordBatch::try_new(
             page_schema(input),

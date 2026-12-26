@@ -265,8 +265,8 @@ pub enum PlanRule {
     Statement,
 }
 
-/// Why a host expression set stays on the native evaluator. Every binder
-/// refusal is one of these; [`fmt::Display`] below is its only rendering.
+/// Why a host expression set does not bind. Every binder refusal is one of
+/// these; [`fmt::Display`] below is its only rendering.
 #[derive(Clone, Debug)]
 pub enum Refusal {
     /// A parameter marker or deferred constant has no value while planning.
