@@ -291,26 +291,7 @@ fn bind_hash_agg(
     if !ctx.statement_memory().allows_tiforth_page_budget() {
         return Ok(tiforth_routes::decline_as("R16", "budget.no_page_budget"));
     }
-    // TIMESTAMP keys convert in the session's time zone: one TiForth cannot
-    // take is a statement setting it cannot take.
-    let Ok(settings) = AggregateSettings::for_groups(ctx, &agg.group_by_items) else {
-        return Ok(tiforth_routes::decline_as(
-            "R38",
-            "hash_agg.statement_settings",
-        ));
-    };
-    // The binders resolve the aggregate over its input's plan schema. Where
-    // it does not resolve there, the native builder may still resolve it
-    // over the built child, whose schema can differ: it stays native.
-    if resolved_descriptors(&agg.agg_funcs, input_schema).is_err() {
-        return Ok(tiforth_routes::decline_as("R38", "aggregate.descriptors"));
-    }
-    if resolve_expressions(&agg.group_by_items, input_schema).is_err() {
-        return Ok(tiforth_routes::decline_as(
-            "R38",
-            "aggregate.group_not_column",
-        ));
-    }
+    let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
     let tasks = hash_agg_tasks(agg, ctx);
     // The binding builds TiForth's input declaration of the child output
     // (R24 where it cannot).

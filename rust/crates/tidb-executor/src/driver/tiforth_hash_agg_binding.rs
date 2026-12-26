@@ -435,9 +435,7 @@ pub(super) fn bind(
     };
     let group_items = resolve_expressions(&agg.group_by_items, input_schema)?;
     let output = plan_schema(plan)?;
-    if output.len() != descriptors.len() {
-        return Ok(decline("aggregate.output_count"));
-    }
+    one_output_each(&descriptors, &output)?;
     bind_resolved(
         &descriptors,
         &group_items,
@@ -450,6 +448,19 @@ pub(super) fn bind(
         settings,
         shape,
     )
+}
+
+/// An aggregate plan has one output column for each function.
+fn one_output_each(descriptors: &[AggFuncDesc], output: &Schema) -> Result<(), DriverError> {
+    if output.len() == descriptors.len() {
+        return Ok(());
+    }
+    Err(crate::ExecError::internal(format!(
+        "an aggregate plan of {} functions has {} output columns",
+        descriptors.len(),
+        output.len()
+    ))
+    .into())
 }
 
 /// The StreamAgg `plan` of `descriptors` grouped by `group_items` over its
@@ -469,9 +480,7 @@ pub(super) fn bind_stream(
     };
     let groups = resolve_expressions(group_items, input_schema)?;
     let output = plan_schema(plan)?;
-    if output.len() != descriptors.len() {
-        return Ok(decline("aggregate.output_count"));
-    }
+    one_output_each(&descriptors, &output)?;
     bind_resolved(
         &descriptors,
         &groups,
