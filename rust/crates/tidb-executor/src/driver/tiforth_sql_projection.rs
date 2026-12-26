@@ -34,16 +34,13 @@ use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::{input_sites, ChargeFloor, PROJECTION_OUTPUT_OBJECTS};
-use tiforth_collation::charset::CharsetCondition;
 use tiforth_expression::{BoundExpression, EvaluationMode, OutputEffectOrder};
 use tiforth_functions::{
-    cast::{IntegerCondition, NumericCondition},
+    diagnostic,
     scalar::{ConditionLevel, FunctionRequirements, KernelError, SessionEffect, UnsupportedCall},
-    statement::StatementContext,
+    statement::{StatementContext, StatementInstant},
 };
-use tiforth_host_binding::{
-    predicate_truth, settings_from_session, WireSessionSettings, WireTimeZone,
-};
+use tiforth_host_binding::{predicate_truth, settings_from_session, WireSessionSettings};
 use tiforth_memory::{
     AdmittedScalars, BitmapLayout, HostMemory, MemoryError, ScalarLayout, SiteId,
 };
@@ -2663,92 +2660,13 @@ fn run_error(statement: &crate::StatementMemory, error: ArrowError) -> ExecError
     diagnostic(statement, error)
 }
 
-/// Go's text for a kernel failure that carries no MySQL condition. Go raises
-/// each as a plain error, which the client sees as 1105 (HY000) with this
-/// text, the same as Rust TiDB's native path.
+/// Go's text for a kernel failure that carries no MySQL condition, which the
+/// client reads as 1105 (HY000).
 fn go_kernel_text(error: &ArrowError) -> Option<String> {
-    use tiforth_expression::{ExecutionError, ExpressionError};
     let ArrowError::ExternalError(cause) = error else {
         return None;
     };
-    let kernel = match cause.downcast_ref::<ProgramError>()? {
-        ProgramError::Execution(ExecutionError::Kernel(kernel))
-        | ProgramError::Execution(ExecutionError::Expression(ExpressionError::Kernel(kernel)))
-        | ProgramError::Expression(ExpressionError::Kernel(kernel)) => *kernel,
-        _ => return None,
-    };
-    match kernel {
-        // Go `unquoteJSONString`: the escape's four hex digits as written.
-        KernelError::InvalidJsonUnicode { escape, .. } => Some(format!(
-            "Invalid unicode: {}",
-            String::from_utf8_lossy(&escape)
-        )),
-        // Go's pinyin collator panics in every method; the executor returns
-        // the panic value as the error (`tidb_datatype::collation`).
-        KernelError::Collation {
-            error: tiforth_collation::CollationError::UnimplementedPinyinKey,
-            ..
-        } => Some("implement me".into()),
-        // Go `builtinCastVectorFloat32AsUnsupportedSig`, which names the
-        // BIGINT type code for SIGNED and UNSIGNED alike.
-        KernelError::UnsupportedVectorToBigInt { .. } => {
-            Some("cannot cast from vector to bigint".into())
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn kernel_failures_without_a_condition_have_go_text() {
-    use tiforth_collation::CollationError;
-    use tiforth_expression::{ExecutionError, ExpressionError};
-    let wrapped = |kernel: KernelError| {
-        [
-            ProgramError::Execution(ExecutionError::Kernel(kernel)),
-            ProgramError::Execution(ExecutionError::Expression(ExpressionError::Kernel(kernel))),
-            ProgramError::Expression(ExpressionError::Kernel(kernel)),
-        ]
-        .map(ArrowError::from)
-    };
-    for (kernel, text) in [
-        (
-            KernelError::InvalidJsonUnicode {
-                active: 3,
-                escape: *b"d800",
-            },
-            "Invalid unicode: d800",
-        ),
-        (
-            KernelError::InvalidJsonUnicode {
-                active: 0,
-                escape: *b"DC0A",
-            },
-            "Invalid unicode: DC0A",
-        ),
-        (
-            KernelError::Collation {
-                active: 0,
-                error: CollationError::UnimplementedPinyinKey,
-            },
-            "implement me",
-        ),
-        (
-            KernelError::UnsupportedVectorToBigInt { active: 1 },
-            "cannot cast from vector to bigint",
-        ),
-    ] {
-        for error in wrapped(kernel) {
-            assert_eq!(go_kernel_text(&error).as_deref(), Some(text), "{error}");
-        }
-    }
-    for error in wrapped(KernelError::TypeMismatch) {
-        assert_eq!(go_kernel_text(&error), None, "{error}");
-    }
-    assert_eq!(
-        go_kernel_text(&ArrowError::ComputeError("Invalid unicode: d800".into())),
-        None
-    );
+    cause.downcast_ref::<ProgramError>()?.client_text()
 }
 
 // Transitional native Chunk -> Arrow terminal. Every data/validity buffer is
@@ -4819,14 +4737,9 @@ struct SqlFragment {
 /// The statement snapshot every TiForth task of this statement evaluates
 /// under, from the statement context's values (`settings_from_session`).
 ///
-/// TEMPORARY: the time zone is always UTC. Before the shared binding no
-/// statement zone reached a TiForth Projection or Selection, and every
-/// TiForth aggregate binds with `CivilTimeZone::UTC`; no call the planner
-/// binds reads it (CastTimeAsInt with fractional seconds stays native). The
-/// time-zone task after #refine:#69 passes `ctx.time_zone()` instead.
-///
-/// The statement clock is absent: the planner binds no call that reads it,
-/// and taking it here would fix Go's lazy statement clock early.
+/// This is a read of the statement's clock: like Go's first read, it fixes
+/// the instant for the whole statement. A context without one (an internal
+/// scan) takes the time now, as Go's `getStmtTimestamp` does.
 fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, ExecError> {
     use tidb_exprctx::{BlockEncryptionMode as Mode, Columns, ErrorLevel};
     use tiforth_types::statement::SourceErrorLevel as Level;
@@ -4838,6 +4751,13 @@ fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, 
     let invalid = |e: &dyn std::fmt::Debug| {
         ExecError::internal(format!("invalid TiForth statement settings: {e:?}"))
     };
+    let zone = tidb_expr::tiforth_binding::execution_zone(ctx.session_zone())
+        .map_err(|name| invalid(&name))?;
+    let (seconds, nanos, _) = ctx.now().unwrap_or_else(|| {
+        let now = chrono::Utc::now();
+        (now.timestamp(), now.timestamp_subsec_nanos(), 0)
+    });
+    let now = StatementInstant::from_unix(seconds, nanos).ok_or_else(|| invalid(&"clock"))?;
     let settings = settings_from_session(&WireSessionSettings {
         sql_mode: ctx.session_sql_mode().0 as u64,
         type_flags: ctx.type_flags().bits(),
@@ -4849,8 +4769,8 @@ fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, 
         truncate_level: level(ctx.truncate_level()),
         bad_null_level: level(ctx.bad_null_level()),
         divided_by_zero_level: level(ctx.division_by_zero_level()),
-        time_zone: WireTimeZone::OffsetSeconds(0),
-        now: None,
+        time_zone: zone,
+        now,
         div_precision_increment: u64::from(ctx.div_precision_increment()),
         // A negative value is out of range: the conversion declines it.
         default_week_format: u64::try_from(ctx.default_week_format()).unwrap_or(u64::MAX),
@@ -4876,164 +4796,38 @@ fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, 
         .map_err(|e| invalid(&e))
 }
 
-fn integer_warning_operand(value: &[u8]) -> &[u8] {
-    const MAX_RUNES: usize = 128;
-    // Go fmt's string precision counts valid UTF-8 runes and counts each
-    // invalid byte as one rune. At most four bytes are needed per rune.
-    let length = value[..value.len().min(4 * MAX_RUNES)]
-        .utf8_chunks()
-        .flat_map(|chunk| {
-            chunk
-                .valid()
-                .chars()
-                .map(char::len_utf8)
-                .chain(chunk.invalid().iter().map(|_| 1))
-        })
-        .take(MAX_RUNES)
-        .sum::<usize>();
-    &value[..length]
-}
-
-struct OperandHex<'a>(&'a [u8]);
-
-impl std::fmt::Display for OperandHex<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for byte in self.0 {
-            write!(formatter, "{byte:02x}")?;
-        }
-        Ok(())
-    }
-}
-
+/// The error a condition reaches the client as: TiForth's text and Go's error
+/// class, with the user's data redacted as `tidb_redact_log` asks.
 fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlError> {
-    use tidb_datatype::types_errors::{
-        ERR_CAST_AS_SIGNED_OVERFLOW, ERR_INVALID_JSON_TEXT, ERR_OVERFLOW, ERR_TRUNCATED,
-        ERR_TRUNCATED_WRONG_VAL,
-    };
-    use tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO;
-    if report.template.template_id == tiforth_functions::scalar::SCALAR_RENDERED_DIAGNOSTIC {
-        let [message] = report.byte_args else {
-            return None;
-        };
-        if report.template.signed_args != [0; 2] {
-            return None;
+    mysql_condition_under(tidb_mysql::errors::redaction_mode(), report)
+}
+
+fn mysql_condition_under(
+    redaction: tidb_mysql::errors::RedactionMode,
+    report: RenderedCondition<'_>,
+) -> Option<tidb_terror::MysqlError> {
+    use tidb_hack::raw_bytes::{bytes_to_str, str_to_bytes};
+    use tidb_mysql::errors::RedactionMode;
+    use tidb_terror::{class_for_rfc_code, MysqlError, TerrorCode, TerrorIdentity};
+    let message = diagnostic::redacted_message(report, |data| match redaction {
+        RedactionMode::Disabled => data.to_vec(),
+        RedactionMode::Enabled => b"?".to_vec(),
+        RedactionMode::Marker => {
+            let marked = tidb_redact::string("MARKER", &bytes_to_str(data));
+            str_to_bytes(&marked).into_owned()
         }
-        let message = tidb_hack::raw_bytes::bytes_to_str(message).into_owned();
-        let error = tidb_terror::MysqlError::from_parts(
-            report.template.mysql_code,
-            report.template.sqlstate,
-            message,
-        );
-        return Some(error.from_evaluation());
+    })?;
+    let code = report.template.mysql_code;
+    let mut error = MysqlError::from_parts(
+        code,
+        report.template.sqlstate,
+        bytes_to_str(&message).into_owned(),
+    );
+    if let Some(class) = diagnostic::class(report) {
+        let class = class_for_rfc_code(&format!("{class}:{code}"))?;
+        error.identity = Some(TerrorIdentity::new(class, TerrorCode::new(code as isize)));
     }
-    let error = if let Some(condition) = IntegerCondition::from_report(report) {
-        match condition {
-            IntegerCondition::Truncated(value) => {
-                if std::str::from_utf8(value).is_err() {
-                    sql_proof_trace!(
-                        "TiForth SQL condition 1292 operand_hex={}",
-                        OperandHex(value)
-                    );
-                }
-                // Apply the catalog's operand precision before the wire
-                // carrier can expand a valid escape-range rune. Keep the
-                // prototype's redaction and omit its already-applied precision.
-                let rendered = tidb_hack::raw_bytes::bytes_to_str(integer_warning_operand(value));
-                ERR_TRUNCATED_WRONG_VAL.fast_gen(
-                    "Truncated incorrect %-.64s value: '%s'",
-                    &["INTEGER".into(), rendered.as_ref().into()],
-                )
-            }
-            IntegerCondition::OutOfRange { unsigned, prefix } => ERR_OVERFLOW.fast_gen_by_args(&[
-                (if unsigned {
-                    "BIGINT UNSIGNED"
-                } else {
-                    "BIGINT"
-                })
-                .into(),
-                tidb_hack::raw_bytes::bytes_to_str(prefix).as_ref().into(),
-            ]),
-            IntegerCondition::SignedComplement => ERR_CAST_AS_SIGNED_OVERFLOW.fast_gen_by_args(&[]),
-        }
-    } else if let Some(condition) = NumericCondition::from_report(report) {
-        match condition {
-            NumericCondition::TruncatedReal { kind, value } => {
-                if std::str::from_utf8(value).is_err() {
-                    sql_proof_trace!(
-                        "TiForth SQL condition 1292 operand_hex={}",
-                        OperandHex(value)
-                    );
-                }
-                let kind = std::str::from_utf8(kind).ok()?;
-                let value = tidb_hack::raw_bytes::bytes_to_str(value);
-                ERR_TRUNCATED_WRONG_VAL.fast_gen(
-                    "Truncated incorrect %-.64s value: '%s'",
-                    &[kind.into(), value.as_ref().into()],
-                )
-            }
-            NumericCondition::InvalidCivilTime(input) => {
-                let value = tidb_hack::raw_bytes::bytes_to_str(input);
-                ERR_TRUNCATED_WRONG_VAL
-                    .fast_gen("Incorrect time value: '%s'", &[value.as_ref().into()])
-            }
-            NumericCondition::UnsignedOverflow(_) | NumericCondition::BareOverflow => {
-                ERR_OVERFLOW.generate(String::from_utf8(condition.message()).ok()?)
-            }
-            NumericCondition::DoubleArithmeticOverflow(_)
-            | NumericCondition::DecimalArithmeticOverflow(_) => {
-                let message = condition.message();
-                ERR_OVERFLOW.generate(tidb_hack::raw_bytes::bytes_to_str(&message).into_owned())
-            }
-            NumericCondition::DividedByZero => ERR_DIVISION_BY_ZERO.clone(),
-            NumericCondition::DecimalRoundTruncated => ERR_TRUNCATED.clone(),
-            NumericCondition::DoubleOverflow(rounded) => {
-                let value = tidb_datatype::format_float_g_shortest(rounded);
-                ERR_OVERFLOW.generate(format!("constant {value} overflows bigint"))
-            }
-        }
-    } else if report.template.mysql_code == 1406
-        && report.template.sqlstate == *b"22001"
-        && report.template.template_id == 1406
-        && report.byte_args.is_empty()
-    {
-        let [flen, data_len] = report.template.signed_args;
-        if flen < 0 || data_len <= flen {
-            return None;
-        }
-        tidb_datatype::types_errors::ERR_DATA_TOO_LONG.generate(format!(
-            "Data Too Long, field len {flen}, data len {data_len}"
-        ))
-    } else if report.template.mysql_code == 3140
-        && report.template.sqlstate == *b"22032"
-        && report.template.template_id == 3140
-        && report.template.signed_args == [0; 2]
-    {
-        let [message] = report.byte_args else {
-            return None;
-        };
-        ERR_INVALID_JSON_TEXT.fast_gen_by_args(&[std::str::from_utf8(message).ok()?.into()])
-    } else {
-        use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
-        match CharsetCondition::from_report(report)? {
-            CharsetCondition::CannotConvert { value, from, to } => {
-                tidb_dbterror::ErrClass(TerrorClass::Expression)
-                    .new_std(3854)
-                    .fast_gen_by_args(&[
-                        std::str::from_utf8(value).ok()?.into(),
-                        std::str::from_utf8(from).ok()?.into(),
-                        std::str::from_utf8(to).ok()?.into(),
-                    ])
-            }
-            CharsetCondition::InvalidCharacter { charset, hex } => {
-                TerrorError::registered_from_catalog(TerrorClass::Parser, TerrorCode::new(1300))
-                    .fast_gen_by_args(&[
-                        std::str::from_utf8(charset).ok()?.into(),
-                        std::str::from_utf8(hex).ok()?.into(),
-                    ])
-            }
-        }
-    };
-    Some(tidb_terror::MysqlError::from_terror(&error).from_evaluation())
+    Some(error.from_evaluation())
 }
 
 // What a member below the segment's root counts as its native executor's
@@ -5384,7 +5178,7 @@ impl SqlFragment {
         let (statement, stmt) = self.binding.statement_policy.clone();
         let sql_error = self.sql_error.clone();
         let report = move |_: usize, level, condition: RenderedCondition<'_>| {
-            let error = mysql_condition(condition).ok_or(KernelError::TypeMismatch)?;
+            let error = mysql_condition(condition).ok_or(KernelError::DiagnosticSink)?;
             match level {
                 ConditionLevel::Warning => {
                     stmt.append_mysql_error(tidb_context::WarningLevel::Warning, &error)
@@ -6270,6 +6064,8 @@ mod diagnostic_tests {
 
     #[test]
     fn integer_warning_precision_counts_original_runes_and_keeps_bytes() {
+        use tiforth_types::statement::SqlCondition;
+
         let mut mixed = b"1\0\xe2\x82'\\%".to_vec();
         mixed.extend_from_slice("é😊".as_bytes());
         mixed.extend_from_slice(&[b'x'; 117]);
@@ -6283,9 +6079,16 @@ mod diagnostic_tests {
             (invalid_boundary, b"\x82 after precision"),
         ] {
             let operand = [prefix.as_slice(), tail].concat();
-            let error = IntegerCondition::Truncated(&operand)
-                .report_with(|condition| condition.with_rendered(mysql_condition))
-                .unwrap();
+            let error = mysql_condition(RenderedCondition::new(
+                SqlCondition {
+                    mysql_code: 1292,
+                    sqlstate: *b"22007",
+                    template_id: 1292,
+                    signed_args: [0; 2],
+                },
+                &[b"INTEGER", &operand],
+            ))
+            .unwrap();
             assert_eq!(error.code, 1292);
             assert_eq!(error.state, *b"22007");
             assert!(error.equal(&tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL));
@@ -6419,79 +6222,175 @@ mod carried_page_tests {
         }
     }
 
+    /// Every condition is the Go error of its raise site: its class, which
+    /// native code compares, and the argument Go redacts.
     #[test]
-    fn truncated_string_keeps_native_condition_and_lengths() {
+    fn conditions_are_the_errors_go_raises() {
+        use tidb_datatype::types_errors as types;
+        use tidb_expr::expression_errors as expression;
+        use tidb_mysql::errors::RedactionMode;
+        use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
         use tiforth_types::statement::SqlCondition;
 
-        let render = |signed_args| {
-            mysql_condition(RenderedCondition::new(
-                SqlCondition {
-                    mysql_code: 1406,
-                    sqlstate: *b"22001",
-                    template_id: 1406,
-                    signed_args,
-                },
-                &[],
-            ))
-        };
-        let error = render([23, 26]).unwrap();
-        assert_eq!(error.code, 1406);
-        assert_eq!(error.state, *b"22001");
-        assert_eq!(error.message, "Data Too Long, field len 23, data len 26");
-        assert!(error.equal(&tidb_datatype::types_errors::ERR_DATA_TOO_LONG));
-        assert!(render([-1, 26]).is_none());
-        assert!(render([26, 26]).is_none());
-    }
-
-    #[test]
-    fn decimal_division_conditions_keep_go_errors() {
-        use tidb_datatype::types_errors::{ERR_OVERFLOW, ERR_TRUNCATED};
-        use tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO;
-        use tiforth_types::statement::SqlCondition;
-
-        let overflow_args: &[&[u8]] = &[b"DECIMAL", b"(Column#0 / Column#0)"];
-        let cases = [
+        let parser =
+            TerrorError::registered_from_catalog(TerrorClass::Parser, TerrorCode::new(1300));
+        let float = 1e19_f64.to_bits() as i64;
+        type Raised<'a> = (
+            &'a TerrorError,
+            u32,
+            [i64; 2],
+            &'a [&'a [u8]],
+            [&'a str; 3],
+        );
+        let same = |text| [text; 3];
+        let raised: &[Raised<'_>] = &[
             (
+                &types::ERR_TRUNCATED_WRONG_VAL,
+                1292,
+                [0; 2],
+                &[b"INTEGER", "1‹x".as_bytes()],
+                [
+                    "Truncated incorrect INTEGER value: '1‹x'",
+                    "Truncated incorrect INTEGER value: '?'",
+                    "Truncated incorrect INTEGER value: '‹1‹‹x›'",
+                ],
+            ),
+            (
+                &types::ERR_WRONG_VALUE,
+                0x1292_0002,
+                [0; 2],
+                &[b"time", b"25:00"],
+                [
+                    "Incorrect time value: '25:00'",
+                    "Incorrect time value: '?'",
+                    "Incorrect time value: '‹25:00›'",
+                ],
+            ),
+            (
+                &parser,
+                1300,
+                [0; 2],
+                &[b"gbk", b"80"],
+                [
+                    "Invalid gbk character string: '80'",
+                    "Invalid gbk character string: '?'",
+                    "Invalid gbk character string: '‹80›'",
+                ],
+            ),
+            (
+                &expression::ERR_WARN_ALLOWED_PACKET_OVERFLOWED,
+                1301,
+                [16, 0],
+                &[b"concat"],
+                same("Result of concat() was larger than max_allowed_packet (16) - truncated"),
+            ),
+            (
+                &types::ERR_DATA_TOO_LONG,
+                1406,
+                [23, 26],
+                &[],
+                same("Data Too Long, field len 23, data len 26"),
+            ),
+            (
+                &types::ERR_OVERFLOW,
                 1690,
-                *b"22003",
-                0x1690_0006,
-                overflow_args,
-                "DECIMAL value is out of range in '(Column#0 / Column#0)'",
-                &*ERR_OVERFLOW,
+                [0; 2],
+                &[b"DECIMAL", b"(Column#0 / Column#0)"],
+                [
+                    "DECIMAL value is out of range in '(Column#0 / Column#0)'",
+                    "DECIMAL value is out of range in '?'",
+                    "DECIMAL value is out of range in '‹(Column#0 / Column#0)›'",
+                ],
             ),
             (
-                1365,
-                *b"22012",
-                1365,
-                &[],
-                "Division by 0",
-                &*ERR_DIVISION_BY_ZERO,
+                &types::ERR_OVERFLOW,
+                0x1690_0001,
+                [float, 0],
+                &[b"bigint"],
+                same("constant 1e+19 overflows bigint"),
             ),
             (
-                1265,
-                *b"01000",
-                1265,
+                &types::ERR_OVERFLOW,
+                0x1690_0002,
+                [-1, 0],
+                &[b"bigint"],
+                same("constant 18446744073709551615 overflows bigint"),
+            ),
+            (
+                &types::ERR_OVERFLOW,
+                0x1690_0005,
+                [0; 2],
                 &[],
-                "Data truncated for column '%s' at row %d",
-                &*ERR_TRUNCATED,
+                same("%s value is out of range in '%s'"),
+            ),
+            (
+                &types::ERR_TRUNCATED,
+                1265,
+                [0; 2],
+                &[],
+                same("Data truncated for column '%s' at row %d"),
+            ),
+            (
+                &expression::ERR_DIVISION_BY_ZERO,
+                1365,
+                [0; 2],
+                &[],
+                same("Division by 0"),
+            ),
+            (
+                &types::ERR_INVALID_JSON_TEXT,
+                3140,
+                [0; 2],
+                &[b"x"],
+                [
+                    "Invalid JSON text: x",
+                    "Invalid JSON text: ?",
+                    "Invalid JSON text: ‹x›",
+                ],
+            ),
+            (
+                &expression::ERR_CANNOT_CONVERT_STRING,
+                3854,
+                [0; 2],
+                &[b"\\x80", b"binary", b"gbk"],
+                same("Cannot convert string '\\x80' from binary to gbk"),
+            ),
+            (
+                &types::ERR_CAST_AS_SIGNED_OVERFLOW,
+                8030,
+                [0; 2],
+                &[],
+                same(
+                    "Cast to signed converted positive out-of-range integer to its negative \
+                     complement",
+                ),
             ),
         ];
-        for (code, sqlstate, template_id, byte_args, message, definition) in cases {
-            let error = mysql_condition(RenderedCondition::new(
-                SqlCondition {
-                    mysql_code: code,
-                    sqlstate,
-                    template_id,
-                    signed_args: [0; 2],
-                },
-                byte_args,
-            ))
-            .unwrap();
-            assert_eq!(
-                (error.code, error.state, error.message.as_str()),
-                (code, sqlstate, message)
-            );
-            assert!(error.equal(definition));
+        let modes = [
+            RedactionMode::Disabled,
+            RedactionMode::Enabled,
+            RedactionMode::Marker,
+        ];
+        for &(go, template_id, signed_args, byte_args, texts) in raised {
+            let native = go.to_sql_error();
+            let mut sqlstate = [0; 5];
+            sqlstate.copy_from_slice(native.state.as_bytes());
+            let template = SqlCondition {
+                mysql_code: native.code,
+                sqlstate,
+                template_id,
+                signed_args,
+            };
+            for (mode, text) in modes.into_iter().zip(texts) {
+                let report = RenderedCondition::new(template, byte_args);
+                let error = mysql_condition_under(mode, report).unwrap();
+                assert!(error.equal(go), "{text}");
+                assert!(error.is_from_evaluation());
+                assert_eq!(
+                    (error.code, error.state, error.message.as_str()),
+                    (native.code, sqlstate, text)
+                );
+            }
         }
     }
 
@@ -7038,7 +6937,7 @@ mod batch_page_tests {
                 })
                 .unwrap(),
                 time_zone: CivilTimeZone::UTC,
-                now: None,
+                now: StatementInstant::from_unix(0, 0).unwrap(),
                 div_precision_increment: 4,
                 default_week_format: None,
                 max_allowed_packet: Some(1 << 20),
