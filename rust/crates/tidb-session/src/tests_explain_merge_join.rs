@@ -453,6 +453,8 @@ fn a_derived_table_with_order_by_or_group_by_offers_no_order() {
 
 #[test]
 fn merge_join_json_boundary_uses_encoded_identity() {
+    ran_natively("tests_explain_merge_join::merge_join_json_boundary_uses_encoded_identity");
+    let tiforth = tidb_expr::plans_tiforth_calls();
     let mut session = Session::new();
     session
         .run("SET tidb_executor_concurrency=1, tidb_init_chunk_size=32")
@@ -488,9 +490,11 @@ fn merge_join_json_boundary_uses_encoded_identity() {
             assert!(physical.iter().any(|row| row.contains("MergeJoin")));
             assert_eq!(physical.iter().any(|row| row.contains("Shuffle")), concurrency > 1);
             // Pinned Go retains only the first encoded inner group, although
-            // JSON 1 and 1.0 compare equal within the same chunk.
-            let expected = if size == 32 { vec![vec!["32", "528"]] } else { vec![vec!["33", "561"]] };
-            assert_eq!(row_text(session.run(sql)), expected, "chunk size {size}: {sql}");
+            // JSON 1 and 1.0 compare equal within the same chunk. TiForth
+            // compares values everywhere; below a Shuffle the join is native.
+            let encoded = size == 32 && !(tiforth && concurrency == 1);
+            let expected = if encoded { vec![vec!["32", "528"]] } else { vec![vec!["33", "561"]] };
+            assert_eq!(row_text(session.run(sql)), expected, "chunk size {size} TiForth {tiforth}: {sql}");
         }
         }
     }
