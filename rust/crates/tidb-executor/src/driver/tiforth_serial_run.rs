@@ -90,6 +90,11 @@ impl SerialRun {
     /// The next rows of the result, at most `rows` (at least one), all of
     /// one page. `read` calls the child's Next. `failed`: what the statement
     /// reports for a failure of the run.
+    ///
+    /// A panic of an operator is such a failure: `PushRun` catches it, drops
+    /// the operators and pages, and each later Next fails too. A panic of
+    /// the child unwinds through `read` to the caller, as through a native
+    /// executor, and the run holds its pages until it is closed.
     pub(in crate::driver::physical_builder) fn take(
         &mut self,
         rows: usize,

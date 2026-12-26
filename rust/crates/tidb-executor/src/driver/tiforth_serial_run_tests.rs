@@ -2,9 +2,11 @@
 //! rows.
 use super::*;
 use broken_pipeline::SharedResumer;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::time::Duration;
 use tidb_sqlkiller::KillSignal;
+use tiforth_types::DeferredError;
 
 /// Holds each page until the test resumes what it sends.
 struct Held {
@@ -34,6 +36,54 @@ impl PipeOperator<TiForthTypes> for Held {
     }
 }
 
+fn page(values: Vec<i64>) -> Arc<RecordBatch> {
+    let column: ArrayRef = Arc::new(Int64Array::from(values));
+    Arc::new(RecordBatch::try_from_iter([("a", column)]).unwrap())
+}
+
+/// Hands on `before`, the rows before one that fails, with the error behind
+/// them, and raises it when it is called again.
+struct Fails {
+    before: Vec<i64>,
+    error: DeferredError,
+}
+
+impl PipeOperator<TiForthTypes> for Fails {
+    fn name(&self) -> &str {
+        "fails"
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<TiForthTypes>,
+        _: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        input.ok_or_else(|| self.error.take())?;
+        let before = Batch::all(page(self.before.clone()));
+        let before = before.with_deferred_error(Some(self.error.clone()));
+        Ok(OpOutput::SourcePipeHasMore(before))
+    }
+}
+
+/// Panics at its first page.
+struct Panics;
+
+impl PipeOperator<TiForthTypes> for Panics {
+    fn name(&self) -> &str {
+        "panics"
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<TiForthTypes>,
+        _: ThreadId,
+        _: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        panic!("a step");
+    }
+}
+
 struct Test {
     statement: crate::StatementMemory,
     run: SerialRun,
@@ -42,10 +92,15 @@ struct Test {
 impl Test {
     fn open(pipes: Vec<SharedPipeOp<TiForthTypes>>) -> Self {
         let statement = crate::StatementMemory::default();
-        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let mut run = SerialRun::new("test", &statement);
-        run.open(None, pipes, memory).unwrap();
-        Self { statement, run }
+        let run = SerialRun::new("test", &statement);
+        let mut test = Self { statement, run };
+        test.reopen(pipes);
+        test
+    }
+
+    fn reopen(&mut self, pipes: Vec<SharedPipeOp<TiForthTypes>>) {
+        let memory = tidb_tiforth_statement::bind_page(&self.statement).unwrap();
+        self.run.open(None, pipes, memory).unwrap();
     }
 
     /// With a pipe that holds each page until what the receiver gets is
@@ -63,12 +118,7 @@ impl Test {
         rows: usize,
         mut input: impl FnMut() -> Result<Option<Vec<i64>>, ExecError>,
     ) -> Result<Option<Vec<i64>>, u16> {
-        let read = || {
-            Ok(input()?.map(|values| {
-                let column: ArrayRef = Arc::new(Int64Array::from(values));
-                Arc::new(RecordBatch::try_from_iter([("a", column)]).unwrap())
-            }))
-        };
+        let read = || Ok(input()?.map(page));
         let failed = |error| run_error(&self.statement, error);
         let taken = self.run.take(rows, read, failed).map_err(|error| {
             let error = crate::driver::DriverError::from(error);
@@ -146,4 +196,53 @@ fn a_failed_read_ends_the_run() {
     let lost = || Err(ExecError::Mysql(tidb_terror::MysqlError::sql_error(1205, "lost")));
     assert_eq!(test.take(1, lost), Err(1205));
     assert_eq!(test.take(1, || panic!("a read after the error")), Err(1205));
+}
+
+#[test]
+fn an_error_behind_a_page_comes_before_the_next_read() {
+    for before in [vec![1, 2], vec![]] {
+        let error = DeferredError::new(ArrowError::ComputeError("a row".into()));
+        let pipe = Fails {
+            before: before.clone(),
+            error,
+        };
+        let mut test = Test::open(vec![Arc::new(pipe)]);
+        let mut pages = [vec![1, 2, 3]].into_iter();
+        let mut input = || Ok(Some(pages.next().expect("a read past the error")));
+        if !before.is_empty() {
+            assert_eq!(test.take(32, &mut input), Ok(Some(before)));
+        }
+        assert_eq!(test.take(32, &mut input), Err(1105));
+        assert_eq!(test.take(32, &mut input), Err(1105));
+    }
+}
+
+/// A panic of an operator fails this statement alone: nothing unwinds into
+/// the thread, and the run opens again.
+#[test]
+fn an_operators_panic_is_an_error_of_the_statement() {
+    let pipe = Arc::new(Panics);
+    let held = Arc::downgrade(&pipe);
+    let mut test = Test::open(vec![pipe]);
+    assert_eq!(test.take(1, || Ok(Some(vec![1]))), Err(1105));
+    assert_eq!(test.take(1, || panic!("a read after the error")), Err(1105));
+    assert!(held.upgrade().is_none(), "the failed run holds its operator");
+    assert_eq!(test.statement.bytes_consumed(), 0);
+    test.reopen(vec![]);
+    assert_eq!(test.take(1, || Ok(Some(vec![2]))), Ok(Some(vec![2])));
+}
+
+/// The child's panic is its caller's, as below a native executor. A Close
+/// then frees what the run holds.
+#[test]
+fn a_childs_panic_unwinds_to_the_caller() {
+    let (mut test, waiting) = Test::held();
+    let next = AssertUnwindSafe(|| test.take(1, || panic!("the child")));
+    let panic = catch_unwind(next).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"the child"));
+    test.run.close();
+    assert!(waiting.recv().is_err(), "the closed run holds its operator");
+    assert_eq!(test.statement.bytes_consumed(), 0);
+    test.reopen(vec![]);
+    assert_eq!(test.take(1, || Ok(Some(vec![2]))), Ok(Some(vec![2])));
 }
