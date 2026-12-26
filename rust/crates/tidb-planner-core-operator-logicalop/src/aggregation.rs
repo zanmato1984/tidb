@@ -385,9 +385,6 @@ impl LogicalAggregation {
     /// collide with a real allocation and can never match a child key.
     /// The whole-tree pruning caller replaces it with a statement allocation
     /// before publishing the schema to the rest of the optimizer.
-    /// `aggregation.NewAggFuncDesc`'s return-type inference is likewise not
-    /// reachable here, so the repair descriptor inherits the pruned schema's
-    /// type when there is one.
     pub fn prune_columns_local(
         &mut self,
         parent_used_cols: &[Column],
@@ -427,24 +424,14 @@ impl LogicalAggregation {
             } else {
                 AGG_FUNC_COUNT
             };
-            let one = tidb_expr::constant::Constant::new_one();
-            let Some(ret_type) = one.ret_type.clone() else {
+            let one = Expression::Constant(tidb_expr::constant::Constant::new_one());
+            let Ok(func) = AggFuncDesc::new(&NoColumns, name, vec![one], false) else {
                 return self_used_cols;
             };
-            self.agg_funcs.push(AggFuncDesc {
-                base: tidb_expression_aggregation::BaseFuncDesc {
-                    name: name.to_owned(),
-                    args: vec![Expression::Constant(one)],
-                    ret_type: ret_type.clone(),
-                },
-                mode: AggFunctionMode::Complete,
-                has_distinct: false,
-                order_by_items: Vec::new(),
-                grouping_id: 0,
-            });
             let mut column = Column::default();
             column.unique_id = i64::MIN;
-            column.ret_type = Some(ret_type);
+            column.ret_type = Some(func.ret_type().clone());
+            self.agg_funcs.push(func);
             self_schema.columns.push(column);
         }
 
