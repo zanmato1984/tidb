@@ -1111,6 +1111,21 @@ fn a_hash_agg_over_a_hash_agg_records_its_cut() {
     two_segments(&sql, &on, upper, "segment.chain_shape");
 }
 
+/// A StreamAgg is a segment of its own, over its argument's Projection and
+/// under the one over its result.
+#[test]
+fn a_stream_agg_records_its_cuts() {
+    let sql = format!("SELECT /*+ STREAM_AGG() */ SUM(v + w) + 1 FROM {DERIVED}");
+    let on = Fixture::new().sql_parity(&sql);
+    for (upper, lower) in [("StreamAgg", "Projection"), ("Projection", "StreamAgg")] {
+        let uppers = stacked(&on, upper, lower);
+        let [upper] = uppers.as_slice() else {
+            panic!("{sql}: not one {upper} over a {lower}: {:?}", on.routes)
+        };
+        two_segments(&sql, &on, upper, "segment.chain_shape");
+    }
+}
+
 /// A comparison is a BOOLEAN in TiForth and a BIGINT in the plan: a HashAgg
 /// over one reads the plan's type, from a segment of its own.
 #[test]

@@ -2650,7 +2650,7 @@ fn window_route_without_passthrough_peaks() {
 }
 
 // The Shuffle and its window workers stay native across frame and spill
-// settings. StreamAgg at a worker root still has its independent grant.
+// settings. A StreamAgg at a worker root runs in TiForth.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the window and stream agg route switches set"]

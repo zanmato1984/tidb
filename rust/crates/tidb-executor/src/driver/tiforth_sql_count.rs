@@ -1,6 +1,6 @@
-//! The HashAgg and StreamAgg route: binds the plan's aggregate and runs it.
+//! The aggregate of a segment (`tiforth_segments`), a HashAgg or a StreamAgg:
+//! binds it for its plan and runs it.
 
-use super::tiforth_routes;
 use super::tiforth_sql_projection::{
     inner::ReopenRounds,
     members::{InputMembers, MemberFailure, OpenInput, OpenMembers, OpenResult, ResultMembers},
@@ -31,8 +31,6 @@ pub(in crate::driver) mod spill_io;
 mod typed;
 #[cfg(test)]
 pub(crate) use product::pause_next_spill_seal;
-
-use tidb_planner_core_operator_physicalop::PhysicalHashAgg;
 
 /// Execution settings shared by the declared and nullable aggregate binds.
 #[derive(Clone, Copy)]
@@ -68,102 +66,36 @@ impl AggregateSettings {
     }
 }
 
-/// StreamAgg outside a Shuffle is serial: one task (`tiforth_tasks`).
-const STREAM_TASKS: NonZeroUsize = NonZeroUsize::MIN;
-
-pub(super) fn build_stream(
-    plan: &PhysicalPlan,
-    descriptors: &[AggFuncDesc],
-    groups: &[Expression],
-    child: Box<dyn Executor>,
-    ctx: &crate::StmtContext,
-    register: bool,
-    state: &mut BuildState,
-) -> Result<Box<dyn Executor>, DriverError> {
-    let reopen = state.reopen_apply_inner;
-    let statement = ctx.statement_memory();
-    // StreamAgg consumes one native child cursor. Any parallel upstream
-    // workers stay behind that cursor and its existing ordered merge.
-    // The resident scalar state and the one open ordered group both use
-    // the statement page account, regardless of the host spill setting.
-    tiforth_routes::forget();
-    let planned = typed::Planned {
-        calls: descriptors,
-        groups,
-    };
-    let settings = AggregateSettings::for_groups(ctx, groups)?;
-    let binding = typed::bind_stream(
-        plan,
-        planned,
-        child.schema(),
-        child.ret_field_types(),
-        ctx,
-        settings,
-        STREAM_TASKS,
-    )?;
-    if let Some(typed) = binding {
-        state.decisions.delegated(plan, &[]);
-        let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-        let meta = meta(ctx, plan, plan_schema(plan)?);
-        let default_val = super::default_val(&meta, groups.is_empty(), descriptors);
-        typed::report_percentages(planned, 1, ctx)?;
-        let values = typed.read_values(planned, ctx)?;
-        let executor = Box::new(SqlCountExec {
-            meta,
-            _default_val: default_val,
-            // Go `StreamAggExec.Open`: `childResult` from the pool.
-            input: AggInput::Native(AggRead::shared(
-                child,
-                ChildChunks::at_open(ChildChunk::Pooled),
-                &statement,
-                &boundary,
-            )),
-            run_statement: run_statement(ctx, reopen),
-            statement,
-            reader_id: only_child(plan)?.id(),
-            agg_id: plan.id(),
-            parent_id: plan.id(),
-            stream: Some(ctx.clone()),
-            result: None,
-            binding: typed,
-            values,
-            spill: SpillKind::None,
-            tasks: STREAM_TASKS,
-            merge_tasks: STREAM_TASKS,
-            reopened: reopen.then(ReopenedAggregate::default),
-            serial: None,
-            run: None,
-            output_check: Default::default(),
-            boundary: boundary.clone(),
-        });
-        return Ok(tiforth_route_stats::RouteStats::default()
-            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
-            .wrap(executor));
-    }
-    state.decisions.native_declined(plan, "R37");
-    build_agg_from_child_exec(plan, descriptors, groups, true, child, ctx, register)
-}
-
-/// What a segment its plan keeps holds of a HashAgg (#refine:#189): the
-/// route's binding over its input, and the tasks and spill of the native
-/// HashAgg it replaces. It holds no statement.
+/// What a segment its plan keeps holds of a HashAgg or a StreamAgg
+/// (#refine:#189): its binding over its input, and the tasks and spill of the
+/// native executor it replaces. It holds no statement.
 pub(super) struct PlannedAggregate {
     /// `None` with a GROUP_CONCAT, whose binding holds the statement it
     /// reports a cut result to: the cut decided the segment, and each
     /// execution's lowering binds the aggregate for its own statement.
     binding: Option<typed::TypedAggregate>,
-    /// Those of the native HashAgg (`stale_tasks`).
+    /// Those of the native executor (`stale_tasks`).
     tasks: tiforth_tasks::TaskPlan,
+    /// A StreamAgg, whose segment has no other member.
+    stream: bool,
     /// What the member of its segment whose rows it reads hands it
     /// (#refine:#189 C1b); `None` over its segment's native input.
     member: Option<MemberOutput>,
 }
 
 impl PlannedAggregate {
-    /// Whether this execution's native HashAgg `agg` runs other tasks or
+    /// Whether this execution's native executor of `plan` runs other tasks or
     /// another spill action than the aggregate was bound for.
-    pub(super) fn stale_tasks(&self, agg: &PhysicalHashAgg, ctx: &crate::StmtContext) -> bool {
-        hash_agg_tasks(agg, ctx) != self.tasks
+    pub(super) fn stale_tasks(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &crate::StmtContext,
+    ) -> Result<bool, DriverError> {
+        Ok(aggregate_tasks(typed::Planned::of(plan)?, ctx) != self.tasks)
+    }
+
+    pub(super) fn is_stream(&self) -> bool {
+        self.stream
     }
 
     /// The tasks that consume its input, and run the members below it in
@@ -178,7 +110,7 @@ impl PlannedAggregate {
     }
 
     /// The output it hands a member above it in its segment, whose native
-    /// executor's meta is `meta`: what a member over the native HashAgg
+    /// executor's meta is `meta`: what a member over the native executor
     /// reads. `None` where TiForth cannot declare it, or lays a result out
     /// in another way.
     pub(super) fn output(&self, meta: &ExecutorMeta) -> Option<MemberOutput> {
@@ -195,49 +127,44 @@ impl std::fmt::Debug for PlannedAggregate {
         f.debug_struct("PlannedAggregate")
             .field("bound", &self.binding.is_some())
             .field("tasks", &self.tasks)
+            .field("stream", &self.stream)
             .field("member", &self.member)
             .finish()
     }
 }
 
-/// The tasks and spill a TiForth HashAgg takes from the native HashAgg `agg`
-/// (`tiforth_tasks`).
-fn hash_agg_tasks(agg: &PhysicalHashAgg, ctx: &crate::StmtContext) -> tiforth_tasks::TaskPlan {
-    let native = native_hash_agg(&agg.agg_funcs, ctx);
+/// The tasks and spill a TiForth aggregate takes from the native executor of
+/// `agg` (`tiforth_tasks`).
+fn aggregate_tasks(agg: typed::Planned<'_>, ctx: &crate::StmtContext) -> tiforth_tasks::TaskPlan {
+    if agg.stream {
+        return tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::Serial);
+    }
+    let native = native_hash_agg(agg.calls, ctx);
     let plan = tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::HashAgg {
         workers: native.workers,
         spill: native.spill(ctx),
     });
-    if agg.group_by_items.is_empty() {
+    if agg.groups.is_empty() {
         plan.ungrouped()
     } else {
         plan
     }
 }
 
-fn hash_agg(plan: &PhysicalPlan) -> Result<&PhysicalHashAgg, DriverError> {
-    match plan {
-        PhysicalPlan::HashAgg(agg) => Ok(agg),
-        _ => Err(DriverError::from(ExecError::internal(
-            "a TiForth HashAgg segment has no HashAgg",
-        ))),
-    }
-}
-
-/// The HashAgg `agg_plan` bound for a segment its plan keeps, over any child
-/// (#refine:#189, #155). `member`: the child is a member of its segment and
-/// hands it this. `None` where it stays native, for the cause a check noted.
-pub(super) fn plan_hash_agg(
+/// The HashAgg or StreamAgg `agg_plan` bound for a segment its plan keeps,
+/// over any child (#refine:#189, #155). `member`: the child is a member of its
+/// segment and hands it this. `None` where it stays native, for the cause a
+/// check noted.
+pub(super) fn plan_aggregate(
     agg_plan: &PhysicalPlan,
     input_schema: &Schema,
     input_types: &[FieldType],
     ctx: &crate::StmtContext,
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedAggregate>, DriverError> {
-    let agg = hash_agg(agg_plan)?;
-    let planned = bind_hash_agg(agg_plan, input_schema, input_types, ctx, member)?;
-    let reports = agg
-        .agg_funcs
+    let planned = bind_plan(agg_plan, input_schema, input_types, ctx, member)?;
+    let reports = typed::Planned::of(agg_plan)?
+        .calls
         .iter()
         .any(|descriptor| descriptor.base.name == "group_concat");
     Ok(planned.map(|planned| PlannedAggregate {
@@ -246,29 +173,29 @@ pub(super) fn plan_hash_agg(
     }))
 }
 
-/// How many HashAggs this thread bound.
+/// How many aggregates this thread bound.
 #[cfg(test)]
 thread_local!(pub(super) static BOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-/// [`plan_hash_agg`]'s binding, with GROUP_CONCAT's too.
-fn bind_hash_agg(
+/// [`plan_aggregate`]'s binding, with GROUP_CONCAT's too.
+fn bind_plan(
     agg_plan: &PhysicalPlan,
     input_schema: &Schema,
     input_types: &[FieldType],
     ctx: &crate::StmtContext,
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedAggregate>, DriverError> {
-    let agg = hash_agg(agg_plan)?;
+    let agg = typed::Planned::of(agg_plan)?;
     // Where the native aggregate registers no spill action, and without
     // grouping keys (`TaskPlan::ungrouped`), the route runs resident and the
     // hard limit applies as natively (CANCEL 8175, LOG runs on).
-    let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
-    let tasks = hash_agg_tasks(agg, ctx);
+    let settings = AggregateSettings::for_groups(ctx, agg.groups)?;
+    let tasks = aggregate_tasks(agg, ctx);
     #[cfg(test)]
     BOUND.set(BOUND.get() + 1);
     let binding = typed::bind(
-        agg_plan,
         agg,
+        &plan_schema(agg_plan)?,
         input_schema,
         input_types,
         member.as_ref(),
@@ -279,13 +206,14 @@ fn bind_hash_agg(
     Ok(binding.map(|binding| PlannedAggregate {
         binding: Some(binding),
         tasks,
+        stream: agg.stream,
         member,
     }))
 }
 
-/// The executor of a HashAgg segment over `child`, its built native input:
-/// rooted at `owner`, which is `agg_plan` or the top one of `above`, the
-/// segment's members over it, for an execution of `ctx`'s statement.
+/// The executor of an aggregate's segment over `child`, its built native
+/// input: rooted at `owner`, which is `agg_plan` or the top one of `above`,
+/// the segment's members over it, for an execution of `ctx`'s statement.
 /// `members`: those below the aggregate, the top one first. `chain_cut`: why
 /// the segment chained no further, for its receipt. `reopen`: it is an
 /// Apply's inner side, `ctx` scoped to its round.
@@ -302,9 +230,14 @@ pub(super) fn lower(
     state: &mut BuildState,
     reopen: bool,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    let agg = hash_agg(agg_plan)?;
+    let agg = typed::Planned::of(agg_plan)?;
     let statement = ctx.statement_memory();
-    let native = native_hash_agg(&agg.agg_funcs, ctx);
+    // The native HashAgg's; a StreamAgg has none.
+    let workers = if agg.stream {
+        None
+    } else {
+        native_hash_agg_workers(agg.calls, ctx)
+    };
     let tasks = planned.tasks;
     let input_plan = only_child(agg_plan)?;
     let binding = match &planned.binding {
@@ -315,7 +248,7 @@ pub(super) fn lower(
                 input_plan,
                 super::tiforth_segments::executor_schema(input_plan)?,
             );
-            bind_hash_agg(
+            bind_plan(
                 agg_plan,
                 input.schema(),
                 input.ret_field_types(),
@@ -325,19 +258,19 @@ pub(super) fn lower(
             .and_then(|planned| planned.binding)
             .ok_or_else(|| {
                 DriverError::from(ExecError::internal(
-                    "a TiForth HashAgg with a GROUP_CONCAT no longer binds for this execution",
+                    "a TiForth aggregate with a GROUP_CONCAT no longer binds for this execution",
                 ))
             })?
         }
     };
     // A parallel native HashAgg builds a partial and a final function.
-    let builds = if native.workers.is_some() { 2 } else { 1 };
-    typed::report_percentages(typed::Planned::of(agg), builds, ctx)?;
-    let values = binding.read_values(typed::Planned::of(agg), ctx)?;
+    let builds = if workers.is_some() { 2 } else { 1 };
+    typed::report_percentages(agg, builds, ctx)?;
+    let values = binding.read_values(agg, ctx)?;
     let agg_schema = plan_schema(agg_plan)?;
-    // The replaced HashAgg's, now that the route is built.
+    // The replaced executor's, now that the route is built.
     let agg_meta = meta(ctx, agg_plan, agg_schema);
-    let default_val = super::default_val(&agg_meta, agg.group_by_items.is_empty(), &agg.agg_funcs);
+    let default_val = super::default_val(&agg_meta, agg.groups.is_empty(), agg.calls);
     let boundary = Arc::<tiforth_route_stats::Boundary>::default();
     let input_tasks = planned.input_tasks();
     let mut route = tiforth_route_stats::RouteStats::default();
@@ -365,9 +298,14 @@ pub(super) fn lower(
         let (members, with_members) =
             InputMembers::lower(members, child, input_tasks, ctx, state, &boundary, route)?;
         route = with_members;
-        AggInput::Members(members, native.workers)
+        AggInput::Members(members, workers)
     } else {
-        let chunks = hash_agg_chunks(native.workers, &owner_meta);
+        let chunks = if agg.stream {
+            // Go `StreamAggExec.Open`: `childResult` from the pool.
+            ChildChunks::at_open(ChildChunk::Pooled)
+        } else {
+            hash_agg_chunks(workers, &owner_meta)
+        };
         AggInput::Native(AggRead::shared(child, chunks, &statement, &boundary))
     };
     let exec = SqlCountExec {
@@ -379,7 +317,7 @@ pub(super) fn lower(
         reader_id: input_plan.id(),
         agg_id: agg_plan.id(),
         parent_id: owner.id(),
-        stream: None,
+        stream: agg.stream.then(|| ctx.clone()),
         result,
         binding,
         values,
@@ -395,7 +333,7 @@ pub(super) fn lower(
     let mut executor: Box<dyn Executor> = Box::new(exec);
     // The native HashAgg's worker stats, when it would run parallel (#17).
     route = route
-        .hash_agg_workers(state, agg_plan.id(), native.workers)
+        .hash_agg_workers(state, agg_plan.id(), workers)
         .boundary(state, &ctx.statement_memory(), owner.id(), &boundary);
     executor = route.wrap(executor);
     let folded: Vec<&PhysicalPlan> = above

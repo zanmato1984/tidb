@@ -936,21 +936,31 @@ fn concurrent_projection_builds_share_the_native_registry() {
     });
 }
 
-/// Prepared statements whose HashAgg reads parameters, executed with other
+/// Prepared statements whose aggregate reads parameters, executed with other
 /// values each time (#refine:#189 D1): each execution's rows and warnings are
 /// those of the switch-off run with its values. The cached plan keeps where it
 /// reads a value, not the value or a statement, and the aggregate binds again
 /// only for values it binds in another way.
 #[test]
-fn a_cached_hash_agg_reads_each_executions_parameters() {
+fn a_cached_aggregate_reads_each_executions_parameters() {
     let int = Datum::Int;
     let text = |text: &str| Datum::new_string_datum(text);
-    // Per execution: its values, and whether its HashAgg is bound for it.
+    // Per execution: its values, and whether its aggregate is bound for it.
     let cases = [
         // A COUNT binds by whether its value is NULL. The key's Projection
         // reads its own parameter.
         (
             "SELECT k, COUNT(?) FROM (SELECT b + ? AS k FROM t) s GROUP BY k ORDER BY k",
+            2,
+            [
+                (vec![int(7), int(0)], true),
+                (vec![int(8), int(10)], false),
+                (vec![Datum::Null, int(20)], true),
+            ],
+        ),
+        // The same of a StreamAgg.
+        (
+            "SELECT /*+ STREAM_AGG() */ COUNT(?), SUM(b + ?) FROM (SELECT b FROM t LIMIT 10) s",
             2,
             [
                 (vec![int(7), int(0)], true),
@@ -1045,9 +1055,13 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
                 if round == 1 {
                     assert!(execution.cache_hit(), "{label}");
                 }
+                let operator = match sql.contains("STREAM_AGG") {
+                    true => "StreamAgg",
+                    false => "HashAgg",
+                };
                 let aggregated = routes
                     .iter()
-                    .any(|row| row.operator == "HashAgg" && row.engine == "tiforth");
+                    .any(|row| row.operator == operator && row.engine == "tiforth");
                 assert_eq!(aggregated, on, "{label}");
                 let bound = tiforth_sql_count::BOUND.get() - bound;
                 assert_eq!(bound > 0, on && *binds, "{label}: {bound}");
