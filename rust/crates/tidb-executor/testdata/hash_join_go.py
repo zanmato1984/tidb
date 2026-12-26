@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Record Go TiDB's answers for driver/tiforth_join_tests.rs.
 
-Each statement runs with both hash join versions. The record keeps its rows
-as a bag (SQL leaves a join's order open), its error and its warnings.
+Each statement runs with both hash join versions, those of `merge_cases` once,
+with hash joins off. The record keeps its rows as a bag (SQL leaves a join's
+order open), its error and its warnings.
 
 Usage: hash_join_go.py GO_TIDB_SERVER
 GO_TIDB_SERVER is an unmodified Go TiDB 455ad14a, linked with its commit as
@@ -168,6 +169,32 @@ def cases():
            "ON r.k = x.k AND x.v + r.v > l.v AND r.i > l.i) FROM a l")
 
 
+def merge_cases():
+    """Joins that Go merges where it may not hash: each has an `=` to sort by."""
+    # Go sorts by no `<=>`.
+    conditions = ON | {"two_keys": "l.k = r.k AND l.i = r.i"}
+    for kind, sql in (JOINS | SEMI).items():
+        for l, r in ("ab", "ae", "ea", "ee", "an", "nb"):
+            yield f"tables/{kind}/{l}{r}", sql.format(h="", l=l, r=r, on="l.k = r.k")
+        for name, on in conditions.items():
+            if name not in ("null_safe", "no_key", "cross"):
+                yield f"on/{kind}/{name}", sql.format(h="", l="a", r="b", on=on)
+        for side in "lr":
+            for (fails, on), when, (other, name) in (
+                    (f, c, o) for f in FAILS.items() for c in CHUNKS for o in (("rows", "b"), ("empty", "e"))):
+                l, r = (when, name) if side == "l" else (name, when)
+                yield f"side/{kind}/{side}_{fails}_{when}_{other}", sql.format(h="", l=l, r=r, on=f"l.k = r.k AND {on.format(side)}")
+    for name, sql in IN.items():
+        yield f"in/{name}/key", sql.format(k="k", l="a", r="b", on="l.i = r.i")
+        yield f"in/{name}/key_pair", sql.format(k="k", l="a", r="b", on="l.i = r.i AND l.v < r.v")
+    yield "around/descending", "SELECT l.id, r.id, l.k FROM a l JOIN b r ON l.k = r.k ORDER BY l.k DESC"
+    yield "around/descending_left", "SELECT l.id, r.id, l.k FROM a l LEFT JOIN b r ON l.k = r.k ORDER BY l.k DESC"
+    yield "around/over_join", "SELECT l.id, r.id, x.id FROM a l JOIN b r ON l.k = r.k JOIN a x ON r.v = x.v"
+    yield "around/over_agg", "SELECT l.id, z.n FROM a l JOIN (SELECT k, COUNT(*) AS n FROM b GROUP BY k) z ON l.k = z.k"
+    yield ("around/apply_inner", "SELECT l.id, (SELECT /*+ NO_DECORRELATE() */ COUNT(x.id) FROM b r LEFT JOIN a x "
+           "ON r.k = x.k AND x.v + r.v > l.v AND r.i > l.i) FROM a l")
+
+
 def answer(db, sql):
     def fetch(statement):
         with db.cursor() as cursor:
@@ -219,6 +246,16 @@ def main():
                     line["go"] = line.pop("optimized")
                     del line["legacy"]
                 lines.append(json.dumps(line, ensure_ascii=False))
+            with db.cursor() as cursor:
+                for sql in ("SET tidb_opt_agg_push_down = 0", "SET tidb_opt_enable_hash_join = OFF"):
+                    cursor.execute(sql)
+            for name, sql in merge_cases():
+                with db.cursor() as cursor:
+                    cursor.execute("EXPLAIN " + sql)
+                    plan = [row[0] for row in cursor.fetchall()]
+                if not any(re.search(r"MergeJoin_\d+", node) for node in plan):
+                    raise SystemExit(f"merge/{name}: no MergeJoin in {plan}")
+                lines.append(json.dumps({"id": f"merge/{name}", "sql": sql, "go": answer(db, sql)}, ensure_ascii=False))
         finally:
             process.terminate()
             process.wait()

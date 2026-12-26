@@ -427,7 +427,7 @@ fn only_a_join_lane_admits_count() {
         // stays the host's.
         for (parent, child, role, admits) in [
             (agg, reader, Role::RouteReader, false),
-            (join, agg, Role::HashJoinRoute { index }, true),
+            (join, agg, Role::JoinRoute { index }, true),
         ] {
             let edge = child_edge(parent, child, role, incoming, here);
             assert_eq!(edge.pull, Pull::Lane, "{role:?}");
@@ -473,11 +473,6 @@ fn route_causes() {
             "SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk",
             v1,
             &[("Window_", "native:R46:window.function_signature")],
-        ),
-        (
-            "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a",
-            v1,
-            &[("MergeJoin_", "native:R52:merge_join.no_route")],
         ),
         (
             "SELECT * FROM t ORDER BY v LIMIT 3",
@@ -761,10 +756,10 @@ Projection_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Ca
     TableReader_33 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=host
 + HashJoin_15 route=folded:14
 == merge_join
-MergeJoin_11 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=native:R52:merge_join.no_route
-  Sort_15 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:sort.no_route
+MergeJoin_11 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
+  Sort_15 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=native:R44:sort.no_route
     TableReader_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=host
-  Sort_19 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:sort.no_route
+  Sort_19 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=native:R44:sort.no_route
     TableReader_18 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=host
 == index_join
 IndexJoin_11 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=host /match=native:R14:index_join.match

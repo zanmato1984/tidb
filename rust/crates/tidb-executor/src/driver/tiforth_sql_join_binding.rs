@@ -1,17 +1,20 @@
-//! A HashJoin bound for TiForth where its plan is cut (#refine:#202): its
-//! mode, keys, conditions and output over its two children's native output,
-//! or over what the members of its segment on that side hand it.
+//! A HashJoin or a MergeJoin bound for TiForth where its plan is cut
+//! (#refine:#202): its mode, keys, conditions and output over its two
+//! children's native output, or over what the members of its segment on that
+//! side hand it.
 //! It holds no statement and no execution state: the outer-row columns and
 //! parameters its conditions read are slots each execution supplies the
 //! values of.
 
 use super::*;
 use tidb_expr::expression::is_eq_cond_from_in;
+use tidb_planner_core_operator_physicalop::PhysicalMergeJoin;
 use tiforth_functions::scalar::BOOLEAN;
+use tiforth_operator::merge_join::{MergeJoinExecution, MergeJoinTemplate};
 use tiforth_types::ErrorCode;
 
 /// Where a parameter's slot was bound from (`ParameterSlots::bind_source`),
-/// the order [`PlannedJoin::condition_lists`] gives the lists in: the outer
+/// the order [`JoinNode::condition_lists`] gives the lists in: the outer
 /// side's conditions, then each pair condition.
 const OUTER_CONDITIONS: usize = 0;
 const PAIR_CONDITIONS: usize = 1;
@@ -33,6 +36,158 @@ struct OuterFilter {
     /// The join outputs a row of this side that fails them, as one with no
     /// match. Otherwise the row leaves the join's input.
     preserved: bool,
+}
+
+/// How a join runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::driver::physical_builder) enum Algorithm {
+    /// `v2`: the native join is V2 (`native_hash_join_uses_v2`).
+    Hash { v2: bool },
+    /// Over two inputs sorted by the keys, both `descending` or both
+    /// ascending.
+    Merge { descending: bool },
+}
+
+/// A join of the plan as the binder takes it: what Go's builders of a
+/// HashJoin and of a MergeJoin read alike.
+#[derive(Clone, Copy)]
+pub(in crate::driver::physical_builder) struct JoinNode<'a> {
+    source: JoinSource<'a>,
+    pub(super) algorithm: Algorithm,
+    join_type: LogicalJoinType,
+    /// The child whose rows are matched, by the plan.
+    inner: usize,
+    /// The other child builds.
+    outer_builds: bool,
+    left_keys: &'a [Column],
+    right_keys: &'a [Column],
+    is_null_eq: &'a [bool],
+    left_conditions: &'a [Expression],
+    right_conditions: &'a [Expression],
+    pub(in crate::driver::physical_builder) pair_conditions: &'a [Expression],
+}
+
+#[derive(Clone, Copy)]
+enum JoinSource<'a> {
+    Hash(&'a PhysicalHashJoin),
+    Merge(&'a PhysicalMergeJoin),
+}
+
+impl<'a> JoinNode<'a> {
+    /// `plan` as this execution's native builder would build it; `None` for
+    /// any other node.
+    pub(in crate::driver::physical_builder) fn of(
+        plan: &'a PhysicalPlan,
+        ctx: &crate::StmtContext,
+    ) -> Option<Self> {
+        match plan {
+            PhysicalPlan::HashJoin(join) => Some(Self {
+                source: JoinSource::Hash(join),
+                algorithm: Algorithm::Hash {
+                    v2: native_hash_join_uses_v2(join, ctx),
+                },
+                join_type: join.join_type,
+                inner: join.inner_child_idx,
+                outer_builds: join.use_outer_to_build,
+                left_keys: &join.left_join_keys,
+                right_keys: &join.right_join_keys,
+                is_null_eq: &join.is_null_eq,
+                left_conditions: &join.left_conditions,
+                right_conditions: &join.right_conditions,
+                pair_conditions: &join.other_conditions,
+            }),
+            // Go `buildMergeJoin`: only a RIGHT JOIN's inner child is the
+            // left one.
+            PhysicalPlan::MergeJoin(join) => Some(Self {
+                source: JoinSource::Merge(join),
+                algorithm: Algorithm::Merge {
+                    descending: join.desc,
+                },
+                join_type: join.join_type,
+                inner: usize::from(join.join_type != LogicalJoinType::RightOuter),
+                outer_builds: false,
+                left_keys: &join.left_join_keys,
+                right_keys: &join.right_join_keys,
+                is_null_eq: &join.is_null_eq,
+                left_conditions: &join.left_conditions,
+                right_conditions: &join.right_conditions,
+                pair_conditions: &join.other_conditions,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn hash_join(&self) -> Option<&'a PhysicalHashJoin> {
+        match self.source {
+            JoinSource::Hash(join) => Some(join),
+            JoinSource::Merge(_) => None,
+        }
+    }
+
+    /// The conditions of the plan's inner side alone.
+    fn inner_conditions(&self) -> &'a [Expression] {
+        if self.inner == 0 {
+            self.left_conditions
+        } else {
+            self.right_conditions
+        }
+    }
+
+    /// The conditions of the plan's outer side alone.
+    pub(in crate::driver::physical_builder) fn outer_conditions(&self) -> &'a [Expression] {
+        if self.inner == 0 {
+            self.right_conditions
+        } else {
+            self.left_conditions
+        }
+    }
+
+    pub(in crate::driver::physical_builder) fn inner(&self) -> usize {
+        self.inner
+    }
+
+    /// The collation the keys at `index` compare under, where the plan
+    /// derives one: a HashJoin's equality, a MergeJoin's `CompareFuncs`.
+    fn key_collation(&self, index: usize) -> Option<tidb_charset::Collation> {
+        match self.source {
+            JoinSource::Hash(join) => join
+                .equal_conditions
+                .get(index)
+                .map(|equality| equality.derived_collation()),
+            JoinSource::Merge(join) => match join.compare_funcs.get(index)? {
+                tidb_expr::builtin_compare::CompareFunc::String(collation) => Some(*collation),
+                _ => None,
+            },
+        }
+    }
+
+    /// The tasks it runs on, as the native join its workers. Go's
+    /// `MergeJoinExec` has none.
+    fn tasks(&self) -> TaskPlan {
+        match (self.source, self.algorithm) {
+            (JoinSource::Hash(join), Algorithm::Hash { v2 }) => {
+                tiforth_tasks(NativeWorkers::HashJoin {
+                    concurrency: join.concurrency,
+                    v2,
+                })
+            }
+            _ => tiforth_tasks(NativeWorkers::Serial),
+        }
+    }
+
+    /// The lists its conditions are bound from.
+    pub(in crate::driver::physical_builder) fn condition_lists(&self) -> Vec<&'a [Expression]> {
+        std::iter::once(self.outer_conditions())
+            .chain(self.pair_conditions.chunks(1))
+            .collect()
+    }
+}
+
+/// The core join of a binding, for one build of the executor.
+#[derive(Clone)]
+pub(super) enum JoinTemplate {
+    Hash(Arc<HashJoinTemplate>),
+    Merge(Arc<MergeJoinTemplate>),
 }
 
 /// One child of the join.
@@ -113,7 +268,7 @@ impl BoundPair {
     }
 }
 
-/// A HashJoin the cut bound.
+/// A join the cut bound.
 pub(in crate::driver::physical_builder) struct PlannedJoin {
     mode: JoinMode,
     build: BuildSide,
@@ -127,8 +282,7 @@ pub(in crate::driver::physical_builder) struct PlannedJoin {
     pub(super) output_schema: SchemaRef,
     pub(super) slots: RuntimeSlots,
     pub(super) tasks: TaskPlan,
-    /// The native join is V2 (`native_hash_join_uses_v2`).
-    pub(super) v2: bool,
+    pub(super) algorithm: Algorithm,
 }
 
 /// The core join's mode, and the plan's inner child where the join type
@@ -224,34 +378,34 @@ fn laid_out<'a>(
     output.layouts = layouts;
 }
 
-/// The HashJoin `plan` bound over its children's native output, `inputs`,
-/// or what the member of its segment on a side, in `sides`, hands it; its
-/// conditions read `slots`. `None` where a check declines, which notes why.
-/// An error is a malformed plan's, and the statement fails with it.
-pub(in crate::driver::physical_builder) fn plan_hash_join(
+/// The join `plan`, seen as `join`, bound over its children's native output,
+/// `inputs`, or what the member of its segment on a side, in `sides`, hands
+/// it; its conditions read `slots`. `None` where a check declines, which
+/// notes why. An error is a malformed plan's, and the statement fails with
+/// it.
+pub(in crate::driver::physical_builder) fn plan_join(
     plan: &PhysicalPlan,
-    join: &PhysicalHashJoin,
+    join: JoinNode<'_>,
     inputs: [&ExecutorMeta; 2],
     sides: [Option<MemberOutput>; 2],
     mut conditions: ResolvedConditions,
     ctx: &crate::StmtContext,
     mut slots: RuntimeSlots,
-    v2: bool,
 ) -> Option<Result<PlannedJoin, DriverError>> {
     if !page_budget(ctx) {
         return None;
     }
-    let (mode, fixed_inner) = join_mode(join.join_type, join.use_outer_to_build);
-    let inner = join.inner_child_idx;
+    let (mode, fixed_inner) = join_mode(join.join_type, join.outer_builds);
+    let inner = join.inner;
     if inner > 1 || fixed_inner.is_some_and(|fixed| fixed != inner) {
         return tiforth_routes::decline("hashjoin.inner_child");
     }
     // Go's builders refuse conditions on the inner side alone.
-    if !inner_conditions(join).is_empty() {
+    if !join.inner_conditions().is_empty() {
         return tiforth_routes::decline("hashjoin.inner_conditions");
     }
     let outer = 1 - inner;
-    let build = if inner ^ usize::from(join.use_outer_to_build) == 0 {
+    let build = if inner ^ usize::from(join.outer_builds) == 0 {
         BuildSide::Left
     } else {
         BuildSide::Right
@@ -266,19 +420,10 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
 
     // The keys, in Go's order: the equalities, then the null-aware ones.
     let mut keys = Vec::new();
-    if join.left_join_keys.len() != join.right_join_keys.len() {
+    if join.left_keys.len() != join.right_keys.len() {
         return tiforth_routes::decline("hashjoin.key_count");
     }
-    for (index, (left_key, right_key)) in join
-        .left_join_keys
-        .iter()
-        .zip(&join.right_join_keys)
-        .enumerate()
-    {
-        let collation = join
-            .equal_conditions
-            .get(index)
-            .map(|equality| equality.derived_collation());
+    for (index, columns) in join.left_keys.iter().zip(join.right_keys).enumerate() {
         let equality = if join.is_null_eq.get(index).copied().unwrap_or(false) {
             KeyEquality::NullSafe
         } else {
@@ -286,12 +431,13 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
         };
         keys.push(join_key(
             inputs,
-            [left_key, right_key],
-            collation,
+            columns.into(),
+            join.key_collation(index),
             equality,
         )?);
     }
-    for equality in &join.na_equal_conditions {
+    let null_aware = join.hash_join().map(|join| &join.na_equal_conditions[..]);
+    for equality in null_aware.unwrap_or_default() {
         let [Expression::Column(first), Expression::Column(second)] = equality.get_args() else {
             return tiforth_routes::decline("hashjoin.null_aware_key");
         };
@@ -376,11 +522,8 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
         output,
         output_schema,
         slots,
-        tasks: tiforth_tasks(NativeWorkers::HashJoin {
-            concurrency: join.concurrency,
-            v2,
-        }),
-        v2,
+        tasks: join.tasks(),
+        algorithm: join.algorithm,
     };
     // The core join decides here whether it takes the key types, the mode
     // and the conditions, so that no execution finds out.
@@ -388,29 +531,9 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
     match planned.template(NonZeroUsize::MIN, spillable) {
         Ok(_) => Some(Ok(planned)),
         Err(error) => {
-            sql_proof_trace!("TiForth experimental SQL HashJoin declined {error}");
+            sql_proof_trace!("TiForth experimental SQL join declined {error}");
             tiforth_routes::decline("hashjoin.core_plan")
         }
-    }
-}
-
-/// The conditions of the plan's inner side alone.
-fn inner_conditions(join: &PhysicalHashJoin) -> &[Expression] {
-    if join.inner_child_idx == 0 {
-        &join.left_conditions
-    } else {
-        &join.right_conditions
-    }
-}
-
-/// The conditions of the plan's outer side alone.
-pub(in crate::driver::physical_builder) fn outer_conditions(
-    join: &PhysicalHashJoin,
-) -> &[Expression] {
-    if join.inner_child_idx == 0 {
-        &join.right_conditions
-    } else {
-        &join.left_conditions
     }
 }
 
@@ -469,7 +592,7 @@ fn bind_outer_filter(
 /// of that one makes the pair UNKNOWN once no other rules it out. A join that
 /// outputs pairs, and a semi join, take UNKNOWN as FALSE.
 fn bind_pair(
-    join: &PhysicalHashJoin,
+    join: JoinNode<'_>,
     inputs: [&ExecutorMeta; 2],
     reads: &[MemberOutput; 2],
     condition: &mut Expression,
@@ -552,7 +675,7 @@ fn bind_pair(
 /// extends with NULL.
 fn bind_output(
     plan: &PhysicalPlan,
-    join: &PhysicalHashJoin,
+    join: JoinNode<'_>,
     metas: [&ExecutorMeta; 2],
     inputs: &[JoinInput; 2],
 ) -> Option<(Box<[OutputColumn]>, SchemaRef)> {
@@ -608,7 +731,7 @@ impl PlannedJoin {
         &self,
         output_rows: NonZeroUsize,
         spillable: bool,
-    ) -> Result<HashJoinTemplate, String> {
+    ) -> Result<JoinTemplate, String> {
         let [left, right] = &self.inputs;
         let layout = |input: &JoinInput| {
             declared(&input.logical, RecordBatchLayout::new).map_err(|error| format!("{error:?}"))
@@ -636,13 +759,26 @@ impl PlannedJoin {
                 std::iter::repeat(true),
             )),
         };
+        let failed = |error: tiforth_operator::hash_join::HashJoinError| format!("{error:?}");
+        if let Algorithm::Merge { descending } = self.algorithm {
+            // One task until the host sorts in partitions (#refine:#204).
+            let execution = MergeJoinExecution {
+                tasks: NonZeroUsize::MIN,
+                output_rows,
+            };
+            return MergeJoinTemplate::bind(plan, descending, execution)
+                .map(|template| JoinTemplate::Merge(Arc::new(template)))
+                .map_err(failed);
+        }
         let execution = HashJoinExecution {
             build_tasks: self.tasks.build_tasks,
             probe_tasks: self.tasks.tasks,
             probe_channels: Box::new([0]),
             output_rows,
         };
-        HashJoinTemplate::bind(plan, execution, spillable).map_err(|error| format!("{error:?}"))
+        HashJoinTemplate::bind(plan, execution, spillable)
+            .map(|template| JoinTemplate::Hash(Arc::new(template)))
+            .map_err(failed)
     }
 
     /// The join as its trace line shows it.
@@ -661,13 +797,18 @@ impl PlannedJoin {
             .iter()
             .map(|key| format!("{:?}", key.equality))
             .collect();
+        let merge = match self.algorithm {
+            Algorithm::Hash { .. } => "",
+            Algorithm::Merge { descending: false } => " merge=ascending",
+            Algorithm::Merge { descending: true } => " merge=descending",
+        };
         let pairs: Vec<_> = self
             .pairs
             .iter()
             .map(|pair| format!("{:?}", pair.null))
             .collect();
         format!(
-            "mode={:?} keys=[{}] filter={} pairs=[{}] output=[{}]",
+            "mode={:?}{merge} keys=[{}] filter={} pairs=[{}] output=[{}]",
             self.mode,
             keys.join(","),
             u8::from(self.inputs.iter().any(|input| input.filter.is_some())),
@@ -676,21 +817,12 @@ impl PlannedJoin {
         )
     }
 
-    /// The lists its conditions were bound from, as `join`, the plan this
-    /// execution runs, holds them.
-    pub(in crate::driver::physical_builder) fn condition_lists(
-        join: &PhysicalHashJoin,
-    ) -> Vec<&[Expression]> {
-        std::iter::once(outer_conditions(join))
-            .chain(join.other_conditions.chunks(1))
-            .collect()
-    }
-
     /// Whether an empty build settles the join: then no row of the probe side
     /// is needed, and none of its errors and warnings is the statement's
-    /// (docs/requirements.md, "Design decisions at semantic boundaries").
+    /// (docs/requirements.md, "Design decisions at semantic boundaries"). A
+    /// MergeJoin reads its outer input to its end, as Go's does.
     pub(in crate::driver::physical_builder) fn settled_by_empty_build(&self) -> bool {
-        self.mode.settled_by_empty_build()
+        matches!(self.algorithm, Algorithm::Hash { .. }) && self.mode.settled_by_empty_build()
     }
 
     /// Whether the join outputs every row of its probe side, so that a LIMIT
@@ -715,17 +847,13 @@ impl PlannedJoin {
 
     /// Whether this execution's native join would be another one, or run
     /// other tasks, than the cut bound it for.
-    pub(in crate::driver::physical_builder) fn stale(
-        &self,
-        join: &PhysicalHashJoin,
-        v2: bool,
-    ) -> bool {
-        self.v2 != v2
-            || self.tasks
-                != tiforth_tasks(NativeWorkers::HashJoin {
-                    concurrency: join.concurrency,
-                    v2,
-                })
+    pub(in crate::driver::physical_builder) fn stale(&self, join: JoinNode<'_>) -> bool {
+        self.algorithm != join.algorithm || self.tasks != join.tasks()
+    }
+
+    /// The native join is a V2 HashJoin.
+    pub(super) fn v2(&self) -> bool {
+        self.algorithm == Algorithm::Hash { v2: true }
     }
 }
 
@@ -794,7 +922,7 @@ impl std::fmt::Debug for PlannedJoin {
             .field("keys", &self.keys)
             .field("output", &self.output)
             .field("tasks", &self.tasks)
-            .field("v2", &self.v2)
+            .field("algorithm", &self.algorithm)
             .finish_non_exhaustive()
     }
 }
@@ -841,7 +969,7 @@ impl PlannedJoin {
                 concurrency: 1,
                 v2: false,
             }),
-            v2: false,
+            algorithm: Algorithm::Hash { v2: false },
         }
     }
 
