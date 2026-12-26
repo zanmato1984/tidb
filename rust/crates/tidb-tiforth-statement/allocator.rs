@@ -1024,12 +1024,27 @@ unsafe fn free(ptr: NonNull<u8>, layout: Layout) {
     };
 }
 
-/// Whether a host-parity hook watches grants, which it then sees one by
-/// one, each with its own charge.
-fn grants_watched() -> bool {
-    #[cfg(any(test, feature = "test-util"))]
-    return LIMITS_ARMED.load(Ordering::SeqCst) != 0 || GRANTS_RECORDED.load(Ordering::SeqCst) != 0;
-    #[cfg(not(any(test, feature = "test-util")))]
+/// Whether a host-parity hook watches the grants of this statement's
+/// session, which it then sees one by one, each with its own charge.
+#[cfg(any(test, feature = "test-util"))]
+fn grants_watched(statement: &StatementMemory) -> bool {
+    fn watches<T>(
+        armed: &AtomicUsize,
+        entries: &std::sync::Mutex<Vec<(HostParitySession, T)>>,
+        statement: &StatementMemory,
+    ) -> bool {
+        armed.load(Ordering::SeqCst) != 0
+            && entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(owner, _)| is_session(owner, statement))
+    }
+    watches(&LIMITS_ARMED, &LIMIT_NEXT_GRANT, statement)
+        || watches(&GRANTS_RECORDED, &GRANT_LOGS, statement)
+}
+#[cfg(not(any(test, feature = "test-util")))]
+fn grants_watched(_: &StatementMemory) -> bool {
     false
 }
 
@@ -1060,7 +1075,7 @@ impl StatementAllocator {
         let Some(lane) = self.lane() else {
             return Ok(None);
         };
-        if bytes == 0 || grants_watched() {
+        if bytes == 0 || grants_watched(&self.statement) {
             return Ok(None);
         }
         self.running()?;
@@ -1110,7 +1125,7 @@ impl StatementAllocator {
         let mut drawn = None;
         let mut reserve = 0;
         if let Some(lane) = lane
-            && !grants_watched()
+            && !grants_watched(&self.statement)
         {
             let (left, most) = account.with_tracker(|tracker| self.room(tracker));
             lane.most.store(most, Ordering::Relaxed);
@@ -1665,6 +1680,9 @@ mod tests {
     // frees and allocates, while the operator is small.
     #[test]
     fn a_small_operators_peak_is_exact() {
+        // Another session's recorded grants change nothing here.
+        let watched = StatementMemory::new(-1, OomAction::Cancel, 2);
+        host_parity_record_grants(&watched);
         let stmt = StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
         let host = bind(&stmt).unwrap();
         let held = host
@@ -1691,6 +1709,7 @@ mod tests {
             );
         }
         assert_eq!(stmt.stmt_tracker().max_consumed(), peak);
+        assert_eq!(host_parity_take_grants(&watched), []);
         drop(blocks);
         assert!(stmt.stmt_tracker().bytes_consumed() <= base + KEPT_RESERVE);
         drop(held);
