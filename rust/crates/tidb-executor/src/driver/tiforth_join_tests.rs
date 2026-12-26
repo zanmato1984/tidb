@@ -249,7 +249,7 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         1,
         "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.k, COUNT(*), SUM(r.m) FROM a l LEFT JOIN (SELECT id, v + 3 AS m FROM b) r ON l.id = r.id GROUP BY l.k",
-        &["Projection HashAgg MergeJoin[- | Projection]"],
+        &["Projection HashAgg Projection MergeJoin[- | Projection]"],
     ),
     // A LIMIT ends the reads where the native join's end: the RU tells.
     (
@@ -290,7 +290,7 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         5,
         "SELECT x.id, (SELECT /*+ NO_DECORRELATE() MERGE_JOIN(l, r) */ SUM(l.v + x.id) FROM a l JOIN b r ON l.id = r.id AND r.v > x.v) FROM a x",
-        &["Projection MergeJoin"],
+        &["HashAgg: segment.chain_tasks", "Projection MergeJoin"],
     ),
     // Over the join's rows a member warns, or fails.
     (
@@ -305,12 +305,31 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     ),
 ];
 
-/// MergeJoins of a few outer rows with long groups of `grouped`, which spill.
-const SPILLED_MERGED: &[&str] = &[
-    "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l JOIN grouped r ON l.k = r.g",
-    "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l LEFT JOIN grouped r ON l.k = r.g AND r.id % 7 = l.v",
-    "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM grouped r RIGHT JOIN a l ON l.k = r.g AND r.id > 1000",
-    "SELECT l.id FROM a l WHERE NOT EXISTS (SELECT 1 FROM grouped r WHERE l.k = r.g AND r.id = l.id + 490)",
+/// MergeJoins of a few outer rows with long groups of `grouped`, which spill,
+/// and whether the inner rows of a key come in one order at every quota. They
+/// do from a reader; a Sort below the join orders its ties as they come.
+const SPILLED_MERGED: &[(&str, bool)] = &[
+    (
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l JOIN grouped r ON l.k = r.g",
+        true,
+    ),
+    (
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l LEFT JOIN grouped r ON l.k = r.g AND r.id > l.v + 1000",
+        true,
+    ),
+    // `r.id % 7` is a key of the join, so its inner side is sorted.
+    (
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM a l LEFT JOIN grouped r ON l.k = r.g AND r.id % 7 = l.v",
+        false,
+    ),
+    (
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id, r.s FROM grouped r RIGHT JOIN a l ON l.k = r.g AND r.id > 1000",
+        true,
+    ),
+    (
+        "SELECT /*+ MERGE_JOIN(l) */ l.id FROM a l WHERE NOT EXISTS (SELECT 1 FROM grouped r WHERE l.k = r.g AND r.id > l.id + 2390)",
+        true,
+    ),
 ];
 
 struct Fixture {
@@ -902,16 +921,21 @@ fn merge_joins_that_spill_answer_as_resident() {
     let mut fixture = Fixture::new(&record().0);
     fixture.add_grouped();
     fixture.merge = true;
-    for sql in SPILLED_MERGED {
+    for &(sql, one_order) in SPILLED_MERGED {
         let resident = fixture.run(sql, false, 1 << 30);
         check_routes(&resident).unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(resident.peak.1, 0, "{sql}: resident");
         assert!(!resident.ordered.is_empty(), "{sql}: no rows");
+        // `a` is sorted by the key in each.
+        let sorts = resident.routes.iter().filter(|row| row.operator == "Sort");
+        let sorts = sorts.count();
+        assert_eq!(sorts, if one_order { 1 } else { 2 }, "{sql}: sorts");
         for part in [2, 4] {
             let spilled = fixture.run(sql, false, resident.peak.0 / part);
             assert!(spilled.peak.1 > 0, "{sql}: no spill at 1/{part}");
             assert!(
-                spilled.answer == resident.answer && spilled.ordered == resident.ordered,
+                spilled.answer == resident.answer
+                    && (!one_order || spilled.ordered == resident.ordered),
                 "{sql}: at 1/{part} {}",
                 difference(&spilled, &resident)
             );
