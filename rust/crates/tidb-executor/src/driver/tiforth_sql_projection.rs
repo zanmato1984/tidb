@@ -4641,6 +4641,11 @@ impl FragmentRead {
     fn child(&self) -> &dyn Executor {
         self.reader.as_deref().expect("a supplied fragment child")
     }
+
+    /// The last read of the child failed.
+    fn read_failed(&self) -> bool {
+        self.input.as_ref().is_some_and(|input| input.read_failed)
+    }
 }
 
 impl NativeRead for FragmentRead {
@@ -5950,10 +5955,7 @@ impl SqlFragment {
         // asks for: the rows of one child chunk.
         let selects = self.binding.stages.iter().any(FragmentStage::is_selection);
         let mut remaining = if selects { limit } else { NonZeroUsize::MAX };
-        let read_failed = || {
-            let reader = lock_read(&run.reader);
-            reader.input.as_ref().is_some_and(|input| input.read_failed)
-        };
+        let read_failed = || lock_read(&run.reader).read_failed();
         loop {
             let reported = ctx.warning_count();
             let (page, rows) = match statement_run.take(remaining.get()) {
