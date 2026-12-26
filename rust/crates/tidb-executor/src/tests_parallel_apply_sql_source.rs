@@ -166,6 +166,39 @@ fn apply_empty_outer_aggregate_uses_outer_mismatch() {
             }
         }
     }
+
+    // The outer aggregate below a Projection, and over another aggregate:
+    // the tree is empty wherever the empty aggregate is.
+    tk.exec("delete from t where a = 1");
+    for (outer_row, expected) in [
+        (false, ["1 <nil>", "1 <nil>"]),
+        (true, ["2 1", "1 2"]),
+    ] {
+        if outer_row {
+            tk.exec("insert into t values (1)");
+        }
+        for (from, expected) in [
+            "select count(1) + 1 c from t where a = 1",
+            "select count(c) c from (select count(1) c from t where a = 1) y",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let sql = format!(
+                "select x.c, (select /*+ NO_DECORRELATE() */ count(1) from s where s.a > x.c) \
+                 from ({from}) x"
+            );
+            for parallel in [false, true] {
+                tk.exec(&format!("set tidb_enable_parallel_apply={parallel}"));
+                let plan = tk.rows(&format!("explain {sql}"));
+                assert!(
+                    plan.iter().any(|row| row[0].contains("Apply_")),
+                    "{sql}: {plan:?}"
+                );
+                tk.check(&sql, false, &[expected]);
+            }
+        }
+    }
 }
 
 /// Go `TestApplyColumnType`.

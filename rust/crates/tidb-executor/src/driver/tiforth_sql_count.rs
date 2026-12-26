@@ -488,6 +488,13 @@ enum AggInput {
 }
 
 impl AggInput {
+    fn agg_tree_input_empty(&self) -> bool {
+        match self {
+            Self::Native(reader) => lock_input(reader).reader.agg_tree_input_empty(),
+            Self::Members(members, _) => members.agg_tree_input_empty(),
+        }
+    }
+
     fn close(&mut self) -> Result<(), ExecError> {
         match self {
             Self::Native(reader) => lock_input(reader).reader.close(),
@@ -774,7 +781,10 @@ impl Drop for SqlCountExec {
 
 impl Executor for SqlCountExec {
     fn agg_tree_input_empty(&self) -> bool {
-        self.run.as_ref().is_some_and(|run| run.proof.input_empty())
+        // Go asks the child first: an aggregate over an empty one reads its
+        // default row, and the tree is still empty.
+        self.input.agg_tree_input_empty()
+            || self.run.as_ref().is_some_and(|run| run.proof.input_empty())
     }
 
     fn open(&mut self) -> Result<(), ExecError> {

@@ -122,6 +122,10 @@ fn open_members(
 }
 
 impl InputMembers {
+    pub(in crate::driver::physical_builder) fn agg_tree_input_empty(&self) -> bool {
+        self.0.agg_tree_input_empty()
+    }
+
     /// `members`, the top one first, over `child`, on the aggregate's
     /// `tasks` input tasks (`lower_members`).
     #[allow(clippy::too_many_arguments)]

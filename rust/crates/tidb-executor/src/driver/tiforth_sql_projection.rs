@@ -6143,6 +6143,13 @@ impl Drop for SqlFragment {
 }
 
 impl Executor for SqlFragment {
+    fn agg_tree_input_empty(&self) -> bool {
+        lock_read(&self.reader)
+            .reader
+            .as_ref()
+            .is_some_and(|child| child.agg_tree_input_empty())
+    }
+
     fn open(&mut self) -> Result<(), ExecError> {
         if self.inner.is_none() {
             return self.start(inner::Bindings::default());

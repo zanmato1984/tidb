@@ -5526,6 +5526,14 @@ impl SqlPush {
 }
 
 impl Executor for SqlPush {
+    fn agg_tree_input_empty(&self) -> bool {
+        // As in Go, only an operator with one child asks it.
+        match self.sources.as_slice() {
+            [source] => lock(source).reader.agg_tree_input_empty(),
+            _ => false,
+        }
+    }
+
     fn open(&mut self) -> Result<(), ExecError> {
         let joins = super::row_executor_trace::joins_subject(&self.statement);
         self.joins_subject = Some(joins);
