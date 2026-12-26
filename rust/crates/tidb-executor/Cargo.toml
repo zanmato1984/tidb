@@ -19,7 +19,7 @@ tiforth = [
     "dep:arrow-array", "dep:arrow-data", "dep:arrow-schema", "dep:broken-pipeline",
     "dep:tiforth-memory", "dep:tiforth-collation",
     "dep:tidb-tiforth-statement", "dep:broken-pipeline-schedule",
-    "dep:tiforth-functions", "dep:arrow-buffer", "dep:tiforth-operator", "dep:tiforth-expression", "dep:tiforth-types", "dep:tiforth-host-binding", "tidb-expr/tiforth-binding",
+    "dep:tiforth-functions", "dep:arrow-buffer", "dep:tiforth-operator", "dep:tiforth-pipeline", "dep:tiforth-expression", "dep:tiforth-types", "dep:tiforth-host-binding", "tidb-expr/tiforth-binding",
 ]
 # Test hooks other crates' tests read (the digest-call counter).
 test-util = [
@@ -37,6 +37,7 @@ arrow-schema = { version = "=60.2.0", optional = true }
 broken-pipeline = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32", optional = true }
 broken-pipeline-schedule = { git = "https://github.com/zanmato1984/broken-pipeline-rs", rev = "44479ace5d5e44cdab6ce2aa371fe5a5a5ca0e32", optional = true }
 tiforth-operator = { path = "../../../../tiforth/crates/tiforth-operator", optional = true }
+tiforth-pipeline = { path = "../../../../tiforth/crates/tiforth-pipeline", optional = true }
 tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
 tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
 tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }

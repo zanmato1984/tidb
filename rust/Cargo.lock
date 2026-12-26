@@ -6651,6 +6651,7 @@ dependencies = [
  "tiforth-host-binding",
  "tiforth-memory",
  "tiforth-operator",
+ "tiforth-pipeline",
  "tiforth-types",
  "tikv-client",
  "tikv-jemallocator",

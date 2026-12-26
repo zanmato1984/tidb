@@ -375,8 +375,9 @@ fn fused_decimal_product_matches_native_chunk() {
     fragment.close().unwrap();
 }
 
-/// The fragment route over the same reader and binding: a `SqlFragment`.
-fn fragment_with_native_reader(ctx: &crate::StmtContext) -> Box<dyn Executor> {
+/// The fragment route over the same reader and binding, on `tasks` tasks: a
+/// `SqlFragment`.
+fn fragment_with_native_reader(ctx: &crate::StmtContext, tasks: usize) -> Box<dyn Executor> {
     let (binding, reader, meta) = native_projection(ctx);
     binding.executor(
         reader,
@@ -384,7 +385,7 @@ fn fragment_with_native_reader(ctx: &crate::StmtContext) -> Box<dyn Executor> {
         ctx.statement_memory(),
         1,
         3,
-        1,
+        tasks,
         &Arc::default(),
     )
 }
@@ -2871,16 +2872,22 @@ impl Response for CannedResponse {
 }
 
 // A parent (NestedLoopApply) may open the fragment route again without closing
-// it. The reopen joins the first run, which takes the reader lock, before it
-// takes that lock itself; both opens deliver every row.
+// it. The reopen joins the first run, whose tasks take the reader lock, before
+// it takes that lock itself; both opens deliver every row.
 #[test]
 fn pull_reopen_without_close_joins_the_previous_run() {
+    for tasks in [1, 3] {
+        reopen_without_close(tasks);
+    }
+}
+
+fn reopen_without_close(tasks: usize) {
     const PAGES: usize = 4;
     let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
         .with_client(Arc::new(CannedCop(PAGES)));
     let parent = crate::StatementMemory::default().with_tmp_storage_on_oom(false);
     let ctx = crate::StmtContext::for_query_with_memory(parent).with_txn_store(Box::new(store));
-    let mut executor = fragment_with_native_reader(&ctx);
+    let mut executor = fragment_with_native_reader(&ctx, tasks);
     let (sender, done) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let drain = |executor: &mut Box<dyn Executor>, pages: Option<usize>| {
@@ -2909,8 +2916,8 @@ fn pull_reopen_without_close_joins_the_previous_run() {
         .expect("a reopen without a close hung");
     worker.join().unwrap();
     let all: Vec<_> = (1..=32 * PAGES as i64).map(|b| (b, 1)).collect();
-    assert_eq!(first, all[..32]);
-    assert_eq!(second, all);
+    assert_eq!(first, all[..32], "tasks {tasks}");
+    assert_eq!(second, all, "tasks {tasks}");
 }
 
 // #refine:#49 B2 PR3: ordered release across several projection tasks.
@@ -3057,18 +3064,20 @@ impl OrderedPull {
     fn open(&mut self) {
         self.fragment.open().unwrap();
         let run = self.fragment.run.as_ref().expect("an open fragment");
-        let _ = self
-            .outlet
-            .set(run.run.as_ref().expect("an open run").outlet().clone());
+        // One task has no outlet: it runs in the writer's Next.
+        assert_eq!(run.round.is_some(), self.fragment.tasks > 1);
+        if let Some((round, _)) = &run.round {
+            let _ = self.outlet.set(round.outlet().clone());
+        }
     }
 
     /// Lets the tasks read as the first Next does, without a Next: for
     /// tests that observe the pages waiting while the writer is away.
     fn start_reads(&mut self) {
         let run = self.fragment.run.as_mut().expect("an open fragment");
-        if std::mem::take(&mut run.reads_held_until_next) {
-            run.input.unlimit_reads();
-        }
+        run.reads_held_until_next = false;
+        let (_, input) = run.round.as_ref().expect("a run of several tasks");
+        input.unlimit_reads();
     }
 
     /// The fragment's child reads so far.
@@ -4745,10 +4754,12 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
     }
 
     // V2 HashJoin probe: the TiForth fragment under the probe fetcher is
-    // pulled from the shared CPU pool (`probe_stage.rs` `run_batch`). The
-    // pool thread may wait on the run's outlet, as a native probe child
-    // waits on the coprocessor, but never runs a native read itself and
-    // never waits for a lane slot (#tiforth-general:#34 item 3, PR 1).
+    // pulled from the shared CPU pool (`probe_stage.rs` `run_batch`). A
+    // fragment of one task reads its child on that thread, as a native
+    // serial probe child does, and has no lane. With several tasks the pool
+    // thread may wait on the run's outlet, but never runs a native read
+    // itself and never waits for a lane slot (#tiforth-general:#34 item 3,
+    // PR 1).
 
     /// The thread of every coprocessor response the fragment's native
     /// reader takes, and the pages the test releases. `killed`: the
@@ -4919,13 +4930,22 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         Ok(rows)
     }
 
-    /// Rule 2 under the probe: a 1-task on-demand fragment (the COUNT
-    /// resident route's shape: its read ran inline on the waiting thread)
-    /// and a 2-task one. Every native read runs on the run's I/O lane or on
-    /// the join's caller (the probe's first chunk), never on the pool.
+    /// Whether a fragment of `tasks` tasks under a V2 probe may read its
+    /// child on a thread of this name: one task on the threads that call its
+    /// Next, the pool's and the join's caller's; several on the run's I/O
+    /// lane or on that caller, never on the pool.
+    fn may_read(tasks: usize, thread: &str) -> bool {
+        let forbidden = match tasks {
+            1 => "tidb-tiforth-reader",
+            _ => "tidb-exec-pool",
+        };
+        thread != forbidden
+    }
+
     #[test]
-    fn probe_pool_thread_leaves_native_reads_to_the_lane() {
-        with_one_public_worker("probe_pool_thread_leaves_native_reads_to_the_lane", || {
+    fn probe_pool_thread_leaves_several_tasks_reads_to_the_lane() {
+        let name = "probe_pool_thread_leaves_several_tasks_reads_to_the_lane";
+        with_one_public_worker(name, || {
             for tasks in [1, 2] {
                 let (mut pull, threads) = recorded_pull(tasks, false);
                 let feeder = feed_late(&mut pull, vec![0, 32, 64], Duration::from_millis(20));
@@ -4947,8 +4967,8 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
                 let threads = lock(&threads);
                 assert!(!threads.is_empty(), "tasks {tasks}: no native read");
                 assert!(
-                    threads.iter().all(|name| name != "tidb-exec-pool"),
-                    "tasks {tasks}: a native read ran on the shared pool: {threads:?}"
+                    threads.iter().all(|name| may_read(tasks, name)),
+                    "tasks {tasks}: a native read ran on another thread: {threads:?}"
                 );
                 assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
             }
@@ -4989,63 +5009,64 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         );
     }
 
-    /// A step that panics while the pool thread helps it is caught where
-    /// it runs (`tiforth_pipeline_run.rs` `caught`): the statement fails and
-    /// the same pool thread then runs the next statement as if alone, its
-    /// help marks clear.
+    /// A step that panics on the pool thread is caught where it runs
+    /// (`tiforth_pipeline_run.rs` `caught`; with one task, the core's
+    /// `PushRun::turn`): the statement fails and the same pool thread then
+    /// runs the next statement as if alone, its help marks clear.
     #[test]
     fn probe_pool_thread_survives_a_panicking_step_with_clear_marks() {
         with_one_public_worker(
             "probe_pool_thread_survives_a_panicking_step_with_clear_marks",
-            || {
-                let (mut first, _) = recorded_pull(1, false);
-                let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let once = Arc::clone(&panicked);
-                first.fragment.hooks.projection = Some(Arc::new(move |_page: &Batch| {
-                    let on_pool = thread::current().name() == Some("tidb-exec-pool");
-                    if on_pool && !once.swap(true, Ordering::SeqCst) {
-                        panic!("injected step panic on the pool thread");
-                    }
-                }));
-                let feeder = feed_late(&mut first, vec![0, 32, 64], Duration::from_millis(10));
-                let parent = first.parent.clone();
-                let probe = Probe {
-                    fragment: first.fragment,
-                    pool_rows: Arc::default(),
-                };
-                let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
-                let error =
-                    join_rows(&mut join).expect_err("the panicking step fails the statement");
-                let _ = join.close();
-                feeder.join().unwrap();
-                assert!(
-                    panicked.load(Ordering::SeqCst),
-                    "no step ran on the pool thread"
-                );
-                assert!(format!("{error:?}").contains("panicked"), "{error:?}");
-
-                assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
-                let (mut second, threads) = recorded_pull(1, false);
-                let feeder = feed_late(&mut second, vec![0, 32, 64], Duration::from_millis(10));
-                let parent = second.parent.clone();
-                let pool_rows = Arc::new(AtomicUsize::new(0));
-                let probe = Probe {
-                    fragment: second.fragment,
-                    pool_rows: Arc::clone(&pool_rows),
-                };
-                let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
-                assert_eq!(
-                    join_rows(&mut join).unwrap(),
-                    vec![(1, 1), (35, 35), (69, 69)]
-                );
-                join.close().unwrap();
-                feeder.join().unwrap();
-                assert!(pool_rows.load(Ordering::Relaxed) > 0);
-                assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"));
-                assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
-                assert_eq!(parent.bytes_consumed(), 0);
-            },
+            || [1, 2].into_iter().for_each(survives_a_panicking_step),
         );
+    }
+
+    fn survives_a_panicking_step(tasks: usize) {
+        let (mut first, _) = recorded_pull(tasks, false);
+        let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = Arc::clone(&panicked);
+        first.fragment.hooks.projection = Some(Arc::new(move |_page: &Batch| {
+            let on_pool = thread::current().name() == Some("tidb-exec-pool");
+            if on_pool && !once.swap(true, Ordering::SeqCst) {
+                panic!("injected step panic on the pool thread");
+            }
+        }));
+        let feeder = feed_late(&mut first, vec![0, 32, 64], Duration::from_millis(10));
+        let parent = first.parent.clone();
+        let probe = Probe {
+            fragment: first.fragment,
+            pool_rows: Arc::default(),
+        };
+        let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+        let error = join_rows(&mut join).expect_err("the panicking step fails the statement");
+        let _ = join.close();
+        feeder.join().unwrap();
+        assert!(
+            panicked.load(Ordering::SeqCst),
+            "no step ran on the pool thread"
+        );
+        assert!(format!("{error:?}").contains("panicked"), "{error:?}");
+
+        assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
+        let (mut second, threads) = recorded_pull(tasks, false);
+        let feeder = feed_late(&mut second, vec![0, 32, 64], Duration::from_millis(10));
+        let parent = second.parent.clone();
+        let pool_rows = Arc::new(AtomicUsize::new(0));
+        let probe = Probe {
+            fragment: second.fragment,
+            pool_rows: Arc::clone(&pool_rows),
+        };
+        let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+        assert_eq!(
+            join_rows(&mut join).unwrap(),
+            vec![(1, 1), (35, 35), (69, 69)]
+        );
+        join.close().unwrap();
+        feeder.join().unwrap();
+        assert!(pool_rows.load(Ordering::Relaxed) > 0);
+        assert!(lock(&threads).iter().all(|name| may_read(tasks, name)));
+        assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
+        assert_eq!(parent.bytes_consumed(), 0);
     }
 
     /// KILL while the pool thread waits on the outlet for a lane read: the
@@ -5245,7 +5266,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
                         "tasks {tasks}: marks left after a call: {calls:?}"
                     );
                     assert!(
-                        lock(&threads).iter().all(|name| name != "tidb-exec-pool"),
+                        lock(&threads).iter().all(|name| may_read(tasks, name)),
                         "tasks {tasks}"
                     );
                     assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
