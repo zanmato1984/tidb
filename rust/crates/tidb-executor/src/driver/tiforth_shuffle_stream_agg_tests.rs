@@ -1,18 +1,18 @@
-//! The StreamAgg route at a Shuffle worker's root (#34 item 2).
+//! StreamAgg below a Shuffle (#34 item 2, #refine:#207).
 //!
 //! A StreamAgg Shuffle runs one worker copy per concurrency slot, each on its
-//! own thread, built once per worker on a `shuffle_worker` edge. The route
-//! binds each copy separately and reads on demand. These cases run at
-//! stream-agg concurrency 4 with the routes off and on, and assert:
+//! own thread. The plan binds the StreamAgg once; each copy is an executor
+//! of its own, which reads on demand. These cases run at stream-agg
+//! concurrency 4 with TiForth off and on, and assert:
 //! - the route opens once per worker copy, and the rows match;
-//! - a Window worker root and PR-B's grants inside a data source stay
+//! - a StreamAgg in the Shuffle's data source runs in TiForth too, while a
+//!   Window worker root, and a Limit or a Selection in a data source, stay
 //!   native;
 //! - a LIMIT above the Shuffle that closes the workers early, and an error in
 //!   one worker, leave no memory charge and no spill file;
-//! - a Shuffle on an Apply's inner side (reopened per outer row) keeps its
-//!   worker roots native, serial and parallel Apply requested, while the same
-//!   shape opened once takes the route. The expected rows are computed from
-//!   the fixture data;
+//! - on an Apply's inner side, serial and parallel Apply requested, each
+//!   worker copy opens in TiForth as often as natively, for each outer row.
+//!   The expected rows are computed from the fixture data;
 //! - a recursive CTE (#38 reopens its recursive part each round): a merge
 //!   join Shuffle in the recursive part keeps its workers native, while a
 //!   StreamAgg Shuffle in a non-recursive CTE read from the recursive part,
@@ -257,9 +257,8 @@ fn stream_agg_route_opens_once_per_shuffle_worker() {
 }
 
 #[test]
-fn window_roots_and_data_source_routes_stay_native_below_a_shuffle() {
+fn window_roots_and_data_source_selections_stay_native_below_a_shuffle() {
     let fixture = Fixture::new();
-    // A Window worker root admits StreamAgg only: the Window stays native.
     let window = "SELECT a, w, ROW_NUMBER() OVER (PARTITION BY a ORDER BY w) AS rn FROM t";
     let off = fixture.run(window, false);
     let on = fixture.run(window, true);
@@ -288,29 +287,38 @@ fn window_roots_and_data_source_routes_stay_native_below_a_shuffle() {
         "{:#?}",
         on.events
     );
-    // A StreamAgg in the Shuffle's data source, below the receiver: only
-    // the worker roots' StreamAgg takes the route.
+}
+
+/// A StreamAgg in the Shuffle's data source, which the thread that splits
+/// its rows pulls, and one at the worker roots.
+#[test]
+fn a_stream_agg_in_a_shuffles_data_source_runs_in_tiforth() {
+    let fixture = Fixture::new();
     let nested = "SELECT /*+ STREAM_AGG() */ c, COUNT(a) FROM \
                   (SELECT /*+ STREAM_AGG() */ a, COUNT(w) AS c FROM t GROUP BY a) x GROUP BY c";
+    // The keys with one, two and three rows.
+    let expected = [1, 2, 3].map(|c| {
+        let keys = (1..=KEYS).filter(|a| 1 + a % 3 == c).count();
+        format!("{c} {keys}")
+    });
     let off = fixture.run(nested, false);
+    assert_eq!(off.rows.as_ref().unwrap(), &expected);
     let on = fixture.run(nested, true);
-    assert_eq!(on.rows, off.rows);
-    let inner = below_shuffle(&on.table, "StreamAgg");
-    assert!(
-        !inner.is_empty(),
-        "{:#?}",
-        on.table.iter().map(|e| &e.plan).collect::<Vec<_>>()
-    );
-    for id in inner {
-        assert_eq!(route_opens(&on.events, id), 0, "{:#?}", on.events);
+    assert_eq!(on.rows.as_ref().unwrap(), &expected);
+    let source = below_shuffle(&on.table, "StreamAgg");
+    let workers = worker_roots(&on.table, "StreamAgg");
+    assert!(!source.is_empty(), "{}", plan_text(&on.table));
+    assert_eq!(workers.len(), CONCURRENCY, "{}", plan_text(&on.table));
+    for id in [source[0], workers[0]] {
+        assert_eq!(
+            route_opens(&on.events, id),
+            plan_opens(&off.events, id),
+            "StreamAgg_{id}: {:#?}",
+            on.events
+        );
     }
-    let ids = worker_roots(&on.table, "StreamAgg");
-    assert_eq!(
-        route_opens(&on.events, ids[0]),
-        CONCURRENCY,
-        "{:#?}",
-        on.events
-    );
+    assert_eq!(native_open_ids(&on.events, "StreamAgg"), Vec::<i32>::new());
+    assert_eq!(on.after_close, 0);
 }
 
 #[test]
@@ -454,8 +462,8 @@ fn reopened_in_shuffle<'a>(table: &'a [record::Entry], kind: &str) -> Vec<&'a re
 }
 
 #[test]
-fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
-    use super::tiforth_route_edge::{Open, Route};
+fn stream_agg_shuffle_in_apply_inner_runs_for_each_outer_row() {
+    use super::tiforth_route_edge::Open;
     let fixture = Fixture::new();
     let expected = apply_rows();
     for parallel in [false, true] {
@@ -507,36 +515,29 @@ fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
 
         let on = fixture.run_apply(APPLY_SQL, true, parallel);
         assert_eq!(on.rows.as_ref().unwrap(), &expected, "{name}: routes on");
-        // No worker root of the reopened Shuffle admits StreamAgg ...
         assert_eq!(
-            worker_roots(&on.table, "StreamAgg"),
-            Vec::<i32>::new(),
-            "{name}:\n{}",
-            plan_text(&on.table)
-        );
-        let workers = reopened_in_shuffle(&on.table, "StreamAgg");
-        assert_eq!(
+            reopened_in_shuffle(&on.table, "StreamAgg").len(),
             workers.len(),
-            reopened_in_shuffle(&off.table, "StreamAgg").len(),
             "{name}"
         );
-        for entry in &workers {
-            assert!(
-                !entry.allowed.contains(Route::StreamAgg),
-                "{name}: {}:\n{}",
-                entry.plan,
-                plan_text(&on.table)
-            );
-        }
-        // ... and none opened a route, while the native worker roots were
-        // opened (on the caller's thread: the Apply is serial) for the
-        // outer rows.
-        assert_eq!(route_opens(&on.events, id), 0, "{name}: {:#?}", on.events);
-        let native = plan_opens(&on.events, id);
+        // Each copy opens for each outer row, on the caller's thread: the
+        // Apply is serial.
+        let native = plan_opens(&off.events, id);
         assert!(
             native >= OUTER.len(),
             "{name}: StreamAgg_{id} opened {native} times: {:#?}",
+            off.events
+        );
+        assert_eq!(
+            route_opens(&on.events, id),
+            native,
+            "{name}: {:#?}",
             on.events
+        );
+        assert_eq!(
+            native_open_ids(&on.events, "StreamAgg"),
+            Vec::<i32>::new(),
+            "{name}"
         );
         assert_eq!(on.after_close, 0, "{name}");
     }
@@ -545,7 +546,7 @@ fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
 #[test]
 fn stream_agg_shuffle_opened_once_routes_at_worker_roots() {
     // The control for the Apply case: the same StreamAgg under a Shuffle,
-    // built and opened once, takes the route at each worker root.
+    // built and opened once.
     let fixture = Fixture::new();
     let expected = vec![inner_sum(250)];
     let off = fixture.run(ONCE_SQL, false);

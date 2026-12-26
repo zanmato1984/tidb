@@ -15,8 +15,8 @@ pub(super) use tidb_executor_aggregate::agg_hash_executor::SoftLimitSpill as Nat
 /// builder computed them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NativeWorkers {
-    /// A serial executor: Window, Sort, Selection, Limit, and StreamAgg
-    /// outside a Shuffle have no workers.
+    /// A serial executor: Window, Sort, Selection, Limit and StreamAgg have
+    /// no workers. A Shuffle runs several of them.
     Serial,
     /// `ProjectionExec`'s workers ([`super::native_projection_workers`]):
     /// 0 is the serial path, and 1 the parallel path with one worker.
