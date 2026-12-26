@@ -1051,7 +1051,7 @@ impl Executor for SqlCountExec {
                 Some(reported) => {
                     let read_failed = match &run.input {
                         RunInput::Native(reader) => lock_input(reader).read_failed,
-                        RunInput::Members(_) => false,
+                        RunInput::Members(input) => input.members.read_failed(),
                     };
                     let (rows, statement) = (req.num_rows(), &self.statement);
                     run.held
