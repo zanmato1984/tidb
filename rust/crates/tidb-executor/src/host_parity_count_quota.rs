@@ -327,13 +327,10 @@ const TASKED_DISTINCT: &str =
 
 /// #refine:#49 B2 PR4: the COUNT/HashAgg route at the native HashAgg's
 /// partial workers, resident and with the native parallel spill
-/// (`spilling`), returns the native rows. Run with
-/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
+/// (`spilling`), returns the native rows.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the COUNT route switch set"]
 fn count_route_at_native_partial_workers() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, dir) = tasked_fixture("count_tasks/route");
     let normal = 1 << 30;
     let native = tasked(
@@ -547,13 +544,10 @@ fn count_route_at_native_partial_workers() {
 /// #refine:#49 B2 PR4: native parallel DISTINCT registers no spill action,
 /// so the route takes it under temporary storage too and runs resident at
 /// the partial workers: over the quota CANCEL fails with 8175 as natively,
-/// and LOG runs on to the native rows. Run with
-/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
+/// and LOG runs on to the native rows.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the COUNT route switch set"]
 fn count_route_parallel_distinct_over_quota() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, _dir) = tasked_fixture("count_tasks/distinct");
     let normal = 1 << 30;
     let native = tasked(

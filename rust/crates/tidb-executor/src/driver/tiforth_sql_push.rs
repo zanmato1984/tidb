@@ -2491,8 +2491,7 @@ impl Source {
         }
         let before = input.chunk.memory_usage();
         let result = {
-            // No executor's Next counts this read, wherever the step runs:
-            // the old driver read on its own lanes, where none was current.
+            // No executor's Next counts this read, wherever the step runs.
             // A step the writer runs inline would otherwise add the native
             // rows to the input of the Next the writer is in.
             let _no_next = ruv2::with_next_io_acc(None);
