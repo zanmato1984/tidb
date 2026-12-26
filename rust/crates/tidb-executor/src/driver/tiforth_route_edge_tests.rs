@@ -1102,7 +1102,10 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
                 memory.finish_statement();
                 let tracker = Arc::downgrade(memory.stmt_tracker());
                 drop((execution, ctx, memory));
-                assert!(tracker.upgrade().is_none(), "{label}: a plan holds a statement");
+                assert!(
+                    tracker.upgrade().is_none(),
+                    "{label}: a plan holds a statement"
+                );
             }
             results
         };
@@ -1249,8 +1252,7 @@ fn a_parameter_in_a_shuffles_data_source_binds_in_each_execution() {
     };
     let ctx = statement();
     let plan = Arc::new(
-        crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx)
-            .unwrap(),
+        crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
     );
     ctx.statement_memory().finish_statement();
     let cache = crate::SessionPlanCache::default();
@@ -1271,8 +1273,7 @@ fn a_parameter_in_a_shuffles_data_source_binds_in_each_execution() {
             )
             .unwrap();
         let (meta, routes) = capture::rows(|| {
-            crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
-                .unwrap()
+            crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx).unwrap()
         });
         ctx.statement_memory().finish_statement();
         let mut rows = meta.1;

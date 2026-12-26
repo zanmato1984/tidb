@@ -137,11 +137,16 @@ impl Fixture {
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
+            // As a client receives it.
+            let failed = |error: crate::ExecError| {
+                let error = crate::driver::DriverError::from(error).to_mysql_error();
+                format!("{} {}", error.code, error.message)
+            };
             let read = (|| -> Result<(), String> {
-                executor.open().map_err(|e| format!("{e:?}"))?;
+                executor.open().map_err(failed)?;
                 loop {
                     let mut chunk = executor.new_chunk();
-                    executor.next(&mut chunk).map_err(|e| format!("{e:?}"))?;
+                    executor.next(&mut chunk).map_err(failed)?;
                     if chunk.num_rows() == 0 {
                         return Ok(());
                     }
@@ -402,7 +407,7 @@ fn early_close_and_errors_release_everything() {
     let on = fixture.run(failing, true);
     let error = off.rows.as_ref().unwrap_err();
     assert!(
-        error.contains("DataOutOfRange") && error.contains("(test.t.v * 4)"),
+        error.starts_with("1690 ") && error.contains("(test.t.v * 4)"),
         "{error}"
     );
     assert_eq!(on.rows.as_ref().unwrap_err(), error);
@@ -416,7 +421,7 @@ fn early_close_and_errors_release_everything() {
     let on = fixture.run(failing, true);
     let error = off.rows.as_ref().unwrap_err();
     assert!(
-        error.contains("DataOutOfRange") && error.contains("(test.t.v * 4)"),
+        error.starts_with("1690 ") && error.contains("(test.t.v * 4)"),
         "{error}"
     );
     assert_eq!(on.rows.as_ref().unwrap_err(), error);

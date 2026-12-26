@@ -732,7 +732,10 @@ impl Open {
     /// its aggregate or, without one, its join.
     fn fragment(&self) -> &[Member] {
         let below = self.members.iter().rposition(|member| {
-            matches!(member.bound, BoundMember::Aggregate(_) | BoundMember::Join(_))
+            matches!(
+                member.bound,
+                BoundMember::Aggregate(_) | BoundMember::Join(_)
+            )
         });
         &self.members[below.map_or(0, |at| at + 1)..]
     }

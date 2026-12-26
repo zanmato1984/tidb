@@ -150,13 +150,11 @@ impl SerialRun {
                     run.push(page.map(Batch::all), last)?;
                 }
                 // An operator raises the error behind a page's rows at the
-                // next turn, with or without rows before it.
-                Turn::Output(batch) => {
-                    let page = materialize(&batch, memory)?;
-                    if page.num_rows() != 0 {
-                        return Ok(Some(page));
-                    }
-                }
+                // next turn. The run drops a page that only carries one
+                // (`Batch::only_carries_error`); any other without rows is no
+                // delivery either.
+                Turn::Output(batch) if batch.is_empty() => {}
+                Turn::Output(batch) => return Ok(Some(materialize(&batch, memory)?)),
                 Turn::Finished => return Ok(None),
                 Turn::Yielded => {}
                 Turn::Waiting => wait_outside(run, statement)?,

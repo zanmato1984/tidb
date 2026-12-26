@@ -1315,8 +1315,7 @@ fn a_limit_over_a_stream_agg_stops_it() {
 fn a_stream_agg_and_several_tasks_record_their_cut() {
     let mut fixture = Fixture::new();
     fixture.projection_concurrency = 3.0;
-    let sql =
-        format!("SELECT /*+ STREAM_AGG() */ a, MAX(v * 2) + 1 FROM {DERIVED} GROUP BY a");
+    let sql = format!("SELECT /*+ STREAM_AGG() */ a, MAX(v * 2) + 1 FROM {DERIVED} GROUP BY a");
     let on = fixture.sql_parity(&sql);
     for (upper, lower) in [("StreamAgg", "Projection"), ("Projection", "StreamAgg")] {
         let node = one_stacked(&sql, &on, upper, lower);
@@ -1347,7 +1346,12 @@ fn a_session_effect_around_a_stream_agg_records_its_cut() {
     let upper = one_stacked(sql, &on, "Projection", "StreamAgg");
     two_segments(sql, &on, upper, "segment.chain_session");
     let mut counts = on.rows.iter().map(|row| row.split(' ').nth(1));
-    assert!(counts.any(|count| count == Some("1")), "{:?}", on.rows);
+    assert!(
+        counts.any(|count| count == Some("1")),
+        "{:?}: {:?}",
+        on.rows,
+        on.routes
+    );
     // The Limit has its row in the first chunk, the StreamAgg its groups in
     // the second: RU counts what the assigning Projection evaluated.
     let sql = "SELECT /*+ STREAM_AGG() */ a, MAX(k) FROM (SELECT a, @chain := v AS k FROM (SELECT a, v FROM t ORDER BY a LIMIT 10) i) s GROUP BY a HAVING MAX(k) > 1 LIMIT 1";

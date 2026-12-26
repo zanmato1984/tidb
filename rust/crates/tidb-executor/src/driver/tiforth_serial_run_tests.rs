@@ -180,12 +180,7 @@ fn a_page_is_taken_in_parts_before_the_next_read() {
     }
     assert_eq!(
         taken,
-        [
-            (vec![1, 2], 1),
-            (vec![3, 4], 1),
-            (vec![5], 1),
-            (vec![6], 3)
-        ]
+        [(vec![1, 2], 1), (vec![3, 4], 1), (vec![5], 1), (vec![6], 3)]
     );
     assert_eq!(test.take(2, || panic!("a read after the end")), Ok(None));
 }
@@ -193,7 +188,11 @@ fn a_page_is_taken_in_parts_before_the_next_read() {
 #[test]
 fn a_failed_read_ends_the_run() {
     let mut test = Test::open(vec![]);
-    let lost = || Err(ExecError::Mysql(tidb_terror::MysqlError::sql_error(1205, "lost")));
+    let lost = || {
+        Err(ExecError::Mysql(tidb_terror::MysqlError::sql_error(
+            1205, "lost",
+        )))
+    };
     assert_eq!(test.take(1, lost), Err(1205));
     assert_eq!(test.take(1, || panic!("a read after the error")), Err(1205));
 }
@@ -226,7 +225,10 @@ fn an_operators_panic_is_an_error_of_the_statement() {
     let mut test = Test::open(vec![pipe]);
     assert_eq!(test.take(1, || Ok(Some(vec![1]))), Err(1105));
     assert_eq!(test.take(1, || panic!("a read after the error")), Err(1105));
-    assert!(held.upgrade().is_none(), "the failed run holds its operator");
+    assert!(
+        held.upgrade().is_none(),
+        "the failed run holds its operator"
+    );
     assert_eq!(test.statement.bytes_consumed(), 0);
     test.reopen(vec![]);
     assert_eq!(test.take(1, || Ok(Some(vec![2]))), Ok(Some(vec![2])));

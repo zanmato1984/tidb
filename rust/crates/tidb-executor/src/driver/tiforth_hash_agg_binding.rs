@@ -134,7 +134,10 @@ pub(super) struct ValueColumn {
 #[derive(Clone, Copy)]
 enum Place {
     /// The argument at `index` of the aggregate function `call`.
-    Argument { call: usize, index: usize },
+    Argument {
+        call: usize,
+        index: usize,
+    },
     Group(usize),
 }
 
@@ -320,9 +323,9 @@ impl Lifted<'_> {
         // `expression` holds the value this planning has of a parameter.
         let (place, value) = match &*expression {
             Expression::Constant(constant) => {
-                let value = constant.eval().map_err(|error| {
-                    Unbound::Raised(crate::ExecError::from(error).into())
-                })?;
+                let value = constant
+                    .eval()
+                    .map_err(|error| Unbound::Raised(crate::ExecError::from(error).into()))?;
                 (Some(place), value)
             }
             Expression::CorrelatedColumn(_) => (Some(place), Datum::Null),

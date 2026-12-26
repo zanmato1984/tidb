@@ -6,8 +6,8 @@ use crate::ExecError;
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{
-    OpOutput, PipeOperator, Pipeline, SharedPipeOp, SharedResumer, SharedSinkOp,
-    SharedSourceOp, SinkOperator, SourceOperator, TaskContext, ThreadId,
+    OpOutput, PipeOperator, Pipeline, SharedPipeOp, SharedResumer, SharedSinkOp, SharedSourceOp,
+    SinkOperator, SourceOperator, TaskContext, ThreadId,
 };
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
