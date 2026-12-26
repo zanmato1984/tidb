@@ -4016,6 +4016,74 @@ mod tests {
         assert!(values[4].is_null());
     }
 
+    /// `builtinCastIntAsDecimalSig` under a DECIMAL UNSIGNED target reads a
+    /// signed word as unsigned, and a negative one as zero in a UNION. SQL
+    /// shows only the UNION: it has no spelling for the other cast. The native
+    /// row and batch evaluators, which run with TiForth off, agree.
+    #[test]
+    fn a_signed_integer_cast_to_decimal_unsigned_matches_native() {
+        use crate::scalar_function::vec_eval;
+        use tidb_chunk::chunk::Chunk;
+        use tidb_datatype::EvalType;
+
+        let bigint = FieldType::new(FieldTypeCode::LongLong);
+        let mut target =
+            FieldType::new(FieldTypeCode::NewDecimal).with_added_flags(FieldTypeFlags::UNSIGNED);
+        target.set_flen(20);
+        target.set_decimal(0);
+        let fields = [LogicalField {
+            id: 1,
+            name: "a",
+            sql_type: field_type(&bigint).unwrap(),
+            nullable: true,
+        }];
+        let input = LogicalSchema::new(&fields).unwrap();
+        let cells = [Some(-1), Some(i64::MIN), Some(7), None];
+        let mut chunk = Chunk::new_chunk_with_capacity(&[bigint], cells.len());
+        for cell in cells {
+            chunk.append_datum(0, &cell.map_or(Datum::Null, Datum::Int));
+        }
+        let text = |value: Datum| match value {
+            Datum::Null => None,
+            Datum::Decimal(value) => Some(value.to_string()),
+            other => panic!("{other:?}"),
+        };
+        for (in_union, minus_one, minimum) in [
+            (false, "18446744073709551615", "9223372036854775808"),
+            (true, "0", "0"),
+        ] {
+            let mut cast = crate::builtin_cast::build_cast_function_with_check(
+                &crate::builtin::UnfoldedBuildContext,
+                special_form_column(1, 0, FieldTypeCode::LongLong, true),
+                target.clone(),
+                in_union,
+                false,
+            )
+            .unwrap();
+            let mut batch = tidb_chunk::column::Column::default();
+            vec_eval::eval_into(&cast, EvalType::Decimal, &Context, &chunk, &mut batch).unwrap();
+            let native = cast.clone();
+            let bound = attach(std::slice::from_mut(&mut cast), input)
+                .unwrap_or_else(|refusal| panic!("{refusal}"));
+            let program = Programs::from_bound(&bound, input).unwrap();
+            let expected = [Some(minus_one), Some(minimum), Some("7"), None];
+            for (row, (cell, expected)) in cells.into_iter().zip(expected).enumerate() {
+                let what = format!("{cell:?}, UNION {in_union}");
+                let value = text(native.eval(&Context, chunk.get_row(row)).unwrap());
+                assert_eq!(value.as_deref(), expected, "native row, {what}");
+                let value = text(vec_eval::value(&batch, row, EvalType::Decimal, None));
+                assert_eq!(value.as_deref(), expected, "native batch, {what}");
+                let values = program.execute_row(&[Scalar::I64(cell)]).unwrap();
+                let value = match &values[0] {
+                    Scalar::DecimalIntermediate(value) => Some(value.to_string()),
+                    value if value.is_null() => None,
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(value.as_deref(), expected, "TiForth, {what}");
+            }
+        }
+    }
+
     /// `d * (? + 1)` with the plan cached for 1.25 and executed with 1.5
     /// (#refine:#172). `? + 1` has no TiForth signature (PlusDecimal,
     /// refusal inventory R-ADD): the cached plan refuses it with the
