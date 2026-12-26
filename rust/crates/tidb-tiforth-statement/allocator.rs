@@ -130,7 +130,7 @@ impl Lane {
     /// Grant `bytes` out of the reserve.
     fn take(&self, bytes: i64) -> bool {
         self.reserve
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |reserve| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |reserve| {
                 reserve.checked_sub(bytes).filter(|left| *left >= 0)
             })
             .is_ok()
@@ -141,7 +141,7 @@ impl Lane {
         let mut drawn = 0;
         let _ = self
             .reserve
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |reserve| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |reserve| {
                 drawn = reserve.clamp(0, bytes);
                 (drawn > 0).then_some(reserve - drawn)
             });
@@ -150,14 +150,14 @@ impl Lane {
 
     /// Record a charge the tracker already holds, `reserve` of it unused.
     fn admit(&self, charged: i64, reserve: i64) {
-        self.charged.fetch_add(charged, Ordering::AcqRel);
-        self.reserve.fetch_add(reserve, Ordering::AcqRel);
+        self.charged.fetch_add(charged, Ordering::SeqCst);
+        self.reserve.fetch_add(reserve, Ordering::SeqCst);
     }
 
     /// Take back a released block's `bytes`.
     fn put(&self, bytes: i64) {
-        let reserve = self.reserve.fetch_add(bytes, Ordering::AcqRel) + bytes;
-        let live = self.charged.load(Ordering::Acquire) - reserve;
+        let reserve = self.reserve.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        let live = self.charged.load(Ordering::SeqCst) - reserve;
         if live <= 0 {
             return self.shrink(0);
         }
@@ -169,35 +169,47 @@ impl Lane {
         }
     }
 
-    /// Return the reserve beyond `target` to the tracker.
-    fn shrink(&self, target: i64) {
-        let Ok(reserve) = self
-            .reserve
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |reserve| {
-                (reserve > target).then_some(target)
-            })
-        else {
-            return;
-        };
-        let excess = reserve - target;
-        self.charged.fetch_sub(excess, Ordering::AcqRel);
-        self.account.with_tracker(|statement| {
-            self.owner
-                .release(statement, excess, BoundaryBytes::default());
-            #[cfg(any(test, feature = "test-util"))]
-            let tracker = self.owner.tracker(statement);
-            row_budget_event!("refund", excess, tracker, BoundaryBytes::default());
-        });
+    /// Return the reserve beyond `target` to the tracker, and all of it if
+    /// the lane's last block came back meanwhile.
+    fn shrink(&self, mut target: i64) {
+        loop {
+            let Ok(reserve) =
+                self.reserve
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |reserve| {
+                        (reserve > target).then_some(target)
+                    })
+            else {
+                return;
+            };
+            let excess = reserve - target;
+            self.charged.fetch_sub(excess, Ordering::SeqCst);
+            self.account.with_tracker(|statement| {
+                self.owner
+                    .release(statement, excess, BoundaryBytes::default());
+                #[cfg(any(test, feature = "test-util"))]
+                let tracker = self.owner.tracker(statement);
+                row_budget_event!("refund", excess, tracker, BoundaryBytes::default());
+            });
+            // Between the two writes above, the release of the last block
+            // still saw `excess` as live and left the reserve here. All of
+            // these are SeqCst: either it sees the second write, or this
+            // sees what it put back.
+            if self.reserve.load(Ordering::SeqCst) != self.charged.load(Ordering::SeqCst) {
+                return;
+            }
+            target = 0;
+        }
     }
 }
 
-/// Reserve taken toward a grant, returned unless the grant is made.
+/// Reserve taken toward a grant, put back unless the grant is made.
 struct Drawn<'a>(&'a Lane, i64);
 
 impl Drop for Drawn<'_> {
     fn drop(&mut self) {
         if self.1 != 0 {
-            self.0.reserve.fetch_add(self.1, Ordering::AcqRel);
+            // The lane's last block may have come back since it was taken.
+            self.0.put(self.1);
         }
     }
 }
@@ -1106,7 +1118,7 @@ impl StatementAllocator {
                 self.return_reserves();
             } else {
                 let live =
-                    lane.charged.load(Ordering::Acquire) - lane.reserve.load(Ordering::Acquire);
+                    lane.charged.load(Ordering::SeqCst) - lane.reserve.load(Ordering::SeqCst);
                 drawn = Some(lane.draw(class));
                 let target = Lane::target(live + class, most);
                 if target < left - class {
@@ -1586,6 +1598,66 @@ mod tests {
             assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
             assert_eq!(stmt.session_tracker().bytes_consumed(), 0);
         }
+    }
+
+    // Several threads release one lane's blocks at once, each round to the
+    // last: whichever comes last, and whoever returns reserve meanwhile,
+    // nothing stays charged.
+    #[test]
+    fn a_lanes_last_block_returns_its_reserve_on_any_thread() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 4000;
+        const BLOCKS: usize = 24;
+        let stmt = StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
+        let host = bind(&stmt).unwrap();
+        let request = RetainedLayout::new(1000, 8, 0).unwrap();
+        let shares: [std::sync::Mutex<Vec<HostBlock>>; THREADS] = Default::default();
+        let start = Barrier::new(THREADS + 1);
+        let end = Barrier::new(THREADS + 1);
+        let kept = std::thread::scope(|scope| {
+            for share in &shares {
+                let (start, end) = (&start, &end);
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        start.wait();
+                        drop(std::mem::take(&mut *share.lock().unwrap()));
+                        end.wait();
+                    }
+                });
+            }
+            // Not asserted here: the other threads would wait for this one.
+            let mut kept = Vec::new();
+            for round in 0..ROUNDS {
+                for k in 0..BLOCKS + round % THREADS {
+                    let block = host.try_allocate(request, SITE).unwrap();
+                    shares[k % THREADS].lock().unwrap().push(block);
+                }
+                start.wait();
+                end.wait();
+                let charged = stmt.stmt_tracker().bytes_consumed();
+                if charged != 0 {
+                    kept.push((round, charged));
+                }
+            }
+            kept
+        });
+        assert!(kept.is_empty(), "charged without a block: {kept:?}");
+    }
+
+    // A grant that is refused puts back the reserve it had taken after the
+    // lane's last block came back: that returns it to the tracker.
+    #[test]
+    fn a_refused_grant_leaves_no_reserve_behind_the_last_block() {
+        let stmt = StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
+        let lane = Lane::new(stmt.tiforth_account(), Owner::Statement);
+        stmt.stmt_tracker().consume(5000);
+        lane.admit(5000, 4000);
+        let drawn = lane.draw(3000);
+        assert_eq!(drawn.1, 3000);
+        lane.put(1000);
+        drop(drawn);
+        assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
+        assert_eq!(lane.reserve.load(SeqCst), 0);
     }
 
     // One thread's own peak is what its live blocks reached, however it
