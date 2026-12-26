@@ -28,6 +28,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("ti", "TINYINT", "-7"),
     ("bu", "BIGINT UNSIGNED", "18446744073709551615"),
     ("d", "DECIMAL(10,4)", "-2.5"),
+    ("du", "DECIMAL(10,2) UNSIGNED", "3.25"),
     ("f", "FLOAT", "0.1"),
     ("fd", "FLOAT(7,2)", "1.25"),
     ("r", "DOUBLE", "1e100"),
@@ -348,6 +349,31 @@ fn calls_read_stored_columns_as_go_does() {
     // The LIMIT keeps the condition out of the table scan.
     let sql = "SELECT id FROM (SELECT * FROM v LIMIT 5) l WHERE f > 0.1 AND ~e > 5 AND ru < 4";
     check(&mut session, sql, "Selection", &[&["1"]]);
+}
+
+/// The branch forms, a product, a UNION and a recursive CTE return DECIMAL
+/// UNSIGNED. The CTE has the type of its seed, so its recursive part casts a
+/// negative integer, which is 0 in every UNION.
+#[test]
+fn unsigned_decimals_are_returned_as_go_does() {
+    ran_natively("tests_value_types::unsigned_decimals_are_returned_as_go_does");
+    let mut session = fixture();
+    let sql = "SELECT IFNULL(du, du), IF(id > 0, du, du), du * 2 FROM v ORDER BY id";
+    let expected: &[&[&str]] = &[&["3.25", "3.25", "6.50"], &["NULL"; 3]];
+    check(&mut session, sql, "Projection", expected);
+    let sql = "SELECT n FROM (SELECT bu AS n FROM v UNION ALL SELECT du FROM v) u ORDER BY n";
+    let expected: &[&[&str]] = &[
+        &["NULL"],
+        &["NULL"],
+        &["3.25"],
+        &["18446744073709551615.00"],
+    ];
+    check(&mut session, sql, "Projection", expected);
+    let sql = "WITH RECURSIVE c (n, m) AS \
+               (SELECT du, ti FROM v WHERE id = 1 UNION SELECT m, m FROM c) \
+               SELECT n, m FROM c ORDER BY n";
+    let expected: &[&[&str]] = &[&["0.00", "-7"], &["3.25", "-7"]];
+    check(&mut session, sql, "Projection", expected);
 }
 
 /// A column of a UNION or of a derived table that is only NULL has the type
