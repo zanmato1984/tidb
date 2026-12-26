@@ -199,9 +199,7 @@ fn lift_values(
 
 fn slot(expression: &Expression) -> Option<usize> {
     match expression {
-        Expression::Column(column) if column.virtual_expr.is_none() => {
-            usize::try_from(column.index).ok()
-        }
+        Expression::Column(column) => usize::try_from(column.index).ok(),
         _ => None,
     }
 }

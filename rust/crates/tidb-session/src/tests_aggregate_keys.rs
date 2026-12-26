@@ -134,3 +134,40 @@ fn stream_agg_groups_a_json_key_with_a_decimal_one() {
         assert_tiforth_route(&routes, "StreamAgg");
     }
 }
+
+/// The reader fills a virtual generated column in the rows it hands the
+/// aggregate, as an argument, an ORDER BY item and a grouping key.
+#[test]
+fn virtual_columns_return_go_rows() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, a BIGINT, k BIGINT AS (a % 2) VIRTUAL, \
+         s VARCHAR(10) AS (CONCAT('v', a)) VIRTUAL)",
+        "INSERT INTO g (id, a) VALUES (1, 1), (2, 2), (3, 3), (4, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (hint, operator, call, expected) in [
+        ("HASH_AGG()", "HashAgg", "MAX(s)", ["NULL", "v2", "v3"]),
+        ("STREAM_AGG()", "StreamAgg", "MAX(s)", ["NULL", "v2", "v3"]),
+        (
+            "HASH_AGG()",
+            "HashAgg",
+            "GROUP_CONCAT(s ORDER BY k, s DESC)",
+            ["NULL", "v2", "v3,v1"],
+        ),
+    ] {
+        let sql = format!("SELECT /*+ {hint} */ k, COUNT(*), {call} FROM g GROUP BY k ORDER BY k");
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+        assert_eq!(
+            row_text(result),
+            [
+                ["NULL", "1", expected[0]],
+                ["0", "1", expected[1]],
+                ["1", "2", expected[2]]
+            ],
+            "{sql}"
+        );
+        assert_tiforth_route(&routes, operator);
+    }
+}
