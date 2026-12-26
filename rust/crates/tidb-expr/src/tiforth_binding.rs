@@ -1669,7 +1669,6 @@ static BINDING: LazyLock<RwLock<HostBinding>> = LazyLock::new(|| RwLock::new(hos
 static PLANNING: LazyLock<StatementSettings> = LazyLock::new(|| StatementSettings {
     flags: KnownSourceFlags::try_from_raw(RawSourceFlags {
         sql_mode_raw: 0,
-        sql_mode_known: 0,
         conversion_flags_raw: 0,
         pushdown_flags_raw: None,
         error_levels_raw: [0; 7],
