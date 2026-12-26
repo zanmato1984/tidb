@@ -1556,17 +1556,17 @@ fn check_reopened_v2_hashjoin_build_spill(
 
     let fixture = Fixture::serial_hashagg();
     let resident = fixture.run_sql(sql, true, 1 << 30, false, false);
-    let build = join_children(&resident.table, "HashAgg");
-    let direct = build
+    let children: Vec<(i32, Pull)> = join_children(&resident.table, "HashAgg")
         .iter()
-        .find(|entry| entry.edge.pull == Pull::Lane)
+        .map(|entry| {
+            let id = entry.plan.strip_prefix("HashAgg_").unwrap();
+            (id.parse().unwrap(), entry.edge.pull)
+        })
+        .collect();
+    let (id, _) = *children
+        .iter()
+        .find(|(_, pull)| *pull == Pull::Lane)
         .unwrap_or_else(|| panic!("no V2 build aggregate:\n{}", resident.plan));
-    let id = direct
-        .plan
-        .strip_prefix("HashAgg_")
-        .unwrap()
-        .parse::<i32>()
-        .unwrap();
     let quota = resident.peak / 4;
     let close_early = expected_after_early_close.is_some();
     let expected = expected_after_early_close
@@ -1632,10 +1632,15 @@ fn check_reopened_v2_hashjoin_build_spill(
                 assert!(!result.is_empty() && result.len() < expected.len());
                 assert!(result.iter().all(|row| expected.binary_search(row).is_ok()));
             }
-            if arm == "off" {
-                assert_eq!(route_opens(&events, id), 0, "native round {round}");
-            } else {
-                assert_eq!(route_opens(&events, id), 1, "routed round {round}");
+            // The probe side's aggregate too, on the shared pool.
+            for (child, pull) in &children {
+                assert_eq!(
+                    route_opens(&events, *child),
+                    usize::from(switch),
+                    "{arm} round {round}: HashAgg_{child}, {pull:?}"
+                );
+            }
+            if switch {
                 assert!(
                     writes.is_some_and(|count| count > 0),
                     "routed round {round}: {events:#?}"
@@ -1692,14 +1697,13 @@ fn check_reopened_v2_hashjoin_build_spill(
     }
 }
 
-/// Routes below the V2 HashJoin's probe (#34 item 3, PR 2). The probe child
-/// reads only leaf readers, so `child_edge` grants it the edge's routes:
-/// the Selection or Projection route runs there on the shared pool's only
-/// worker (R1-reader). Each statement runs with the routes off and on in a
-/// child process whose pool has one worker; the rows match, the route opens
-/// at the probe child with the routes on only, and the statement's memory
-/// and disk return to 0 after close. `gt` and `lt` stay off the
-/// coprocessor, so each side keeps its Selection at the root.
+/// Segments below the V2 HashJoin's probe (#34 item 3, PR 2): they run on
+/// the shared pool's only worker, in a child process whose pool has one.
+/// The rows match those with the routes off, or the expected ones, the
+/// segment opens at the probe child with the routes on only, and the
+/// statement's memory and disk return to 0 after close. `count`, `gt` and
+/// `lt` stay off the coprocessor, so each side aggregates and filters at the
+/// root.
 mod probe_pool_routes {
     use super::super::tiforth_route_edge::Pull;
     use super::super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
@@ -1792,6 +1796,103 @@ mod probe_pool_routes {
             1,
             || {
                 check(PROJECTION, PROJECTION_ABOVE, "Projection_");
+            },
+        );
+    }
+
+    /// The ids of the `kind` nodes of `run`'s plan.
+    fn nodes(run: &Run, kind: &str) -> Vec<i32> {
+        run.plan
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(kind)?.strip_prefix('_'))
+            .map(|id| id.parse().unwrap())
+            .collect()
+    }
+
+    /// A HashAgg over a Projection below the probe: one segment, whose steps
+    /// the pool's only worker runs while it waits for its reads. A native
+    /// Projection there waits for that worker forever
+    /// (#tiforth-general:#55), so the expected rows are computed.
+    #[test]
+    fn aggregate_over_projection_below_the_probe_on_one_pool_worker() {
+        with_public_workers(
+            module_path!(),
+            "aggregate_over_projection_below_the_probe_on_one_pool_worker",
+            1,
+            || {
+                let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, l.w, r.c FROM t l JOIN \
+                           (SELECT /*+ HASH_AGG() */ a, COUNT(b + w) AS c FROM u GROUP BY a) r \
+                           ON l.a = r.a";
+                let mut expected: Vec<_> = (1..=GROUPS)
+                    .flat_map(|a| [1, 2].map(|w| format!("{a} {w} {}", 1 + a % 3)))
+                    .collect();
+                expected.sort();
+                let fixture = Fixture::new();
+                let on = run(&fixture, sql, true);
+                assert_eq!(on.rows, expected);
+                let aggs = nodes(&on, "HashAgg");
+                assert_eq!(aggs, [probe_child(&on)], "{}", on.plan);
+                assert_eq!(on.route_opens(aggs[0]), 1, "{:#?}", on.events);
+                let folded = nodes(&on, "Projection")
+                    .into_iter()
+                    .filter(|id| on.segment_roots.get(id) == Some(&aggs[0]))
+                    .count();
+                assert_eq!(folded, 1, "{}", on.plan);
+                assert_eq!(on.after_close, (0, 0));
+                // The quota's KILL while the worker runs or waits for the
+                // segment.
+                let mut killed = 0;
+                for den in [2, 4, 8, 16] {
+                    let quota = on.peak / den;
+                    let label = format!("CANCEL at 1/{den} of {} = {quota}", on.peak);
+                    let ctx = fixture.apply_ctx(true, quota, false, OomAction::Cancel);
+                    let run = fixture.run_in_context(sql, &ctx, true, Fetch::All);
+                    match run.error {
+                        None => assert_eq!(run.rows, expected, "{label}"),
+                        Some((code, _, ref message)) => {
+                            assert_eq!(code, 8175, "{label}: {message}");
+                            killed += 1;
+                        }
+                    }
+                    assert_clean(&fixture, &run, &label);
+                }
+                assert!(killed > 0, "no quota reached the KILL");
+            },
+        );
+    }
+
+    /// Selections above and below a native Window and Sort: two segments,
+    /// both pulled by the pool's only worker.
+    #[test]
+    fn segments_around_a_native_window_below_the_probe_on_one_pool_worker() {
+        with_public_workers(
+            module_path!(),
+            "segments_around_a_native_window_below_the_probe_on_one_pool_worker",
+            1,
+            || {
+                let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, l.w, r.n FROM t l JOIN \
+                           (SELECT * FROM (SELECT a, ROW_NUMBER() OVER \
+                           (PARTITION BY a ORDER BY b) AS n FROM u WHERE b < 2) x \
+                           WHERE x.n > 1) r ON l.a = r.a";
+                // The keys with two rows of `b` below 2.
+                let mut expected: Vec<_> = (1..=GROUPS)
+                    .filter(|a| a % 3 > 0)
+                    .flat_map(|a| [1, 2].map(|w| format!("{a} {w} 2")))
+                    .collect();
+                expected.sort();
+                let fixture = Fixture::new();
+                let off = run(&fixture, sql, false);
+                let on = run(&fixture, sql, true);
+                assert_eq!(off.rows, expected);
+                assert_eq!(on.rows, expected);
+                let selections = nodes(&on, "Selection");
+                assert_eq!(selections.len(), 2, "{}", on.plan);
+                assert_eq!(nodes(&on, "Window").len(), 1, "{}", on.plan);
+                for id in selections {
+                    assert_eq!(off.route_opens(id), 0, "{}\n{:#?}", off.plan, off.events);
+                    assert_eq!(on.route_opens(id), 1, "{}\n{:#?}", on.plan, on.events);
+                }
+                assert_eq!(on.after_close, (0, 0));
             },
         );
     }

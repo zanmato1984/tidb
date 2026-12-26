@@ -13,13 +13,15 @@
 //!
 //! The cut makes two passes over the plan, its CTE parts and its Shuffle
 //! data sources included. Going down, it gives each node its [`Context`]:
-//! below a Shuffle, pulled from the shared CPU pool, opened again while an
-//! ancestor runs (an Apply's inner side, an index join's inner side, a
-//! recursive CTE's recursive part). Going up, it checks each
-//! Selection, Projection, Limit and aggregate against the statement's
-//! switch, then against its context, then binds it over its child's plan
-//! schema with the route's binder; a node that fails a check runs natively,
-//! with the reason and cause the check noted
+//! the reader side of a UnionScan, or opened again while an ancestor runs
+//! (an Apply's inner side, an index join's inner side, a recursive CTE's
+//! recursive part). The thread that reads a segment does not count: the
+//! shared CPU pool, a Shuffle's worker and a join's own lane read one as
+//! the statement's thread does (bp-framework-contracts *Thread rules*).
+//! Going up, it checks each Selection, Projection, Limit and aggregate
+//! against the statement's switch, then against its context, then binds it
+//! over its child's plan schema with the route's binder; a node that fails
+//! a check runs natively, with the reason and cause the check noted
 //! ([`tiforth_routes::noted`]). A bound node joins its child's segment when
 //! its child is bound, else it starts a segment that reads its child
 //! natively. A segment is one fragment: a chain of Selections, Projections,
@@ -189,7 +191,7 @@ enum Planning {
 /// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | An aggregate's binding computes AVG's division with it; bound result types stay the plan's (README v2 item 7). |
 /// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
-/// | `tidb_hash_join_v2` | snapshot | It decides which HashJoin child the shared pool pulls (R12). |
+/// | `tidb_hash_join_v2` | snapshot | It decides whether a HashAgg below a reopened HashJoin binds for each open (R13). |
 /// | parameter and deferred constant types, and whether each value is NULL | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. A COUNT of one binds by whether it is NULL. |
 /// | APPROX_PERCENTILE's percentage | snapshot | The bound aggregate holds it. |
 /// | `group_concat_max_len` | execution | An aggregate with a GROUP_CONCAT binds for each execution. |
@@ -374,18 +376,6 @@ fn cut(
 #[cfg(feature = "tiforth")]
 #[derive(Clone, Copy)]
 struct Context {
-    /// Below a Shuffle's workers or data sources: each runs on its own
-    /// threads, one copy per worker (R12 `edge.shuffle`).
-    shuffle: bool,
-    /// Pulled from the shared CPU pool, below the V2 HashJoin's probe side
-    /// (R12 `edge.shared_pool`; bp-framework-contracts *Thread rules*). The
-    /// probe side keeps its nodes when it only reads leaf readers through
-    /// operators that never submit to the pool (`reads_only_leaf_readers`).
-    pool: bool,
-    /// A HashAgg directly below a V2 HashJoin. On the shared pool too it may
-    /// run in TiForth, which reads its child on its own lane, as the native
-    /// one does on its own threads; the nodes below it stay the pool's.
-    join_aggregate: bool,
     /// Opened again while an ancestor runs.
     reopen: Option<Reopen>,
     /// In a reopened subtree, at a position whose node binds for each open:
@@ -419,9 +409,6 @@ enum Reopen {
 impl Context {
     const fn root() -> Self {
         Self {
-            shuffle: false,
-            pool: false,
-            join_aggregate: false,
             reopen: None,
             entry: true,
             union_scan_reader: false,
@@ -431,17 +418,14 @@ impl Context {
     /// Whether TiForth may run `operator` here; the reason and cause where
     /// not. A StreamAgg has one task, which runs and reads on the thread that
     /// calls it, at each open, as the native one does: it runs wherever a
-    /// native parent calls it. An index join builds its inner side itself.
+    /// native parent opens it again. An index join builds its inner side
+    /// itself.
     fn admits(&self, operator: Operator) -> Result<(), (&'static str, &'static str)> {
-        if operator == Operator::StreamAgg && self.reopen != Some(Reopen::IndexJoinInner) {
-            Ok(())
-        } else if self.shuffle {
-            Err(("R12", "edge.shuffle"))
-        } else if self.pool && !self.join_aggregate {
-            Err(("R12", "edge.shared_pool"))
-        } else if self.union_scan_reader {
+        let each_open =
+            operator == Operator::StreamAgg && self.reopen != Some(Reopen::IndexJoinInner);
+        if self.union_scan_reader {
             Err(("R11", "edge.union_scan_reader"))
-        } else if self.entry {
+        } else if self.entry || each_open {
             Ok(())
         } else {
             Err(match self.reopen {
@@ -726,11 +710,7 @@ impl Cutter<'_> {
                 }
             }
             PhysicalPlan::ShuffleReceiver(receiver) => {
-                let source = Context {
-                    shuffle: true,
-                    ..self.descend(context)
-                };
-                self.visit_closed(receiver.data_source.as_mut(), source)?;
+                self.visit_closed(receiver.data_source.as_mut(), self.descend(context))?;
             }
             _ => {}
         }
@@ -858,7 +838,6 @@ impl Cutter<'_> {
         Context {
             entry: context.reopen.is_none(),
             union_scan_reader: false,
-            join_aggregate: false,
             ..context
         }
     }
@@ -877,8 +856,7 @@ impl Cutter<'_> {
                 | PhysicalPlan::HashAgg(_)
                 | PhysicalPlan::StreamAgg(_)
                 | PhysicalPlan::MaxOneRow(_) => true,
-                // Its build child reopens on the join's own lane; its probe
-                // child is on the shared pool, set below.
+                // The join closes both children and opens them again.
                 PhysicalPlan::HashJoin(join) => {
                     native_hash_join_uses_v2(join, self.ctx)
                         && matches!(child, PhysicalPlan::HashAgg(_))
@@ -891,23 +869,7 @@ impl Cutter<'_> {
             }
         }
         match plan {
-            PhysicalPlan::Shuffle(_) => below.shuffle = true,
             PhysicalPlan::UnionScan(_) => below.union_scan_reader = true,
-            PhysicalPlan::HashJoin(join) if native_hash_join_uses_v2(join, self.ctx) => {
-                let build = if join.use_outer_to_build {
-                    1usize.saturating_sub(join.inner_child_idx)
-                } else {
-                    join.inner_child_idx
-                };
-                if index != build
-                    && (context.reopen.is_some()
-                        || !tiforth_route_edge::reads_only_leaf_readers(child))
-                {
-                    below.pool = true;
-                }
-                below.join_aggregate =
-                    context.reopen.is_none() && matches!(child, PhysicalPlan::HashAgg(_));
-            }
             PhysicalPlan::Apply(apply) if index == apply.hash_join.inner_child_idx => {
                 below.reopen = Some(Reopen::ApplyInner);
                 below.entry = true;

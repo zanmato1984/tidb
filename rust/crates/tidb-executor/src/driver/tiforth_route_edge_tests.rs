@@ -13,8 +13,7 @@
 //!   the policy;
 //! - `sw`: the statement-wide routes that reach the node through the
 //!   statement's switch (not an edge decision), within the policy;
-//! - `shuffle`: `1` built below a Shuffle, where no route is taken; `2` a
-//!   Shuffle worker's root, where only StreamAgg is (#34);
+//! - `shuffle`: `1` built below a Shuffle, `2` a Shuffle worker's root;
 //! - `allowed`: `policy.allows && edge.admits`;
 //! - `open` / `pull`: how the parent opens and pulls the node;
 //! - `route`: the node's receipt as built with the switch on (#refine:#153):
@@ -157,20 +156,17 @@ fn cases() -> Vec<(&'static str, &'static str, Tune)> {
         ("hashjoin_v2", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", v2),
         ("hashjoin_v1_projected", "SELECT /*+ HASH_JOIN(l, r) */ r.b, l.a FROM t l JOIN u r ON l.a = r.a", v1),
         ("hashjoin_v2_agg_children", HASHJOIN_AGG_CHILDREN, v2),
-        // Below the V2 probe (#34 item 3, PR 2): a probe child that reads
-        // only leaf readers takes the edge's routes; one holding a V2
-        // HashJoin or a TopN, which submit to the shared pool, stays native.
+        // Below the V2 probe the plan's cut takes the operators it takes
+        // anywhere, also over a V2 HashJoin or a TopN, which submit to the
+        // shared pool. A HashJoin there runs natively.
         ("hashjoin_v2_probe_selection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a", v2),
         ("hashjoin_v2_probe_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, r.s FROM t l JOIN (SELECT a, v + w AS s FROM u WHERE v > 5) r ON l.a = r.a", v2),
         ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", v2),
         ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", v2),
-        // The Projection is not at the top of the probe child (RAND keeps it
-        // below the HashAgg), so it stays native; the join's HashAgg child
-        // takes its route whatever it reads.
+        // RAND keeps the Projection below the HashAgg, and TiForth has no
+        // RAND: the HashAgg reads a native Projection.
         ("hashjoin_v2_probe_lower_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT s AS a, COUNT(*) AS c FROM (SELECT v + RAND() AS s FROM u) p GROUP BY s) r ON l.a = r.a", v2),
         ("hashjoin_v2_probe_agg_over_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_AGG() HASH_JOIN(a, b) */ a.a, COUNT(b.v) AS c FROM u a JOIN pk b ON a.b = b.k GROUP BY a.a) r ON l.a = r.a", v2),
-        // An IndexLookUp reads on its own workers, so the probe child over it
-        // takes the edge's routes.
         ("hashjoin_v2_probe_index_lookup", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM ix USE INDEX (ik) WHERE k > 5) r ON l.a = r.a", v2),
         ("hashjoin_v1_agg_children", HASHJOIN_AGG_CHILDREN, v1),
         ("merge_join", "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", v1),
@@ -192,11 +188,9 @@ fn cases() -> Vec<(&'static str, &'static str, Tune)> {
         ("recursive_cte_outer_window_once", "WITH RECURSIVE w AS (SELECT id, k, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk), c(n, r) AS (SELECT 1, 0 UNION ALL SELECT c.n + 1, w.rn FROM c JOIN w ON w.k = c.n WHERE c.n < 5) SELECT n, r FROM c ORDER BY n, r", v1),
         ("lock", "SELECT v + w FROM t WHERE a > 5 FOR UPDATE", v1),
         ("topn_expand", "SELECT a, b, COUNT(v) FROM t GROUP BY a, b WITH ROLLUP ORDER BY a LIMIT 3", v1),
-        // A Shuffle's worker roots admit StreamAgg alone (#34); its data
-        // source and the nodes below a worker's root admit nothing.
+        // A StreamAgg at each worker's root.
         ("shuffle_stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", Tune { stream_agg_concurrency: 4, ..v1 }),
-        // A Limit over a Selection in a data source: PR-B's grants stay off
-        // below a Shuffle.
+        // A Limit over a Selection in a data source: one segment.
         ("shuffle_stream_agg_source_limit", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM (SELECT * FROM t WHERE a > 5 LIMIT 100) x GROUP BY a", Tune { stream_agg_concurrency: 4, ..v1 }),
     ]
 }
@@ -682,25 +676,25 @@ Projection_12 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Ca
 == hashjoin_v2_probe_join
 HashJoin_22 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=native:R42:hashjoin.input.column_count
   TableReader_25 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
-  Selection_26 grants=C..... sw=....WA shuffle=0 allowed=C...WA open=Once pull=Pool route=native:R12:edge.shared_pool
-    Limit_29 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R12:edge.shared_pool
-      HashJoin_31 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R12:edge.shared_pool
-        Selection_41 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=native:R12:edge.shared_pool
-          TableReader_40 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
-        TableReader_43 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Pool route=host
+  Selection_26 grants=C..... sw=....WA shuffle=0 allowed=C...WA open=Once pull=Pool route=tiforth
+    HashJoin_31 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R12:edge.shared_pool
+      Selection_41 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Lane route=tiforth
+        TableReader_40 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
+      TableReader_43 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Pool route=host
++ Limit_29 route=folded:26
 == hashjoin_v2_probe_topn
 Projection_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
   HashJoin_17 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=native:R42:hashjoin.input.not_table_reader
-    Selection_18 grants=C..... sw=....WA shuffle=0 allowed=C...WA open=Once pull=Pool route=native:R12:edge.shared_pool
+    Selection_18 grants=C..... sw=....WA shuffle=0 allowed=C...WA open=Once pull=Pool route=tiforth
       TopN_19 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:top_n.no_route
-        Selection_29 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R12:edge.shared_pool
+        Selection_29 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=tiforth
           TableReader_28 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
     TableReader_35 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=host
 == hashjoin_v2_probe_lower_projection
 Projection_14 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
   HashJoin_15 grants=C..J.. sw=....WA shuffle=0 allowed=C..JWA open=Once pull=Caller route=native:R41:hashjoin.key_signature
     HashAgg_16 grants=C..... sw=....WA shuffle=0 allowed=C...WA open=Once pull=Pool route=tiforth
-      Projection_26 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Thread route=native:R12:edge.shared_pool
+      Projection_26 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Thread route=native:R26:projection.catalog:rand
         TableReader_20 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
     Projection_23 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Lane route=tiforth
       TableReader_25 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=host
@@ -846,9 +840,8 @@ Projection_4 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Cal
 == shuffle_stream_agg_source_limit
 Projection_9 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
   Shuffle_27 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:shuffle.no_route
-    Limit_16 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Thread route=native:R12:edge.shuffle
-      Selection_21 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=native:R12:edge.shuffle
-        TableReader_20 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=host
+    Limit_16 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Thread route=tiforth
+      TableReader_20 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=host
     StreamAgg_15 grants=...... sw=....WA shuffle=2 allowed=.....A open=Once pull=Thread route=tiforth
       Sort_22 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=native:R44:sort.no_route
         ShuffleReceiver_28 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=host
@@ -861,6 +854,7 @@ Projection_9 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Cal
     StreamAgg_15 grants=...... sw=....WA shuffle=2 allowed=.....A open=Once pull=Thread route=tiforth
       Sort_22 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=native:R44:sort.no_route
         ShuffleReceiver_28 grants=...... sw=....WA shuffle=1 allowed=...... open=Once pull=Caller route=host
++ Selection_21 route=folded:16
 ";
 
 #[test]
@@ -1193,6 +1187,80 @@ fn a_cached_projection_binds_again_for_a_null_value() {
                     .any(|row| row.operator == "Projection" && row.engine == "tiforth");
                 assert_eq!(projected, on && counts.0 + counts.1 == 1, "{label}");
             }
+        }
+    }
+}
+
+/// A parameter in a Shuffle's data source: the plan is not cached, and each
+/// execution plans the call over its own value and binds it.
+#[test]
+fn a_parameter_in_a_shuffles_data_source_binds_in_each_execution() {
+    let mut fixture = Fixture::new();
+    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 47);
+    let tune = Tune {
+        stream_agg_concurrency: 4,
+        ..Tune::default()
+    };
+    let ctx = fixture.ctx_with(tune, session.statement());
+    let rows = "INSERT INTO t VALUES (1, 1, 1, 0), (2, 2, 2, 0), (2, 3, 3, 0), (3, 4, 4, 0)";
+    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    ctx.statement_memory().finish_statement();
+    let environment = crate::PreparedPlanCacheEnvironment::default();
+    let sql = "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM \
+               (SELECT * FROM t WHERE v > ? LIMIT 100) x GROUP BY a";
+    let stmt = tidb_parser::parse(sql).unwrap();
+    let statement = || {
+        fixture
+            .ctx_with(tune, session.statement())
+            .with_tiforth_enabled(true)
+    };
+    let ctx = statement();
+    let plan = Arc::new(
+        crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx)
+            .unwrap(),
+    );
+    ctx.statement_memory().finish_statement();
+    let cache = crate::SessionPlanCache::default();
+    for (above, expected) in [
+        (0, vec![[1, 1], [2, 2], [3, 1]]),
+        (2, vec![[2, 1], [3, 1]]),
+        (0, vec![[1, 1], [2, 2], [3, 1]]),
+    ] {
+        let ctx = statement();
+        let execution = plan
+            .bind(
+                &cache,
+                &[Datum::Int(above)],
+                &fixture.catalog,
+                "test",
+                &ctx,
+                &environment,
+            )
+            .unwrap();
+        let (meta, routes) = capture::rows(|| {
+            crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                .unwrap()
+        });
+        ctx.statement_memory().finish_statement();
+        let mut rows = meta.1;
+        rows.sort_by_key(|row| format!("{row:?}"));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|row| row.map(Datum::Int).to_vec())
+            .collect();
+        assert_eq!(rows, expected, "v > {above}");
+        for operator in ["Shuffle", "Limit", "Selection"] {
+            let engines: Vec<_> = routes
+                .iter()
+                .filter(|row| row.operator == operator)
+                .map(|row| row.engine)
+                .collect();
+            let engine = if operator == "Shuffle" {
+                "native"
+            } else {
+                "tiforth"
+            };
+            assert_eq!(engines, [engine], "{operator}, v > {above}");
         }
     }
 }

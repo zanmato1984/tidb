@@ -686,12 +686,12 @@ pub fn physical_optimize<C: OptimizeContext>(
 /// Plan the calls TiForth can evaluate in a final physical plan: a root
 /// Projection's expressions and a root Selection's conditions (the two
 /// TiForth route binders read no other plan), in `plan` and in the CTE parts
-/// it holds, which are cut with it. A reader's pushed-down plan is a field
-/// of the reader, not a child, so it is never visited; another operator's
-/// expressions are not planned. A DML statement's source plan and a scalar
-/// subquery's plan are optimized, and planned, on their own. The
-/// executor's segmenter calls this before it cuts `plan`
-/// ([`TiForthSegmenter::cut`]); it does nothing unless
+/// and Shuffle data sources it holds, which are cut with it. A reader's
+/// pushed-down plan is a field of the reader, not a child, so it is never
+/// visited; another operator's expressions are not planned. A DML
+/// statement's source plan and a scalar subquery's plan are optimized, and
+/// planned, on their own. The executor's segmenter calls this before it
+/// cuts `plan` ([`TiForthSegmenter::cut`]); it does nothing unless
 /// [`tidb_expr::plans_tiforth_calls`].
 pub fn plan_tiforth_calls(plan: &mut PhysicalPlan) {
     if tidb_expr::plans_tiforth_calls() {
@@ -713,6 +713,9 @@ fn plan_final_calls(plan: &mut PhysicalPlan) {
                 plan_final_calls(recursive);
             }
         }
+        PhysicalPlan::ShuffleReceiver(receiver) => {
+            plan_final_calls(receiver.data_source.as_mut());
+        }
         _ => {}
     }
     for child in plan.base_mut().children_mut() {
@@ -723,13 +726,13 @@ fn plan_final_calls(plan: &mut PhysicalPlan) {
 /// Plan again, for the execution about to run `plan`, the TiForth calls
 /// planned over a parameter or a deferred constant (#refine:#172): each
 /// root Projection's expressions and root Selection's conditions, in
-/// `plan` and in the parts optimized on their own that it holds (a CTE's
-/// seed and recursive plans, a DML statement's source plan). The executor
-/// runs this once per execution, once the execution's values are in the
-/// plan (a cached plan's rebuilt by the plan cache) and before it builds
-/// the executor tree (`prepare_execution_plan`). The executor's copies of
-/// these expressions, made for each task, worker or outer row where it
-/// rebuilds, carry this plan and plan nothing; see
+/// `plan` and in the plans it holds that are not its children (a CTE's seed
+/// and recursive plans, a Shuffle receiver's data source, a DML statement's
+/// source plan). The executor runs this once per execution, once the
+/// execution's values are in the plan (a cached plan's rebuilt by the plan
+/// cache) and before it builds the executor tree (`prepare_execution_plan`).
+/// The executor's copies of these expressions, made for each task, worker or
+/// outer row where it rebuilds, carry this plan and plan nothing; see
 /// [`tidb_expr::plan_tiforth_calls_for_execution`] for why a cached plan is
 /// planned again for each execution. `statement` is the executing
 /// statement. An error is internal: the execution fails with it.
@@ -759,6 +762,9 @@ fn plan_execution_calls(
             if let Some(recursive) = cte.recur_plan.as_deref_mut() {
                 plan_execution_calls(recursive, statement)?;
             }
+        }
+        PhysicalPlan::ShuffleReceiver(receiver) => {
+            plan_execution_calls(receiver.data_source.as_mut(), statement)?;
         }
         PhysicalPlan::Dml(dml) => {
             if let Some(select_plan) = dml.select_plan.as_deref_mut() {

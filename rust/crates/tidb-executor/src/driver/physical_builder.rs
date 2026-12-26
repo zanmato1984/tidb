@@ -6419,8 +6419,8 @@ fn build_shuffle(
     edge: RouteEdge,
 ) -> Result<Box<dyn Executor>, DriverError> {
     // The sources and workers run on the Shuffle's own threads, one copy
-    // per worker. Their edges are `in_shuffle`: below them only the
-    // StreamAggs run in TiForth, each copy on the thread that calls it.
+    // per worker. Their edges are `in_shuffle`: a HashJoin or a Window below
+    // them runs natively.
     let here = state.routes_at(&edge);
     use crate::shuffle::{
         FinishFlag, InboxHandle, PartitionHashSplitter, PartitionRangeSplitter, PartitionSplitter,
