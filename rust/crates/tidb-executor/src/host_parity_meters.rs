@@ -3990,8 +3990,11 @@ fn hashjoin_route_failed_next_charges_no_join_units() {
         assert_eq!(route.error, Some(8175), "{at}: {:#?}", route.events);
         assert!(route.rows.is_empty(), "{at}");
         let read = units(&route, "TableReaderExecutor");
-        // The build table (`rhs`): 6000 rows; the probe side reads none.
-        assert_eq!(read, 6000, "{at}: {}", route.units);
+        // The build table (`rhs`): 6000 rows. The probe side's first chunk,
+        // 1030 rows, is read beside the build, as Go's fetcher reads it
+        // (`fetchProbeSideChunks`), and counts where that read ends before
+        // the build fails.
+        assert!([6000, 7030].contains(&read), "{at}: {}", route.units);
         assert_eq!(units(&route, region), 0, "{at}: {}", route.units);
         println!("failed Next {at}: {}", route.units);
     }
