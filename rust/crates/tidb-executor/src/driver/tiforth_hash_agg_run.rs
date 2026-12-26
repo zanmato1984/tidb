@@ -13,7 +13,7 @@ use broken_pipeline::{
 };
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tidb_datatype::Datum;
 use tidb_executor_aggregate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction};
 use tidb_memory::{ActionOnExceed, ArcAction, Tracker};
@@ -29,6 +29,7 @@ use tiforth_operator::{
     scalar_agg::ScalarAgg,
     Batch, TiForthTypes,
 };
+use tiforth_types::{BatchPage, PageColumn};
 
 use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
@@ -526,57 +527,45 @@ fn key_collation_errors_keep_native_client_text() {
     assert!(native_error(&other.into()).is_none());
 }
 
-/// Appends an opening's [`InputValues`] to each input page, one column a
-/// value. The first page makes the arrays, of a full page's rows, and every
-/// page slices them.
+/// Appends an opening's [`InputValues`] to each input page as constant
+/// columns. The first page makes their one-row arrays.
 pub(super) struct ValueColumns {
     values: InputValues,
     row: Vec<Datum>,
-    page_rows: usize,
     memory: HostMemory,
     /// Of the values' own columns.
     schema: SchemaRef,
     aliases: Arc<[Option<usize>]>,
-    arrays: Mutex<Option<Arc<RecordBatch>>>,
+    constants: OnceLock<Arc<RecordBatch>>,
 }
 
 impl ValueColumns {
-    /// Reads `values` for the opening that starts now, whose input pages have
-    /// up to `page_rows` rows.
-    pub(super) fn new(values: &InputValues, page_rows: usize, memory: HostMemory) -> Self {
+    /// Reads `values` for the opening that starts now.
+    pub(super) fn new(values: &InputValues, memory: HostMemory) -> Self {
         let fields = values.schema.fields();
         let child = fields.len() - values.native.len();
         Self {
             row: values.open(),
-            page_rows,
             memory,
             schema: Arc::new(arrow_schema::Schema::new(fields[child..].to_vec())),
             aliases: (0..fields.len())
                 .map(|at| (at < child).then_some(at))
                 .collect(),
-            arrays: Mutex::default(),
+            constants: OnceLock::new(),
             values: values.clone(),
         }
     }
 
-    /// The values' columns, of at least `rows` rows.
-    fn arrays(&self, rows: usize) -> Result<Arc<RecordBatch>, ArrowError> {
-        let mut arrays = self
-            .arrays
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(arrays) = arrays.as_ref().filter(|arrays| arrays.num_rows() >= rows) {
-            return Ok(arrays.clone());
+    fn constants(&self) -> Result<&RecordBatch, ArrowError> {
+        if let Some(constants) = self.constants.get() {
+            return Ok(constants);
         }
-        let rows = rows.max(self.page_rows);
         let native = &self.values.native;
-        let mut chunk = tidb_chunk::chunk::Chunk::new(native, rows, rows);
+        let mut chunk = tidb_chunk::chunk::Chunk::new(native, 1, 1);
         for (at, value) in self.row.iter().enumerate() {
-            for _ in 0..rows {
-                chunk.append_datum(at, value);
-            }
+            chunk.append_datum(at, value);
         }
-        // These are no rows of the child: the route's input does not count them.
+        // This is no row of the child: the route's input does not count it.
         let boundary = Boundary::default();
         let page = input_page(
             &chunk,
@@ -585,20 +574,16 @@ impl ValueColumns {
             &self.memory,
             boundary.inlet(0),
         )?;
-        *arrays = Some(page.clone());
-        Ok(page)
+        Ok(self.constants.get_or_init(|| page))
     }
 
     pub(super) fn append(&self, input: &Batch) -> Result<Batch, ArrowError> {
-        let rows = input.page().num_rows();
-        let arrays = self.arrays(rows)?;
-        let columns = input.page().columns().iter().cloned();
-        let values = arrays.columns().iter().map(|array| array.slice(0, rows));
-        let page =
-            RecordBatch::try_new(self.values.schema.clone(), columns.chain(values).collect())?;
-        let output = input
-            .with_page(Arc::new(page))
-            .map_err(ProgramError::Layout)?;
+        let page = input.page();
+        let values = self.constants()?.columns().iter().cloned();
+        let columns = page.columns().map(PageColumn::cloned);
+        let columns = columns.chain(values.map(PageColumn::Constant)).collect();
+        let page = BatchPage::try_new(self.values.schema.clone(), columns, page.num_rows())?;
+        let output = input.with_page(page).map_err(ProgramError::Layout)?;
         Ok(output.with_shared_columns(input, &self.aliases))
     }
 }

@@ -921,11 +921,7 @@ impl Executor for SqlCountExec {
                 RunInput::Native(_) => Vec::new(),
             };
             if let Some(values) = &self.binding.values {
-                input_pipes.push(Arc::new(product::ValueColumns::new(
-                    values,
-                    self.meta.max_chunk_size(),
-                    memory.clone(),
-                )));
+                input_pipes.push(Arc::new(product::ValueColumns::new(values, memory.clone())));
             }
             let (result_pipes, limits) = match &mut result {
                 Some(result) => (pipes(&mut result.members), result.members.limits().to_vec()),
