@@ -360,17 +360,6 @@ fn answers_as_go(prefix: &str) {
                     "{id} {version}: {sql}\n  TiForth {:?}\n  Go      {want:?}",
                     got.answer
                 ));
-            } else if id.starts_with("types/") && id.contains("/null_") {
-                // No TiForth operator takes a column of the NULL type from
-                // this host yet (#refine:#205).
-                let joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
-                for join in joins {
-                    assert_eq!(
-                        join.reason,
-                        Some(("R24", "input.field_type".into())),
-                        "{id} {version}: {sql}"
-                    );
-                }
             } else if id == "dual/no_column" {
                 // TiForth has no RAND.
                 let mut joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
