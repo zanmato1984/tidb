@@ -7,7 +7,7 @@ use super::tiforth_sql_projection::{
     tiforth_sql_push::host_run::{NativeRead, RunOptions, StatementRound},
     FragmentMember, MemberOutput,
 };
-use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap};
+use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap, HeldError};
 use super::tiforth_tasks::SpillKind;
 use super::*;
 use crate::ExecError;
@@ -121,7 +121,7 @@ pub(super) fn build_stream(
             reader_id: only_child(plan)?.id(),
             agg_id: plan.id(),
             parent_id: plan.id(),
-            stream: true,
+            stream: Some(ctx.clone()),
             result: None,
             binding: typed,
             spill: SpillKind::None,
@@ -408,7 +408,7 @@ pub(super) fn lower(
         reader_id: input_plan.id(),
         agg_id: agg_plan.id(),
         parent_id: owner.id(),
-        stream: false,
+        stream: None,
         result,
         binding,
         spill: tasks.spill,
@@ -449,6 +449,8 @@ struct Run {
     // The segment's members above the aggregate (`SqlCountExec::result`).
     result: Option<OpenResult>,
     finished: bool,
+    // A StreamAgg's.
+    held: HeldError,
 }
 
 impl Drop for Run {
@@ -548,6 +550,8 @@ struct AggRead {
     chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
     // The RU input meter of the Next that is waiting for these rows.
     next_io: Option<Arc<ruv2::NextIoAcc>>,
+    /// The child's Next failed.
+    read_failed: bool,
 }
 
 impl AggRead {
@@ -567,6 +571,7 @@ impl AggRead {
             chunk: None,
             chunk_tracker: None,
             next_io: None,
+            read_failed: false,
         }))
     }
 
@@ -593,6 +598,7 @@ impl NativeRead for AggRead {
         chunk.reset();
         let fetched = self.reader.next(chunk);
         tracker.consume(chunk.memory_usage() - before);
+        self.read_failed = fetched.is_err();
         fetched?;
         self.statement
             .check()
@@ -704,8 +710,8 @@ struct SqlCountExec {
     reader_id: i32,
     agg_id: i32,
     parent_id: i32,
-    /// A StreamAgg.
-    stream: bool,
+    /// A StreamAgg, with the statement whose conditions it reports.
+    stream: Option<crate::StmtContext>,
     /// The segment's members above the aggregate, its result pipes, whose
     /// top one is this executor's plan node.
     result: Option<ResultMembers>,
@@ -858,6 +864,7 @@ impl Executor for SqlCountExec {
             reader._held = held;
             chunk_tracker.consume(chunk.memory_usage());
             reader.input = Some(input);
+            reader.read_failed = false;
             reader.chunk = Some(chunk);
             reader.chunk_tracker = Some(chunk_tracker);
         }
@@ -926,6 +933,7 @@ impl Executor for SqlCountExec {
             spill,
             result,
             finished: false,
+            held: Default::default(),
         });
         if self.tasks.get() > 1 {
             sql_proof_trace!("TiForth BP aggregate={} tasks={}", self.agg_id, self.tasks);
@@ -938,7 +946,7 @@ impl Executor for SqlCountExec {
             );
         }
         let strategy = self.binding.bound.name();
-        let (physical, trace_name, parent) = if self.stream {
+        let (physical, trace_name, parent) = if self.stream.is_some() {
             ("StreamAgg", strategy, "stream")
         } else {
             ("HashAgg", "HashAgg", "root")
@@ -995,19 +1003,41 @@ impl Executor for SqlCountExec {
         // with a final worker's chunk filled to the max chunk size, while
         // TiForth's result pages are 32 rows. BP can emit a shorter page
         // between groups.
-        let read = |demand| run.next_page(demand, ruv2::current_next_io_acc());
-        let result = fill_aggregate_chunk(req, limit, read, write);
-        if self.stream {
-            if result.is_err() {
-                self.run.as_mut().expect("an open aggregate run").finished = true;
-            }
-            sql_proof_trace!(
-                "TiForth BP stream aggregate={} requested={} rows={}",
-                self.agg_id,
-                limit,
-                req.num_rows()
-            );
+        let Some(ctx) = &self.stream else {
+            let read = |demand| run.next_page(demand, ruv2::current_next_io_acc());
+            return fill_aggregate_chunk(req, limit, read, write);
+        };
+        run.held.release(ctx);
+        // The conditions reported before the read that failed.
+        let mut failed = None;
+        let read = |demand| {
+            let reported = ctx.warning_count();
+            run.next_page(demand, ruv2::current_next_io_acc())
+                .inspect_err(|_| failed = Some(reported))
+        };
+        let mut result = fill_aggregate_chunk(req, limit, read, write);
+        if let Err(error) = result {
+            // The groups before the failing one go out first (`HeldError`).
+            result = match failed {
+                Some(reported) => {
+                    let read_failed = match &run.input {
+                        RunInput::Native(reader) => lock_input(reader).read_failed,
+                        RunInput::Members(_) => false,
+                    };
+                    let (rows, statement) = (req.num_rows(), &self.statement);
+                    run.held
+                        .hold(error, rows, reported, read_failed, statement, ctx)
+                }
+                None => Err(error),
+            };
+            run.finished = result.is_err();
         }
+        sql_proof_trace!(
+            "TiForth BP stream aggregate={} requested={} rows={}",
+            self.agg_id,
+            limit,
+            req.num_rows()
+        );
         result
     }
 

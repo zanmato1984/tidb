@@ -190,6 +190,28 @@ fn json_aggregates_raise_go_errors() {
         );
         assert_tiforth_route(&routes, "HashAgg");
     }
+    // StreamAgg finishes one group after another: a LIMIT that the groups
+    // before the failing one satisfy hides its error.
+    let stream = "SELECT /*+ STREAM_AGG() */ k, JSON_OBJECTAGG(IF(id = 5, NULL, id), s) FROM a GROUP BY k LIMIT";
+    let (result, routes) =
+        tidb_executor::driver::capture_routes(|| session.run(&format!("{stream} 1")));
+    assert_eq!(
+        row_text(result),
+        [["1", r#"{"1": "b", "2": "a", "3": "b"}"#]]
+    );
+    assert_tiforth_route(&routes, "StreamAgg");
+    assert_err(
+        session.run(&format!("{stream} 2")),
+        3158,
+        "JSON documents may not contain NULL member names.",
+    );
+    // An argument is evaluated below the aggregate, a chunk at a time: its
+    // error reaches a LIMIT that the groups before the failing row satisfy.
+    assert_err(
+        session.run("SELECT /*+ STREAM_AGG() */ u, SUM(u * 2) FROM a GROUP BY u LIMIT 2"),
+        1690,
+        "BIGINT UNSIGNED value is out of range in '(test.a.u * 2)'",
+    );
     assert_err(
         session.run("SELECT JSON_OBJECTAGG(c, id) FROM a WHERE id = 1"),
         3144,
