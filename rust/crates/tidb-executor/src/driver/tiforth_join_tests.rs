@@ -59,6 +59,17 @@ const FAILS_PAST_THE_MATCH: &[&str] = &[
     "on/not_exists_value/pair_error_past",
 ];
 
+// A join under an Apply, opened again for each outer row.
+const COUNT_APPLIED: &str =
+    "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ COUNT(r.id) FROM a l JOIN b r ON l.k = r.k AND l.v + x.v > 3) FROM a x";
+const SUM_APPLIED: &str =
+    "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ SUM(l.v + x.id) FROM a l JOIN b r ON l.k = r.k AND r.v + x.v > 3) FROM a x";
+const AGG_APPLIED: &str =
+    "SELECT x.id, (SELECT /*+ NO_DECORRELATE() */ SUM(n) FROM (SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*) AS n FROM a l JOIN b r ON l.k = r.k AND r.v > x.v GROUP BY l.v) y) FROM a x";
+/// Of the statements in [`AROUND`], those that build over no row for some
+/// outer row of their Apply.
+const EMPTY_BUILDS: &[&str] = &[COUNT_APPLIED, SUM_APPLIED, AGG_APPLIED];
+
 /// Statements with members around a join, and the segments they are cut into:
 /// of each one that holds a join its operators, the root first, with those on
 /// the join's left and right side, and of each one that did not chain onto
@@ -127,19 +138,19 @@ const AROUND: &[(&str, &[&str])] = &[
         &["HashJoin[Selection | Selection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, d AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k",
+        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, v + 3 AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k",
         &["Projection HashJoin[- | Projection Selection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, d AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k AND l.d < r.m",
+        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, v + 3 AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k AND l.v < r.m",
         &["Projection HashJoin[- | Projection Selection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), SUM(r.m), MAX(r.m) FROM a l JOIN (SELECT k, d AS m FROM b) r ON l.k = r.k GROUP BY l.v",
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MIN(r.m), MAX(r.m) FROM a l JOIN (SELECT k, v + 3 AS m FROM b) r ON l.k = r.k GROUP BY l.v",
         &["Projection HashAgg HashJoin[- | Projection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.m / 3 FROM a l JOIN (SELECT k, d AS m FROM b) r ON l.k = r.k WHERE l.v + 1 > 2",
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.m + 3 FROM a l JOIN (SELECT k, v + 3 AS m FROM b) r ON l.k = r.k WHERE l.v + 1 > 2",
         &["Projection HashJoin[Selection | Projection]"],
     ),
     (
@@ -147,7 +158,7 @@ const AROUND: &[(&str, &[&str])] = &[
         &["HashJoin[Selection | -]", "Limit: segment.chain_shape"],
     ),
     (
-        "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ MAX(r.id) FROM a l JOIN b r ON l.k = r.k AND l.v + x.v > 3) FROM a x",
+        COUNT_APPLIED,
         &["HashJoin[Selection | -]"],
     ),
     // Another operator on a side keeps its own segment.
@@ -157,12 +168,12 @@ const AROUND: &[(&str, &[&str])] = &[
     ),
     // Opened again for each outer row.
     (
-        "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ MAX(l.v + x.id) FROM a l JOIN b r ON l.k = r.k AND r.v > x.v) FROM a x",
-        &["Projection HashJoin[- | Selection]"],
+        SUM_APPLIED,
+        &["Projection HashJoin[Selection | -]"],
     ),
     (
-        "SELECT x.id, (SELECT /*+ NO_DECORRELATE() */ SUM(n) FROM (SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*) AS n FROM a l JOIN b r ON l.k = r.k AND r.v > x.v GROUP BY l.v) y) FROM a x",
-        &["Projection HashAgg HashJoin"],
+        AGG_APPLIED,
+        &["HashAgg HashJoin"],
     ),
     // Over the join's rows a member warns, or fails.
     (
@@ -576,7 +587,7 @@ fn answers_as_go(prefix: &str) {
                     "{id} {version}: {sql}\n  TiForth {:?}\n  Go      {want:?}",
                     got.answer
                 ));
-            } else if id.contains("/null_") {
+            } else if id.starts_with("types/") && id.contains("/null_") {
                 // No TiForth operator takes a column of the NULL type from
                 // this host yet (#refine:#205).
                 let joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
@@ -764,8 +775,12 @@ fn members_around_a_join_run_in_its_segment() {
                 let [ours, want] = [&tiforth, &native].map(|run| format!("{:?}", run.answer));
                 fail("answer", ours, want);
             }
-            // How far each read before an error is not compared.
-            if tiforth.ru != native.ru && matches!(native.answer, Answer::Rows { .. }) {
+            // How far each read before an error is not compared, nor what an
+            // empty build leaves unread: Go's fetcher and TiForth read the
+            // probe side's first chunk while either version builds
+            // (`fetchProbeSideChunks`), the native V1 join none.
+            let unread = !v2 && EMPTY_BUILDS.contains(sql);
+            if tiforth.ru != native.ru && matches!(native.answer, Answer::Rows { .. }) && !unread {
                 fail("RU", tiforth.ru.to_string(), native.ru.to_string());
             }
             if segments(&tiforth) != *cut {

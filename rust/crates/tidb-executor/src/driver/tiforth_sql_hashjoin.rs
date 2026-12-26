@@ -418,8 +418,8 @@ impl ChargedRows {
 }
 
 impl SideRows {
-    fn count(&self, page: &RecordBatch) {
-        let rows = page.num_rows();
+    /// A read of `rows` rows, which are in `page`.
+    fn count(&self, rows: usize, page: &RecordBatch) {
         self.charge
             .fetch_add(self.charged.of(rows), Ordering::AcqRel);
         let (id, nulls) = (
@@ -450,7 +450,7 @@ impl<T: JoinTypes> PipeOperator<T> for SidePages {
     ) -> Result<OpOutput<Batch>, T::Error> {
         let input = input.ok_or_else(|| T::Error::host("a join side pipe has no input"))?;
         let page = input.page();
-        self.rows.count(page);
+        self.rows.count(input.len(), page);
         let page = RecordBatch::try_new_with_options(
             self.schema.clone(),
             page.columns().to_vec(),
@@ -496,7 +496,7 @@ impl NativeRead for JoinRead {
         let page = match &self.reader {
             SideReader::Native(reader, rows) => {
                 let page = lock(reader).read(required, &self.memory, &self.scope)?;
-                page.inspect(|page| rows.count(page))
+                page.inspect(|page| rows.count(page.num_rows(), page))
             }
             SideReader::Members(read) => read.read(task, required)?,
         };
