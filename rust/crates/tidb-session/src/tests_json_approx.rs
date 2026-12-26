@@ -218,13 +218,25 @@ fn json_aggregates_raise_go_errors() {
         8129,
         "TiDB does not yet support JSON objects with the key length >= 65536",
     );
-    // An argument is evaluated below the aggregate, a chunk at a time: its
-    // error reaches a LIMIT that the groups before the failing row satisfy.
-    assert_err(
-        session.run("SELECT /*+ STREAM_AGG() */ u, SUM(u * 2) FROM a GROUP BY u LIMIT 2"),
-        1690,
-        "BIGINT UNSIGNED value is out of range in '(test.a.u * 2)'",
-    );
+    // An argument is evaluated below the aggregate, a chunk at a time: in Go
+    // its error reaches a LIMIT that the groups before the failing row
+    // satisfy. TiForth hands on the rows before that one, so the statement
+    // answers (#refine:#270).
+    let overflow = |session: &mut Session, limit: &str| {
+        session.run(&format!(
+            "SELECT /*+ STREAM_AGG() */ u, SUM(u * 2) FROM a GROUP BY u {limit}"
+        ))
+    };
+    let message = "BIGINT UNSIGNED value is out of range in '(test.a.u * 2)'";
+    if tidb_expr::plans_tiforth_calls() {
+        assert_eq!(
+            row_text(overflow(&mut session, "LIMIT 2")),
+            [["NULL", "NULL"], ["1", "2"]]
+        );
+    } else {
+        assert_err(overflow(&mut session, "LIMIT 2"), 1690, message);
+    }
+    assert_err(overflow(&mut session, ""), 1690, message);
     assert_err(
         session.run("SELECT JSON_OBJECTAGG(c, id) FROM a WHERE id = 1"),
         3144,
