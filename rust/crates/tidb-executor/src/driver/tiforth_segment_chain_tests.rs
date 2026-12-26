@@ -1494,9 +1494,10 @@ impl tidb_memory::RecordMemState for NoSavedState {
 #[test]
 fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
     let mut fixture = Fixture::new();
-    // CONCAT stays above the reader: each of its pages is larger than all the
-    // statement reads.
-    fixture.root_only = Some("concat");
+    // IF stays above the reader. In each page it takes half of the rows from
+    // `s` and half from the constant, so TiForth writes every one of its 32
+    // columns: they are larger than all the statement reads.
+    fixture.root_only = Some("if");
     let texts = (0..24).map(|i| format!("({}, '{}')", i % 6, "x".repeat(1000 + i)));
     let pairs = (0..1024).map(|i| format!("({i}, {})", i * 7 % 1024));
     for (create, values) in [
@@ -1517,12 +1518,19 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
     }
 
     // Three child chunks, of eight rows each.
-    let source = [0, 2, 4]
-        .map(|a| format!("SELECT a, s FROM texts WHERE a IN ({a}, {a} + 1)"))
+    let source = [0, 1, 2]
+        .map(|a| format!("SELECT a, s FROM texts WHERE a IN ({a}, {a} + 3)"))
         .join(" UNION ALL ");
-    let long = format!("CONCAT({})", ["s"; 16].join(", "));
+    let list = |column: &dyn Fn(String) -> String| {
+        (0..32)
+            .map(|i| column(format!("IF(a < 3, s, '{i}')")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let long = list(&|text| text);
+    let largest = list(&|text| format!("MAX({text})"));
     let grouped = |hint: &str| {
-        format!("SELECT /*+ {hint}() */ a, MAX({long}), COUNT(s) FROM ({source}) x GROUP BY a")
+        format!("SELECT /*+ {hint}() */ a, {largest}, COUNT(s) FROM ({source}) x GROUP BY a")
     };
     let joined = "SELECT /*+ HASH_JOIN(l, r) */ * FROM pairs l JOIN pairs r ON l.k = r.k";
     // It reads its rows in the order of the key.

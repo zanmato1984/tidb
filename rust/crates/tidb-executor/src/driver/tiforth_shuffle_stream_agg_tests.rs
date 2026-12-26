@@ -352,6 +352,57 @@ fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
     assert_eq!(on.after_close, 0);
 }
 
+/// Each worker of a MergeJoin's Shuffle joins the rows of its own keys, on a
+/// thread of the shared pool.
+#[test]
+fn a_merge_join_in_a_shuffles_workers_runs_in_tiforth() {
+    let fixture = Fixture::new();
+    // Key `a` has `1 + a % 3` rows on each side.
+    let inner = (1..=KEYS)
+        .map(|a| ((1 + a % 3) * (1 + a % 3)) as usize)
+        .sum();
+    for (sql, count) in [
+        (
+            "SELECT /*+ MERGE_JOIN(l, r) */ l.a, l.b, r.b, r.v FROM t l JOIN t r ON l.a = r.a",
+            Some(inner),
+        ),
+        (
+            "SELECT /*+ MERGE_JOIN(l, r) */ l.a, l.b, r.b, r.v FROM t l LEFT JOIN t r ON l.a = r.a AND l.b > r.b AND r.v > 9",
+            None,
+        ),
+        (
+            "SELECT /*+ MERGE_JOIN(l, r) */ r.a, r.b, l.w FROM t l RIGHT JOIN t r ON l.a = r.a AND l.b > 0",
+            None,
+        ),
+    ] {
+        let off = fixture.run(sql, false);
+        let on = fixture.run(sql, true);
+        let rows = on.rows.as_ref().unwrap();
+        assert!(rows.len() > KEYS as usize, "{sql}: {} rows", rows.len());
+        assert_eq!(rows, off.rows.as_ref().unwrap(), "{sql}");
+        if let Some(count) = count {
+            assert_eq!(rows.len(), count, "{sql}");
+        }
+        let plan = plan_text(&on.table);
+        // One entry for each worker's copy.
+        let mut roots = ["MergeJoin", "Projection", "Selection"]
+            .map(|kind| worker_roots(&on.table, kind))
+            .concat();
+        roots.dedup();
+        let opens: Vec<usize> = roots
+            .iter()
+            .map(|&id| route_opens(&on.events, id))
+            .collect();
+        assert_eq!(opens, [CONCURRENCY], "{sql}: {plan}\n{:#?}", on.events);
+        assert_eq!(
+            native_open_ids(&on.events, "MergeJoin"),
+            Vec::<i32>::new(),
+            "{sql}: {plan}"
+        );
+        assert_eq!((off.after_close, on.after_close), (0, 0), "{sql}");
+    }
+}
+
 /// A StreamAgg in the Shuffle's data source, which the thread that splits
 /// its rows pulls, and one at the worker roots.
 #[test]
