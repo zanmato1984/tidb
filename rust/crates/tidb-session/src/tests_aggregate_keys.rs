@@ -209,8 +209,8 @@ fn unsigned_and_scaled_columns_return_go_rows() {
 }
 
 /// Go reads a YEAR, BIT or ENUM column as an integer in the BIT functions,
-/// without a cast. Known failure: these run natively, and the native functions
-/// refuse a BIT or ENUM value.
+/// without a cast. The native functions refuse a BIT or ENUM value
+/// (#refine:#278), so this fails with the switch off.
 #[test]
 fn uncast_bit_aggregates_return_go_rows() {
     let mut session = fixture();
