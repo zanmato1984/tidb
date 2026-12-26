@@ -1562,6 +1562,17 @@ impl StatementRound {
         self.group.spawn(producer);
     }
 
+    /// The next delivered rows of a filled outlet, at most `required_rows`
+    /// (at least one), across its pages.
+    pub(in crate::driver::physical_builder) fn take_rows(
+        &mut self,
+        required_rows: usize,
+    ) -> Result<Vec<(Page, std::ops::Range<usize>)>, ExecError> {
+        let taken = self.run.scope.outlet.take_rows(required_rows);
+        self.step_scope.0.flush();
+        Ok(taken?.unwrap_or_default())
+    }
+
     /// The next delivered rows, at most `required_rows` (at least one).
     pub(in crate::driver::physical_builder) fn take(
         &mut self,

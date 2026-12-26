@@ -3,8 +3,13 @@
 use super::tiforth_routes;
 use super::tiforth_sql_projection::{
     inner::ReopenRounds,
-    members::{InputMembers, MemberFailure, OpenInput, OpenMembers, OpenResult, ResultMembers},
-    tiforth_sql_push::host_run::{NativeRead, RunOptions, StatementRound},
+    members::{
+        InputMembers, JoinPages, MemberFailure, OpenInput, OpenMembers, OpenResult, ResultMembers,
+    },
+    tiforth_sql_push::{
+        hashjoin::{JoinBelow, LoweredJoin},
+        host_run::{context, NativeRead, RunOptions, StatementRound},
+    },
     FragmentMember, MemberOutput,
 };
 use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap, HeldError};
@@ -116,6 +121,7 @@ pub(super) fn build_stream(
                 &statement,
                 &boundary,
             )),
+            join: None,
             run_statement: run_statement(ctx, reopen),
             statement,
             reader_id: only_child(plan)?.id(),
@@ -314,12 +320,19 @@ fn bind_hash_agg(
     }))
 }
 
-/// The executor of a HashAgg segment over `child`, its built native input:
-/// rooted at `owner`, which is `agg_plan` or the top one of `above`, the
-/// segment's members over it, for an execution of `ctx`'s statement.
-/// `members`: those below the aggregate, the top one first. `chain_cut`: why
-/// the segment chained no further, for its receipt. `reopen`: it is an
-/// Apply's inner side, `ctx` scoped to its round.
+/// What a HashAgg segment reads: its built native input, or the join it
+/// starts with.
+pub(super) enum SegmentInput<'a> {
+    Native(Box<dyn Executor>),
+    Join(LoweredJoin<'a>),
+}
+
+/// The executor of a HashAgg segment over `input`: rooted at `owner`, which
+/// is `agg_plan` or the top one of `above`, the segment's members over it,
+/// for an execution of `ctx`'s statement. `members`: those below the
+/// aggregate and above `input`, the top one first. `chain_cut`: why the
+/// segment chained no further, for its receipt. `reopen`: it is an Apply's
+/// inner side; over a native input, `ctx` is scoped to its round.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower(
     agg_plan: &PhysicalPlan,
@@ -328,7 +341,7 @@ pub(super) fn lower(
     above: &[FragmentMember<'_>],
     members: &[FragmentMember<'_>],
     chain_cut: Option<&'static str>,
-    child: Box<dyn Executor>,
+    input: SegmentInput<'_>,
     ctx: &crate::StmtContext,
     state: &mut BuildState,
     reopen: bool,
@@ -363,13 +376,26 @@ pub(super) fn lower(
             })?
         }
     };
+    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
+    let mut route = tiforth_route_stats::RouteStats::default();
+    let (child, join_plans, join, run_statement) = match input {
+        SegmentInput::Native(child) => (child, Vec::new(), None, run_statement(ctx, reopen)),
+        SegmentInput::Join(join) => {
+            // The run's scope is that of the join's readers.
+            let scoped = ctx.clone().with_coprocessor_worker_scope();
+            let mut plans = vec![join.plan];
+            plans.extend(join.side_plans());
+            let (join, with_join) = JoinBelow::lower(join, &scoped, state, &boundary, route)?;
+            route = with_join;
+            let reader = join.member().reader();
+            (reader, plans, Some(join), scoped.statement_memory())
+        }
+    };
     let agg_schema = plan_schema(agg_plan)?;
     // The replaced HashAgg's, now that the route is built.
     let agg_meta = meta(ctx, agg_plan, agg_schema);
     let default_val = super::default_val(&agg_meta, agg.group_by_items.is_empty(), &agg.agg_funcs);
-    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
     let input_tasks = planned.input_tasks();
-    let mut route = tiforth_route_stats::RouteStats::default();
     let mut result = None;
     if !above.is_empty() {
         let (members, with_members) = ResultMembers::lower(
@@ -391,8 +417,12 @@ pub(super) fn lower(
         None => agg_meta,
     };
     let input = if !members.is_empty() {
-        let (members, with_members) =
-            InputMembers::lower(members, child, input_tasks, ctx, state, &boundary, route)?;
+        let (members, with_members) = match &join {
+            Some(join) => {
+                InputMembers::over_join(members, join.member(), ctx, state, &boundary, route)?
+            }
+            None => InputMembers::lower(members, child, input_tasks, ctx, state, &boundary, route)?,
+        };
         route = with_members;
         AggInput::Members(members, native.workers)
     } else {
@@ -401,9 +431,10 @@ pub(super) fn lower(
     };
     let exec = SqlCountExec {
         input,
+        join,
         meta: owner_meta,
         _default_val: default_val,
-        run_statement: run_statement(ctx, reopen),
+        run_statement,
         statement,
         reader_id: input_plan.id(),
         agg_id: agg_plan.id(),
@@ -430,6 +461,7 @@ pub(super) fn lower(
         .map(|(plan, _)| *plan)
         .chain([agg_plan])
         .chain(members.iter().map(|(plan, _)| *plan))
+        .chain(join_plans)
         .filter(|plan| plan.id() != owner.id())
         .collect();
     state.decisions.delegated(owner, &folded);
@@ -445,6 +477,8 @@ struct Run {
     // Joined before the input is released and the spill service closes.
     run: Option<StatementRound>,
     input: RunInput,
+    // The rows of the join below, until they ended (`SqlCountExec::join`).
+    join: Option<Arc<JoinPages>>,
     spill: Option<product::Spill>,
     // The segment's members above the aggregate (`SqlCountExec::result`).
     result: Option<OpenResult>,
@@ -462,7 +496,8 @@ impl Drop for Run {
     }
 }
 
-/// What the aggregate reads: its segment's native input.
+/// What the aggregate reads: its segment's native input, or its join's rows
+/// (`SqlCountExec::join`), of which these hold the native HashAgg's chunks.
 enum AggInput {
     /// Its own native child.
     Native(Arc<Mutex<AggRead>>),
@@ -655,13 +690,17 @@ impl Run {
         if self.finished {
             return Ok(None);
         }
-        match &mut self.input {
-            RunInput::Native(reader) => lock_input(reader).next_io = next_io,
-            RunInput::Members(input) => input.members.begin_next(next_io),
+        match (&mut self.input, &self.join) {
+            (RunInput::Members(input), _) => input.members.begin_next(next_io),
+            (RunInput::Native(_), Some(join)) => join.begin_next(next_io),
+            (RunInput::Native(reader), None) => lock_input(reader).next_io = next_io,
         }
         let run = self.run.as_mut().expect("an open aggregate run");
         let taken = run.take(limit.get())?;
         // A HashAgg hands up rows once its input has ended.
+        if let Some(join) = self.join.take() {
+            join.end();
+        }
         if let RunInput::Members(input) = &mut self.input {
             input.members.end();
         }
@@ -705,6 +744,9 @@ struct ReopenedAggregate {
 struct SqlCountExec {
     meta: ExecutorMeta,
     input: AggInput,
+    /// The join the segment starts with, whose rows the aggregate, or the
+    /// members below it, read in its run.
+    join: Option<JoinBelow>,
     statement: crate::StatementMemory,
     run_statement: crate::StatementMemory,
     reader_id: i32,
@@ -744,8 +786,10 @@ impl SqlCountExec {
             AggInput::Native(_) => None,
         };
         let above = self.result.as_ref().map(ResultMembers::ids);
-        below
+        let join = self.join.as_ref().map(JoinBelow::ids);
+        join.as_deref()
             .into_iter()
+            .chain(below)
             .chain(above)
             .map(|ids| format!(" {ids}"))
             .collect()
@@ -756,7 +800,15 @@ impl SqlCountExec {
     fn abandon_open(&mut self) {
         if let Some(reopened) = &self.reopened {
             let _ = reopened.rounds.wait();
-            let _ = self.input.close();
+            let _ = self.close_input();
+        }
+    }
+
+    /// Closes what the segment reads, once its run has joined.
+    fn close_input(&mut self) -> Result<(), ExecError> {
+        match &mut self.join {
+            Some(join) => join.close(),
+            None => self.input.close(),
         }
     }
 }
@@ -830,13 +882,15 @@ impl Executor for SqlCountExec {
                     .begin_scoped(&self.run_statement, options())
             })
             .transpose()?;
-        let opened = match &mut self.input {
+        let joined = self.join.as_mut().map_or(Ok(()), JoinBelow::open);
+        let opened = joined.and_then(|()| match &mut self.input {
+            AggInput::Native(reader) if self.join.is_some() => Ok(RunInput::Native(reader.clone())),
             AggInput::Native(reader) => lock_input(reader)
                 .reader
                 .open()
                 .map(|()| RunInput::Native(reader.clone())),
             AggInput::Members(members, workers) => members.open(*workers).map(RunInput::Members),
-        };
+        });
         let mut run_input = match opened {
             Ok(input) => input,
             Err(error) => {
@@ -868,7 +922,11 @@ impl Executor for SqlCountExec {
             reader.chunk = Some(chunk);
             reader.chunk_tracker = Some(chunk_tracker);
         }
-        let result = self.result.as_mut().map(ResultMembers::open).transpose();
+        let result = self
+            .result
+            .as_mut()
+            .map(|result| result.open(Arc::default()))
+            .transpose();
         let mut result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -884,13 +942,32 @@ impl Executor for SqlCountExec {
             let host = run.host("tidb-tiforth-aggregate-io", 2);
             (run, host)
         });
-        let native: Arc<Mutex<dyn NativeRead>> = match &run_input {
-            RunInput::Members(members) => members.input(),
-            RunInput::Native(reader) => reader.clone(),
+        let joined = self.join.as_mut().map(|join| match &run_input {
+            RunInput::Members(members) => {
+                join.feed(&host, members.pages.clone(), members.lowest_meter())
+            }
+            RunInput::Native(_) => join.feed(&host, self.binding.schema.clone(), None),
+        });
+        let joined = match joined.transpose() {
+            Ok(joined) => joined,
+            Err(error) => {
+                drop((run, host));
+                run_input.release();
+                self.abandon_open();
+                return Err(error);
+            }
         };
-        let source = host.input::<TiForthTypes>("statement-backed TiDB reader", native);
+        let join_pages = joined.as_ref().map(|join| join.pages().clone());
+        let source = joined.is_none().then(|| {
+            let native: Arc<Mutex<dyn NativeRead>> = match &run_input {
+                RunInput::Members(members) => members.input(),
+                RunInput::Native(reader) => reader.clone(),
+            };
+            host.input::<TiForthTypes>("statement-backed TiDB reader", native)
+        });
         let producer = {
-            let mut failures = Vec::new();
+            // The join's own first, whose rows the members read.
+            let mut failures: Vec<_> = joined.iter().flat_map(|join| join.failures()).collect();
             let mut pipes = |members: &mut OpenMembers| {
                 failures.push(members.failure());
                 members.take_pipes()
@@ -909,17 +986,39 @@ impl Executor for SqlCountExec {
             let spill = spill.as_ref().map(product::Spill::binding);
             let proof = proof.clone();
             async move {
-                let produced = product::produce(
-                    bound,
-                    source,
-                    input_pipes,
-                    memory,
-                    spill,
-                    result_pipes,
-                    limits,
-                    proof,
-                    &host,
-                )
+                let produced = async {
+                    let mut feed = match (joined, source) {
+                        (Some(join), _) => {
+                            let context = context::<TiForthTypes>();
+                            let probe = join.build(&host, &context).await?;
+                            product::AggregateFeed {
+                                source: probe.source,
+                                pipes: probe.pipes,
+                                joined: Some(probe.end),
+                            }
+                        }
+                        (None, Some(source)) => product::AggregateFeed {
+                            source,
+                            pipes: Vec::new(),
+                            joined: None,
+                        },
+                        (None, None) => {
+                            return Err(ArrowError::host("an aggregate has no input"));
+                        }
+                    };
+                    feed.pipes.extend(input_pipes);
+                    product::produce(
+                        bound,
+                        feed,
+                        memory,
+                        spill,
+                        result_pipes,
+                        limits,
+                        proof,
+                        &host,
+                    )
+                    .await
+                }
                 .await;
                 host.join().await;
                 produced.map_err(|error| producer_error(host.statement(), error, &failures))
@@ -930,6 +1029,7 @@ impl Executor for SqlCountExec {
             proof,
             run: Some(run),
             input: run_input,
+            join: join_pages,
             spill,
             result,
             finished: false,
@@ -977,9 +1077,8 @@ impl Executor for SqlCountExec {
             .as_mut()
             .ok_or_else(|| ExecError::internal("TiForth aggregate is not open"))?;
         if let (Some(result), Some(mut open)) = (&self.result, run.result.take()) {
-            let filled = result.next(&mut open, req, |limit, next_io| {
-                run.next_page(limit, next_io)
-            });
+            let take = |limit, next_io| run.next_page(limit, next_io);
+            let filled = result.next(&mut open, req, take, || false);
             run.result = Some(open);
             return filled;
         }
@@ -1088,7 +1187,7 @@ impl Executor for SqlCountExec {
                 );
             }
         }
-        let closed = self.input.close();
+        let closed = self.close_input();
         joined.and(closed)
     }
 

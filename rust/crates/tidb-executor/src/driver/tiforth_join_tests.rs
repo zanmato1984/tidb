@@ -8,6 +8,9 @@
 //! rows are compared as a bag: SQL leaves a join's order open.
 //!
 //! A join that spills is compared with the same statement resident.
+//!
+//! The members above a join and on its sides run in its segment ([`AROUND`]): their statements
+//! are compared with native Rust TiDB's, which the record holds to Go's.
 use super::tiforth_routes::{capture, Row};
 use super::*;
 use serde_json::Value;
@@ -54,6 +57,146 @@ const FAILS_PAST_THE_MATCH: &[&str] = &[
     "on/not_exists/pair_error_past",
     "on/exists_value/pair_error_past",
     "on/not_exists_value/pair_error_past",
+];
+
+// A join under an Apply, opened again for each outer row.
+const COUNT_APPLIED: &str =
+    "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ COUNT(r.id) FROM a l JOIN b r ON l.k = r.k AND l.v + x.v > 3) FROM a x";
+const SUM_APPLIED: &str =
+    "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ SUM(l.v + x.id) FROM a l JOIN b r ON l.k = r.k AND r.v + x.v > 3) FROM a x";
+const AGG_APPLIED: &str =
+    "SELECT x.id, (SELECT /*+ NO_DECORRELATE() */ SUM(n) FROM (SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*) AS n FROM a l JOIN b r ON l.k = r.k AND r.v > x.v GROUP BY l.v) y) FROM a x";
+/// Of the statements in [`AROUND`], those that build over no row for some
+/// outer row of their Apply.
+const EMPTY_BUILDS: &[&str] = &[COUNT_APPLIED, SUM_APPLIED, AGG_APPLIED];
+
+/// Statements with members around a join, and the segments they are cut into:
+/// of each one that holds a join its operators, the root first, with those on
+/// the join's left and right side, and of each one that did not chain onto
+/// the segment below it its root and the cause.
+const AROUND: &[(&str, &[&str])] = &[
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id + r.id, r.s, r.d FROM a l JOIN b r ON l.k = r.k",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.v + 2, r.s, r.d, l.u FROM a l LEFT JOIN b r ON l.k = r.k",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.v + 2, r.s, r.d, l.u FROM a l LEFT JOIN b r ON l.k = r.k",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id + 0, r.id FROM a l LEFT JOIN b r ON l.k = r.k WHERE r.v IS NULL OR l.v > r.v",
+        &["Projection Selection HashJoin"],
+    ),
+    (
+        "SELECT l.id, EXISTS (SELECT 1 FROM b r WHERE r.k = l.k AND r.v > l.v) + 1 FROM a l",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT l.id + 1 FROM a l WHERE NOT EXISTS (SELECT 1 FROM b r WHERE r.k = l.k AND r.v > l.v)",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MAX(r.s), SUM(r.d), MIN(r.u) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v",
+        &["Projection HashAgg HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) HASH_AGG() */ r.c, COUNT(l.v), COUNT(*) FROM a l LEFT JOIN b r ON l.k = r.k GROUP BY r.c",
+        &["Projection HashAgg HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ r.i, SUM(l.v + r.v), COUNT(r.id) FROM a l JOIN b r ON l.k = r.k GROUP BY r.i",
+        &["Projection HashAgg Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ r.i + 1, SUM(l.v + r.v) FROM a l LEFT JOIN b r ON l.k = r.k WHERE r.v IS NULL OR l.v > r.v GROUP BY r.i HAVING COUNT(*) > 1",
+        &["Projection Selection HashAgg Projection Selection HashJoin"],
+    ),
+    // The rows are all of the join's.
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM a l JOIN b r ON l.k = r.k LIMIT 1000",
+        &["HashJoin", "Limit: segment.chain_shape"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r, x) */ l.id + x.id FROM (SELECT l.id, r.v + 1 AS v FROM a l JOIN b r ON l.k = r.k) l JOIN a x ON l.v = x.v",
+        &[
+            "Projection Projection HashJoin",
+            "Projection Projection HashJoin[Selection | -]",
+            "Projection: segment.chain_shape",
+        ],
+    ),
+    // On the join's sides.
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM a l JOIN b r ON l.k = r.v + 1",
+        &["HashJoin[- | Projection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM a l JOIN b r ON l.k = r.k AND l.v + 1 > 2 AND r.v + 1 < 6",
+        &["HashJoin[Selection | Selection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, v + 3 AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k",
+        &["Projection HashJoin[- | Projection Selection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, v + 3 AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k AND l.v < r.m",
+        &["Projection HashJoin[- | Projection Selection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MIN(r.m), MAX(r.m) FROM a l JOIN (SELECT k, v + 3 AS m FROM b) r ON l.k = r.k GROUP BY l.v",
+        &["Projection HashAgg HashJoin[- | Projection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.m + 3 FROM a l JOIN (SELECT k, v + 3 AS m FROM b) r ON l.k = r.k WHERE l.v + 1 > 2",
+        &["Projection HashJoin[Selection | Projection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM a l JOIN b r ON l.k = r.k WHERE l.v + 1 > 2 LIMIT 1000",
+        &["HashJoin[Selection | -]", "Limit: segment.chain_shape"],
+    ),
+    (
+        COUNT_APPLIED,
+        &["HashJoin[Selection | -]"],
+    ),
+    // Another operator on a side keeps its own segment.
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.n FROM a l JOIN (SELECT /*+ HASH_AGG() */ k, COUNT(*) AS n FROM b GROUP BY k) r ON l.k = r.k",
+        &["HashJoin", "HashJoin: segment.chain_shape"],
+    ),
+    // Opened again for each outer row.
+    (
+        SUM_APPLIED,
+        &["Projection HashJoin[Selection | -]"],
+    ),
+    (
+        AGG_APPLIED,
+        &["HashAgg HashJoin"],
+    ),
+    // Over the join's rows a member warns, or fails.
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, CAST(r.s AS SIGNED) FROM a l JOIN first r ON l.k = r.k",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.v + 1000 FROM a l JOIN first r ON l.k = r.k",
+        &["Projection HashJoin"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.id, SUM(r.v + 1000) FROM a l JOIN first r ON l.k = r.k GROUP BY l.id",
+        &["Projection HashAgg Projection HashJoin"],
+    ),
+    // No row leaves the join.
+    (
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.v + 1000 FROM a l JOIN first r ON l.k = r.k + 1000",
+        &["Projection HashJoin[- | Projection]"],
+    ),
+    (
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.id, COUNT(*) FROM e l JOIN b r ON l.k = r.k GROUP BY l.id",
+        &["Projection HashAgg HashJoin"],
+    ),
 ];
 
 struct Fixture {
@@ -112,6 +255,39 @@ fn go_answer(case: &Value, version: &str) -> Answer {
     warnings.sort();
     Answer::Rows { rows, warnings }
 }
+
+/// Statements over a join that spills, its rows restored or never matched
+/// going to the members above it, and the operators of the join's segment.
+const SPILLED_BELOW: &[(&str, &str)] = &[
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id + 1, r.s FROM big l LEFT JOIN big r ON l.k = r.v AND l.id > 9",
+        "Projection HashJoin",
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) HASH_AGG() */ r.k, COUNT(*), MAX(l.s) FROM big l JOIN big r ON l.k = r.k GROUP BY r.k",
+        "Projection HashAgg HashJoin",
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) HASH_AGG() */ l.v, COUNT(r.id), MAX(r.s) FROM big l LEFT JOIN big r ON l.k = r.v AND l.id > 9 GROUP BY l.v",
+        "Projection HashAgg HashJoin",
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(r) HASH_AGG() */ l.v, COUNT(r.id), MAX(r.s) FROM big l LEFT JOIN big r ON l.k = r.v AND l.id > 9 GROUP BY l.v",
+        "Projection HashAgg HashJoin",
+    ),
+    (
+        "SELECT /*+ HASH_AGG() */ l.v, COUNT(*), MAX(l.s) FROM big l WHERE NOT EXISTS (SELECT 1 FROM big r WHERE l.k = r.v AND l.s <> r.s) GROUP BY l.v",
+        "Projection HashAgg HashJoin",
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.n, r.s FROM big l JOIN (SELECT k, s, v + 1 AS n FROM big) r ON l.k = r.k",
+        "Projection HashJoin[- | Projection]",
+    ),
+    (
+        "SELECT /*+ HASH_JOIN_BUILD(l) HASH_AGG() */ r.n, COUNT(*), MAX(l.s) FROM big l JOIN (SELECT k + 0 AS n FROM big) r ON l.k = r.n GROUP BY r.n",
+        "Projection HashAgg HashJoin[- | Projection Selection]",
+    ),
+];
 
 /// The joins that spill, over [`BIG`] rows a side: every kind of join the
 /// core runs, with the build on either side where the plan lets it be.
@@ -200,6 +376,7 @@ impl Fixture {
             .with_allow_agg_push_down(self.agg_push_down)
             .with_pushdown_blacklists((self.root_only.clone().into(), Default::default()))
             .with_executor_chunk_sizes(32, 32)
+            .with_hashagg_concurrency(5, 5)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_txn_store(Box::new(self.store.clone()))
@@ -207,7 +384,11 @@ impl Fixture {
     }
 
     fn run(&self, sql: &str, v2: bool, quota: i64) -> Run {
-        let ctx = self.ctx(v2, quota, true);
+        self.run_with(sql, v2, quota, true)
+    }
+
+    fn run_with(&self, sql: &str, v2: bool, quota: i64, tiforth: bool) -> Run {
+        let ctx = self.ctx(v2, quota, tiforth);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -300,6 +481,52 @@ fn check_routes(run: &Run) -> Result<(), String> {
         return Err(format!("routes {:?}", run.routes));
     }
     Ok(())
+}
+
+/// The segments of `run` as [`AROUND`] writes them, sorted.
+fn segments(run: &Run) -> Vec<String> {
+    let mut rows: Vec<&Row> = Vec::new();
+    // An Apply's inner side is built for each outer row.
+    for row in &run.routes {
+        if !rows.iter().any(|seen| seen.node == row.node) {
+            rows.push(row);
+        }
+    }
+    let node = |id: &String| rows.iter().find(|row| row.node == *id).copied();
+    let root = |row: &Row| row.folded_into.clone().unwrap_or_else(|| row.node.clone());
+    let joins = rows.iter().filter(|row| row.operator == "HashJoin");
+    // The members of the segment of `join` from the node `id` down to a join.
+    let chain = |join: &Row, id: &String| {
+        let mut at = node(id);
+        let mut operators = vec![];
+        while let Some(row) = at.filter(|row| root(row) == root(join)) {
+            operators.push(row.operator.clone());
+            at = match row.operator.as_str() {
+                "HashJoin" => None,
+                _ => node(&row.children[0]),
+            };
+        }
+        operators.join(" ")
+    };
+    let chains = joins.map(|join| {
+        let sides = [0, 1].map(|side| chain(join, &join.children[side]));
+        let above = chain(join, &root(join));
+        if sides.iter().all(String::is_empty) {
+            return above;
+        }
+        let [left, right] = sides.map(|side| match side.as_str() {
+            "" => "-".to_owned(),
+            _ => side,
+        });
+        format!("{above}[{left} | {right}]")
+    });
+    let cuts = rows.iter().filter_map(|row| {
+        let cause = row.segment_cut.as_ref()?;
+        Some(format!("{}: {cause}", row.operator))
+    });
+    let mut segments: Vec<_> = chains.chain(cuts).collect();
+    segments.sort();
+    segments
 }
 
 /// The statements of the record under `prefix`, with both versions.
@@ -541,6 +768,121 @@ fn a_match_ahead_of_the_failing_pairs_answers_whichever_task_built() {
     }
 }
 
+/// The members above a join and on its sides run in its segment, and answer,
+/// warn, fail and charge as native ones do.
+#[test]
+fn members_around_a_join_run_in_its_segment() {
+    let fixture = Fixture::new(&record().0);
+    let mut failed = vec![];
+    for (sql, cut) in AROUND {
+        for (version, v2) in VERSIONS {
+            let [native, tiforth] = [false, true].map(|on| fixture.run_with(sql, v2, 1 << 30, on));
+            let mut fail = |what: &str, ours: String, want: String| {
+                failed.push(format!(
+                    "{version} {sql}\n  {what}: TiForth {ours}\n  native {want}"
+                ));
+            };
+            if tiforth.answer != native.answer {
+                let [ours, want] = [&tiforth, &native].map(|run| format!("{:?}", run.answer));
+                fail("answer", ours, want);
+            }
+            // How far each read before an error is not compared, nor what an
+            // empty build leaves unread: Go's fetcher and TiForth read the
+            // probe side's first chunk while either version builds
+            // (`fetchProbeSideChunks`), the native V1 join none.
+            let unread = !v2 && EMPTY_BUILDS.contains(sql);
+            if tiforth.ru != native.ru && matches!(native.answer, Answer::Rows { .. }) && !unread {
+                fail("RU", tiforth.ru.to_string(), native.ru.to_string());
+            }
+            if segments(&tiforth) != *cut {
+                fail(
+                    "segments",
+                    format!("{:?}", segments(&tiforth)),
+                    format!("{cut:?}\n  routes {:?}", tiforth.routes),
+                );
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A join spills below the members of its segment, a HashAgg of several
+/// tasks that spills beside it too.
+#[test]
+fn joins_that_spill_below_their_members_answer_as_resident() {
+    let mut fixture = Fixture::new(&record().0);
+    fixture.add_big();
+    for (sql, segment) in SPILLED_BELOW {
+        for (version, v2) in VERSIONS {
+            let resident = fixture.run(sql, v2, 1 << 30);
+            assert_eq!(segments(&resident), [*segment], "{sql} {version}");
+            assert_eq!(resident.peak.1, 0, "{sql} {version}: resident");
+            for part in [2, 4] {
+                let spilled = fixture.run(sql, v2, resident.peak.0 / part);
+                assert!(spilled.peak.1 > 0, "{sql} {version}: no spill at 1/{part}");
+                assert!(
+                    spilled.answer == resident.answer,
+                    "{sql} {version}: other rows at 1/{part}"
+                );
+            }
+        }
+    }
+}
+
+/// One chunk of the probe side gives this join two pages, and the first row of
+/// the second one fails in the Selection above it. A LIMIT of just the first
+/// page needs nothing of the second, so the statement answers
+/// (#refine:#270). Go 455ad14a fails: its Selection asks for the next chunk
+/// when it is through with one, also once the chunk above is full.
+#[test]
+fn a_limit_of_a_joins_first_page_answers_before_the_next_one_fails() {
+    let mut fixture = Fixture::new(&record().0);
+    let ctx = fixture.ctx(false, 1 << 30, false);
+    for table in ["probe", "twice"] {
+        let sql = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)");
+        crate::run_create_table_on(&sql, &mut fixture.catalog).unwrap();
+    }
+    let probe = (1..=32_i64).map(|id| {
+        let v = if id == 17 { 9223372036854775000 } else { id };
+        format!("({id},{id},{v})")
+    });
+    // Rows 2k - 1 and 2k have key k.
+    let twice = (1..=64).map(|id| format!("({id},{},{id})", (id + 1) / 2));
+    for (table, rows) in [
+        ("probe", probe.collect::<Vec<_>>()),
+        ("twice", twice.collect()),
+    ] {
+        let sql = format!("INSERT INTO {table} VALUES {}", rows.join(","));
+        crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+    }
+    let sql = "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.id FROM probe l LEFT JOIN twice r ON l.k = r.k WHERE r.v IS NULL OR l.v + 1000 > r.v";
+    let mut first: Vec<_> = (1..=32)
+        .map(|id| format!("{} {id}", (id + 1) / 2))
+        .collect();
+    first.sort();
+    for (version, v2) in VERSIONS {
+        let run = |sql: &str| {
+            let run = fixture.run(sql, v2, 1 << 30);
+            check_routes(&run).unwrap_or_else(|e| panic!("{version} {sql}: {e}"));
+            let segments = segments(&run);
+            assert!(
+                segments.iter().any(|s| s.contains("Selection HashJoin")),
+                "{version} {sql}: {segments:?}"
+            );
+            run.answer
+        };
+        let answer = run(&format!("{sql} LIMIT 32"));
+        let rows = first.clone();
+        let warnings = vec![];
+        assert_eq!(answer, Answer::Rows { rows, warnings }, "{version}");
+        let answer = run(&format!("{sql} LIMIT 33"));
+        assert!(
+            matches!(answer, Answer::Error(1690, _)),
+            "{version}: {answer:?}"
+        );
+    }
+}
+
 /// What an empty build drops is its own probe side's: the warnings of a join
 /// inside that side, but not those of a CTE its build side reads as well. A
 /// build row that is returned without a match is a row, so its probe side
@@ -627,23 +969,37 @@ fn an_empty_build_drops_what_its_probe_side_alone_tells() {
 fn an_empty_build_counts_only_the_ru_of_the_probe_chunk_it_read() {
     let (setup, _) = record();
     let fixture = Fixture::new(&setup);
-    let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k";
-    for (version, v2) in VERSIONS {
-        let run = fixture.run(sql, v2, 1 << 30);
-        check_routes(&run).unwrap_or_else(|error| panic!("{version}: {error}"));
-        let nothing = Answer::Rows {
-            rows: vec![],
-            warnings: vec![],
-        };
-        assert_eq!(run.answer, nothing, "{version}");
-        let join = if v2 {
-            "HashJoinV2Exec"
-        } else {
-            "HashJoinV1Exec"
-        };
-        for region in ["TableReaderExecutor", join] {
-            let units = run.ru["l2"][region].as_i64();
-            assert_eq!(units, Some(32), "{version} {region}: {}", run.ru);
+    for (condition, on_the_reader) in [
+        ("", true),
+        ("AND r.v + 1000 > 0", false),
+        ("AND CAST(r.s AS SIGNED) >= 0", false),
+    ] {
+        let sql = format!(
+            "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k {condition}"
+        );
+        for (version, v2) in VERSIONS {
+            let run = fixture.run(&sql, v2, 1 << 30);
+            check_routes(&run).unwrap_or_else(|error| panic!("{sql} {version}: {error}"));
+            let nothing = Answer::Rows {
+                rows: vec![],
+                warnings: vec![],
+            };
+            assert_eq!(run.answer, nothing, "{sql} {version}");
+            let units = |region: &str| run.ru["l2"][region].as_i64();
+            assert_eq!(
+                units("TableReaderExecutor"),
+                Some(32),
+                "{sql} {version}: {}",
+                run.ru
+            );
+            if on_the_reader {
+                let join = if v2 {
+                    "HashJoinV2Exec"
+                } else {
+                    "HashJoinV1Exec"
+                };
+                assert_eq!(units(join), Some(32), "{sql} {version}: {}", run.ru);
+            }
         }
     }
 }

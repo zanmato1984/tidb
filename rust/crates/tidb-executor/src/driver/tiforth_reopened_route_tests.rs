@@ -470,7 +470,7 @@ fn route_roots_report_their_boundary_conversions() {
 /// With a route receipt recorded, a route's root writes a close record at
 /// each Close: the input edges it converted pages in over (`imports`) and
 /// whether it delivered pages to its parent (`exports`). A Projection route
-/// reads one input and a HashJoin route two, each closed once; a Window on
+/// reads one input and a segment with a HashJoin two, each closed once; a Window on
 /// a serial Apply's inner side closes once per outer row. With every node
 /// native, none is written.
 #[test]
@@ -479,14 +479,15 @@ fn route_roots_write_their_close_records() {
     let fixture = Fixture::new();
     let (_, window_sql, _, _, _) = CASES[0];
     let projection = "SELECT v + w FROM t WHERE a > 2";
-    // A HashJoin route sits under a Projection that reorders its columns.
+    // The HashJoin's segment is rooted at the Projection that reorders its
+    // columns.
     let hash_join =
         "SELECT /*+ HASH_JOIN(l, r) */ r.id, l.k, l.id FROM lhs l JOIN rhs r ON l.k = r.k";
     // The statement, the root's operator, its input edges and
     // whether it is reopened.
     let cases: [(&str, &str, u64, bool); 3] = [
         (projection, "Projection", 1, false),
-        (hash_join, "HashJoin", 2, false),
+        (hash_join, "Projection", 2, false),
         (window_sql, "Window", 1, true),
     ];
     for (sql, root, imports, reopened) in cases {
