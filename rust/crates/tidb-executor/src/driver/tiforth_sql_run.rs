@@ -596,6 +596,17 @@ impl RunHost {
         })
     }
 
+    /// Runs `read`, a native read no pipeline waits for yet, on this run's
+    /// I/O lane. The run is not joined until it returns.
+    pub(super) fn read_ahead(
+        &self,
+        read: impl FnOnce() + Send + 'static,
+    ) -> Result<(), ArrowError> {
+        self.dispatch
+            .spawn(true, read)
+            .map_err(|()| ArrowError::host("TiDB reader lanes closed"))
+    }
+
     /// The BP sink that delivers pages to the SQL writer. It gathers the
     /// rows a batch carries into one page with `memory`, the fragment's.
     pub(in crate::driver::physical_builder) fn outlet<T: 'static>(
@@ -1606,12 +1617,6 @@ impl StatementRound {
     #[cfg(test)]
     pub(super) fn outlet(&self) -> &Arc<Outlet> {
         &self.run.scope.outlet
-    }
-
-    /// The rows an ordered run delivered from its unsequenced tail
-    /// (`OrderState`); None for a run without an order.
-    pub(in crate::driver::physical_builder) fn ordered_tail_rows(&self) -> Option<u64> {
-        self.run.scope.outlet.ordered_tail_rows()
     }
 
     /// A window run's result chunks, one returned per Next.
@@ -4829,7 +4834,6 @@ mod tests {
             let mut tail = values[2..].to_vec();
             tail.sort_unstable();
             assert_eq!(tail, [100, 101, 102], "{at}: {values:?}");
-            assert_eq!(run.run.ordered_tail_rows(), Some(3 * 256), "{at}");
             let OrderedRun { statement, run, .. } = run;
             drop(run);
             let deadline = Instant::now() + TIMEOUT;
@@ -4904,7 +4908,6 @@ mod tests {
                 error.contains("injected native read failure"),
                 "{at}: {error}"
             );
-            assert_eq!(run.ordered_tail_rows(), Some(0), "{at}");
             assert_eq!(reads.load(Ordering::SeqCst), 5, "{at}");
             joined_and_released(run, &statement, &at);
         }

@@ -1967,7 +1967,7 @@ fn window_reads_one_page_past_its_writers_rows() {
 type CopStep = Result<QueryResultSubset, QueryResponseError>;
 
 #[derive(Debug, Clone)]
-struct ScriptedCop(Arc<Mutex<mpsc::Receiver<CopStep>>>);
+pub(super) struct ScriptedCop(pub(super) Arc<Mutex<mpsc::Receiver<CopStep>>>);
 
 impl Client for ScriptedCop {
     fn send(&self, _: &TransportRequest) -> Box<dyn Response + Send> {

@@ -259,9 +259,9 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         witnesses.push((stage, owner));
     }
     for (id, operator) in opened {
-        // The window routes log no stage open.
-        assert_eq!(
-            operator, "Window",
+        // Neither the window routes nor a HashJoin log a stage open.
+        assert!(
+            ["Window", "HashJoin"].contains(&operator),
             "{label}: unaccounted shared executor open {operator} {id}"
         );
         actual.push(operator);

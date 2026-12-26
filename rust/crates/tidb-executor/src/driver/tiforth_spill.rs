@@ -153,8 +153,9 @@ impl<T: Send + 'static> Drop for Dispose<T> {
 struct Origin {
     statement: crate::StatementMemory,
     storage: Arc<SpillStorage>,
+    /// Under the operator's plan id. It stays attached past Close, as the
+    /// native operators' do, so that EXPLAIN ANALYZE reads its peak.
     disk: Arc<tidb_disk::Tracker>,
-    keep_disk_peak: bool,
     active: Mutex<ActiveRuns>,
     idle: Condvar,
     writes: AtomicUsize,
@@ -190,48 +191,24 @@ impl Origin {
     }
 }
 
-impl Drop for Origin {
-    fn drop(&mut self) {
-        if !self.keep_disk_peak {
-            self.statement
-                .tiforth_account()
-                .with_tracker(|_| self.disk.detach());
-        }
-    }
-}
-
 /// A spill binding for one operator and its original statement.
 pub(in crate::driver) struct NativeSpill(Arc<Origin>);
 
 impl NativeSpill {
     pub(in crate::driver) fn new(statement: &crate::StatementMemory, id: i64) -> Self {
-        Self::with_disk_peak(statement, id, false)
-    }
-
-    pub(in crate::driver) fn for_hash_agg(statement: &crate::StatementMemory, id: i64) -> Self {
-        Self::with_disk_peak(statement, id, true)
-    }
-
-    fn with_disk_peak(statement: &crate::StatementMemory, id: i64, keep_disk_peak: bool) -> Self {
         // Use the same server-owned or lazy standalone storage as the native executor.
         let storage = statement.spill_storage();
-        let disk = if keep_disk_peak {
-            // Native HashAgg keeps its plan-ID tracker attached through
-            // Close so EXPLAIN can read it. Reopens share that peak.
-            statement.tiforth_account().with_tracker_alone(|_| {
-                statement
-                    .stmt_disk_tracker()
-                    .search_tracker_without_lock(id)
-                    .unwrap_or_else(|| statement.operator_disk_tracker(id))
-            })
-        } else {
-            statement.operator_disk_tracker(id)
-        };
+        // Reopens share one tracker, and so its peak.
+        let disk = statement.tiforth_account().with_tracker_alone(|_| {
+            statement
+                .stmt_disk_tracker()
+                .search_tracker_without_lock(id)
+                .unwrap_or_else(|| statement.operator_disk_tracker(id))
+        });
         Self(Arc::new(Origin {
             statement: statement.clone(),
             storage,
             disk,
-            keep_disk_peak,
             active: Mutex::default(),
             idle: Condvar::new(),
             writes: AtomicUsize::new(0),

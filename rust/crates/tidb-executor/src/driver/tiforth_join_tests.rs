@@ -1,0 +1,680 @@
+//! HashJoins on TiForth answer as Go TiDB's (#refine:#202).
+//!
+//! `testdata/hash_join_go.jsonl` holds what Go 455ad14a answers, with either
+//! hash join version, for each statement (`testdata/hash_join_go.py` records
+//! it): every join type, build side and kind of key, one side empty or all
+//! NULL, and conditions that fail over one side's rows in its first or in a
+//! later chunk, with rows on the other side and with none. A statement's
+//! rows are compared as a bag: SQL leaves a join's order open.
+//!
+//! A join that spills is compared with the same statement resident.
+use super::tiforth_routes::{capture, Row};
+use super::*;
+use serde_json::Value;
+use tidb_datatype::Datum;
+use tidb_expr::infer_pushdown::blacklist_store_mask;
+use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+use tidb_vardef::OomAction;
+
+const VERSIONS: [(&str, bool); 2] = [("optimized", true), ("legacy", false)];
+
+/// The joins that an empty build settles, by the version they run with
+/// (optimized, legacy): no row of the probe side is needed, so nothing it
+/// fails on or warns of counts, in whichever chunk (docs/requirements.md,
+/// "Design decisions at semantic boundaries"). Go reads the probe's first
+/// chunk and tells of it, of the second where its batched Selection read
+/// ahead, and of all of them in V1's outer joins and V2's joins that return
+/// rows of their left build.
+const SETTLED_EMPTY: &[(&str, [bool; 2])] = &[
+    ("side/inner/build_left/r_", [true; 2]),
+    ("side/inner/build_right/l_", [true; 2]),
+    ("side/left/build_left/r_", [true; 2]),
+    ("side/right/build_right/l_", [true; 2]),
+    ("side/exists/l_", [false, true]),
+    ("side/exists/build_left/r_", [true, false]),
+    ("side/not_exists/build_left/r_", [true, false]),
+];
+
+/// Go's V2 semi joins evaluate up to four pairs of a row at once
+/// (`base_semi_join.go` `maxMatchedRowNum`) and so warn for pairs past the
+/// one that matches. TiForth stops at the match, as Go's V1 and MySQL do
+/// (docs/requirements.md, "Design decisions at semantic boundaries"): these
+/// answer Go's rows with these many of its warnings missing (#refine:#230).
+const PAST_THE_MATCH: &[(&str, usize)] = &[
+    ("on/exists/pair_warning", 2),
+    ("on/not_exists/pair_warning", 2),
+    ("on/exists_value/pair_warning", 2),
+    ("on/not_exists_value/pair_warning", 2),
+];
+
+/// Go's V2 fails here on a pair past the one that matches. TiForth answers
+/// as Go's V1.
+const FAILS_PAST_THE_MATCH: &[&str] = &[
+    "on/exists/pair_error_past",
+    "on/not_exists/pair_error_past",
+    "on/exists_value/pair_error_past",
+    "on/not_exists_value/pair_error_past",
+];
+
+struct Fixture {
+    catalog: SessionExtendedInfoSchema,
+    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    root_only: HashMap<String, u32>,
+    agg_push_down: bool,
+    storage: Arc<SpillStorage>,
+    _dir: tempfile::TempDir,
+}
+
+/// What a statement answered, as the record holds Go's answer.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Rows {
+        rows: Vec<String>,
+        warnings: Vec<(u16, String)>,
+    },
+    Error(u16, String),
+}
+
+struct Run {
+    answer: Answer,
+    routes: Vec<Row>,
+    /// The statement's peak memory and disk.
+    peak: (i64, i64),
+    /// What EXPLAIN ANALYZE shows of each join: its peak memory and disk.
+    joins: Vec<(Option<i64>, Option<i64>)>,
+    /// The RU v2 of each executor type.
+    ru: Value,
+}
+
+fn record() -> (Value, Vec<Value>) {
+    let mut lines = include_str!("../../testdata/hash_join_go.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap());
+    (lines.next().unwrap(), lines.collect())
+}
+
+fn go_answer(case: &Value, version: &str) -> Answer {
+    let go = case.get("go").unwrap_or_else(|| &case[version]);
+    let message = |entry: &Value| {
+        let code = entry[0].as_u64().unwrap().try_into().unwrap();
+        (code, entry[1].as_str().unwrap().to_owned())
+    };
+    if let Some(error) = go.get("error") {
+        let (code, text) = message(error);
+        return Answer::Error(code, text);
+    }
+    let list = |name: &str| go[name].as_array().unwrap().iter();
+    let mut rows: Vec<_> = list("rows")
+        .map(|row| row.as_str().unwrap().to_owned())
+        .collect();
+    rows.sort();
+    let mut warnings: Vec<_> = list("warnings").map(message).collect();
+    warnings.sort();
+    Answer::Rows { rows, warnings }
+}
+
+/// The joins that spill, over [`BIG`] rows a side: every kind of join the
+/// core runs, with the build on either side where the plan lets it be.
+const SPILLED: &[&str] = &[
+    "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM big l JOIN big r ON l.k = r.k AND l.s <= r.s",
+    "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.id FROM big l JOIN big r ON l.k <=> r.k",
+    "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id, r.s FROM big l LEFT JOIN big r ON l.k = r.v AND l.id > 9",
+    "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.id, r.s FROM big l LEFT JOIN big r ON l.k = r.v AND l.id > 9",
+    "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id, l.s FROM big l RIGHT JOIN big r ON l.v = r.k AND l.s < r.s",
+    "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.id, l.s FROM big l RIGHT JOIN big r ON l.v = r.k AND l.s < r.s",
+    "SELECT l.id FROM big l WHERE EXISTS (SELECT 1 FROM big r WHERE l.k = r.v AND l.s <> r.s)",
+    "SELECT l.id FROM big l WHERE NOT EXISTS (SELECT 1 FROM big r WHERE l.k = r.v AND l.s <> r.s)",
+    "SELECT l.id, EXISTS (SELECT 1 FROM big r WHERE l.k = r.v AND l.s <> r.s) FROM big l",
+    "SELECT l.id, l.k NOT IN (SELECT v FROM big r WHERE l.s <> r.s) FROM big l",
+];
+
+const BIG: i64 = 3_000;
+
+impl Fixture {
+    fn new(record: &Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = SpillStorage::open(SpillStorageSpec {
+            path: dir.path().into(),
+            quota_bytes: -1,
+            encryption: SpillEncryptionMethod::Plaintext,
+        });
+        let strings = |name: &str| {
+            let list = record[name].as_array().unwrap().iter();
+            list.map(|text| text.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut fixture = Self {
+            catalog: tidb_infoschema_perfschema::mock_catalog(),
+            store: Default::default(),
+            root_only: strings("root_only")
+                .into_iter()
+                .map(|name| (name, blacklist_store_mask("tikv")))
+                .collect(),
+            agg_push_down: false,
+            storage: Arc::new(storage.unwrap()),
+            _dir: dir,
+        };
+        for sql in strings("setup") {
+            if sql.starts_with("CREATE") {
+                crate::run_create_table_on(&sql, &mut fixture.catalog).unwrap();
+            } else {
+                let ctx = fixture.ctx(false, 1 << 30, false);
+                crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+            }
+        }
+        fixture
+    }
+
+    /// `big`: two rows a key, a NULL key now and then, `v` with keys no `k`
+    /// has, and a wide `s`.
+    fn add_big(&mut self) {
+        let table = "CREATE TABLE big (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT, s VARCHAR(100))";
+        crate::run_create_table_on(table, &mut self.catalog).unwrap();
+        let rows: Vec<_> = (1..=BIG)
+            .map(|id| {
+                let k = match id % 100 {
+                    0 => "NULL".to_owned(),
+                    _ => (id / 2).to_string(),
+                };
+                format!("({id},{k},{},'{:0>60}')", id * 2 / 3, id * 7919 % BIG)
+            })
+            .collect();
+        let ctx = self.ctx(false, 1 << 30, false);
+        let insert = format!("INSERT INTO big VALUES {}", rows.join(","));
+        crate::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
+    }
+
+    fn ctx(&self, v2: bool, quota: i64, tiforth: bool) -> crate::StmtContext {
+        let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
+        env.session.union_concurrency = 1.0;
+        env.session.projection_concurrency = 1.0;
+        env.session.hash_join_concurrency = 5.0;
+        env.session.use_hash_join_v2 = v2;
+        let memory = crate::StatementMemory::new(quota, OomAction::Log, 1)
+            .with_spill_storage(self.storage.clone())
+            .with_tmp_storage_on_oom(true)
+            .with_tiforth_enabled(tiforth);
+        crate::StmtContext::for_query_with_memory(memory)
+            .with_optimizer_cost_env(env)
+            .with_enable_null_aware_anti_join(true)
+            .with_allow_agg_push_down(self.agg_push_down)
+            .with_pushdown_blacklists((self.root_only.clone().into(), Default::default()))
+            .with_executor_chunk_sizes(32, 32)
+            .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
+            .with_new_collation_enabled(true)
+            .with_txn_store(Box::new(self.store.clone()))
+            .with_ruv2_metrics(Some(Default::default()))
+    }
+
+    fn run(&self, sql: &str, v2: bool, quota: i64) -> Run {
+        let ctx = self.ctx(v2, quota, true);
+        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+            panic!("not a query: {sql}")
+        };
+        let mut plan = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        prepare_execution_plan(&mut plan, &self.catalog, &ctx).unwrap();
+        let state = role_build_state(&ctx, StatementRole::Query);
+        let mut rows = vec![];
+        // An Apply builds its inner side as it runs.
+        let (result, routes) = capture::rows(|| -> Result<(), DriverError> {
+            let mut executor = build_root(&plan, &self.catalog, &ctx, state)?;
+            let types: Vec<_> = executor.ret_field_types().to_vec();
+            let mut drain = || -> Result<(), crate::ExecError> {
+                executor.open()?;
+                loop {
+                    let mut chunk = executor.new_chunk();
+                    executor.next(&mut chunk)?;
+                    if chunk.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    for i in 0..chunk.num_rows() {
+                        let row = chunk.get_row(i).get_datum_row(&types);
+                        rows.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
+                    }
+                }
+            };
+            let result = drain();
+            executor.close()?;
+            Ok(result?)
+        });
+        rows.sort();
+        let mut warnings: Vec<_> = ctx
+            .take_warnings()
+            .iter()
+            .map(|warning| (warning.code(), warning.message().to_string()))
+            .collect();
+        warnings.sort();
+        let memory = ctx.statement_memory();
+        let held = memory.stmt_disk_tracker().bytes_consumed();
+        assert_eq!(held, 0, "{sql}: disk after the close");
+        let peak = (
+            memory.stmt_tracker().max_consumed(),
+            memory.stmt_disk_tracker().max_consumed(),
+        );
+        let joins = routes.iter().filter(|row| row.operator == "HashJoin");
+        let joins = joins.map(|join| {
+            let id = join.node.parse().unwrap();
+            let memory_tracker = memory.stmt_tracker().search_tracker_without_lock(id);
+            let disk_tracker = memory.stmt_disk_tracker().search_tracker_without_lock(id);
+            (
+                memory_tracker.map(|tracker| tracker.max_consumed()),
+                disk_tracker.map(|tracker| tracker.max_consumed()),
+            )
+        });
+        let joins = joins.collect();
+        memory.finish_statement();
+        let ru = crate::host_parity::ru(ctx.ruv2_metrics().unwrap());
+        let answer = match result {
+            Ok(()) => Answer::Rows { rows, warnings },
+            Err(error) => {
+                let error = error.to_mysql_error();
+                Answer::Error(error.code, error.message.to_string())
+            }
+        };
+        Run {
+            answer,
+            routes,
+            peak,
+            joins,
+            ru,
+        }
+    }
+}
+
+fn text(value: &Datum) -> String {
+    match value {
+        Datum::Null => "<nil>".to_owned(),
+        value => value.sql_string().unwrap(),
+    }
+}
+
+/// Every HashJoin of `run` is TiForth's.
+fn check_routes(run: &Run) -> Result<(), String> {
+    let mut joins = run
+        .routes
+        .iter()
+        .filter(|row| row.operator == "HashJoin")
+        .peekable();
+    if joins.peek().is_none() || !joins.all(|row| row.engine == "tiforth") {
+        return Err(format!("routes {:?}", run.routes));
+    }
+    Ok(())
+}
+
+/// The statements of the record under `prefix`, with both versions.
+fn answers_as_go(prefix: &str) {
+    let (setup, cases) = record();
+    let mut fixture = Fixture::new(&setup);
+    fixture.agg_push_down = prefix == "pushed_agg/";
+    let mut failed = vec![];
+    let mut run = 0;
+    for case in &cases {
+        let id = case["id"].as_str().unwrap();
+        if !id.starts_with(prefix) {
+            continue;
+        }
+        let sql = case["sql"].as_str().unwrap();
+        for (version, v2) in VERSIONS {
+            run += 1;
+            let got = fixture.run(sql, v2, 1 << 30);
+            // A plan only V2 has.
+            if case.get("go").is_none() && case.get(version).is_none() {
+                continue;
+            }
+            let mut want = go_answer(case, version);
+            if v2 && FAILS_PAST_THE_MATCH.contains(&id) {
+                assert!(matches!(want, Answer::Error(1690, _)), "{id}: {want:?}");
+                want = go_answer(case, "legacy");
+            }
+            let settled = id.ends_with("_empty")
+                && SETTLED_EMPTY
+                    .iter()
+                    .any(|(side, versions)| id.starts_with(side) && versions[usize::from(!v2)]);
+            if settled {
+                match &mut want {
+                    Answer::Rows { rows, warnings } if rows.is_empty() => warnings.clear(),
+                    Answer::Error(1690, _) => {
+                        want = Answer::Rows {
+                            rows: vec![],
+                            warnings: vec![],
+                        }
+                    }
+                    want => panic!("{id} {version}: {want:?}"),
+                }
+            }
+            let past = PAST_THE_MATCH.iter().find(|(past, _)| *past == id);
+            if let (true, Some((_, missing)), Answer::Rows { warnings, .. }) = (v2, past, &mut want)
+            {
+                let Answer::Rows { warnings: ours, .. } = &got.answer else {
+                    panic!("{id} {version}: {:?}", got.answer);
+                };
+                // Both are sorted.
+                let mut ours = ours.iter().peekable();
+                let all = warnings.len();
+                warnings.retain(|warning| ours.next_if_eq(&warning).is_some());
+                assert_eq!(all - warnings.len(), *missing, "{id}: Go's warnings kept");
+            }
+            if got.answer != want {
+                failed.push(format!(
+                    "{id} {version}: {sql}\n  TiForth {:?}\n  Go      {want:?}",
+                    got.answer
+                ));
+            } else if id.starts_with("types/") && id.contains("/null_") {
+                // No TiForth operator takes a column of the NULL type from
+                // this host yet (#refine:#205).
+                let joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
+                for join in joins {
+                    assert_eq!(
+                        join.reason,
+                        Some(("R24", "input.field_type".into())),
+                        "{id} {version}: {sql}"
+                    );
+                }
+            } else if id == "dual/no_column" {
+                // TiForth has no RAND.
+                let mut joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
+                assert!(joins.all(|join| join.engine == "native"), "{id} {version}");
+            } else if let Err(error) = check_routes(&got) {
+                failed.push(format!("{id} {version}: {sql}\n  {error}"));
+            }
+        }
+    }
+    assert!(run > 0, "no statement under {prefix}");
+    assert!(
+        failed.is_empty(),
+        "{} of {run} differ:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+#[test]
+fn joins_over_empty_and_null_sides_answer_as_go() {
+    answers_as_go("tables/");
+}
+
+#[test]
+fn joins_by_each_condition_answer_as_go() {
+    answers_as_go("on/");
+}
+
+/// A side's own condition fails exactly where Go evaluates it: also when the
+/// other side is empty.
+#[test]
+fn conditions_over_one_side_fail_as_go() {
+    answers_as_go("side/");
+}
+
+#[test]
+fn in_and_not_in_answer_as_go() {
+    answers_as_go("in/");
+}
+
+/// Key columns of two types, which Go compares without a cast: as the wider
+/// one of two, an ENUM as its number or as its label, and one column in two
+/// keys. A NULL's column (`SELECT NULL`) matches a NULL alone, by `<=>`.
+#[test]
+fn keys_of_two_types_answer_as_go() {
+    answers_as_go("types/");
+}
+
+/// An aggregate pushed below the join gives an unmatched row its values.
+#[test]
+fn joins_over_a_pushed_aggregate_answer_as_go() {
+    answers_as_go("pushed_agg/");
+}
+
+#[test]
+fn joins_around_other_operators_answer_as_go() {
+    answers_as_go("around/");
+}
+
+/// A TableDual that no column is read of, on one side or on both, where a
+/// condition on the pair reads no column either.
+#[test]
+fn joins_over_a_side_without_columns_answer_as_go() {
+    answers_as_go("dual/");
+}
+
+/// A join below its memory quota writes its rows to disk, answers what it
+/// answers resident, and leaves nothing behind.
+#[test]
+fn joins_that_spill_answer_as_resident() {
+    let mut fixture = Fixture::new(&record().0);
+    fixture.add_big();
+    for sql in SPILLED {
+        for (version, v2) in VERSIONS {
+            let resident = fixture.run(sql, v2, 1 << 30);
+            check_routes(&resident).unwrap_or_else(|e| panic!("{sql} {version}: {e}"));
+            assert_eq!(resident.peak.1, 0, "{sql} {version}: resident");
+            let Answer::Rows { rows, .. } = &resident.answer else {
+                panic!("{sql} {version}: {:?}", resident.answer)
+            };
+            assert!(!rows.is_empty(), "{sql} {version}: no rows");
+            let spilled = fixture.run(sql, v2, resident.peak.0 / 2);
+            assert!(
+                spilled.peak.1 > 0,
+                "{sql} {version}: no spill at half of {:?}",
+                resident.peak
+            );
+            assert!(
+                spilled.answer == resident.answer,
+                "{sql} {version}: other rows"
+            );
+        }
+    }
+}
+
+/// EXPLAIN ANALYZE reads each join's own peaks: also a join's below another,
+/// and those of one an Apply opens again.
+#[test]
+fn each_join_reports_its_memory_and_disk() {
+    let mut fixture = Fixture::new(&record().0);
+    fixture.add_big();
+    let two = "SELECT /*+ HASH_JOIN(l, r, x) */ l.id FROM big l JOIN big r ON l.k = r.k JOIN a x ON l.id = x.id";
+    let applied = "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ COUNT(l.v) FROM a l JOIN b r ON l.k = r.k AND r.v > x.v) FROM a x";
+    for (version, v2) in VERSIONS {
+        for sql in [two, applied] {
+            let run = fixture.run(sql, v2, 1 << 30);
+            check_routes(&run).unwrap();
+            for (memory, disk) in &run.joins {
+                assert!(
+                    memory.is_some_and(|bytes| bytes > 0) && *disk == Some(0),
+                    "{sql} {version}: {:?}",
+                    run.joins
+                );
+            }
+        }
+        let resident = fixture.run(SPILLED[0], v2, 1 << 30);
+        let spilled = fixture.run(SPILLED[0], v2, resident.peak.0 / 2);
+        let [(Some(memory), Some(disk))] = spilled.joins[..] else {
+            panic!("{version}: {:?}", spilled.joins)
+        };
+        assert!(
+            0 < memory && memory <= spilled.peak.0,
+            "{version}: {memory}"
+        );
+        assert_eq!(disk, spilled.peak.1, "{version}");
+    }
+}
+
+/// The rows before the one on which a preserved side's own condition fails
+/// reach the LIMIT above the join, and one that has its rows tells of no
+/// error (#refine:#270). Go evaluates the condition over the whole chunk
+/// before it joins a row of it, and mostly fails.
+#[test]
+fn a_limit_with_its_rows_ends_before_a_failing_outer_condition() {
+    let mut fixture = Fixture::new(&record().0);
+    let table = "CREATE TABLE late (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)";
+    crate::run_create_table_on(table, &mut fixture.catalog).unwrap();
+    let ctx = fixture.ctx(false, 1 << 30, false);
+    let insert = format!("INSERT INTO late VALUES (1,1,1),(2,2,2),(3,3,{})", i64::MAX);
+    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    // The filter above the join keeps the LIMIT from going below it.
+    let joined = "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id FROM late l LEFT JOIN a r ON l.k = r.k AND l.v + 1 > 0 WHERE IFNULL(r.id, 1) > 0";
+    for (version, v2) in VERSIONS {
+        let limited = fixture.run(&format!("{joined} LIMIT 1"), v2, 1 << 30);
+        check_routes(&limited).unwrap();
+        assert!(
+            matches!(&limited.answer, Answer::Rows { rows, .. } if rows.len() == 1),
+            "{version}: {:?}",
+            limited.answer
+        );
+        let whole = fixture.run(joined, v2, 1 << 30);
+        assert!(
+            matches!(&whole.answer, Answer::Error(1690, ..)),
+            "{version}: {:?}",
+            whole.answer
+        );
+    }
+}
+
+/// A semi join stops at a row's first match, so a pair that comes later fails
+/// nothing, whichever of the build tasks took a page: a page's last rows are
+/// the first candidates of their keys, and in every page of `paired` those
+/// match while all the others overflow. SQL orders no candidates; a failing
+/// one ahead of the first match fails the statement.
+#[test]
+fn a_match_ahead_of_the_failing_pairs_answers_whichever_task_built() {
+    let mut fixture = Fixture::new(&record().0);
+    let table = "CREATE TABLE paired (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)";
+    crate::run_create_table_on(table, &mut fixture.catalog).unwrap();
+    let rows: Vec<_> = (0..8 * 32)
+        .map(|id| {
+            format!(
+                "({id},{},{})",
+                id % 4,
+                if id % 32 < 28 { i64::MAX } else { 0 }
+            )
+        })
+        .collect();
+    let ctx = fixture.ctx(false, 1 << 30, false);
+    let insert = format!("INSERT INTO paired VALUES {}", rows.join(","));
+    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    for (semi, keys) in [("EXISTS", "k IS NOT NULL"), ("NOT EXISTS", "k IS NULL")] {
+        let sql = format!(
+            "SELECT l.id FROM a l WHERE {semi} (SELECT 1 FROM paired r WHERE l.k = r.k AND l.id + r.v > 0)"
+        );
+        let want = fixture.run(&format!("SELECT id FROM a WHERE {keys}"), true, 1 << 30);
+        assert!(matches!(&want.answer, Answer::Rows { rows, .. } if !rows.is_empty()));
+        for (version, v2) in VERSIONS {
+            for _ in 0..20 {
+                let got = fixture.run(&sql, v2, 1 << 30);
+                assert!(
+                    got.answer == want.answer,
+                    "{sql} {version}: {:?}",
+                    got.answer
+                );
+                check_routes(&got).unwrap();
+            }
+        }
+    }
+}
+
+/// What an empty build drops is its own probe side's: the warnings of a join
+/// inside that side, but not those of a CTE its build side reads as well. A
+/// build row that is returned without a match is a row, so its probe side
+/// counts whole.
+#[test]
+fn an_empty_build_drops_what_its_probe_side_alone_tells() {
+    let (setup, _) = record();
+    let mut fixture = Fixture::new(&setup);
+    let nested = |build: &str| {
+        format!(
+            "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id FROM {build} l JOIN (SELECT y.k, COUNT(*) AS n \
+             FROM a x JOIN first y ON x.k = y.k AND CAST(y.s AS SIGNED) >= 0 GROUP BY y.k) r ON l.k = r.k"
+        )
+    };
+    let shared = |build: &str| {
+        let [l, r] = ["l", "r"].map(|side| {
+            let filter = if side == build {
+                "WHERE n > 1000000"
+            } else {
+                ""
+            };
+            format!("(SELECT k, n FROM c {filter}) {side}")
+        });
+        format!(
+            "WITH c AS (SELECT k, CAST(s AS SIGNED) AS n FROM first) \
+             SELECT /*+ HASH_JOIN_BUILD({build}) */ l.n, r.n FROM {l} JOIN {r} ON l.k = r.k"
+        )
+    };
+    for (sql, warned) in [
+        (nested("e"), 0),
+        (nested("a"), 4),
+        (shared("l"), 4),
+        (shared("r"), 4),
+    ] {
+        for (version, v2) in VERSIONS {
+            let run = fixture.run(&sql, v2, 1 << 30);
+            check_routes(&run).unwrap_or_else(|error| panic!("{sql} {version}: {error}"));
+            let Answer::Rows { warnings, .. } = &run.answer else {
+                panic!("{sql} {version}: {:?}", run.answer);
+            };
+            assert_eq!(warnings.len(), warned, "{sql} {version}: {warnings:?}");
+        }
+    }
+    // The store evaluates the condition: its warnings are the response's.
+    let root_only = std::mem::take(&mut fixture.root_only);
+    for (build, warned) in [("e", 0), ("a", 4)] {
+        for reads in ["first", "second", "third"] {
+            let sql = format!(
+                "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id FROM {build} l JOIN {reads} r \
+                 ON l.k = r.k AND CAST(r.s AS SIGNED) >= 0"
+            );
+            for (version, v2) in VERSIONS {
+                let run = fixture.run(&sql, v2, 1 << 30);
+                let selections = run.routes.iter().filter(|row| row.operator == "Selection");
+                assert_eq!(selections.count(), 0, "{sql} {version}: not pushed down");
+                let Answer::Rows { warnings, .. } = &run.answer else {
+                    panic!("{sql} {version}: {:?}", run.answer);
+                };
+                assert_eq!(warnings.len(), warned, "{sql} {version}: {warnings:?}");
+            }
+        }
+    }
+    fixture.root_only = root_only;
+    for fails in ["first", "second", "third"] {
+        let sql = format!(
+            "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM n l LEFT JOIN {fails} r \
+             ON l.k = r.k AND r.v + 1000 > 0"
+        );
+        for (version, v2) in VERSIONS {
+            let run = fixture.run(&sql, v2, 1 << 30);
+            assert!(
+                matches!(run.answer, Answer::Error(1690, _)),
+                "{sql} {version}: {:?}",
+                run.answer
+            );
+        }
+    }
+}
+
+/// The probe side's first chunk is read beside the build, and its rows count
+/// in RU as Go counts them. Where the build is empty nothing else of it
+/// counts, not even an error of its first row.
+#[test]
+fn an_empty_build_counts_only_the_ru_of_the_probe_chunk_it_read() {
+    let (setup, _) = record();
+    let fixture = Fixture::new(&setup);
+    let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k";
+    for (version, v2) in VERSIONS {
+        let run = fixture.run(sql, v2, 1 << 30);
+        check_routes(&run).unwrap_or_else(|error| panic!("{version}: {error}"));
+        let nothing = Answer::Rows {
+            rows: vec![],
+            warnings: vec![],
+        };
+        assert_eq!(run.answer, nothing, "{version}");
+        let join = if v2 {
+            "HashJoinV2Exec"
+        } else {
+            "HashJoinV1Exec"
+        };
+        for region in ["TableReaderExecutor", join] {
+            let units = run.ru["l2"][region].as_i64();
+            assert_eq!(units, Some(32), "{version} {region}: {}", run.ru);
+        }
+    }
+}

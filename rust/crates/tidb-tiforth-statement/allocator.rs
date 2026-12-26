@@ -381,7 +381,8 @@ fn consume_limited(statement: &StatementMemory, tracker: &Arc<Tracker>, grow: i6
 }
 
 // The row budget trace (`TIFORTH_ROW_BUDGET_TRACE`): each charge and refund
-// with its tracker's books, for host parity's diagnostic traces. Like the
+// with its tracker's books, for host parity's diagnostic traces. A grant that
+// a floor absorbs is traced with all its bytes, as its refund is. Like the
 // hooks above, only this crate's tests and `test-util` builds have it
 // (#216); elsewhere it expands to nothing, and no charge reads the
 // environment or logs.
@@ -734,7 +735,7 @@ impl HostAllocator for StatementAllocator {
             if grow != 0 {
                 tracker.consume(grow);
             }
-            row_budget_event!("charge", grow, tracker);
+            row_budget_event!("charge", class, tracker);
             #[cfg(any(test, feature = "test-util"))]
             record_grant(statement, site, class, grow);
             if statement.check().is_err() {

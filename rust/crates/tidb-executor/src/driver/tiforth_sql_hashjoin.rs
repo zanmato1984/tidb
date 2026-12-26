@@ -1,303 +1,39 @@
-//! Disposable SQL adapter for the library HashJoin BP operator.
+//! The SQL adapter of the core HashJoin (#refine:#202): a join bound with
+//! its plan ([`binding`]), run as two pipelines over its two children.
 
-use super::host_run::{context, HostError, NativeRead, RunOptions, StatementRound};
+use super::host_run::{context, NativeRead, RunOptions, StatementRound};
 use super::inner::ReopenRounds;
 use super::*;
-use crate::driver::physical_builder::tiforth_routes::{self, decline_as, OrDecline};
+use crate::driver::physical_builder::tiforth_route_stats::RouteStats;
+use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
 use crate::driver::physical_builder::tiforth_sql_count::spill_io::NativeSpill;
 use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use crate::tiforth_hashjoin_tcp_probe::Probe;
+use binding::{JoinInput, PlannedJoin};
 use broken_pipeline::{
-    CompileError, Continuation, PipeOperator, Pipeline, PipelineChannel, PipelineTypes,
-    SharedSourceOp, SinkOperator, SourceOperator, Task, TaskGroup, TaskStatus,
+    Continuation, PipeOperator, Pipeline, PipelineChannel, SharedSourceOp, SinkOperator,
+    SourceOperator, Task, TaskGroup, TaskStatus,
 };
+use stats::{JoinStats, JoinTimes, TaskTimes};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tidb_planner_core_operator_physicalop::PhysicalHashJoin;
-use tidb_proto::tipb::ScalarFuncSig;
+use tiforth_functions::scalar::Scalar;
 use tiforth_operator::hash_join::{
-    BuildSide, HashJoin, HashJoinError, HashJoinExecution, HashJoinPlan, HashJoinProbe,
-    HashJoinSpill, HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, OutputColumn,
+    BuildSide, HashJoin, HashJoinExecution, HashJoinPlan, HashJoinProbe, HashJoinSpill,
+    HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality,
+    NullCondition, OutputColumn, PairCondition,
 };
-use tiforth_types::RecordBatchLayout;
+use tiforth_types::{RecordBatchLayout, SqlType};
 
-#[derive(Debug)]
-enum JoinError {
-    Operator(HashJoinError),
-    Host(&'static str),
-    /// An operator output broke the BP protocol (`PipelineTypes::protocol_error`).
-    ProtocolViolation(String),
-    /// BP's `compile` rejected a join pipeline.
-    Compile(CompileError),
-}
-
-impl std::fmt::Display for JoinError {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Operator(error) => write!(fmt, "{error:?}"),
-            Self::Host(error) => fmt.write_str(error),
-            Self::ProtocolViolation(message) => {
-                write!(fmt, "operator protocol violation: {message}")
-            }
-            Self::Compile(error) => write!(fmt, "BP rejected the pipeline: {error}"),
-        }
-    }
-}
-
-impl From<HashJoinError> for JoinError {
-    fn from(error: HashJoinError) -> Self {
-        Self::Operator(error)
-    }
-}
-
-#[derive(Clone)]
-struct JoinTypes;
-
-impl PipelineTypes for JoinTypes {
-    type Batch = Batch;
-    type Error = JoinError;
-    type Context = ();
-
-    fn protocol_error(message: &str) -> Option<JoinError> {
-        Some(JoinError::ProtocolViolation(message.to_owned()))
-    }
-}
+#[path = "tiforth_sql_join_binding.rs"]
+pub(in crate::driver::physical_builder) mod binding;
+#[path = "tiforth_sql_join_stats.rs"]
+mod stats;
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
     Build,
     Probe,
-}
-
-#[derive(Clone)]
-struct InputBinding {
-    schema: SchemaRef,
-    key: usize,
-}
-
-/// The inputs are R42 in the inventory; the join's own checks are R41.
-fn bind_input(plan: &PhysicalPlan, key: &Column) -> Option<InputBinding> {
-    if !matches!(plan, PhysicalPlan::TableReader(_)) {
-        return decline_as("R42", "hashjoin.input.not_table_reader");
-    }
-    let native = plan_schema(plan).or_decline_as("R42", "hashjoin.input.schema")?;
-    let [_, _] = native.columns.as_slice() else {
-        return decline_as("R42", "hashjoin.input.column_count");
-    };
-    let key = native
-        .columns
-        .iter()
-        .position(|col| col.unique_id == key.unique_id)
-        .or_decline_as("R42", "hashjoin.input.key_not_column")?;
-    let id = 1 - key;
-    let key_ty = native.columns[key]
-        .ret_type
-        .as_ref()
-        .or_decline_as("R42", "hashjoin.input.field_type")?;
-    let id_ty = native.columns[id]
-        .ret_type
-        .as_ref()
-        .or_decline_as("R42", "hashjoin.input.field_type")?;
-    let signed_bigint = |ty: &FieldType| {
-        ty.code() == tidb_datatype::FieldTypeCode::LongLong && !ty.is_unsigned() && !ty.is_array()
-    };
-    if !signed_bigint(key_ty) || !signed_bigint(id_ty) || !nullable(key_ty) || nullable(id_ty) {
-        return decline_as("R42", "hashjoin.input.column_types");
-    }
-    // Every TiForth input field is nullable, whatever the plan declares
-    // (`input_fields_from`): a page keeps a stored NULL as SQL NULL.
-    let fields: Vec<_> = native
-        .columns
-        .iter()
-        .map(|column| Field::new(column.orig_name.clone(), DataType::Int64, true))
-        .collect();
-    Some(InputBinding {
-        schema: Arc::new(ArrowSchema::new(fields)),
-        key,
-    })
-}
-
-pub(in crate::driver::physical_builder) struct JoinBinding {
-    inputs: [InputBinding; 2],
-    input_ids: [i32; 2],
-    build: usize,
-    output_offsets: Vec<usize>,
-    /// The rows the host receives, with the plan's nullability of each
-    /// output (docs/requirements.md#declared-not-null-at-host-receipt).
-    /// TiForth binds the same columns nullable (`executor`).
-    output_schema: SchemaRef,
-    output: Box<[OutputColumn]>,
-    tasks: TaskPlan,
-    v2: bool,
-    join_type: LogicalJoinType,
-}
-
-/// Whether a join of `join_type` outputs no row whenever its build side
-/// delivered none: then its probe side need not be read at all (native V1
-/// reads none of it, `HashJoinV1Exec` finishes on an empty build for an
-/// inner join). Exhaustive, without a wildcard: a join type the route
-/// binds in the future gets no short-circuit until it is decided here.
-fn empty_build_empties_output(join_type: LogicalJoinType) -> bool {
-    match join_type {
-        LogicalJoinType::Inner => true,
-        // Not decided (the route binds inner joins only). Each depends on
-        // its build side: an outer join outputs its outer rows, an anti
-        // join its probe rows, a left outer semi join each probe row with
-        // its match flag, whether or not the build is empty.
-        LogicalJoinType::LeftOuter
-        | LogicalJoinType::RightOuter
-        | LogicalJoinType::Semi
-        | LogicalJoinType::AntiSemi
-        | LogicalJoinType::LeftOuterSemi
-        | LogicalJoinType::AntiLeftOuterSemi => false,
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static JOIN_TYPE_FOR_TEST: std::cell::Cell<Option<LogicalJoinType>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// Tests: the joins this thread routes until the guard drops take
-/// `join_type` in place of their plan's (an inner join; TiForth still
-/// joins them as inner), to observe what a join type decides on the route.
-#[cfg(test)]
-pub(crate) fn route_join_type_for_test(join_type: LogicalJoinType) -> impl Drop {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            JOIN_TYPE_FOR_TEST.with(|cell| cell.set(None));
-        }
-    }
-    JOIN_TYPE_FOR_TEST.with(|cell| cell.set(Some(join_type)));
-    Reset
-}
-
-/// The route's join at the native join's position: `use_v2` is the
-/// native builder's own choice (`native_hash_join_uses_v2`), and the task
-/// counts are the native workers there (`tiforth_tasks`, #refine:#49 B2
-/// PR4): V1 builds in one task and probes in `join.concurrency` tasks,
-/// releasing in probe-input order; V2 builds and probes in
-/// `join.concurrency` tasks each, unordered. A native parent
-/// ProjectionExec fetches its child on its own thread, so the projection
-/// concurrency is no gate; LIMIT never reaches here (HASHJOIN is granted
-/// only through direct-column projections, `child_edge`).
-pub(in crate::driver::physical_builder) fn bind(
-    plan: &PhysicalPlan,
-    join: &PhysicalHashJoin,
-    ctx: &crate::StmtContext,
-    use_v2: bool,
-) -> Option<JoinBinding> {
-    let declined = if !ctx.statement_memory().allows_tiforth_page_budget() {
-        Some(("R16", "budget.no_page_budget"))
-    } else if join.join_type != LogicalJoinType::Inner {
-        Some(("R41", "hashjoin.join_type"))
-    } else if join.is_null_eq.iter().any(|&value| value) {
-        Some(("R41", "hashjoin.null_safe_key"))
-    } else if !join.na_equal_conditions.is_empty() {
-        Some(("R41", "hashjoin.null_aware"))
-    } else if !join.left_conditions.is_empty() || !join.right_conditions.is_empty() {
-        Some(("R41", "hashjoin.side_conditions"))
-    } else if !join.other_conditions.is_empty() {
-        Some(("R41", "hashjoin.other_conditions"))
-    } else if !join.default_values.is_empty() {
-        Some(("R41", "hashjoin.default_values"))
-    } else if join.inner_child_idx > 1 {
-        Some(("R41", "hashjoin.inner_child"))
-    } else {
-        None
-    };
-    if let Some((reason, cause)) = declined {
-        return decline_as(reason, cause);
-    }
-    let [equal] = join.equal_conditions.as_slice() else {
-        return decline_as("R41", "hashjoin.key_count");
-    };
-    if equal.pb_code() != ScalarFuncSig::EqInt {
-        return decline_as("R41", "hashjoin.key_signature");
-    }
-    let [left_key] = join.left_join_keys.as_slice() else {
-        return decline_as("R41", "hashjoin.key_count");
-    };
-    let [right_key] = join.right_join_keys.as_slice() else {
-        return decline_as("R41", "hashjoin.key_count");
-    };
-    let [left, right] = plan.children() else {
-        return decline_as("R41", "hashjoin.child_count");
-    };
-    let inputs = [bind_input(left, left_key)?, bind_input(right, right_key)?];
-    let left_schema = plan_schema(left).or_decline_as("R42", "hashjoin.input.schema")?;
-    let right_schema = plan_schema(right).or_decline_as("R42", "hashjoin.input.schema")?;
-    let offsets = physical_join_output_offsets(plan, join.join_type, &left_schema, &right_schema)
-        .or_decline_as("R42", "hashjoin.output.offsets")?;
-    let [left_key, right_key] = inputs.each_ref().map(|binding| binding.key);
-    let left_id = 1 - left_key;
-    let right_id = 1 - right_key;
-    let mut output_map = [0; 4];
-    output_map[left_id] = 0;
-    output_map[left_key] = 1;
-    output_map[2 + right_id] = 2;
-    output_map[2 + right_key] = 3;
-    let output_offsets: Vec<_> = offsets.iter().map(|&slot| output_map[slot]).collect();
-    let declared = plan_schema(plan).or_decline_as("R42", "hashjoin.output.schema")?;
-    if declared.columns.len() != output_offsets.len() {
-        return decline_as("R42", "hashjoin.output.schema");
-    }
-    let output_schema = Arc::new(with_plan_nullability(
-        &ArrowSchema::new(vec![
-            Field::new("lid", DataType::Int64, true),
-            Field::new("lk", DataType::Int64, true),
-            Field::new("rid", DataType::Int64, true),
-            Field::new("rk", DataType::Int64, true),
-        ])
-        .project(&output_offsets)
-        .or_decline_as("R42", "hashjoin.output.schema")?,
-        declared
-            .columns
-            .iter()
-            .map(|column| column.ret_type.as_ref().is_none_or(nullable)),
-    ));
-    let output = offsets
-        .into_iter()
-        .map(|slot| {
-            OutputColumn::Input(if slot < 2 {
-                InputColumn::left(slot)
-            } else {
-                InputColumn::right(slot - 2)
-            })
-        })
-        .collect();
-    let tasks = tiforth_tasks(NativeWorkers::HashJoin {
-        concurrency: join.concurrency,
-        v2: use_v2,
-    });
-    Some(JoinBinding {
-        inputs,
-        input_ids: [left.id(), right.id()],
-        build: join.inner_child_idx ^ usize::from(join.use_outer_to_build),
-        output_offsets,
-        output_schema,
-        output,
-        tasks,
-        v2: use_v2,
-        join_type: join.join_type,
-    })
-}
-
-impl From<arrow_schema::ArrowError> for JoinError {
-    fn from(error: arrow_schema::ArrowError) -> Self {
-        Self::Operator(error.into())
-    }
-}
-
-impl HostError for JoinError {
-    fn host(message: &'static str) -> Self {
-        Self::Host(message)
-    }
-
-    fn compile(error: CompileError) -> Self {
-        Self::Compile(error)
-    }
 }
 
 /// Traces the HashJoin's own task groups: the start of each group, its
@@ -306,6 +42,8 @@ impl HostError for JoinError {
 struct GroupTrace {
     id: i32,
     stage: Stage,
+    // The join's times by task, where the statement reports them.
+    times: Option<Arc<JoinTimes>>,
     // Host parity: the build index's first grant is refused. Only in this
     // crate's tests and `tiforth-count-test` builds (#216).
     #[cfg(any(test, feature = "tiforth-count-test"))]
@@ -313,11 +51,11 @@ struct GroupTrace {
 }
 
 impl GroupTrace {
-    fn groups(&self, groups: Vec<TaskGroup<JoinTypes>>) -> Vec<TaskGroup<JoinTypes>> {
+    fn groups(&self, groups: Vec<TaskGroup<TiForthTypes>>) -> Vec<TaskGroup<TiForthTypes>> {
         groups.into_iter().map(|group| self.group(group)).collect()
     }
 
-    fn group(&self, group: TaskGroup<JoinTypes>) -> TaskGroup<JoinTypes> {
+    fn group(&self, group: TaskGroup<TiForthTypes>) -> TaskGroup<TiForthTypes> {
         let (id, stage) = (self.id, self.stage);
         let name: Arc<str> = group.name().into();
         let tasks = group.num_tasks();
@@ -330,6 +68,7 @@ impl GroupTrace {
         let started = AtomicBool::new(false);
         let finished = AtomicUsize::new(0);
         let step = group.task().clone();
+        let times = self.times.clone();
         let task = {
             let name = name.clone();
             let hint = step.hint();
@@ -343,7 +82,11 @@ impl GroupTrace {
                             tidb_tiforth_statement::host_parity_limit_next_grant(statement);
                         }
                     }
-                    let result = step.run(ctx, task);
+                    let spent = times.as_ref().map(|times| match stage {
+                        Stage::Build => &times.build,
+                        Stage::Probe => &times.probe,
+                    });
+                    let result = TaskTimes::timed(spent, task, || step.run(ctx, task));
                     #[cfg(any(test, feature = "tiforth-count-test"))]
                     if let Some((site, bytes)) = fail_build
                         .as_ref()
@@ -393,134 +136,179 @@ struct TracedBuild {
     trace: GroupTrace,
 }
 
-impl SinkOperator<JoinTypes> for TracedBuild {
+impl SinkOperator<TiForthTypes> for TracedBuild {
     fn name(&self) -> &str {
-        SinkOperator::<JoinTypes>::name(&*self.join)
+        SinkOperator::<TiForthTypes>::name(&*self.join)
     }
 
     fn sink(
         &self,
-        ctx: &TaskContext<JoinTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
         page: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, JoinError> {
-        self.join.sink(ctx, task, page)
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let spent = self.trace.times.as_ref().map(|times| &times.partition);
+        TaskTimes::timed(spent, task, || self.join.sink(ctx, task, page))
     }
 
-    fn frontend(&self) -> Vec<TaskGroup<JoinTypes>> {
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
         self.trace
-            .groups(SinkOperator::<JoinTypes>::frontend(&*self.join))
+            .groups(SinkOperator::<TiForthTypes>::frontend(&*self.join))
     }
 
-    fn backend(&self) -> Option<TaskGroup<JoinTypes>> {
-        SinkOperator::<JoinTypes>::backend(&*self.join).map(|group| self.trace.group(group))
+    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+        SinkOperator::<TiForthTypes>::backend(&*self.join).map(|group| self.trace.group(group))
     }
 }
 
 struct TracedProbe {
     probe: HashJoinProbe,
     trace: GroupTrace,
+    // The rows it handed on while probing. The rows of the partitions it
+    // wrote leave later, from its implicit source, which restores them.
+    handed_on: Arc<AtomicUsize>,
 }
 
-impl PipeOperator<JoinTypes> for TracedProbe {
+impl TracedProbe {
+    fn count(&self, output: &Result<OpOutput<Batch>, ArrowError>) {
+        if let Ok(
+            OpOutput::PipeEven(page)
+            | OpOutput::SourcePipeHasMore(page)
+            | OpOutput::Finished(Some(page)),
+        ) = output
+        {
+            self.handed_on.fetch_add(page.len(), Ordering::Relaxed);
+        }
+    }
+}
+
+impl PipeOperator<TiForthTypes> for TracedProbe {
     fn name(&self) -> &str {
-        PipeOperator::<JoinTypes>::name(&self.probe)
+        PipeOperator::<TiForthTypes>::name(&self.probe)
     }
 
     fn pipe(
         &self,
-        ctx: &TaskContext<JoinTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
         page: Option<Batch>,
-    ) -> Result<OpOutput<Batch>, JoinError> {
-        self.probe.pipe(ctx, task, page)
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let spent = self.trace.times.as_ref().map(|times| &times.probe);
+        let output = TaskTimes::timed(spent, task, || self.probe.pipe(ctx, task, page));
+        self.count(&output);
+        output
     }
 
     fn has_drain(&self) -> bool {
-        PipeOperator::<JoinTypes>::has_drain(&self.probe)
+        PipeOperator::<TiForthTypes>::has_drain(&self.probe)
     }
 
     fn drain(
         &self,
-        ctx: &TaskContext<JoinTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
-    ) -> Result<OpOutput<Batch>, JoinError> {
-        self.probe.drain(ctx, task)
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let spent = self.trace.times.as_ref().map(|times| &times.probe);
+        let output = TaskTimes::timed(spent, task, || self.probe.drain(ctx, task));
+        self.count(&output);
+        output
     }
 
-    fn implicit_source(&self) -> Option<SharedSourceOp<JoinTypes>> {
-        PipeOperator::<JoinTypes>::implicit_source(&self.probe).map(|source| {
+    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
+        PipeOperator::<TiForthTypes>::implicit_source(&self.probe).map(|source| {
             Arc::new(TracedSource {
                 source,
                 trace: self.trace.clone(),
-            }) as SharedSourceOp<JoinTypes>
+            }) as SharedSourceOp<TiForthTypes>
         })
     }
 }
 
 struct TracedSource {
-    source: SharedSourceOp<JoinTypes>,
+    source: SharedSourceOp<TiForthTypes>,
     trace: GroupTrace,
 }
 
-impl SourceOperator<JoinTypes> for TracedSource {
+impl SourceOperator<TiForthTypes> for TracedSource {
     fn name(&self) -> &str {
         self.source.name()
     }
 
     fn source(
         &self,
-        ctx: &TaskContext<JoinTypes>,
+        ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
-    ) -> Result<OpOutput<Batch>, JoinError> {
-        self.source.source(ctx, task)
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let spent = self.trace.times.as_ref().map(|times| &times.probe);
+        TaskTimes::timed(spent, task, || self.source.source(ctx, task))
     }
 
-    fn frontend(&self) -> Vec<TaskGroup<JoinTypes>> {
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
         self.trace.groups(self.source.frontend())
     }
 
-    fn backend(&self) -> Option<TaskGroup<JoinTypes>> {
+    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
         self.source.backend().map(|group| self.trace.group(group))
     }
 }
 
+/// One child of the join, read natively.
 struct Reader {
     id: i32,
-    binding: InputBinding,
+    pages: SchemaRef,
+    /// The first key's column, whose NULLs the trace counts.
+    key: Option<usize>,
     native: Source,
+    /// The chunks it reads into, a part of the join's memory.
     chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
+    max_chunk_size: usize,
     needs_close: bool,
 }
 
 impl Reader {
+    /// For the join `join`, whose memory is `tracker`'s.
+    fn open(
+        &mut self,
+        statement: &crate::StatementMemory,
+        join: i32,
+        tracker: &Arc<tidb_memory::Tracker>,
+    ) -> Result<(), ExecError> {
+        self.needs_close = true;
+        if self.chunk_tracker.is_none() {
+            let chunks = statement.operator_tracker(i64::from(join));
+            chunks.attach_to(tracker);
+            self.chunk_tracker = Some(chunks);
+        }
+        self.native
+            .open_accounted(statement, join, &mut self.chunk_tracker)?;
+        eprintln!("HASHJOIN reader_open id={}", self.id);
+        Ok(())
+    }
+
+    /// The next page; of at most `required` rows, where the join's parent
+    /// limits the child's reads (`PlannedJoin::limits_probe`).
     fn read(
         &mut self,
+        required: Option<usize>,
         memory: &HostMemory,
         scope: &ReaderScope,
     ) -> Result<Option<Page>, ExecError> {
         let id = self.id;
+        if let (Some(rows), Some(input)) = (required, &mut self.native.input) {
+            let rows = isize::try_from(rows).unwrap_or(isize::MAX);
+            input.chunk.set_required_rows(rows, self.max_chunk_size);
+        }
         check(&scope.statement)?;
         scope.outlet.check_producer()?;
-        if !self.needs_close {
-            self.needs_close = true;
-            self.native
-                .open_accounted(&scope.statement, id, &mut self.chunk_tracker)?;
-            eprintln!("HASHJOIN reader_open id={id}");
-        }
-        let page = self.native.read(
-            &self.binding.schema,
-            memory,
-            &scope.statement,
-            &scope.outlet,
-        )?;
+        let page = self
+            .native
+            .read(&self.pages, memory, &scope.statement, &scope.outlet)?;
         let Some(page) = page else {
             eprintln!("HASHJOIN reader_eof id={id}");
             return Ok(None);
         };
-        let key = self.binding.key;
         let rows = page.num_rows();
-        let nulls = page.column(key).null_count();
+        let nulls = self.key.map_or(0, |key| page.column(key).null_count());
         eprintln!("HASHJOIN reader_page id={id} rows={rows} nulls={nulls}");
         Ok(Some(page))
     }
@@ -541,49 +329,23 @@ struct JoinRead {
     reader: Arc<Mutex<Reader>>,
     memory: HostMemory,
     scope: Arc<ReaderScope>,
-    // The probe side is read only after the build is published.
-    published: Option<Arc<AtomicBool>>,
     // The rows of the pages this side charges to the join's Next
     // (`SqlHashJoin::next`); None once it charges no more.
     charge: Option<Arc<AtomicUsize>>,
     // Only the first page is charged (V2's probe side).
     charge_first_only: bool,
-    // The build side: the rows it delivered, counted here.
-    built_rows: Option<Arc<AtomicUsize>>,
-    // The probe side of a join whose output is empty when its build is
-    // (`empty_build_empties_output`): the build's delivered rows. None
-    // delivered: the probe side ends without a read.
-    empty_build_ends: Option<Arc<AtomicUsize>>,
-    probe_skipped: bool,
+    // The rows the join's parent asked for last, where they limit a read of
+    // this side.
+    required: Option<Arc<AtomicUsize>>,
 }
 
 impl NativeRead for JoinRead {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        if self
-            .published
+        let required = self
+            .required
             .as_ref()
-            .is_some_and(|published| !published.load(Ordering::Acquire))
-        {
-            return Err(ExecError::internal("HashJoin probed before publication"));
-        }
-        // The build is published: its rows are all counted.
-        if let Some(built) = &self.empty_build_ends {
-            if built.load(Ordering::Acquire) > 0 {
-                self.empty_build_ends = None;
-            } else {
-                if !std::mem::replace(&mut self.probe_skipped, true) {
-                    eprintln!(
-                        "HASHJOIN probe_skipped id={} build_rows=0",
-                        lock(&self.reader).id
-                    );
-                }
-                return Ok(None);
-            }
-        }
-        let page = lock(&self.reader).read(&self.memory, &self.scope)?;
-        if let (Some(page), Some(built)) = (&page, &self.built_rows) {
-            built.fetch_add(page.num_rows(), Ordering::AcqRel);
-        }
+            .map(|rows| rows.load(Ordering::Acquire));
+        let page = lock(&self.reader).read(required, &self.memory, &self.scope)?;
         if let (Some(page), Some(charge)) = (&page, &self.charge) {
             charge.fetch_add(page.num_rows(), Ordering::AcqRel);
             if self.charge_first_only {
@@ -591,6 +353,119 @@ impl NativeRead for JoinRead {
             }
         }
         Ok(page)
+    }
+}
+
+/// The warnings of the probe side of a join that an empty build settles
+/// (`PlannedJoin::settled_by_empty_build`), which its executors give to `held`: the
+/// statement's from the moment the build is known to hold a row, and nobody's
+/// before.
+pub(in crate::driver::physical_builder) struct ProbeWarnings {
+    held: crate::StmtContext,
+    statement: crate::StmtContext,
+    counted: AtomicBool,
+}
+
+impl ProbeWarnings {
+    /// Of an execution of `statement`; the probe child is built with
+    /// [`Self::context`].
+    pub(in crate::driver::physical_builder) fn new(statement: &crate::StmtContext) -> Arc<Self> {
+        Arc::new(Self {
+            held: statement.with_held_warnings(),
+            statement: statement.clone(),
+            counted: AtomicBool::new(false),
+        })
+    }
+
+    pub(in crate::driver::physical_builder) fn context(&self) -> &crate::StmtContext {
+        &self.held
+    }
+
+    /// A new open, whose build is not known yet.
+    fn hold(&self) {
+        self.counted.store(false, Ordering::Release);
+        self.held.drop_held_warnings();
+    }
+
+    /// The build holds a row.
+    fn count(&self) {
+        self.counted.store(true, Ordering::Release);
+        self.publish();
+    }
+
+    /// Gives the statement what the probe side warned of since.
+    fn publish(&self) {
+        if self.counted.load(Ordering::Acquire) {
+            self.statement.count_held_warnings(&self.held);
+        }
+    }
+}
+
+/// The probe side. Its first page is read while the build runs, as Go's
+/// fetcher reads its first chunk (`fetchProbeSideChunks`), and handed on once
+/// the build is done. Where the build settles the result
+/// (`PlannedJoin::settled_by_empty_build`) only its RU count, no row, warning
+/// or error of it, and no other page is read.
+struct ProbeRead {
+    read: JoinRead,
+    // The first page's read has started, and its result until the probe
+    // takes it.
+    started: bool,
+    first: Option<Result<Option<Page>, ExecError>>,
+    published: Arc<AtomicBool>,
+    // Of a join that an empty build settles: whether this one did, known
+    // once the build is published.
+    settled: Option<Arc<AtomicBool>>,
+    warnings: Option<Arc<ProbeWarnings>>,
+}
+
+impl ProbeRead {
+    /// Reads the first page beside the build.
+    fn read_first(&mut self) {
+        if std::mem::replace(&mut self.started, true) {
+            return;
+        }
+        let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.read.read());
+        self.first = Some(match read {
+            // The run's, whatever the build holds.
+            Err(error) if self.settled.is_none() => {
+                let scope = &self.read.scope;
+                let error = check(&scope.statement).err().unwrap_or(error);
+                scope.outlet.fail_producer(&scope.statement, error);
+                Ok(None)
+            }
+            read => read,
+        });
+    }
+}
+
+impl NativeRead for ProbeRead {
+    fn read(&mut self) -> Result<Option<Page>, ExecError> {
+        if !self.published.load(Ordering::Acquire) {
+            return Err(ExecError::internal("HashJoin probed before publication"));
+        }
+        if let Some(settled) = &self.settled {
+            if settled.load(Ordering::Acquire) {
+                // Go's fetcher takes its first chunk whatever the build
+                // holds: a build that ends before that read does not save it.
+                self.read_first();
+                if self.first.take().is_some() {
+                    check(&self.read.scope.statement)?;
+                }
+                let id = lock(&self.read.reader).id;
+                eprintln!("HASHJOIN probe_skipped id={id} build_rows=0");
+                return Ok(None);
+            }
+        }
+        self.started = true;
+        let page = match self.first.take() {
+            Some(first) => first,
+            None => self.read.read(),
+        };
+        if let Some(warnings) = &self.warnings {
+            warnings.publish();
+        }
+        page
     }
 }
 
@@ -620,126 +495,214 @@ pub(super) fn side_chunks(
     }
 }
 
-pub(in crate::driver::physical_builder) enum BuiltJoin {
-    Delegated(Box<dyn Executor>),
-    Native([Box<dyn Executor>; 2]),
+/// The conditions of the plan's outer side, compiled for this executor.
+struct SideFilter {
+    plan: Arc<selection_pipe::SelectionPlan>,
+    /// Every row goes on, with a flag column (`JoinInput::filter`).
+    flags: bool,
+    pages: SchemaRef,
 }
 
-/// The join over `readers`; its conversions count in `boundary`.
-pub(in crate::driver::physical_builder) fn executor(
-    binding: JoinBinding,
-    mut readers: [Box<dyn Executor>; 2],
-    meta: ExecutorMeta,
-    ctx: &crate::StmtContext,
-    id: i32,
-    reopen: bool,
-    boundary: &Arc<Boundary>,
-) -> Result<BuiltJoin, DriverError> {
-    // A physical TableReader can still be wrapped by a host that buffers or
-    // rebuilds its ranges. Preserve the already-built native children on fallback.
-    if !readers.iter_mut().all(|reader| {
-        reader
-            .union_scan_reader()
-            .and_then(|reader| reader.downcast_mut::<crate::table_reader::TableReaderExecutor>())
-            .is_some_and(|reader| reader.supports_tiforth_input())
-    }) {
-        tiforth_routes::note_as("R42", "hashjoin.input.reader_capability");
-        return Ok(BuiltJoin::Native(readers));
+impl SideFilter {
+    fn of(input: &JoinInput) -> Result<Option<Self>, String> {
+        Ok(input.filter()?.map(|(plan, flags)| Self {
+            plan,
+            flags,
+            pages: input.pages.clone(),
+        }))
     }
-    let [Some(left_fields), Some(right_fields)] = readers
-        .each_ref()
-        .map(|reader| input_fields(reader.as_ref()))
-    else {
-        tiforth_routes::note_as("R42", "hashjoin.input.fields");
-        return Ok(BuiltJoin::Native(readers));
-    };
-    let left_declared = RecordBatchLayout::new(
-        LogicalSchema::new(&left_fields)
-            .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?,
-    );
-    let right_declared = RecordBatchLayout::new(
-        LogicalSchema::new(&right_fields)
-            .map_err(|error| diagnostic(&ctx.statement_memory(), format!("{error:?}")))?,
-    );
+
+    fn pipe(
+        &self,
+        memory: &HostMemory,
+        tasks: usize,
+        config: &ExpressionConfig,
+    ) -> Result<SharedPipeOp<TiForthTypes>, ProgramError> {
+        let pipe =
+            selection_pipe::SelectionPipe::from_bound(self.plan.clone(), memory.clone(), tasks)
+                .with_config(config.clone())?;
+        Ok(Arc::new(if self.flags {
+            pipe.with_flag_column(&self.pages)
+        } else {
+            pipe
+        }))
+    }
+}
+
+/// What the join's conditions read besides its rows, for this execution.
+struct ConditionInputs {
+    parameters: Vec<Scalar<'static>>,
+    /// The outer row's cells, read at each open.
+    correlated: Option<tiforth_binding::CorrelatedCells>,
+    context: Arc<StatementContext>,
+    stmt: crate::StmtContext,
+}
+
+/// The statement error a condition reported, which ends the run.
+type SqlErrorSlot = Arc<Mutex<Option<tidb_terror::MysqlError>>>;
+
+impl ConditionInputs {
+    /// The configuration of one open. A warning goes to the statement as its
+    /// row is evaluated; the first error is kept in `failed`.
+    fn config(&self, failed: &SqlErrorSlot) -> Result<ExpressionConfig, ExecError> {
+        let correlated = self
+            .correlated
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |cells| cells.snapshot())
+            .map_err(|error| diagnostic(&self.stmt.statement_memory(), error))?;
+        let (stmt, failed) = (self.stmt.clone(), failed.clone());
+        let report = move |_: usize, level, condition: RenderedCondition<'_>| {
+            let error = mysql_condition(condition).ok_or(KernelError::TypeMismatch)?;
+            match level {
+                ConditionLevel::Warning => {
+                    stmt.append_mysql_error(tidb_context::WarningLevel::Warning, &error);
+                }
+                ConditionLevel::Error => {
+                    lock(&failed).get_or_insert(error);
+                }
+            }
+            Ok(())
+        };
+        let config = ExpressionConfig::default()
+            .bindings(self.parameters.clone(), correlated)
+            .context(self.context.clone());
+        Ok(reporting(config, &self.stmt, report))
+    }
+}
+
+/// The executor of the HashJoin `plan`, bound as `planned`, over its built
+/// children `inputs`, for an execution of `ctx`'s statement; its probe child
+/// was built with the context of `warnings`, if any. An Apply opens it again
+/// for each outer row (`reopen`). Records its route receipt.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::driver::physical_builder) fn lower(
+    plan: &PhysicalPlan,
+    join: &PhysicalHashJoin,
+    planned: &PlannedJoin,
+    inputs: [Box<dyn Executor>; 2],
+    warnings: Option<Arc<ProbeWarnings>>,
+    meta: ExecutorMeta,
+    reopen: bool,
+    ctx: &crate::StmtContext,
+    state: &mut BuildState,
+) -> Result<Box<dyn Executor>, DriverError> {
+    let id = plan.id();
+    let boundary = Arc::<Boundary>::default();
+    let lists = PlannedJoin::condition_lists(join);
+    let mut executor = executor(id, planned, &lists, inputs, meta, reopen, ctx, &boundary)?;
+    executor.warnings = warnings;
+    executor.stats = state
+        .executor_runtime_stats_source
+        .clone()
+        .filter(|_| planned.v2 && !state.untraced)
+        .map(|source| JoinStats {
+            source,
+            plan_id: id,
+            ga: is_ga_for_hash_join_v2(join),
+        });
+    // Go meters the join it builds: V2's region when the native join here
+    // would be V2 (#refine:#49 B2 PR4).
+    let region = planned
+        .v2
+        .then_some("*join.HashJoinV2Exec.Next")
+        .or_else(|| go_executor_next_region(plan));
+    let executor = RouteStats::default()
+        .boundary(state, &ctx.statement_memory(), id, &boundary)
+        .wrap(Box::new(executor));
+    state.decisions.delegated(plan, &[]);
+    Ok(state.meter_as(plan, executor, ctx.statement_memory(), region))
+}
+
+/// The join `id` over `inputs`, its conditions' values from `lists`, the
+/// expression lists they were bound from; its conversions count in
+/// `boundary`.
+#[allow(clippy::too_many_arguments)]
+fn executor(
+    id: i32,
+    planned: &PlannedJoin,
+    lists: &[&[Expression]],
+    mut inputs: [Box<dyn Executor>; 2],
+    meta: ExecutorMeta,
+    reopen: bool,
+    ctx: &crate::StmtContext,
+    boundary: &Arc<Boundary>,
+) -> Result<SqlHashJoin, DriverError> {
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     let statement = scoped.statement_memory();
-    let spillable = statement.tmp_storage_on_oom();
-    let [left, right] = &binding.inputs;
-    let plan = HashJoinPlan {
-        mode: JoinMode::Inner,
-        build_side: if binding.build == 0 {
-            BuildSide::Left
-        } else {
-            BuildSide::Right
-        },
-        inputs: [left.schema.clone(), right.schema.clone()],
-        keys: Box::new([JoinKey::equal(left.key, right.key)]),
-        conditions: JoinConditions::new([left_declared, right_declared]),
-        output: binding.output.clone(),
-        // TiForth's output over its nullable inputs: every column nullable.
-        // The host receives it under `binding.output_schema`.
-        output_schema: Arc::new(with_plan_nullability(
-            &binding.output_schema,
-            std::iter::repeat(true),
-        )),
-    };
-    let execution = HashJoinExecution {
-        build_tasks: binding.tasks.build_tasks,
-        probe_tasks: binding.tasks.tasks,
-        probe_channels: Box::new([0]),
-        output_rows: NonZeroUsize::new(meta.max_chunk_size()).expect("nonempty host chunks"),
-    };
-    let Ok(template) = HashJoinTemplate::bind(plan, execution, spillable) else {
-        tiforth_routes::note_as("R42", "hashjoin.template");
-        return Ok(BuiltJoin::Native(readers));
-    };
-    for reader in &mut readers {
-        native_reader(reader)
-            .scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
+    let failed = |error: String| diagnostic(&statement, error);
+    for (input, child) in planned.inputs.iter().zip(&inputs) {
+        if !input.reads(child.as_ref()) {
+            return Err(ExecError::internal("TiForth HashJoin input schema mismatch").into());
+        }
     }
-    let JoinBinding {
-        inputs,
-        input_ids,
-        build,
-        output_offsets,
-        output_schema,
-        output: _,
-        tasks,
-        v2,
-        join_type,
-    } = binding;
-    #[cfg(test)]
-    let join_type = JOIN_TYPE_FOR_TEST
-        .with(std::cell::Cell::get)
-        .unwrap_or(join_type);
-    let [left, right] = readers;
-    let [left_id, right_id] = input_ids;
-    let [left_binding, right_binding] = inputs;
-    // Each side's chunks of its reader's rows, as the native join takes
-    // them (`ChildChunks`, `side_chunks`).
-    let [left_chunks, right_chunks] =
-        [0, 1].map(|side| side_chunks(side == build, v2, tasks.build_tasks.get(), &meta));
-    // Input edge `edge`: the plan's left (0) or right (1) child.
-    let make_reader = |reader, id, binding, chunks, edge| {
+    let output_rows = NonZeroUsize::new(meta.max_chunk_size()).expect("nonempty host chunks");
+    let template = planned
+        .template(output_rows, statement.tmp_storage_on_oom())
+        .map_err(failed)?;
+    let [left_filter, right_filter] = planned.inputs.each_ref().map(SideFilter::of);
+    let slots = &planned.slots;
+    let conditions = ConditionInputs {
+        parameters: slots
+            .parameters
+            .values(lists)
+            .map_err(|error| diagnostic(&statement, error))?,
+        correlated: slots
+            .correlated
+            .as_ref()
+            .map(|slots| {
+                slots
+                    .resolve(lists.iter().copied().flatten())
+                    .ok_or_else(|| {
+                        diagnostic(&statement, "a correlated column has no cell in its plan")
+                    })
+            })
+            .transpose()?,
+        context: statement_context(ctx)?,
+        stmt: scoped.clone(),
+    };
+    // A plain TableReader's requests stop with this join's run. A host that
+    // wraps one keeps its own.
+    for input in &mut inputs {
+        let scopes = input
+            .union_scan_reader()
+            .and_then(|reader| reader.downcast_mut::<crate::table_reader::TableReaderExecutor>())
+            .is_some_and(|reader| reader.supports_tiforth_input());
+        if scopes {
+            native_reader(input)
+                .scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
+        }
+    }
+    let (tasks, build) = (planned.tasks, planned.build_index());
+    let [left, right] = inputs;
+    // Each side's chunks of its child's rows, as the native join takes them
+    // (`ChildChunks`, `side_chunks`). Input edge `side`: the plan's left (0)
+    // or right (1) child.
+    let make_reader = |side: usize, child| {
+        let input = &planned.inputs[side];
+        let chunks = side_chunks(side == build, planned.v2, tasks.build_tasks.get(), &meta);
         Arc::new(Mutex::new(Reader {
-            id,
-            binding,
-            native: Source::new(reader, chunks, boundary, edge, Arc::default()),
+            id: input.id,
+            pages: input.pages.clone(),
+            key: input.key,
+            native: Source::new(child, chunks, boundary, side as u32, Arc::default()),
             chunk_tracker: None,
+            max_chunk_size: meta.max_chunk_size(),
             needs_close: false,
         }))
     };
+    let readers = [make_reader(0, left), make_reader(1, right)];
+    let ids = planned.inputs.each_ref().map(|input| input.id);
     eprintln!(
-        "HASHJOIN binding id={id} left={left_id} right={right_id} build={} output={output_offsets:?}",
-        input_ids[build]
+        "HASHJOIN binding id={id} left={} right={} build={} {}",
+        ids[0],
+        ids[1],
+        ids[build],
+        planned.describe()
     );
     // Several tasks only (B2 PR3's convention): one-task traces are unchanged.
     let (build_tasks, probe_tasks) = (tasks.build_tasks.get(), tasks.tasks.get());
     if build_tasks > 1 || probe_tasks > 1 {
-        eprintln!(
-            "HASHJOIN tasks id={id} build_tasks={build_tasks} probe_tasks={probe_tasks} ordered={}",
-            tasks.ordered
-        );
+        eprintln!("HASHJOIN tasks id={id} build_tasks={build_tasks} probe_tasks={probe_tasks}");
         let probe = (probe_tasks > 1)
             .then(|| format!(" tasks={probe_tasks}"))
             .unwrap_or_default();
@@ -748,59 +711,95 @@ pub(in crate::driver::physical_builder) fn executor(
             .unwrap_or_default();
         sql_proof_trace!("TiForth experimental SQL HashJoin tasks id={id}{probe}{build}");
     }
-    Ok(BuiltJoin::Delegated(Box::new(SqlHashJoin {
-        readers: [
-            make_reader(left, left_id, left_binding, left_chunks, 0),
-            make_reader(right, right_id, right_binding, right_chunks, 1),
-        ],
+    Ok(SqlHashJoin {
+        readers,
+        filters: [left_filter.map_err(failed)?, right_filter.map_err(failed)?],
+        conditions,
         id,
         build,
-        output_schema,
+        output_schema: planned.output_schema.clone(),
         template: Arc::new(template),
-        statement,
+        statement: statement.clone(),
+        tracker: None,
         reopened: reopen.then(ReopenRounds::default),
         spill: None,
+        handed_on: Arc::default(),
         meta,
+        opened: false,
         run: None,
+        producer: None,
         tcp_probe: None,
         tasks,
-        v2,
-        join_type,
+        v2: planned.v2,
+        settled_by_empty_build: planned.settled_by_empty_build(),
+        warnings: None,
+        limits_probe: planned.limits_probe(),
+        required: Arc::default(),
         read_charge: Arc::default(),
         boundary: boundary.clone(),
-    })))
+        stats: None,
+        times: None,
+    })
 }
 
 struct SqlHashJoin {
     readers: [Arc<Mutex<Reader>>; 2],
+    filters: [Option<SideFilter>; 2],
+    conditions: ConditionInputs,
     id: i32,
     build: usize,
-    // Build and probe tasks, and the probe-order release (`bind`).
+    // Build and probe tasks.
     tasks: TaskPlan,
     output_schema: SchemaRef,
     template: Arc<HashJoinTemplate>,
     statement: crate::StatementMemory,
+    // The join's memory under its plan id, of which EXPLAIN ANALYZE shows
+    // the peak, over every open.
+    tracker: Option<Arc<tidb_memory::Tracker>>,
     reopened: Option<ReopenRounds>,
     spill: Option<Arc<NativeSpill>>,
+    // `TracedProbe::handed_on`, this open's.
+    handed_on: Arc<AtomicUsize>,
     meta: ExecutorMeta,
+    opened: bool,
     run: Option<StatementRound>,
+    // The run's producer until the first Next, which starts it, as Go's
+    // joins start their workers.
+    producer: Option<BoxFuture<'static, Result<(), ExecError>>>,
     tcp_probe: Option<Arc<Probe>>,
-    // The native join is V2 (`bind`'s `use_v2`).
+    // The native join is V2.
     v2: bool,
-    // The plan's join type (`bind`: inner).
-    join_type: LogicalJoinType,
+    // `PlannedJoin::settled_by_empty_build` and `limits_probe`.
+    settled_by_empty_build: bool,
+    warnings: Option<Arc<ProbeWarnings>>,
+    limits_probe: bool,
+    // The rows the last Next asked for.
+    required: Arc<AtomicUsize>,
     // The rows the join read and its next `Next` charges as its input
     // (`JoinRead::charge`).
     read_charge: Arc<AtomicUsize>,
     // The join's conversions in and out, which its root reports
     // (`RouteStats::boundary`).
     boundary: Arc<Boundary>,
+    // What a V2 join registers at Close, and this open's times.
+    stats: Option<JoinStats>,
+    times: Option<Arc<JoinTimes>>,
 }
 
 impl SqlHashJoin {
-    /// The probe tasks release their outputs in probe-input order.
-    fn ordered_tasks(&self) -> bool {
-        self.tasks.ordered && self.tasks.tasks.get() > 1
+    /// Starts the run, once for each open.
+    fn start(&mut self) -> Result<(), ExecError> {
+        let run = self
+            .run
+            .as_mut()
+            .ok_or_else(|| ExecError::internal("TiForth HashJoin is not open"))?;
+        if let Some(producer) = self.producer.take() {
+            if let Some(times) = &self.times {
+                times.start();
+            }
+            run.spawn(producer);
+        }
+        Ok(())
     }
 }
 
@@ -808,10 +807,18 @@ impl Executor for SqlHashJoin {
     fn open(&mut self) -> Result<(), ExecError> {
         self.close()?;
         check(&self.statement)?;
+        self.opened = true;
+        if let Some(warnings) = &self.warnings {
+            warnings.hold();
+        }
         self.tcp_probe = Probe::new(&self.statement);
-        let memory = tidb_tiforth_statement::bind_page(&self.statement)
-            .map_err(|error| diagnostic(&self.statement, error))?;
         let id = self.id;
+        let tracker = self
+            .tracker
+            .get_or_insert_with(|| self.statement.operator_tracker(i64::from(id)))
+            .clone();
+        let memory = tidb_tiforth_statement::bind_page_on(&self.statement, tracker.clone())
+            .map_err(|error| diagnostic(&self.statement, error))?;
         let build = self.build;
         let probe = 1 - build;
         let output_rows =
@@ -830,10 +837,13 @@ impl Executor for SqlHashJoin {
             .then(|| self.statement.clone());
         let build_tasks = self.tasks.build_tasks;
         let probe_tasks = self.tasks.tasks;
-        let ordered = self.ordered_tasks();
+        self.times = self.stats.as_ref().map(|stats| stats.times(&self.tasks));
+        let times = self.times.clone();
+        let ends = times.clone();
         let trace = move |stage| GroupTrace {
             id,
             stage,
+            times: times.clone(),
             #[cfg(any(test, feature = "tiforth-count-test"))]
             fail_build: fail_build.clone(),
         };
@@ -858,7 +868,24 @@ impl Executor for SqlHashJoin {
             let host = run.host("tidb-tiforth-hashjoin-reader", 2);
             (run, host)
         };
+        self.run = Some(run);
         self.spill.clone_from(&spill);
+        // Both children open before either is read, as Go's joins open
+        // theirs, and after the round renewed the readers' scope.
+        for reader in &self.readers {
+            lock(reader).open(&self.statement, id, &tracker)?;
+        }
+        let failed = SqlErrorSlot::default();
+        let config = self.conditions.config(&failed)?;
+        let filter = |side: usize, tasks: NonZeroUsize| {
+            self.filters[side]
+                .iter()
+                .map(|filter| filter.pipe(&memory, tasks.get(), &config))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| diagnostic(&self.statement, error))
+        };
+        let build_filter = filter(build, build_tasks)?;
+        let probe_filter = filter(probe, probe_tasks)?;
         let published = Arc::new(AtomicBool::new(false));
         // `Source::read` counts no read toward any Next, but the native join
         // charges its children's rows to its own Next: V1 every build and
@@ -868,48 +895,35 @@ impl Executor for SqlHashJoin {
         // the probe fetcher's later reads inherit none). Each read adds its
         // page's rows here and the join's next `Next` charges them.
         self.read_charge = Arc::default();
-        // A build that delivered no row ends the probe side before its first
-        // read, where the join type's output is then empty: as native V1,
-        // which reads no probe row then. Native V2 reads the probe's first
-        // chunk first; the route reads none.
-        let built_rows = Arc::new(AtomicUsize::new(0));
-        let empty_build_ends =
-            empty_build_empties_output(self.join_type).then_some(built_rows.clone());
-        let input = |side: usize, published: Option<Arc<AtomicBool>>| {
-            let charge_first_only = self.v2 && published.is_some();
-            let probe = published.is_some();
-            host.input::<JoinTypes>(
-                "tidb-hashjoin-reader",
-                Arc::new(Mutex::new(JoinRead {
-                    reader: self.readers[side].clone(),
-                    memory: memory.clone(),
-                    scope: host.reader_scope().clone(),
-                    published,
-                    charge: Some(self.read_charge.clone()),
-                    charge_first_only,
-                    built_rows: (!probe).then(|| built_rows.clone()),
-                    empty_build_ends: empty_build_ends.clone().filter(|_| probe),
-                    probe_skipped: false,
-                })),
-            )
+        let read = |side: usize| JoinRead {
+            reader: self.readers[side].clone(),
+            memory: memory.clone(),
+            scope: host.reader_scope().clone(),
+            charge: Some(self.read_charge.clone()),
+            charge_first_only: self.v2 && side == probe,
+            required: (self.limits_probe && side == probe).then(|| self.required.clone()),
         };
-        let build_source = input(build, None);
-        let probe_source = input(probe, Some(published.clone()));
-        if ordered {
-            // V1's probe order, as PR3's ordered projection: each probe page
-            // carries its read number, and the outlet releases the probe
-            // tasks' outputs in that order. The restore stage after probing
-            // (a spill) holds no number: its rows go to the outlet's
-            // unsequenced tail, after every probe input ended.
-            host.release_in_order(probe_tasks.get());
-            probe_source.in_order();
-        }
+        let build_source =
+            host.input::<TiForthTypes>("tidb-hashjoin-reader", Arc::new(Mutex::new(read(build))));
+        let settled = Arc::new(AtomicBool::new(false));
+        let probe_read = Arc::new(Mutex::new(ProbeRead {
+            read: read(probe),
+            started: false,
+            first: None,
+            published: published.clone(),
+            settled: self.settled_by_empty_build.then(|| settled.clone()),
+            warnings: self.warnings.clone(),
+        }));
+        let probe_source = host.input::<TiForthTypes>("tidb-hashjoin-reader", probe_read.clone());
         let accepted = self.tcp_probe.clone().map(|tcp_probe| {
             Arc::new(move |rows| tcp_probe.accepted(rows)) as Arc<dyn Fn(usize) + Send + Sync>
         });
-        let result = host.outlet::<JoinTypes>(probe_tasks.get(), &memory, accepted);
+        let result = host.outlet::<TiForthTypes>(probe_tasks.get(), &memory, accepted);
         let statement = host.statement().clone();
         let template = self.template.clone();
+        let warnings = self.warnings.clone();
+        self.handed_on = Arc::default();
+        let handed_on = self.handed_on.clone();
         let producer = async move {
             let produced = async {
                 let spilling = spill.map(|service| {
@@ -947,57 +961,72 @@ impl Executor for SqlHashJoin {
                         }),
                     }
                 });
-                let join = Arc::new(template.instance(memory, Default::default(), spilling)?);
-                let context = context::<JoinTypes>();
+                host.read_ahead(move || lock(&probe_read).read_first())?;
+                let join = Arc::new(template.instance(memory, config, spilling)?);
+                let context = context::<TiForthTypes>();
                 let pipeline = Pipeline::new(
                     "join-build",
-                    vec![PipelineChannel::new(build_source, vec![])],
+                    vec![PipelineChannel::new(build_source, build_filter)],
                     Arc::new(TracedBuild {
                         join: join.clone(),
                         trace: trace(Stage::Build),
                     }),
                 );
                 host.run(&pipeline, build_tasks.get(), &context).await?;
+                let done = join.is_settled()?;
+                settled.store(done, Ordering::Release);
+                if let (false, Some(warnings)) = (done, &warnings) {
+                    warnings.count();
+                }
                 let probe = join.probe()?;
                 drop(pipeline);
                 drop(join);
-                // The probe side opens only after the actual publish
-                // continuation succeeds.
+                // The probe side goes on past its first page only after the
+                // actual publish continuation succeeds.
                 published.store(true, Ordering::Release);
+                if let Some(times) = &ends {
+                    times.built();
+                }
                 eprintln!("HASHJOIN published id={id}");
+                let mut pipes = probe_filter;
+                pipes.push(Arc::new(TracedProbe {
+                    probe,
+                    trace: trace(Stage::Probe),
+                    handed_on,
+                }));
                 let pipeline = Pipeline::new(
                     "join-probe",
-                    vec![PipelineChannel::new(
-                        probe_source,
-                        vec![Arc::new(TracedProbe {
-                            probe,
-                            trace: trace(Stage::Probe),
-                        })],
-                    )],
+                    vec![PipelineChannel::new(probe_source, pipes)],
                     result,
                 );
                 // The restore stage after probing runs at this DOP too.
                 host.run(&pipeline, probe_tasks.get(), &context).await?;
-                Ok::<(), JoinError>(())
+                if let Some(times) = &ends {
+                    times.probed();
+                }
+                Ok::<(), ArrowError>(())
             }
             .await;
             host.join().await;
-            produced.map_err(|error| diagnostic(host.statement(), error.to_string()))
+            produced.map_err(|error| {
+                lock(&failed)
+                    .take()
+                    .map(ExecError::Mysql)
+                    .unwrap_or_else(|| run_error(host.statement(), error))
+            })
         };
-        run.spawn(producer);
-        self.run = Some(run);
+        self.producer = Some(producer.boxed());
         Ok(())
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        self.required.store(req.required_rows(), Ordering::Release);
+        self.start()?;
         if let Some(tcp_probe) = &self.tcp_probe {
             tcp_probe.before_first_fetch()?;
         }
         req.grow_and_reset(self.meta.max_chunk_size());
-        let run = self
-            .run
-            .as_mut()
-            .ok_or_else(|| ExecError::internal("TiForth HashJoin is not open"))?;
+        let run = self.run.as_mut().expect("a started run");
         let result = run.write_next(
             PageOutput::original(&self.output_schema),
             self.meta.ret_field_types(),
@@ -1020,31 +1049,31 @@ impl Executor for SqlHashJoin {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        let Some(run) = self.run.take() else {
+        if !std::mem::take(&mut self.opened) {
             return Ok(());
-        };
-        if let Some(rows) = run.ordered_tail_rows() {
-            // The rows the restore after probing delivered after every
-            // probe input, out of V1's probe order.
-            eprintln!("HASHJOIN ordered_tail id={} rows={rows}", self.id);
-            sql_proof_trace!(
-                "TiForth experimental SQL HashJoin ordered_tail id={} rows={rows}",
-                self.id
-            );
         }
-        drop(run);
+        // A producer no Next started holds the run's host.
+        self.producer = None;
+        self.run = None;
+        if let (Some(stats), Some(times)) = (&self.stats, self.times.take()) {
+            stats.register(&times);
+        }
         let joined = self.reopened.as_ref().map_or(Ok(()), ReopenRounds::wait);
         let close = |reader: &Arc<Mutex<Reader>>| {
             tidb_driver_error::panic_recovery::recover_executor_panic(|| lock(reader).close())
         };
         let left = close(&self.readers[0]);
         let right = close(&self.readers[1]);
+        if let Some(warnings) = &self.warnings {
+            warnings.publish();
+        }
         if let Some(service) = self.spill.take() {
             service.drain();
             let (writes, reads, peak, live) = service.stats();
             eprintln!(
-                "HASHJOIN spill id={} writes={writes} reads={reads} peak={peak} live={live}",
-                self.id
+                "HASHJOIN spill id={} writes={writes} reads={reads} peak={peak} live={live} before_restore={}",
+                self.id,
+                self.handed_on.load(Ordering::Relaxed)
             );
         }
         let account = self.statement.tiforth_account();
@@ -1110,27 +1139,106 @@ fn spill_target(value: Result<String, std::env::VarError>) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{native_projection, CopSnapshot, ScriptedCop};
     use super::*;
+    use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
 
-    // The probe side ends on an empty build only for a join type whose
-    // output is then necessarily empty: today the inner join alone. A join
-    // type bound later must not inherit the short-circuit.
+    /// A child of `rows` rows `(n, n)`, which notes what each Next asks for.
+    struct Numbers {
+        meta: ExecutorMeta,
+        rows: i64,
+        at: i64,
+        asked: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl Executor for Numbers {
+        fn open(&mut self) -> Result<(), ExecError> {
+            self.at = 0;
+            Ok(())
+        }
+
+        fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+            lock(&self.asked).push(req.required_rows());
+            req.reset();
+            while self.at < self.rows && req.num_rows() < req.required_rows() {
+                req.append_int64(0, self.at);
+                req.append_int64(1, self.at);
+                self.at += 1;
+            }
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), ExecError> {
+            Ok(())
+        }
+
+        fn schema(&self) -> &Schema {
+            self.meta.schema()
+        }
+
+        fn ret_field_types(&self) -> &[FieldType] {
+            self.meta.ret_field_types()
+        }
+
+        fn init_cap(&self) -> usize {
+            self.meta.init_cap()
+        }
+
+        fn max_chunk_size(&self) -> usize {
+            self.meta.max_chunk_size()
+        }
+
+        fn new_chunk(&self) -> Chunk {
+            self.meta.new_chunk()
+        }
+    }
+
+    /// The probe side reads what the join's parent asked for where the join
+    /// outputs its every row (`PlannedJoin::limits_probe`), and whole chunks
+    /// elsewhere and on the build side.
     #[test]
-    fn only_an_inner_join_ends_its_probe_on_an_empty_build() {
-        use LogicalJoinType::*;
-        for join_type in [
-            Inner,
-            LeftOuter,
-            RightOuter,
-            Semi,
-            AntiSemi,
-            LeftOuterSemi,
-            AntiLeftOuterSemi,
-        ] {
-            assert_eq!(
-                empty_build_empties_output(join_type),
-                join_type == Inner,
-                "{join_type:?}"
+    fn a_limited_probe_reads_what_the_parent_asked_for() {
+        let cop = ScriptedCop(Arc::new(Mutex::new(std::sync::mpsc::channel().1)));
+        let store =
+            ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+                .with_client(Arc::new(cop));
+        let ctx = crate::StmtContext::for_query_with_memory(crate::StatementMemory::default())
+            .with_txn_store(Box::new(store));
+        for (mode, limited) in [(JoinMode::ProbeOuter, true), (JoinMode::Inner, false)] {
+            let (_, _, meta) = native_projection(&ctx);
+            let asked = [0, 1].map(|_| Arc::<Mutex<Vec<usize>>>::default());
+            let [left, right] = [(4, 0), (64, 1)].map(|(rows, side)| {
+                Box::new(Numbers {
+                    meta: meta.clone(),
+                    rows,
+                    at: 0,
+                    asked: asked[side].clone(),
+                }) as Box<dyn Executor>
+            });
+            let planned = PlannedJoin::inner_for_test(
+                [(1, left.as_ref()), (2, right.as_ref())],
+                1,
+                [InputColumn::left(0), InputColumn::right(0)],
+            )
+            .with_mode(mode);
+            let max = meta.max_chunk_size();
+            let boundary = Arc::default();
+            let inputs = [left, right];
+            let mut join =
+                executor(3, &planned, &[], inputs, meta, false, &ctx, &boundary).unwrap();
+            join.open().unwrap();
+            let mut req = join.new_chunk();
+            req.set_required_rows(3, max);
+            join.next(&mut req).unwrap();
+            assert_eq!(req.num_rows(), 3, "limited={limited}");
+            join.close().unwrap();
+            let [build, probe] = asked.map(|asked| std::mem::take(&mut *lock(&asked)));
+            assert!(build.iter().all(|&rows| rows == max), "{build:?}");
+            let expected = if limited { 3 } else { max };
+            assert!(!probe.is_empty());
+            assert!(
+                probe.iter().all(|&rows| rows == expected),
+                "limited={limited}: {probe:?}"
             );
         }
     }

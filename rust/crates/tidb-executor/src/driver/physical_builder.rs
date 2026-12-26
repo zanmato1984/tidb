@@ -98,6 +98,9 @@ mod tiforth_hashjoin_child_spill_tests;
 #[path = "tiforth_index_join_inner_tests.rs"]
 mod tiforth_index_join_inner_tests;
 #[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_join_tests.rs"]
+mod tiforth_join_tests;
+#[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_reopened_route_tests.rs"]
 mod tiforth_reopened_route_tests;
 #[path = "tiforth_route_edge.rs"]
@@ -123,8 +126,6 @@ use tiforth_route_edge::{child_edge, Open, Pull, Role, RouteEdge, RouteSet};
 use tiforth_route_edge::{is_leaf_reader, Route, RoutePolicy};
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_projection::check_first_row_product;
-#[cfg(all(test, feature = "tiforth"))]
-pub(crate) use tiforth_sql_projection::hashjoin::route_join_type_for_test;
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_projection::{
     kept_read_probe, native_reads_here, run_steps_off_writer, run_steps_on_writer,
@@ -3930,9 +3931,8 @@ fn build_join_over_children(
 }
 
 /// Go `buildHashJoin`'s choice of `HashJoinV2Exec`: the session switch
-/// on, V2 supported in this build, and the join one V2 runs. The TiForth
-/// HashJoin route takes its order rule from this same value
-/// (`tiforth_tasks`).
+/// on, V2 supported in this build, and the join one V2 runs. A TiForth
+/// HashJoin takes its order rule from this same value (`tiforth_tasks`).
 fn native_hash_join_uses_v2(
     join: &tidb_planner_core_operator_physicalop::PhysicalHashJoin,
     ctx: &crate::StmtContext,
@@ -6300,6 +6300,10 @@ fn build_cte(
     {
         return cte_reader(plan, cte, producer, ctx);
     }
+    // The first reader built builds the producer of them all, so its warnings
+    // are the statement's even where that reader's are held back.
+    let shared = ctx.without_held_warnings();
+    let ctx = &shared;
     if state.cte_slots.contains_key(&id_for_storage) {
         return Err(DriverError::unsupported(format!(
             "producer should already be set up by CTEExec(id: {})",
@@ -7110,8 +7114,6 @@ fn build_with_state(
         TiForthMark::Unplanned | TiForthMark::Host { .. } => {}
     }
     let edge_to = |child: &PhysicalPlan, role: Role| child_edge(plan, child, role, edge, here);
-    #[cfg(feature = "tiforth")]
-    let hashjoin_root = here.contains(Route::HashJoin);
     let executor: Box<dyn Executor> = match plan {
         PhysicalPlan::Shuffle(shuffle) => {
             // Go `ShuffleExec.Open` registers its concurrency.
@@ -7391,86 +7393,6 @@ fn build_with_state(
         PhysicalPlan::Window(window) => build_window(plan, window, catalog, ctx, state, edge),
         PhysicalPlan::HashJoin(join) => {
             let use_v2 = native_hash_join_uses_v2(join, ctx);
-            #[cfg(feature = "tiforth")]
-            let binding = hashjoin_root
-                .then(|| {
-                    tiforth_routes::forget();
-                    let binding = tiforth_sql_projection::hashjoin::bind(plan, join, ctx, use_v2);
-                    if binding.is_none() {
-                        state.decisions.native_declined(plan, "R41");
-                    }
-                    binding
-                })
-                .flatten();
-            #[cfg(feature = "tiforth")]
-            if let Some(binding) = binding {
-                use tiforth_sql_projection::hashjoin::{executor, BuiltJoin};
-                let [left_plan, right_plan] = plan.children() else {
-                    unreachable!("the bound join has two children");
-                };
-                let left = build_with_state(
-                    left_plan,
-                    catalog,
-                    ctx,
-                    state,
-                    edge_to(left_plan, Role::HashJoinRoute { index: 0 }),
-                )?;
-                let right = build_with_state(
-                    right_plan,
-                    catalog,
-                    ctx,
-                    state,
-                    edge_to(right_plan, Role::HashJoinRoute { index: 1 }),
-                )?;
-                let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-                let [left, right] = match executor(
-                    binding,
-                    [left, right],
-                    meta(ctx, plan, plan_schema(plan)?),
-                    ctx,
-                    plan.id(),
-                    state.reopen_apply_inner,
-                    &boundary,
-                )? {
-                    BuiltJoin::Delegated(executor) => {
-                        // Go meters the join it builds: V2's region when the
-                        // native join here would be V2 (#refine:#49 B2 PR4).
-                        let region = use_v2
-                            .then_some("*join.HashJoinV2Exec.Next")
-                            .or_else(|| go_executor_next_region(plan));
-                        let executor = tiforth_route_stats::RouteStats::default()
-                            .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
-                            .wrap(executor);
-                        state.decisions.delegated(plan, &[]);
-                        return Ok(state.meter_as(plan, executor, ctx.statement_memory(), region));
-                    }
-                    BuiltJoin::Native(readers) => {
-                        state.decisions.native_declined(plan, "R42");
-                        readers
-                    }
-                };
-                // The binder only offers two native TableReaders, which
-                // cannot enter the opt-in grouped COUNT path.
-                if use_v2 {
-                    let executor = build_hash_join_v2_from_child_execs(
-                        plan,
-                        join,
-                        left,
-                        right,
-                        ctx,
-                        !state.untraced,
-                    )?
-                    .into_executor(ctx);
-                    return Ok(state.meter_as(
-                        plan,
-                        executor,
-                        ctx.statement_memory(),
-                        Some("*join.HashJoinV2Exec.Next"),
-                    ));
-                }
-                let executor = build_hash_join_from_child_execs(plan, join, left, right, ctx)?;
-                return Ok(state.meter(plan, Box::new(executor), ctx.statement_memory()));
-            }
             if use_v2 {
                 return build_hash_join_v2(plan, join, catalog, ctx, state, edge).map(|executor| {
                     state.meter_as(
