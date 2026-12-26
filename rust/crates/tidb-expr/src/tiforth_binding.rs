@@ -2835,6 +2835,37 @@ mod tests {
         Expression::Column(col)
     }
 
+    /// The outputs of `row` in a SELECT, where a cut value is a warning, and
+    /// the codes it warned with.
+    fn execute_in_statement<'a>(
+        program: &'a Programs,
+        row: &[Scalar<'a>],
+    ) -> (Vec<Scalar<'a>>, Vec<u16>) {
+        let statement =
+            tiforth_functions::statement::StatementContext::try_from(StatementSettings {
+                flags: KnownSourceFlags::try_from_raw(RawSourceFlags {
+                    conversion_flags_raw:
+                        tiforth_types::statement::conversion_flags::FLAG_TRUNCATE_AS_WARNING,
+                    ..PLANNING.flags.raw()
+                })
+                .unwrap(),
+                ..PLANNING.clone()
+            })
+            .unwrap();
+        let mut codes = Vec::new();
+        let mut context = tiforth_functions::scalar::EvalContext {
+            statement: &statement,
+            report: &mut |_, _, condition: tiforth_types::statement::RenderedCondition<'_>| {
+                codes.push(condition.template.mysql_code);
+                Ok(())
+            },
+        };
+        let values = program
+            .execute_row_with_context(row, 0, &mut context)
+            .unwrap();
+        (values, codes)
+    }
+
     fn special_form(name: &str, args: Vec<Expression>) -> Expression {
         let mut expr = new_function(
             &Context,
@@ -4051,6 +4082,8 @@ mod tests {
     /// NULL. A DOUBLE UNSIGNED is a DOUBLE.
     #[test]
     fn a_call_reads_an_operand_as_go_evaluates_it() {
+        use crate::builtin::UnfoldedBuildContext;
+        use crate::builtin_cast::build_cast_function;
         use FieldTypeCode::{Double, Enum, Float, LongLong, Null, VarString};
         let types = [
             FieldType::new(Enum).with_elems(["a", "b"]),
@@ -4067,10 +4100,8 @@ mod tests {
             |value, code| Expression::Constant(Constant::new(value, FieldType::new(code)));
         let mut roots = [
             special_form("bitneg", vec![column(0)]),
-            special_form(
-                "concat",
-                vec![column(1), constant(Datum::new_string_datum(""), VarString)],
-            ),
+            build_cast_function(&UnfoldedBuildContext, column(1), FieldType::new(VarString))
+                .unwrap(),
             special_form("mul", vec![column(2), constant(Datum::Real(2.0), Double)]),
             special_form("ifnull", vec![column(3), constant(Datum::Int(9), LongLong)]),
             column(3),
@@ -4096,7 +4127,8 @@ mod tests {
             Scalar::F64(Some(4.5)),
             null,
         ];
-        let values = program.execute_row(&row).unwrap();
+        let (values, codes) = execute_in_statement(&program, &row);
+        assert!(codes.is_empty(), "{codes:?}");
         assert_eq!(values[0], Scalar::U64(Some(!2)));
         assert_eq!(values[1].as_bytes().unwrap(), Some(&b"1.1"[..]));
         assert_eq!(values[2], Scalar::F64(Some(9.0)));
@@ -4163,10 +4195,12 @@ mod tests {
                 Scalar::I64(Some(1999)),
                 Scalar::I64(Some(20_240_229)),
             ];
-            let values = program.execute_row(&row).unwrap();
+            let (values, codes) = execute_in_statement(&program, &row);
             assert_eq!(values[0], Scalar::I64(Some(20_240_229)));
             assert_eq!(values[1], Scalar::I64(Some(chosen)));
-            assert_eq!(values[2].as_bytes().unwrap(), Some(&b"20240229"[..]));
+            // Go cuts the text at the width of a YEAR, with a warning.
+            assert_eq!(values[2].as_bytes().unwrap(), Some(&b"2024"[..]));
+            assert_eq!(codes, [1406]);
             assert_eq!(values[3], Scalar::I64(Some(20_240_229)));
         }
     }

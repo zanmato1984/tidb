@@ -9912,15 +9912,19 @@ fn a_union_pulls_each_child_into_its_workers_chunk_like_go() {
     session.run("CREATE TABLE u (a INT, b INT, KEY(a))").unwrap();
     session.run("INSERT INTO u SELECT a, b FROM t WHERE a <= 50").unwrap();
     let union = "SELECT * FROM t UNION ALL SELECT a, b, 'x', 1.0 FROM u";
+    let answer = row_text(session.run(union));
+    assert_eq!(answer.len(), 250);
+    assert_eq!(answer.iter().filter(|row| row[2] == "x").count(), 50);
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively("tests_explain::a_union_pulls_each_child_into_its_workers_chunk_like_go") {
+        return;
+    }
     let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {union}")));
     let projection = rows
         .iter()
         .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == "Projection_10")
         .unwrap_or_else(|| panic!("{rows:?}"));
     assert_eq!(projection[7], "29.6 KB", "{rows:?}");
-    let answer = row_text(session.run(union));
-    assert_eq!(answer.len(), 250);
-    assert_eq!(answer.iter().filter(|row| row[2] == "x").count(), 50);
 }
 
 /// Go's `rowTableBuilder.preAllocForSegments` (the v2 hash join) charges each row's raw data,
