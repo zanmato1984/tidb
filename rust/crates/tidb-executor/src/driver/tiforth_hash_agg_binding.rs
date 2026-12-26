@@ -6,6 +6,7 @@ use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
 use arrow_schema::{ArrowError, SchemaRef};
 use tidb_datatype::Datum;
 use tidb_expr::tiforth_binding::{field_type, nullable, result_type};
+use tidb_expression_aggregation::AggDescError;
 use tiforth_functions::aggregate::{AggregateCall, CutReport, GroupConcatArgument};
 use tiforth_host_binding::{
     bind_aggregate, bind_approx_count_distinct, bind_approx_percentile, bind_group_concat,
@@ -355,8 +356,10 @@ fn group_concat(
     .map_err(|decline| refused(name, format!("{decline:?}")))
 }
 
-/// APPROX_PERCENTILE of a column at its constant percentage, which the planner
-/// checked against [1, 100]. As in Go, DISTINCT changes nothing.
+/// APPROX_PERCENTILE of a column at its constant percentage. As in Go,
+/// DISTINCT changes nothing. The planner checks the percentage against
+/// [1, 100], but a cached plan takes each execution's: one over 100 selects
+/// the last value, as 100 does, and one that selects none fails as planned.
 fn approx_percentile(
     descriptor: &AggFuncDesc,
     mode: AggregateMode,
@@ -370,13 +373,16 @@ fn approx_percentile(
         return Err(refused(name, format!("mode {mode:?}")));
     }
     let value = slot(value).ok_or_else(|| refused(name, "its value is no input column"))?;
-    let Ok((percent @ 1..=100, false)) =
-        tidb_expression_aggregation::approx_percentile_percent(percent, ctx)
-    else {
-        // A percentage of a later execution than the one that was planned.
-        tiforth_routes::note("aggregate.call:approx_percentile");
-        return Err(Unbound::Gap);
+    let percent = match tidb_expression_aggregation::approx_percentile_percent(percent, ctx) {
+        Ok((_, true)) => Err(AggDescError::ApproxPercentileNullPercentage),
+        Ok((percent @ ..=0, _)) => Err(AggDescError::ApproxPercentileOutOfRange(percent)),
+        Ok((percent, _)) => Ok(percent.min(100)),
+        Err(error) => Err(error),
     };
+    let percent = percent.map_err(|error| {
+        let error = tidb_terror::MysqlError::unknown(error.to_string());
+        Unbound::Raised(DriverError::Mysql(error))
+    })?;
     let result = tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type);
     bind_approx_percentile(value, percent, &result)
         .map_err(|decline| refused(name, format!("{decline:?}")))

@@ -208,6 +208,42 @@ fn json_aggregates_raise_go_errors() {
     }
 }
 
+/// Go checks the percentage where it plans. A cached plan takes a later
+/// execution's: one over 100 selects the last value.
+#[test]
+fn a_cached_plan_takes_each_executions_percentage() {
+    let mut session = fixture();
+    session
+        .run(
+            "PREPARE p FROM 'SELECT /*+ HASH_AGG() */ k, APPROX_PERCENTILE(id, ?) \
+                 FROM a GROUP BY k ORDER BY k'",
+        )
+        .unwrap();
+    for (percent, expected) in [(50, ["2", "4"]), (100, ["3", "5"]), (1000, ["3", "5"])] {
+        session.run(&format!("SET @p = {percent}")).unwrap();
+        let (result, routes) =
+            tidb_executor::driver::capture_routes(|| session.run("EXECUTE p USING @p"));
+        assert_eq!(
+            row_text(result),
+            [["1", expected[0]], ["2", expected[1]]],
+            "{percent}"
+        );
+        assert_tiforth_route(&routes, "HashAgg");
+    }
+    assert_eq!(
+        row_text(session.run("SELECT @@last_plan_from_cache")),
+        [["1"]]
+    );
+    for (percent, text) in [
+        ("0", "Percentage value 0 is out of range [1, 100]"),
+        ("-1", "Percentage value -1 is out of range [1, 100]"),
+        ("NULL", "APPROX_PERCENTILE: Percentage value cannot be NULL"),
+    ] {
+        session.run(&format!("SET @p = {percent}")).unwrap();
+        assert_err(session.run("EXECUTE p USING @p"), 1105, text);
+    }
+}
+
 /// DECIMAL quotients keep digits past their scale. A JSON member rounds them
 /// as Go's `MyDecimal.ToFloat64`; a percentile keeps them for its parent.
 /// BIT values are opaque.
