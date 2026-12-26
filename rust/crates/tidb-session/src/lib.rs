@@ -568,6 +568,8 @@ pub struct Session {
     /// (Go activates them in `Auth`); `SET ROLE` replaces the set wholesale.
     /// This connection's lock references over the domain/server lock service.
     advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession,
+    /// The internal advisory-lock INSERT can be cancelled by its external caller.
+    advisory_lock_wait: Option<tidb_txnkv::rpc::UnaryCancellation>,
     /// Go `session.lockedTables`: the tables this session holds a
     /// `LOCK TABLES` lock on, by table ID ([`crate::table_lock`]).
     locked_tables: tidb_sessionctx::SessionTableLocks,
@@ -1053,6 +1055,7 @@ impl Session {
             pending_plan_cache_refusal: None,
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
+            advisory_lock_wait: None,
             locked_tables: tidb_sessionctx::SessionTableLocks::default(),
             selected_lock_keys: None,
             autocommit_pessimistic_statement: false,
@@ -1293,7 +1296,7 @@ impl Drop for Session {
         if let Some(collector) = &self.stats_collector {
             collector.delete();
         }
-        self.advisory_locks.release_all();
+        self.advisory_locks.close();
         // Go `session.Close`'s `WithdrawAllPreparedStmt`.
         self.vars.withdraw_all_prepared_stmt();
     }
@@ -2847,6 +2850,16 @@ impl Session {
         self.node().set_store_send_hook(hook);
     }
 
+    /// Rewrites each coprocessor response this session's store sends before
+    /// the client receives it (`None` removes the hook).
+    #[cfg(test)]
+    pub(crate) fn set_store_cop_response_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreCopResponseHook>,
+    ) {
+        self.node().set_store_cop_response_hook(hook);
+    }
+
     /// The committed value of one raw key in this session's store.
     #[cfg(test)]
     pub(crate) fn get_store_key_for_test(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
@@ -3268,6 +3281,14 @@ impl Session {
     }
 
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>) {
+        self.finish_statement_with_diagnostics(result, false);
+    }
+
+    fn finish_statement_with_diagnostics(
+        &mut self,
+        result: &Result<StatementCompletion, DriverError>,
+        returned_record_set: bool,
+    ) {
         self.append_restricted_sql_warnings();
         self.move_parse_warnings_behind_execution(result.is_ok());
         // Go `FinishExecuteStmt`: a statement that read a cached table's
@@ -3317,8 +3338,7 @@ impl Session {
             // Go's wire behavior is asymmetric per error class (captured on
             // the oracle with SHOW WARNINGS after each failure): 3140/3143/
             // 1411 leave the statement warning buffer EMPTY, while 3146/
-            // 1305/1235 and every parse/plan/executor failure show their own
-            // error row there.
+            // 1305/1235 returned by ExecuteStmt show their own error row.
             // 1148 is go's `handleLoadData` refusal: it fires BEFORE any
             // statement context reset, so the buffer keeps the PREVIOUS
             // statement's rows and never gains its own row (oracle-captured),
@@ -3354,7 +3374,11 @@ impl Session {
                 self.warnings
                     .retain(|w| !(w.code() == reported.code && w.message() == reported.message));
             }
-            if reported.code != 1148 && reported.code != 3057 && !eval_fatal {
+            // Go's TiDBContext.ExecuteStmt appends errors returned by
+            // ExecuteStmt. After it returns a record set, Next propagates
+            // the error to the caller without adding another diagnostic.
+            if !returned_record_set && reported.code != 1148 && reported.code != 3057 && !eval_fatal
+            {
                 // The inner execution may have already filed this exact
                 // error row (the SET arm's `handleErr` append through the
                 // delegated-account route); go's SHOW WARNINGS carries it
@@ -3645,6 +3669,8 @@ mod tests_explain;
 #[cfg(test)]
 mod tests_explain_derived;
 #[cfg(test)]
+mod tests_window_pool;
+#[cfg(test)]
 mod tests_explain_merge_join;
 #[cfg(test)]
 mod tests_expression_go_semantics;
@@ -3669,7 +3695,15 @@ mod tests_global_vars;
 #[cfg(test)]
 mod tests_grants;
 #[cfg(test)]
+mod tests_aggregate_keys;
+#[cfg(test)]
+mod tests_aggregate_values;
+#[cfg(test)]
+mod tests_group_concat;
+#[cfg(test)]
 mod tests_harvested_relation_engine;
+#[cfg(test)]
+mod tests_hash_agg_child;
 #[cfg(test)]
 mod tests_hash_join_fetcher_eof;
 #[cfg(test)]
@@ -3690,6 +3724,8 @@ mod tests_join_predicate_placement;
 mod tests_join_reorder_cost;
 #[cfg(test)]
 mod tests_json;
+#[cfg(test)]
+mod tests_json_approx;
 #[cfg(test)]
 mod tests_mem_quota;
 #[cfg(test)]
@@ -3734,6 +3770,8 @@ mod tests_planner_results;
 mod tests_positional_orderby;
 #[cfg(test)]
 mod tests_prepared_plan_cache;
+#[cfg(test)]
+mod tests_projection_nullability;
 #[cfg(test)]
 mod tests_stmt_ctx_build;
 #[cfg(test)]

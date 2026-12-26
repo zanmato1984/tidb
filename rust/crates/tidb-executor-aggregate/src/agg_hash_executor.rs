@@ -30,6 +30,7 @@ use std::time::Instant;
 use crossbeam_channel::{bounded, select, Receiver, Sender};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
+use tidb_chunk::row::Row;
 use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, PartialResult};
@@ -71,6 +72,56 @@ pub struct HashAggExecBuild {
     pub track_aggregate_memory_usage: bool,
     /// Go `EnableParallelHashaggSpill`.
     pub enable_parallel_hashagg_spill: bool,
+}
+
+/// The inputs of the soft-limit spill action a `HashAggExec` registers at
+/// `Open`, as the executor builder sets them. Hosts that replace the
+/// executor read the same decision ([`Self::soft_limit_spill`]), so the two
+/// cannot drift apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HashAggSpillGates {
+    /// Go `IsUnparallelExec`.
+    pub is_unparallel_exec: bool,
+    /// Go `HasDistinct`.
+    pub has_distinct: bool,
+    /// Go `TrackAggregateMemoryUsage`.
+    pub track_aggregate_memory_usage: bool,
+    /// Go `EnableParallelHashaggSpill`.
+    pub enable_parallel_hashagg_spill: bool,
+}
+
+/// The soft-limit spill action a `HashAggExec` registers at `Open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftLimitSpill {
+    /// None: at the soft limit nothing happens for this aggregate; the
+    /// hard-limit action alone applies.
+    None,
+    /// Go `initForUnparallelExec`: `AggSpillDiskAction`.
+    Serial,
+    /// Go `initForParallelExec`: `ParallelAggSpillDiskAction`.
+    Parallel,
+}
+
+impl HashAggSpillGates {
+    /// Go `initForUnparallelExec` registers the serial action when the
+    /// aggregate's memory is tracked and temporary storage is on, DISTINCT
+    /// or not. `initForParallelExec` registers the parallel action under
+    /// the same two gates only with parallel spill enabled and no DISTINCT.
+    #[must_use]
+    pub fn soft_limit_spill(self, tmp_storage_on_oom: bool) -> SoftLimitSpill {
+        let is_tracker_enabled = self.track_aggregate_memory_usage && tmp_storage_on_oom;
+        if self.is_unparallel_exec {
+            if is_tracker_enabled {
+                SoftLimitSpill::Serial
+            } else {
+                SoftLimitSpill::None
+            }
+        } else if is_tracker_enabled && self.enable_parallel_hashagg_spill && !self.has_distinct {
+            SoftLimitSpill::Parallel
+        } else {
+            SoftLimitSpill::None
+        }
+    }
 }
 
 /// The parallel path's channels and workers between `Open` and `Close`.
@@ -208,6 +259,16 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.runtime_stats = source.map(|source| (source, plan_id));
     }
 
+    fn soft_limit_spill(&self) -> SoftLimitSpill {
+        HashAggSpillGates {
+            is_unparallel_exec: self.is_unparallel_exec,
+            has_distinct: self.has_distinct,
+            track_aggregate_memory_usage: self.track_aggregate_memory_usage,
+            enable_parallel_hashagg_spill: self.enable_parallel_hashagg_spill,
+        }
+        .soft_limit_spill(self.memory.tmp_storage_on_oom())
+    }
+
     fn stmt_child(&self) -> std::sync::MutexGuard<'_, Box<dyn Executor>> {
         self.child.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -248,7 +309,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let mut data_in_disk = DataInDiskByChunks::new(self.child_field_types.clone(), "", self.memory.spill_storage());
         let tmp_chk_for_spill = self.stmt_child().new_chunk();
         self.tmp_chk_for_spill = tmp_chk_for_spill;
-        if self.track_aggregate_memory_usage && self.memory.tmp_storage_on_oom() {
+        if self.soft_limit_spill() == SoftLimitSpill::Serial {
             let disk_tracker = self.reset_disk_tracker();
             disk_tracker.attach_to(self.memory.stmt_disk_tracker());
             data_in_disk.disk_tracker().attach_to(&disk_tracker);
@@ -291,7 +352,6 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             (0..final_concurrency).map(|_| bounded(partial_concurrency)).collect();
 
         let inflight_chunk_sync = WaitGroup::new(0);
-        let is_tracker_enabled = self.track_aggregate_memory_usage && self.memory.tmp_storage_on_oom();
         // The intermediate results spill too: one more column.
         let base_ret_type_num = self.meta.ret_field_types().len();
         let mut spill_chunk_field_types = vec![FieldType::new(tidb_datatype::FieldTypeCode::VarString); base_ret_type_num];
@@ -305,7 +365,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             self.meta.max_chunk_size(),
             self.memory.spill_storage(),
         )?);
-        if is_tracker_enabled && self.enable_parallel_hashagg_spill && !self.has_distinct {
+        if self.soft_limit_spill() == SoftLimitSpill::Parallel {
             let disk_tracker = self.reset_disk_tracker();
             disk_tracker.attach_to(self.memory.stmt_disk_tracker());
             *spill_helper.disk_tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(disk_tracker);
@@ -531,16 +591,20 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             });
         }
         // Go `waitPartialWorkerAndCloseOutputChs`: the inputs left in
-        // `inputCh` release their chunks.
+        // `inputCh` release their chunks. Go does it before the final
+        // workers can end, so before `finalOutputCh` closes; holding an
+        // output sender until the release keeps that order for `Close`.
         {
             let wait_group = Arc::clone(&partial_wait_group);
             let mem_tracker = Arc::clone(&self.mem_tracker);
             let stats = self.stats.clone();
+            let final_output_sender = final_output_sender.clone();
             std::thread::spawn(move || {
                 wait_group.wait();
                 while let Ok(input) = input_ch.try_recv() {
                     mem_tracker.consume(-input.chk.memory_usage());
                 }
+                drop(final_output_sender);
                 if let Some(stats) = stats {
                     stats.add_partial_wall_time(partial_start);
                 }
@@ -620,8 +684,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     if self.partial_agg_funcs.is_empty() {
                         chk.set_num_virtual_rows(chk.num_rows() + 1);
                     }
-                    let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
-                    for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
+                    let partial_results = self
+                        .partial_result_map
+                        .get_mut(&group_key)
+                        .expect("the group's results exist");
+                    for (af, partial_result) in self
+                        .partial_agg_funcs
+                        .iter()
+                        .zip(partial_results.iter_mut())
+                    {
                         af.append_final_result_2_chunk(&*self.ctx, partial_result, chk)?;
                     }
                     self.cursor_4_group_key += 1;
@@ -684,11 +755,16 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             if self.child_result.num_rows() == 0 {
                 return Ok(());
             }
-            get_group_key(&*self.ctx, &self.child_result, &mut self.group_key_buffer, &self.group_by_items)?;
-
-            let mut all_mem_delta = 0;
             let num_rows = self.child_result.num_rows();
             let mut sel = Vec::with_capacity(num_rows);
+            let mut all_mem_delta = 0;
+            get_group_key(
+                &*self.ctx,
+                &self.child_result,
+                &mut self.group_key_buffer,
+                &self.group_by_items,
+            )?;
+
             for j in 0..num_rows {
                 // A copy: the key buffer is reused.
                 let group_key = GoString::from(self.group_key_buffer.key(j).to_vec());
@@ -702,8 +778,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 }
                 self.get_partial_results(&group_key);
                 let rows = [self.child_result.get_row(j)];
-                let partial_results = self.partial_result_map.get_mut(&group_key).expect("the group's results exist");
-                for (af, partial_result) in self.partial_agg_funcs.iter().zip(partial_results.iter_mut()) {
+                let partial_results = self
+                    .partial_result_map
+                    .get_mut(&group_key)
+                    .expect("the group's results exist");
+                for (af, partial_result) in self
+                    .partial_agg_funcs
+                    .iter()
+                    .zip(partial_results.iter_mut())
+                {
                     all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
                 }
             }
@@ -802,9 +885,28 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             self.group_set = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0;
             self.partial_result_map = new_agg_partial_result_mapper();
             self.group_keys.clear();
+            // An early close may leave the output cursor short of EOF.
+            self.cursor_4_group_key = 0;
             self.mem_tracker.replace_bytes_used(0);
             if let Some(data_in_disk) = self.data_in_disk.as_mut() {
+                static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let trace = self.spill_action.is_some()
+                    && *TRACE.get_or_init(|| {
+                        std::env::var_os("TIFORTH_ROW_COUNT_SPILL_TRACE").is_some()
+                    });
+                let disk_before = trace.then(|| data_in_disk.disk_tracker().bytes_consumed());
+                let file = trace.then(|| data_in_disk.file_path().cloned()).flatten();
                 data_in_disk.close();
+                if let Some(disk_before) = disk_before {
+                    eprintln!(
+                        "TIFORTH_ROW_COUNT_SPILL_NATIVE plan_id={} written_chunks={} written_rows={} read_chunks={} disk_before={} disk_after={} file_removed={} mem_after={}",
+                        self.meta.id(), data_in_disk.num_chunks(), data_in_disk.num_rows(),
+                        self.offset_of_spilled_chks, disk_before,
+                        data_in_disk.disk_tracker().bytes_consumed(),
+                        file.as_ref().is_some_and(|path| !path.exists()),
+                        self.mem_tracker.bytes_consumed(),
+                    );
+                }
             }
             if let Some(action) = self.spill_action.take() {
                 action.set_finished();
@@ -814,10 +916,13 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
         }
         if self.parallel_exec_valid {
             if let Some(mut parallel) = self.parallel.take() {
-                // Go `close(e.finishCh)`, then the channels drain.
+                // Go `close(e.finishCh)`, then `channel.Clear(e.finalOutputCh)`:
+                // wait until every worker and the fetcher have ended, so none
+                // of them consumes after the tracker is cleared below or
+                // touches the child after its close (#45).
                 parallel.pending = None;
                 parallel.finish_ch = None;
-                while parallel.final_output_ch.try_recv().is_ok() {}
+                while parallel.final_output_ch.recv().is_ok() {}
             }
             self.executed = false;
             self.mem_tracker.replace_bytes_used(0);
@@ -852,3 +957,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
         self.meta.new_chunk()
     }
 }
+
+#[cfg(test)]
+#[path = "agg_hash_close_tests.rs"]
+mod close_tests;

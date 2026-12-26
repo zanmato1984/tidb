@@ -2895,6 +2895,9 @@ fn explain_analyze_registers_executor_runtime_stats() {
     // Without statistics the estimate is a full chunk, so Go runs the
     // projection workers (`Concurrency:5`; `Concurrency:OFF` below a chunk).
     let projection = find(&rows, "Projection_");
+    // A TiForth route root adds its boundary conversions last, an item Go
+    // does not have.
+    let projection = projection.split(", boundary:{").next().unwrap();
     assert!(projection.ends_with(", Concurrency:5"), "{projection}");
 
     let rows = row_text(session.run(
@@ -2951,10 +2954,11 @@ fn explain_analyze_reports_operator_memory_and_disk() {
 /// queued, beside the select result's chunk. Go's `EXPLAIN ANALYZE` of a
 /// 3-row `t(a INT)` read prints `TableReader_5 ... 246 Bytes` or `245 Bytes`
 /// (gorun; the response's execution-detail durations are varints), where
-/// the select result's chunk alone is under 100.
+/// the select result's chunk alone is under 100. With the durations zeroed
+/// on both sides (`zeroed_session`) Go 455ad14a prints 244 Bytes.
 #[test]
 fn a_table_reader_charges_its_queued_coprocessor_responses() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE t (a INT)").unwrap();
     session.run("INSERT INTO t VALUES (1),(2),(3)").unwrap();
     let rows = row_text(session.run("EXPLAIN ANALYZE SELECT * FROM t"));
@@ -2962,11 +2966,7 @@ fn a_table_reader_charges_its_queued_coprocessor_responses() {
         .iter()
         .find(|row| row[0].starts_with("TableReader_"))
         .unwrap_or_else(|| panic!("no TableReader in {rows:?}"));
-    let bytes: i64 = reader[7]
-        .strip_suffix(" Bytes")
-        .and_then(|bytes| bytes.parse().ok())
-        .unwrap_or_else(|| panic!("{reader:?}"));
-    assert!((240..=256).contains(&bytes), "{reader:?}");
+    assert_eq!(reader[7], "244 Bytes", "{reader:?}");
 }
 
 /// Go `(*PhysicalTopN).ToPB`: the TopN a reader carries is an executor of its
@@ -2976,18 +2976,24 @@ fn a_table_reader_charges_its_queued_coprocessor_responses() {
 /// and 1.39 KB for `DESC LIMIT 3`; 270 Bytes and 776 Bytes reading `a`): Go's
 /// `topNChunkHeap` holds its child chunks and `RowPtrSize` per row, comparing
 /// their cells in place. The reader's bytes include the response's varint
-/// execution-detail durations.
+/// execution-detail durations, zeroed on both sides (`zeroed_session`; Go
+/// 455ad14a: 308, 337 and 268 Bytes).
 #[test]
 fn a_reader_topn_runs_in_the_coprocessor_as_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE t (a INT, b VARCHAR(20), c INT)").unwrap();
     session
         .run("INSERT INTO t VALUES (1,'aaaa',5),(2,'bbbb',3),(3,'cccc',9),(4,'dddd',1),(5,'eeee',7),(6,'ffff',2),(7,'gggg',8),(8,'hhhh',4)")
         .unwrap();
     for (query, rows, reader_bytes, root_memory) in [
-        ("SELECT * FROM t ORDER BY c LIMIT 2", "2", 312, "1.38 KB"),
-        ("SELECT * FROM t ORDER BY c DESC LIMIT 3", "3", 341, "1.39 KB"),
-        ("SELECT a FROM t ORDER BY c LIMIT 2", "2", 270, "776 Bytes"),
+        ("SELECT * FROM t ORDER BY c LIMIT 2", "2", 308, "1.38 KB"),
+        (
+            "SELECT * FROM t ORDER BY c DESC LIMIT 3",
+            "3",
+            337,
+            "1.39 KB",
+        ),
+        ("SELECT a FROM t ORDER BY c LIMIT 2", "2", 268, "776 Bytes"),
     ] {
         let explained = row_text(session.run(&format!("EXPLAIN ANALYZE {query}")));
         let row = |prefix: &str| {
@@ -3005,7 +3011,7 @@ fn a_reader_topn_runs_in_the_coprocessor_as_go() {
             .strip_suffix(" Bytes")
             .and_then(|bytes| bytes.parse().ok())
             .unwrap_or_else(|| panic!("{query}: {reader:?}"));
-        assert!((reader_bytes - 6..=reader_bytes + 6).contains(&bytes), "{query}: {reader:?}");
+        assert_eq!(bytes, reader_bytes, "{query}: {reader:?}");
         let cop_topn = explained
             .iter()
             .find(|row| row[3] == "cop[tikv]" && row[0].contains("TopN_"))
@@ -7816,6 +7822,8 @@ fn an_index_lookup_charges_its_tasks_like_go() {
 #[test]
 fn a_stream_aggregate_charges_its_partial_results_like_go() {
     let mut session = Session::new();
+    // Go's own partial results, which only the native aggregates lay out.
+    session.session_memory.set_tiforth_enabled(false);
     for sql in [
         "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",
         "INSERT INTO t VALUES (1,'x'),(2,'yy'),(2,'zzz'),(3,'w')",
@@ -7866,6 +7874,8 @@ fn a_stream_aggregate_charges_its_partial_results_like_go() {
 #[test]
 fn a_hash_aggregate_charges_its_workers_like_go() {
     let mut session = Session::new();
+    // Go's own partial results, which only the native aggregates lay out.
+    session.session_memory.set_tiforth_enabled(false);
     for sql in [
         "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",
         "INSERT INTO t VALUES (1,'x'),(2,'yy'),(2,'zzz'),(3,'w')",
@@ -8931,10 +8941,11 @@ fn an_index_join_table_probe_has_no_memory_tracker_like_go() {
 /// reader returns, and the reader's peak memory is that response's size. Go
 /// tidb-server capture over 199 rows: the plain reader peaks at 1.87 KB and
 /// an index join's probe reader at 1.90 KB (with the handle also on the wire,
-/// both near 3.5 KB).
+/// both near 3.5 KB). With the responses' durations zeroed on both sides, as
+/// this test runs, Go 455ad14a gives 1.86 KB and 1.89 KB.
 #[test]
 fn a_covering_index_reader_returns_only_its_output_columns_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     let values = |rows: std::ops::RangeInclusive<i32>| {
         rows.map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ")
     };
@@ -8953,13 +8964,16 @@ fn a_covering_index_reader_returns_only_its_output_columns_like_go() {
             .unwrap_or_else(|| panic!("{label}: {rows:?}"))[7]
             .clone()
     };
-    assert_eq!(reader_memory("SELECT b FROM i WHERE b > 0", "IndexReader"), "1.87 KB");
+    assert_eq!(
+        reader_memory("SELECT b FROM i WHERE b > 0", "IndexReader"),
+        "1.86 KB"
+    );
     assert_eq!(
         reader_memory(
             "SELECT /*+ INL_JOIN(i) */ COUNT(*) FROM o JOIN i ON o.b = i.b",
             "IndexReader",
         ),
-        "1.90 KB"
+        "1.89 KB"
     );
 }
 
@@ -9077,7 +9091,7 @@ fn a_write_explains_its_scalar_subqueries_like_go() {
 /// reader peaks at 1.05 KB.
 #[test]
 fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE i (a INT PRIMARY KEY, b INT, KEY (b))").unwrap();
     let values = (1..=199).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
     session.run(&format!("INSERT INTO i VALUES {values}")).unwrap();
@@ -9087,7 +9101,11 @@ fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_
         .iter()
         .find(|row| row[0].contains("IndexReader"))
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("100", "1.05 KB"), "{rows:?}");
+    assert_eq!(
+        (reader[2].as_str(), reader[7].as_str()),
+        ("100", "1.04 KB"),
+        "{rows:?}"
+    );
     assert_eq!(row_text(session.run(sql)), [["100"]]);
     assert_eq!(row_text(session.run("SELECT b FROM i ORDER BY b LIMIT 2")), [["1"], ["2"]]);
 }
@@ -9096,10 +9114,11 @@ fn a_covering_index_reader_under_a_pushed_limit_returns_its_output_columns_like_
 /// Go `PhysicalProjection.ToPB`: a Projection pushed over a covering index
 /// scan runs in the coprocessor, so the response carries only its columns
 /// and the operator reports its own `tikv_task`. Go tidb-server capture over
-/// 199 rows (49 returned): the reader peaks at 641 Bytes.
+/// 199 rows (49 returned): the reader peaks at 641 Bytes (637 with the
+/// responses' durations zeroed on both sides, as this test runs).
 #[test]
 fn a_pushed_projection_runs_in_the_coprocessor_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE i (a INT PRIMARY KEY, b INT, KEY (b))").unwrap();
     let values = (1..=199).map(|x| format!("({x}, {})", 200 - x)).collect::<Vec<_>>().join(", ");
     session.run(&format!("INSERT INTO i VALUES {values}")).unwrap();
@@ -9114,7 +9133,7 @@ fn a_pushed_projection_runs_in_the_coprocessor_like_go() {
     let projection = row("Projection_5");
     assert_eq!((projection[2].as_str(), projection[3].as_str()), ("49", "cop[tikv]"), "{rows:?}");
     assert!(projection[5].starts_with("tikv_task:"), "{rows:?}");
-    assert_eq!(row("IndexReader_9")[7], "641 Bytes", "{rows:?}");
+    assert_eq!(row("IndexReader_9")[7], "637 Bytes", "{rows:?}");
     let mut answer = row_text(session.run(sql));
     answer.sort();
     assert_eq!(answer.len(), 49);
@@ -9178,10 +9197,11 @@ fn an_index_lookup_pushes_its_table_side_partial_aggregate_like_go() {
 /// evaluates its Selection and then its Projection of columns in the
 /// coprocessor, so the response carries only the projected columns. Go
 /// tidb-server capture over 199 rows (28 returned): the reader peaks at
-/// 469 Bytes and the Projection reports its own `tikv_task`.
+/// 469 Bytes (463 with the responses' durations zeroed on both sides, as
+/// this test runs) and the Projection reports its own `tikv_task`.
 #[test]
 fn a_pushed_projection_over_a_pushed_selection_runs_in_the_coprocessor_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE i (a INT PRIMARY KEY, b INT, c INT, KEY (b), KEY bc (b, c))").unwrap();
     let values = (1..=199).map(|x| format!("({x}, {}, {})", 200 - x, x % 7)).collect::<Vec<_>>().join(", ");
     session.run(&format!("INSERT INTO i VALUES {values}")).unwrap();
@@ -9193,7 +9213,7 @@ fn a_pushed_projection_over_a_pushed_selection_runs_in_the_coprocessor_like_go()
             .unwrap_or_else(|| panic!("{label}: {rows:?}"))
             .clone()
     };
-    assert_eq!(row("IndexReader_11")[7], "469 Bytes", "{rows:?}");
+    assert_eq!(row("IndexReader_11")[7], "463 Bytes", "{rows:?}");
     let projection = row("Projection_5");
     assert_eq!(projection[2], "28", "{rows:?}");
     assert!(projection[5].starts_with("tikv_task:"), "{rows:?}");
@@ -9206,7 +9226,7 @@ fn a_pushed_projection_over_a_pushed_selection_runs_in_the_coprocessor_like_go()
 /// rows (113 returned): the reader under `a + 1` peaks at 2.07 KB.
 #[test]
 fn a_covering_reader_returns_only_its_output_columns_over_its_pushed_selection_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE i (a INT PRIMARY KEY, b INT, c INT, KEY (b), KEY bc (b, c))").unwrap();
     let values = (1..=199).map(|x| format!("({x}, {}, {})", 200 - x, x % 7)).collect::<Vec<_>>().join(", ");
     session.run(&format!("INSERT INTO i VALUES {values}")).unwrap();
@@ -9216,7 +9236,11 @@ fn a_covering_reader_returns_only_its_output_columns_over_its_pushed_selection_l
         .iter()
         .find(|row| row[0].contains("IndexReader"))
         .unwrap_or_else(|| panic!("{rows:?}"));
-    assert_eq!((reader[2].as_str(), reader[7].as_str()), ("113", "2.07 KB"), "{rows:?}");
+    assert_eq!(
+        (reader[2].as_str(), reader[7].as_str()),
+        ("113", "2.06 KB"),
+        "{rows:?}"
+    );
     assert_eq!(row_text(session.run(sql)).len(), 113);
 }
 
@@ -9254,6 +9278,216 @@ fn an_apply_charges_its_inner_list_and_cache_like_go() {
     );
 }
 
+/// The statements of the Go capture below, in order, on fresh sessions under
+/// the process's routing switch: each lookup operator's memory cell, and how
+/// many statements had a TiForth route root (its `boundary:{` item).
+/// What one memory cell of [`index_lookup_allocator_charges`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllocatorCell {
+    /// A charge of chunks from the session allocator, in the Go capture.
+    Pool,
+    /// The same, outside the Go capture: the lookup under the parallel
+    /// Projection, whose own cell is not a pool effect.
+    PoolUncaptured,
+    /// A parallel ProjectionExec's own charge, in the Go capture. Its workers
+    /// take unpooled first chunks, so it shows how the Projection is
+    /// charged, not what the allocator handed out. A route, which allocates
+    /// no worker output chunks for its pass-through column, charges less;
+    /// #236 asserts its real value and records the exemption (from #229).
+    ParallelProjection,
+}
+
+fn index_lookup_allocator_charges() -> (Vec<(&'static str, AllocatorCell, String)>, usize) {
+    let fresh = |rows: i32| {
+        let mut session = Session::new();
+        session
+            .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))")
+            .unwrap();
+        let values = (1..=rows)
+            .map(|i| format!("({i},{i},{i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        session
+            .run(&format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+        session
+    };
+    let mut charges = Vec::new();
+    let mut roots = 0;
+    let mut memory = |session: &mut Session, sql: &'static str, cells: &[(&str, AllocatorCell)]| {
+        let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
+        roots += usize::from(rows.iter().any(|row| row[5].contains("boundary:{")));
+        for &(operator, kind) in cells {
+            let cell = rows
+                .iter()
+                .find(|row| {
+                    row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == operator
+                })
+                .unwrap_or_else(|| panic!("{sql}: no {operator} in {rows:?}"))[7]
+                .clone();
+            charges.push((sql, kind, cell));
+        }
+    };
+    let pool = AllocatorCell::Pool;
+    let mut session = fresh(100);
+    let sql = "SELECT b, c FROM t USE INDEX(b) WHERE b > 1";
+    memory(&mut session, sql, &[("IndexLookUp_7", pool)]);
+    memory(&mut session, sql, &[("IndexLookUp_7", pool)]);
+    for (sql, cells) in [
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1",
+            &[("IndexLookUp_8", pool)][..],
+        ),
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 LIMIT 5",
+            &[("IndexLookUp_14", pool)][..],
+        ),
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 50",
+            &[
+                ("Projection_4", AllocatorCell::ParallelProjection),
+                ("IndexLookUp_9", AllocatorCell::PoolUncaptured),
+            ][..],
+        ),
+    ] {
+        let mut session = fresh(100);
+        session.run(sql).unwrap();
+        memory(&mut session, sql, cells);
+    }
+    // A table-side Selection runs in the coprocessor and draws nothing from
+    // the allocator in Go; the source's local filter scratch must not either.
+    let mut session = fresh(10);
+    for (sql, operator) in [
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5",
+            "IndexLookUp_9",
+        ),
+        (
+            "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5",
+            "IndexLookUp_9",
+        ),
+        (
+            "SELECT b, c FROM t USE INDEX(b) WHERE b > 1 AND c > 5",
+            "IndexLookUp_8",
+        ),
+    ] {
+        memory(&mut session, sql, &[(operator, pool)]);
+    }
+    (charges, roots)
+}
+
+/// A TiForth route takes its child chunks as the native operator it stands
+/// for (`ChildChunk`: a serial Projection pools its child chunk at open, a
+/// parallel one takes an unpooled first chunk), so it leaves the session
+/// allocator as native does and the next statement's lookup tasks are
+/// charged the same. The statements of the Go capture, run by this test's
+/// own executable once with `TIDB_TIFORTH_ENABLED=off` and once with `on`:
+/// equal to each other, whatever native's own difference from Go (#227).
+/// It compares the cells charged from pool chunks, the lookup under the
+/// parallel Projection included; that Projection's own cell is how it is
+/// charged, not what the allocator handed out (its routed value: #236).
+#[test]
+fn an_index_lookup_takes_its_chunks_from_the_session_allocator_as_native_under_routes() {
+    const NAME: &str = "tests_explain::an_index_lookup_takes_its_chunks_from_the_session_allocator_as_native_under_routes";
+    if std::env::var_os("TIDB_TEST_ALLOCATOR_CHILD").is_some() {
+        let (charges, roots) = index_lookup_allocator_charges();
+        // The parallel Projection's own cell is a charge, not a pool effect.
+        for (sql, _, cell) in charges
+            .into_iter()
+            .filter(|(_, kind, _)| *kind != AllocatorCell::ParallelProjection)
+        {
+            println!("ALLOCATOR_CHARGE {sql}\t{cell}");
+        }
+        println!("ALLOCATOR_ROOTS {roots}");
+        return;
+    }
+    let run = |switch: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env("TIDB_TEST_ALLOCATOR_CHILD", "1")
+            .env("TIDB_TIFORTH_ENABLED", switch)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{switch}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let charges = stdout
+            .lines()
+            .filter_map(|line| line.strip_prefix("ALLOCATOR_CHARGE "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let roots = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("ALLOCATOR_ROOTS "))
+            .and_then(|roots| roots.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("{switch}: no root count in {stdout}"));
+        (charges, roots)
+    };
+    let (native, native_roots) = run("off");
+    let (routed, routed_roots) = run("on");
+    assert_eq!(native.len(), 8, "{native:?}");
+    assert_eq!(native_roots, 0);
+    if tidb_executor::tiforth_built() {
+        assert!(routed_roots > 0, "no statement ran a TiForth route");
+    }
+    assert_eq!(routed, native);
+}
+
+/// A direct column needs no additional Arrow result allocation. The route
+/// reads one native child chunk and preserves the five-worker charge floor
+/// through delivery. Native Go grows its parallel worker output chunk.
+#[test]
+fn a_routed_parallel_passthrough_projection_keeps_its_memory_floor() {
+    const NAME: &str =
+        "tests_explain::a_routed_parallel_passthrough_projection_keeps_its_memory_floor";
+    const CHILD: &str = "TIDB_TEST_PARALLEL_PASSTHROUGH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .env("TIDB_TIFORTH_ENABLED", "on")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))")
+        .unwrap();
+    let values = (1..=100)
+        .map(|row| format!("({row},{row},{row})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    let sql = "SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 50";
+    session.run(sql).unwrap();
+    let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
+    let projection = rows
+        .iter()
+        .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == "Projection_4")
+        .unwrap_or_else(|| panic!("no Projection_4 in {rows:?}"));
+    assert_eq!(projection[2], "50", "{projection:?}");
+    assert!(projection[5].contains("Concurrency:5"), "{projection:?}");
+    let routed = tidb_executor::tiforth_built();
+    assert_eq!(
+        projection[5].contains("boundary:{"),
+        routed,
+        "{projection:?}"
+    );
+    if routed {
+        assert_eq!(projection[7], "5.57 KB", "{projection:?}");
+    }
+}
+
 /// Go's index worker decodes into one chunk from the session's allocator
 /// (`prepareHandleFetch`: `AllocPool.Alloc(indexTypes, MaxChunkSize,
 /// MaxChunkSize)`) and each table task's reader fills chunks from it
@@ -9262,51 +9496,22 @@ fn an_apply_charges_its_inner_list_and_cache_like_go() {
 /// 1,024-row column lands in a charged task chunk on a second run. Go's
 /// serial `ProjectionExec` takes its child chunk from the pool in `open`;
 /// a parallel one takes none. Values captured from a Go tidb-server, one
-/// connection per query (plain run, then EXPLAIN ANALYZE).
+/// connection per query (plain run, then EXPLAIN ANALYZE). The routed half
+/// above holds the routes to native's values, so this holds under either
+/// switch. Tracks #227: native's IndexLookUp charges 13 bytes more than Go
+/// (6.84 KB against 6.83 KB), so this fails until that is fixed.
 #[test]
 fn an_index_lookup_takes_its_chunks_from_the_session_allocator_like_go() {
-    let fresh = || {
-        let mut session = Session::new();
-        session
-            .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))")
-            .unwrap();
-        let values = (1..=100).map(|i| format!("({i},{i},{i})")).collect::<Vec<_>>().join(",");
-        session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
-        session
-    };
-    let mut session = fresh();
-    let memory = |session: &mut Session, sql: &str, operator: &str| {
-        let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
-        rows.iter()
-            .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == operator)
-            .unwrap_or_else(|| panic!("{sql}: no {operator} in {rows:?}"))[7]
-            .clone()
-    };
-    let sql = "SELECT b, c FROM t USE INDEX(b) WHERE b > 1";
-    assert_eq!(memory(&mut session, sql, "IndexLookUp_7"), "6.83 KB");
-    assert_eq!(memory(&mut session, sql, "IndexLookUp_7"), "14.1 KB");
-    for (sql, operator, expected) in [
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1", "IndexLookUp_8", "6.83 KB"),
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 LIMIT 5", "IndexLookUp_14", "9.76 KB"),
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 50", "Projection_4", "6.07 KB"),
-    ] {
-        let mut session = fresh();
-        session.run(sql).unwrap();
-        assert_eq!(memory(&mut session, sql, operator), expected, "{sql}");
-    }
-    // A table-side Selection runs in the coprocessor and draws nothing from
-    // the allocator in Go; the source's local filter scratch must not either.
-    let mut session = Session::new();
-    session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))").unwrap();
-    let values = (1..=10).map(|i| format!("({i},{i},{i})")).collect::<Vec<_>>().join(",");
-    session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
-    for (sql, operator, expected) in [
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5", "IndexLookUp_9", "2.20 KB"),
-        ("SELECT c FROM t USE INDEX(b) WHERE b > 1 AND c > 5", "IndexLookUp_9", "2.20 KB"),
-        ("SELECT b, c FROM t USE INDEX(b) WHERE b > 1 AND c > 5", "IndexLookUp_8", "10.1 KB"),
-    ] {
-        assert_eq!(memory(&mut session, sql, operator), expected, "{sql}");
-    }
+    let (charges, _) = index_lookup_allocator_charges();
+    let go = [
+        "6.83 KB", "14.1 KB", "6.83 KB", "9.76 KB", "6.07 KB", "2.20 KB", "2.20 KB", "10.1 KB",
+    ];
+    let charges = charges
+        .iter()
+        .filter(|(_, kind, _)| *kind != AllocatorCell::PoolUncaptured)
+        .map(|(_, _, cell)| cell.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(charges, go);
 }
 
 /// Go `NewPartialAggregate` splits a DISTINCT aggregate over a cop task too
@@ -9451,11 +9656,26 @@ fn a_covering_reader_under_a_limit_over_a_selection_returns_its_output_columns_l
     let values = (1..=200).map(|i| format!("({i},{i},{i})")).collect::<Vec<_>>().join(",");
     session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
     for (sql, reader, memory, expected) in [
-        ("SELECT a FROM t WHERE c > 2 LIMIT 3", "IndexReader_16", "295 Bytes", vec![["3"], ["4"], ["5"]]),
-        ("SELECT a FROM t WHERE c > 2 LIMIT 2, 3", "IndexReader_16", "328 Bytes", vec![["5"], ["6"], ["7"]]),
-        ("SELECT b FROM t WHERE c > 5 AND b < 100 LIMIT 4", "IndexReader_14", "310 Bytes", vec![["6"], ["7"], ["8"], ["9"]]),
+        (
+            "SELECT a FROM t WHERE c > 2 LIMIT 3",
+            "IndexReader_16",
+            "289 Bytes",
+            vec![["3"], ["4"], ["5"]],
+        ),
+        (
+            "SELECT a FROM t WHERE c > 2 LIMIT 2, 3",
+            "IndexReader_16",
+            "321 Bytes",
+            vec![["5"], ["6"], ["7"]],
+        ),
+        (
+            "SELECT b FROM t WHERE c > 5 AND b < 100 LIMIT 4",
+            "IndexReader_14",
+            "304 Bytes",
+            vec![["6"], ["7"], ["8"], ["9"]],
+        ),
     ] {
-        let mut fresh = Session::new();
+        let mut fresh = zeroed_session();
         fresh.run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY bc(b, c))").unwrap();
         fresh.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
         let rows = row_text(fresh.run(&format!("EXPLAIN ANALYZE {sql}")));
@@ -9464,13 +9684,10 @@ fn a_covering_reader_under_a_limit_over_a_selection_returns_its_output_columns_l
             .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == reader)
             .unwrap_or_else(|| panic!("{sql}: {rows:?}"));
         // The reader charges the response, whose execution summaries carry
-        // the executors' processing times as varints: a slow run's response
-        // is a few bytes larger, in Go as here. The narrowing this pins moves
-        // the charge by tens of bytes (`LIMIT 3` un-narrowed: 328 Bytes).
-        let bytes = |text: &str| -> i64 {
-            text.strip_suffix(" Bytes").and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{text}"))
-        };
-        assert!((bytes(&row[7]) - bytes(memory)).abs() <= 12, "{sql}: {} vs Go {memory}: {rows:?}", row[7]);
+        // the executors' processing times as varints: both sides zero them
+        // (`zeroed_session`), so the charge is Go 455ad14a's exactly. The
+        // narrowing this pins moves it by tens of bytes.
+        assert_eq!(row[7], memory, "{sql}: {rows:?}");
         assert_eq!(row_text(session.run(sql)), expected, "{sql}");
     }
 }
@@ -10054,12 +10271,13 @@ fn a_keep_order_global_index_lookup_reads_its_index_remotely_like_go() {
 /// Go pushes a reader's Projection that computes (`j->'$.x'`) into the
 /// coprocessor as the request's last executor (`PhysicalProjection.ToPB`),
 /// so only the computed values cross the wire: the reader holds Go's
-/// 1.96 KB over 100 documents of 200-odd bytes, and the cop stats belong to
-/// `Projection_4`. An uncommitted write keeps the projection above the
-/// merged rows.
+/// 1.96 KB over 100 documents of 200-odd bytes (the responses' durations
+/// zeroed on both sides, `zeroed_session`; a 2 ms run is 1.97 KB unzeroed),
+/// and the cop stats belong to `Projection_4`. An uncommitted write keeps the
+/// projection above the merged rows.
 #[test]
 fn a_reader_pushes_its_computing_projection_into_the_request_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session.run("CREATE TABLE jt (a INT, j JSON)").unwrap();
     let values = (1..=100)
         .map(|i| format!("({i}, '{{\"x\": {i}, \"y\": \"{}\"}}')", "p".repeat(200)))
@@ -10181,10 +10399,11 @@ fn a_global_index_scan_spends_gos_partition_pruning_plan_id() {
 /// reader is the request's last executor, over a table scan or an index scan,
 /// whether it selects columns or computes. The reader's memory is the
 /// Projection's response and the Projection reports its rows. Oracle: Go
-/// testkit `EXPLAIN ANALYZE` over the same 64 rows.
+/// 455ad14a testkit `EXPLAIN ANALYZE` over the same 64 rows, the responses'
+/// durations zeroed on both sides (`zeroed_session`).
 #[test]
 fn a_readers_pushed_projection_is_a_coprocessor_executor_like_go() {
-    let mut session = Session::new();
+    let mut session = zeroed_session();
     session
         .run("create table ct (a int, b int, c int, s varchar(64), key ks(s), key kab(a, b))")
         .unwrap();
@@ -10197,14 +10416,38 @@ fn a_readers_pushed_projection_is_a_coprocessor_executor_like_go() {
             .unwrap();
     }
     for (sql, reader, memory, projection, rows) in [
-        ("select a from ct ignore index(kab) where b > 10", "TableReader_11", "677 Bytes", "Projection_5", "54"),
-        ("select c, a from ct where b > 10", "TableReader_11", "1.09 KB", "Projection_5", "54"),
-        ("select a from ct use index(kab) where b > 10", "IndexReader_11", "677 Bytes", "Projection_5", "54"),
-        ("select json_valid(s) from ct use index(ks)", "IndexReader_8", "761 Bytes", "Projection_4", "64"),
+        (
+            "select a from ct ignore index(kab) where b > 10",
+            "TableReader_11",
+            "671 Bytes",
+            "Projection_5",
+            "54",
+        ),
+        (
+            "select c, a from ct where b > 10",
+            "TableReader_11",
+            "1.08 KB",
+            "Projection_5",
+            "54",
+        ),
+        (
+            "select a from ct use index(kab) where b > 10",
+            "IndexReader_11",
+            "671 Bytes",
+            "Projection_5",
+            "54",
+        ),
+        (
+            "select json_valid(s) from ct use index(ks)",
+            "IndexReader_8",
+            "757 Bytes",
+            "Projection_4",
+            "64",
+        ),
         (
             "select json_valid(s), s from ct use index(ks) where s like '%3%'",
             "IndexReader_11",
-            "660 Bytes",
+            "654 Bytes",
             "Projection_5",
             "16",
         ),
@@ -10617,5 +10860,160 @@ fn cascades_planner_plans_like_volcano_as_go_tests() {
         let volcano = brief(&mut session, &sql);
         session.run("SET @@tidb_enable_cascades_planner = 1").unwrap();
         assert_eq!(brief(&mut session, &sql), volcano, "{sql}");
+    }
+}
+
+/// A session whose store sets every duration of each coprocessor response
+/// to 0 before the reader receives it (#refine:#172), as the Go reference
+/// does in its hijacking client. A reader's (or lookup's) memory holds the
+/// responses it queued, whose durations are varints: a slow run's response
+/// is a few bytes larger, and a constant from one Go run fails under load.
+/// With durations zeroed on both sides the memory is exact, and the value is
+/// Go 455ad14a's under the same zeroing (t172 go-explain, zero_fields.txt).
+fn zeroed_session() -> Session {
+    let session = Session::new();
+    session.set_store_cop_response_hook(Some(std::sync::Arc::new(zero_cop_durations)));
+    session
+}
+
+/// The one list of duration fields both sides zero (zero_fields.txt);
+/// a present message stays present.
+fn zero_cop_durations(response: &mut tikv_client::proto::coprocessor::Response) {
+    use tikv_client::proto::kvrpcpb;
+    fn time_detail(detail: Option<&mut kvrpcpb::TimeDetail>) {
+        if let Some(d) = detail {
+            d.wait_wall_time_ms = 0;
+            d.process_wall_time_ms = 0;
+            d.kv_read_wall_time_ms = 0;
+            d.total_rpc_wall_time_ns = 0;
+        }
+    }
+    fn details_v2(details: Option<&mut kvrpcpb::ExecDetailsV2>) {
+        let Some(d) = details else { return };
+        time_detail(d.time_detail.as_mut());
+        if let Some(v2) = d.time_detail_v2.as_mut() {
+            v2.wait_wall_time_ns = 0;
+            v2.process_wall_time_ns = 0;
+            v2.process_suspend_wall_time_ns = 0;
+            v2.kv_read_wall_time_ns = 0;
+            v2.total_rpc_wall_time_ns = 0;
+            v2.kv_grpc_process_time_ns = 0;
+            v2.kv_grpc_wait_time_ns = 0;
+        }
+        if let Some(s) = d.scan_detail_v2.as_mut() {
+            s.rocksdb_block_read_nanos = 0;
+            s.get_snapshot_nanos = 0;
+            s.read_index_propose_wait_nanos = 0;
+            s.read_index_confirm_wait_nanos = 0;
+            s.read_pool_schedule_wait_nanos = 0;
+            s.ia_remote_read_segment_nanos = 0;
+        }
+        if let Some(p) = d.read_pool_task_details.as_mut() {
+            p.total_wall_nanos = 0;
+            p.total_queue_wait_nanos = 0;
+            p.max_queue_wait_nanos = 0;
+            p.min_queue_wait_nanos = 0;
+            p.total_wake_wait_nanos = 0;
+            p.max_wake_wait_nanos = 0;
+            p.min_wake_wait_nanos = 0;
+            p.poll_cpu_nanos = 0;
+            p.max_poll_cpu_nanos = 0;
+            p.min_poll_cpu_nanos = 0;
+            p.poll_wall_nanos = 0;
+            p.min_poll_wall_nanos = 0;
+            p.max_poll_wall_nanos = 0;
+        }
+    }
+    fn summaries(data: &mut prost::bytes::Bytes) {
+        use prost::Message;
+        if data.is_empty() {
+            return;
+        }
+        let mut select = tidb_proto::SelectResponse::decode(data.as_ref()).expect("a DAG response");
+        let zero = |field: &mut Option<u64>| {
+            if field.is_some() {
+                *field = Some(0);
+            }
+        };
+        for summary in &mut select.execution_summaries {
+            zero(&mut summary.time_processed_ns);
+            if let Some(wait) = summary.tiflash_wait_summary.as_mut() {
+                zero(&mut wait.min_tso_wait_ns);
+                zero(&mut wait.pipeline_queue_wait_ns);
+                zero(&mut wait.pipeline_breaker_wait_ns);
+            }
+        }
+        *data = select.encode_to_vec().into();
+    }
+    if let Some(details) = response.exec_details.as_mut() {
+        time_detail(details.time_detail.as_mut());
+    }
+    details_v2(response.exec_details_v2.as_mut());
+    summaries(&mut response.data);
+    for batch in &mut response.batch_responses {
+        details_v2(batch.exec_details_v2.as_mut());
+        summaries(&mut batch.data);
+    }
+}
+
+/// The executor route records `run` makes for a statement's read, without
+/// the plan ids: the EXPLAIN of a statement and the statement itself draw
+/// their own ids. A write's own executor (`Insert`, `Update`, `Delete`) is
+/// built only when the write runs; a plain EXPLAIN builds its source alone
+/// (`build_for_explain`), so that record is left out.
+fn routes_of<T>(run: impl FnOnce() -> T) -> Vec<(String, &'static str, Option<&'static str>)> {
+    let (_, routes) = tidb_executor::driver::capture_routes(run);
+    routes
+        .into_iter()
+        .filter(|route| !matches!(route.operator.as_str(), "Insert" | "Update" | "Delete"))
+        .map(|route| (route.operator, route.engine, route.reason))
+        .collect()
+}
+
+/// `EXPLAIN ANALYZE INSERT ... SELECT` runs the INSERT, so its source is
+/// built with the routes that INSERT takes run directly (#refine:#154): a
+/// write source's (R10), not a query's, HashAgg included.
+#[test]
+fn explain_analyze_insert_select_builds_the_routes_the_insert_takes() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE src (g INT, v INT)",
+        "CREATE TABLE dst (g INT, c BIGINT)",
+        "INSERT INTO src VALUES (1,1),(1,2),(2,3),(3,NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let insert = "INSERT INTO dst SELECT g, COUNT(v) FROM src GROUP BY g";
+    let explained = routes_of(|| session.run(&format!("EXPLAIN ANALYZE {insert}")).unwrap());
+    let direct = routes_of(|| session.run(insert).unwrap());
+    assert!(
+        direct.iter().any(|(operator, ..)| operator == "HashAgg"),
+        "no HashAgg in {direct:?}"
+    );
+    assert_eq!(explained, direct);
+}
+
+/// A plain `EXPLAIN` of an UPDATE or DELETE builds its read with the routes
+/// the statement takes run directly (#refine:#154). Each statement joins two
+/// tables, so its read has a node with a route record.
+#[test]
+fn explain_of_an_update_or_delete_builds_the_routes_the_write_takes() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE t1 (a INT, v INT)",
+        "CREATE TABLE t2 (a INT, v INT)",
+        "INSERT INTO t1 VALUES (1,1),(2,2),(3,NULL)",
+        "INSERT INTO t2 VALUES (1,10),(2,20),(4,40)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for write in [
+        "UPDATE t1 JOIN t2 ON t1.a = t2.a SET t1.v = t2.v + 1 WHERE t1.v + t2.v > 0",
+        "DELETE t1 FROM t1 JOIN t2 ON t1.a = t2.a WHERE t2.v > 15",
+    ] {
+        let explained = routes_of(|| session.run(&format!("EXPLAIN {write}")).unwrap());
+        let direct = routes_of(|| session.run(write).unwrap());
+        assert!(!direct.is_empty(), "{write}: no route record");
+        assert_eq!(explained, direct, "{write}");
     }
 }
