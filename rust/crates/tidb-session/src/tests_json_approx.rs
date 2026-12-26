@@ -176,11 +176,20 @@ fn a_serial_plan_keeps_the_input_order() {
 #[test]
 fn json_aggregates_raise_go_errors() {
     let mut session = fixture();
-    assert_err(
-        session.run("SELECT /*+ HASH_AGG() */ k, JSON_OBJECTAGG(u, id) FROM a GROUP BY k"),
-        3158,
-        "JSON documents may not contain NULL member names.",
-    );
+    for sql in [
+        "SELECT /*+ HASH_AGG() */ k, JSON_OBJECTAGG(u, id) FROM a GROUP BY k",
+        "SELECT /*+ HASH_AGG() */ JSON_OBJECTAGG(NULL, id) FROM a",
+        "SELECT /*+ HASH_AGG() */ JSON_OBJECTAGG(x, id) \
+         FROM (SELECT NULL AS x, id FROM a LIMIT 5) n",
+    ] {
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(sql));
+        assert_err(
+            result,
+            3158,
+            "JSON documents may not contain NULL member names.",
+        );
+        assert_tiforth_route(&routes, "HashAgg");
+    }
     assert_err(
         session.run("SELECT JSON_OBJECTAGG(c, id) FROM a WHERE id = 1"),
         3144,

@@ -71,18 +71,30 @@ impl InputValues {
     }
 }
 
+/// Whether `expression` has the type of an untyped NULL.
+fn untyped(expression: &Expression) -> bool {
+    let ty = expression.static_type();
+    ty.is_some_and(|ty| ty.code() == FieldTypeCode::Null)
+}
+
 /// The type an untyped NULL and a call over untyped NULLs, such as
 /// `MAX(NULL)`, have in TiForth. Each value of the native type is NULL.
 fn untyped_null() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
 }
 
-/// The type an untyped NULL argument has in a call with `result`'s type: the
-/// one SUM, AVG and the variances return that type for.
-fn null_argument(result: &FieldType) -> FieldType {
+/// The type an untyped NULL has as the argument at `index` of `function`,
+/// which returns `result`: SUM, AVG, the variances and GROUP_CONCAT read the
+/// type they return, and the key of JSON_OBJECTAGG is a string.
+fn null_argument(function: &str, index: usize, result: &FieldType) -> FieldType {
     match result.code() {
         FieldTypeCode::Float | FieldTypeCode::Double => FieldType::new(FieldTypeCode::Double),
-        FieldTypeCode::NewDecimal => result.clone(),
+        FieldTypeCode::NewDecimal | FieldTypeCode::VarString => result.clone(),
+        FieldTypeCode::Json
+            if function == tidb_expression_aggregation::names::JSON_OBJECTAGG && index == 0 =>
+        {
+            FieldType::new(FieldTypeCode::VarString)
+        }
         _ => untyped_null(),
     }
 }
@@ -107,8 +119,9 @@ struct Lifted {
 
 impl Lifted {
     /// Makes `expression` the input column of its value, where it is the same
-    /// on every row; `first` is the first position after the child's columns,
-    /// and `null` the type of an untyped NULL.
+    /// on every row, as in an untyped NULL column; `first` is the first
+    /// position after the child's columns, and `null` the type of an untyped
+    /// NULL.
     fn lift(
         &mut self,
         expression: &mut Expression,
@@ -124,6 +137,7 @@ impl Lifted {
                     .or_decline("aggregate.constant")?,
             ),
             Expression::CorrelatedColumn(column) => InputValue::Correlated(column.clone()),
+            Expression::Column(_) if untyped(expression) => InputValue::Constant(Datum::Null),
             _ => return Some(()),
         };
         let mut ty = expression
@@ -174,9 +188,8 @@ fn lift_values(
         if descriptor.base.ret_type.code() == FieldTypeCode::Null {
             descriptor.base.ret_type = untyped_null();
         }
-        let null = null_argument(&descriptor.base.ret_type);
         let distinct = descriptor.has_distinct;
-        let name = descriptor.base.name.clone();
+        let (name, ret_type) = (&descriptor.base.name, &descriptor.base.ret_type);
         let args = &mut descriptor.base.args;
         let count = args.len();
         for (index, argument) in args.iter_mut().enumerate() {
@@ -188,6 +201,7 @@ fn lift_values(
                 _ => false,
             };
             if !bound {
+                let null = null_argument(name, index, ret_type);
                 lifted.lift(argument, &null, first, ctx)?;
             }
         }

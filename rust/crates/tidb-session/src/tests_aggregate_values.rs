@@ -101,6 +101,39 @@ fn constant_arguments_of_one_group_return_go_rows() {
     }
 }
 
+/// An untyped NULL column is an argument and a key as the constant NULL is.
+#[test]
+fn null_columns_return_go_rows() {
+    const CASES: &[(&str, &str)] = &[
+        ("SUM(x)", "NULL"),
+        ("SUM(DISTINCT x)", "NULL"),
+        ("AVG(x)", "NULL"),
+        ("VAR_POP(x)", "NULL"),
+        ("MAX(x)", "NULL"),
+        ("BIT_OR(x)", "0"),
+        ("COUNT(x)", "0"),
+        ("COUNT(DISTINCT x, id)", "0"),
+        ("GROUP_CONCAT(x)", "NULL"),
+        ("GROUP_CONCAT(DISTINCT id, x)", "NULL"),
+        ("JSON_ARRAYAGG(x)", "[null, null, null]"),
+    ];
+    let mut session = fixture();
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        for (call, expected) in CASES {
+            for (keys, group, row) in [
+                ("", "", vec!["3", *expected]),
+                ("x, ", "GROUP BY x", vec!["NULL", "3", *expected]),
+            ] {
+                let sql = format!(
+                    "SELECT /*+ {hint} */ {keys}COUNT(*), {call} \
+                     FROM (SELECT NULL AS x, id FROM v LIMIT 5) n {group}"
+                );
+                check(&mut session, &sql, operator, &[&row]);
+            }
+        }
+    }
+}
+
 /// Without grouping keys the one group is in memory whatever spills, so a
 /// quota below it cancels the statement, with TiForth and natively.
 #[test]
