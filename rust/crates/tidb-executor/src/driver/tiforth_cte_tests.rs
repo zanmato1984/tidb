@@ -259,19 +259,15 @@ fn only_seed_correlation_may_restart_a_routed_producer() {
 #[test]
 fn distinct_and_limit_keep_their_host_iteration_boundaries() {
     let f = fixture();
-    // The BIGINT column removes the UNION cast. MinusInt itself is
-    // outside the catalog, so this cycle must still run natively.
-    let cycle = compare(
+    // Only 2 is new in the first round; the second gives 1 again and ends
+    // the cycle.
+    compare(
         &f,
         "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION SELECT 3-n FROM r)
         SELECT n FROM r ORDER BY n",
         &["1", "2"],
-        false,
+        true,
     );
-    assert!(cycle
-        .events
-        .iter()
-        .any(|e| e.contains("signature=minusint") && e.contains("CatalogRejected")));
     // The first round emits 2 and 3. Only 3 is new and may feed the
     // second round. The third round drains the final delta.
     let distinct = compare(

@@ -684,18 +684,18 @@ fn selection_catalog_decline_uses_native_predicate() {
         "SET tidb_enable_collect_execution_info=OFF,tidb_opt_projection_push_down=0,tidb_executor_concurrency=1,tidb_projection_concurrency=1",
         "CREATE TABLE declined_filter (id BIGINT PRIMARY KEY, label VARCHAR(20)) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
         "INSERT INTO declined_filter VALUES (1,'one'),(3,'three'),(5,'five')",
-        "INSERT INTO mysql.expr_pushdown_blacklist VALUES ('minus','tikv','host-parity')",
+        "INSERT INTO mysql.expr_pushdown_blacklist VALUES ('interval','tikv','host-parity')",
         "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
     ] {
         command(&mut session, sql).unwrap();
     }
     for (sql, expected) in [
         (
-            "SELECT * FROM declined_filter WHERE id - 3 > 0",
+            "SELECT * FROM declined_filter WHERE INTERVAL(id, 4) > 0",
             json!([[5, "five"]]),
         ),
         (
-            "SELECT id + 7 AS v FROM declined_filter WHERE id - 3 > 0",
+            "SELECT id + 7 AS v FROM declined_filter WHERE INTERVAL(id, 4) > 0",
             json!([[12]]),
         ),
     ] {

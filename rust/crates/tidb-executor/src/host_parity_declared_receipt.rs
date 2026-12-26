@@ -966,7 +966,7 @@ fn check_any_value_above(
 
 /// A native root Selection under the typed HashAgg route. The Selection
 /// stays in TiDB (`lt` is not pushed to the coprocessor) and native (the
-/// TiForth catalog declines `minusint`, so `bind_selection` refuses it), and
+/// TiForth catalog declines `intervalint`, so `bind_selection` refuses it), and
 /// keeps every row, group 2's NULL v included. The aggregate reads a
 /// SelectionExec, not a stored read (TableReader, IndexReader or
 /// IndexLookUp): before every route took the plan's nullability, its
@@ -980,7 +980,7 @@ fn hash_agg_over_a_native_selection_checks_declared_not_null_at_receipt() {
     check_any_value_above_native(
         "Selection",
         "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM firstrow_receipt \
-         WHERE k - 1 < 10 GROUP BY k",
+         WHERE INTERVAL(k, 1) < 10 GROUP BY k",
         &fixture,
         &spec,
     );
