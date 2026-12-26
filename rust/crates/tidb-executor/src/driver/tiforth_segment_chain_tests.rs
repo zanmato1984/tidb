@@ -103,8 +103,17 @@ impl Run {
     }
 }
 
+/// Set in the process that runs every case over rows
+/// ([`every_case_runs_without_chunk_rpc`]).
+const WITHOUT_CHUNK_RPC: &str = "TIDB_EXECUTOR_SEGMENTS_WITHOUT_CHUNK_RPC";
+
 impl Fixture {
     fn new() -> Self {
+        if std::env::var_os(WITHOUT_CHUNK_RPC).is_some() {
+            tidb_config::config_tree::config::update_global(|config| {
+                config.tikv_client.enable_chunk_rpc = false;
+            });
+        }
         let mut fixture = Self {
             catalog: tidb_infoschema_perfschema::mock_catalog(),
             store: Default::default(),
@@ -490,6 +499,29 @@ fn stacked<'r>(run: &'r Run, upper: &str, lower: &str) -> Vec<&'r Row> {
             })
         })
         .collect()
+}
+
+/// Every case of this module with `tikv-client.enable-chunk-rpc = false`:
+/// the store answers in rows, the reader decodes them into chunks, and the
+/// same nodes run on TiForth. The setting is the process's, so the cases run
+/// in another one.
+#[test]
+fn every_case_runs_without_chunk_rpc() {
+    if std::env::var_os(WITHOUT_CHUNK_RPC).is_some() {
+        return;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(format!("{module}::"))
+        .env(WITHOUT_CHUNK_RPC, "on")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !stdout.contains("running 0 tests"),
+        "{stdout}\n{stderr}"
+    );
 }
 
 /// P over P, S over P, and P over S over P.
@@ -1257,12 +1289,26 @@ fn a_chain_reads_each_executions_parameter() {
             let mut fixture = Fixture::new();
             fixture.hashagg_concurrency = hashagg_concurrency;
             fixture.projection_concurrency = hashagg_concurrency.0 as f64;
-            each_executions_parameter(&fixture, sql, operator, below);
+            each_executions_parameter(&fixture, sql, [2, 40], operator, below);
         }
     }
 }
 
-fn each_executions_parameter(fixture: &Fixture, sql: &str, operator: &str, below: &str) {
+/// A prepared filter over no table: the Selection reads the one-row dual
+/// table, which has no columns, and one value drops its row.
+#[test]
+fn a_prepared_filter_over_the_dual_table_runs() {
+    let sql = "SELECT 1 WHERE ? > 0";
+    each_executions_parameter(&Fixture::new(), sql, [1, 0], "Projection", "Selection");
+}
+
+fn each_executions_parameter(
+    fixture: &Fixture,
+    sql: &str,
+    values: [i64; 2],
+    operator: &str,
+    below: &str,
+) {
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 46)
         .with_tmp_storage_on_oom(false);
     let environment = crate::PreparedPlanCacheEnvironment::default();
@@ -1279,7 +1325,7 @@ fn each_executions_parameter(fixture: &Fixture, sql: &str, operator: &str, below
         );
         ctx.statement_memory().finish_statement();
         let cache = crate::SessionPlanCache::default();
-        [2, 40].map(|value| {
+        values.map(|value| {
             let ctx = statement();
             let execution = plan
                 .bind(

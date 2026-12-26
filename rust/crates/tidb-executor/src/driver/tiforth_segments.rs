@@ -185,11 +185,10 @@ enum Planning {
 /// | `tidb_max_chunk_size` | execution | Chunk sizes are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
 /// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | The HashAgg binding computes AVG's division with it; bound result types stay the plan's (README v2 item 7). |
-/// | session function capabilities (user variables, digest lookup) | snapshot | A call needing an absent service does not bind. |
+/// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
 /// | page budget (the statement not registered with the memory arbitrator) | snapshot | Without it a route takes no page (R16). |
 /// | memory quota | snapshot | Below the default quota no Projection folds over a key-only COUNT. |
 /// | `tidb_hash_join_v2` | snapshot | It decides which HashJoin child the shared pool pulls (R12). |
-/// | chunk RPC (`tikv-client.enable-chunk-rpc`) | snapshot | Off, no route reads pages (R16). |
 /// | COUNT route test mode | snapshot | It refuses the HashAgg route (R31). |
 /// | parameter and deferred constant types, and whether each value is NULL | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. |
 /// | session time zone | snapshot | TiForth binds a HashAgg's TIMESTAMP keys in it (`HashAgg::bind`); the key-only COUNT binds when it opens, in the execution's. |
@@ -208,7 +207,6 @@ pub(super) struct CutInputs {
     page_budget: bool,
     default_quota: bool,
     hash_join_v2: bool,
-    chunk_rpc: bool,
     count_mode: tiforth_sql_count::Mode,
     time_zone: tidb_datatype::SessionTimeZone,
     /// Each recursive CTE entry's Projection, by its CTE node's plan id, and
@@ -253,9 +251,6 @@ impl CutInputs {
             hash_join_v2: tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
                 .session
                 .use_hash_join_v2,
-            chunk_rpc: tidb_config::tikvcfg::get_global_config()
-                .tikv_client
-                .enable_chunk_rpc,
             count_mode: tiforth_sql_count::mode(),
             time_zone: ctx.session_zone(),
             recursive_entries,
@@ -1443,7 +1438,7 @@ impl Cutter<'_> {
             // (R24), as a binder over it would.
             (Operator::Limit, PhysicalPlan::Limit(limit)) => {
                 let output = executor_schema(plan)?;
-                (tiforth_sql_projection::page_admitted(self.ctx)
+                (tiforth_sql_projection::page_budget(self.ctx)
                     && tiforth_sql_projection::limit_columns(&output, input.schema())
                         .or_decline("limit.output_not_input")
                         .is_some()

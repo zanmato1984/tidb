@@ -1035,7 +1035,7 @@ pub(super) fn plan_projection(
     mut slots: RuntimeSlots,
     declared: Option<&MemberOutput>,
 ) -> Result<Option<PlannedBinding>, DriverError> {
-    if !page_context(ctx) {
+    if !page_budget(ctx) {
         return Ok(None);
     }
     // Over the member below it in its fragment, its input is that member's
@@ -1381,39 +1381,17 @@ pub(super) fn pushes_limit(
         && only_child(limit).is_ok_and(reads_pushable_scan)
 }
 
-/// The routes run as many tasks as the native executor they replace has
+/// Whether the statement's memory gives TiForth pages a budget, noting why
+/// not. The routes run as many tasks as the native executor they replace has
 /// workers (#refine:#49 B2 PR3), so they are taken at any executor and
 /// projection concurrency. A pull fragment does not detach: the server
 /// uses its ordinary materialized cursor while the prepared statement
 /// account is live. The native reader keeps its own workers beneath it.
 /// They are also taken while the statement collects runtime stats: each
 /// plan id a route covers records them (`tiforth_route_stats`, #17).
-fn page_context(ctx: &crate::StmtContext) -> bool {
-    page_budget(ctx) && chunk_rpc()
-}
-
-/// Whether a member that binds nothing (a Limit) may read pages: the page
-/// budget and chunk RPC, noting why not ([`page_context`]).
-pub(super) fn page_admitted(ctx: &crate::StmtContext) -> bool {
-    page_context(ctx)
-}
-
-/// Whether the statement's memory gives TiForth pages a budget.
-fn page_budget(ctx: &crate::StmtContext) -> bool {
+pub(super) fn page_budget(ctx: &crate::StmtContext) -> bool {
     if !ctx.statement_memory().allows_tiforth_page_budget() {
         tiforth_routes::note_as("R16", "budget.no_page_budget");
-        return false;
-    }
-    true
-}
-
-/// Whether the TiKV client reads chunks, which a route reads its pages from.
-fn chunk_rpc() -> bool {
-    if !tidb_config::tikvcfg::get_global_config()
-        .tikv_client
-        .enable_chunk_rpc
-    {
-        tiforth_routes::note_as("R16", "budget.chunk_rpc_off");
         return false;
     }
     true
@@ -1434,11 +1412,7 @@ pub(super) fn plan_selection(
     mut slots: RuntimeSlots,
     declared: Option<&MemberOutput>,
 ) -> Result<Option<PlannedBinding>, DriverError> {
-    if !page_context(ctx) {
-        return Ok(None);
-    }
-    if matches!(only_child(plan)?, PhysicalPlan::TableDual(_)) {
-        tiforth_routes::note("selection.table_dual_child");
+    if !page_budget(ctx) {
         return Ok(None);
     }
     // Over the member below it in its fragment: that member's declared
@@ -4149,6 +4123,10 @@ fn write_selection_page(
                 "invalid TiForth SQL fragment output type",
             ));
         }
+    }
+    if page.num_columns() == 0 {
+        // A Chunk without columns holds a row count alone.
+        req.set_num_virtual_rows(req.num_virtual_rows() + rows.len());
     }
     Ok(())
 }
@@ -6886,6 +6864,34 @@ mod batch_page_tests {
         drop(memory);
         statement.finish_statement();
         assert_eq!(statement.bytes_consumed(), 0);
+    }
+
+    /// A page without columns, as a Selection over the one-row dual table
+    /// answers, adds its rows to the Chunk's count.
+    #[test]
+    fn pages_without_columns_keep_their_rows() {
+        let schema: SchemaRef = Arc::new(ArrowSchema::empty());
+        let page = RecordBatch::try_new_with_options(
+            schema.clone(),
+            vec![],
+            &RecordBatchOptions::new().with_row_count(Some(3)),
+        )
+        .unwrap();
+        let mut written = Chunk::new(&[], 32, 1024);
+        let checked = OutputCheck::default();
+        for (rows, count) in [(0..1, 1), (1..3, 3), (3..3, 3)] {
+            write_page(
+                &page,
+                rows,
+                PageOutput::original(&schema),
+                &[],
+                &mut written,
+                &checked,
+                &Boundary::default(),
+            )
+            .unwrap();
+            assert_eq!(written.num_rows(), count);
+        }
     }
 
     /// A BOOLEAN result widens into BIGINT cells, as `append_int64` does.
