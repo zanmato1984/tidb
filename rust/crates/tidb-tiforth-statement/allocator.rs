@@ -1324,6 +1324,7 @@ mod tests {
     use super::*;
     use std::sync::Barrier;
     use std::sync::atomic::Ordering::SeqCst;
+    use tidb_sqlkiller::KillSignal;
     use tidb_vardef::OomAction;
     use tidb_variable::mem_quota::SessionMemory;
 
@@ -1681,6 +1682,74 @@ mod tests {
                 granted.len() as i64 * class
             );
             drop(granted);
+            assert_eq!(stmt.session_tracker().bytes_consumed(), 0);
+        }
+    }
+
+    // However a statement ends, no reserve outlives its threads' blocks,
+    // although the binding does: all of them finished, one was refused a
+    // grant, or a KILL stopped them. A stopped statement gets no grant out of
+    // a reserve either.
+    #[test]
+    fn every_reserve_is_back_when_a_statement_ends() {
+        const THREADS: i64 = 4;
+        const BLOCKS: i64 = 2048;
+        enum End {
+            Finished,
+            Refused,
+            Killed,
+        }
+        let request = RetainedLayout::new(1000, 8, 0).unwrap();
+        let class = block_class(request);
+        let live = THREADS * BLOCKS * class;
+        for end in [End::Finished, End::Refused, End::Killed] {
+            let stmt =
+                StatementMemory::new(2 * live, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
+            let operator = stmt.operator_tracker(9);
+            let host = bind_page_on(&stmt, operator.clone()).unwrap();
+            let filled = Barrier::new(THREADS as usize + 1);
+            let ended = Barrier::new(THREADS as usize + 1);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        let held: Vec<_> = (0..BLOCKS)
+                            .map(|_| host.try_allocate(request, SITE).unwrap())
+                            .collect();
+                        filled.wait();
+                        ended.wait();
+                        if stmt.check().is_err() {
+                            assert!(matches!(
+                                host.try_allocate(request, SITE),
+                                Err(MemoryError::Denied)
+                            ));
+                        }
+                        drop(held);
+                    });
+                }
+                filled.wait();
+                assert!(
+                    operator.bytes_consumed() > live,
+                    "no thread holds a reserve"
+                );
+                match end {
+                    End::Finished => {}
+                    End::Refused => {
+                        let large =
+                            RetainedLayout::new(usize::try_from(2 * live).unwrap(), 8, 0).unwrap();
+                        assert!(matches!(
+                            host.try_allocate(large, SITE),
+                            Err(MemoryError::Denied)
+                        ));
+                    }
+                    End::Killed => stmt
+                        .sql_killer()
+                        .send_kill_signal(KillSignal::QueryInterrupted),
+                }
+                assert_eq!(stmt.check().is_err(), !matches!(end, End::Finished));
+                ended.wait();
+            });
+            assert_eq!(operator.bytes_consumed(), 0);
+            assert_eq!(stmt.stmt_tracker().bytes_consumed(), 0);
             assert_eq!(stmt.session_tracker().bytes_consumed(), 0);
         }
     }
