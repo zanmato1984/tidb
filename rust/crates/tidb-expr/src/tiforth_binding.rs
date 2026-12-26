@@ -25,7 +25,6 @@ use tiforth_functions::{
     statement::StatementSettings,
 };
 use tiforth_host_binding::{
-    semantics::{HostSemantics, NanSign},
     CallMetadata, CarrierSupport, ConstantKind, DecimalCarrier, Decline, HostBinding, OperandNode,
     ScalarSig, TreeError, WireCall, WireField, WireOperand,
 };
@@ -1648,16 +1647,11 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
     })
 }
 
-/// Rust TiDB's binding: the standard catalog, SIGN's documented zero result
-/// for NaN and the declarations its data path carries.
+/// Rust TiDB's binding: the standard catalog and the declarations its data
+/// path carries.
 fn host_binding() -> HostBinding {
-    HostBinding::new(
-        HostSemantics {
-            nan_sign: NanSign::Zero,
-        },
-        TIDB_CARRIERS,
-    )
-    .with_decimal_product_storage(tiforth_types::DecimalProductStorage::MulMysql)
+    HostBinding::new(TIDB_CARRIERS)
+        .with_decimal_product_storage(tiforth_types::DecimalProductStorage::MulMysql)
 }
 
 static BINDING: LazyLock<RwLock<HostBinding>> = LazyLock::new(|| RwLock::new(host_binding()));
