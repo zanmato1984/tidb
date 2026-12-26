@@ -184,12 +184,6 @@ fn declined() -> Option<(Option<&'static str>, Cause)> {
 }
 
 #[cfg(feature = "tiforth")]
-/// Takes the noted reason and cause, for a decision recorded later.
-pub(super) fn take_declined() -> Option<(Option<&'static str>, Cause)> {
-    declined()
-}
-
-#[cfg(feature = "tiforth")]
 /// Notes `cause` where a binding step declines (`None`, or an error it
 /// turns into a decline).
 pub(super) trait OrDecline<T>: Sized {
@@ -687,7 +681,7 @@ fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
     Some(match plan {
         Projection(_) => "R18",
         Selection(_) => "R19",
-        HashAgg(_) => "R31",
+        HashAgg(_) => "R38",
         StreamAgg(_) => "R37",
         HashJoin(_) => "R41",
         Shuffle(_) | Sort(_) | NominalSort(_) | Limit(_) | TopN(_) => "R44",
@@ -992,12 +986,11 @@ mod tests {
             assert_eq!(Ok::<_, ()>(1).or_decline("a.unused"), Some(1));
             let child = keep(|| {
                 note_as("R24", "child.own");
-                take_declined()
+                declined()
             });
             assert_eq!(child, Some((Some("R24"), Cow::Borrowed("child.own"))));
             assert_eq!(declined(), Some((None, Cow::Borrowed("a.first"))));
             assert_eq!(declined(), None);
-            assert_eq!(take_declined(), None);
             assert_eq!(Err::<(), _>(()).or_decline_as("R16", "budget.x"), None);
             forget();
             assert_eq!(declined(), None);

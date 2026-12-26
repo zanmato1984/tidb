@@ -637,8 +637,6 @@ fn run_session_subject(
 #[test]
 #[ignore = "run by the jemalloc SQL host harness"]
 fn go_row_corpus() {
-    let _fault = (env::var("TIFORTH_COUNT_TEST_MODE").as_deref() == Ok("fail-before-write"))
-        .then(tidb_executor::driver::inject_count_write_failure);
     let inputs: Vec<Input> =
         serde_json::from_slice(&fs::read(env::var_os("TIFORTH_ROW_INPUT").unwrap()).unwrap())
             .unwrap();

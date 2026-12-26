@@ -713,10 +713,13 @@ fn a_utf8mb4_introducer_takes_the_default_collation_for_utf8mb4() {
 
 /// Go `topNRows`: GROUP_CONCAT's ORDER BY pushes rows onto a heap and then
 /// runs Go's unstable pdqsort, so rows the ORDER BY ties come out in that
-/// schedule's order (captured from TiDB: `Abc,abc,abc,def`).
+/// schedule's order (captured from TiDB: `Abc,abc,abc,def`). TiForth keeps
+/// tied rows in input order (#refine:#203), so this runs the native
+/// aggregate.
 #[test]
 fn group_concat_order_by_ties_follow_go_sort_schedule() {
     let mut s = Session::new();
+    s.session_memory.set_tiforth_enabled(false);
     s.run("create table t(id int, value varchar(20) collate utf8mb4_general_ci)")
         .unwrap();
     s.run("insert into t values (1, 'abc'), (4, 'Abc'), (3, 'def'), (5, 'abc')")

@@ -30,6 +30,7 @@ mod tiforth_sql_functions;
 pub(super) mod tiforth_sql_push;
 #[path = "tiforth_window_values.rs"]
 mod tiforth_window_values;
+pub(super) use tiforth_window_values::{describe_enum_or_set, describe_vector};
 use arrow_schema::ArrowError;
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedResumer, TaskContext, ThreadId};
 use tidb_executor_internal_exec::ruv2;
@@ -192,11 +193,16 @@ fn declared_input<'a>(fields: &'a [LogicalField<'a>]) -> Option<LogicalSchema<'a
 }
 
 /// Whether TiForth declares the child output `input_schema` with result
-/// types `input_types` as a binder reads it, page layouts included (R24
-/// where not): the input a member that binds no expression reads, and the
-/// one the typed aggregate binding builds (`input_fields_from`).
-pub(super) fn input_declared(input_schema: &Schema, input_types: &[FieldType]) -> bool {
-    let Some(fields) = input_fields_from(input_schema, input_types, field_type) else {
+/// types `input_types` as a binder reads it, each by `resolve`, page layouts
+/// included (R24 where not): the input a member that binds no expression
+/// reads, and the one the typed aggregate binding builds
+/// (`input_fields_from`).
+pub(super) fn input_declared(
+    input_schema: &Schema,
+    input_types: &[FieldType],
+    resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
+) -> bool {
+    let Some(fields) = input_fields_from(input_schema, input_types, resolve) else {
         return false;
     };
     let Some(input) = declared_input(&fields) else {
@@ -2976,26 +2982,6 @@ pub(super) fn input_page(
     input_selection_page(chunk, schema, native, memory, inlet)
 }
 
-fn checked_average_subtotal_count(count: u64) -> Result<i64, ArrowError> {
-    i64::try_from(count).map_err(|_| {
-        ArrowError::ArithmeticOverflow("native AVG subtotal count exceeds signed BIGINT".into())
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn unsigned_average_subtotal_count_is_narrowed_without_wrapping() {
-    assert_eq!(checked_average_subtotal_count(0).unwrap(), 0);
-    assert_eq!(
-        checked_average_subtotal_count(i64::MAX as u64).unwrap(),
-        i64::MAX
-    );
-    assert!(matches!(
-        checked_average_subtotal_count(i64::MAX as u64 + 1),
-        Err(ArrowError::ArithmeticOverflow(_))
-    ));
-}
-
 fn vector_payload(cell: &[u8]) -> Result<&[u8], ArrowError> {
     let invalid = || ArrowError::ComputeError("invalid VectorFloat32 Chunk cell".into());
     let (count, values) = cell.split_first_chunk::<4>().ok_or_else(invalid)?;
@@ -3316,19 +3302,6 @@ fn convert_input_page(
             DataType::UInt8 => narrowed!(u8, UInt8Array),
             DataType::UInt16 => narrowed!(u16, UInt16Array),
             DataType::UInt32 => narrowed!(u32, UInt32Array),
-            // Only a bound aggregate subtotal requests an Int64 Arrow
-            // carrier for a native unsigned LongLong declaration.
-            DataType::Int64 if ty.code() == FieldTypeCode::LongLong && ty.is_unsigned() => {
-                let mut values = admitted::<i64>(rows, memory, input_sites::VALUES)?;
-                for (row, dst) in values.as_mut_bytes().chunks_exact_mut(8).enumerate() {
-                    let row = chunk.get_row(row);
-                    if !row.is_null(slot) {
-                        let count = checked_average_subtotal_count(row.get_uint64(slot))?;
-                        dst.copy_from_slice(&count.to_ne_bytes());
-                    }
-                }
-                Arc::new(Int64Array::new(values.freeze(), valid))
-            }
             DataType::Int64 => primitive!(i64, Int64Array),
             DataType::UInt64 => primitive!(u64, UInt64Array),
             DataType::Float32 => primitive!(f32, Float32Array),
@@ -3924,7 +3897,8 @@ enum DecimalOutput<'a> {
 
 // Indexed by output position, independent of group-key and input positions.
 // Go 455ad14a rounds at AppendFinalResult2Chunk, after merging work
-// values. Partial SUM and AVG subtotals still feed another aggregate.
+// values. Partial SUM and AVG subtotals still feed another aggregate, and
+// SUM(DISTINCT) returns its sum as added (func_sum.go:430).
 pub(super) fn decimal_output_scales(descriptors: &[AggFuncDesc]) -> Box<[(usize, i32)]> {
     use tidb_expression_aggregation::names;
 
@@ -3939,7 +3913,7 @@ pub(super) fn decimal_output_scales(descriptors: &[AggFuncDesc]) -> Box<[(usize,
             let round = match descriptor.base.name.as_str() {
                 names::FIRST_ROW => true,
                 names::SUM | names::AVG | names::MAX | names::MIN => {
-                    !descriptor.has_distinct
+                    !(descriptor.has_distinct && descriptor.base.name == names::SUM)
                         && matches!(
                             descriptor.mode,
                             AggFunctionMode::Complete | AggFunctionMode::Final

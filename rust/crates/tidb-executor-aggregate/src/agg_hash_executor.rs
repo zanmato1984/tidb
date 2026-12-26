@@ -144,15 +144,6 @@ struct PendingWorkers<C: Columns + Send + Sync + 'static> {
     inflight_chunk_sync: Arc<WaitGroup>,
 }
 
-/// Grouping state whose input and spilled rows are scheduled by serial HashAgg.
-pub trait SerialGrouping: Send {
-    /// Return false to have the native spill controller save the row for a later round.
-    fn ingest(&mut self, row: Row<'_>, spilling: bool) -> Result<bool, ExecError>;
-    /// Write the indexed result, or return false after the last group.
-    fn output(&self, index: usize, chunk: &mut Chunk) -> bool;
-    fn clear(&mut self);
-}
-
 /// Go `HashAggExec`.
 pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     meta: ExecutorMeta,
@@ -175,7 +166,6 @@ pub struct HashAggExec<C: Columns + Send + Sync + 'static> {
     track_aggregate_memory_usage: bool,
 
     // The unparallel path.
-    serial_grouping: Option<Box<dyn SerialGrouping>>,
     partial_result_map: AggPartialResultMapper,
     group_set: StringSetWithMemoryUsage,
     group_keys: Vec<GoString>,
@@ -236,7 +226,6 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             partial_concurrency: build.partial_concurrency,
             final_concurrency: build.final_concurrency,
             track_aggregate_memory_usage: build.track_aggregate_memory_usage,
-            serial_grouping: None,
             partial_result_map: new_agg_partial_result_mapper(),
             group_set: StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0,
             group_keys: Vec::new(),
@@ -268,15 +257,6 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     /// `HashAggRuntimeStats` on.
     pub fn set_runtime_stats(&mut self, source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>, plan_id: i64) {
         self.runtime_stats = source.map(|source| (source, plan_id));
-    }
-
-    /// Install a bound serial grouping under this operator's spill tracker.
-    pub fn set_serial_grouping(
-        &mut self,
-        bind: impl FnOnce(Arc<Tracker>, StatementMemory) -> Box<dyn SerialGrouping>,
-    ) {
-        assert_eq!(self.soft_limit_spill(), SoftLimitSpill::Serial);
-        self.serial_grouping = Some(bind(Arc::clone(&self.mem_tracker), self.memory.clone()));
     }
 
     fn soft_limit_spill(&self) -> SoftLimitSpill {
@@ -313,14 +293,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
 
     /// Go `initForUnparallelExec`.
     fn init_for_unparallel_exec(&mut self) {
-        if self.serial_grouping.is_none() {
-            let (group_set, set_size) =
-                StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
-            self.group_set = group_set;
-            self.partial_result_map = new_agg_partial_result_mapper();
-            self.mem_tracker
-                .consume(self.partial_result_map.bytes() as i64 + set_size);
-        }
+        let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
+        self.group_set = group_set;
+        self.partial_result_map = new_agg_partial_result_mapper();
+        self.mem_tracker.consume(self.partial_result_map.bytes() as i64 + set_size);
         self.group_key_buffer = GroupKeys::new();
         let child_result = self.stmt_child().new_chunk();
         self.child_result = child_result;
@@ -701,36 +677,27 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         chk.reset();
         loop {
             if self.prepared {
-                if let Some(groups) = &self.serial_grouping {
-                    while groups.output(self.cursor_4_group_key, chk) {
-                        self.cursor_4_group_key += 1;
-                        if chk.is_full() {
-                            return Ok(());
-                        }
+                // Return the groups in first-seen order, not the set's.
+                while self.cursor_4_group_key < self.group_keys.len() {
+                    let group_key = self.group_keys[self.cursor_4_group_key].clone();
+                    self.get_partial_results(&group_key);
+                    if self.partial_agg_funcs.is_empty() {
+                        chk.set_num_virtual_rows(chk.num_rows() + 1);
                     }
-                } else {
-                    // Return the groups in first-seen order, not the set's.
-                    while self.cursor_4_group_key < self.group_keys.len() {
-                        let group_key = self.group_keys[self.cursor_4_group_key].clone();
-                        self.get_partial_results(&group_key);
-                        if self.partial_agg_funcs.is_empty() {
-                            chk.set_num_virtual_rows(chk.num_rows() + 1);
-                        }
-                        let partial_results = self
-                            .partial_result_map
-                            .get_mut(&group_key)
-                            .expect("the group's results exist");
-                        for (af, partial_result) in self
-                            .partial_agg_funcs
-                            .iter()
-                            .zip(partial_results.iter_mut())
-                        {
-                            af.append_final_result_2_chunk(&*self.ctx, partial_result, chk)?;
-                        }
-                        self.cursor_4_group_key += 1;
-                        if chk.is_full() {
-                            return Ok(());
-                        }
+                    let partial_results = self
+                        .partial_result_map
+                        .get_mut(&group_key)
+                        .expect("the group's results exist");
+                    for (af, partial_result) in self
+                        .partial_agg_funcs
+                        .iter()
+                        .zip(partial_results.iter_mut())
+                    {
+                        af.append_final_result_2_chunk(&*self.ctx, partial_result, chk)?;
+                    }
+                    self.cursor_4_group_key += 1;
+                    if chk.is_full() {
+                        return Ok(());
                     }
                 }
                 self.reset_spill_mode();
@@ -753,22 +720,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
     fn reset_spill_mode(&mut self) {
         self.cursor_4_group_key = 0;
         self.group_keys.clear();
-        let retained_bytes = if let Some(groups) = &mut self.serial_grouping {
-            groups.clear();
-            self.child_result.memory_usage()
-        } else {
-            let (group_set, set_size) =
-                StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
-            self.group_set = group_set;
-            self.partial_result_map = new_agg_partial_result_mapper();
-            set_size
-        };
+        let (group_set, set_size) = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>());
+        self.group_set = group_set;
+        self.partial_result_map = new_agg_partial_result_mapper();
         self.prepared = false;
         let num_chunks = self.data_in_disk.as_ref().map_or(0, DataInDiskByChunks::num_chunks);
         // No data spills again: every row is processed.
         self.executed = self.num_of_spilled_chks == num_chunks;
         self.num_of_spilled_chks = num_chunks;
-        self.mem_tracker.replace_bytes_used(retained_bytes);
+        self.mem_tracker.replace_bytes_used(set_size);
         self.in_spill_mode.store(false, SeqCst);
     }
 
@@ -798,48 +758,37 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
             let num_rows = self.child_result.num_rows();
             let mut sel = Vec::with_capacity(num_rows);
             let mut all_mem_delta = 0;
-            if let Some(groups) = &mut self.serial_grouping {
-                for row_index in 0..num_rows {
-                    if !groups.ingest(
-                        self.child_result.get_row(row_index),
-                        self.in_spill_mode.load(SeqCst),
-                    )? {
-                        sel.push(row_index);
-                    }
-                }
-            } else {
-                get_group_key(
-                    &*self.ctx,
-                    &self.child_result,
-                    &mut self.group_key_buffer,
-                    &self.group_by_items,
-                )?;
+            get_group_key(
+                &*self.ctx,
+                &self.child_result,
+                &mut self.group_key_buffer,
+                &self.group_by_items,
+            )?;
 
-                for j in 0..num_rows {
-                    // A copy: the key buffer is reused.
-                    let group_key = GoString::from(self.group_key_buffer.key(j).to_vec());
-                    if !self.group_set.contains(&group_key) {
-                        if self.in_spill_mode.load(SeqCst) && !self.group_set.is_empty() {
-                            sel.push(j);
-                            continue;
-                        }
-                        all_mem_delta += self.group_set.insert(group_key.clone());
-                        self.group_keys.push(group_key.clone());
+            for j in 0..num_rows {
+                // A copy: the key buffer is reused.
+                let group_key = GoString::from(self.group_key_buffer.key(j).to_vec());
+                if !self.group_set.contains(&group_key) {
+                    if self.in_spill_mode.load(SeqCst) && !self.group_set.is_empty() {
+                        sel.push(j);
+                        continue;
                     }
-                    self.get_partial_results(&group_key);
-                    let rows = [self.child_result.get_row(j)];
-                    let partial_results = self
-                        .partial_result_map
-                        .get_mut(&group_key)
-                        .expect("the group's results exist");
-                    for (af, partial_result) in self
-                        .partial_agg_funcs
-                        .iter()
-                        .zip(partial_results.iter_mut())
-                    {
-                        all_mem_delta +=
-                            af.update_partial_result(&*self.ctx, &rows, partial_result)?;
-                    }
+                    all_mem_delta += self.group_set.insert(group_key.clone());
+                    self.group_keys.push(group_key.clone());
+                }
+                self.get_partial_results(&group_key);
+                let rows = [self.child_result.get_row(j)];
+                let partial_results = self
+                    .partial_result_map
+                    .get_mut(&group_key)
+                    .expect("the group's results exist");
+                for (af, partial_result) in self
+                    .partial_agg_funcs
+                    .iter()
+                    .zip(partial_results.iter_mut())
+                {
+                    all_mem_delta +=
+                        af.update_partial_result(&*self.ctx, &rows, partial_result)?;
                 }
             }
 
@@ -934,9 +883,6 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
             source.register_stats(*plan_id, Box::new(stats.snapshot()));
         }
         if self.is_unparallel_exec {
-            if let Some(groups) = &mut self.serial_grouping {
-                groups.clear();
-            }
             self.group_set = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0;
             self.partial_result_map = new_agg_partial_result_mapper();
             self.group_keys.clear();

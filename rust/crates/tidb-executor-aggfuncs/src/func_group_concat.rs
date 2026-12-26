@@ -119,6 +119,24 @@ impl EncodeBytesBuffer {
     }
 }
 
+/// Reports a cut `GROUP_CONCAT` whose first argument is `argument`: an error,
+/// or a warning where the statement's truncation is one.
+pub fn report_cut(ctx: &AggFuncUpdateContext, argument: &Expression) -> Result<(), EvalError> {
+    let text = tidb_expr::explain::physical_expression_text_with_columns(
+        ctx,
+        argument,
+        &[],
+        tidb_expr::explain::ExpressionTextStyle::StringWithCtx,
+    )
+    .unwrap_or_default();
+    let error = EvalError::GroupConcatCut(format!("Some rows were cut by GROUPCONCAT({text})"));
+    if !ctx.type_flags().truncate_as_warning() {
+        return Err(error);
+    }
+    ctx.append_error_warning(&error.to_sql_error());
+    Ok(())
+}
+
 /// Go `baseGroupConcat4String`.
 #[derive(Clone, Debug)]
 pub struct BaseGroupConcat4String {
@@ -155,18 +173,7 @@ impl BaseGroupConcat4String {
     /// fails it, or warns where truncation is a warning.
     fn handle_truncate_error(&self, ctx: &AggFuncUpdateContext) -> Result<(), ExecError> {
         if self.truncated.compare_exchange(0, 1, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst).is_ok() {
-            let text = tidb_expr::explain::physical_expression_text_with_columns(
-                ctx,
-                &self.base.args[0],
-                &[],
-                tidb_expr::explain::ExpressionTextStyle::StringWithCtx,
-            )
-            .unwrap_or_default();
-            let error = EvalError::GroupConcatCut(format!("Some rows were cut by GROUPCONCAT({text})"));
-            if !ctx.type_flags().truncate_as_warning() {
-                return Err(ExecError::Eval(error));
-            }
-            ctx.append_error_warning(&error.to_sql_error());
+            report_cut(ctx, &self.base.args[0]).map_err(ExecError::Eval)?;
         }
         Ok(())
     }
