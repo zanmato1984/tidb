@@ -1611,7 +1611,8 @@ mod tests {
         let stmt = StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
         let host = bind(&stmt).unwrap();
         let request = RetainedLayout::new(1000, 8, 0).unwrap();
-        let shares: [std::sync::Mutex<Vec<HostBlock>>; THREADS] = Default::default();
+        let shares: [std::sync::Mutex<Vec<tiforth_memory::HostAllocation>>; THREADS] =
+            Default::default();
         let start = Barrier::new(THREADS + 1);
         let end = Barrier::new(THREADS + 1);
         let kept = std::thread::scope(|scope| {
