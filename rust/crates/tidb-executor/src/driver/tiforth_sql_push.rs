@@ -932,8 +932,8 @@ impl Outlet {
     /// pulls, [CPU, I/O], the caller submits now: none while the gate is
     /// closed (the thread that opens it submits them), and none for what an
     /// idle waiting thread, or this thread returning to its waiting loop,
-    /// takes itself.
-    fn queue_step(&self, io: bool, step: Step) -> [usize; 2] {
+    /// takes itself. `busy`: this thread goes on with its own step first.
+    fn queue_step(&self, io: bool, busy: bool, step: Step) -> [usize; 2] {
         let mut state = lock(&self.state);
         let help = state.help.as_mut().expect("a helped run");
         if io {
@@ -941,7 +941,7 @@ impl Outlet {
         } else {
             help.cpu.push_back(step)
         }
-        let missing = state.missing_pulls(self, true);
+        let missing = state.missing_pulls(self, !busy);
         drop(state);
         self.changed.notify_all();
         missing

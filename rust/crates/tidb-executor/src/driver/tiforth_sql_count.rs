@@ -895,6 +895,9 @@ impl Executor for SqlCountExec {
             RunInput::Native(reader) => reader.clone(),
         };
         let source = host.input::<TiForthTypes>("statement-backed TiDB reader", native);
+        if self.stream.is_none() {
+            source.read_to_end();
+        }
         let producer = {
             let mut failures = Vec::new();
             let mut pipes = |members: &mut OpenMembers| {

@@ -2401,6 +2401,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         // Queued while no writer waits: the gate is closed.
         let missing = outlet.queue_step(
             false,
+            false,
             Box::new(move || {
                 let _ = first_started.send(());
                 let _ = held.recv();
@@ -2420,6 +2421,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         }
         let (second_started, second) = mpsc::channel();
         let missing = outlet.queue_step(
+            false,
             false,
             Box::new(move || {
                 let _ = second_started.send(());
@@ -2669,7 +2671,7 @@ fn helped_outlet() -> Arc<Outlet> {
 // Queues a step of the run and, unless `starved`, hands one pull to the host
 // pool (CPU) or to `lane` (I/O), as the partition route's dispatch does.
 fn dispatch_helped(outlet: &Arc<Outlet>, lane: &LanePool, io: bool, starved: bool, step: Step) {
-    outlet.queue_step(io, step);
+    outlet.queue_step(io, false, step);
     if starved {
         return;
     }
