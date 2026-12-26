@@ -903,13 +903,6 @@ fn statement_kind_lock_and_prepared_execution_do_not_narrow_routes() {
 }
 
 #[test]
-fn dml_source_policy_takes_only_projection_and_selection() {
-    let policy = RoutePolicy::for_dml_source(true);
-    assert_eq!(format!("{:?}", policy.routes()), ".PS....");
-    assert_eq!(RoutePolicy::for_dml_source(false).routes(), RouteSet::EMPTY);
-}
-
-#[test]
 fn concurrent_projection_builds_share_the_native_registry() {
     const WORKERS: usize = 5;
     let start = std::sync::Barrier::new(WORKERS);

@@ -2,8 +2,7 @@
 //!
 //! Two inputs decide it:
 //! - A [`RoutePolicy`], computed once per statement from the host switch
-//!   snapshot alone (a DML source keeps Projection and Selection). It is
-//!   read-only while the tree is built.
+//!   snapshot alone. It is read-only while the tree is built.
 //! - A [`RouteEdge`], which each parent hands to each child it builds
 //!   ([`child_edge`]). It carries the routes the child may take on that edge.
 //!
@@ -578,21 +577,7 @@ pub(super) fn drive(parent: &PhysicalPlan, role: Role) -> (Open, Pull) {
 #[cfg(feature = "tiforth")]
 #[derive(Clone, Copy, Default)]
 pub(super) struct RoutePolicy {
-    pub(super) enabled: bool,
     routes: RouteSet,
-    /// Why a route is missing from `routes` (`missing`).
-    narrowed: Narrowed,
-}
-
-/// The statement-level restrictions behind a [`RoutePolicy`], for the
-/// executor route receipt (`missing`).
-#[cfg(feature = "tiforth")]
-#[derive(Clone, Copy, Default)]
-struct Narrowed {
-    /// A DML statement's source: Projection and Selection only.
-    dml_source: bool,
-    /// A detached parallel Apply worker (`for_apply_worker`).
-    apply_worker: bool,
 }
 
 #[cfg(feature = "tiforth")]
@@ -602,8 +587,6 @@ impl RoutePolicy {
     /// execution; none when off.
     pub(super) fn for_statement(enabled: bool) -> Self {
         RoutePolicy {
-            narrowed: Narrowed::default(),
-            enabled,
             routes: if enabled {
                 RouteSet::ALL
             } else {
@@ -612,47 +595,12 @@ impl RoutePolicy {
         }
     }
 
-    pub(super) fn for_dml_source(enabled: bool) -> Self {
-        RoutePolicy {
-            enabled,
-            routes: RouteSet::EMPTY
-                .with_if(Route::Projection, enabled)
-                .with_if(Route::Selection, enabled),
-            narrowed: Narrowed {
-                dml_source: true,
-                ..Narrowed::default()
-            },
-        }
-    }
-
     /// Detached parallel Apply workers only inherit routes with per-open binding support.
     pub(super) fn for_apply_worker(self) -> Self {
         Self {
-            enabled: self.enabled,
             routes: self
                 .routes
                 .intersection(RouteSet::APPLY_INNER.union(RouteSet::APPLY_WORKER_WIDE)),
-            narrowed: Narrowed {
-                apply_worker: true,
-                ..self.narrowed
-            },
-        }
-    }
-
-    /// The inventory reason and receipt cause for `route` missing from this
-    /// policy, the first restriction that removed it. None for no
-    /// restriction: unreachable, since `policy_reason` handles a disabled
-    /// policy first and an enabled statement policy has every route
-    /// (`for_statement`); should it happen, the receipt shows a gap.
-    pub(super) fn missing(&self, route: Route) -> Option<(&'static str, &'static str)> {
-        let n = &self.narrowed;
-        if n.dml_source {
-            Some(("R10", "policy.dml_source"))
-        } else if n.apply_worker {
-            Some(("R13", "policy.apply_worker"))
-        } else {
-            debug_assert!(false, "{route:?} missing from an unnarrowed policy");
-            None
         }
     }
 
@@ -737,70 +685,5 @@ pub(super) mod record {
         DEPTH.set(0);
         let result = run();
         (result, ENTRIES.take().unwrap_or_default())
-    }
-}
-
-#[cfg(all(test, feature = "tiforth"))]
-mod missing_tests {
-    use super::*;
-
-    fn narrowed(n: Narrowed) -> RoutePolicy {
-        RoutePolicy {
-            enabled: true,
-            narrowed: n,
-            ..RoutePolicy::default()
-        }
-    }
-
-    /// Each statement restriction names its own reason and cause; the first
-    /// restriction that removed a route wins.
-    #[test]
-    fn each_restriction_reports_its_reason_and_cause() {
-        let all = Narrowed::default();
-        let cases = [
-            (
-                Narrowed {
-                    dml_source: true,
-                    apply_worker: true,
-                    ..all
-                },
-                Route::Count,
-                ("R10", "policy.dml_source"),
-            ),
-            (
-                Narrowed {
-                    apply_worker: true,
-                    ..all
-                },
-                Route::HashJoin,
-                ("R13", "policy.apply_worker"),
-            ),
-        ];
-        for (n, route, expected) in cases {
-            assert_eq!(narrowed(n).missing(route), Some(expected), "{route:?}");
-        }
-    }
-
-    /// #refine:#154: with the switch on no statement kind, lock or prepared
-    /// execution removes a route; only the switch decides.
-    #[test]
-    fn an_enabled_statement_policy_has_every_route() {
-        let policy = RoutePolicy::for_statement(true);
-        for route in Route::ALL {
-            assert!(policy.allows(route), "{route:?}");
-        }
-    }
-
-    #[test]
-    fn the_constructors_record_their_restriction() {
-        assert_eq!(
-            RoutePolicy::for_dml_source(true).missing(Route::Count),
-            Some(("R10", "policy.dml_source"))
-        );
-        let worker = narrowed(Narrowed::default()).for_apply_worker();
-        assert_eq!(
-            worker.missing(Route::HashJoin),
-            Some(("R13", "policy.apply_worker"))
-        );
     }
 }
