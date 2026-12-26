@@ -3346,6 +3346,10 @@ fn explain_analyze_dml_roots_report_their_executor_stats_and_memory_like_go() {
 /// values as an extra column (`extraColsInSel`).
 #[test]
 fn an_insert_select_streams_its_source_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively("tests_explain::an_insert_select_streams_its_source_like_go") {
+        return;
+    }
     let mut session = Session::new();
     let values: Vec<String> = (1..=40).map(|i| format!("({i},{i})")).collect();
     for sql in [
@@ -3546,6 +3550,10 @@ fn a_multi_table_delete_charges_its_row_map_like_go() {
 /// worker charging first holds 7.48 KB.
 #[test]
 fn a_projection_charges_its_chunks_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively("tests_explain::a_projection_charges_its_chunks_like_go") {
+        return;
+    }
     let mut session = Session::new();
     for sql in [
         "CREATE TABLE t (a INT PRIMARY KEY, b INT, c VARCHAR(20), KEY(b))",
@@ -3688,6 +3696,10 @@ fn a_projection_charges_its_chunks_like_go() {
 /// 12760.
 #[test]
 fn a_projection_sizes_its_result_columns_as_go_vec_eval_does() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively("tests_explain::a_projection_sizes_its_result_columns_as_go_vec_eval_does") {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("CREATE TABLE p (a INT PRIMARY KEY, b INT, c VARCHAR(20), d DECIMAL(10,2), e DOUBLE, f DATETIME, g BIGINT UNSIGNED)")
@@ -9639,6 +9651,12 @@ fn an_index_lookup_takes_one_response_chunk_per_task_like_go() {
 /// the Limit took. Go tidb-server capture: the Projection charges 152 Bytes.
 #[test]
 fn a_covering_reader_decodes_its_response_into_the_parents_chunk_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively(
+        "tests_explain::a_covering_reader_decodes_its_response_into_the_parents_chunk_like_go",
+    ) {
+        return;
+    }
     let mut session = Session::new();
     session.run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY bc(b, c))").unwrap();
     let values = (1..=200).map(|i| format!("({i},{i},{i})")).collect::<Vec<_>>().join(",");
@@ -9790,6 +9808,12 @@ fn an_index_lookup_releases_its_drained_index_response_before_the_task_like_go()
 /// connection's allocator with an unpooled result chunk) shows these charges.
 #[test]
 fn an_insert_select_returns_its_source_chunk_to_the_allocator_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively(
+        "tests_explain::an_insert_select_returns_its_source_chunk_to_the_allocator_like_go",
+    ) {
+        return;
+    }
     for (query, operator, go_memory) in [
         ("SELECT /*+ stream_agg() */ b, count(*) FROM t GROUP BY b", "StreamAgg_14", "1.27 KB"),
         ("SELECT b, count(*) FROM t GROUP BY b", "HashAgg_12", "14.6 KB"),
@@ -9830,6 +9854,10 @@ fn an_insert_select_returns_its_source_chunk_to_the_allocator_like_go() {
 /// ALL's `Projection_10` 17.4 KB and `Projection_13` 3.92 KB.
 #[test]
 fn a_parallel_projection_swaps_in_its_last_output_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively("tests_explain::a_parallel_projection_swaps_in_its_last_output_like_go") {
+        return;
+    }
     let fresh = || {
         let mut session = Session::new();
         session
@@ -9900,6 +9928,10 @@ fn a_union_pulls_each_child_into_its_workers_chunk_like_go() {
 /// charges, the same every run.
 #[test]
 fn a_hash_join_charges_its_row_table_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively("tests_explain::a_hash_join_charges_its_row_table_like_go") {
+        return;
+    }
     for (query, operator, go_memory) in [
         ("SELECT * FROM t LEFT JOIN u ON t.a = u.a WHERE t.b < 3", "HashJoin_10", "8.05 KB"),
         ("SELECT a, (SELECT max(b) FROM u WHERE u.a = t.a) FROM t", "HashJoin_17", "11.4 KB"),
@@ -10035,6 +10067,12 @@ fn an_index_merge_charges_its_partial_workers_like_go() {
 /// `nextChunkCap`, grown to a full chunk's rows after the first.
 #[test]
 fn a_v1_hash_join_charges_its_shards_bitmaps_and_build_chunks_like_go() {
+    // Go's own chunks and tables, which only the native operators lay out.
+    if ran_natively(
+        "tests_explain::a_v1_hash_join_charges_its_shards_bitmaps_and_build_chunks_like_go",
+    ) {
+        return;
+    }
     let mut session = Session::new();
     session.run("CREATE TABLE t (a INT, b INT)").unwrap();
     let values = (1..=3000).map(|i| format!("({i},{})", i % 97)).collect::<Vec<_>>().join(",");
