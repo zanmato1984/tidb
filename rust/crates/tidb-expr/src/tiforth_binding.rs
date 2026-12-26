@@ -124,6 +124,14 @@ pub fn field_type(ty: &FieldType) -> Option<SqlType> {
         .ok()
 }
 
+/// The SQL type a join key compares a column as. The host still hands over
+/// the column as it is, so its carriers do not matter here: an ENUM flagged to
+/// compare as its number arrives with its label.
+pub fn compared_type(ty: &FieldType) -> Option<SqlType> {
+    let field = wire(ty).metadata(FieldPurpose::InputColumn).ok()?;
+    field.sql_type().ok()
+}
+
 /// The SQL type of a conversion target or an expression result, whose values
 /// TiForth would produce.
 pub fn result_type(ty: &FieldType) -> Option<SqlType> {

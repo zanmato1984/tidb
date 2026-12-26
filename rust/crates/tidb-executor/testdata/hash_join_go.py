@@ -150,7 +150,7 @@ def cases():
             for name, equals in (("equal", "="), ("null_safe", "<=>")):
                 yield f"types/{join.lower() or 'inner'}/null_{name}/{column}", NULL_TYPED.format(join=join, column=column, equals=equals)
     for l, r in ("ei", "es", "fd"):
-        yield f"types/not_in/{l}{r}", f"SELECT l.id, l.{l} NOT IN (SELECT {r} FROM tr r WHERE r.id - l.id > 9) FROM tl l"
+        yield f"types/not_in/{l}{r}", f"SELECT l.id, l.{l} NOT IN (SELECT {r} FROM tr r WHERE r.id > l.id + 9) FROM tl l"
     yield "around/over_agg", "SELECT /*+ HASH_JOIN(l, z) */ l.id, z.n FROM a l JOIN (SELECT k, COUNT(*) AS n FROM b GROUP BY k) z ON l.k = z.k"
     yield "around/under_agg", "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v"
     yield "around/over_join", "SELECT /*+ HASH_JOIN(l, r, x) */ l.id, r.id, x.id FROM a l JOIN b r ON l.k = r.k JOIN a x ON r.v = x.v"

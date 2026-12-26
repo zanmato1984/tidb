@@ -592,3 +592,45 @@ fn an_empty_build_drops_what_its_probe_side_alone_tells() {
         }
     }
 }
+
+/// The probe side's first chunk is read beside the build, and its rows count
+/// in RU as Go counts them. Where the build is empty nothing else of it
+/// counts, not even an error of its first row.
+#[test]
+fn an_empty_build_counts_only_the_ru_of_the_probe_chunk_it_read() {
+    let (setup, _) = record();
+    let fixture = Fixture::new(&setup);
+    for (condition, on_the_reader) in [
+        ("", true),
+        ("AND r.v + 1000 > 0", false),
+        ("AND CAST(r.s AS SIGNED) >= 0", false),
+    ] {
+        let sql = format!(
+            "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k {condition}"
+        );
+        for (version, v2) in VERSIONS {
+            let run = fixture.run(&sql, v2, 1 << 30);
+            check_routes(&run).unwrap_or_else(|error| panic!("{sql} {version}: {error}"));
+            let nothing = Answer::Rows {
+                rows: vec![],
+                warnings: vec![],
+            };
+            assert_eq!(run.answer, nothing, "{sql} {version}");
+            let units = |region: &str| run.ru["l2"][region].as_i64();
+            assert_eq!(
+                units("TableReaderExecutor"),
+                Some(32),
+                "{sql} {version}: {}",
+                run.ru
+            );
+            if on_the_reader {
+                let join = if v2 {
+                    "HashJoinV2Exec"
+                } else {
+                    "HashJoinV1Exec"
+                };
+                assert_eq!(units(join), Some(32), "{sql} {version}: {}", run.ru);
+            }
+        }
+    }
+}

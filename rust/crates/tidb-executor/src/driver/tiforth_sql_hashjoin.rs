@@ -384,8 +384,8 @@ impl ProbeWarnings {
 /// The probe side. Its first page is read while the build runs, as Go's
 /// fetcher reads its first chunk (`fetchProbeSideChunks`), and handed on once
 /// the build is done. Where the build settles the result
-/// (`PlannedJoin::settled_by_empty_build`) nothing of that page counts, an error
-/// included, and no other is read.
+/// (`PlannedJoin::settled_by_empty_build`) only its RU count, no row, warning
+/// or error of it, and no other page is read.
 struct ProbeRead {
     read: JoinRead,
     // The first page's read has started, and its result until the probe
@@ -426,7 +426,9 @@ impl NativeRead for ProbeRead {
         }
         if let Some(settled) = &self.settled {
             if settled.load(Ordering::Acquire) {
-                self.started = true;
+                // Go's fetcher takes its first chunk whatever the build
+                // holds: a build that ends before that read does not save it.
+                self.read_first();
                 if self.first.take().is_some() {
                     check(&self.read.scope.statement)?;
                 }
