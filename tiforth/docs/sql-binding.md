@@ -116,20 +116,35 @@ native order, with the same capacities, except in the case below.
 The cut binds a HashJoin once for every execution of its plan
 ([`tiforth_sql_join_binding.rs`](../../rust/crates/tidb-executor/src/driver/tiforth_sql_join_binding.rs)):
 every join type, `=`, `<=>` and `IN` keys, no key at all, and the conditions on
-one side or on a pair. It is a segment of its own over its two children, which
-it reads natively. It answers as Go TiDB 455ad14a, except where noted. Go's two
-versions (`tidb_hash_join_version`) differ in which rows they read ahead, how
-many pairs they evaluate at once and the order of their output; TiForth has one
-rule for both. The version decides the build tasks, the RU units and what
+one side or on a pair. It answers as Go TiDB 455ad14a, except where noted. Go's
+two versions (`tidb_hash_join_version`) differ in which rows they read ahead,
+how many pairs they evaluate at once and the order of their output; TiForth has
+one rule for both. The version decides the build tasks, the RU units and what
 EXPLAIN ANALYZE shows.
 
-- Both children open with the join. The run starts at the first Next.
-- The probe side's first page is read beside the build. Where an empty build
+The segment it starts takes in its neighbours, so that no row between them
+leaves TiForth's format
+([`tiforth_segments.rs`](../../rust/crates/tidb-executor/src/driver/tiforth_segments.rs)):
+
+- A chain of Selections and Projections directly below it runs as the first
+  pipes of that side, on the tasks that read the side; the join binds over what
+  they declare. Any other operator TiForth runs there keeps its own segment.
+- The Selections and Projections above it run as its result pipes, on its probe
+  tasks, up to the host or to a HashAgg, which then takes the join's rows in the
+  same run.
+- What cannot join, and why, is the cause `segment.chain_*` in the segment's
+  receipt (`CHAIN_CUTS`).
+
+It reads natively what is below its lowest member on each side. Its run:
+
+- Both sides open with the join. The run starts at the first Next.
+- The probe side's first page is read beside the build; no member on that side
+  sees a row of it before the build is done. Where an empty build
   leaves the join without a row (an inner and a semi join, and every join that
   returns no row of its probe side), that page's error and warnings count only
   once the build is known to hold a row, and nothing more is read if it holds
-  none (TiForth `docs/requirements.md`; Go tells of them). The probe child is
-  built with a context that holds its warnings
+  none (TiForth `docs/requirements.md`; Go tells of them). The native input
+  is built with a context that holds its warnings
   (`StmtContext::with_held_warnings`). A CTE it shares with the rest of the
   statement keeps the statement's. In the other joins an error of that page
   ends the statement at once.

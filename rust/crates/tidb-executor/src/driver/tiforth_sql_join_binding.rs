@@ -1,5 +1,6 @@
 //! A HashJoin bound for TiForth where its plan is cut (#refine:#202): its
-//! mode, keys, conditions and output over its two children's native output.
+//! mode, keys, conditions and output over its two children's native output,
+//! or over what the members of its segment on that side hand it.
 //! It holds no statement and no execution state: the outer-row columns and
 //! parameters its conditions read are slots each execution supplies the
 //! values of.
@@ -42,7 +43,8 @@ struct OuterFilter {
 pub(super) struct JoinInput {
     /// The child's plan id.
     pub(super) id: i32,
-    /// The child's pages as natively read.
+    /// The child's pages as natively read, or as the member of the segment
+    /// on this side hands them on.
     pub(super) pages: SchemaRef,
     /// The pages the join reads: `pages`, with the flag column of a
     /// preserved side's conditions.
@@ -53,6 +55,8 @@ pub(super) struct JoinInput {
     filter: Option<OuterFilter>,
     /// The first key's column.
     pub(super) key: Option<usize>,
+    /// The child is a member of the segment.
+    pub(super) members: bool,
 }
 
 impl JoinInput {
@@ -207,13 +211,31 @@ fn join_key(
     })
 }
 
+/// The columns of `output` as `reads` lay them out: the column of `output`
+/// at each index is that slot of one of them, or none's.
+fn laid_out<'a>(
+    output: &mut MemberOutput,
+    columns: impl Iterator<Item = Option<(&'a MemberOutput, usize)>>,
+) {
+    let mut layouts = output.layouts.clone();
+    // No layouts at all are the default ones.
+    layouts.resize(output.fields.len(), PhysicalLayout::default());
+    for (index, column) in columns.enumerate() {
+        let Some((read, slot)) = column else { continue };
+        layouts[index] = read.layouts.get(slot).copied().unwrap_or_default();
+        output.computed[index] = read.computed[slot];
+    }
+    output.layouts = layouts;
+}
+
 /// The HashJoin `plan` bound over its children's native output, `inputs`,
-/// its conditions reading `slots`; `None` where a check declines, which
-/// notes why.
+/// or what the member of its segment on a side, in `sides`, hands it; its
+/// conditions read `slots`. `None` where a check declines, which notes why.
 pub(in crate::driver::physical_builder) fn plan_hash_join(
     plan: &PhysicalPlan,
     join: &PhysicalHashJoin,
     inputs: [&ExecutorMeta; 2],
+    sides: [Option<MemberOutput>; 2],
     mut conditions: ResolvedConditions,
     ctx: &crate::StmtContext,
     mut slots: RuntimeSlots,
@@ -237,11 +259,13 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
     } else {
         BuildSide::Right
     };
-    let read = |side: usize| {
+    let members = sides.each_ref().map(Option::is_some);
+    let read = |side: usize, member: Option<MemberOutput>| {
         let input = inputs[side];
-        MemberOutput::of_input(input.schema(), input.ret_field_types())
+        member.or_else(|| MemberOutput::of_input(input.schema(), input.ret_field_types()))
     };
-    let [left, right] = [read(0)?, read(1)?];
+    let [left, right] = sides;
+    let [left, right] = [read(0, left)?, read(1, right)?];
 
     // The keys, in Go's order: the equalities, then the null-aware ones.
     let mut keys = Vec::new();
@@ -303,7 +327,7 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
         .pairs
         .iter_mut()
         .enumerate()
-        .map(|(index, condition)| bind_pair(join, inputs, condition, index, &mut slots))
+        .map(|(index, condition)| bind_pair(join, inputs, &reads, condition, index, &mut slots))
         .collect::<Option<Vec<_>>>()?;
 
     let mut joined = Vec::with_capacity(2);
@@ -336,6 +360,7 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
             logical,
             filter,
             key: first_keys[side],
+            members: members[side],
         });
     }
     let inputs_bound: [JoinInput; 2] = joined.try_into().ok()?;
@@ -439,6 +464,7 @@ fn bind_outer_filter(
 fn bind_pair(
     join: &PhysicalHashJoin,
     inputs: [&ExecutorMeta; 2],
+    reads: &[MemberOutput; 2],
     condition: &mut Expression,
     index: usize,
     slots: &mut RuntimeSlots,
@@ -487,7 +513,12 @@ fn bind_pair(
         .into_iter()
         .unzip();
     let schema = Schema::new(schema);
-    let input = MemberOutput::of_input(&schema, &types)?;
+    let mut input = MemberOutput::of_input(&schema, &types)?;
+    let read = |column: &InputColumn| {
+        let side = usize::from(column.side == BuildSide::Right);
+        Some((&reads[side], column.slot))
+    };
+    laid_out(&mut input, columns.iter().map(read));
     resolve_by_identity_or_bound_position(&mut condition[0], &schema)
         .ok()
         .or_decline_as("R27", "hashjoin.column_slot:index")?;
@@ -687,6 +718,63 @@ impl PlannedJoin {
     }
 }
 
+impl PlannedJoin {
+    /// The tasks that probe it, and run the members over it in its segment.
+    pub(in crate::driver::physical_builder) fn probe_tasks(&self) -> NonZeroUsize {
+        self.tasks.tasks
+    }
+
+    /// The tasks that read its child `side`, and run the members of its
+    /// segment on that side.
+    pub(in crate::driver::physical_builder) fn side_tasks(&self, side: usize) -> NonZeroUsize {
+        if side == self.build_index() {
+            self.tasks.build_tasks
+        } else {
+            self.tasks.tasks
+        }
+    }
+
+    /// The side and slot of each output, `None` of the match mark.
+    fn output_columns(&self) -> impl Iterator<Item = Option<(&MemberOutput, usize)>> {
+        self.output.iter().map(|column| match column {
+            OutputColumn::Input(column) => {
+                let side = usize::from(column.side == BuildSide::Right);
+                Some((&self.inputs[side].read, column.slot))
+            }
+            OutputColumn::Match => None,
+        })
+    }
+
+    /// Of each output whether TiForth computed it, in a member below the
+    /// join, rather than passed a native cell on.
+    pub(super) fn computed_outputs(&self) -> Vec<bool> {
+        self.output_columns()
+            .map(|column| column.is_some_and(|(read, slot)| read.computed[slot]))
+            .collect()
+    }
+
+    /// The output it hands a member above it in its segment, whose native
+    /// executor's meta is `meta`: what a member over the native join reads,
+    /// each column laid out as the join read it. `None` where TiForth cannot
+    /// declare it so.
+    pub(in crate::driver::physical_builder) fn output(
+        &self,
+        meta: &ExecutorMeta,
+    ) -> Option<MemberOutput> {
+        let mut output = MemberOutput::of_input(meta.schema(), meta.ret_field_types())?;
+        if output.fields.len() != self.output.len() {
+            return None;
+        }
+        laid_out(&mut output, self.output_columns());
+        let pages = declared(&output, page_schema).ok()?;
+        let types = |schema: &SchemaRef| -> Vec<DataType> {
+            let fields = schema.fields().iter();
+            fields.map(|field| field.data_type().clone()).collect()
+        };
+        (types(&pages) == types(&self.output_schema)).then_some(output)
+    }
+}
+
 impl std::fmt::Debug for PlannedJoin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlannedJoin")
@@ -721,6 +809,7 @@ impl PlannedJoin {
                 read,
                 filter: None,
                 key: Some(key),
+                members: false,
             }
         });
         let field = |column: InputColumn| {

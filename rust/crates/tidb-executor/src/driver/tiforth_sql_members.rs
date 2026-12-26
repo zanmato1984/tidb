@@ -1,25 +1,50 @@
-//! The members of a HashAgg's segment above and below the aggregate
-//! (#refine:#189 C1b): each side is a fragment that runs in the aggregate's
-//! own run. Those below run as its input pipes, on the tasks that consume
-//! its input, over the segment's native input. Those above run as its result
-//! pipes, on the one task that emits its result, and the host receives
+//! The members of a segment above and below its HashAgg (#refine:#189 C1b),
+//! and above and below its HashJoin (#refine:#202): each side is a fragment
+//! that runs in that operator's own run. Those below an aggregate, or on a
+//! side of a join, run as its input pipes, on the tasks that consume that
+//! input, over the segment's native input or, below an aggregate, its join's
+//! rows. Those above run as its result pipes, on the one task that emits an
+//! aggregate's result, or on the join's probe tasks, and the host receives
 //! their rows.
 
 use super::*;
-use crate::driver::physical_builder::tiforth_route_stats::RouteStats;
+use crate::driver::physical_builder::tiforth_route_stats::{RouteStats, SegmentStats};
+use hashjoin::JoinTypes;
+use host_run::HostError;
 use tiforth_operator::limit::Limit;
 
-/// The members below the aggregate, lowered for one execution over their
-/// built native input.
-pub(in crate::driver::physical_builder) struct InputMembers(SqlFragment);
+/// The members below the aggregate or on a side of the join, lowered for
+/// one execution over their built native input, or over the segment's join.
+pub(in crate::driver::physical_builder) struct InputMembers {
+    fragment: SqlFragment,
+    over_join: bool,
+}
 
-/// The members above it, lowered for one execution.
+/// The members above an aggregate or a join, lowered for one execution.
 pub(in crate::driver::physical_builder) struct ResultMembers {
     fragment: SqlFragment,
-    result: AggregateResult,
-    /// The aggregate's basic stats and its native executor's RU v2
-    /// recording: the segment's root is above it.
-    stats: Option<Arc<super::super::tiforth_route_stats::SegmentStats>>,
+    below: Below,
+}
+
+/// The operator whose result pipes the members are.
+enum Below {
+    Aggregate {
+        result: AggregateResult,
+        /// Its basic stats and its native executor's RU v2 recording: the
+        /// segment's root is above it.
+        stats: Option<Arc<SegmentStats>>,
+        meter: Option<ruv2::Ruv2NextCache>,
+    },
+    Join(JoinMember),
+}
+
+/// The join of a segment whose root is above it: its native executor's
+/// chunks, basic stats and RU v2 recording.
+pub(in crate::driver::physical_builder) struct JoinMember {
+    meta: ExecutorMeta,
+    /// Its probe tasks, which run the members over it.
+    tasks: NonZeroUsize,
+    stats: Option<Arc<SegmentStats>>,
     meter: Option<ruv2::Ruv2NextCache>,
 }
 
@@ -33,7 +58,7 @@ pub(in crate::driver::physical_builder) struct AggregateResult {
 }
 
 /// The fragment of `members`, the top one first, over `child`, on `tasks`
-/// tasks, at `place` in the aggregate's segment: with `route`, which reports
+/// tasks, at `place` in their segment: with `route`, which reports
 /// the members' runtime stats, and their conversions in `boundary`.
 #[allow(clippy::too_many_arguments)]
 fn lower_members(
@@ -108,7 +133,7 @@ fn open_members(
         child
             .reader
             .as_deref_mut()
-            .expect("the child of an aggregate's members"),
+            .expect("the child of a segment's members"),
     )?;
     if let Err(error) = fragment.take_input(&mut child, &mut opening, above) {
         child.input = None;
@@ -129,8 +154,8 @@ fn open_members(
 }
 
 impl InputMembers {
-    /// `members`, the top one first, over `child`, on the aggregate's
-    /// `tasks` input tasks (`lower_members`).
+    /// `members`, the top one first, over `child`, on the `tasks` tasks of
+    /// the aggregate's or the join's that read them (`lower_members`).
     #[allow(clippy::too_many_arguments)]
     pub(in crate::driver::physical_builder) fn lower(
         members: &[FragmentMember<'_>],
@@ -144,32 +169,95 @@ impl InputMembers {
         let place = Place::BelowHashAgg;
         let (fragment, route) =
             lower_members(members, child, tasks, place, ctx, state, boundary, route)?;
-        Ok((Self(fragment), route))
+        let over_join = false;
+        Ok((
+            Self {
+                fragment,
+                over_join,
+            },
+            route,
+        ))
+    }
+
+    /// `members`, the top one first, over the rows of `join`, on its probe
+    /// tasks.
+    pub(in crate::driver::physical_builder) fn over_join(
+        members: &[FragmentMember<'_>],
+        join: &JoinMember,
+        ctx: &crate::StmtContext,
+        state: &BuildState,
+        boundary: &Arc<Boundary>,
+        route: RouteStats,
+    ) -> Result<(Self, RouteStats), DriverError> {
+        let child = join.reader();
+        let (members, route) =
+            Self::lower(members, child, join.tasks, ctx, state, boundary, route)?;
+        let over_join = true;
+        Ok((
+            Self {
+                over_join,
+                ..members
+            },
+            route,
+        ))
+    }
+
+    /// They read their route's input edge `edge` (`Boundary::inlet`).
+    pub(in crate::driver::physical_builder) fn on_edge(self, edge: u32) -> Self {
+        lock_read(&self.fragment.reader).edge = edge;
+        self
     }
 
     pub(in crate::driver::physical_builder) fn ids(&self) -> &str {
-        member_ids(&self.0)
+        member_ids(&self.fragment)
+    }
+
+    /// The rows of a chunk their native executors hand up, where a Selection
+    /// among them decides how many: it fills the chunk, or hands up one row
+    /// at a time.
+    pub(in crate::driver::physical_builder) fn selected_chunk(&self) -> Option<usize> {
+        let binding = &self.fragment.binding;
+        let selects = binding.stages.iter().any(FragmentStage::is_selection);
+        selects.then(|| match binding.filling_selection() {
+            Some(_) => self.fragment.meta.max_chunk_size(),
+            None => 1,
+        })
+    }
+
+    /// The rows the top one's first chunk holds.
+    pub(in crate::driver::physical_builder) fn init_cap(&self) -> usize {
+        self.fragment.meta.init_cap()
     }
 
     /// Opens the native input and the members over it. The native HashAgg
-    /// they feed runs `workers` (`native_hash_agg_workers`): the chunks it
-    /// takes of its child's rows are held beside the members' own.
+    /// they feed runs `workers` (`native_hash_agg_workers`).
     pub(in crate::driver::physical_builder) fn open(
         &mut self,
         workers: Option<(usize, usize)>,
     ) -> Result<OpenInput, ExecError> {
-        let top = self.0.meta.clone();
-        let (members, _) = open_members(
-            &mut self.0,
-            |child| child.open(),
+        // The rows it reads into, and a serial one's spill chunk; a parallel
+        // one's partial workers', of no capacity (`hash_agg_chunks`).
+        let (rows, count) = match workers {
+            None => (self.fragment.meta.init_cap(), 2),
+            Some((partial, _)) => (0, partial),
+        };
+        self.open_under(rows, count)
+    }
+
+    /// Opens the native input and the members over it, under a native
+    /// operator that takes `count` chunks of their rows from the pool at its
+    /// Open, of capacity `rows`: they are held beside the members' own.
+    pub(in crate::driver::physical_builder) fn open_under(
+        &mut self,
+        rows: usize,
+        count: usize,
+    ) -> Result<OpenInput, ExecError> {
+        let top = self.fragment.meta.clone();
+        let over_join = self.over_join;
+        let (members, opening) = open_members(
+            &mut self.fragment,
+            |child| if over_join { Ok(()) } else { child.open() },
             |chunks| {
-                // The rows it reads into, and a serial one's spill chunk; a
-                // parallel one's partial workers', of no capacity
-                // (`hash_agg_chunks`).
-                let (rows, count) = match workers {
-                    None => (top.init_cap(), 2),
-                    Some((partial, _)) => (0, partial),
-                };
                 (0..count).fold(chunks, |chunks, _| {
                     chunks.holding_typed(&top, top.ret_field_types().to_vec(), rows)
                 })
@@ -177,6 +265,7 @@ impl InputMembers {
         )?;
         Ok(OpenInput {
             members,
+            pages: opening.schema,
             chunk: top.new_first_chunk().memory_usage(),
             chunk_tracker: None,
         })
@@ -184,7 +273,7 @@ impl InputMembers {
 
     /// Closes the native input. Its run has been joined and released.
     pub(in crate::driver::physical_builder) fn close(&mut self) -> Result<(), ExecError> {
-        lock_read(&self.0.reader)
+        lock_read(&self.fragment.reader)
             .reader
             .as_deref_mut()
             .expect("an input members' child")
@@ -217,13 +306,36 @@ impl ResultMembers {
             route,
         )?;
         let stats = state.segment_stats(agg.id());
-        let members = Self {
-            fragment,
+        let below = Below::Aggregate {
             result,
             stats: stats.clone(),
             meter: ruv2::Ruv2NextCache::new("*aggregate.HashAggExec", ctx.ruv2_metrics()),
         };
-        Ok((members, route.segment(stats)))
+        Ok((Self { fragment, below }, route.segment(stats)))
+    }
+
+    /// `members`, the top one first, over the rows of `join`, on its probe
+    /// tasks.
+    pub(in crate::driver::physical_builder) fn over_join(
+        members: &[FragmentMember<'_>],
+        join: JoinMember,
+        ctx: &crate::StmtContext,
+        state: &BuildState,
+        boundary: &Arc<Boundary>,
+        route: RouteStats,
+    ) -> Result<(Self, RouteStats), DriverError> {
+        let (fragment, route) = lower_members(
+            members,
+            join.reader(),
+            join.tasks,
+            Place::AboveHashJoin,
+            ctx,
+            state,
+            boundary,
+            route,
+        )?;
+        let below = Below::Join(join);
+        Ok((Self { fragment, below }, route))
     }
 
     pub(in crate::driver::physical_builder) fn ids(&self) -> &str {
@@ -235,48 +347,80 @@ impl ResultMembers {
         &self.fragment.meta
     }
 
-    /// Opens the members over the opened aggregate.
-    pub(in crate::driver::physical_builder) fn open(&mut self) -> Result<OpenResult, ExecError> {
+    /// Opens the members over the opened aggregate, or over the opened join,
+    /// whose reads count in `reads`.
+    pub(in crate::driver::physical_builder) fn open(
+        &mut self,
+        reads: Arc<AtomicUsize>,
+    ) -> Result<OpenResult, ExecError> {
         let (mut members, opening) = open_members(&mut self.fragment, |_| Ok(()), |chunks| chunks)?;
         let fragment = &self.fragment;
-        let aggregate = Arc::new(MemberMeter {
-            cache: self.meter.clone(),
-            above: members.meters.first().cloned(),
-            inputs: vec![Default::default()],
-            parent: Default::default(),
-            charge: None,
-            stats: self.stats.clone(),
-            // As the members' (`SqlFragment::configure`).
-            loops: match fragment.binding.filling_selection() {
-                Some(_) => MemberLoops::filled(&fragment.meta),
-                None => MemberLoops::WriterNext,
-            },
-            asked: fragment.binding.demands()[0].map(AtomicUsize::new),
-            width: None,
-        });
-        members.meters.insert(0, aggregate.clone());
-        members.pipes.insert(
-            0,
-            Arc::new(ResultPages {
-                schema: opening.schema,
-                order: self.result.order,
-                decimal_scales: self.result.decimal_scales.clone(),
-                memory: opening.memory,
-                meter: aggregate.clone(),
-            }),
-        );
+        let below = match &self.below {
+            Below::Aggregate {
+                result,
+                stats,
+                meter,
+            } => {
+                let aggregate = Arc::new(MemberMeter {
+                    cache: meter.clone(),
+                    above: members.meters.first().cloned(),
+                    inputs: vec![Default::default()],
+                    parent: Default::default(),
+                    charge: None,
+                    stats: stats.clone(),
+                    // As the members' (`SqlFragment::configure`).
+                    loops: match fragment.binding.filling_selection() {
+                        Some(_) => MemberLoops::filled(&fragment.meta),
+                        None => MemberLoops::WriterNext,
+                    },
+                    asked: fragment.binding.demands()[0].map(AtomicUsize::new),
+                    width: None,
+                });
+                members.meters.insert(0, aggregate.clone());
+                members.pipes.insert(
+                    0,
+                    Arc::new(ResultPages {
+                        schema: opening.schema,
+                        order: result.order,
+                        decimal_scales: result.decimal_scales.clone(),
+                        memory: opening.memory,
+                        meter: aggregate.clone(),
+                    }),
+                );
+                OpenBelow::Aggregate(aggregate)
+            }
+            Below::Join(join) => {
+                let above = members.meters.first().cloned();
+                let charge = opening.charge.clone();
+                OpenBelow::Join(join.open(opening.schema, above, charge, reads))
+            }
+        };
         Ok(OpenResult {
             members,
-            aggregate,
+            below,
+            charge: opening.charge,
             delivered: opening.delivered,
             ended: false,
             held: HeldError::default(),
         })
     }
 
+    /// The rows the native operator below them is asked for by the root's
+    /// Next that fills `req`: a SelectionExec asks for full chunks, a
+    /// ProjectionExec for the rows it is asked for.
+    pub(in crate::driver::physical_builder) fn asks_below(&self, req: &Chunk) -> usize {
+        let stages = &self.fragment.binding.stages;
+        if stages.iter().any(FragmentStage::is_selection) {
+            self.fragment.meta.max_chunk_size()
+        } else {
+            req.required_rows()
+        }
+    }
+
     /// The root's Next: fills `req` with the rows of the pages `take` takes
-    /// of the run, at most the rows it is given, while the aggregate's own
-    /// input counts toward the meter it is given.
+    /// of the run, at most the rows it is given, while an aggregate's own
+    /// input counts toward the meter it is given. `below_failed`: whether an
+    /// error of the run is a read's or the join's, not a member's.
     pub(in crate::driver::physical_builder) fn next(
         &self,
         open: &mut OpenResult,
@@ -285,6 +429,7 @@ impl ResultMembers {
             NonZeroUsize,
             Option<Arc<ruv2::NextIoAcc>>,
         ) -> Result<Option<Arc<RecordBatch>>, ExecError>,
+        below_failed: impl Fn() -> bool,
     ) -> Result<(), ExecError> {
         let fragment = &self.fragment;
         req.grow_and_reset(fragment.meta.max_chunk_size());
@@ -294,24 +439,34 @@ impl ResultMembers {
         let ctx = &fragment.binding.statement_policy.1;
         open.held.release(ctx);
         let limit = req.required_rows().max(1);
-        open.members.begin_next(ruv2::current_next_io_acc());
+        let next_io = ruv2::current_next_io_acc();
+        // The join's tasks go on between two Nexts: their work counts toward
+        // this one until it returns.
+        let _charged = open
+            .charge
+            .clone()
+            .map(|charge| charge.begin(next_io.clone()));
+        open.members.begin_next(next_io);
         fragment
             .statement
             .check()
             .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
-        // The aggregate's pages are smaller than the chunks of the native
-        // executors: the writer fills its chunk across them.
+        // The aggregate's and the join's pages are smaller than the chunks
+        // of the native executors: the writer fills its chunk across them.
         while let Some(demand) = NonZeroUsize::new(limit.saturating_sub(req.num_rows())) {
-            let input = open.aggregate.inputs[0].lock().unwrap().clone();
+            let input = match &open.below {
+                OpenBelow::Aggregate(meter) => Some(meter.inputs[0].lock().unwrap().clone()),
+                OpenBelow::Join(_) => None,
+            };
             let reported = ctx.warning_count();
-            let page = match take(demand, Some(input)) {
+            let page = match take(demand, input) {
                 Ok(Some(page)) => page,
                 Ok(None) => break,
                 Err(error) => {
-                    // The aggregate read its whole input before its first row.
                     let (rows, statement) = (req.num_rows(), &fragment.statement);
+                    let failed = below_failed();
                     open.held
-                        .hold(error, rows, reported, false, statement, ctx)?;
+                        .hold(error, rows, reported, failed, statement, ctx)?;
                     break;
                 }
             };
@@ -332,14 +487,81 @@ impl ResultMembers {
             }
         } else {
             open.ended = true;
+            if let OpenBelow::Join(join) = &open.below {
+                join.end();
+            }
             open.members.end();
         }
         Ok(())
     }
 }
 
-/// One opening of the members on one side of the aggregate. It is released,
-/// or dropped, once the aggregate's run has joined.
+impl JoinMember {
+    /// The join `plan`, whose native executor's meta is `meta` and whose RU
+    /// v2 region is `region`, probed by `tasks` tasks; with `route`, which
+    /// reports its runtime stats.
+    pub(in crate::driver::physical_builder) fn lower(
+        plan: &PhysicalPlan,
+        meta: ExecutorMeta,
+        tasks: NonZeroUsize,
+        region: Option<&'static str>,
+        ctx: &crate::StmtContext,
+        state: &BuildState,
+        route: RouteStats,
+    ) -> (Self, RouteStats) {
+        let stats = state.segment_stats(plan.id());
+        let meter = region.and_then(|region| ruv2::Ruv2NextCache::new(region, ctx.ruv2_metrics()));
+        let member = Self {
+            meta,
+            tasks,
+            stats: stats.clone(),
+            meter,
+        };
+        (member, route.segment(stats))
+    }
+
+    /// The rows a parent that takes full chunks asks it for.
+    pub(in crate::driver::physical_builder) fn full_chunk(&self) -> usize {
+        self.meta.max_chunk_size()
+    }
+
+    /// Its rows as what reads them binds over: its schema and types alone.
+    pub(in crate::driver::physical_builder) fn reader(&self) -> Box<dyn Executor> {
+        Box::new(inner::PlannedReader(self.meta.clone()))
+    }
+
+    /// The last pipe of this opening of the join, which hands its rows on as
+    /// `pages`: to the member whose meter `above` is, or to the operator
+    /// whose Next [`JoinPages::begin_next`] names or `charge` counts for.
+    /// `reads`: the rows the join read since its last handoff.
+    pub(in crate::driver::physical_builder) fn open(
+        &self,
+        pages: SchemaRef,
+        above: Option<Arc<MemberMeter>>,
+        charge: Option<Arc<NextCharge>>,
+        reads: Arc<AtomicUsize>,
+    ) -> Arc<JoinPages> {
+        Arc::new(JoinPages {
+            schema: pages,
+            reads,
+            meter: MemberMeter {
+                cache: self.meter.clone(),
+                above,
+                inputs: (0..self.tasks.get()).map(|_| Default::default()).collect(),
+                parent: Default::default(),
+                charge,
+                stats: self.stats.clone(),
+                // The native join fills the chunks it hands up.
+                loops: MemberLoops::filled(&self.meta),
+                asked: None,
+                width: None,
+            },
+        })
+    }
+}
+
+/// One opening of the members on one side of the aggregate, or over the
+/// join. It is released, or dropped, once the run has joined.
 pub(in crate::driver::physical_builder) struct OpenMembers {
     reader: Arc<Mutex<FragmentRead>>,
     statement: crate::StatementMemory,
@@ -356,31 +578,81 @@ pub(in crate::driver::physical_builder) struct OpenMembers {
 /// [`InputMembers`] open.
 pub(in crate::driver::physical_builder) struct OpenInput {
     pub(in crate::driver::physical_builder) members: OpenMembers,
-    /// The bytes of the chunk the native HashAgg reads its child into, and
-    /// the tracker charged for them.
+    /// The pages the lowest member reads.
+    pub(in crate::driver::physical_builder) pages: SchemaRef,
+    /// The bytes of the chunk the native operator above reads its child
+    /// into, and the tracker charged for them.
     chunk: i64,
     chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
+}
+
+/// The native input of a join's side with members.
+#[derive(Clone)]
+pub(in crate::driver::physical_builder) struct SideRead(Arc<Mutex<FragmentRead>>);
+
+impl SideRead {
+    /// The next page for the BP task `task`: of at most `required` rows,
+    /// where the join's parent limits what the side reads.
+    pub(in crate::driver::physical_builder) fn read(
+        &self,
+        task: usize,
+        required: Option<usize>,
+    ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+        let mut read = lock_read(&self.0);
+        if let (Some(rows), Some(input)) = (required, &mut read.input) {
+            input.read_limit = rows;
+        }
+        read.read_for(task)
+    }
 }
 
 /// [`ResultMembers`] open.
 pub(in crate::driver::physical_builder) struct OpenResult {
     pub(in crate::driver::physical_builder) members: OpenMembers,
-    /// The aggregate's own: its input is its child's rows.
-    aggregate: Arc<MemberMeter>,
+    below: OpenBelow,
+    // Of members over a join.
+    charge: Option<Arc<NextCharge>>,
     // The delivered pages' owner: the top Projection's outputs.
     delivered: Arc<ProjectionOutputMemory>,
     ended: bool,
     held: HeldError,
 }
 
+enum OpenBelow {
+    /// Its own meter: its input is its child's rows.
+    Aggregate(Arc<MemberMeter>),
+    Join(Arc<JoinPages>),
+}
+
+impl OpenResult {
+    /// The last pipe of the join below them.
+    pub(in crate::driver::physical_builder) fn join_pages(&self) -> Option<Arc<JoinPages>> {
+        match &self.below {
+            OpenBelow::Join(pages) => Some(pages.clone()),
+            OpenBelow::Aggregate(_) => None,
+        }
+    }
+}
+
 impl OpenInput {
+    /// The meter of the lowest member, which counts what it reads.
+    pub(in crate::driver::physical_builder) fn lowest_meter(&self) -> Option<Arc<MemberMeter>> {
+        self.members.meters.first().cloned()
+    }
+
     /// The native input the run reads.
     pub(in crate::driver::physical_builder) fn input(&self) -> Arc<Mutex<dyn NativeRead>> {
         self.members.reader.clone()
     }
 
-    /// Charges `tracker`, the aggregate's, for the chunk the native HashAgg
-    /// reads its child into, which no row of the segment passes through.
+    /// [`Self::input`] as a side of a join reads it.
+    pub(in crate::driver::physical_builder) fn side_read(&self) -> SideRead {
+        SideRead(self.members.reader.clone())
+    }
+
+    /// Charges `tracker`, that of the operator above, for the chunk its
+    /// native executor reads its child into, which no row of the segment
+    /// passes through.
     pub(in crate::driver::physical_builder) fn charge_chunk(
         &mut self,
         tracker: Arc<tidb_memory::Tracker>,
@@ -389,8 +661,8 @@ impl OpenInput {
         self.chunk_tracker.insert(tracker).consume(self.chunk);
     }
 
-    /// Releases the members' ([`OpenMembers::release`]) and the
-    /// aggregate's.
+    /// Releases the members' ([`OpenMembers::release`]) and that of the
+    /// operator above.
     pub(in crate::driver::physical_builder) fn release(&mut self) {
         self.members.release();
         if let Some(tracker) = self.chunk_tracker.take() {
@@ -416,6 +688,12 @@ impl OpenMembers {
     /// The Limits among them: once one has its rows, they need no more.
     pub(in crate::driver::physical_builder) fn limits(&self) -> &[Arc<Limit>] {
         &self.limits
+    }
+
+    /// The meters of the members, from the lowest up, for a run that tells
+    /// them their end itself.
+    pub(super) fn meters(&self) -> &[Arc<MemberMeter>] {
+        &self.meters
     }
 
     /// What the members report of a failure of the run.
@@ -462,11 +740,24 @@ impl Drop for OpenMembers {
 }
 
 /// Where a member reports the condition it fails with.
+#[derive(Clone)]
 pub(in crate::driver::physical_builder) struct MemberFailure(
     Arc<Mutex<Option<tidb_terror::MysqlError>>>,
 );
 
 impl MemberFailure {
+    /// A join's, whose conditions report in `slot`.
+    pub(in crate::driver::physical_builder) fn new(
+        slot: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
+    ) -> Self {
+        Self(slot)
+    }
+
+    /// Whether the member reported one, which no one took yet.
+    pub(in crate::driver::physical_builder) fn reported(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
     /// `error`, which one of the members `sides` stand for failed with: the
     /// condition it reported, if any. Of several tasks' failures, any row's.
     pub(in crate::driver::physical_builder) fn of(
@@ -479,6 +770,70 @@ impl MemberFailure {
             .find_map(|side| side.0.lock().unwrap().take())
             .map(ExecError::Mysql)
             .unwrap_or_else(|| run_error(statement, error))
+    }
+}
+
+/// The last pipe of a join below its segment's root: its pages as the pages
+/// its parent binds over, of the same columns, each counted as handed on by
+/// the native join.
+pub(in crate::driver::physical_builder) struct JoinPages {
+    schema: SchemaRef,
+    /// The rows the join read since its last handoff.
+    reads: Arc<AtomicUsize>,
+    /// The join's.
+    meter: MemberMeter,
+}
+
+impl JoinPages {
+    /// The Next of the operator over the join runs, without a member
+    /// between: what the join hands on meanwhile counts toward `next_io`.
+    pub(in crate::driver::physical_builder) fn begin_next(
+        &self,
+        next_io: Option<Arc<ruv2::NextIoAcc>>,
+    ) {
+        *self.meter.parent.lock().unwrap() = next_io;
+    }
+
+    /// What the join read since its last handoff, as `task`'s input.
+    fn charge_reads(&self, task: usize) {
+        let read = self.reads.swap(0, Ordering::AcqRel);
+        if read > 0 {
+            self.meter.inputs[task].lock().unwrap().add_input(read, 0);
+        }
+    }
+
+    /// The join handed on its last row.
+    pub(in crate::driver::physical_builder) fn end(&self) {
+        self.charge_reads(0);
+        self.meter.handoff_end();
+    }
+}
+
+impl<T: JoinTypes> PipeOperator<T> for JoinPages {
+    fn name(&self) -> &str {
+        "join result"
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<T>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, T::Error> {
+        let input = input.ok_or_else(|| T::Error::host("a join result pipe has no input"))?;
+        let page = input.page();
+        let page = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            page.columns().to_vec(),
+            &RecordBatchOptions::new().with_row_count(Some(page.num_rows())),
+        )?;
+        let output = input
+            .with_page(Arc::new(page))
+            .map_err(|error| ArrowError::SchemaError(format!("join result: {error:?}")))?;
+        self.charge_reads(thread);
+        self.meter
+            .handoff(thread, output.len(), output.page().num_columns());
+        Ok(OpOutput::PipeEven(output))
     }
 }
 

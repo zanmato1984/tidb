@@ -26,6 +26,7 @@ use tiforth_operator::{
         GlobalGroupConcat, HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggRoute,
         HashAggSerialSpill, HashAggShape, HashAggSpill,
     },
+    hash_join::HashJoinError,
     limit::Limit,
     ordered_agg::OrderedAgg,
     ordering::OrderingError,
@@ -35,6 +36,7 @@ use tiforth_operator::{
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
+use super::super::tiforth_sql_projection::tiforth_sql_push::hashjoin::{JoinTypes, ProbeEnd};
 use super::super::tiforth_sql_projection::tiforth_sql_push::host_run::{
     context, HostError, RunHost,
 };
@@ -411,6 +413,23 @@ impl SpillGenerations {
         Self::wake(wake);
     }
 
+    /// `task`, whose input had ended ([`Self::finish`]), has another: that of
+    /// a later stage of its pipeline. It takes generations again, the open
+    /// one included.
+    fn restart(&self, task: usize) {
+        let Some(seen) = self.seen.get(task) else {
+            return;
+        };
+        let mut state = self.state();
+        if !std::mem::replace(&mut state.finished[task], false) {
+            return;
+        }
+        state.live += 1;
+        if state.is_open() && seen.load(Ordering::Relaxed) != state.generation {
+            state.pending += 1;
+        }
+    }
+
     /// Closes the open generation once no task has to take it or still
     /// writes it: clears the flag and returns the waiters to wake.
     fn close(&self, state: &mut GenerationState) -> Vec<SharedResumer> {
@@ -447,10 +466,27 @@ impl SpillGenerations {
 /// has written it once it asks for input again, and then waits here until
 /// every other task has written it too (`SpillGenerations::next_input`); a
 /// task whose input ended no longer holds the open generation
-/// (`SpillGenerations::finish`).
+/// (`SpillGenerations::finish`), until a later stage of the pipeline gives
+/// it more (`SpillGenerations::restart`).
 struct SpillingInput {
     input: SharedSourceOp<Types>,
     generations: Arc<SpillGenerations>,
+    /// Each task's first call of this source.
+    started: Box<[AtomicBool]>,
+}
+
+impl SpillingInput {
+    fn new(input: SharedSourceOp<Types>, generations: Arc<SpillGenerations>) -> Self {
+        Self {
+            started: generations
+                .seen
+                .iter()
+                .map(|_| AtomicBool::new(false))
+                .collect(),
+            input,
+            generations,
+        }
+    }
 }
 
 impl SourceOperator<Types> for SpillingInput {
@@ -459,6 +495,11 @@ impl SourceOperator<Types> for SpillingInput {
     }
 
     fn source(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        if let Some(started) = self.started.get(thread) {
+            if !started.swap(true, Ordering::Relaxed) {
+                self.generations.restart(thread);
+            }
+        }
         if let Some(resumer) = self.generations.next_input(thread, ctx)? {
             return Ok(OpOutput::Blocked(resumer));
         }
@@ -476,6 +517,115 @@ impl SourceOperator<Types> for SpillingInput {
     fn backend(&self) -> Option<broken_pipeline::TaskGroup<Types>> {
         self.input.backend()
     }
+}
+
+/// A pipe before the `spilling` sink whose own source (a join's rows
+/// restored after a spill, its unmatched build rows) is an input of a later
+/// stage: a [`SpillingInput`] too.
+struct SpillingPipe {
+    pipe: SharedPipeOp<Types>,
+    generations: Arc<SpillGenerations>,
+}
+
+/// The last pipe before the `spilling` sink where one input page can give
+/// the sink many, as a join's: the sink asks for its next page here, not at
+/// the source, and waits here as [`SpillingInput`] has it wait. `held`: the
+/// page a waiting task holds.
+struct SpillGate {
+    generations: Arc<SpillGenerations>,
+    held: Box<[Mutex<Option<Batch>>]>,
+}
+
+impl SpillGate {
+    fn new(generations: Arc<SpillGenerations>) -> SharedPipeOp<Types> {
+        Arc::new(Self {
+            held: generations.seen.iter().map(|_| Mutex::default()).collect(),
+            generations,
+        })
+    }
+}
+
+impl PipeOperator<Types> for SpillGate {
+    fn name(&self) -> &str {
+        "aggregate spill gate"
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<Types>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, Error> {
+        let mut held = self.held[thread]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let page = input
+            .or_else(|| held.take())
+            .ok_or(Error::Protocol("a spill gate has no page"))?;
+        Ok(match self.generations.next_input(thread, ctx)? {
+            Some(resumer) => {
+                *held = Some(page);
+                OpOutput::Blocked(resumer)
+            }
+            None => OpOutput::PipeEven(page),
+        })
+    }
+}
+
+impl PipeOperator<Types> for SpillingPipe {
+    fn name(&self) -> &str {
+        self.pipe.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<Types>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, Error> {
+        self.pipe.pipe(ctx, thread, input)
+    }
+
+    fn has_drain(&self) -> bool {
+        self.pipe.has_drain()
+    }
+
+    fn drain(&self, ctx: &TaskContext<Types>, thread: ThreadId) -> Result<OpOutput<Batch>, Error> {
+        self.pipe.drain(ctx, thread)
+    }
+
+    fn implicit_source(&self) -> Option<SharedSourceOp<Types>> {
+        let source = self.pipe.implicit_source()?;
+        Some(Arc::new(SpillingInput::new(
+            source,
+            self.generations.clone(),
+        )))
+    }
+}
+
+/// `source` and `pipes` as the input of a `spilling` sink whose tasks take
+/// the generations of `generations`.
+fn spilling_input(
+    source: SharedSourceOp<Types>,
+    pipes: Vec<SharedPipeOp<Types>>,
+    joined: bool,
+    generations: &Arc<SpillGenerations>,
+) -> (SharedSourceOp<Types>, Vec<SharedPipeOp<Types>>) {
+    let source = Arc::new(SpillingInput::new(source, generations.clone()));
+    if !joined {
+        return (source, pipes);
+    }
+    let pipes = pipes
+        .into_iter()
+        .map(|pipe| -> SharedPipeOp<Types> {
+            Arc::new(SpillingPipe {
+                pipe,
+                generations: generations.clone(),
+            })
+        })
+        .chain([SpillGate::new(generations.clone())])
+        .collect();
+    (source, pipes)
 }
 
 #[derive(Debug)]
@@ -580,6 +730,14 @@ impl From<ArrowError> for Error {
     }
 }
 
+/// A join's of the aggregate's segment: its own, or one a condition of it
+/// reported beside.
+impl From<HashJoinError> for Error {
+    fn from(error: HashJoinError) -> Self {
+        Self::Arrow(error.into())
+    }
+}
+
 impl From<tiforth_memory::MemoryError> for Error {
     fn from(error: tiforth_memory::MemoryError) -> Self {
         Self::Operator(error.into())
@@ -650,18 +808,20 @@ impl PipeOperator<Types> for MemberPipe {
     }
 }
 
-/// `members`, the pipes of the aggregate's segment's other members.
-pub(super) fn member_pipes(members: Vec<SharedPipeOp<TiForthTypes>>) -> Vec<SharedPipeOp<Types>> {
-    let context = context::<TiForthTypes>();
-    members
-        .into_iter()
-        .map(|pipe| -> SharedPipeOp<Types> {
-            Arc::new(MemberPipe {
-                pipe,
-                context: context.clone(),
+/// A join's of the aggregate's segment.
+impl JoinTypes for Types {
+    fn members(pipes: Vec<SharedPipeOp<TiForthTypes>>) -> Vec<SharedPipeOp<Self>> {
+        let context = context::<TiForthTypes>();
+        pipes
+            .into_iter()
+            .map(|pipe| -> SharedPipeOp<Types> {
+                Arc::new(MemberPipe {
+                    pipe,
+                    context: context.clone(),
+                })
             })
-        })
-        .collect()
+            .collect()
+    }
 }
 
 pub(super) struct CountProjection {
@@ -870,8 +1030,8 @@ impl BoundAggregate {
     }
 }
 
-/// Run `source` through `pipes` into `sink` on `input_tasks` tasks, and
-/// return the source of the sink's result.
+/// Run `source` through `pipes` into `sink` on `input_tasks` tasks, tell
+/// `joined` its end, and return the source of the sink's result.
 async fn complete_sink(
     host: &RunHost,
     context: &Arc<TaskContext<Types>>,
@@ -879,28 +1039,38 @@ async fn complete_sink(
     pipes: Vec<SharedPipeOp<Types>>,
     sink: SharedSinkOp<Types>,
     input_tasks: NonZeroUsize,
+    joined: Option<ProbeEnd>,
 ) -> Result<SharedSourceOp<Types>, Error> {
     let feed = Pipeline::new(
         "statement HashAgg input",
         vec![PipelineChannel::new(source, pipes)],
         sink,
     );
-    host.run(&feed, input_tasks.get(), context)
-        .await?
-        .ok_or(Error::Protocol("bound aggregate has no output"))
+    let output = host.run(&feed, input_tasks.get(), context).await?;
+    if let Some(joined) = joined {
+        joined.reached();
+    }
+    output.ok_or(Error::Protocol("bound aggregate has no output"))
 }
 
-/// The aggregate's producer: its pipelines, in order, from the native
-/// input to the SQL outlet. `input_pipes` run on the native input before
-/// the aggregate consumes it, on the tasks that consume it; `result_pipes`,
-/// with the Limits `limits` among them, run on the aggregate's result before
-/// the outlet (the members above it in its segment, or a fused output
-/// Projection: one `CountProjection`).
+/// What the aggregate's input pipeline starts with.
+pub(super) struct AggregateFeed {
+    pub(super) source: SharedSourceOp<Types>,
+    /// On the source's pages before the aggregate consumes them, on the
+    /// tasks that consume them.
+    pub(super) pipes: Vec<SharedPipeOp<Types>>,
+    /// They start with a join's, which is told when they have run.
+    pub(super) joined: Option<ProbeEnd>,
+}
+
+/// The aggregate's producer: its pipelines, in order, from `feed` to the SQL
+/// outlet. `result_pipes`, with the Limits `limits` among them, run on the
+/// aggregate's result before the outlet (the members above it in its
+/// segment, or a fused output Projection: one `CountProjection`).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn produce(
     bound: BoundAggregate,
-    input: SharedSourceOp<Types>,
-    input_pipes: Vec<SharedPipeOp<Types>>,
+    feed: AggregateFeed,
     memory: HostMemory,
     spill: Option<SpillBinding>,
     result_pipes: Vec<SharedPipeOp<Types>>,
@@ -912,6 +1082,11 @@ pub(super) async fn produce(
     let check = move || check_statement(&statement);
     let context = context::<Types>();
     let downstream: SharedSinkOp<Types> = host.outlet::<Types>(1, &memory, None);
+    let AggregateFeed {
+        source: input,
+        pipes: input_pipes,
+        joined,
+    } = feed;
     let (source, pipes, sink, input_tasks) = match bound {
         BoundAggregate::Scalar(bound) => {
             let sink = bound.sink_with_cancel::<Types>(memory, check)?;
@@ -936,24 +1111,26 @@ pub(super) async fn produce(
         }
         BoundAggregate::Single(bound) => {
             let tasks = bound.input_tasks();
-            let (input, sink) = match spill {
+            let (input, input_pipes, sink) = match spill {
                 Some(SpillBinding::Serial(spill)) => {
                     // The native serial position runs one task
                     // (`tiforth_tasks`); `serial_spill` takes no other.
                     if tasks != NonZeroUsize::MIN {
                         return Err(Error::Protocol("serial spill runs one input task"));
                     }
-                    (
-                        input,
-                        bound.sink_with_serial_spill::<Types>(memory, spill, check)?,
-                    )
+                    let sink = bound.sink_with_serial_spill::<Types>(memory, spill, check)?;
+                    (input, input_pipes, sink)
                 }
                 Some(SpillBinding::Spilling(spill, generations)) => {
-                    let input: SharedSourceOp<Types> =
-                        Arc::new(SpillingInput { input, generations });
-                    (input, bound.sink_with_spill::<Types>(memory, spill, check)?)
+                    let (input, input_pipes) =
+                        spilling_input(input, input_pipes, joined.is_some(), &generations);
+                    let sink = bound.sink_with_spill::<Types>(memory, spill, check)?;
+                    (input, input_pipes, sink)
                 }
-                None => (input, bound.sink_with_cancel::<Types>(memory, check)?),
+                None => {
+                    let sink = bound.sink_with_cancel::<Types>(memory, check)?;
+                    (input, input_pipes, sink)
+                }
             };
             (input, input_pipes, sink, tasks)
         }
@@ -966,6 +1143,7 @@ pub(super) async fn produce(
                 input_pipes,
                 prepare,
                 NonZeroUsize::MIN,
+                None,
             )
             .await?;
             sql_proof_trace!(
@@ -976,7 +1154,7 @@ pub(super) async fn produce(
             (prepared, Vec::new(), sink, NonZeroUsize::MIN)
         }
     };
-    let output = complete_sink(host, &context, source, pipes, sink, input_tasks).await?;
+    let output = complete_sink(host, &context, source, pipes, sink, input_tasks, joined).await?;
     proof.merges.fetch_add(1, Ordering::Relaxed);
     let output = Arc::new(ResultSource(output, proof, limits));
     let pipeline = Pipeline::new(

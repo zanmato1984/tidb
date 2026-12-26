@@ -95,17 +95,11 @@ fn inner_join(ctx: &crate::StmtContext) -> SqlHashJoin {
         [InputColumn::left(0), InputColumn::right(0)],
     );
     let lists: [&[Expression]; 2] = [&[]; 2];
-    executor(
-        3,
-        &planned,
-        lists,
-        [left, right],
-        meta,
-        false,
-        ctx,
-        &Arc::default(),
-    )
-    .unwrap()
+    let scoped = ctx.clone().with_coprocessor_worker_scope();
+    let boundary = Arc::default();
+    let inputs = [left, right].map(SideInput::Native);
+    let join = SegmentJoin::new(3, &planned, lists, inputs, &meta, &scoped, &boundary).unwrap();
+    SqlHashJoin::new(join, None, &planned, meta, false, &boundary)
 }
 
 #[test]

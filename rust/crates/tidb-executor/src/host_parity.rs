@@ -231,6 +231,7 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
                     "selection" => ("Selection", &["Selection"]),
                     "projection" => ("Projection", &["Projection", "ColumnMapping"]),
                     "limit" => ("Limit", &["Limit"]),
+                    "join" => ("HashJoin", &["HashJoin"]),
                     _ => return None,
                 };
                 assert!(
