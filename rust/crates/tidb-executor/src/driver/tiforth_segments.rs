@@ -290,6 +290,8 @@ fn collect_values(
                 if let (APPROX_PERCENTILE, Some(Expression::Constant(percentage))) =
                     (call.base.name.as_str(), call.base.args.get(1))
                 {
+                    // This execution's value: a cached plan's rebuild
+                    // evaluates its deferred constants before the cut.
                     percentages.push(percentage.value.clone());
                 }
             }

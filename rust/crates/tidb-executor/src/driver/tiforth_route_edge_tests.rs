@@ -979,6 +979,22 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
                 (vec![text("99x")], true),
             ],
         ),
+        // A percentage folded over a parameter, and one over the statement's
+        // time, which is 59 minutes past the hour in the last execution.
+        (
+            "SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(b, CAST(? AS SIGNED)) FROM t",
+            1,
+            [
+                (vec![int(50)], true),
+                (vec![int(50)], false),
+                (vec![int(83)], true),
+            ],
+        ),
+        (
+            "SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(b, MINUTE(NOW()) + 24) FROM t",
+            0,
+            [(vec![], true), (vec![], false), (vec![], true)],
+        ),
         // Each execution warns of its own cut result.
         (
             "SELECT /*+ HASH_AGG() */ GROUP_CONCAT(b, ?) FROM (SELECT b FROM t LIMIT 10) s",
@@ -996,11 +1012,20 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
     crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
     ctx.statement_memory().finish_statement();
     let environment = crate::PreparedPlanCacheEnvironment::default();
+    // A statement that runs `minute` minutes past the hour.
+    let statement = |minute: i64, on: bool| {
+        let clock = (1_599_998_400 + minute * 60, 0, 0);
+        fixture
+            .ctx(Tune::default())
+            .with_clock(clock, tidb_datatype::SessionTimeZone::utc())
+            .with_group_concat_max_len(4)
+            .with_tiforth_enabled(on)
+    };
     for (sql, count, executions) in &cases {
         let stmt = tidb_parser::parse(sql).unwrap();
         // The rows and warnings of each execution, the switch `on`.
         let run = |on: bool| {
-            let ctx = fixture.ctx(Tune::default()).with_tiforth_enabled(on);
+            let ctx = statement(26, on);
             let plan =
                 crate::build_prepared_select_plan(&stmt, *count, &fixture.catalog, "test", &ctx);
             let plan = Arc::new(plan.unwrap());
@@ -1008,10 +1033,7 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
             let mut results = Vec::new();
             for (round, (values, binds)) in executions.iter().enumerate() {
                 let label = format!("{sql} #{round}, switch on: {on}");
-                let ctx = fixture
-                    .ctx(Tune::default())
-                    .with_group_concat_max_len(4)
-                    .with_tiforth_enabled(on);
+                let ctx = statement(if round < 2 { 26 } else { 59 }, on);
                 let bound = tiforth_sql_count::BOUND.get();
                 let execution = plan
                     .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
@@ -1046,9 +1068,13 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
         let (on, off) = (run(true), run(false));
         assert_eq!(on, off, "{sql}");
         let warned = off.iter().filter(|(_, warnings)| !warnings.is_empty());
-        let warns = sql.contains("PERCENTILE") || sql.contains("CONCAT");
+        let warns = sql.contains("(b, ?)");
         assert_eq!(warned.count(), if warns { 3 } else { 0 }, "{sql}: {off:?}");
-        if sql.contains("MIN") {
+        if sql.contains("CAST") || sql.contains("NOW") {
+            let rows: Vec<_> = off.iter().map(|(rows, _)| rows.clone()).collect();
+            assert_eq!(rows, [1, 1, 2].map(|value| vec![vec![int(value)]]), "{sql}");
+        }
+        if sql.contains("MIN(?)") {
             let row = |b: i64, max: i64, min: i64| vec![int(b), int(max), int(min)];
             let rows: Vec<_> = off.into_iter().map(|(rows, _)| rows).collect();
             assert_eq!(
