@@ -1,4 +1,4 @@
-//! The COUNT/aggregate route's spill mode below a native HashJoin (#34).
+//! The HashAgg route's spill mode below a native HashJoin (#34).
 //!
 //! With spill storage configured and `tmp_storage_on_oom` on, the native
 //! HashAgg registers its soft-limit spill action, and the route would run
@@ -17,7 +17,7 @@
 //! the test quota and the eligible children spill.
 //!
 //! The same V1 join on an Apply's inner side (reopened per outer row, serial
-//! and parallel Apply) takes no COUNT route: its child edges are reopened,
+//! and parallel Apply) takes no HashAgg route: its child edges are reopened,
 //! and `child_edge` grants them none. Those cases assert the HashAggs spill
 //! natively, that neither of the join's HashAgg children opens a route,
 //! and that the statement's close (after an outer LIMIT too) leaves no
@@ -54,8 +54,7 @@ fn setup() -> Vec<String> {
     let o: Vec<_> = OUTER.iter().map(|k| format!("({k})")).collect();
     vec![
         // `a` is NOT NULL: the inner join's derived `a IS NOT NULL` filter
-        // would otherwise sit in each reader's coprocessor plan, and the
-        // COUNT route binds a reader over a bare TableScan only.
+        // would otherwise sit in each reader's coprocessor plan.
         "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT, v BIGINT, w BIGINT)".to_owned(),
         "CREATE TABLE u (a BIGINT NOT NULL, b BIGINT, v BIGINT, w BIGINT)".to_owned(),
         "CREATE TABLE o (k BIGINT)".to_owned(),
@@ -1169,7 +1168,7 @@ fn refund_after_each_round(arm: &str, switch: bool) -> Rounds {
     rounds
 }
 
-/// The COUNT route the V2 join's probe edge already admits, resident (no
+/// The HashAgg route the V2 join's probe edge already admits, resident (no
 /// spill action is registered). The probe fetcher waits for it from a
 /// shared pool thread, so its native reads now go to the run's I/O lane
 /// instead of running inline there (#tiforth-general:#34 item 3, PR 1).
@@ -1229,7 +1228,7 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
     assert_eq!(
         on.route_opens(probe[0]),
         1,
-        "the probe-side COUNT route: {:#?}",
+        "the probe-side HashAgg route: {:#?}",
         on.events
     );
     assert!(!off_nodes.is_empty());

@@ -1,9 +1,9 @@
-//! A stored NULL under a declared NOT NULL column on the Selection, the
-//! COUNT key route and the typed HashAgg route. Each page records only its
-//! physical validity; the host checks the declaration on the rows it
-//! receives (docs/requirements.md#declared-not-null-at-host-receipt). A NULL
-//! filtered away, or one in a column the result drops, succeeds; one that
-//! reaches a declared NOT NULL output is rejected with NullabilityViolation.
+//! A stored NULL under a declared NOT NULL column on the Selection and the
+//! HashAgg route. Each page records only its physical validity; the host
+//! checks the declaration on the rows it receives
+//! (docs/requirements.md#declared-not-null-at-host-receipt). A NULL filtered
+//! away, or one in a column the result drops, succeeds; one that reaches a
+//! declared NOT NULL output is rejected with NullabilityViolation.
 //!
 //! Each test runs under its route switch, `off` (native) or `on`. Both
 //! settings compare their rows one by one with the same expectation,
@@ -522,8 +522,7 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
     }
 }
 
-/// The bounded GROUP_CONCAT route (TiForth's GlobalGroupConcat over a
-/// bounded ordered read) over `s`, declared NOT NULL, which stores NULLs at
+/// An ordered GROUP_CONCAT over `s`, declared NOT NULL, which stores NULLs at
 /// ids 3 and 6. GROUP_CONCAT skips a NULL argument, and its result is
 /// nullable, so no row the host receives violates a declaration: every
 /// statement returns Go's rows, with no error. Before the aggregate read

@@ -10,8 +10,8 @@ use tidb_exprctx::Columns;
 use tidb_sessionctx::{advisory_lock_state::AdvisoryLockError, AdvisoryLockAcknowledgement};
 use tiforth_functions::scalar::{
     BindingRequest, BoundCall, Determinism, FunctionRequirements, KernelError, RegisteredScalar,
-    RegistryError, ResultType, RowCallProgress, Scalar, ScalarCallAcknowledgement,
-    ScalarCallCompletion, ScalarCallContext, ScalarCallFuture, SessionCapabilities, SessionEffect,
+    RegistryError, RowCallProgress, Scalar, ScalarCallAcknowledgement, ScalarCallCompletion,
+    ScalarCallContext, ScalarCallFuture, SessionCapabilities, SessionEffect,
 };
 
 const VARIABLES: SessionCapabilities = SessionCapabilities::service(0);

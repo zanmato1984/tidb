@@ -240,9 +240,9 @@ tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 # With `tiforth`, the TiForth route checks each call's plan against a fresh one
 # (#refine:#142, #refine:#177); this crate's tests and the workspace's test build only.
 tidb-expr = { path = "../tidb-expr", features = ["tiforth-plan-check"] }
+tidb-executor-join = { path = "../tidb-executor-join", features = ["test-util"] }
 # This crate's host-parity tests arm and read the statement allocator's hooks
 # (#216); the test build only.
-tidb-executor-join = { path = "../tidb-executor-join", features = ["test-util"] }
 tidb-tiforth-statement = { path = "../tidb-tiforth-statement", features = ["test-util"] }
 tidb-metabuild = { path = "../tidb-metabuild" }
 tidb-session = { path = "../tidb-session" }

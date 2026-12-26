@@ -4703,8 +4703,7 @@ fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
 /// The statement context of [`route_runtime_stats_match_native`]'s cases.
 /// `hashagg`: a HashAgg partial and final concurrency; COUNT is then not
 /// pushed to the coprocessor either (Go `IsPushDownEnabled` of the
-/// aggregate's name), so the root HashAgg reads the TableScan itself, the
-/// only reader the COUNT route takes.
+/// aggregate's name), so the root HashAgg reads the table's rows itself.
 #[cfg(feature = "tiforth")]
 fn route_stats_ctx(fixture: &Fixture, hashagg: Option<(usize, usize)>) -> crate::StmtContext {
     let Some((partial, final_)) = hashagg else {

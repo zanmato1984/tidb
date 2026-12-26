@@ -1834,9 +1834,10 @@ impl NativeCharge {
 /// chunk allocator (Go `AllocPool`) hands a statement the columns the
 /// statements before it returned, so a route takes from it exactly what
 /// the native operators it replaces take: as many chunks, of the same types
-/// and capacities, at the same points, and none where they take none.
-/// Every TiForth route that reads a native child takes its chunks of that
-/// child's rows by this rule, through [`ChildChunks`].
+/// and capacities, at the same points, and none where they take none. After
+/// a route that returned none, an IndexLookUp took 2 to 4.6 times as many
+/// new ones (#229). Every TiForth route that reads a native child takes its
+/// chunks of that child's rows by this rule, through [`ChildChunks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChildChunk {
     /// Go `exec.TryNewCacheChunk(child)` / `AllocPool.Alloc`

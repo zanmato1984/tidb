@@ -20,7 +20,7 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 /// A TiForth route a node may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
-    /// The COUNT/aggregate route in its mode.
+    /// The HashAgg route.
     Count,
     Projection,
     Selection,
@@ -252,8 +252,7 @@ pub(super) enum Role {
     /// workers, so its fetcher thread pulls the child.
     HashAggChild { parallel: bool },
     /// A reader that a TiForth route builds and reads itself. Examples: the
-    /// window partition route's reader and the COUNT/aggregate route's
-    /// reader.
+    /// window partition route's reader and the HashAgg route's reader.
     RouteReader,
     /// Child `index` of a native HashJoin. `v2`: the V2 join.
     HashJoin { index: usize, v2: bool },
