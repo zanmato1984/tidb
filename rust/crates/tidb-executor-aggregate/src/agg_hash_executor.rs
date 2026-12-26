@@ -787,8 +787,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                     .iter()
                     .zip(partial_results.iter_mut())
                 {
-                    all_mem_delta +=
-                        af.update_partial_result(&*self.ctx, &rows, partial_result)?;
+                    all_mem_delta += af.update_partial_result(&*self.ctx, &rows, partial_result)?;
                 }
             }
 

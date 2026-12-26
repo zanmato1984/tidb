@@ -1428,7 +1428,10 @@ mod civil_oracle_tests {
     }
 }
 
-pub(in crate::driver::physical_builder) fn describe_enum_or_set(array: &dyn Array, row: usize) -> Result<String, ArrowError> {
+pub(in crate::driver::physical_builder) fn describe_enum_or_set(
+    array: &dyn Array,
+    row: usize,
+) -> Result<String, ArrowError> {
     let array = array
         .as_any()
         .downcast_ref::<BinaryArray>()
@@ -1438,7 +1441,10 @@ pub(in crate::driver::physical_builder) fn describe_enum_or_set(array: &dyn Arra
     Ok(String::from_utf8_lossy(name).into_owned())
 }
 
-pub(in crate::driver::physical_builder) fn describe_vector(array: &dyn Array, row: usize) -> Result<String, ArrowError> {
+pub(in crate::driver::physical_builder) fn describe_vector(
+    array: &dyn Array,
+    row: usize,
+) -> Result<String, ArrowError> {
     let array = array
         .as_any()
         .downcast_ref::<BinaryArray>()
