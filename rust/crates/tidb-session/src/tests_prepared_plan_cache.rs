@@ -3637,3 +3637,37 @@ fn a_prepared_window_frame_offset_follows_each_executes_parameter() {
         crate::tests_support::assert_tiforth_route(&routes, "Window");
     }
 }
+
+/// A join's condition over a parameter (#refine:#202): each EXECUTE of the
+/// cached plan runs it on TiForth with its own value.
+#[test]
+fn a_prepared_join_condition_follows_each_executes_parameter() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE jl (k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (k, id) CLUSTERED)",
+        "CREATE TABLE jr (k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (k, id) CLUSTERED)",
+        "INSERT INTO jl VALUES (1,1,10),(1,2,20),(2,3,30),(3,4,40)",
+        "INSERT INTO jr VALUES (1,11,15),(1,12,25),(2,13,5),(4,14,0)",
+        "SET tidb_enable_prepared_plan_cache=ON",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (hint, operator) in [("HASH_JOIN", "HashJoin"), ("MERGE_JOIN", "MergeJoin")] {
+        let join = |more: &str| {
+            format!("SELECT /*+ {hint}(l, r) */ l.id, r.id FROM jl l LEFT JOIN jr r ON l.k = r.k AND l.v + {more} > r.v ORDER BY l.id, r.id")
+        };
+        session
+            .run(&format!("PREPARE jq FROM '{}'", join("?")))
+            .unwrap();
+        for (more, rows, cached) in [(0, 4, "0"), (10, 5, "1"), (-30, 4, "1")] {
+            let expected = row_text(session.run(&join(&more.to_string())));
+            assert_eq!(expected.len(), rows, "{operator} {more}");
+            session.run(&format!("SET @m = {more}")).unwrap();
+            let (result, routes) =
+                tidb_executor::driver::capture_routes(|| session.run("EXECUTE jq USING @m"));
+            assert_eq!(row_text(result), expected, "{operator} {more}");
+            assert_eq!(cache_flag(&mut session), cached, "{operator} {more}");
+            crate::tests_support::assert_tiforth_route(&routes, operator);
+        }
+    }
+}
