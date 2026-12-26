@@ -239,3 +239,16 @@ fn a_reopened_call_warns_once() {
     );
     assert_eq!(warnings(&session), [cut("e")]);
 }
+
+/// A LIMIT needs only the first group, which fits. TiForth's page also holds
+/// the second, whose cut leaves a warning that Go does not raise: a
+/// compatibility difference (TiForth docs/requirements.md, "Functional
+/// parity of host adapters").
+#[test]
+fn a_limit_keeps_the_warning_of_a_group_it_does_not_return() {
+    let mut session = fixture();
+    session.run("SET group_concat_max_len=4").unwrap();
+    let sql = "SELECT /*+ STREAM_AGG() */ k, GROUP_CONCAT(IF(k = 1, 'x', 'yyyyy') ORDER BY id SEPARATOR '') FROM g GROUP BY k LIMIT 1";
+    assert_eq!(row_text(session.run(sql)), [["1", "xxx"]]);
+    assert_eq!(warnings(&session).len(), 1);
+}
