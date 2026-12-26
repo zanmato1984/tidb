@@ -19,6 +19,12 @@ use tiforth_operator::{
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlType};
 
+/// The most groups one ordered result page holds. A `LIMIT` above can be
+/// satisfied by the first page, and every further group of that page has been
+/// evaluated for nothing, warnings included
+/// (docs/requirements.md, ordered aggregation), so it stays small.
+const ORDERED_PAGE_ROWS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
 #[derive(Clone)]
 pub(super) struct TypedAggregate {
     pub(super) bound: product::BoundAggregate,
@@ -619,7 +625,6 @@ fn bind_typed(
         .collect::<Option<Vec<_>>>()?;
     let all_first_row = tidb_expression_aggregation::is_all_first_row(descriptors);
     let final_agg = is_final_agg(descriptors);
-    let page_rows = NonZeroUsize::new(32).unwrap();
     let bound = if groups.is_empty() {
         let empty_input = if final_agg && !all_first_row {
             ScalarAggEmptyInput::EmitDefault
@@ -645,9 +650,15 @@ fn bind_typed(
             outputs,
         };
         product::BoundAggregate::Single(
-            HashAgg::bind_plan(schema.clone(), logical, plan, settings.time_zone, page_rows)
-                .and_then(|bound| bound.with_shape(shape))
-                .or_decline("aggregate.hash_bind")?,
+            HashAgg::bind_plan(
+                schema.clone(),
+                logical,
+                plan,
+                settings.time_zone,
+                settings.result_page_rows,
+            )
+            .and_then(|bound| bound.with_shape(shape))
+            .or_decline("aggregate.hash_bind")?,
         )
     } else {
         // The original StreamAgg physical plan supplies contiguous SQL key
@@ -671,7 +682,7 @@ fn bind_typed(
                     outputs,
                 },
                 settings.time_zone,
-                page_rows,
+                ORDERED_PAGE_ROWS,
             )
             .or_decline("stream_agg.ordered_bind")?,
         )
