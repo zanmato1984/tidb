@@ -1065,6 +1065,12 @@ fn pull_route_units() {
     }
 }
 
+/// An `open_plan` event without the root its node runs in.
+#[cfg(feature = "tiforth")]
+fn node_of(event: &str) -> &str {
+    event.split_once(" in=").map_or(event, |(node, _)| node)
+}
+
 /// The executor units of the native run of `sql` under `ctx`.
 #[cfg(feature = "tiforth")]
 fn native_units(fixture: &Fixture, sql: &str, ctx: crate::StmtContext) -> Value {
@@ -1143,7 +1149,7 @@ fn route_units(
             assert!(
                 events
                     .iter()
-                    .any(|event| event.starts_with("open_plan ") && event.ends_with(route)),
+                    .any(|event| event.starts_with("open_plan ") && node_of(event).ends_with(route)),
                 "{name} opens {route}: {events:?}"
             );
             let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
@@ -2856,7 +2862,7 @@ fn one_join_units(fixture: &Fixture, sql: &str, v2: bool, native: bool) -> Value
     assert!(outcome.is_ok(), "{sql}: {:?}", outcome.err());
     let routed = events
         .iter()
-        .any(|event| event.ends_with(" HashJoin tiforth"));
+        .any(|event| node_of(event).ends_with(" HashJoin tiforth"));
     assert_eq!(routed, !native, "{sql}: {events:?}");
     executor_units(&metrics, "l2")
 }
@@ -2879,7 +2885,7 @@ impl Joined {
     fn routed(&self) -> bool {
         self.events
             .iter()
-            .any(|event| event.ends_with(" HashJoin tiforth"))
+            .any(|event| node_of(event).ends_with(" HashJoin tiforth"))
     }
 
     fn event(&self, prefix: &str) -> Option<&str> {
@@ -3551,7 +3557,7 @@ fn joined_killed(
     memory.finish_statement();
     let routed = events
         .iter()
-        .any(|event| event.ends_with(" HashJoin tiforth"));
+        .any(|event| node_of(event).ends_with(" HashJoin tiforth"));
     assert_eq!(routed, !native, "{events:#?}");
     (delivered, executor_units(&metrics, "l2"))
 }

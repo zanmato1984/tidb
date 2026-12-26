@@ -3996,6 +3996,9 @@ fn an_index_join_inner_reader_reports_its_tasks_like_go() {
 /// on this branch: `MergeJoin_11 | 2.73 KB`.
 #[test]
 fn a_merge_join_charges_its_tables_like_go() {
+    if ran_natively("tests_explain::a_merge_join_charges_its_tables_like_go") {
+        return;
+    }
     let mut session = Session::new();
     for sql in [
         "CREATE TABLE t (a INT PRIMARY KEY, b INT)",

@@ -162,7 +162,7 @@ const AROUND: &[(&str, &[&str])] = &[
     ),
     (
         COUNT_APPLIED,
-        &["HashJoin[Selection | -]"],
+        &["HashAgg HashJoin[Selection | -]"],
     ),
     // Another operator on a side keeps its own segment.
     (
@@ -172,7 +172,7 @@ const AROUND: &[(&str, &[&str])] = &[
     // Opened again for each outer row.
     (
         SUM_APPLIED,
-        &["Projection HashJoin[Selection | -]"],
+        &["HashAgg Projection HashJoin[Selection | -]"],
     ),
     (
         AGG_APPLIED,
@@ -206,7 +206,7 @@ const AROUND: &[(&str, &[&str])] = &[
 const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         5,
-        "SELECT /*+ MERGE_JOIN(l, r) */ l.id + r.id, LENGTH(r.s), r.d FROM a l JOIN b r ON l.k = r.k",
+        "SELECT /*+ MERGE_JOIN(l, r) */ l.id + r.id, r.s, r.d FROM a l JOIN b r ON l.k = r.k",
         &["Projection MergeJoin"],
     ),
     (
@@ -248,7 +248,7 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     ),
     (
         1,
-        "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.k, COUNT(*), SUM(r.m) FROM a l LEFT JOIN (SELECT id, d + 1 AS m FROM b) r ON l.id = r.id GROUP BY l.k",
+        "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.k, COUNT(*), SUM(r.m) FROM a l LEFT JOIN (SELECT id, v + 3 AS m FROM b) r ON l.id = r.id GROUP BY l.k",
         &["Projection HashAgg MergeJoin[- | Projection]"],
     ),
     // A LIMIT ends the reads where the native join's end: the RU tells.
@@ -285,10 +285,11 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM a l JOIN first r ON l.id = r.id",
         &["MergeJoin"],
     ),
-    // Opened again for each outer row.
+    // Opened again for each outer row, over readers: a join of Sorts there
+    // runs natively (R13).
     (
         5,
-        "SELECT x.id, (SELECT /*+ NO_DECORRELATE() MERGE_JOIN(l, r) */ MAX(l.v + x.id) FROM a l JOIN b r ON l.k = r.k AND r.v > x.v) FROM a x",
+        "SELECT x.id, (SELECT /*+ NO_DECORRELATE() MERGE_JOIN(l, r) */ SUM(l.v + x.id) FROM a l JOIN b r ON l.id = r.id AND r.v > x.v) FROM a x",
         &["Projection MergeJoin"],
     ),
     // Over the join's rows a member warns, or fails.
@@ -627,6 +628,22 @@ fn check_routes(run: &Run) -> Result<(), String> {
     Ok(())
 }
 
+/// The first row in which `got` differs from `want`, or the answers.
+fn difference(got: &Run, want: &Run) -> String {
+    let [ours, theirs] = [got, want].map(|run| &run.ordered);
+    let rows = ours.len().max(theirs.len());
+    match (0..rows).find(|&at| ours.get(at) != theirs.get(at)) {
+        Some(at) => format!(
+            "row {at} is {:?} for {:?}, of {} for {} rows",
+            ours.get(at),
+            theirs.get(at),
+            ours.len(),
+            theirs.len()
+        ),
+        None => format!("{:?} for {:?}", got.answer, want.answer),
+    }
+}
+
 /// The segments of `run` as [`AROUND`] writes them, sorted.
 fn segments(run: &Run) -> Vec<String> {
     let mut rows: Vec<&Row> = Vec::new();
@@ -834,8 +851,8 @@ fn merge_joins_around_other_operators_answer_as_go() {
 }
 
 /// A MergeJoin ends with its outer input, so it does not need the inner row
-/// that fails here. TiForth answers, unless a HashAgg above takes the page
-/// that carries the error. Go 455ad14a fails in both statements, as that row
+/// that fails here. TiForth answers, unless a HashAgg in its segment takes the
+/// page that carries the error. Go 455ad14a fails in both statements, as that row
 /// is in the chunk it reads; with the row in a later chunk it answers both.
 /// Either outcome is allowed (TiForth docs/requirements.md, "A MergeJoin ends
 /// with its outer input"), so these are not in the record.
@@ -857,25 +874,25 @@ fn a_merge_join_answers_before_an_inner_row_it_does_not_need() {
     }
     fixture.merge = true;
     let joined = "one l LEFT JOIN (SELECT k, v + 1 AS w FROM four) s ON l.k = s.k";
-    let run = |sql: &str| {
+    let run = |fixture: &Fixture, sql: &str| {
         let run = fixture.run(sql, false, 1 << 30);
         check_routes(&run).unwrap_or_else(|e| panic!("{sql}: {e}"));
         run.answer
     };
-    let alone = run(&format!("SELECT l.k, s.w FROM {joined}"));
-    let rows = vec!["1 2".to_owned()];
-    assert!(
-        alone
-            == Answer::Rows {
-                rows,
-                warnings: vec![]
-            },
-        "{alone:?}"
-    );
-    let grouped = run(&format!(
-        "SELECT /*+ HASH_AGG() */ s.w, COUNT(*) FROM {joined} GROUP BY s.w"
-    ));
-    assert!(matches!(grouped, Answer::Error(1690, _)), "{grouped:?}");
+    let one_row = |row: &str| Answer::Rows {
+        rows: vec![row.to_owned()],
+        warnings: vec![],
+    };
+    let alone = run(&fixture, &format!("SELECT l.k, s.w FROM {joined}"));
+    assert!(alone == one_row("1 2"), "{alone:?}");
+    let grouped = format!("SELECT /*+ HASH_AGG() */ s.w, COUNT(*) FROM {joined} GROUP BY s.w");
+    // Several partial workers keep the HashAgg in a segment of its own, which
+    // receives the rows without the page.
+    let apart = run(&fixture, &grouped);
+    assert!(apart == one_row("2 1"), "{apart:?}");
+    fixture.agg_workers = 1;
+    let fused = run(&fixture, &grouped);
+    assert!(matches!(fused, Answer::Error(1690, _)), "{fused:?}");
 }
 
 /// A MergeJoin below its memory quota writes the inner rows of a key to
@@ -895,7 +912,8 @@ fn merge_joins_that_spill_answer_as_resident() {
             assert!(spilled.peak.1 > 0, "{sql}: no spill at 1/{part}");
             assert!(
                 spilled.answer == resident.answer && spilled.ordered == resident.ordered,
-                "{sql}: other rows at 1/{part}"
+                "{sql}: at 1/{part} {}",
+                difference(&spilled, &resident)
             );
         }
     }
