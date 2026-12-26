@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use arrow_schema::Schema;
 use tidb_charset::Collation;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::{constant::Constant, expression::Expression, new_function_base, tiforth_binding};
@@ -18,9 +19,9 @@ use tidb_sessionctx::advisory_lock_state::{
 };
 use tidb_sqlkiller::KillSignal;
 use tidb_txnkv::rpc::UnaryCancellation;
-use tiforth_expression::{CompiledExpressions, LocalHost, RowInvocation};
+use tiforth_expression::{BatchStatement, CompiledExpressions, RecordBatchEvaluation};
 use tiforth_functions::scalar::EvalProgress;
-use tiforth_types::LogicalSchema;
+use tiforth_types::{BatchPage, LogicalSchema, RecordBatchLayout, RecordBatchRows};
 
 use super::{install, AdvisoryLockError, Arc, Mutex, NativeFunctionContext, RowResources, Scalar};
 
@@ -95,8 +96,8 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
         };
         (locks, memory, resources, host)
     };
-    let (locks_a, memory_a, resources_a, mut host_a) = context(41);
-    let (locks_b, memory_b, resources_b, mut host_b) = context(42);
+    let (locks_a, memory_a, resources_a, host_a) = context(41);
+    let (locks_b, memory_b, resources_b, host_b) = context(42);
 
     let string = FieldType::new(FieldTypeCode::VarString).with_collation(Collation::Utf8Mb4Bin);
     let int = FieldType::new(FieldTypeCode::LongLong);
@@ -123,26 +124,26 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
     )
     .unwrap();
     assert!(required.may_suspend());
-    let program = CompiledExpressions::from_bound(&bound, schema).unwrap();
+    let program = Arc::new(CompiledExpressions::from_bound(&bound, schema).unwrap());
+    let result = bound[0].result_type().sql_type;
 
-    let host_a = LocalHost::new(&mut host_a);
-    let host_b = LocalHost::new(&mut host_b);
-    let mut run_a = program.begin_row(
-        &[],
-        &resources_a,
-        RowInvocation {
-            host: Some(&host_a),
-            ..RowInvocation::default()
-        },
-    );
-    let mut run_b = program.begin_row(
-        &[],
-        &resources_b,
-        RowInvocation {
-            host: Some(&host_b),
-            ..RowInvocation::default()
-        },
-    );
+    // One row without columns.
+    let page = BatchPage::try_new(Arc::new(Schema::empty()), vec![], 1).unwrap();
+    let evaluation = |host: NativeFunctionContext, resources| {
+        RecordBatchEvaluation::new(
+            program.clone(),
+            Arc::new(RecordBatchLayout::new(schema)),
+            page.clone(),
+            RecordBatchRows::All,
+            resources,
+            BatchStatement {
+                host: Some(Arc::new(Mutex::new(host))),
+                ..BatchStatement::default()
+            },
+        )
+    };
+    let mut run_a = evaluation(host_a, resources_a);
+    let mut run_b = evaluation(host_b, resources_b);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -151,21 +152,23 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
     let acquired = runtime.block_on(async {
         tokio::time::timeout(
             DEADLINE,
-            poll_fn(|task| match run_a.advance(task) {
-                Ok(EvalProgress::Waiting) => Poll::Pending,
-                result => Poll::Ready(result.unwrap()),
+            poll_fn(|task| {
+                let progress = run_a.advance(task, |_, _, _, outputs| {
+                    outputs[0].value_at(0, result).unwrap() == Scalar::I64(Some(1))
+                });
+                match progress.unwrap() {
+                    EvalProgress::Waiting => Poll::Pending,
+                    EvalProgress::Complete(granted) => Poll::Ready(granted),
+                }
             }),
         )
         .await
         .unwrap()
     });
-    assert!(matches!(
-        acquired,
-        EvalProgress::Complete(values) if values == [Scalar::I64(Some(1))]
-    ));
+    assert!(acquired);
     assert_eq!(locks_a.owner(LOCK), Some(41));
 
-    let progress_b = run_b.advance(&mut Context::from_waker(Waker::noop()));
+    let progress_b = run_b.advance(&mut Context::from_waker(Waker::noop()), |_, _, _, _| ());
     assert!(matches!(progress_b.unwrap(), EvalProgress::Waiting));
     waiting.recv_timeout(DEADLINE).unwrap();
     assert!(memory_b.bytes_consumed() > 0);

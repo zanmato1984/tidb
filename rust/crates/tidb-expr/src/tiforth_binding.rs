@@ -2566,9 +2566,11 @@ mod tests {
     use super::*;
     use crate::new_function::new_function;
     use tidb_datatype::{Datum, FieldTypeFlags};
-    use tiforth_expression::{compat::SynchronousEvaluation, CompiledExpressions, RuntimeBindings};
-    use tiforth_functions::scalar::{Scalar, ScalarFunction};
-    use tiforth_types::LogicalField;
+    use tiforth_expression::RuntimeBindings;
+    use tiforth_functions::scalar::{BatchResult, Scalar, ScalarFunction};
+    use tiforth_test_expression::Programs;
+    use tiforth_test_host::TestHost;
+    use tiforth_types::{BatchView, LogicalField, RowDomain, Selection};
 
     #[test]
     fn unknown_wire_ids_keep_their_domain_and_signed_number() {
@@ -2696,7 +2698,7 @@ mod tests {
         ));
         let mut correlated = CorrelatedSlots::default();
         let bound = attach_reopened(&mut expressions, schema, &mut moved, &mut correlated).unwrap();
-        let program = CompiledExpressions::from_bound(&bound, schema).unwrap();
+        let program = Programs::from_bound(&bound, schema).unwrap();
         let cells = correlated.resolve(&expressions).unwrap();
         left.bind(Datum::new_bytes_datum(vec![0, 255]));
         right.bind(Datum::new_string_datum(b"right".to_vec()));
@@ -2772,12 +2774,16 @@ mod tests {
             let mut moved = false;
             let bound = literal(&mut constant, None, &mut moved).unwrap();
             assert!(moved && constant.value.is_null());
-            let program = CompiledExpressions::from_bound(&[bound], schema).unwrap();
-            let result = program.execute_row(&[]).unwrap();
-            let Scalar::Bytes(Some(payload)) = result[0] else {
+            let program = Programs::from_bound(&[bound], schema).unwrap();
+            let one_row = RowDomain::new(1, Selection::All).unwrap();
+            let batch = BatchView::new(schema, &[], one_row).unwrap();
+            let result = program
+                .execute_batch(batch, &TestHost::new(0).memory(), 0)
+                .unwrap();
+            let BatchResult::SharedBytes { bytes, .. } = &result[0] else {
                 panic!("expected literal bytes");
             };
-            assert_eq!(payload.as_ptr(), original);
+            assert_eq!(bytes.as_ptr(), original);
         }
     }
 
@@ -2879,7 +2885,7 @@ mod tests {
 
         // The bridge is usable without Projection or a MySQL result writer.
         let roots = attach(&mut [cloned, expr.clone()], input, &mut moved).unwrap();
-        let program = CompiledExpressions::from_bound(&roots, input).unwrap();
+        let program = Programs::from_bound(&roots, input).unwrap();
         assert_eq!(
             program
                 .execute_row(&[Scalar::I64(Some(9)), Scalar::I64(Some(4))])
@@ -3209,7 +3215,7 @@ mod tests {
         let mut roots = roots;
         let mut moved = false;
         let bound = attach(&mut roots, input, &mut moved).unwrap();
-        let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+        let program = Programs::from_bound(&bound, input).unwrap();
         let row = |c, a, b, d| {
             program
                 .execute_row(&[
@@ -3414,7 +3420,7 @@ mod tests {
                 &mut false,
             )
             .unwrap();
-            let program = CompiledExpressions::from_bound(&roots, input).unwrap();
+            let program = Programs::from_bound(&roots, input).unwrap();
             assert_eq!(
                 program.execute_row(&[]).unwrap(),
                 [Scalar::Decimal {
@@ -3600,7 +3606,7 @@ mod tests {
                 let mut copy = expr.clone();
                 copy.detach_parameter_markers();
                 let bound = attach(std::slice::from_mut(&mut copy), input, &mut false).unwrap();
-                let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+                let program = Programs::from_bound(&bound, input).unwrap();
                 let mut texts = vec![];
                 let statement =
                     tiforth_functions::statement::StatementContext::try_from(PLANNING.clone())
@@ -3731,7 +3737,7 @@ mod tests {
                 compatible_output(0, &copy, &bound[0], &declared).is_ok(),
                 "{value}"
             );
-            let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+            let program = Programs::from_bound(&bound, input).unwrap();
             let row = [decimal_slot(&Decimal::from_signed_literal("1.50"), 10, 2).unwrap()];
             let output = program.execute_row(&row).unwrap();
             assert_eq!(
@@ -3768,7 +3774,7 @@ mod tests {
         )
         .unwrap_or_else(|refusal| panic!("the parameter operand binds: {refusal:?}"));
         assert!(!slots.is_empty());
-        let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+        let program = Programs::from_bound(&bound, input).unwrap();
         let values = slots.values(&[std::slice::from_ref(&expr)]).unwrap();
         let row = [decimal_slot(&Decimal::from_signed_literal("1.50"), 10, 2).unwrap()];
         let output = program
@@ -3814,7 +3820,7 @@ mod tests {
                 compatible_output(0, &root, &bound[0], &declared).is_ok(),
                 "{value}"
             );
-            let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+            let program = Programs::from_bound(&bound, input).unwrap();
             assert_eq!(
                 program.execute_row(&[]).unwrap(),
                 [Scalar::Decimal {
@@ -4059,7 +4065,7 @@ mod tests {
             let input = LogicalSchema::new(&[]).unwrap();
             let bound = attach(std::slice::from_mut(&mut root), input, &mut false).unwrap();
             assert!(compatible_output(0, &root, &bound[0], &ty).is_ok());
-            let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+            let program = Programs::from_bound(&bound, input).unwrap();
             assert_eq!(
                 program.execute_row(&[]).unwrap(),
                 [Scalar::Decimal {
@@ -4350,7 +4356,7 @@ mod tests {
         let fields = special_form_input();
         let input = LogicalSchema::new(&fields).unwrap();
         let bound = attach(&mut roots, input, &mut false).unwrap();
-        let program = CompiledExpressions::from_bound(&bound, input).unwrap();
+        let program = Programs::from_bound(&bound, input).unwrap();
         let row = |c| {
             [
                 Scalar::I64(Some(c)),

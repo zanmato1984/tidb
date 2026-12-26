@@ -89,6 +89,8 @@ fluent-uri = { workspace = true }
 prost = { workspace = true }
 
 [dev-dependencies]
+tiforth-test-expression = { path = "../../../../tiforth/test-support/expression" }
+tiforth-test-host = { path = "../../../../tiforth/test-support/host-memory" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }
 prost = { workspace = true }
 tempfile = { workspace = true }
