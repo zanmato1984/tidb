@@ -983,16 +983,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     }
     let ctx = fixture.ctx(spec);
     #[cfg(feature = "tiforth")]
-    let observed_kernels: &[_] = match id {
-        "projection/unsupported_term" => &["LtI64", "GtI64"],
-        "projection/mixed_signedness" => &["LtI64U64"],
-        _ => &[],
-    };
-    #[cfg(feature = "tiforth")]
-    if !observed_kernels.is_empty() {
-        tiforth_functions::scalar::host_parity_binding::begin_projection_calls();
-    }
-    #[cfg(feature = "tiforth")]
     if id == "count/refusal" {
         assert!(
             tidb_tiforth_statement::host_parity_take_refusal(&ctx.statement_memory()).is_none()
@@ -1032,29 +1022,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         })
     };
     let events = EVENTS.with_borrow_mut(|e| e.take().unwrap());
-    #[cfg(feature = "tiforth")]
-    let comparison_calls = if observed_kernels.is_empty() {
-        None
-    } else {
-        let calls = tiforth_functions::scalar::host_parity_binding::finish_projection_calls();
-        if enabled && route_checks() {
-            let mut actual = HashMap::new();
-            for (kernel, rows) in &calls {
-                *actual.entry(kernel.as_str()).or_insert(0) += rows;
-            }
-            assert_eq!(
-                actual,
-                observed_kernels
-                    .iter()
-                    .map(|&kernel| (kernel, rows.len()))
-                    .collect(),
-                "{id}: comparisons actually executed"
-            );
-        } else if !enabled {
-            assert!(calls.is_empty(), "{id}: disabled projection called TiForth");
-        }
-        Some(calls)
-    };
     let warnings = ctx.take_warnings();
     let conditions: Vec<_> = warnings
         .iter()
@@ -1408,10 +1375,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     if core_message.is_some() {
         result["result"]["route_evidence"]["core_rejection"] = json!(error);
         result["result"]["route_evidence"]["bind_attempts"] = json!(1);
-    }
-    #[cfg(feature = "tiforth")]
-    if let Some(calls) = comparison_calls {
-        result["result"]["comparison_calls"] = json!(calls);
     }
     if let Some(input) = stored_input {
         result["result"]["stored_input"] = input;

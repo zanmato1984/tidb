@@ -53,25 +53,9 @@ fn go_unistore_row_value(key: &[u8], value: Vec<u8>) -> Vec<u8> {
     encoded
 }
 
-static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn capturing() -> bool {
-    RECORDING.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 #[test]
 #[ignore = "requires the archived physical inputs and a dedicated output path"]
 fn archived_selection() {
-    tiforth_functions::scalar::host_parity_binding::observe_selection_mask(
-        |rows, matched, unknown, widened| {
-            if capturing() {
-                super::trace(format_args!(
-                    "physical-wire shared Selection rows={rows} true={matched} false={} unknown={unknown} widened={widened}",
-                    rows - matched - unknown,
-                ));
-            }
-        },
-    );
     let inputs: Vec<Value> =
         serde_json::from_slice(&fs::read(env::var_os("TIFORTH_WIRE_SQL_INPUT").unwrap()).unwrap())
             .unwrap();
@@ -150,9 +134,7 @@ fn archived_selection() {
         let sql = input["sql"].as_str().unwrap();
         let trace_path = env::var_os("TIFORTH_WIRE_COP_TRACE").unwrap();
         fs::write(&trace_path, "").unwrap();
-        RECORDING.store(true, std::sync::atomic::Ordering::Relaxed);
         let result = statement_replay::observe(&fixture, &fixture.ctx(&settings), sql, None);
-        RECORDING.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut requests = Vec::new();
         let mut mutations = Vec::new();
         let mut committed = Vec::new();

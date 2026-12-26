@@ -1109,15 +1109,7 @@ fn check_built_plans(expressions: &[Expression]) {
             continue;
         }
         if let Some(built) = &function.tiforth_call {
-            let now = {
-                // Only tidb-executor's tests turn the check on, and they build
-                // the instrumented TiForth copy, which records each resolution
-                // for the host-parity reports. This second planning is the
-                // check's own, so this thread's resolutions stay out of them.
-                #[cfg(feature = "tiforth-plan-check")]
-                let _unrecorded = tiforth_functions::scalar::host_parity_binding::unrecorded();
-                plan_call(function)
-            };
+            let now = plan_call(function);
             let text = call_text(expr);
             let built = format!("{built:?}");
             let now = format!("{now:?}");

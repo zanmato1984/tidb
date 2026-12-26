@@ -21,13 +21,6 @@ Cargo resolves the link to its real path, so every TiForth crate comes from
 that one tree. `rust/Cargo.lock` covers TiForth's dependencies; a TiForth
 change to its dependency graph needs a new commit here and a pin bump.
 
-TiForth's host tests pass an instrumented copy of the caller's TiForth tree
-(TiForth `tests/host-parity/host-tests/tidb/fork.py`), which adds
-the `tiforth_expression::host_parity_binding` observations that this
-adapter's `#[cfg(test)]` fixtures read, and the window TCP fixture's yield
-hook in the push driver. Plain builds (for example benchmarks) pass a plain
-checkout; the `#[cfg(test)]` fixtures are not built then.
-
 The toolchain is `rust/rust-toolchain.toml` (`nightly-2026-08-22`).
 
 ## Switches
