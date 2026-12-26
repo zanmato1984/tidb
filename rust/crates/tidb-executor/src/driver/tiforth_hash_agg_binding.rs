@@ -20,6 +20,12 @@ use tiforth_operator::{
 };
 use tiforth_types::{LogicalField, LogicalSchema, SqlType};
 
+/// The most groups one ordered result page holds. A `LIMIT` above can be
+/// satisfied by the first page, and every further group of that page has been
+/// evaluated for nothing, warnings included
+/// (docs/requirements.md, ordered aggregation), so it stays small.
+const ORDERED_PAGE_ROWS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+
 #[derive(Clone)]
 pub(super) struct TypedAggregate {
     pub(super) bound: product::BoundAggregate,
@@ -693,7 +699,6 @@ fn bind_typed(
         .collect::<Result<Vec<_>, Unbound>>()?;
     let all_first_row = tidb_expression_aggregation::is_all_first_row(descriptors);
     let final_agg = is_final_agg(descriptors);
-    let page_rows = NonZeroUsize::new(32).unwrap();
     let bound = if groups.is_empty() {
         let empty_input = if final_agg && !all_first_row {
             ScalarAggEmptyInput::EmitDefault
@@ -719,9 +724,15 @@ fn bind_typed(
             outputs,
         };
         product::BoundAggregate::Single(
-            HashAgg::bind_plan(schema.clone(), logical, plan, settings.time_zone, page_rows)
-                .and_then(|bound| bound.with_shape(shape))
-                .map_err(|error| malformed(error.to_string()))?,
+            HashAgg::bind_plan(
+                schema.clone(),
+                logical,
+                plan,
+                settings.time_zone,
+                settings.result_page_rows,
+            )
+            .and_then(|bound| bound.with_shape(shape))
+            .map_err(|error| malformed(error.to_string()))?,
         )
     } else {
         // The child's order makes the rows of a group contiguous under the
@@ -745,7 +756,7 @@ fn bind_typed(
                     outputs,
                 },
                 settings.time_zone,
-                page_rows,
+                ORDERED_PAGE_ROWS,
             )
             .map_err(|error| malformed(error.to_string()))?,
         )

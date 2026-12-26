@@ -37,6 +37,10 @@ use tidb_planner_core_operator_physicalop::PhysicalHashAgg;
 struct AggregateSettings {
     division_increment: u8,
     time_zone: tiforth_functions::cast::CivilTimeZone,
+    /// The most groups one HashAgg result page holds: a host chunk's rows, as
+    /// the native final workers fill theirs. Each page crosses from a task to
+    /// the reading thread, so small pages cost a handover every few groups.
+    result_page_rows: NonZeroUsize,
 }
 
 impl AggregateSettings {
@@ -62,6 +66,8 @@ impl AggregateSettings {
         Ok(Self {
             division_increment: u8::try_from(ctx.div_precision_increment()).unwrap_or(u8::MAX),
             time_zone,
+            result_page_rows: NonZeroUsize::new(ctx.executor_chunk_sizes().1)
+                .unwrap_or(NonZeroUsize::MIN),
         })
     }
 }
