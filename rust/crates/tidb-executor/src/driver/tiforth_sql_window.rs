@@ -24,7 +24,7 @@ use tiforth_operator::{
         RankingFunction, UnsupportedJsonArrayValue,
     },
 };
-use tiforth_types::{binary_json::JsonEncoding, SqlKind, SqlType, TiDbEnumSet};
+use tiforth_types::{binary_json::JsonEncoding, SqlKind, SqlType};
 
 enum Function {
     RowNumber(RankingBinding),
@@ -263,12 +263,15 @@ impl WindowBinding {
                     .fields()
                     .iter()
                     .zip(native_fields)
-                    .map(|(field, native)| {
-                        if matches!(native.code(), FieldTypeCode::Enum | FieldTypeCode::Set) {
-                            Arc::new(TiDbEnumSet::arrow_field(field.name(), field.is_nullable()))
-                        } else {
-                            field.clone()
+                    .map(|(field, native)| match field_type(native) {
+                        // The page keeps the native cell; its label is the value.
+                        Some(ty) if matches!(ty.kind, SqlKind::Enum(_) | SqlKind::Set(_)) => {
+                            let native = ty
+                                .arrow_field(field.name(), field.is_nullable())
+                                .expect("validated host field");
+                            Arc::new(native)
                         }
+                        _ => field.clone(),
                     })
                     .collect::<Vec<_>>(),
                 input.metadata().clone(),
