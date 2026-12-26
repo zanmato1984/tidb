@@ -205,6 +205,19 @@ fn json_aggregates_raise_go_errors() {
         3158,
         "JSON documents may not contain NULL member names.",
     );
+    // The same for a key whose length is checked when its group's result is
+    // written, after the chunk's later groups took their rows.
+    let stream = "SELECT /*+ STREAM_AGG() */ id, \
+         JSON_OBJECTAGG(IF(id = 2, REPEAT('x', 65536), s), k) FROM a GROUP BY id LIMIT";
+    assert_eq!(
+        row_text(session.run(&format!("{stream} 1"))),
+        [["1", r#"{"b": 1}"#]]
+    );
+    assert_err(
+        session.run(&format!("{stream} 2")),
+        8129,
+        "TiDB does not yet support JSON objects with the key length >= 65536",
+    );
     // An argument is evaluated below the aggregate, a chunk at a time: its
     // error reaches a LIMIT that the groups before the failing row satisfy.
     assert_err(

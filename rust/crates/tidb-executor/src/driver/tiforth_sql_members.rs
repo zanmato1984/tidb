@@ -420,6 +420,11 @@ impl OpenMembers {
         &self.limits
     }
 
+    /// The last read of their native child failed.
+    pub(in crate::driver::physical_builder) fn read_failed(&self) -> bool {
+        lock_read(&self.reader).read_failed()
+    }
+
     /// What the members report of a failure of the run.
     pub(in crate::driver::physical_builder) fn failure(&self) -> MemberFailure {
         MemberFailure(self.sql_error.clone())
