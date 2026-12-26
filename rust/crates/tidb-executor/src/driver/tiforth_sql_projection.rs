@@ -1149,10 +1149,11 @@ pub(super) fn plan_projection(
     )
 }
 
-/// Whether TiForth can take the settings `ctx`'s statement evaluates under
-/// (`statement_context`).
+/// Whether TiForth can take the settings `ctx`'s statement evaluates under.
+/// The statement's clock is always valid and not read here: a plan does not
+/// fix it before its execution does.
 pub(super) fn statement_settings_valid(ctx: &crate::StmtContext) -> bool {
-    statement_context(ctx).is_ok()
+    statement_context_at(ctx, Some((0, 0, 0))).is_ok()
 }
 
 /// The TiForth session services this statement can bind.
@@ -4741,6 +4742,13 @@ struct SqlFragment {
 /// the instant for the whole statement. A context without one (an internal
 /// scan) takes the time now, as Go's `getStmtTimestamp` does.
 fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, ExecError> {
+    statement_context_at(ctx, ctx.now())
+}
+
+fn statement_context_at(
+    ctx: &crate::StmtContext,
+    now: Option<(i64, u32, i32)>,
+) -> Result<Arc<StatementContext>, ExecError> {
     use tidb_exprctx::{BlockEncryptionMode as Mode, Columns, ErrorLevel};
     use tiforth_types::statement::SourceErrorLevel as Level;
     let level = |l| match l {
@@ -4753,7 +4761,7 @@ fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, 
     };
     let zone = tidb_expr::tiforth_binding::execution_zone(ctx.session_zone())
         .map_err(|name| invalid(&name))?;
-    let (seconds, nanos, _) = ctx.now().unwrap_or_else(|| {
+    let (seconds, nanos, _) = now.unwrap_or_else(|| {
         let now = chrono::Utc::now();
         (now.timestamp(), now.timestamp_subsec_nanos(), 0)
     });
@@ -4794,6 +4802,30 @@ fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, 
     StatementContext::try_from(settings)
         .map(Arc::new)
         .map_err(|e| invalid(&e))
+}
+
+#[test]
+fn a_statement_runs_at_its_own_instant() {
+    use tidb_datatype::SessionTimeZone;
+
+    let instant = |ctx: &crate::StmtContext| statement_context(ctx).unwrap().settings().now;
+    let fixed = crate::StmtContext::for_query()
+        .with_clock((1_700_020_000, 654_321_000, -18_000), SessionTimeZone::Local);
+    assert_eq!(
+        Some(instant(&fixed)),
+        StatementInstant::from_unix(1_700_020_000, 654_321_000)
+    );
+    // Planning leaves the clock to the first read of the execution.
+    let lazy = crate::StmtContext::for_query().with_lazy_clock(None, SessionTimeZone::Local);
+    assert!(statement_settings_valid(&lazy));
+    let planned = chrono::Utc::now();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let started = instant(&lazy);
+    assert!(
+        (started.unix_seconds(), started.subsec_nanos())
+            > (planned.timestamp(), planned.timestamp_subsec_nanos())
+    );
+    assert_eq!(instant(&lazy), started);
 }
 
 /// The error a condition reaches the client as: TiForth's text and Go's error

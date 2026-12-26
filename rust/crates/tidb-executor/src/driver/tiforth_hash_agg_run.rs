@@ -16,6 +16,8 @@ use tiforth_collation::CollationError;
 use tiforth_functions::{
     aggregate::{AggregateCall, CountArgument, CountMode, DistinctCountError},
     cast::CivilTimeZone,
+    diagnostic,
+    scalar::KernelError,
     sql_key::SqlKeyError,
 };
 use tiforth_memory::HostMemory;
@@ -516,15 +518,13 @@ impl Error {
 
     pub(super) fn native_error(&self) -> Option<ExecError> {
         match self {
-            // Match the native executor's 1105/HY000 for a failed DISTINCT
-            // or group key. Neither the wrapper nor the Rust variant is
-            // client text.
-            Self::Operator(
+            // A DISTINCT or group key failed as a call over the same value
+            // would: the client reads that call's text, 1105 (HY000).
+            &Self::Operator(
                 AggregateError::Distinct(DistinctCountError::Collation(error))
                 | AggregateError::Key(SqlKeyError::Collation(error)),
-            ) => Some(ExecError::internal(match error {
-                CollationError::UnimplementedPinyinKey => "implement me",
-            })),
+            ) => diagnostic::failure(&KernelError::Collation { active: 0, error })
+                .map(ExecError::internal),
             Self::Operator(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
                 tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()),
             )),
