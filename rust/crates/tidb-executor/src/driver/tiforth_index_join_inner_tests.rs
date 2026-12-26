@@ -947,13 +947,8 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
             }
         }
     };
-    let fragment = tiforth_sql_projection::inner::IndexJoinFragment::new(
-        &shape,
-        &ctx,
-        None,
-        None,
-    )
-    .unwrap();
+    let fragment =
+        tiforth_sql_projection::inner::IndexJoinFragment::new(&shape, &ctx, None, None).unwrap();
     let mut routed = fragment
         .task(task_reader(rows.clone()))
         .expect("the planned reader passes the field check");

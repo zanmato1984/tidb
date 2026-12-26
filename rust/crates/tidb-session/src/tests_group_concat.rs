@@ -82,7 +82,10 @@ fn every_form_returns_go_rows() {
         ("GROUP_CONCAT(DISTINCT s ORDER BY s)", ["a,b", ",B"]),
         ("GROUP_CONCAT(DISTINCT s ORDER BY s DESC)", ["b,a", "B,"]),
         ("GROUP_CONCAT(DISTINCT 'x' ORDER BY id)", ["x", "x"]),
-        ("GROUP_CONCAT(x'41', id ORDER BY id)", ["A1,A2,A3", "A4,A5,A6"]),
+        (
+            "GROUP_CONCAT(x'41', id ORDER BY id)",
+            ["A1,A2,A3", "A4,A5,A6"],
+        ),
         // The planner runs the subquery, whose value is an ENUM.
         (
             "GROUP_CONCAT((SELECT e FROM g WHERE id = 2), id ORDER BY id)",

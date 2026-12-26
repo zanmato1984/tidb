@@ -137,7 +137,9 @@ pub(super) fn note_refusal(
     refusal: &tidb_expr::tiforth_binding::Refusal,
 ) -> Result<(), crate::ExecError> {
     let Some(reason) = refusal_reason(refusal) else {
-        return Err(crate::ExecError::internal(format!("TiForth {stage}: {refusal}")));
+        return Err(crate::ExecError::internal(format!(
+            "TiForth {stage}: {refusal}"
+        )));
     };
     if !noting() {
         return Ok(());
@@ -482,11 +484,7 @@ impl Decisions {
         }
     }
 
-    pub(super) fn take(
-        &mut self,
-        plan: &PhysicalPlan,
-        memory: &crate::StatementMemory,
-    ) -> Opens {
+    pub(super) fn take(&mut self, plan: &PhysicalPlan, memory: &crate::StatementMemory) -> Opens {
         if !self.recording() {
             return Opens::default();
         }
@@ -503,7 +501,11 @@ impl Decisions {
             lines: lines.map(|lines| Box::new(Mutex::new(Some(lines)))),
             #[cfg(test)]
             events: if crate::host_parity::observing() {
-                decision.rows(plan, enabled).iter().map(Row::event).collect()
+                decision
+                    .rows(plan, enabled)
+                    .iter()
+                    .map(Row::event)
+                    .collect()
             } else {
                 Vec::new()
             },

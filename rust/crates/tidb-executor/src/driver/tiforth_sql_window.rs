@@ -3,9 +3,7 @@
 //! (`SqlWindow`) owns the native reader and both BP terminals.
 
 use super::*;
-use crate::driver::physical_builder::tiforth_routes::{
-    decline_as, OrDecline,
-};
+use crate::driver::physical_builder::tiforth_routes::{decline_as, OrDecline};
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, TaskContext, ThreadId};
 use std::cmp::Ordering;
 use tiforth_functions::window::{
@@ -13,8 +11,8 @@ use tiforth_functions::window::{
     RangeBoundOverflow, RangeOffset, RangeOffsetOp, RangeOffsetValue,
 };
 use tiforth_host_binding::{
-    frame_geometry, window_function, ExprTypeId, RejectedValueText, WindowFunction,
-    WireBoundKind, WireFrame, WireFrameBound, WireFrameKind,
+    frame_geometry, window_function, ExprTypeId, RejectedValueText, WindowFunction, WireBoundKind,
+    WireFrame, WireFrameBound, WireFrameKind,
 };
 use tiforth_operator::{
     partition_keys::PartitionKey,

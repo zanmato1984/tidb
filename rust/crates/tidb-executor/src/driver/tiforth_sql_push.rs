@@ -18,14 +18,14 @@ use tidb_executor_internal_exec::ruv2::{
 };
 use tidb_goruntime::worker_pool::{self, LanePool};
 use tiforth_pipeline::wake::GroupNotify;
+#[path = "tiforth_sql_run.rs"]
+pub(in crate::driver::physical_builder) mod host_run;
 #[path = "tiforth_partition_window.rs"]
 pub(in crate::driver::physical_builder) mod partition_window;
 #[path = "tiforth_pipeline_run.rs"]
 mod pipeline_run;
 #[path = "tiforth_sql_window.rs"]
 pub(in crate::driver::physical_builder) mod window;
-#[path = "tiforth_sql_run.rs"]
-pub(in crate::driver::physical_builder) mod host_run;
 
 /// Test probe, on for the current thread: counts deliveries whose `take`
 /// still counted its demand after releasing the outlet.
@@ -2161,11 +2161,7 @@ impl Source {
         self
     }
 
-    fn open(
-        &mut self,
-        statement: &crate::StatementMemory,
-        operator: i32,
-    ) -> Result<(), ExecError> {
+    fn open(&mut self, statement: &crate::StatementMemory, operator: i32) -> Result<(), ExecError> {
         self.open_accounted(statement, operator, &mut None)
     }
 

@@ -293,11 +293,7 @@ fn apply_in(
 ) -> Option<&mut tidb_planner_core_operator_physicalop::PhysicalApply> {
     match plan {
         PhysicalPlan::Apply(apply) => Some(apply),
-        _ => plan
-            .base_mut()
-            .children_mut()
-            .iter_mut()
-            .find_map(apply_in),
+        _ => plan.base_mut().children_mut().iter_mut().find_map(apply_in),
     }
 }
 
@@ -309,7 +305,8 @@ pub(super) fn prepared_below_apply(
     ctx: &crate::StmtContext,
 ) -> PhysicalPlan {
     use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
-    let sql = "SELECT a, (SELECT /*+ NO_DECORRELATE() */ SUM(v) FROM u WHERE u.a = t.a) AS s FROM t";
+    let sql =
+        "SELECT a, (SELECT /*+ NO_DECORRELATE() */ SUM(v) FROM u WHERE u.a = t.a) AS s FROM t";
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("not a query: {sql}")
     };

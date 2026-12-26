@@ -760,9 +760,7 @@ fn a_selection_and_a_projection_read_a_virtual_column() {
         &[["4", "v2"], ["5", "v3"]],
     );
     session.run("BEGIN").unwrap();
-    session
-        .run("INSERT INTO gv (id, a) VALUES (5, 5)")
-        .unwrap();
+    session.run("INSERT INTO gv (id, a) VALUES (5, 5)").unwrap();
     read(
         &mut session,
         "SELECT v + 1, s FROM gv WHERE id > 3",

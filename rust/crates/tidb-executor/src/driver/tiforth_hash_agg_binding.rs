@@ -643,8 +643,9 @@ fn bind_typed(
         .collect::<Result<Vec<_>, _>>()?;
     let mut fields = match declared {
         Some(declared) => declared.logical_fields(),
-        None => columns::input_fields_from(input_schema, input_types, input_type)
-            .ok_or(Unbound::Gap)?,
+        None => {
+            columns::input_fields_from(input_schema, input_types, input_type).ok_or(Unbound::Gap)?
+        }
     };
     let child_columns = fields.len();
     for (at, ty) in lifted.native.iter().enumerate() {

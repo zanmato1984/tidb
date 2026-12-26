@@ -48,7 +48,9 @@ enum ReadEnd {
     Page(QueryResultSubset),
     Eof,
     /// Waits for the request's cancellation, and then for `release`.
-    Cancel { release: mpsc::Receiver<()> },
+    Cancel {
+        release: mpsc::Receiver<()>,
+    },
 }
 
 struct ReadStarted {
@@ -203,9 +205,7 @@ pub(super) fn native_projection(
 
 /// The batched Selection `id` of `predicate`, as a fragment's member.
 fn selection_stage(id: i32, predicate: Vec<BoundExpression>) -> FragmentStage {
-    let operator = StageOperator::Selection {
-        predicate,
-    };
+    let operator = StageOperator::Selection { predicate };
     FragmentStage::new(id, operator)
 }
 
@@ -218,10 +218,7 @@ fn projection_stage(id: i32, outputs: Vec<(String, BoundExpression)>) -> Fragmen
     FragmentStage::new(id, operator)
 }
 
-fn native_reader_of(
-    ctx: &crate::StmtContext,
-    schema: Schema,
-) -> (Box<dyn Executor>, ExecutorMeta) {
+fn native_reader_of(ctx: &crate::StmtContext, schema: Schema) -> (Box<dyn Executor>, ExecutorMeta) {
     use tidb_model::{GoShared, GoSharedPointerSlice, TableInfo};
     use tidb_planner_core_operator_physicalop::PhysicalTableScan;
     let columns: Vec<_> = schema
@@ -513,7 +510,9 @@ fn window_kill_cancels_the_read_its_next_waits_for() {
             let (release, held) = mpsc::channel();
             read.end.send(ReadEnd::Cancel { release: held }).unwrap();
             send_kill(&parent);
-            assert!(stopped.recv_timeout(TIMEOUT).expect("the read saw the KILL"));
+            assert!(stopped
+                .recv_timeout(TIMEOUT)
+                .expect("the read saw the KILL"));
             assert!(read.request.is_cancelled());
             // The read has seen its cancellation and has not returned.
             std::thread::sleep(Duration::from_millis(100));
@@ -704,10 +703,7 @@ fn window_failed_open_cleans_up_and_drop_retires_the_reopened_reader() {
     }));
     let sibling = parent.coprocessor_request_cancellation();
     let error = crate::driver::DriverError::from(executor.open().unwrap_err()).to_mysql_error();
-    assert!(
-        error.message.contains("injected open failure"),
-        "{error:?}"
-    );
+    assert!(error.message.contains("injected open failure"), "{error:?}");
     assert!(lock(&executor.source).input.is_none());
     executor.open().unwrap();
     let reopened = requests.recv_timeout(TIMEOUT).unwrap();
@@ -1995,7 +1991,11 @@ impl Response for ScriptedCop {
     }
 }
 
-fn scripted_reader() -> (Box<SqlWindow>, crate::StatementMemory, mpsc::Sender<CopStep>) {
+fn scripted_reader() -> (
+    Box<SqlWindow>,
+    crate::StatementMemory,
+    mpsc::Sender<CopStep>,
+) {
     let (steps, reads) = mpsc::channel();
     let (executor, parent) = reader_for(Arc::new(ScriptedCop(Arc::new(Mutex::new(reads)))));
     (executor, parent, steps)
@@ -2130,14 +2130,11 @@ fn selection_over_reader(
     let fields = input_fields(source.reader.as_ref()).unwrap();
     let input = LogicalSchema::new(&fields).unwrap();
     let [a, b] = [0, 1].map(|slot| BoundExpression::column(slot, input).unwrap());
-    let less = BoundExpression::call(
-        tiforth_functions::scalar::ScalarFunction::LtI64,
-        [a, b],
-    )
-    .unwrap();
+    let less =
+        BoundExpression::call(tiforth_functions::scalar::ScalarFunction::LtI64, [a, b]).unwrap();
     let plan = selection_pipe::SelectionPlan::compile(&[less], input).unwrap();
-    let selection =
-        selection_pipe::SelectionPipe::from_bound(plan, memory.clone(), 2).with_compacted_survivors();
+    let selection = selection_pipe::SelectionPipe::from_bound(plan, memory.clone(), 2)
+        .with_compacted_survivors();
     (Arc::new(selection), page_schema(input))
 }
 
@@ -2189,7 +2186,10 @@ fn two_tasks_peer_cancellation_cannot_replace_original_bp_error() {
         run.spawn(async move {
             let pipeline = broken_pipeline::Pipeline::new(
                 "Selection",
-                vec![broken_pipeline::PipelineChannel::new(input, vec![selection])],
+                vec![broken_pipeline::PipelineChannel::new(
+                    input,
+                    vec![selection],
+                )],
                 sink,
             );
             let result = host
@@ -2414,8 +2414,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
             .recv_timeout(TIMEOUT)
             .expect("the first step did not start");
         let writer_outlet = outlet.clone();
-        let writer =
-            std::thread::spawn(move || matches!(writer_outlet.take(1), Ok(None)));
+        let writer = std::thread::spawn(move || matches!(writer_outlet.take(1), Ok(None)));
         while lock(&outlet.state).help.as_ref().unwrap().waiting == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }

@@ -1064,9 +1064,7 @@ fn refund_after_each_round(arm: &str, switch: bool) -> Rounds {
     let fixture = Fixture::new();
     let resident = fixture.run(false, 1 << 30, false);
     let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-    let ctx = fixture
-        .ctx(false, quota)
-        .with_tiforth_enabled(switch);
+    let ctx = fixture.ctx(false, quota).with_tiforth_enabled(switch);
     let memory = ctx.statement_memory();
     let tidb_ast::Stmt::Query(query) = ctx.parse(SQL).unwrap() else {
         panic!("not a query: {SQL}")

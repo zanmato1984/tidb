@@ -775,9 +775,7 @@ fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> V
             events
                 .iter()
                 .any(|event| event.contains("TiForth") || event.ends_with(" tiforth")),
-            events
-                .iter()
-                .any(|event| event.contains(" HashAgg native")),
+            events.iter().any(|event| event.contains(" HashAgg native")),
         )
     };
     // The same SELECT run as ordinary execution, collecting execution info.

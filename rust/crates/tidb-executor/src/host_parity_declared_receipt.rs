@@ -236,7 +236,8 @@ fn selection_checks_declared_not_null_at_receipt() {
     // `w < 1000`, always 1 here, keeps the Projection.
     let id_v = |id: i64| json!([id, selection_v(id), 1]);
     // (SQL, expected rows, whether a NULL reaches a declared NOT NULL output)
-    let cases: Vec<(&str, Vec<Value>, bool)> = vec![
+    let cases: Vec<(&str, Vec<Value>, bool)> =
+        vec![
         // The Selection filters row 40's NULL on w and stops before row 80.
         (
             "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND w < 80",

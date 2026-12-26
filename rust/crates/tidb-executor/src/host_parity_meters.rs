@@ -2025,7 +2025,9 @@ fn shuffle_run_on(
     }
     let metrics = Arc::new(RUV2Metrics::new());
     let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
-    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "spill":spill, "max_chunk_rows":32}));
+    let ctx = fixture.ctx(
+        &json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "spill":spill, "max_chunk_rows":32}),
+    );
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
     let mut env = ctx.optimizer_cost_env().clone();
     env.session.shuffle_options.window_concurrency = window;
@@ -2589,11 +2591,7 @@ fn window_route_without_passthrough_peaks() {
             // window; the switch-off run opened none.
             let open = format!("open_plan {} Window tiforth", routed.window);
             assert_eq!(
-                routed
-                    .events
-                    .iter()
-                    .filter(|event| **event == open)
-                    .count(),
+                routed.events.iter().filter(|event| **event == open).count(),
                 1,
                 "{case}: {:#?}",
                 routed.events

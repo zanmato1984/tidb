@@ -215,10 +215,8 @@ fn start_lock<'a>(
             Err(failure) => Err(failure),
         };
         match permit {
-            Ok(native) => {
-                ScalarCallCompletion::new(Ok(Scalar::I64(Some(1))), Vec::new())
-                    .with_acknowledgement(Box::new(LockLease { native, error }))
-            }
+            Ok(native) => ScalarCallCompletion::new(Ok(Scalar::I64(Some(1))), Vec::new())
+                .with_acknowledgement(Box::new(LockLease { native, error })),
             Err(failure) => lock_failure(failure, &error),
         }
     }))

@@ -830,11 +830,7 @@ impl Executor for SqlCountExec {
         let prepared = self
             .reopened
             .as_mut()
-            .map(|reopened| {
-                reopened
-                    .rounds
-                    .begin_scoped(&self.run_statement, options())
-            })
+            .map(|reopened| reopened.rounds.begin_scoped(&self.run_statement, options()))
             .transpose()?;
         let opened = match &mut self.input {
             AggInput::Native(reader) => lock_input(reader)

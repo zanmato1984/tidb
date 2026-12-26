@@ -81,7 +81,11 @@ pub(super) fn input_fields_from<'a>(
     resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
 ) -> Option<Vec<LogicalField<'a>>> {
     let columns = &schema.columns;
-    debug_assert_eq!(columns.len(), types.len(), "`ExecutorMeta` types each column");
+    debug_assert_eq!(
+        columns.len(),
+        types.len(),
+        "`ExecutorMeta` types each column"
+    );
     columns
         .iter()
         .zip(types)
@@ -1122,8 +1126,7 @@ fn bind_projection_traced(
         .zip(expressions.iter().zip(bound))
         .enumerate()
         .map(|(index, ((name, native), (expr, bound)))| {
-            tiforth_binding::compatible_output(index, expr, &bound, &native)
-                .map(|()| (name, bound))
+            tiforth_binding::compatible_output(index, expr, &bound, &native).map(|()| (name, bound))
         })
         .collect::<Result<Vec<_>, _>>();
     let outputs = match outputs {
@@ -1254,8 +1257,11 @@ pub(super) fn plan_selection(
 /// `VectorizedFilter` keeps every row then.
 fn every_row() -> BoundExpression {
     let boolean = tiforth_types::SqlType::new(SqlKind::Boolean).expect("the boolean type");
-    BoundExpression::literal(boolean, tiforth_functions::scalar::Scalar::Boolean(Some(true)))
-        .expect("a boolean literal")
+    BoundExpression::literal(
+        boolean,
+        tiforth_functions::scalar::Scalar::Boolean(Some(true)),
+    )
+    .expect("a boolean literal")
 }
 
 /// The Selection's `filters` over `input`, the TiForth fields of its child
@@ -6070,16 +6076,12 @@ mod batch_page_tests {
                 ("computed".into(), result),
                 ("borrowed".into(), number.clone()),
             ];
-            let projection = Projection::<TiForthTypes>::build_bound(
-                &outputs,
-                schema,
-                template_memory,
-                0,
-            )
-            .unwrap()
-            .instance(result_memory, 0)
-            .with_config(ExpressionConfig::default().context(context.clone()))
-            .unwrap();
+            let projection =
+                Projection::<TiForthTypes>::build_bound(&outputs, schema, template_memory, 0)
+                    .unwrap()
+                    .instance(result_memory, 0)
+                    .with_config(ExpressionConfig::default().context(context.clone()))
+                    .unwrap();
             let output = projection.project(&input).unwrap();
             assert_eq!(output.num_rows(), RESULTS, "{name}");
             assert_eq!(
