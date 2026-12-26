@@ -966,9 +966,7 @@ impl Cutter<'_> {
             return refuse(("R14", "index_join.above_fragment"));
         }
         // Every binder declines at the check it notes. An error left is a
-        // plan invariant the native builder fails on as well (a node without
-        // its one child, a node without a schema): the statement fails with
-        // it, as it does without TiForth.
+        // malformed plan, and the statement fails with it.
         let (bound, noted) = tiforth_routes::noted(|| self.bind(plan, operator, context, below));
         let (bound, demoted) = bound?;
         let index_join = context.reopen == Some(Reopen::IndexJoinInner);
