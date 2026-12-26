@@ -11081,6 +11081,7 @@ dependencies = [
  "tiforth-functions",
  "tiforth-memory",
  "tiforth-test-host",
+ "tiforth-test-statement",
  "tiforth-types",
 ]
 
@@ -11089,6 +11090,14 @@ name = "tiforth-test-host"
 version = "0.0.0"
 dependencies = [
  "tiforth-memory",
+]
+
+[[package]]
+name = "tiforth-test-statement"
+version = "0.0.0"
+dependencies = [
+ "tiforth-functions",
+ "tiforth-types",
 ]
 
 [[package]]
