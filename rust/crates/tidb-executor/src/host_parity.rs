@@ -583,6 +583,16 @@ impl Fixture {
     }
 }
 
+/// `ctx` on the native executors when `native`, else as the process's
+/// TiForth switch has it.
+fn natively(ctx: StmtContext, native: bool) -> StmtContext {
+    if native {
+        ctx.with_tiforth_enabled(false)
+    } else {
+        ctx
+    }
+}
+
 fn collect_query(
     sql: &str,
     fixture: &Fixture,

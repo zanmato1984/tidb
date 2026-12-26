@@ -32,13 +32,10 @@ The toolchain is `rust/rust-toolchain.toml` (`nightly-2026-08-22`).
 
 ## Switches
 
-The top-level TOML boolean `tiforth-enabled` selects all TiForth routes
-together. An explicit configuration takes precedence over the process
-default `TIDB_TIFORTH_ENABLED=on|off`. With neither set, TiForth is enabled.
-Any process value other than `on` or `off` fails startup.
-Use `tiforth-enabled = false` or the process default `off` for native comparisons.
-Statements snapshot the session setting. Concurrency and memory limits
-remain independent.
+The environment variable `TIDB_TIFORTH_ENABLED=on|off` switches TiForth for
+the whole process. It is on when the variable is not set. Any other value
+fails startup. Use `off` for native comparisons. Concurrency and memory
+limits remain independent.
 
 Set `TIDB_TIFORTH_ROUTES` to a fresh JSONL file for executor-open receipts.
 The replay labels each subject and statement. To observe unlabeled builds

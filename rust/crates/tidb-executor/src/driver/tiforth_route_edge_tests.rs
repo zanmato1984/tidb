@@ -26,27 +26,6 @@ use super::tiforth_routes::{capture, Row};
 use super::*;
 use tidb_datatype::Datum;
 
-const ALL_ON: &[Route] = &[
-    Route::Count,
-    Route::Projection,
-    Route::Selection,
-    Route::Push,
-    Route::HashJoin,
-    Route::Window,
-    Route::StreamAgg,
-];
-
-const NO_PUSH: &[Route] = &[
-    Route::Count,
-    Route::Projection,
-    Route::Selection,
-    Route::HashJoin,
-    Route::Window,
-    Route::StreamAgg,
-];
-
-const SELECTION_ONLY: &[Route] = &[Route::Selection];
-
 #[derive(Clone, Copy, Default)]
 struct Tune {
     v2: bool,
@@ -115,17 +94,16 @@ impl Fixture {
     }
 
     /// The per-node route table of `sql`'s executor tree, built (not
-    /// opened) with `grants` on, as `query_build_state` reads them, with
-    /// each node's receipt.
-    fn table(&self, sql: &str, grants: &[Route], tune: Tune) -> Vec<String> {
-        let ctx = self.ctx(tune).with_tiforth_enabled(!grants.is_empty());
+    /// opened) with the switch on, with each node's receipt.
+    fn table(&self, sql: &str, tune: Tune) -> Vec<String> {
+        let ctx = self.ctx(tune).with_tiforth_enabled(true);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&ctx, grants);
+        let state = query_build_state(&ctx);
         let ((built, entries), mut routes) =
             capture::rows(|| record::entries(|| build_root(&physical, &self.catalog, &ctx, state)));
         drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
@@ -155,73 +133,71 @@ const SHUFFLE_WINDOW: &str = "SELECT a, v, JSON_ARRAYAGG(w) OVER (PARTITION BY a
 
 const HASHJOIN_AGG_CHILDREN: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.c, r.c FROM (SELECT a, COUNT(v) AS c FROM t GROUP BY a) l JOIN (SELECT a, COUNT(w) AS c FROM u GROUP BY a) r ON l.a = r.a";
 
-fn cases() -> Vec<(&'static str, &'static str, &'static [Route], Tune)> {
+fn cases() -> Vec<(&'static str, &'static str, Tune)> {
     let v1 = Tune::default();
     let v2 = Tune {
         v2: true,
         ..Tune::default()
     };
     vec![
-        ("scalar_projection_selection", "SELECT v + w FROM t WHERE a > 5", ALL_ON, v1),
-        ("scalar_projection_selection_pull", "SELECT v + w FROM t WHERE a > 5", NO_PUSH, v1),
-        ("direct_projection_selection", "SELECT w, v FROM t WHERE a > 5", ALL_ON, v1),
-        ("selection_only", "SELECT * FROM t WHERE a > 5", SELECTION_ONLY, v1),
-        ("limit_selection", "SELECT * FROM t WHERE a > 5 LIMIT 10", ALL_ON, v1),
-        ("projection_limit_selection_push", "SELECT v + w FROM t WHERE a > 5 LIMIT 10", ALL_ON, v1),
-        ("projection_limit_selection_pull", "SELECT v + w FROM t WHERE a > 5 LIMIT 10", NO_PUSH, v1),
-        ("projection_offset_limit_selection", "SELECT v + w FROM t WHERE a > 5 LIMIT 3, 10", ALL_ON, v1),
-        ("mapped_projection", "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s", ALL_ON, v1),
-        ("count_projection", "SELECT COUNT(v) FROM t GROUP BY a", ALL_ON, v1),
-        ("hash_agg", "SELECT a, COUNT(v) FROM t GROUP BY a", ALL_ON, v1),
-        ("stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", ALL_ON, v1),
-        ("sort_window", "SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v", ALL_ON, v1),
-        ("shuffle_window", SHUFFLE_WINDOW, ALL_ON, Tune { window_concurrency: 2, ..v1 }),
-        ("partition_window_declined", SHUFFLE_WINDOW, ALL_ON, Tune { tmp_storage_on_oom: true, ..v1 }),
-        ("hashjoin_v1", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
-        ("hashjoin_v2", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v1_projected", "SELECT /*+ HASH_JOIN(l, r) */ r.b, l.a FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
-        ("hashjoin_v2_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v2),
+        ("scalar_projection_selection", "SELECT v + w FROM t WHERE a > 5", v1),
+        ("direct_projection_selection", "SELECT w, v FROM t WHERE a > 5", v1),
+        ("selection", "SELECT * FROM t WHERE a > 5", v1),
+        ("limit_selection", "SELECT * FROM t WHERE a > 5 LIMIT 10", v1),
+        ("projection_limit_selection_push", "SELECT v + w FROM t WHERE a > 5 LIMIT 10", v1),
+        ("projection_offset_limit_selection", "SELECT v + w FROM t WHERE a > 5 LIMIT 3, 10", v1),
+        ("mapped_projection", "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s", v1),
+        ("count_projection", "SELECT COUNT(v) FROM t GROUP BY a", v1),
+        ("hash_agg", "SELECT a, COUNT(v) FROM t GROUP BY a", v1),
+        ("stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", v1),
+        ("sort_window", "SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v", v1),
+        ("shuffle_window", SHUFFLE_WINDOW, Tune { window_concurrency: 2, ..v1 }),
+        ("partition_window_declined", SHUFFLE_WINDOW, Tune { tmp_storage_on_oom: true, ..v1 }),
+        ("hashjoin_v1", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", v1),
+        ("hashjoin_v2", "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", v2),
+        ("hashjoin_v1_projected", "SELECT /*+ HASH_JOIN(l, r) */ r.b, l.a FROM t l JOIN u r ON l.a = r.a", v1),
+        ("hashjoin_v2_agg_children", HASHJOIN_AGG_CHILDREN, v2),
         // Below the V2 probe (#34 item 3, PR 2): a probe child that reads
         // only leaf readers takes the edge's routes; one holding a V2
         // HashJoin or a TopN, which submit to the shared pool, stays native.
-        ("hashjoin_v2_probe_selection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, r.s FROM t l JOIN (SELECT a, v + w AS s FROM u WHERE v > 5) r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_selection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5) r ON l.a = r.a", v2),
+        ("hashjoin_v2_probe_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, r.s FROM t l JOIN (SELECT a, v + w AS s FROM u WHERE v > 5) r ON l.a = r.a", v2),
+        ("hashjoin_v2_probe_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_JOIN(a, b) */ a.a, b.v FROM u a JOIN pk b ON a.b = b.id WHERE a.v > 5 LIMIT 100) x ON l.a = x.a", v2),
+        ("hashjoin_v2_probe_topn", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM u WHERE v > 5 ORDER BY v LIMIT 10) r ON l.a = r.a", v2),
         // The Projection is not at the top of the probe child (RAND keeps it
         // below the HashAgg), so it stays native; the join's HashAgg child
         // takes its route whatever it reads.
-        ("hashjoin_v2_probe_lower_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT s AS a, COUNT(*) AS c FROM (SELECT v + RAND() AS s FROM u) p GROUP BY s) r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v2_probe_agg_over_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_AGG() HASH_JOIN(a, b) */ a.a, COUNT(b.v) AS c FROM u a JOIN pk b ON a.b = b.k GROUP BY a.a) r ON l.a = r.a", ALL_ON, v2),
+        ("hashjoin_v2_probe_lower_projection", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT s AS a, COUNT(*) AS c FROM (SELECT v + RAND() AS s FROM u) p GROUP BY s) r ON l.a = r.a", v2),
+        ("hashjoin_v2_probe_agg_over_join", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT /*+ HASH_AGG() HASH_JOIN(a, b) */ a.a, COUNT(b.v) AS c FROM u a JOIN pk b ON a.b = b.k GROUP BY a.a) r ON l.a = r.a", v2),
         // An IndexLookUp reads on its own workers, so the probe child over it
         // takes the edge's routes.
-        ("hashjoin_v2_probe_index_lookup", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM ix USE INDEX (ik) WHERE k > 5) r ON l.a = r.a", ALL_ON, v2),
-        ("hashjoin_v1_agg_children", HASHJOIN_AGG_CHILDREN, ALL_ON, v1),
-        ("merge_join", "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", ALL_ON, v1),
-        ("index_join", "SELECT /*+ INL_JOIN(r) */ * FROM t l JOIN pk r ON l.a = r.id", ALL_ON, v1),
-        ("apply_serial", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ COUNT(v) FROM u WHERE u.b = t.a) AS c FROM t", ALL_ON, v1),
+        ("hashjoin_v2_probe_index_lookup", "SELECT /*+ HASH_JOIN_BUILD(l) */ * FROM t l JOIN (SELECT * FROM ix USE INDEX (ik) WHERE k > 5) r ON l.a = r.a", v2),
+        ("hashjoin_v1_agg_children", HASHJOIN_AGG_CHILDREN, v1),
+        ("merge_join", "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a", v1),
+        ("index_join", "SELECT /*+ INL_JOIN(r) */ * FROM t l JOIN pk r ON l.a = r.id", v1),
+        ("apply_serial", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ COUNT(v) FROM u WHERE u.b = t.a) AS c FROM t", v1),
         // Native: the Window is allowed here, but it sits over a Sort, not an
         // order-keeping TableReader, so the window route's binder declines it.
-        ("apply_serial_window_native_over_sort", "SELECT a FROM t WHERE EXISTS (SELECT /*+ NO_DECORRELATE() */ 1 FROM (SELECT b, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM u WHERE u.a = t.a) x WHERE x.rn > 1)", ALL_ON, v1),
+        ("apply_serial_window_native_over_sort", "SELECT a FROM t WHERE EXISTS (SELECT /*+ NO_DECORRELATE() */ 1 FROM (SELECT b, ROW_NUMBER() OVER (ORDER BY v) AS rn FROM u WHERE u.a = t.a) x WHERE x.rn > 1)", v1),
         // The Window route is taken on each reopen (tiforth_reopened_route_tests).
-        ("apply_serial_window_routed", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk) x WHERE x.rn = t.a) AS r FROM t ORDER BY a", ALL_ON, v1),
-        ("apply_parallel", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ COUNT(v) FROM u WHERE u.b = t.a) AS c FROM t", ALL_ON, Tune { parallel_apply: true, executor_concurrency: 2, ..v1 }),
-        ("partition_window", SHUFFLE_WINDOW, ALL_ON, v1),
-        ("union_all", "SELECT * FROM (SELECT a FROM t UNION ALL SELECT b FROM u) x", ALL_ON, v1),
-        ("set_operation", "SELECT a FROM t UNION ALL SELECT b FROM u", ALL_ON, v1),
-        ("recursive_cte", "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c", ALL_ON, v1),
-        ("recursive_cte_over_table", "WITH RECURSIVE c(n, m) AS (SELECT a, v FROM t UNION ALL SELECT c.n + 1, u.v FROM c JOIN u ON c.n = u.a WHERE c.n < 5) SELECT n, COUNT(m) FROM c GROUP BY n", ALL_ON, v1),
+        ("apply_serial_window_routed", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk) x WHERE x.rn = t.a) AS r FROM t ORDER BY a", v1),
+        ("apply_parallel", "SELECT a, (SELECT /*+ NO_DECORRELATE() */ COUNT(v) FROM u WHERE u.b = t.a) AS c FROM t", Tune { parallel_apply: true, executor_concurrency: 2, ..v1 }),
+        ("partition_window", SHUFFLE_WINDOW, v1),
+        ("union_all", "SELECT * FROM (SELECT a FROM t UNION ALL SELECT b FROM u) x", v1),
+        ("set_operation", "SELECT a FROM t UNION ALL SELECT b FROM u", v1),
+        ("recursive_cte", "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c", v1),
+        ("recursive_cte_over_table", "WITH RECURSIVE c(n, m) AS (SELECT a, v FROM t UNION ALL SELECT c.n + 1, u.v FROM c JOIN u ON c.n = u.a WHERE c.n < 5) SELECT n, COUNT(m) FROM c GROUP BY n", v1),
         // An uncorrelated CTE read from a recursive part is produced once into
         // shared storage: its subtree opens once.
-        ("recursive_cte_outer_window_once", "WITH RECURSIVE w AS (SELECT id, k, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk), c(n, r) AS (SELECT 1, 0 UNION ALL SELECT c.n + 1, w.rn FROM c JOIN w ON w.k = c.n WHERE c.n < 5) SELECT n, r FROM c ORDER BY n, r", ALL_ON, v1),
-        ("lock", "SELECT v + w FROM t WHERE a > 5 FOR UPDATE", ALL_ON, v1),
-        ("topn_expand", "SELECT a, b, COUNT(v) FROM t GROUP BY a, b WITH ROLLUP ORDER BY a LIMIT 3", ALL_ON, v1),
+        ("recursive_cte_outer_window_once", "WITH RECURSIVE w AS (SELECT id, k, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk), c(n, r) AS (SELECT 1, 0 UNION ALL SELECT c.n + 1, w.rn FROM c JOIN w ON w.k = c.n WHERE c.n < 5) SELECT n, r FROM c ORDER BY n, r", v1),
+        ("lock", "SELECT v + w FROM t WHERE a > 5 FOR UPDATE", v1),
+        ("topn_expand", "SELECT a, b, COUNT(v) FROM t GROUP BY a, b WITH ROLLUP ORDER BY a LIMIT 3", v1),
         // A Shuffle's worker roots admit StreamAgg alone (#34); its data
         // source and the nodes below a worker's root admit nothing.
-        ("shuffle_stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
+        ("shuffle_stream_agg", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM t GROUP BY a", Tune { stream_agg_concurrency: 4, ..v1 }),
         // A Limit over a Selection in a data source: PR-B's grants stay off
         // below a Shuffle.
-        ("shuffle_stream_agg_source_limit", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM (SELECT * FROM t WHERE a > 5 LIMIT 100) x GROUP BY a", ALL_ON, Tune { stream_agg_concurrency: 4, ..v1 }),
+        ("shuffle_stream_agg_source_limit", "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM (SELECT * FROM t WHERE a > 5 LIMIT 100) x GROUP BY a", Tune { stream_agg_concurrency: 4, ..v1 }),
     ]
 }
 
@@ -306,13 +282,13 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         &ctx,
     )
     .unwrap();
-    let run = |grants: &[Route], fail_read: bool| {
+    let run = |switch: bool, fail_read: bool| {
         let mut ctx = fixture
             .ctx(Tune {
                 window_concurrency: 4,
                 ..Tune::default()
             })
-            .with_tiforth_enabled(!grants.is_empty());
+            .with_tiforth_enabled(switch);
         if fail_read {
             ctx = ctx.with_txn_store(Box::new(
                 fixture.store.clone().with_client(Arc::new(ReadError)),
@@ -324,7 +300,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         let mut plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&ctx, grants);
+        let state = query_build_state(&ctx);
         let (built, entries) = record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state));
         let mut executor = built.unwrap();
         let readers: Vec<_> = entries
@@ -377,7 +353,7 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
             .iter()
             .filter(|e| e.starts_with("open_plan ") && e.contains("::tiforth_"))
             .collect();
-        if !grants.is_empty() {
+        if switch {
             assert_eq!(routes.len(), 1, "{events:#?}");
             assert!(
                 routes[0].starts_with(&format!("open_plan {} ", plan.id())),
@@ -398,15 +374,15 @@ fn shuffle_window_keeps_native_reader_rows_and_errors() {
         );
         result
     };
-    let native = run(&[], false);
+    let native = run(false, false);
     assert_eq!(native.0.len(), 97);
     assert_eq!(native.1, None);
-    let error = run(&[], true);
+    let error = run(false, true);
     assert!(error.0.is_empty());
     assert_eq!(error.1.as_ref().unwrap().code, 1205);
-    assert_eq!(run(ALL_ON, false), native);
-    assert_eq!(run(ALL_ON, true), error);
-    assert_eq!(run(&[], false), native);
+    assert_eq!(run(true, false), native);
+    assert_eq!(run(true, true), error);
+    assert_eq!(run(false, false), native);
 }
 
 #[test]
@@ -448,9 +424,9 @@ fn io_lanes_do_not_admit_count() {
 fn route_table() {
     let fixture = Fixture::new();
     let mut actual = String::new();
-    for (name, sql, grants, tune) in cases() {
+    for (name, sql, tune) in cases() {
         actual.push_str(&format!("== {name}\n"));
-        for row in fixture.table(sql, grants, tune) {
+        for row in fixture.table(sql, tune) {
             actual.push_str(&row);
             actual.push('\n');
         }
@@ -469,22 +445,19 @@ fn route_causes() {
     let v1 = Tune::default();
     let hash_join = "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a";
     let locked = format!("{hash_join} FOR UPDATE");
-    let cases: &[(&str, &[Route], Tune, &[(&str, &str)])] = &[
+    let cases: &[(&str, Tune, &[(&str, &str)])] = &[
         (
             "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l LEFT JOIN u r ON l.a = r.a",
-            ALL_ON,
             v1,
             &[("HashJoin_", "native:R41:hashjoin.join_type")],
         ),
         (
             "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a AND l.v > r.v",
-            ALL_ON,
             v1,
             &[("HashJoin_", "native:R41:hashjoin.other_conditions")],
         ),
         (
             hash_join,
-            ALL_ON,
             v1,
             &[("HashJoin_", "native:R42:hashjoin.input.column_count")],
         ),
@@ -492,50 +465,38 @@ fn route_causes() {
         // SelectLock parent grants no edge yet (R11, #refine:#156).
         (
             &locked,
-            ALL_ON,
             v1,
             &[("HashJoin_", "native:R11:edge.not_granted")],
         ),
         (
-            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM pk",
-            SELECTION_ONLY,
-            v1,
-            &[("Window_", "native:R55:policy.test_restriction")],
-        ),
-        (
             "SELECT id, LEAD(k) OVER (ORDER BY id) AS n FROM pk",
-            ALL_ON,
             v1,
             &[("Window_", "native:R46:window.function_signature")],
         ),
         (
             "SELECT /*+ MERGE_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a",
-            ALL_ON,
             v1,
             &[("MergeJoin_", "native:R52:merge_join.no_route")],
         ),
         (
             "SELECT * FROM t ORDER BY v LIMIT 3",
-            ALL_ON,
             v1,
             &[("TopN_", "native:R44:top_n.no_route")],
         ),
         (
             "SELECT a, v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) AS rn FROM t ORDER BY a, v",
-            ALL_ON,
             v1,
             &[("Window_", "native:R45:window.source")],
         ),
         (
             "SELECT a FROM t UNION ALL SELECT b FROM u",
-            ALL_ON,
             v1,
             &[("Union", "native:R52:union.no_route")],
         ),
     ];
     let fixture = Fixture::new();
-    for (sql, grants, tune, expected) in cases {
-        let table = fixture.table(sql, grants, *tune);
+    for (sql, tune, expected) in cases {
+        let table = fixture.table(sql, *tune);
         for (plan, route) in *expected {
             let found = table.iter().any(|line| {
                 line.trim_start().trim_start_matches("+ ").starts_with(plan)
@@ -576,7 +537,7 @@ fn hash_agg_reads_any_child() {
     ];
     let fixture = Fixture::new();
     for (sql, expected) in cases {
-        let table = fixture.table(sql, ALL_ON, v1);
+        let table = fixture.table(sql, v1);
         for (plan, route) in *expected {
             assert!(
                 table.iter().any(|line| runs_as(&table, line, plan, route)),
@@ -631,28 +592,19 @@ const EXPECTED: &str = "\
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 + Selection_7 route=folded:4
-== scalar_projection_selection_pull
-Projection_4 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller route=tiforth
-  TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-+ Selection_7 route=folded:4
 == direct_projection_selection
 Projection_4 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 + Selection_7 route=folded:4
-== selection_only
-Selection_7 grants=..S.... sw=....... shuffle=0 allowed=..S.... open=Once pull=Caller route=tiforth
-  TableReader_6 grants=....... sw=....... shuffle=0 allowed=....... open=Once pull=Caller route=host
+== selection
+Selection_7 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
+  TableReader_6 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 == limit_selection
 Limit_8 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
   TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 + Selection_13 route=folded:8
 == projection_limit_selection_push
 Projection_7 grants=CPSUJ.. sw=.....WA shuffle=0 allowed=CPSUJWA open=Once pull=Caller route=tiforth
-  TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
-+ Limit_8 route=folded:7
-+ Selection_13 route=folded:7
-== projection_limit_selection_pull
-Projection_7 grants=CPS.J.. sw=.....WA shuffle=0 allowed=CPS.JWA open=Once pull=Caller route=tiforth
   TableReader_12 grants=....... sw=.....WA shuffle=0 allowed=.....WA open=Once pull=Caller route=host
 + Limit_8 route=folded:7
 + Selection_13 route=folded:7
@@ -936,18 +888,16 @@ fn statement_kind_lock_and_prepared_execution_do_not_narrow_routes() {
         "SELECT /*+ HASH_JOIN(l, r) */ * FROM t l JOIN u r ON l.a = r.a LOCK IN SHARE MODE",
         "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM pk FOR UPDATE",
     ] {
-        let table = fixture.table(sql, ALL_ON, v1);
+        let table = fixture.table(sql, v1);
         assert!(
             !table.iter().any(|line| line.contains(":policy.")),
             "{sql}:\n{}",
             table.join("\n")
         );
     }
-    // The switch is set here, not read from TIDB_TIFORTH_ENABLED, so the
-    // assertion holds with either setting of the process.
-    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 44);
-    session.set_tiforth_enabled(true);
-    let ctx = crate::StmtContext::for_query_with_memory(session.statement())
+    let ctx = fixture
+        .ctx(v1)
+        .with_tiforth_enabled(true)
         .with_prepared_params(vec![].into());
     assert!(ctx.is_prepared_execution());
     assert_eq!(
@@ -961,26 +911,6 @@ fn dml_source_policy_takes_only_projection_and_selection() {
     let policy = RoutePolicy::for_dml_source(true);
     assert_eq!(format!("{:?}", policy.routes()), ".PS....");
     assert_eq!(RoutePolicy::for_dml_source(false).routes(), RouteSet::EMPTY);
-}
-
-#[test]
-fn the_host_switch_is_independent_across_sessions_and_stable_within_a_statement() {
-    let a = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 42);
-    let b = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 43);
-    a.set_tiforth_enabled(true);
-    b.set_tiforth_enabled(false);
-    let on = crate::StmtContext::for_query_with_memory(a.statement());
-    let off = crate::StmtContext::for_query_with_memory(b.statement());
-    a.set_tiforth_enabled(false);
-    b.set_tiforth_enabled(true);
-    assert!(query_build_state(&on).route_policy.enabled);
-    assert!(!query_build_state(&off).route_policy.enabled);
-    assert!(!a.statement().tiforth_enabled());
-    assert!(b.statement().tiforth_enabled());
-    assert!(on
-        .with_mem_quota(4096, tidb_vardef::OomAction::Cancel)
-        .statement_memory()
-        .tiforth_enabled());
 }
 
 #[test]
@@ -1000,7 +930,7 @@ fn concurrent_projection_builds_share_the_native_registry() {
                     crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
                         .unwrap();
                 prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-                let state = query_build_state_with(&ctx, ALL_ON);
+                let state = query_build_state(&ctx);
                 let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
                 let ((), events) = crate::host_parity::record_events(|| {
                     executor.open().unwrap();
@@ -1014,87 +944,6 @@ fn concurrent_projection_builds_share_the_native_registry() {
             });
         }
     });
-}
-
-/// The switch is per statement, while a prepared plan is cached by whichever
-/// switch executes it first. A node with TiForth off plans no call as it
-/// optimizes, so a statement with TiForth on that reuses such a plan plans the
-/// calls when it binds them and takes the route. A statement with TiForth
-/// off runs a plan cached with it on without touching TiForth. The rows
-/// agree throughout.
-#[test]
-fn a_cached_prepared_plan_follows_each_executions_switch() {
-    // `>=` reaches the reader (the fixture keeps `>` and `<` in TiDB).
-    const SQL: &str = "SELECT a + 1, b * 2 FROM t WHERE b >= ?";
-    let mut fixture = Fixture::new();
-    let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 44);
-    let ctx = fixture.ctx_with(Tune::default(), session.statement());
-    let rows = "INSERT INTO t VALUES (1, 1, 0, 0), (2, 2, 0, 0), (3, 3, 0, 0)";
-    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
-    ctx.statement_memory().finish_statement();
-    let environment = crate::PreparedPlanCacheEnvironment::default();
-    let stmt = tidb_parser::parse(SQL).unwrap();
-    let execute = |cache: &crate::SessionPlanCache,
-                   plan: &Arc<crate::PreparedSelectPlan>,
-                   on: bool,
-                   hit: bool| {
-        session.set_tiforth_enabled(on);
-        let ctx = fixture.ctx_with(Tune::default(), session.statement());
-        let execution = plan
-            .bind(
-                cache,
-                &[Datum::Int(2)],
-                &fixture.catalog,
-                "test",
-                &ctx,
-                &environment,
-            )
-            .unwrap();
-        assert_eq!(execution.cache_hit(), hit, "switch on: {on}");
-        let ((meta, events), routes) = capture::rows(|| {
-            crate::host_parity::record_events(|| {
-                crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
-                    .unwrap()
-            })
-        });
-        ctx.statement_memory().finish_statement();
-        let receipts: Vec<_> = routes.iter().map(receipt).collect();
-        let tiforth = routes.iter().any(|row| row.engine == "tiforth");
-        let opened = events.iter().any(|line| line.contains("::tiforth_sql_"));
-        assert_eq!(
-            (tiforth, opened),
-            (on, on),
-            "switch on: {on}, routes: {receipts:?}, events: {events:?}"
-        );
-        if !on {
-            let switch_off = |row: &Row| {
-                row.reason
-                    .as_ref()
-                    .is_none_or(|(reason, _)| *reason == "switch_off")
-            };
-            assert!(routes.iter().all(switch_off), "{receipts:?}");
-        }
-        meta.1
-    };
-    let expected = vec![
-        vec![Datum::Int(3), Datum::Int(4)],
-        vec![Datum::Int(4), Datum::Int(6)],
-    ];
-    let prepare = || {
-        let plan = crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx);
-        Arc::new(plan.unwrap())
-    };
-
-    // Cached by a node with TiForth off, reused with it on.
-    let (cache, plan) = (crate::SessionPlanCache::default(), prepare());
-    let off = tidb_expr::tiforth_binding::build_unplanned(|| execute(&cache, &plan, false, false));
-    assert_eq!(off, expected);
-    assert_eq!(execute(&cache, &plan, true, true), expected);
-
-    // Cached with TiForth on, reused with it off.
-    let (cache, plan) = (crate::SessionPlanCache::default(), prepare());
-    assert_eq!(execute(&cache, &plan, true, false), expected);
-    assert_eq!(execute(&cache, &plan, false, true), expected);
 }
 
 /// One prepared statement whose HashAgg reads a parameter as a COUNT
@@ -1124,8 +973,9 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
                    plan: &Arc<crate::PreparedSelectPlan>,
                    values: &[Datum],
                    on: bool| {
-        session.set_tiforth_enabled(on);
-        let ctx = fixture.ctx_with(Tune::default(), session.statement());
+        let ctx = fixture
+            .ctx_with(Tune::default(), session.statement())
+            .with_tiforth_enabled(on);
         let execution = plan
             .bind(cache, values, &fixture.catalog, "test", &ctx, &environment)
             .unwrap();
@@ -1148,9 +998,7 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
     .iter()
     .enumerate()
     {
-        let (off, ..) = tidb_expr::tiforth_binding::build_unplanned(|| {
-            execute(&off_cache, &off_plan, values, false)
-        });
+        let (off, ..) = execute(&off_cache, &off_plan, values, false);
         let (on, hit, aggregated) = execute(&on_cache, &on_plan, values, true);
         assert_eq!(on, off, "execution {round} with {values:?}");
         assert!(aggregated, "execution {round}: TiForth ran no HashAgg");
@@ -1177,7 +1025,6 @@ fn a_cached_hash_agg_reads_each_executions_parameters() {
 /// switch-off run with its values.
 #[test]
 fn a_cached_projection_binds_again_for_a_null_value() {
-    let plans = tidb_expr::plans_tiforth_calls();
     let mut fixture = Fixture::new();
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 47);
     let ctx = fixture.ctx_with(Tune::default(), session.statement());
@@ -1212,8 +1059,12 @@ fn a_cached_projection_binds_again_for_a_null_value() {
     ] {
         let stmt = tidb_parser::parse(sql).unwrap();
         for on in [true, false] {
-            session.set_tiforth_enabled(on);
-            let ctx = fixture.ctx_with(Tune::default(), session.statement());
+            let statement = || {
+                fixture
+                    .ctx_with(Tune::default(), session.statement())
+                    .with_tiforth_enabled(on)
+            };
+            let ctx = statement();
             let plan = Arc::new(
                 crate::build_prepared_select_plan(&stmt, count, &fixture.catalog, "test", &ctx)
                     .unwrap(),
@@ -1222,7 +1073,7 @@ fn a_cached_projection_binds_again_for_a_null_value() {
             let cache = crate::SessionPlanCache::default();
             for (round, (values, factor, counts)) in executions.iter().enumerate() {
                 let label = format!("{sql} #{round}, switch on: {on}");
-                let ctx = fixture.ctx_with(Tune::default(), session.statement());
+                let ctx = statement();
                 let bound = tidb_expr::tiforth_binding::execution_plans().len();
                 let reused = tidb_expr::tiforth_binding::execution_reuses().len();
                 let cuts = tiforth_segments::EXECUTION_CUTS.get();
@@ -1249,8 +1100,7 @@ fn a_cached_projection_binds_again_for_a_null_value() {
                     calls(tidb_expr::tiforth_binding::execution_reuses(), reused),
                     tiforth_segments::EXECUTION_CUTS.get() - cuts,
                 );
-                // A node with TiForth off plans no call as it optimizes.
-                if on && plans {
+                if on {
                     assert_eq!(actual, *counts, "{label}");
                 }
                 let projected = routes

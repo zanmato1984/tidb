@@ -443,13 +443,8 @@ fn run_session_subject(
         if !spec.blacklist.is_empty() {
             command(&mut session, "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST")?;
         }
-        {
-            // Load the fixture through the native host before the subject.
-            let _fixture =
-                tidb_executor::driver::begin_native_fixture(session.session_memory_ref());
-            for sql in &spec.setup {
-                command(&mut session, sql)?;
-            }
+        for sql in &spec.setup {
+            command(&mut session, sql)?;
         }
         if let Some(spill) = spec.spill {
             let setting = observe(

@@ -1204,8 +1204,7 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
     for (sql, operator) in &cases {
         let mut seen = Vec::new();
         for enabled in [false, true] {
-            fixture.session.set_tiforth_enabled(enabled);
-            let ctx = fixture.ctx(&spec);
+            let ctx = fixture.ctx(&spec).with_tiforth_enabled(enabled);
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             let (result, routes) = crate::driver::capture_routes(|| {
                 collect_query(
@@ -1252,5 +1251,4 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
             "{sql}: rows on vs off"
         );
     }
-    fixture.session.set_tiforth_enabled(false);
 }

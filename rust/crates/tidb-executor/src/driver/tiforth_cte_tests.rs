@@ -62,8 +62,7 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
     let f = fixture();
     let mut reference = None;
     let mut native_opens = None;
-    for grants in [OFF, ALL_ON] {
-        let enabled = !grants.is_empty();
+    for enabled in [false, true] {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = serial(&f)
             .with_executor_runtime_stats_source(Some(coll.clone()))
@@ -80,7 +79,7 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         assert!(matches!(delta, PhysicalPlan::CTETable(_)));
         let (c, r, i) = lifecycle_counts();
         let (rows, trace) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&ctx, grants);
+            let state = query_build_state(&ctx);
             let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
             root.open().unwrap();
             assert_eq!(
@@ -142,13 +141,13 @@ fn compare(f: &Fixture, sql: &str, expected: &[&str], routed: bool) -> Run {
 }
 
 fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capacity: i64) -> Run {
-    let observe = |grants: &[Route]| {
+    let observe = |switch: bool| {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = serial(f)
             .with_apply_cache_capacity(capacity)
             .with_executor_runtime_stats_source(Some(coll.clone()));
         let memory = ctx.statement_memory();
-        let run = f.run_in(sql, grants, ctx);
+        let run = f.run_in(sql, switch, ctx);
         assert_eq!(
             memory.bytes_consumed(),
             0,
@@ -164,8 +163,8 @@ fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capaci
         let opens = run.events.iter().filter(|s| s.starts_with(&prefix)).count();
         (run, calls, measured, opens)
     };
-    let (_, baseline_routes, baseline, native) = observe(OFF);
-    let (enabled, actual, measured, opens) = observe(ALL_ON);
+    let (_, baseline_routes, baseline, native) = observe(false);
+    let (enabled, actual, measured, opens) = observe(true);
     assert_eq!(baseline_routes, 0);
     assert!(native > 0);
     assert_eq!(opens, native, "{sql}");
@@ -316,14 +315,14 @@ fn last_delta_must_be_filtered_before_the_addition() {
     let f = fixture();
     for (predicate, depth, code) in [("<", 3, 0), ("<=", 2, 3636), ("<=", 3, 1690)] {
         let mut reference = None;
-        for grants in [OFF, ALL_ON] {
+        for switch in [false, true] {
             let sql = format!(
                 "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=2 UNION ALL
                 SELECT n+1 FROM r WHERE n{predicate}9223372036854775807) SELECT n FROM r"
             );
             let ctx = serial(&f)
                 .with_cte_max_recursion_depth(depth)
-                .with_tiforth_enabled(!grants.is_empty());
+                .with_tiforth_enabled(switch);
             let tidb_ast::Stmt::Query(query) = ctx.parse(&sql).unwrap() else {
                 unreachable!()
             };
@@ -331,7 +330,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
                 crate::driver::optimize_query_stmt(&query, &f.catalog, "test", &ctx).unwrap();
             prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
             let operator = recursive(&plan).unwrap().id();
-            let state = query_build_state_with(&ctx, grants);
+            let state = query_build_state(&ctx);
             let ((rows, error), trace) = crate::host_parity::record_events(|| {
                 let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
                 root.open().unwrap();
@@ -372,7 +371,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
             assert_eq!(rounds, depth as usize);
             assert_eq!(
                 route_opens(&trace, operator),
-                if grants.is_empty() { 0 } else { rounds }
+                if switch { rounds } else { 0 }
             );
             ctx.statement_memory().finish_statement();
             assert_eq!(ctx.statement_memory().bytes_consumed(), 0);

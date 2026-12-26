@@ -1276,9 +1276,7 @@ mod field_name_tests {
 pub use physical_builder::reader_replay;
 #[cfg(feature = "tiforth")]
 pub use physical_builder::row_bound_projection;
-pub use physical_builder::{
-    begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture,
-};
+pub use physical_builder::{begin_subject, set_budget_capture, set_edge_capture};
 #[cfg(any(test, feature = "test-util"))]
 pub use physical_builder::{capture_routes, CapturedRoute};
 #[cfg(all(test, feature = "tiforth"))]

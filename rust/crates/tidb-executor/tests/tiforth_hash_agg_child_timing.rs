@@ -282,10 +282,10 @@ impl Fixture {
     }
 
     fn run_once(&self, shape: &Shape, routed: bool) -> Outcome {
-        self.session.set_tiforth_enabled(routed);
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = self
             .shape_ctx(shape)
+            .with_tiforth_enabled(routed)
             .with_executor_runtime_stats_source(Some(coll.clone()));
         let tidb_ast::Stmt::Query(query) = ctx.parse(shape.sql).unwrap() else {
             panic!("not a query: {}", shape.sql)

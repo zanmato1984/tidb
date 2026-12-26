@@ -170,15 +170,14 @@ impl Fixture {
         lower: &Schema,
         ctx: &crate::StmtContext,
     ) -> (Vec<Expression>, Schema) {
-        // Unplanned: a planned call holds the columns it was planned over.
-        let plan = tidb_expr::tiforth_binding::build_unplanned(|| {
-            self.plan(&format!("SELECT {list} FROM d"), ctx)
-        });
+        let plan = self.plan(&format!("SELECT {list} FROM d"), ctx);
         let PhysicalPlan::Projection(projection) = &plan else {
             panic!("{list}: no Projection: {plan:?}")
         };
         let mut exprs = projection.exprs.clone();
         for expr in &mut exprs {
+            // A planned call holds the columns it was planned over.
+            tidb_expr::tiforth_binding::unplan(expr);
             over(expr, lower);
         }
         (exprs, plan.schema().cloned().unwrap())
@@ -1269,15 +1268,19 @@ fn each_executions_parameter(fixture: &Fixture, sql: &str, operator: &str, below
     let environment = crate::PreparedPlanCacheEnvironment::default();
     let stmt = tidb_parser::parse(sql).unwrap();
     let execute = |on: bool| {
-        session.set_tiforth_enabled(on);
-        let ctx = fixture.ctx_with(session.statement());
+        let statement = || {
+            fixture
+                .ctx_with(session.statement())
+                .with_tiforth_enabled(on)
+        };
+        let ctx = statement();
         let plan = Arc::new(
             crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
         );
         ctx.statement_memory().finish_statement();
         let cache = crate::SessionPlanCache::default();
         [2, 40].map(|value| {
-            let ctx = fixture.ctx_with(session.statement());
+            let ctx = statement();
             let execution = plan
                 .bind(
                     &cache,

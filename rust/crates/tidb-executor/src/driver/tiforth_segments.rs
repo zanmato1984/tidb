@@ -239,7 +239,7 @@ impl CutInputs {
         let mut recursive_entries = Vec::new();
         collect_recursive_entries(plan, ctx, role, &mut false, &mut recursive_entries);
         Self {
-            switch: ctx.tiforth_enabled() && !row_executor_trace::native_fixture(ctx),
+            switch: ctx.tiforth_enabled(),
             role,
             projection_concurrency: ctx.projection_concurrency(),
             hash_agg_concurrency: ctx.hashagg_concurrency(),

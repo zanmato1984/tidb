@@ -123,13 +123,6 @@ impl RouteSet {
     pub(super) const fn intersection(self, other: RouteSet) -> RouteSet {
         RouteSet(self.0 & other.0)
     }
-
-    /// The routes of `self` not in `other`.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) const fn difference(self, other: RouteSet) -> RouteSet {
-        RouteSet(self.0 & !other.0)
-    }
 }
 
 impl std::fmt::Debug for RouteSet {
@@ -605,8 +598,6 @@ struct Narrowed {
     dml_source: bool,
     /// A detached parallel Apply worker (`for_apply_worker`).
     apply_worker: bool,
-    /// Routes a test removed (`restrict_to`).
-    restricted: RouteSet,
 }
 
 #[cfg(feature = "tiforth")]
@@ -639,15 +630,6 @@ impl RoutePolicy {
         }
     }
 
-    /// Exercise individual grants in the edge matrix without exposing additional
-    /// routing controls to host applications.
-    #[cfg(test)]
-    pub(super) fn restrict_to(mut self, eligible: RouteSet) -> Self {
-        self.narrowed.restricted = self.routes.difference(eligible);
-        self.routes = self.routes.intersection(eligible);
-        self
-    }
-
     /// Detached parallel Apply workers only inherit routes with per-open binding support.
     pub(super) fn for_apply_worker(self) -> Self {
         Self {
@@ -669,9 +651,7 @@ impl RoutePolicy {
     /// (`for_statement`); should it happen, the receipt shows a gap.
     pub(super) fn missing(&self, route: Route) -> Option<(&'static str, &'static str)> {
         let n = &self.narrowed;
-        if n.restricted.contains(route) {
-            Some(("R55", "policy.test_restriction"))
-        } else if n.dml_source {
+        if n.dml_source {
             Some(("R10", "policy.dml_source"))
         } else if n.apply_worker {
             Some(("R13", "policy.apply_worker"))
@@ -785,15 +765,6 @@ mod missing_tests {
         let cases = [
             (
                 Narrowed {
-                    restricted: RouteSet::of(&[Route::Projection]),
-                    dml_source: true,
-                    ..all
-                },
-                Route::Projection,
-                ("R55", "policy.test_restriction"),
-            ),
-            (
-                Narrowed {
                     dml_source: true,
                     apply_worker: true,
                     ..all
@@ -835,16 +806,6 @@ mod missing_tests {
         assert_eq!(
             worker.missing(Route::HashJoin),
             Some(("R13", "policy.apply_worker"))
-        );
-        let restricted =
-            RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
-        assert_eq!(
-            restricted.missing(Route::Projection),
-            Some(("R55", "policy.test_restriction"))
-        );
-        assert_eq!(
-            restricted.missing(Route::Count),
-            Some(("R10", "policy.dml_source"))
         );
     }
 }

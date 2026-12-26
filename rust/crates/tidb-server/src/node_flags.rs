@@ -35,7 +35,7 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    tidb_config::config_tree::config::tiforth_process_default()
+    tidb_config::config_tree::config::tiforth_process_switch()
         .map_err(|reason| invalid("TIDB_TIFORTH_ENABLED", &reason))?;
     let mut arguments = arguments.into_iter().map(Into::into);
     let _program = arguments.next();
@@ -242,7 +242,7 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    tidb_config::config_tree::config::tiforth_process_default()
+    tidb_config::config_tree::config::tiforth_process_switch()
         .map_err(|reason| invalid("TIDB_TIFORTH_ENABLED", &reason))?;
     let mut arguments = arguments.into_iter().map(Into::into);
     let _program = arguments.next();

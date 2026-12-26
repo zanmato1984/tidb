@@ -585,10 +585,10 @@ impl Fixture {
     /// Runs `shape` with the window route on or off. `record` keeps every
     /// (id, ROW_NUMBER), for a failure report only (never in a timed sample).
     fn run(&self, shape: &Shape, routed: bool, record: bool) -> Outcome {
-        self.session.set_tiforth_enabled(routed);
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let mut ctx = self
             .ctx()
+            .with_tiforth_enabled(routed)
             .with_executor_runtime_stats_source(Some(coll.clone()));
         if let Some(pipelined) = shape.pipelined {
             ctx = ctx.with_pipelined_window_exec(pipelined);

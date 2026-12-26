@@ -440,11 +440,11 @@ impl Decisions {
         &mut self,
         plan: &PhysicalPlan,
         memory: &crate::StatementMemory,
-        enabled: bool,
     ) -> Opens {
         if !recording() {
             return Opens::default();
         }
+        let enabled = cfg!(feature = "tiforth") && memory.tiforth_enabled();
         if capture::on() {
             let decision = self.plans.remove(&plan.id()).unwrap_or_default();
             capture::push(decision.rows(plan, enabled));

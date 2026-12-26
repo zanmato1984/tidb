@@ -543,46 +543,16 @@ fn constant_renders(constant: &Constant) -> bool {
     }
 }
 
-thread_local! {
-    /// Set inside [`build_unplanned`].
-    static BUILD_UNPLANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a final physical plan's calls are planned (#refine:#177). Calls
-/// are planned once, when `physical_optimize` has finished rewriting them
-/// and before the plan is cached ([`crate::plan_tiforth_calls`]); building
-/// an expression plans nothing, since later rewrites replace operands, types
-/// and nullability in place. Only a node with TiForth on plans; with the
-/// switch off, optimizing runs no TiForth code. The switch is per statement,
-/// so a plan can be optimized by one switch and executed by the other (a
-/// cached prepared plan, a session that overrides the node). Every reader of
-/// a plan therefore first plans what is still unplanned ([`plan_unplanned`]);
-/// a plan made at the end of optimizing is kept.
-pub(crate) fn plans_final_calls() -> bool {
-    tidb_config::config_tree::config::global_tiforth_enabled() && !BUILD_UNPLANNED.get()
-}
-
-/// Whether an execution plans its calls: on a node that plans final calls
-/// ([`plans_final_calls`]), and for a statement that turns TiForth on
-/// (`enabled`) on a node that has it off.
-pub(crate) fn plans_execution_calls(enabled: bool) -> bool {
-    (enabled || tidb_config::config_tree::config::global_tiforth_enabled())
-        && !BUILD_UNPLANNED.get()
-}
-
-/// Run `build` as a node with TiForth off would: the plans it optimizes on
-/// this thread stay unplanned. For tests of a plan optimized by one switch
-/// and executed by the other.
-#[doc(hidden)]
-pub fn build_unplanned<R>(build: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BUILD_UNPLANNED.set(self.0);
-        }
+/// A call of a test without its plan, for a test that changes its operands
+/// after the plan was made.
+#[cfg(any(test, feature = "tiforth-plan-check"))]
+pub fn unplan(expr: &mut Expression) {
+    if let Expression::ScalarFunction(function) = expr {
+        function.args.iter_mut().for_each(unplan);
+        function.tiforth_call = None;
+        function.tiforth_for_execution = false;
+        function.tiforth_executions = None;
     }
-    let _restore = Restore(BUILD_UNPLANNED.replace(true));
-    build()
 }
 
 /// Plan each still unplanned call in `expressions`, operands first. A call
@@ -590,9 +560,12 @@ pub fn build_unplanned<R>(build: impl FnOnce() -> R) -> R {
 /// operand's layout and result while it was unplanned. A failed plan is
 /// stored too, so the route refuses it. The end of `physical_optimize`
 /// calls this for root Projection and Selection expressions
-/// ([`crate::plan_tiforth_calls`]); the TiForth route calls it before it
-/// reads a plan, and before binding can move a literal's bytes out of an
-/// operand, for a plan that was not optimized with TiForth on.
+/// ([`crate::plan_tiforth_calls`]): once, when it has finished rewriting
+/// them and before the plan is cached. Building an expression plans nothing
+/// (#refine:#177), since later rewrites replace operands, types and
+/// nullability in place. The TiForth route calls it before it reads a plan,
+/// and before binding can move a literal's bytes out of an operand, for an
+/// expression no optimizer planned.
 pub fn plan_unplanned(expressions: &mut [Expression]) {
     for expr in expressions {
         plan_unplanned_call(expr);
@@ -2927,14 +2900,10 @@ mod tests {
             };
             [&root.tiforth_call, &plus.tiforth_call].map(|call| format!("{call:?}"))
         };
-        let mut unplanned = build_unplanned(build);
-        assert_eq!(plans(&unplanned), ["None", "None"]);
         let mut built = build();
         assert_eq!(plans(&built), ["None", "None"]);
         plan_unplanned(std::slice::from_mut(&mut built));
-        plan_unplanned(std::slice::from_mut(&mut unplanned));
-        assert!(!planned_call(&unplanned).result_type().nullable);
-        assert_eq!(plans(&unplanned), plans(&built));
+        assert!(!planned_call(&built).result_type().nullable);
     }
 
     /// An arithmetic call's plan keeps the operands of its overflow text,

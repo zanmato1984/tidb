@@ -433,32 +433,34 @@ fn rollback_leaves_neither_the_staged_rows_nor_the_mark() {
 /// TiForth segments over the executors whose rows are not their plan
 /// schema's: a UnionScan hands up its reader's rows, and a Lock its child's
 /// (#refine:#189 ruling 9). The cut binds over the rows the built child
-/// really produces, so with the switch on each statement runs, and its rows
-/// are the switch-off run's: a Projection over a UnionScan of a dirty table,
-/// over a Lock (`FOR UPDATE` in a pessimistic transaction), and over both.
+/// really produces, so each statement reads the rows its table holds: a
+/// Projection over a UnionScan of a dirty table, over a Lock (`FOR UPDATE`
+/// in a pessimistic transaction), and over both.
 #[test]
 fn tiforth_segments_over_a_union_scan_or_a_lock_read_the_rows_they_hand_up() {
-    let cases: [(&str, &[&str], &str); 3] = [
+    let cases: [(&str, &[&str], &str, &[[&str; 2]]); 3] = [
         (
             "union_scan",
             &["BEGIN", "INSERT INTO us VALUES (5, 40, 500)"],
             "SELECT h, v + 1 FROM us WHERE v > 150 ORDER BY h",
+            &[["2", "201"], ["3", "301"], ["4", "401"], ["5", "501"]],
         ),
         (
             "lock",
             &["BEGIN PESSIMISTIC"],
             "SELECT h, v + 1 FROM us WHERE v > 150 ORDER BY h FOR UPDATE",
+            &[["2", "201"], ["3", "301"], ["4", "401"]],
         ),
         (
             "union_scan_lock",
             &["BEGIN PESSIMISTIC", "INSERT INTO us VALUES (5, 40, 500)"],
             "SELECT h, v + 1 FROM us WHERE v > 150 ORDER BY h FOR UPDATE",
+            &[["2", "201"], ["3", "301"], ["4", "401"], ["5", "501"]],
         ),
     ];
-    for (name, prelude, sql) in cases {
-        let run = |on: bool, query: &str| {
+    for (name, prelude, sql, expected) in cases {
+        let run = |query: &str| {
             let mut session = session_with_rows();
-            session.session_memory.set_tiforth_enabled(on);
             for statement in prelude {
                 session
                     .run(statement)
@@ -468,13 +470,11 @@ fn tiforth_segments_over_a_union_scan_or_a_lock_read_the_rows_they_hand_up() {
             session.run("ROLLBACK").unwrap();
             read
         };
-        let off = run(false, sql);
-        assert!(!off.is_empty(), "{name}: the fixture reads no row");
-        assert_eq!(run(true, sql), off, "{name}: switch on");
+        assert_eq!(run(sql), expected, "{name}");
         // It cannot pass by running natively: the Projection over the
         // UnionScan or the Lock is a TiForth route root, which adds its
         // boundary conversions to its execution info.
-        let explained = run(true, &format!("EXPLAIN ANALYZE {sql}"));
+        let explained = run(&format!("EXPLAIN ANALYZE {sql}"));
         let projection = explained
             .iter()
             .find(|row| {
@@ -485,7 +485,7 @@ fn tiforth_segments_over_a_union_scan_or_a_lock_read_the_rows_they_hand_up() {
             .unwrap_or_else(|| panic!("{name}: no Projection in {explained:?}"));
         assert_eq!(
             projection[5].contains("boundary:{"),
-            tidb_executor::tiforth_built(),
+            tidb_expr::plans_tiforth_calls(),
             "{name}: {projection:?}"
         );
     }

@@ -70,7 +70,7 @@ native order, with the same capacities, except in the case below.
   chunk only from TiForth's rows at the Next that returns it, so the same
   chunk returns unwritten and the next statement's first 8-byte column has no
   capacity. The test `tests_window_pool` pins this difference
-  (`LIMIT_PIPELINED`) and measures the next statement's memory against native.
+  (`LIMIT_PIPELINED`).
 - For a pipelined window over a RANGE frame with both edges bounded, the
   route makes native's fetches by asking native's own RANGE edge code
   (`RangeFrameWindowProcessor`) at the points where native's Next asks it,

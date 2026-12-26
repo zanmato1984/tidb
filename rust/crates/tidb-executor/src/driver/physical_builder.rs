@@ -180,10 +180,6 @@ struct CteBuildSlot {
 #[derive(Default)]
 struct BuildState {
     decisions: tiforth_routes::Decisions,
-    // Carry the statement's effective switch into nested builds. Test fixtures
-    // can supply a native control. Neither creates a second routing switch.
-    #[cfg(feature = "tiforth")]
-    switch_override: Option<bool>,
     host_parity_warning_ctx: Option<crate::StmtContext>,
     /// The statement's TiForth routes, set by the statement's build entry
     /// before the build and never changed during it (#35). Each node may
@@ -279,8 +275,7 @@ impl DmlExec {
         let start = Instant::now();
         let memory = ctx.statement_memory();
         let mem_tracker = memory.write_accountant(i64::from(plan.id()));
-        let enabled = cfg!(feature = "tiforth") && memory.tiforth_enabled();
-        let opens = tiforth_routes::Decisions::default().take(plan, &memory, enabled);
+        let opens = tiforth_routes::Decisions::default().take(plan, &memory);
         if let Some(calls) = &calls {
             calls.lock().unwrap().open += start.elapsed();
         }
@@ -445,14 +440,6 @@ fn register_concurrency_info(ctx: &crate::StmtContext, plan: &PhysicalPlan, name
 }
 
 impl BuildState {
-    fn effective_switch(&self, memory: &crate::StatementMemory) -> bool {
-        #[cfg(feature = "tiforth")]
-        if let Some(enabled) = self.switch_override {
-            return enabled;
-        }
-        cfg!(feature = "tiforth") && memory.tiforth_enabled()
-    }
-
     /// The TiForth routes a node built on `edge` may take: those the
     /// statement's policy allows and `edge` admits. Below a Shuffle, only
     /// StreamAgg at a worker's root (see [`RouteEdge::shuffle_worker`]).
@@ -518,9 +505,7 @@ impl BuildState {
             .flatten();
         let trace = next_region.and_then(|_| GoExecutorTrace::for_plan(plan));
         executor = Box::new(SqlKillerCheckExec {
-            opens: self
-                .decisions
-                .take(plan, &memory, self.effective_switch(&memory)),
+            opens: self.decisions.take(plan, &memory),
             host_parity_plan_id: plan_id,
             host_parity_reader_pulls: matches!(plan, PhysicalPlan::TableReader(_)).then_some(0),
             host_parity_warning_ctx: self.host_parity_warning_ctx.clone(),
@@ -2775,7 +2760,6 @@ fn build_index_lookup_source(
 /// (`BuildExecutorForIndexJoin`): the inner reader built anew for each task
 /// over `buildKvRangesForIndexJoin`.
 struct DataReaderBuilder {
-    route_enabled: bool,
     route_subject: tiforth_routes::Decisions,
     plan: PhysicalPlan,
     /// Go `innerCtx.rowTypes`.
@@ -2898,13 +2882,11 @@ impl DataReaderBuilder {
         // Go `tbInfo.GetPartitionInfo() != nil && UseDynamicPartitionPrune()`.
         let partitioned =
             (table_info.get_partition_info().is_some() && !ctx.static_partition_prune()).then(|| Arc::clone(&table));
-        let route_enabled = state.effective_switch(&ctx.statement_memory());
         // The inner plan's cut decided its fragment (#refine:#189).
         #[cfg(feature = "tiforth")]
         let fragment = tiforth_sql_projection::inner::IndexJoinShape::of(inner);
         Ok(Some(Self {
             route_subject: state.decisions.worker(),
-            route_enabled,
             key_col_ids: key_col_ids.into_iter().map(|(_, id)| id).collect(),
             partitioned,
             global_index,
@@ -2959,7 +2941,7 @@ impl DataReaderBuilder {
             decisions.native(plan, "R14", cause);
         }
         let memory = self.ctx.statement_memory();
-        if let Err(error) = decisions.take(plan, &memory, self.route_enabled).record() {
+        if let Err(error) = decisions.take(plan, &memory).record() {
             let mut executor = executor;
             let _ = executor.close();
             return Err(error);
@@ -3093,8 +3075,6 @@ impl DataReaderBuilder {
                 // policy, on a detached edge (#35).
                 let mut state = BuildState {
                     decisions: self.route_subject.index_other(),
-                    #[cfg(feature = "tiforth")]
-                    switch_override: Some(self.route_enabled),
                     untraced: self.runtime_stats.is_none(),
                     ..BuildState::default()
                 };
@@ -4548,8 +4528,6 @@ fn build_apply(
                     decisions: state.decisions.worker(),
                     #[cfg(feature = "tiforth")]
                     route_policy: state.route_policy.for_apply_worker(),
-                    #[cfg(feature = "tiforth")]
-                    switch_override: state.switch_override,
                     projection_workers_allowed: state.projection_workers_allowed,
                     has_lock: state.has_lock,
                     executor_runtime_stats_source: state.executor_runtime_stats_source.clone(),
@@ -6074,7 +6052,7 @@ pub(crate) fn prepare_execution_plan(
     // expression (#refine:#172). See `plan_tiforth_calls_for_execution`
     // for why a cached plan is planned again for each execution, and why
     // never from the copies.
-    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx, ctx.tiforth_enabled())
+    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx)
         .map_err(tidb_driver_error::ExecError::internal)?;
     // Then the plan's TiForth segments, for this execution's inputs
     // (#refine:#189 D2).
@@ -6094,7 +6072,7 @@ pub(crate) fn prepare_plan_for_explain(
     record_tiflash_contained(plan, ctx);
     prepare_execution_plan_node(plan, catalog, ctx, false)?;
     // EXPLAIN builds the executor tree it reports, routes included.
-    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx, ctx.tiforth_enabled())
+    tidb_planner::optimize::plan_tiforth_calls_for_execution(plan, ctx)
         .map_err(tidb_driver_error::ExecError::internal)?;
     #[cfg(feature = "tiforth")]
     tiforth_segments::refresh(plan, ctx)?;
@@ -7109,9 +7087,7 @@ fn build_selection(
                         DriverError::unsupported("selection output column is absent from child")
                     })?;
                 let memory = ctx.statement_memory();
-                let opens = state
-                    .decisions
-                    .take(plan, &memory, state.effective_switch(&memory));
+                let opens = state.decisions.take(plan, &memory);
                 let projection = Box::new(ProjectionExec::new(
                     meta(ctx, plan, output),
                     expressions,
@@ -7134,15 +7110,6 @@ fn build_selection(
             ))
         };
     Ok(state.meter(plan, executor, ctx.statement_memory()))
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test-only stand-in for Go `SET tidb_projection_concurrency = 0`,
-    /// which Rust cannot express: the session getter reads 0 as unset and
-    /// falls back to `tidb_executor_concurrency` (at least 1).
-    pub(crate) static TEST_SERIAL_PROJECTION: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
 }
 
 /// Go `newProjectionExec`: `tidb_projection_concurrency` workers, none
@@ -7172,10 +7139,6 @@ fn projection_workers(
     ctx: &crate::StmtContext,
     allowed: bool,
 ) -> usize {
-    #[cfg(test)]
-    if TEST_SERIAL_PROJECTION.with(std::cell::Cell::get) {
-        return 0;
-    }
     if allowed
         && plan
             .stats_count()
@@ -8751,8 +8714,6 @@ fn build_root(
     mut state: BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
     state.projection_workers_allowed = true;
-    #[cfg(feature = "tiforth")]
-    row_executor_trace::configure_fixture(ctx, &mut state);
     let child = build_query_tree(plan, catalog, ctx, &mut state)?;
     let output = plan_schema(plan)?;
     if output.len() != child.schema().len() {
@@ -8946,29 +8907,11 @@ fn query_build_state(ctx: &crate::StmtContext) -> BuildState {
     role_build_state(ctx, StatementRole::Query)
 }
 
-#[cfg(all(test, feature = "tiforth"))]
-fn query_build_state_with(ctx: &crate::StmtContext, eligible: &[Route]) -> BuildState {
-    // The plan-time cut reads the statement's switch, not these grants.
-    assert_eq!(
-        ctx.tiforth_enabled(),
-        !eligible.is_empty(),
-        "the statement's TiForth switch does not follow the routes granted"
-    );
-    BuildState {
-        switch_override: Some(!eligible.is_empty()),
-        route_policy: RoutePolicy::for_statement(!eligible.is_empty())
-            .restrict_to(RouteSet::of(eligible)),
-        ..BuildState::default()
-    }
-}
-
 /// The build state of an EXPLAIN [ANALYZE] target: the TiForth routes its
 /// ordinary execution takes in `role` (#17 R3, #refine:#154).
 fn explain_build_state(ctx: &crate::StmtContext, role: StatementRole) -> BuildState {
     let mut state = role_build_state(ctx, role);
     state.projection_workers_allowed = true;
-    #[cfg(feature = "tiforth")]
-    row_executor_trace::configure_fixture(ctx, &mut state);
     state
 }
 
@@ -9179,8 +9122,6 @@ pub(crate) fn build_dml_source(
         eprintln!("TIFORTH_ROW_WRITE_SOURCE {}", physical.id());
     }
     let mut state = role_build_state(ctx, StatementRole::InsertSource);
-    #[cfg(feature = "tiforth")]
-    row_executor_trace::configure_fixture(ctx, &mut state);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     Ok(root)
@@ -10359,9 +10300,7 @@ mod tiforth_routes;
 #[path = "reader_replay.rs"]
 pub mod reader_replay;
 pub(crate) use row_executor_trace::storage_plan;
-pub use row_executor_trace::{
-    begin_native_fixture, begin_subject, set_budget_capture, set_edge_capture,
-};
+pub use row_executor_trace::{begin_subject, set_budget_capture, set_edge_capture};
 
 /// One executor route receipt record a test captured ([`capture_routes`]).
 #[cfg(any(test, feature = "test-util"))]

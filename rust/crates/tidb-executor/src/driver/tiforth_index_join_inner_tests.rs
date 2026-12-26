@@ -13,12 +13,6 @@ use super::*;
 use tidb_datatype::Datum;
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 
-const OFF: &[Route] = &[];
-
-const ON: &[Route] = &[Route::Projection, Route::Selection];
-
-const SELECTION_ONLY: &[Route] = &[Route::Selection];
-
 const SETUP: &[&str] = &[
     "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
     "CREATE TABLE s (id BIGINT NOT NULL PRIMARY KEY CLUSTERED, k BIGINT, v BIGINT, w BIGINT, KEY ik (k))",
@@ -159,41 +153,31 @@ impl Fixture {
         (query, physical)
     }
 
-    /// The statement memory of a run with `grants`: its TiForth switch on
-    /// exactly when any route is granted, since the plan-time cut reads the
-    /// statement's switch, not the build's grants (#refine:#189).
-    fn memory(grants: &[Route]) -> crate::StatementMemory {
+    /// The statement memory of a run with the TiForth switch `on`.
+    fn memory(on: bool) -> crate::StatementMemory {
         crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
-            .with_tiforth_enabled(!grants.is_empty())
+            .with_tiforth_enabled(on)
     }
 
     fn build(
         &self,
         sql: &str,
-        grants: &[Route],
         ctx: &crate::StmtContext,
     ) -> (Box<dyn Executor>, Vec<record::Entry>) {
-        // A run with routes granted and the switch off would cut every node
-        // native and pass by running natively.
-        assert_eq!(
-            ctx.tiforth_enabled(),
-            !grants.is_empty(),
-            "{sql}: the statement's switch does not follow the grants"
-        );
         let (query, physical) = self.physical(sql, ctx);
-        let state = query_build_state_with(ctx, grants);
+        let state = query_build_state(ctx);
         let (built, table) = record::entries(|| build_root(&physical, &self.catalog, ctx, state));
         (built.unwrap_or_else(|e| panic!("{sql}: {e:?}")), table)
     }
 
-    fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        let ctx = self.ctx(SMALL, Self::memory(grants));
-        self.run_in(sql, grants, &ctx)
+    /// Runs `sql` with the TiForth switch `on`.
+    fn run(&self, sql: &str, on: bool) -> Run {
+        self.run_in(sql, &self.ctx(SMALL, Self::memory(on)))
     }
 
-    fn run_in(&self, sql: &str, grants: &[Route], ctx: &crate::StmtContext) -> Run {
+    fn run_in(&self, sql: &str, ctx: &crate::StmtContext) -> Run {
         let ((rows, table), events) = crate::host_parity::record_events(|| {
-            let (mut executor, table) = self.build(sql, grants, ctx);
+            let (mut executor, table) = self.build(sql, ctx);
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -410,14 +394,14 @@ const CASES: &[Case] = &[
 fn index_join_inner_fragments_match_native() {
     let fixture = Fixture::new();
     for &(name, sql, routed) in CASES {
-        let off = fixture.run(sql, OFF);
+        let off = fixture.run(sql, false);
         assert!(!off.rows.is_empty(), "{name}: no rows");
         assert_eq!(
             off.routed_tasks(None),
             0,
             "{name}: routed with the routes off"
         );
-        let on = fixture.run(sql, ON);
+        let on = fixture.run(sql, true);
         assert_eq!(sorted(on.rows.clone()), sorted(off.rows.clone()), "{name}");
         if sql.contains("ORDER BY") {
             assert_eq!(on.rows, off.rows, "{name}: order");
@@ -478,8 +462,8 @@ fn index_join_under_apply() {
             false,
         ),
     ] {
-        let off = fixture.run(sql, OFF);
-        let on = fixture.run(sql, ON);
+        let off = fixture.run(sql, false);
+        let on = fixture.run(sql, true);
         assert_eq!(on.rows, off.rows, "{name}");
         // Twelve Apply rows, each its own SUM.
         assert_eq!(off.rows.len(), 12, "{name}");
@@ -508,7 +492,7 @@ fn index_join_under_apply() {
 fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
     let sql = "SELECT t.a, (SELECT /*+ NO_DECORRELATE(), INL_JOIN(s) */ SUM(s.v) FROM t t2 JOIN s ON t2.b = s.k WHERE s.v + s.w > t.a * 10) AS x FROM t ORDER BY t.a";
     let fixture = Fixture::new();
-    let switched = || fixture.ctx(SMALL, Fixture::memory(ON));
+    let switched = || fixture.ctx(SMALL, Fixture::memory(true));
     let (_, physical) = fixture.physical(sql, &switched());
     let inner =
         index_join_inner(&physical).unwrap_or_else(|| panic!("no index join in {physical:#?}"));
@@ -530,34 +514,10 @@ fn an_inner_refusal_is_recorded_by_the_refusing_operator() {
     }
     // No inner fragment, so no inner node is a segment root or member.
     assert!(tiforth_sql_projection::inner::IndexJoinShape::of(inner).is_none());
-    let off = fixture.run(sql, OFF);
-    let on = fixture.run_in(sql, ON, &switched());
+    let off = fixture.run(sql, false);
+    let on = fixture.run_in(sql, &switched());
     assert_eq!(on.rows, off.rows);
     assert_eq!(on.routed_tasks(None), 0);
-}
-
-/// A build's grants no longer narrow an inner fragment: the plan-time cut
-/// decides Selections and Projections from the statement's switch alone
-/// (#refine:#189 D6), so with only the Selection route granted the
-/// Projection over the Selection is still the fragment's root, and every
-/// task runs it.
-#[test]
-fn build_grants_do_not_narrow_the_inner_fragment() {
-    let fixture = Fixture::new();
-    let (name, sql, routed) = CASES[3];
-    assert_eq!(
-        (name, routed),
-        ("projection_over_selection", Some("Projection"))
-    );
-    let off = fixture.run(sql, OFF);
-    let on = fixture.run(sql, SELECTION_ONLY);
-    assert_eq!(sorted(on.rows.clone()), sorted(off.rows));
-    let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
-    let (_, physical) = fixture.physical(sql, &ctx);
-    let projection = plan_id(index_join_inner(&physical).unwrap(), "Projection").unwrap();
-    assert_eq!(on.fragment_root(), Some(projection));
-    assert!(on.task_readers() > 0);
-    assert_eq!(on.routed_tasks(Some(projection)), on.task_readers());
 }
 
 /// Each case's inner reader loops, `(routed, native)`. Go's
@@ -590,7 +550,7 @@ fn inner_runtime_stats_match_native() {
         if routed.is_none() || name == "left_join" {
             continue;
         }
-        let stats = |grants: &[Route]| {
+        let stats = |on: bool| {
             let coll = Arc::new(RuntimeStatsColl::new(None));
             let ctx = fixture
                 .ctx(
@@ -598,15 +558,15 @@ fn inner_runtime_stats_match_native() {
                         batch: 2.0,
                         concurrency: 1.0,
                     },
-                    Fixture::memory(grants),
+                    Fixture::memory(on),
                 )
                 .with_executor_runtime_stats_source(Some(coll.clone()));
-            let run = fixture.run_in(sql, grants, &ctx);
+            let run = fixture.run_in(sql, &ctx);
             // The routed run's tasks run the fragment, the native run's none.
             assert_eq!(
                 run.routed_tasks(None) > 0,
-                !grants.is_empty(),
-                "{name}: grants {grants:?}"
+                on,
+                "{name}: switch on: {on}"
             );
             let (_, physical) = fixture.physical(sql, &ctx);
             let inner = index_join_inner(&physical).unwrap();
@@ -626,8 +586,8 @@ fn inner_runtime_stats_match_native() {
                 .collect::<Vec<_>>();
             (stats, reader)
         };
-        let (mut on, reader) = stats(ON);
-        let (mut off, _) = stats(OFF);
+        let (mut on, reader) = stats(true);
+        let (mut off, _) = stats(false);
         let (_, (routed_loops, native_loops)) = READER_LOOPS
             .iter()
             .find(|(case, _)| *case == name)
@@ -678,13 +638,8 @@ struct Left {
 
 /// Runs `sql` to `end`, with Close on another thread so a hang fails the
 /// test instead of the run.
-fn memory_run(
-    fixture: &Fixture,
-    sql: &'static str,
-    grants: &'static [Route],
-    end: End,
-) -> (Left, Run) {
-    let memory = Fixture::memory(grants);
+fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left, Run) {
+    let memory = Fixture::memory(on);
     let ctx = fixture
         .ctx(
             Tune {
@@ -696,7 +651,7 @@ fn memory_run(
         .with_executor_chunk_sizes(1, 1);
     let waits = tidb_executor_join::join::join_chunk_waits::Watch::new(memory.stmt_tracker());
     let ((), events) = crate::host_parity::record_events(|| {
-        let (mut executor, _) = fixture.build(sql, grants, &ctx);
+        let (mut executor, _) = fixture.build(sql, &ctx);
         executor.open().unwrap();
         let mut chunk = executor.new_chunk();
         executor.next(&mut chunk).unwrap();
@@ -822,8 +777,8 @@ const MEMORY_CASES: &[(&str, &str)] = &[
 fn full_runs_leave_the_native_memory() {
     let fixture = Fixture::new();
     for &(name, sql) in MEMORY_CASES {
-        let (on, run) = memory_run(&fixture, sql, ON, End::Full);
-        let (off, _) = memory_run(&fixture, sql, OFF, End::Full);
+        let (on, run) = memory_run(&fixture, sql, true, End::Full);
+        let (off, _) = memory_run(&fixture, sql, false, End::Full);
         assert!(run.routed_tasks(None) > 0, "{name}: not routed");
         assert_eq!(on.total, off.total, "{name}: {on:?} {off:?}");
         assert_eq!((on.finished, off.finished), (0, 0), "{name}");
@@ -843,8 +798,8 @@ fn early_close_and_kill_return_every_instance() {
     let fixture = Fixture::new();
     for end in [End::Early, End::Kill] {
         for &(name, sql) in MEMORY_CASES {
-            let (on, run_on) = memory_run(&fixture, sql, ON, end);
-            let (off, run_off) = memory_run(&fixture, sql, OFF, end);
+            let (on, run_on) = memory_run(&fixture, sql, true, end);
+            let (off, run_off) = memory_run(&fixture, sql, false, end);
             assert!(run_on.routed_tasks(None) > 0, "{name} {end:?}: not routed");
             assert_eq!(
                 on.unreleased, off.unreleased,
@@ -933,7 +888,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     let fixture = Fixture::new();
     let (name, sql, _) = CASES[1];
     assert_eq!(name, "selection_over_index_lookup");
-    let ctx = fixture.ctx(SMALL, Fixture::memory(ON));
+    let ctx = fixture.ctx(SMALL, Fixture::memory(true));
     let (_, mut physical) = fixture.physical(sql, &ctx);
     let inner = index_join_inner_mut(&mut physical).unwrap();
     let PhysicalPlan::Selection(_) = inner else {

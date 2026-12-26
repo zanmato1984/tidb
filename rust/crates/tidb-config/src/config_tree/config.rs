@@ -125,8 +125,10 @@ fn default_temp_storage_dir_name() -> &'static std::path::Path {
 #[serde(default)]
 #[allow(missing_docs)] // field docs live on the Go source; tags are the contract
 pub struct Config {
-    /// One routing policy for SQL operators. Each statement captures its own value.
-    #[serde(rename = "tiforth-enabled", with = "tiforth_setting")]
+    /// Whether SQL operators run on TiForth: `TIDB_TIFORTH_ENABLED`, not a
+    /// configuration key. `Err` holds a malformed value until validation or
+    /// the embedded statement entry point reports it.
+    #[serde(skip)]
     pub tiforth_enabled: Result<bool, String>,
     #[serde(rename = "host")]
     pub host: String,
@@ -334,30 +336,9 @@ fn tiforth_switch(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     }
 }
 
-/// Validate the process default before the node loads TOML overrides.
-pub fn tiforth_process_default() -> Result<bool, String> {
+/// The node's TiForth switch, `TIDB_TIFORTH_ENABLED`; on by default.
+pub fn tiforth_process_switch() -> Result<bool, String> {
     tiforth_switch(std::env::var_os("TIDB_TIFORTH_ENABLED").as_deref())
-}
-
-// Default cannot return an error. Preserve a malformed process setting
-// until validation, serialization or the embedded statement entry point.
-// TOML still exposes one boolean and may override a valid process default.
-mod tiforth_setting {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(
-        value: &Result<bool, String>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bool(*value.as_ref().map_err(serde::ser::Error::custom)?)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Result<bool, String>, D::Error> {
-        super::tiforth_process_default().map_err(serde::de::Error::custom)?;
-        bool::deserialize(deserializer).map(Ok)
-    }
 }
 
 impl Default for Config {
@@ -368,8 +349,7 @@ impl Default for Config {
             .to_string_lossy()
             .into_owned();
         Config {
-            // The harness can supply a process default. An explicit TOML value wins.
-            tiforth_enabled: tiforth_process_default(),
+            tiforth_enabled: tiforth_process_switch(),
             host: DEF_HOST.into(),
             advertise_address: String::new(),
             port: DEF_PORT,
@@ -991,7 +971,7 @@ mod tests {
     static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn tiforth_enabled_is_a_boolean_override() {
+    fn tiforth_switch_is_on_or_off() {
         assert_eq!(tiforth_switch(None), Ok(true));
         assert_eq!(tiforth_switch(Some("on".as_ref())), Ok(true));
         assert_eq!(tiforth_switch(Some("off".as_ref())), Ok(false));
@@ -1001,17 +981,13 @@ mod tests {
                 format!("TIDB_TIFORTH_ENABLED must be on or off, got {invalid:?}")
             );
         }
-        let default_on = Config::default().tiforth_enabled;
-        assert_eq!(tiforth_process_default(), default_on);
+        let config = Config::default();
+        assert_eq!(config.tiforth_enabled, tiforth_process_switch());
         assert_eq!(
             toml::from_str::<Config>("").unwrap().tiforth_enabled,
-            default_on
+            config.tiforth_enabled
         );
-        for enabled in [true, false] {
-            let config: Config = toml::from_str(&format!("tiforth-enabled = {enabled}")).unwrap();
-            assert_eq!(config.tiforth_enabled, Ok(enabled));
-        }
-        assert!(toml::from_str::<Config>("tiforth-enabled = 2").is_err());
+        assert!(!toml::to_string(&config).unwrap().contains("tiforth"));
     }
 
     #[test]

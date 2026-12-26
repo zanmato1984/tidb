@@ -4,38 +4,7 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static SESSION_TRACKER: AtomicUsize = AtomicUsize::new(0);
-static FIXTURE_SESSION: AtomicUsize = AtomicUsize::new(0);
 
-pub fn begin_native_fixture(memory: &crate::SessionMemory) -> impl Drop {
-    struct Fixture;
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            FIXTURE_SESSION.store(0, Ordering::Release);
-        }
-    }
-    let identity = std::sync::Arc::as_ptr(memory.session_tracker()) as usize;
-    assert!(FIXTURE_SESSION
-        .compare_exchange(0, identity, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok());
-    Fixture
-}
-
-/// Whether `ctx`'s session runs on the native executors
-/// ([`begin_native_fixture`]), whatever its statements' switch.
-#[cfg(feature = "tiforth")]
-pub(super) fn native_fixture(ctx: &crate::StmtContext) -> bool {
-    let fixture = FIXTURE_SESSION.load(Ordering::Acquire);
-    fixture != 0
-        && std::sync::Arc::as_ptr(ctx.statement_memory().session_tracker()) as usize == fixture
-}
-
-#[cfg(feature = "tiforth")]
-pub(super) fn configure_fixture(ctx: &crate::StmtContext, state: &mut BuildState) {
-    if native_fixture(ctx) {
-        state.route_policy = RoutePolicy::default();
-        state.switch_override = Some(false);
-    }
-}
 thread_local! { static IN_SUBJECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
 struct TraceScope(bool);

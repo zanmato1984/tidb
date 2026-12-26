@@ -234,9 +234,9 @@ fn tasked_spill(
     let spec = json!({"spill": spill, "blacklist": ["count"], "chunk_rows": 32, "max_chunk_rows": TASKED_MAX_CHUNK});
     let ctx = statement(&fixture.store, &spec, fixture.session.statement(), false)
         .with_hashagg_concurrency(workers.0, workers.1);
+    let ctx = super::natively(ctx, native);
     assert_eq!(ctx.hashagg_concurrency(), workers);
     let memory = ctx.statement_memory();
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     let outcome = collect_query(

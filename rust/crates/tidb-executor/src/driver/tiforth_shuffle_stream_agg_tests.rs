@@ -21,17 +21,6 @@ use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
 
-const OFF: &[Route] = &[];
-
-const ALL_ON: &[Route] = &[
-    Route::Count,
-    Route::Projection,
-    Route::Selection,
-    Route::Push,
-    Route::HashJoin,
-    Route::Window,
-    Route::StreamAgg,
-];
 
 const CONCURRENCY: usize = 4;
 
@@ -126,16 +115,16 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        self.run_apply(sql, grants, false)
+    fn run(&self, sql: &str, switch: bool) -> Run {
+        self.run_apply(sql, switch, false)
     }
 
-    fn run_apply(&self, sql: &str, grants: &[Route], parallel: bool) -> Run {
-        self.run_in(sql, grants, self.apply_ctx(parallel))
+    fn run_apply(&self, sql: &str, switch: bool, parallel: bool) -> Run {
+        self.run_in(sql, switch, self.apply_ctx(parallel))
     }
 
-    fn run_in(&self, sql: &str, grants: &[Route], ctx: crate::StmtContext) -> Run {
-        let ctx = ctx.with_tiforth_enabled(!grants.is_empty());
+    fn run_in(&self, sql: &str, switch: bool, ctx: crate::StmtContext) -> Run {
+        let ctx = ctx.with_tiforth_enabled(switch);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -144,7 +133,7 @@ impl Fixture {
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let apply_concurrency = apply_concurrency(&physical);
         let ((rows, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&ctx, grants);
+            let state = query_build_state(&ctx);
             let (built, table) =
                 record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -244,7 +233,7 @@ fn sum_rows() -> Vec<String> {
 #[test]
 fn stream_agg_route_opens_once_per_shuffle_worker() {
     let fixture = Fixture::new();
-    let off = fixture.run(SUM_SQL, OFF);
+    let off = fixture.run(SUM_SQL, false);
     assert_eq!(off.rows.as_ref().unwrap(), &sum_rows());
     let ids = worker_roots(&off.table, "StreamAgg");
     // One StreamAgg plan, built once per worker copy.
@@ -256,7 +245,7 @@ fn stream_agg_route_opens_once_per_shuffle_worker() {
     );
     assert!(ids.iter().all(|id| *id == ids[0]));
     assert_eq!(route_opens(&off.events, ids[0]), 0);
-    let on = fixture.run(SUM_SQL, ALL_ON);
+    let on = fixture.run(SUM_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &sum_rows());
     assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
     assert_eq!(
@@ -273,16 +262,16 @@ fn window_roots_and_data_source_routes_stay_native_below_a_shuffle() {
     let fixture = Fixture::new();
     // A Window worker root admits StreamAgg only: the Window stays native.
     let window = "SELECT a, w, ROW_NUMBER() OVER (PARTITION BY a ORDER BY w) AS rn FROM t";
-    let off = fixture.run(window, OFF);
-    let on = fixture.run(window, ALL_ON);
+    let off = fixture.run(window, false);
+    let on = fixture.run(window, true);
     assert_eq!(on.rows, off.rows);
     assert_eq!(worker_roots(&on.table, "Window").len(), CONCURRENCY);
     assert_eq!(any_route_opens(&on.events), Vec::<&String>::new());
     // A Limit over a Selection in the StreamAgg Shuffle's data source: PR-B
     // grants Selection on a Limit's child, but not below a Shuffle.
     let source = "SELECT /*+ STREAM_AGG() */ a, COUNT(w) FROM (SELECT * FROM t WHERE w > 0 LIMIT 300) x GROUP BY a";
-    let off = fixture.run(source, OFF);
-    let on = fixture.run(source, ALL_ON);
+    let off = fixture.run(source, false);
+    let on = fixture.run(source, true);
     assert_eq!(on.rows, off.rows);
     let selections = below_shuffle(&on.table, "Selection");
     assert!(
@@ -304,8 +293,8 @@ fn window_roots_and_data_source_routes_stay_native_below_a_shuffle() {
     // the worker roots' StreamAgg takes the route.
     let nested = "SELECT /*+ STREAM_AGG() */ c, COUNT(a) FROM \
                   (SELECT /*+ STREAM_AGG() */ a, COUNT(w) AS c FROM t GROUP BY a) x GROUP BY c";
-    let off = fixture.run(nested, OFF);
-    let on = fixture.run(nested, ALL_ON);
+    let off = fixture.run(nested, false);
+    let on = fixture.run(nested, true);
     assert_eq!(on.rows, off.rows);
     let inner = below_shuffle(&on.table, "StreamAgg");
     assert!(
@@ -330,8 +319,8 @@ fn early_close_and_worker_error_release_everything() {
     let fixture = Fixture::new();
     // A LIMIT above the Shuffle closes the workers before they finish.
     let limited = "SELECT /*+ STREAM_AGG() */ a, COUNT(w) FROM t GROUP BY a LIMIT 5";
-    let off = fixture.run(limited, OFF);
-    let on = fixture.run(limited, ALL_ON);
+    let off = fixture.run(limited, false);
+    let on = fixture.run(limited, true);
     assert_eq!(on.rows.as_ref().unwrap().len(), 5);
     assert_eq!(off.rows.as_ref().unwrap().len(), 5);
     let ids = worker_roots(&on.table, "StreamAgg");
@@ -344,8 +333,8 @@ fn early_close_and_worker_error_release_everything() {
     assert_eq!(on.after_close, 0);
     // `v * 4` overflows for key 7 only, in one worker.
     let failing = "SELECT /*+ STREAM_AGG() */ a, SUM(v * 4) FROM t GROUP BY a";
-    let off = fixture.run(failing, OFF);
-    let on = fixture.run(failing, ALL_ON);
+    let off = fixture.run(failing, false);
+    let on = fixture.run(failing, true);
     let error = off.rows.as_ref().unwrap_err();
     assert!(
         error.contains("DataOutOfRange") && error.contains("(test.t.v * 4)"),
@@ -472,7 +461,7 @@ fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
     let expected = apply_rows();
     for parallel in [false, true] {
         let name = if parallel { "parallel" } else { "serial" };
-        let off = fixture.run_apply(APPLY_SQL, OFF, parallel);
+        let off = fixture.run_apply(APPLY_SQL, false, parallel);
         assert_eq!(off.rows.as_ref().unwrap(), &expected, "{name}: routes off");
         // Plan shape: an Apply whose inner side has the StreamAgg under a
         // Shuffle, both reopened. Go's `SafeClone` refuses a
@@ -517,7 +506,7 @@ fn stream_agg_shuffle_in_apply_inner_keeps_workers_native() {
         );
         assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
 
-        let on = fixture.run_apply(APPLY_SQL, ALL_ON, parallel);
+        let on = fixture.run_apply(APPLY_SQL, true, parallel);
         assert_eq!(on.rows.as_ref().unwrap(), &expected, "{name}: routes on");
         // No worker root of the reopened Shuffle admits StreamAgg ...
         assert_eq!(
@@ -560,14 +549,14 @@ fn stream_agg_shuffle_opened_once_routes_at_worker_roots() {
     // built and opened once, takes the route at each worker root.
     let fixture = Fixture::new();
     let expected = vec![inner_sum(250)];
-    let off = fixture.run(ONCE_SQL, OFF);
+    let off = fixture.run(ONCE_SQL, false);
     assert_eq!(off.rows.as_ref().unwrap(), &expected);
     assert_eq!(off.apply_concurrency, None);
     let ids = worker_roots(&off.table, "StreamAgg");
     assert_eq!(ids.len(), CONCURRENCY, "{}", plan_text(&off.table));
     assert!(ids.iter().all(|id| *id == ids[0]));
     assert_eq!(route_opens(&off.events, ids[0]), 0);
-    let on = fixture.run(ONCE_SQL, ALL_ON);
+    let on = fixture.run(ONCE_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
     assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
     assert_eq!(
@@ -626,7 +615,7 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
     use super::tiforth_route_edge::Open;
     let fixture = Fixture::new();
     let expected: Vec<_> = (1..=6).map(|n| n.to_string()).collect();
-    let off = fixture.run(CTE_MERGE_JOIN_SQL, OFF);
+    let off = fixture.run(CTE_MERGE_JOIN_SQL, false);
     assert_eq!(off.rows.as_ref().unwrap(), &expected);
     // The Shuffle sits in the recursive part, reopened each round: its
     // worker roots are the MergeJoin, reopened and not `shuffle_worker`.
@@ -662,7 +651,7 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
         off.events
     );
 
-    let on = fixture.run(CTE_MERGE_JOIN_SQL, ALL_ON);
+    let on = fixture.run(CTE_MERGE_JOIN_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
     assert_eq!(worker_roots(&on.table, "StreamAgg"), Vec::<i32>::new());
     // Nothing built below the Shuffle opens a route.
@@ -691,7 +680,7 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
     // worker roots are opened once and take the route.
     let fixture = Fixture::new();
     let expected = cte_once_rows();
-    let off = fixture.run(CTE_ONCE_STREAM_AGG_SQL, OFF);
+    let off = fixture.run(CTE_ONCE_STREAM_AGG_SQL, false);
     assert_eq!(
         off.rows.as_ref().unwrap(),
         &expected,
@@ -706,7 +695,7 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
         "{:#?}",
         off.events
     );
-    let on = fixture.run(CTE_ONCE_STREAM_AGG_SQL, ALL_ON);
+    let on = fixture.run(CTE_ONCE_STREAM_AGG_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
     assert_eq!(
         route_opens(&on.events, ids[0]),
@@ -767,7 +756,7 @@ fn a_scalar_aggregate_route_takes_the_native_default_row_chunk() {
         "SELECT /*+ STREAM_AGG() */ SUM(w) FROM t",
         "SELECT /*+ HASH_AGG() */ COUNT(w) FROM t",
     ] {
-        let draws = |grants: &[Route]| {
+        let draws = |switch: bool| {
             let pool = std::sync::Arc::new(DrawnPool::default());
             let allocator: std::sync::Arc<dyn tidb_chunk::alloc::Allocator> = pool.clone();
             // No spill action stands for a scalar HashAgg (R31): the route
@@ -776,7 +765,7 @@ fn a_scalar_aggregate_route_takes_the_native_default_row_chunk() {
             // default settings.
             let run = fixture.run_in(
                 sql,
-                grants,
+                switch,
                 fixture
                     .ctx()
                     .with_tmp_storage_on_oom(false)
@@ -785,8 +774,8 @@ fn a_scalar_aggregate_route_takes_the_native_default_row_chunk() {
             let draws = pool.draws.lock().unwrap().clone();
             (run, draws)
         };
-        let (off, native) = draws(OFF);
-        let (on, routed) = draws(ALL_ON);
+        let (off, native) = draws(false);
+        let (on, routed) = draws(true);
         assert_eq!(on.rows, off.rows, "{sql}");
         assert!(any_route_opens(&off.events).is_empty(), "{sql}");
         assert!(

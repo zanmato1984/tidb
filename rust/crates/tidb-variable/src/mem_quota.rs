@@ -217,7 +217,6 @@ pub struct SessionMemory {
 #[derive(Clone)]
 struct SessionMemoryConfig {
     route_statement: Option<Arc<str>>,
-    tiforth_enabled: Option<bool>,
     spill_storage: Option<Arc<SpillStorage>>,
     arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
     tmp_storage_on_oom: bool,
@@ -353,7 +352,6 @@ impl SessionMemory {
             disk_session,
             config: Arc::new(Mutex::new(SessionMemoryConfig {
                 route_statement: None,
-                tiforth_enabled: None,
                 spill_storage: None,
                 arbitrator: None,
                 tmp_storage_on_oom: true,
@@ -379,12 +377,6 @@ impl SessionMemory {
     /// Label only the subject of a replay, excluding setup and cleanup.
     pub fn set_route_statement(&self, statement: Option<Arc<str>>) {
         self.config.lock().unwrap().route_statement = statement;
-    }
-
-    /// Override the server routing setting on this session only. Statements already
-    /// started, including their worker threads, keep their own snapshot.
-    pub fn set_tiforth_enabled(&self, enabled: bool) {
-        self.config.lock().unwrap().tiforth_enabled = Some(enabled);
     }
 
     /// Sets `@@tidb_enable_tmp_storage_on_oom` for subsequently created
@@ -530,7 +522,7 @@ impl SessionMemory {
 
         let global = tidb_config::config_tree::config::get_global_config();
         let (enabled, error) = match &global.tiforth_enabled {
-            Ok(default) => (config.tiforth_enabled.unwrap_or(*default), None),
+            Ok(enabled) => (*enabled, None),
             Err(reason) => (false, Some(reason.clone())),
         };
         StatementMemory {
@@ -690,7 +682,9 @@ impl StatementMemory {
         self.tiforth_enabled
     }
 
-    /// Use the fixture's own configuration for a standalone statement.
+    /// This statement with its TiForth switch `enabled`, for a test that
+    /// compares both engines in one process.
+    #[cfg(any(test, feature = "test-util"))]
     #[must_use]
     pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
         self.tiforth_enabled = enabled;

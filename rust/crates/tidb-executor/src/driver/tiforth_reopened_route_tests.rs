@@ -3,10 +3,9 @@
 //! row, and a recursive CTE's recursive part once per iteration, and
 //! `route_table` shows the TiForth Window and StreamAgg routes reach such
 //! nodes (`allowed=.....WA open=Reopened`). Each case here runs a statement
-//! that puts a Window or StreamAgg there with the routes off, with the two
-//! statement-wide routes on, and with every route on; asserts the route is
-//! taken at each open (the routed executor's `open_plan` events); and
-//! compares the rows with Go TiDB's.
+//! that puts a Window or StreamAgg there with the TiForth switch off and on;
+//! asserts the route is taken at each open (the routed executor's
+//! `open_plan` events); and compares the rows with Go TiDB's.
 //!
 //! Go rejects a Window or aggregate written in the recursive query block,
 //! derived tables, subqueries and LATERAL included (3575). It accepts one in
@@ -23,20 +22,6 @@ use tidb_datatype::Datum;
 
 #[path = "tiforth_cte_tests.rs"]
 mod tiforth_cte_tests;
-
-const OFF: &[Route] = &[];
-
-const WINDOW_STREAM_AGG: &[Route] = &[Route::Window, Route::StreamAgg];
-
-const ALL_ON: &[Route] = &[
-    Route::Count,
-    Route::Projection,
-    Route::Selection,
-    Route::Push,
-    Route::HashJoin,
-    Route::Window,
-    Route::StreamAgg,
-];
 
 const SETUP: &[&str] = &[
     "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
@@ -116,16 +101,16 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        self.run_apply(sql, grants, false)
+    fn run(&self, sql: &str, switch: bool) -> Run {
+        self.run_apply(sql, switch, false)
     }
 
-    fn run_apply(&self, sql: &str, grants: &[Route], parallel: bool) -> Run {
-        self.run_in(sql, grants, self.apply_ctx(parallel))
+    fn run_apply(&self, sql: &str, switch: bool, parallel: bool) -> Run {
+        self.run_in(sql, switch, self.apply_ctx(parallel))
     }
 
-    fn run_in(&self, sql: &str, grants: &[Route], ctx: crate::StmtContext) -> Run {
-        let ctx = ctx.with_tiforth_enabled(!grants.is_empty());
+    fn run_in(&self, sql: &str, switch: bool, ctx: crate::StmtContext) -> Run {
+        let ctx = ctx.with_tiforth_enabled(switch);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -135,7 +120,7 @@ impl Fixture {
                 crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
                     .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-            let state = query_build_state_with(&ctx, grants);
+            let state = query_build_state(&ctx);
             let (built, table) =
                 record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -257,26 +242,24 @@ const CASES: &[Case] = &[
 fn reopened_routes_match_go() {
     let fixture = Fixture::new();
     for &(name, sql, kind, opens, go_rows) in CASES {
-        let off = fixture.run(sql, OFF);
+        let off = fixture.run(sql, false);
         let id = reopened(&off.table, kind);
         assert_eq!(off.rows, go_rows, "{name}: route off");
         assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
-        for grants in [WINDOW_STREAM_AGG, ALL_ON] {
-            let before = tiforth_sql_projection::inner::build_counts();
-            let on = fixture.run(sql, grants);
-            assert_eq!(reopened(&on.table, kind), id, "{name}");
-            // The route is taken at each open of the node.
-            assert_eq!(
-                route_opens(&on.events, id),
-                opens,
-                "{name}: {:#?}",
-                on.events
-            );
-            assert_eq!(on.rows, go_rows, "{name}: route on");
-            if name == "apply_stream_agg_sum" && grants == WINDOW_STREAM_AGG {
-                let after = tiforth_sql_projection::inner::build_counts();
-                assert_eq!(after.1 - before.1, 1, "one lane for all {opens} opens");
-            }
+        let before = tiforth_sql_projection::inner::build_counts();
+        let on = fixture.run(sql, true);
+        assert_eq!(reopened(&on.table, kind), id, "{name}");
+        // The route is taken at each open of the node.
+        assert_eq!(
+            route_opens(&on.events, id),
+            opens,
+            "{name}: {:#?}",
+            on.events
+        );
+        assert_eq!(on.rows, go_rows, "{name}: route on");
+        if name == "apply_stream_agg_sum" {
+            let after = tiforth_sql_projection::inner::build_counts();
+            assert_eq!(after.1 - before.1, 1, "one lane for all {opens} opens");
         }
     }
 }
@@ -287,8 +270,8 @@ fn parallel_apply_reopens_stream_aggregate_for_each_outer_row() {
 
     let fixture = Fixture::new();
     let (_, sql, kind, _, go_rows) = CASES[1];
-    let native = fixture.run_apply(sql, OFF, true);
-    let routed = fixture.run_apply(sql, WINDOW_STREAM_AGG, true);
+    let native = fixture.run_apply(sql, false, true);
+    let routed = fixture.run_apply(sql, true, true);
     assert_eq!(native.rows, go_rows);
     assert_eq!(routed.rows, go_rows);
     assert!(
@@ -335,7 +318,7 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
         crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
     tiforth_segments::cut_as_apply_inner(&mut physical, &ctx).unwrap();
-    let mut state = query_build_state_with(&ctx, &[Route::HashJoin]);
+    let mut state = query_build_state(&ctx);
     let mut executor = build_with_apply_reopen(
         &physical,
         &fixture.catalog,
@@ -395,19 +378,19 @@ fn apply_inner_hash_join_refunds_each_reopened_round() {
 fn route_roots_report_their_boundary_conversions() {
     let fixture = Fixture::new();
     let (_, window_sql, _, _, window_rows) = CASES[0];
-    let cases: [(&str, &[Route], &[&str]); 2] = [
+    let cases: [(&str, &[&str]); 2] = [
         // A Projection route, opened once.
-        ("SELECT v + w FROM t WHERE a > 2", ALL_ON, &["6", "8", "10"]),
+        ("SELECT v + w FROM t WHERE a > 2", &["6", "8", "10"]),
         // The Window route on a serial Apply's inner side, reopened per row.
-        (window_sql, WINDOW_STREAM_AGG, window_rows),
+        (window_sql, window_rows),
     ];
-    for (sql, grants, rows) in cases {
+    for (sql, rows) in cases {
         for routed in [true, false] {
             let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
             let ctx = fixture
                 .ctx()
                 .with_executor_runtime_stats_source(Some(coll.clone()));
-            let run = fixture.run_in(sql, if routed { grants } else { OFF }, ctx);
+            let run = fixture.run_in(sql, routed, ctx);
             let (mut got, mut want) = (run.rows.clone(), rows.to_vec());
             got.sort();
             want.sort();
@@ -464,17 +447,17 @@ fn route_roots_write_their_close_records() {
     // A HashJoin route sits under a Projection that reorders its columns.
     let hash_join =
         "SELECT /*+ HASH_JOIN(l, r) */ r.id, l.k, l.id FROM lhs l JOIN rhs r ON l.k = r.k";
-    // The statement, its routes, the root's operator, its input edges and
+    // The statement, the root's operator, its input edges and
     // whether it is reopened.
-    let cases: [(&str, &[Route], &str, u64, bool); 3] = [
-        (projection, ALL_ON, "Projection", 1, false),
-        (hash_join, ALL_ON, "HashJoin", 2, false),
-        (window_sql, WINDOW_STREAM_AGG, "Window", 1, true),
+    let cases: [(&str, &str, u64, bool); 3] = [
+        (projection, "Projection", 1, false),
+        (hash_join, "HashJoin", 2, false),
+        (window_sql, "Window", 1, true),
     ];
-    for (sql, grants, root, imports, reopened) in cases {
-        let (native, closes) = capture::closes(|| fixture.run(sql, OFF));
+    for (sql, root, imports, reopened) in cases {
+        let (native, closes) = capture::closes(|| fixture.run(sql, false));
         assert!(closes.is_empty(), "{sql}: native {closes:?}");
-        let (run, closes) = capture::closes(|| fixture.run(sql, grants));
+        let (run, closes) = capture::closes(|| fixture.run(sql, true));
         let (mut got, mut want) = (run.rows.clone(), native.rows.clone());
         got.sort();
         want.sort();

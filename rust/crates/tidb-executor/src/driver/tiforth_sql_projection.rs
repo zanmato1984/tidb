@@ -1009,9 +1009,7 @@ pub(super) fn lower_fragment(
                 executor,
                 ctx.statement_memory(),
                 state.covered_stats(root.id()),
-                state
-                    .decisions
-                    .take(root, &ctx.statement_memory(), state.route_policy.enabled),
+                state.decisions.take(root, &ctx.statement_memory()),
             );
             checked.host_parity_plan_id = i64::from(root.id());
             return Ok(checked);

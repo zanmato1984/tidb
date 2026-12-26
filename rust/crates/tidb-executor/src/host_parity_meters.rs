@@ -68,11 +68,10 @@ impl Attempt {
     // These grant and handoff probes measure pull execution. The host uses
     // pull for a prepared statement, including one with zero parameters.
     fn measure(fixture: &Fixture, sql: &str, quota: i64, native: bool, prepared: bool) -> Self {
-        let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
         let metrics = Arc::new(RUV2Metrics::new());
-        let ctx = fixture
-            .ctx(&json!({"quota":quota, "prepared":prepared, "blacklist":["lt","gt"]}))
-            .with_ruv2_metrics(Some(metrics.clone()));
+        let spec = json!({"quota":quota, "prepared":prepared, "blacklist":["lt","gt"]});
+        let ctx =
+            super::natively(fixture.ctx(&spec), native).with_ruv2_metrics(Some(metrics.clone()));
         assert_eq!(ctx.statement_memory().quota(), quota);
         EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
         let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
@@ -580,12 +579,11 @@ enum Arm {
 #[cfg(feature = "tiforth")]
 fn open_charges(fixture: &Fixture, sql: &str, quota: i64, arm: Arm) -> Value {
     let native = arm != Arm::Route;
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     let mut spec = json!({"quota":quota, "prepared":true, "blacklist":["lt","gt"]});
     if arm == Arm::NativeSerial {
         spec["max_chunk_rows"] = json!(1 << 30);
     }
-    let ctx = fixture.ctx(&spec);
+    let ctx = super::natively(fixture.ctx(&spec), native);
     let memory = ctx.statement_memory();
     let code = |error: DriverError| error.to_mysql_error().code;
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
@@ -899,16 +897,14 @@ fn selection_handoffs() {
         insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned()))]}),
     );
 
-    let native = {
-        // This control measures native overflow work. The normal enabled SQL
-        // corpus independently observes any shared binding refusal.
-        let _native = crate::driver::begin_native_fixture(&fixture.session);
-        Attempt::run(
-            &fixture,
-            "SELECT v + 9223372036854775807 FROM meter WHERE a < v",
-            NORMAL_QUOTA,
-        )
-    };
+    // This control measures native overflow work. The normal enabled SQL
+    // corpus independently observes any shared binding refusal.
+    let native = Attempt::run_on(
+        &fixture,
+        "SELECT v + 9223372036854775807 FROM meter WHERE a < v",
+        NORMAL_QUOTA,
+        true,
+    );
     let go = super::bounded::go_case("meter/native_overflow");
     native.assert_error(go["error"]["code"].as_u64());
     assert_eq!(&native.rows, go["rows"].as_array().unwrap());
@@ -1650,8 +1646,8 @@ fn assert_window_input(name: &str, input: u64, delivered: u64, reads: u64) {
 // The plain window under a LIMIT charges the rows it read, as the native
 // WindowExec charges every child chunk it fetched (window.rs `fetch_child`):
 // never more than native, since it reads no more, and as much on a run
-// that reads every row. The native run: the same statement with the
-// statement switch off (`begin_native_fixture`).
+// that reads every row. The native run: the same statement with its
+// TiForth switch off.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the window route switch set"]
@@ -1752,10 +1748,9 @@ fn window_route_reads_against_native() {
             let mut env = ctx.optimizer_cost_env().clone();
             // A window takes one worker: no Shuffle above the reader.
             env.session.shuffle_options.window_concurrency = 1;
-            let ctx = ctx
+            let ctx = super::natively(ctx, native)
                 .with_optimizer_cost_env(env)
                 .with_ruv2_metrics(Some(metrics.clone()));
-            let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             collect_query(
@@ -1882,12 +1877,11 @@ fn json_arrayagg_range_frames_compare_natively() {
             use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
             let mut env = ctx.optimizer_cost_env().clone();
             env.session.shuffle_options.window_concurrency = 1;
-            let mut ctx = ctx.with_optimizer_cost_env(env);
+            let mut ctx = super::natively(ctx, native).with_optimizer_cost_env(env);
             if signed_minus {
                 let mode = ctx.session_sql_mode() | tidb_mysql::consts::ModeNoUnsignedSubtraction;
                 ctx = ctx.with_ddl_sql_mode(mode.0);
             }
-            let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             let outcome = collect_query(
@@ -2191,7 +2185,7 @@ impl ShuffleRun {
 /// Runs `sql` planned at window concurrency `window` and stream agg
 /// concurrency `stream_agg`, its Shuffle's concurrency set to `shuffle`
 /// when given (as the planner's NDV cap would). At window concurrency 1 a
-/// window has no Shuffle: the run is of its Window and inner Sort. `native`:
+/// window has no Shuffle: the run is of its Window and inner Sort. `spill`:
 /// with temporary storage on, which every window route declines
 /// (`allows_tiforth_serial_budget`).
 #[cfg(feature = "tiforth")]
@@ -2200,6 +2194,19 @@ fn shuffle_run(
     sql: &str,
     (window, stream_agg): (usize, usize),
     shuffle: Option<usize>,
+    spill: bool,
+) -> ShuffleRun {
+    shuffle_run_on(fixture, sql, (window, stream_agg), shuffle, spill, false)
+}
+
+/// As [`shuffle_run`]; `native`: on the native executors.
+#[cfg(feature = "tiforth")]
+fn shuffle_run_on(
+    fixture: &Fixture,
+    sql: &str,
+    (window, stream_agg): (usize, usize),
+    shuffle: Option<usize>,
+    spill: bool,
     native: bool,
 ) -> ShuffleRun {
     use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalShuffle};
@@ -2221,16 +2228,16 @@ fn shuffle_run(
     }
     let metrics = Arc::new(RUV2Metrics::new());
     let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
-    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "spill":native, "max_chunk_rows":32}));
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "spill":spill, "max_chunk_rows":32}));
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
     let mut env = ctx.optimizer_cost_env().clone();
     env.session.shuffle_options.window_concurrency = window;
     env.session.shuffle_options.stream_agg_concurrency = stream_agg;
-    let ctx = ctx
+    let ctx = super::natively(ctx, native)
         .with_optimizer_cost_env(env)
         .with_ruv2_metrics(Some(metrics.clone()))
         .with_executor_runtime_stats_source(Some(coll.clone()));
-    assert_eq!(ctx.statement_memory().tmp_storage_on_oom(), native);
+    assert_eq!(ctx.statement_memory().tmp_storage_on_oom(), spill);
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("not a SELECT: {sql}")
     };
@@ -2420,8 +2427,7 @@ fn partition_window_route_at_one_task() {
     let route = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
     let spill = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, true);
     assert_serial_route(&route, &spill, "window concurrency 1, spill");
-    fixture.session.set_tiforth_enabled(false);
-    let native = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
+    let native = shuffle_run_on(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false, true);
     assert_serial_route(&route, &native, "window concurrency 1, switch off");
     assert_eq!(
         native.opened("open_plan ", "::tiforth_"),
@@ -2517,13 +2523,14 @@ fn window_peak_run(
             other => other.children().iter().find_map(window_in),
         }
     }
-    fixture.session.set_tiforth_enabled(routed);
     crate::driver::run_steps_off_writer(false);
     // Every queued step on this (the writer's) thread, or the default pool
     // and lanes (`window_route_without_passthrough_peaks`).
     crate::driver::run_steps_on_writer(on_writer);
-    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"],
-                                  "chunk_rows":NOPASS_PAGE_ROWS}));
+    let ctx = fixture
+        .ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"],
+                     "chunk_rows":NOPASS_PAGE_ROWS}))
+        .with_tiforth_enabled(routed);
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
     let mut env = ctx.optimizer_cost_env().clone();
     // A window takes one worker: no Shuffle above the reader.
@@ -2780,7 +2787,6 @@ fn window_route_without_passthrough_peaks() {
             (case, pin, pool_steps, routed, native, pooled)
         })
         .collect();
-    fixture.session.set_tiforth_enabled(true);
     crate::driver::run_steps_on_writer(false);
     for (case, _, _, on_writer, native, pooled) in &runs {
         for routed in [on_writer, pooled] {
@@ -3074,10 +3080,9 @@ fn one_join_units(fixture: &Fixture, sql: &str, v2: bool, native: bool) -> Value
     let mut env = ctx.optimizer_cost_env().clone();
     env.session.hash_join_concurrency = 1.0;
     env.session.use_hash_join_v2 = v2;
-    let ctx = ctx
+    let ctx = super::natively(ctx, native)
         .with_optimizer_cost_env(env)
         .with_ruv2_metrics(Some(metrics.clone()));
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     let outcome = collect_query(
@@ -3158,8 +3163,8 @@ fn joined(
     native: bool,
 ) -> Joined {
     let (ctx, metrics) = joined_ctx(fixture, workers, v2, quota, oom);
+    let ctx = super::natively(ctx, native);
     let memory = ctx.statement_memory();
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     let outcome = collect_query(
@@ -3970,8 +3975,8 @@ fn joined_killed(
         NORMAL_QUOTA,
         tidb_vardef::OomAction::Cancel,
     );
+    let ctx = super::natively(ctx, native);
     let memory = ctx.statement_memory();
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
     let tidb_ast::Stmt::Query(query) = ctx.parse(JOINED).unwrap() else {
         panic!("not a SELECT");
@@ -4305,11 +4310,11 @@ fn at_projection_concurrency(
         .with_optimizer_cost_env(env)
         .with_ruv2_metrics(Some(metrics.clone()))
         .with_advisory_locks(locks);
+    let ctx = super::natively(ctx, native);
     assert_eq!(
         (ctx.executor_concurrency(), ctx.projection_concurrency()),
         (1, projection)
     );
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     crate::driver::record_next_rows(true);
@@ -4872,115 +4877,6 @@ const HASHJOIN_UNITS: &str = r#"{
   "direct": {"HashJoinV2Exec": 4043, "TableReaderExecutor": 1700}
 }"#;
 
-/// Known difference J (#refine:#49, Colvin d68aded0): at the harness's
-/// small quotas, the outcomes of the pull route, native at the harness's
-/// projection concurrency (one worker, the parallel path) and native on
-/// its serial path (projection concurrency 0), for the three statements of
-/// the quota windows. Prints ranges of equal outcome from 4096 to 13312 in
-/// steps of 32, and the four named quotas. Run with
-/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
-#[cfg(feature = "tiforth")]
-#[test]
-#[ignore = "run with the pull route switches set"]
-fn small_quota_outcomes_against_the_native_serial_projection() {
-    let mut fixture = Fixture::new();
-    fixture.setup(
-        &json!({"id":"meters","setup":["CREATE TABLE meter (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
-        insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned()))]}),
-    );
-    let nullable_rows = (0..32).map(|i| {
-        let v = if i % 3 == 1 { "NULL" } else { "6" };
-        let w = if i % 3 == 2 { "NULL" } else { "7" };
-        format!("(1,2,{v},{w})")
-    });
-    fixture.setup(&json!({"id":"meters/denials","setup":[insert("meter", nullable_rows)]}));
-    // The `meter/prefix_64` table, as `quota_windows` builds it.
-    let first = (0..32).map(|_| "(1,2,5,8)".to_owned());
-    let second = (0..32).map(|i| {
-        let v = if i % 3 == 0 { "NULL" } else { "5" };
-        let w = if i % 3 == 1 { "NULL" } else { "8" };
-        format!("(1,2,{v},{w})")
-    });
-    fixture.setup(&json!({"id":"meters/prefix","setup":[
-        "CREATE TABLE meter_prefix (a BIGINT, b BIGINT, v BIGINT, w BIGINT)",
-        insert("meter_prefix", first.chain(second))]}));
-    let serial = |sql: &str, quota: i64| {
-        let _native = crate::driver::begin_native_fixture(&fixture.session);
-        let metrics = Arc::new(RUV2Metrics::new());
-        let ctx = fixture.ctx(&json!({"quota":quota, "blacklist":["lt","gt"]}));
-        let ctx = ctx.with_ruv2_metrics(Some(metrics.clone()));
-        crate::driver::physical_builder::TEST_SERIAL_PROJECTION.with(|serial| serial.set(true));
-        assert_eq!(ctx.statement_memory().quota(), quota);
-        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-        let outcome = collect_query(
-            sql,
-            &fixture,
-            &ctx,
-            false,
-            &mut fields,
-            &mut rows,
-            &mut chunks,
-        );
-        crate::driver::physical_builder::TEST_SERIAL_PROJECTION.with(|serial| serial.set(false));
-        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.contains("TiForth experimental SQL "))
-                .count(),
-            0
-        );
-        let error = outcome.err().map(|err| err.to_mysql_error().code);
-        let ru = executor_units(&metrics, "l2");
-        ctx.statement_memory().finish_statement();
-        json!({"error":error, "rows":rows.len(), "ru":ru})
-    };
-    let outcome = |attempt: &Attempt| json!({"error":attempt.error.as_ref().map(|e| e["code"].clone()), "rows":attempt.rows.len(), "ru":attempt.ru});
-    let named = [10976, 12288, 12896, 13312];
-    let mut report = json!({});
-    for reference in ["meter/filter_64", "meter/nullable_64", "meter/prefix_64"] {
-        let sql = super::bounded::go_case(reference)["sql"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let mut ranges: Vec<Value> = vec![];
-        let mut points = json!({});
-        let (mut same_serial, mut quotas) = (0, 0);
-        for quota in (4096..=13312).step_by(32) {
-            let all = json!({"route":outcome(&Attempt::run(&fixture, &sql, quota)),
-                             "native_parallel":outcome(&Attempt::run_on(&fixture, &sql, quota, true)),
-                             "native_serial":serial(&sql, quota)});
-            quotas += 1;
-            for leg in ["route", "native_parallel", "native_serial"] {
-                assert!(
-                    matches!(all[leg]["error"].as_i64(), None | Some(8175)),
-                    "{reference} {quota} {leg}: {}",
-                    all[leg]
-                );
-            }
-            let strip = |v: &Value| json!({"error":v["error"], "rows":v["rows"]});
-            if strip(&all["route"]) == strip(&all["native_serial"]) {
-                same_serial += 1;
-            }
-            if named.contains(&quota) {
-                points[quota.to_string()] = all.clone();
-            }
-            match ranges.last_mut() {
-                Some(last) if last["outcome"] == all => last["to"] = json!(quota),
-                _ => ranges.push(json!({"from":quota, "to":quota, "outcome":all})),
-            }
-        }
-        println!("J {reference} {sql}: route = native serial (error, rows) at {same_serial} of {quotas} quotas");
-        report[reference] = json!({"sql":sql, "ranges":ranges, "named":points,
-                                   "route_equals_native_serial":same_serial, "quotas":quotas});
-    }
-    println!("J report: {report}");
-    if let Ok(path) = env::var("TIFORTH_UNIT_J_RESULT") {
-        fs::write(path, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
-    }
-}
-
 /// The keys of an `execution info` cell (`time:.., loops:.., cop_task:
 /// {num:..}`), a key inside braces after its outer key and a dot
 /// (`partial_worker.max`).
@@ -5033,8 +4929,7 @@ fn analyzed(
     native: bool,
     hashagg: Option<(usize, usize)>,
 ) -> (Vec<Value>, Vec<String>) {
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
-    let ctx = route_stats_ctx(fixture, hashagg);
+    let ctx = super::natively(route_stats_ctx(fixture, hashagg), native);
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("not a SELECT: {sql}");
     };
@@ -5077,9 +4972,8 @@ fn slow_log_plans(
     native: bool,
     hashagg: Option<(usize, usize)>,
 ) -> (Vec<Value>, Vec<Value>, Vec<String>) {
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     let sink = Arc::new(std::sync::Mutex::new(crate::ProcessPlanInfo::default()));
-    let ctx = route_stats_ctx(fixture, hashagg)
+    let ctx = super::natively(route_stats_ctx(fixture, hashagg), native)
         .with_executor_runtime_stats_source(Some(Arc::new(
             tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
         )))
@@ -5426,8 +5320,7 @@ fn fused_filter_projection_fills_chunks_as_native() {
     // pull route (`Binding::can_push`).
     let sql = "SELECT v, a < b, 1 FROM t WHERE a > 5";
     let run = |native: bool, stats: bool| {
-        let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
-        let ctx = route_stats_ctx(&fixture, None);
+        let ctx = super::natively(route_stats_ctx(&fixture, None), native);
         let ctx = if stats {
             ctx.with_executor_runtime_stats_source(Some(Arc::new(
                 tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
