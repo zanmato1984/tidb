@@ -1516,7 +1516,7 @@ fn a_stream_agg_hands_up_the_groups_before_a_failing_one() {
     ] {
         let sql = format!("SELECT /*+ STREAM_AGG() */ a, {call} FROM t GROUP BY a{limit}");
         let ctx = fixture.ctx(false, 1 << 30);
-        let run = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::All);
+        let run = fixture.run_in_context(&sql, &ctx, true, Fetch::All);
         let error = run.error.as_ref().map(|(code, ..)| *code);
         assert_eq!(error, failed.then_some(code), "{sql}");
         let mut keys: Vec<i64> = run
