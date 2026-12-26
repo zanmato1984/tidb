@@ -227,8 +227,6 @@ pub(in crate::driver::physical_builder) struct HostDispatch {
     // I/O pulls asked for on one of this run's lanes, run by that lane
     // after its current step (`LanePull`).
     deferred_io: Arc<AtomicUsize>,
-    // `RunHost::in_slices`.
-    slices: AtomicBool,
 }
 
 thread_local! {
@@ -320,7 +318,6 @@ impl HostDispatch {
             outlet,
             tasks: AtomicUsize::new(0),
             deferred_io,
-            slices: AtomicBool::new(false),
         })
     }
 
@@ -571,10 +568,10 @@ impl RunHost {
     }
 
     /// Runs one pipeline through the driver and returns its sink's
-    /// implicit source. In a run that reads its input to the end whatever
-    /// the writer takes (`in_slices`), each of several tasks goes on while it
-    /// is ready, as a native worker does: every step first checks for a KILL
-    /// or a failure.
+    /// implicit source. Each of several tasks goes on while it is ready, for
+    /// up to [`TASK_SLICE`], as a native worker does. It stops where it would
+    /// have without that: at a page the writer has not taken, at a read, and,
+    /// checked before every step, at a KILL or a failure.
     pub(in crate::driver::physical_builder) async fn run<T>(
         &self,
         pipeline: &Pipeline<T>,
@@ -585,7 +582,7 @@ impl RunHost {
         T: PipelineTypes + 'static,
         T::Error: HostError,
     {
-        let run = if self.dispatch.slices.load(Ordering::Relaxed) && dop > 1 {
+        let run = if dop > 1 {
             PipelineRun::with_cpu_time_slice(TASK_SLICE_STEPS, TASK_SLICE)
         } else {
             PipelineRun::default()
@@ -606,11 +603,6 @@ impl RunHost {
             Err(DispatchError::Cancelled) => Err(T::Error::host("TiDB BP stage cancelled")),
             Err(DispatchError::Panicked) => Err(T::Error::host("TiDB BP stage panicked")),
         }
-    }
-
-    /// The run's tasks may go on in one step (`run`). Set before it runs.
-    pub(in crate::driver::physical_builder) fn in_slices(&self) {
-        self.dispatch.slices.store(true, Ordering::Relaxed);
     }
 
     /// A BP source over one native child, read by this run's read service.
@@ -830,8 +822,8 @@ struct InputState {
     // still overlaps the next read, as with one job per step.
     starts: usize,
     running: bool,
-    // A task that takes a page asks for its next one at once (`read_ahead`).
-    ahead: bool,
+    // The run reads the child to its end (`NativeInput::read_to_end`).
+    to_end: bool,
 }
 
 /// One native child shared by the tasks of a BP source. Each request of a
@@ -1073,7 +1065,15 @@ where
             Request::Idle => None,
         };
         if let Some(page) = taken {
-            let ahead = state.ahead && page.is_some() && !state.ended && state.budget.is_none();
+            // One of several tasks asks for its next page before it works on
+            // this one, as the native fetchers fill a chunk for each worker
+            // meanwhile. A single task would only move its read to another
+            // thread.
+            let ahead = state.to_end
+                && page.is_some()
+                && !state.ended
+                && state.budget.is_none()
+                && service.dispatch.tasks.load(Ordering::SeqCst) > 1;
             if ahead {
                 state.requests[task] = Request::Waiting(ctx.make_resumer()?);
                 state.queue.push_back(task);
@@ -1211,12 +1211,14 @@ impl ReadService {
 }
 
 impl<T> NativeInput<T> {
-    /// A task that takes a page asks for its next one before it works on
-    /// it, as the native HashAgg's fetcher fills a chunk for each partial
-    /// worker while they aggregate. Only for a run of several tasks that
-    /// reads the child to its end. Set before the run starts.
-    pub(in crate::driver::physical_builder) fn read_ahead(&self) {
-        lock(&self.service.state).ahead = true;
+    /// The run reads this child to its end before it delivers a row, so its
+    /// tasks may ask for pages ahead of their work (`source`): an
+    /// aggregation's input, a join's build side. Not for a child whose rows
+    /// go on to the writer: a LIMIT above may end the statement before the
+    /// next page, whose error or warnings it then must not get. Set before
+    /// the run starts.
+    pub(in crate::driver::physical_builder) fn read_to_end(&self) {
+        lock(&self.service.state).to_end = true;
     }
 
     /// Each page a task takes carries its read number to the run's ordered
@@ -3525,6 +3527,133 @@ mod tests {
                 !stalled.load(Ordering::SeqCst),
                 "the run stalled once the writer left take"
             );
+        }
+    }
+
+    /// Holds each of the first `hold` pages it gets inside its step until
+    /// released, and counts them all.
+    struct HoldSink {
+        hold: usize,
+        pages: Arc<AtomicUsize>,
+        inside: Mutex<mpsc::Sender<()>>,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl SinkOperator<TiForthTypes> for HoldSink {
+        fn name(&self) -> &str {
+            "hold"
+        }
+
+        fn sink(
+            &self,
+            _: &TaskContext<TiForthTypes>,
+            _: TaskId,
+            input: Option<Batch>,
+        ) -> Result<OpOutput<Batch>, ArrowError> {
+            if input.is_some() && self.pages.fetch_add(1, Ordering::SeqCst) < self.hold {
+                lock(&self.inside).send(()).unwrap();
+                let (released, changed) = &*self.release;
+                let (released, _) = changed
+                    .wait_timeout_while(lock(released), TIMEOUT, |released| !*released)
+                    .unwrap();
+                assert!(*released, "the held step was never released");
+            }
+            Ok(OpOutput::PipeSinkNeedsMore)
+        }
+    }
+
+    // Each of several tasks has its next page read while it works on one,
+    // and no more than that, when the run reads its child to the end; a
+    // single task, and a run whose rows go on to the writer, ask only once
+    // their page is done. A KILL meanwhile frees the pages read ahead, and
+    // no task takes another one.
+    #[test]
+    fn tasks_of_a_run_to_the_end_read_one_page_ahead() {
+        const PAGES: usize = 9;
+        for (tasks, to_end, kill) in [
+            (3, true, false),
+            (3, true, true),
+            (3, false, false),
+            (1, true, false),
+        ] {
+            let at = format!("{tasks} tasks, to_end {to_end}, kill {kill}");
+            let statement = crate::StatementMemory::default();
+            let baseline = statement.bytes_consumed();
+            let mut run = StatementRound::open(&statement, 7, read_ahead());
+            let host = run.host("tidb-tiforth-read-to-end-test", 2);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reader: Arc<Mutex<dyn NativeRead>> = Arc::new(Mutex::new(FiniteCharged {
+                memory: tidb_tiforth_statement::bind_page(&statement).unwrap(),
+                reads: reads.clone(),
+                pages: PAGES,
+            }));
+            let input = host.input::<TiForthTypes>("child read to the end", reader);
+            if to_end {
+                input.read_to_end();
+            }
+            let service = Arc::downgrade(&input.service);
+            let (inside, entered) = mpsc::channel();
+            let pages = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let sink = Arc::new(HoldSink {
+                hold: tasks,
+                pages: pages.clone(),
+                inside: Mutex::new(inside),
+                release: release.clone(),
+            });
+            run.spawn(async move {
+                let pipeline = Pipeline::new(
+                    "read-to-end-test",
+                    vec![PipelineChannel::new(input, vec![])],
+                    sink,
+                );
+                let result = host.run(&pipeline, tasks, &context::<TiForthTypes>()).await;
+                drop(pipeline);
+                host.join().await;
+                result
+                    .map(drop)
+                    .map_err(|error| ExecError::internal(error.to_string()))
+            });
+            for _ in 0..tasks {
+                entered.recv_timeout(TIMEOUT).expect("a task got no page");
+            }
+            let ahead = if to_end && tasks > 1 { tasks } else { 0 };
+            let ready = || {
+                service.upgrade().map_or(0, |service| {
+                    lock(&service.state)
+                        .requests
+                        .iter()
+                        .filter(|request| matches!(request, Request::Ready(Ok(Some(_)))))
+                        .count()
+                })
+            };
+            let deadline = Instant::now() + TIMEOUT;
+            while ready() != ahead && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            // Time for a read nobody should have asked for.
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(ready(), ahead, "{at}: pages read ahead");
+            assert_eq!(reads.load(Ordering::SeqCst), tasks + ahead, "{at}: reads");
+            if kill {
+                statement
+                    .sql_killer()
+                    .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+            }
+            *lock(&release.0) = true;
+            release.1.notify_all();
+            let end = run.take(1024);
+            drop(run);
+            if kill {
+                assert!(end.is_err(), "{at}");
+                assert_eq!(pages.load(Ordering::SeqCst), tasks, "{at}: pages taken");
+                assert_eq!(reads.load(Ordering::SeqCst), tasks + ahead, "{at}: reads");
+            } else {
+                assert!(end.unwrap().is_none(), "{at}");
+                assert_eq!(pages.load(Ordering::SeqCst), PAGES, "{at}: pages taken");
+                assert_eq!(reads.load(Ordering::SeqCst), PAGES + 1, "{at}: reads");
+            }
+            assert_eq!(statement.bytes_consumed(), baseline, "{at}");
         }
     }
 

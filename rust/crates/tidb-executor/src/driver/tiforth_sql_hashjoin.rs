@@ -895,6 +895,7 @@ impl Executor for SqlHashJoin {
             )
         };
         let build_source = input(build, None);
+        build_source.read_to_end();
         let probe_source = input(probe, Some(published.clone()));
         if ordered {
             // V1's probe order, as PR3's ordered projection: each probe page
