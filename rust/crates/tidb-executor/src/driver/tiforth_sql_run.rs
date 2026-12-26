@@ -624,9 +624,9 @@ impl RunHost {
 
     /// The run's outlet releases the outputs of its `tasks` sink tasks in
     /// the order of their inputs (`Outlet::release_in_order`): each input's
-    /// number is given where its task takes it (`NativeInput::in_order`, or
-    /// the push route's LIMIT queue). Only for several tasks: one task
-    /// publishes in its input's order anyway.
+    /// number is given where its task takes it (`NativeInput::in_order`).
+    /// Only for several tasks: one task publishes in its input's order
+    /// anyway.
     pub(in crate::driver::physical_builder) fn release_in_order(&self, tasks: usize) {
         if tasks > 1 {
             self.scope.outlet.release_in_order(tasks);
@@ -1237,8 +1237,8 @@ pub(in crate::driver::physical_builder) struct RunOptions {
     /// Steps run only while the writer waits for a page.
     pub(in crate::driver::physical_builder) on_demand: bool,
     /// The host-parity events of the run's steps reach the statement's
-    /// recorder. The window and push routes ran their steps on host workers,
-    /// whose events were not recorded.
+    /// recorder. The ordinary window runs its steps on host workers, whose
+    /// events are not recorded.
     pub(in crate::driver::physical_builder) step_events: bool,
     /// Above 0: the outlet queues accepted pages up to this many rows and
     /// the writer takes the rows it asks for across them (`Outlet::filled`),
@@ -1464,31 +1464,12 @@ pub(crate) fn run_steps_off_writer(on: bool) {
     STEPS_OFF_WRITER.set(on);
 }
 
-/// What a run reports at its end: the push route's stage counts and
-/// meters. Other routes report nothing of their own.
-#[derive(Default)]
-pub(super) struct RunReport {
-    pub(super) progress: PushProgress,
-    pub(super) meters: StageMeters,
-    pub(super) input_cols: usize,
-    pub(super) output_cols: usize,
-    pub(super) projection_output: Arc<ProjectionOutputMemory>,
-}
-
 impl StatementRound {
     pub(in crate::driver::physical_builder) fn open(
         statement: &crate::StatementMemory,
         options: RunOptions,
     ) -> Self {
-        Self::open_with(statement, options, RunReport::default())
-    }
-
-    pub(super) fn open_with(
-        statement: &crate::StatementMemory,
-        options: RunOptions,
-        report: RunReport,
-    ) -> Self {
-        let mut outlet = Outlet::new(report.projection_output);
+        let mut outlet = Outlet::new();
         if options.on_demand {
             outlet = outlet.on_demand();
         }
@@ -1520,10 +1501,6 @@ impl StatementRound {
             statement: statement.clone(),
             join: Mutex::new(GroupJoin { remaining: 1 }),
             complete,
-            progress: report.progress,
-            meters: report.meters,
-            input_cols: report.input_cols,
-            output_cols: report.output_cols,
         });
         Self {
             run: Run {
@@ -1633,12 +1610,6 @@ impl StatementRound {
     /// (`OrderState`); None for a run without an order.
     pub(in crate::driver::physical_builder) fn ordered_tail_rows(&self) -> Option<u64> {
         self.run.scope.outlet.ordered_tail_rows()
-    }
-
-    /// The run's stage counts so far.
-    #[cfg(test)]
-    pub(super) fn counts(&self) -> StageCounts {
-        self.group.progress.snapshot().0
     }
 
     /// A window run's result chunks, one returned per Next.
@@ -3800,7 +3771,7 @@ mod tests {
     // alone (a charge under armed limits). Sent while another thread holds
     // it so, the KILL returns without waiting for it: releasing a page takes
     // the lock, so the release runs on the pool afterwards. As
-    // `push_kill_discards_parked_page_and_writer_remainder_before_next`.
+    // `pull_kill_releases_the_waiting_pages_before_the_next`.
     #[test]
     fn a_kill_under_the_account_lock_does_not_wait_for_it() {
         let run = direct_input(None);
@@ -3976,7 +3947,7 @@ mod tests {
     }
 
     /// An on-demand run of one task over one page and [`External`], as the
-    /// pull route runs.
+    /// fragment route runs.
     fn external_run(delay: Option<Duration>) -> StatementRound {
         let statement = crate::StatementMemory::default();
         let run = StatementRound::open(&statement, on_demand());
@@ -4334,7 +4305,7 @@ mod tests {
     /// (Projection_12) under a five-task Projection_5. The task that took
     /// page 1 (the first read) is held in its pipe until `release`; this
     /// returns once it is. Several tasks release in read order (with each
-    /// page held until taken when `hold`, as the pull route's), and the
+    /// page held until taken when `hold`, as the fragment route's), and the
     /// second read is then another task's: the held one asks for no read.
     /// One task is unordered, as the routes run it.
     fn second_read_error_run(tasks: usize, hold: bool) -> OrderedRun {
@@ -4771,10 +4742,8 @@ mod tests {
                 TASKS,
                 &host.input_ordered_failure(),
                 &statement,
-                None,
-                |_, error| ExecError::internal(error.to_string()),
+                &Arc::default(),
             )
-            .expect("an ordered pipe with a drain")
         } else {
             vec![pipe]
         };
@@ -5238,7 +5207,7 @@ mod tests {
     fn quota_kill_with_a_charging_read_on_the_only_lane() {
         const QUOTA: i64 = 1 << 20;
         let statement = crate::StatementMemory::new(QUOTA, tidb_vardef::OomAction::Cancel, 1);
-        let outlet = Arc::new(Outlet::new(Arc::default()).on_demand());
+        let outlet = Arc::new(Outlet::new().on_demand());
         let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
         let _subscription = scope.subscribe();
         let lane = Arc::new(LanePool::new("tidb-tiforth-quota-kill-test", 1));

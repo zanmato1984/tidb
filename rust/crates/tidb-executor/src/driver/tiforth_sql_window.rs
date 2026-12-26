@@ -1,6 +1,6 @@
 //! A serial, ordered Window over the native SQL reader. SQL planning, ordering
-//! and field metadata remain with the host; the existing Push driver owns the
-//! native reader and both BP terminals.
+//! and field metadata remain with the host; the window route's executor
+//! (`SqlWindow`) owns the native reader and both BP terminals.
 
 use super::*;
 use crate::driver::physical_builder::tiforth_routes::{

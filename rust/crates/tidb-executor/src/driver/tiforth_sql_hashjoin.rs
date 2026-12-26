@@ -1004,7 +1004,7 @@ impl Executor for SqlHashJoin {
             &self.boundary,
         );
         // The join's own reads since the last Next are this Next's input, as
-        // Window's (`SqlPush::next`); HashJoin's units count rows, not cells.
+        // Window's (`SqlWindow::next`); HashJoin's units count rows, not cells.
         let read = self.read_charge.swap(0, Ordering::AcqRel);
         if let Some(acc) = (read > 0)
             .then(tidb_executor_internal_exec::ruv2::current_next_io_acc)

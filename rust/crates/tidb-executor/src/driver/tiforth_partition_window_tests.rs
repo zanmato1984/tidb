@@ -6,7 +6,7 @@ use super::*;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use broken_pipeline::{PipeOperator, SinkOperator, TaskGroup};
-use host_run::{NativeRead, RunOptions, RunReport, StatementRound};
+use host_run::{NativeRead, RunOptions, StatementRound};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::ThreadId;
@@ -199,7 +199,7 @@ struct Outcome {
     joined: Arc<AtomicBool>,
 }
 
-/// One partition run as `SqlPush` opens it. Its producer waits until the
+/// One partition run as `SqlWindow` opens it. Its producer waits until the
 /// writer is idle in `take` and `before_go` has run, so the producer's
 /// first poll of the stages is the writer's help.
 fn run_partition(
@@ -223,14 +223,13 @@ fn run_partition_with(
     let memory = tidb_tiforth_statement::bind_page(statement).unwrap();
     let mut partition = partition(&memory, statement);
     configure(&mut partition);
-    let run = StatementRound::open_with(
+    let run = StatementRound::open(
         statement,
         RunOptions {
             on_demand: false,
             step_events: true,
             fill: 0,
         },
-        RunReport::default(),
     );
     let host = run.host("tidb-tiforth-partition-test", partition.io_lanes());
     let input = host.input::<TiForthTypes>(

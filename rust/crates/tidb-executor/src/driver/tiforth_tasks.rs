@@ -71,8 +71,7 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
         // Native reorders its workers' outputs by fetch sequence
         // (`ProjectionExec::parallel_next`). A projection that needs
         // TiForth's ordered lane (a session service) cannot run on several
-        // tasks: the pull route runs it on one (`Binding::pull_tasks`), and
-        // the push route does not take it (`Binding::can_push`).
+        // tasks: its fragment runs one (`Binding::pull_tasks`).
         NativeWorkers::Projection(workers) => (workers, true),
         NativeWorkers::HashAgg {
             workers,

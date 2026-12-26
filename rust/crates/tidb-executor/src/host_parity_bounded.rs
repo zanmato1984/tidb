@@ -4,10 +4,6 @@ use serde_json::{json, Value};
 use std::{env, fs, sync::Arc};
 use tidb_execdetails::ruv2_metrics::RUV2Metrics;
 
-#[cfg(feature = "tiforth")]
-#[path = "host_parity_push_refusal.rs"]
-mod refusal;
-
 pub(crate) fn ru(metrics: &RUV2Metrics) -> Value {
     json!({"l1": super::meters::executor_units(metrics, "l1"),
            "l2": super::meters::executor_units(metrics, "l2")})
@@ -151,7 +147,7 @@ fn sql_shapes() {
         let routed = enabled && cfg!(feature = "tiforth");
         if id == "prepared_cursor" && error.is_none() {
             if routed {
-                // The pull fragment materializes its executor pages before
+                // The fragment materializes its executor pages before
                 // the server splits them into client FETCH packets.
                 assert_eq!(chunks, [32, 7], "materialized cursor pages");
             } else {
@@ -161,9 +157,8 @@ fn sql_shapes() {
         let stages: &[&str] = match id {
             _ if !routed => &[],
             "ordered" => &["FilterProjection", "Projection"],
-            // One segment: the Limit between them included.
-            "offset" | "prepared" | "prepared_cursor" => &["FilterProjection"],
-            _ => &["Push"],
+            // One segment, a Limit between them included.
+            _ => &["FilterProjection"],
         };
         let opens = super::check_shared_opens(&events, stages, id);
         assert_eq!(opens, stages.len(), "{id} opens: {events:?}");

@@ -65,8 +65,8 @@ impl Attempt {
         Self::measure(fixture, sql, quota, native, true)
     }
 
-    // These grant and handoff probes measure pull execution. The host uses
-    // pull for a prepared statement, including one with zero parameters.
+    // The grant and handoff probes run their SQL as a prepared statement with
+    // no parameters; with `prepared` unset it runs as text.
     fn measure(fixture: &Fixture, sql: &str, quota: i64, native: bool, prepared: bool) -> Self {
         let metrics = Arc::new(RUV2Metrics::new());
         let spec = json!({"quota":quota, "prepared":prepared, "blacklist":["lt","gt"]});
@@ -963,7 +963,7 @@ fn staircase(fixture: &Fixture, sql: &str) -> Value {
     json!(ranges)
 }
 
-/// The pull route's per-statement RUv2 detail and child reads are the same
+/// The fragment route's per-statement RUv2 detail and child reads are the same
 /// whether its steps run on the waiting writer or off it.
 #[cfg(feature = "tiforth")]
 #[test]
@@ -986,8 +986,7 @@ fn pull_route_units() {
             "SELECT v + w, v FROM pull",
             json!({"Projection":(1..=32).collect::<Vec<_>>()}),
         ),
-        // Every child chunk but the last fills the parent. The constant
-        // keeps the fragment on the pull route (`Binding::can_push`).
+        // Every child chunk but the last fills the parent.
         (
             "selection_full",
             "SELECT v, w, 1 FROM pull WHERE a < b",
@@ -1053,7 +1052,7 @@ fn pull_route_units() {
                 events
                     .iter()
                     .any(|event| event.starts_with("TiForth experimental SQL ")),
-                "{name} runs on the pull route: {events:?}"
+                "{name} runs on the fragment route: {events:?}"
             );
             let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
             sites.push(json!({"rows":rows, "chunks":chunks, "ru":detail,
@@ -1070,63 +1069,6 @@ fn pull_route_units() {
         );
         let events: Vec<String> = serde_json::from_value(sites[0]["events"].clone()).unwrap();
         assert_eq!(page_reads(&events), reads, "{name}");
-    }
-}
-
-#[cfg(feature = "tiforth")]
-#[test]
-fn push_route_step_events() {
-    let mut fixture = Fixture::new();
-    let rows = (0..1000).map(|i| {
-        let a = if (i / 32) % 2 == 0 { 0 } else { i % 7 };
-        format!("({a},7,{i},{})", 3 * i)
-    });
-    fixture.setup(&json!({"id":"meters/push","setup":[
-        "CREATE TABLE push (a BIGINT, b BIGINT, v BIGINT, w BIGINT)", insert("push", rows)]}));
-    // The push driver ran its BP steps on host workers, so the events of its
-    // operators (the Projection's live-object lines) were never recorded.
-    // Steps the waiting writer runs inline must not record them either.
-    for (name, sql) in [
-        ("selection", "SELECT v, a < b FROM push WHERE a > 5"),
-        ("limit", "SELECT v, a < b FROM push WHERE a > 5 LIMIT 10"),
-    ] {
-        let mut sites = vec![];
-        for off_writer in [false, true] {
-            crate::driver::run_steps_off_writer(off_writer);
-            let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
-            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-            let outcome = collect_query(
-                sql,
-                &fixture,
-                &ctx,
-                false,
-                &mut fields,
-                &mut rows,
-                &mut chunks,
-            );
-            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-            crate::driver::run_steps_off_writer(false);
-            ctx.statement_memory().finish_statement();
-            assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
-            assert!(
-                events
-                    .iter()
-                    .any(|event| event.starts_with("open_plan ") && event.ends_with(" tiforth")),
-                "{name} runs on the push route: {events:?}"
-            );
-            assert!(
-                !events
-                    .iter()
-                    .any(|event| event.starts_with("TiForth SQL Projection ")),
-                "{name}: a step's event was recorded: {events:?}"
-            );
-            sites.push(json!({"rows":rows, "chunks":chunks, "events":events}));
-        }
-        assert_eq!(
-            sites[0], sites[1],
-            "{name}: inline and off the writer differ"
-        );
     }
 }
 
@@ -1287,13 +1229,12 @@ fn route_fixture(id: &str) -> Fixture {
     fixture
 }
 
-// The push route's native reads count toward no executor's Next, wherever
-// the read step runs, and it charges what the native executors charge.
-// Under a LIMIT it charges no more.
+// The fused Selection and Projection charges what the native executors
+// charge, wherever its read step runs. Under a LIMIT it charges no more.
 #[cfg(feature = "tiforth")]
 #[test]
-fn push_route_units() {
-    let fixture = route_fixture("meters/push-units");
+fn filter_projection_route_units() {
+    let fixture = route_fixture("meters/filter-projection-units");
     let cases = route_units(
         &fixture,
         "tiforth",
@@ -1319,8 +1260,8 @@ fn push_route_units() {
     for name in ["limit", "mapped_limit"] {
         assert_units_within(name, &cases[name]["executor_l2"], &cases[name]["native_l2"]);
     }
-    // The push fills its parent's chunk across its pages, as the native
-    // Selection it replaces does (the same chunks with the push switch off).
+    // The fragment fills its parent's chunk across its pages, as the native
+    // Selection it replaces does.
     for (name, chunks) in [
         ("selection", json!([32, 32, 6])),
         ("mapped", json!([32, 32, 6])),
@@ -1884,9 +1825,9 @@ fn window_routes_at_native_concurrency() {
             assert_eq!(opened("open_plan ", " Window tiforth"), usize::from(!shuffle), "{at}: {events:#?}");
             assert_eq!(opened("open_plan ", " Shuffle native"), usize::from(shuffle), "{at}: {events:#?}");
             if shuffle {
-                assert_eq!(opened("TiForth SQL Push group ", ""), 0, "{at}: {events:#?}");
+                assert_eq!(opened("TiForth SQL Partition Window tasks ", ""), 0, "{at}: {events:#?}");
             } else if sorts {
-                assert_eq!(opened("TiForth SQL Push group ", " dop=1 "), 1, "{at}: {events:#?}");
+                assert_eq!(opened("TiForth SQL Partition Window tasks ", " dop=1"), 1, "{at}: {events:#?}");
             }
             results.push(rows.iter().map(|row| format!("{row:?}")).collect::<Vec<_>>());
         }
@@ -1951,7 +1892,7 @@ fn partition_window_route_units() {
             assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
             assert!(
                 events.iter().any(|event| event.ends_with(" Window tiforth")),
-                "{name} opens the push route: {events:?}"
+                "{name} opens the window route: {events:?}"
             );
             if lanes_only {
                 assert_eq!(on_writer, 0, "{name}: the writer read with its help off");
@@ -2226,7 +2167,7 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
         route.events
     );
     let group = format!(
-        "TiForth SQL Push group projection={} dop=1",
+        "TiForth SQL Partition Window tasks window={} dop=1",
         route.window
     );
     assert_eq!(
@@ -2734,7 +2675,7 @@ fn shuffle_window_and_stream_agg_worker_roots() {
             assert_eq!(run.concurrency, 4, "{name}");
             assert_eq!(run.opened("open_plan ", " Shuffle native"), 1, "{name}: {:#?}", run.events);
             assert_eq!(run.opened("open_plan ", " Window tiforth"), 0, "{name}: {:#?}", run.events);
-            assert_eq!(run.opened("TiForth SQL Push group", ""), 0, "{name}: {:#?}", run.events);
+            assert_eq!(run.opened("TiForth SQL Partition Window tasks", ""), 0, "{name}: {:#?}", run.events);
         }
         let (mut rows, mut expected) = (declined.rows.clone(), native.rows.clone());
         if !ordered {
@@ -2825,7 +2766,7 @@ fn shuffle_windows_stay_native() {
                 run.events
             );
             assert_eq!(
-                run.opened("TiForth SQL Push group", ""),
+                run.opened("TiForth SQL Partition Window tasks", ""),
                 0,
                 "{at}: {:#?}",
                 run.events
@@ -4085,7 +4026,7 @@ fn hashjoin_route_failed_next_charges_no_join_units() {
 }
 
 /// One statement at projection concurrency `projection` (the executor's
-/// stays 1), on the pull route or (`native`) on the native executors: what
+/// stays 1), on the fragment route or (`native`) on the native executors: what
 /// the writer received, the RUv2 executor units, the route's events and
 /// the executors' non-empty Next results on the writer's thread and in the
 /// route's steps, wherever they run.
@@ -4179,7 +4120,7 @@ impl tidb_sessionctx::advisory_lock_state::AdvisoryLockService for CancellableLo
     }
 }
 
-/// #refine:#49 B2 PR3 step C: the pull route at the native ProjectionExec's
+/// #refine:#49 B2 PR3 step C: the fragment route at the native ProjectionExec's
 /// workers. At projection concurrency 2 and 5 it runs that many tasks and
 /// hands the writer the native rows, in the native order and chunks, with
 /// the native RUv2 units: its Selection's totals (rows, and the handoffs'
@@ -4230,8 +4171,7 @@ fn pull_route_at_native_concurrency() {
     };
     for (name, sql) in [
         ("projection", "SELECT v + w, v FROM t"),
-        // A Projection that cannot report over a Selection. The constant
-        // keeps the fragment on the pull route (`Binding::can_push`).
+        // A Projection that cannot report over a Selection.
         ("filter_projection", "SELECT v, a < b, 1 FROM t WHERE a > 5"),
         (
             "filter_projection_full",
@@ -4538,7 +4478,7 @@ fn no_route_below_a_shuffle() {
                     && event.ends_with(" tiforth")
                     && !event.ends_with(" StreamAgg tiforth")
                     && !event.ends_with(" Projection tiforth"))
-                    || event.starts_with("TiForth SQL Push group")
+                    || event.starts_with("TiForth SQL Partition Window tasks")
             });
             assert_eq!(
                 routes.count(),
@@ -4839,8 +4779,7 @@ fn route_runtime_stats_match_native() {
     ] {
         cases.push((name, sql, false, None));
     }
-    // A route's trace lines, or a route executor's open (the push route
-    // prints no trace line of its own).
+    // A route's trace lines, or a route executor's open.
     let tiforth = |events: &[String]| {
         events
             .iter()
@@ -4953,9 +4892,9 @@ fn plan_loops(at: &str, operators: &[Value], ids: &[String]) -> Vec<(String, Str
     loops
 }
 
-/// A fused Selection and Projection on the pull route fills its parent's
-/// chunk across its survivor pages, as the native batched SelectionExec
-/// under the ProjectionExec it replaces fills it across child chunks (#17):
+/// A fused Selection and Projection fills its parent's chunk across its
+/// survivor pages, as the native batched SelectionExec under the
+/// ProjectionExec it replaces fills it across child chunks (#17):
 /// isolated survivors are gathered per input chunk. Each Next returns
 /// the native rows, and the Selection's and the Projection's loops are the
 /// native ones.
@@ -4964,8 +4903,7 @@ fn plan_loops(at: &str, operators: &[Value], ids: &[String]) -> Vec<(String, Str
 fn fused_filter_projection_fills_chunks_as_native() {
     let fixture = route_fixture("meters/fused-sparse");
     // `a > 5` keeps the rows `i % 7 == 6` of every other 32-row block: 70
-    // survivors, no two adjacent. The constant keeps the fragment on the
-    // pull route (`Binding::can_push`).
+    // survivors, no two adjacent.
     let sql = "SELECT v, a < b, 1 FROM t WHERE a > 5";
     let run = |native: bool, stats: bool| {
         let ctx = super::natively(route_stats_ctx(&fixture, None), native);
@@ -4999,7 +4937,7 @@ fn fused_filter_projection_fills_chunks_as_native() {
             events
                 .iter()
                 .any(|event| event.starts_with("TiForth SQL FilterProjection")),
-            "stats={stats}: not the fused pull route: {events:#?}"
+            "stats={stats}: not the fused route: {events:#?}"
         );
         assert_eq!(native_chunks, [32, 32, 6], "stats={stats}: native chunks");
         assert_eq!(chunks, native_chunks, "stats={stats}: chunks");
@@ -5011,7 +4949,7 @@ fn fused_filter_projection_fills_chunks_as_native() {
         routed_events
             .iter()
             .any(|event| event.starts_with("TiForth SQL FilterProjection")),
-        "EXPLAIN ANALYZE: not the fused pull route: {routed_events:#?}"
+        "EXPLAIN ANALYZE: not the fused route: {routed_events:#?}"
     );
     assert_route_stats("fused sparse EXPLAIN ANALYZE", &native, &routed);
     // The Projection's and the Selection's plan ids.

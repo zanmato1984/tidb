@@ -1,4 +1,4 @@
-# Rust TiDB projection, selection and push binding
+# Rust TiDB projection and selection binding
 
 At the end of physical planning the adapter cuts the plan into segments
 (`tidb-executor/src/driver/tiforth_segments.rs`). A segment is a chain of
@@ -31,8 +31,8 @@ Chunk conversion, statement allocation and tracing stay in this host adapter.
 
 ## Execution statistics for routed queries
 
-An eligible SELECT can use the enabled Projection, Selection, push,
-COUNT, grouped HashAgg and StreamAgg routes while the session collects
+An eligible SELECT can use the enabled Projection, Selection, COUNT,
+grouped HashAgg and StreamAgg routes while the session collects
 execution information. EXPLAIN ANALYZE of the query applies the same route
 selection. Plain EXPLAIN still builds an unopened plan. The host switch does
 not change the other eligibility checks, including the storage requirements
@@ -173,9 +173,9 @@ The Selection pipe compiles each condition once with `tiforth-expression` and
 evaluates it on each new input batch. A later condition runs only over the
 rows that passed the one before it. FALSE and NULL never pass. When every row
 of a batch is rejected, the pipe asks for another batch. Rust TiDB uses
-`with_compacted_survivors` on both pull and push. A single run of passing rows
-shares the input buffers. Two or more separate runs on one input page produce
-one batch in input order, charged to the host allocator.
+`with_compacted_survivors`. A single run of passing rows shares the input
+buffers. Two or more separate runs on one input page produce one batch in
+input order, charged to the host allocator.
 
 A Projection above the Selection evaluates each batch of survivors without a
 host Chunk between the two. The native writer produces MySQL fields and rows.
@@ -185,20 +185,19 @@ output width differs.
 A full parent chunk ends the `Next`: no further batch is read before the next
 `Next` asks for rows.
 
-## A once-started SELECT with bounded result delivery
+## Running a fragment for the result writer
 
-The native SQL push and window bindings run their BP pipelines on the
-adapter's statement runner (`tidb-executor/src/driver/tiforth_sql_run.rs`),
-as the pull route does.
+Fragments and windows run their BP pipelines on the adapter's statement
+runner (`tidb-executor/src/driver/tiforth_sql_run.rs`). A text statement and
+a prepared one run the same way.
 
-The push route handles an ordinary SELECT at BP compute DOP 1 with a
-local Selection, optional positive zero-offset Limit, and a computed Projection.
-The host attaches its already-bound expressions. Reporting expressions keep
-their existing execution paths. The result outlet belongs to the host. It
-holds one accepted Arrow batch. A producer with another batch parks on the
-ready-task pool until the writer frees that slot. Writer calls consume accepted
-rows, including any remainder of a batch. Each open creates a cancellation
-scope for its reader. A KILL on the active statement signals this scope while
-the writer is idle. Close cancels a pending read before joining the producer.
-An upstream read or compute error follows any batch already accepted by the
-outlet. Closing the result or explicitly cancelling a query can discard it.
+A fragment has as many tasks as the native ProjectionExec it stands for has
+workers, but one with a Limit, without a Projection, or with a call that
+needs the session in row order. With one task it reads its child only while
+the writer waits in `Next`, as a serial native executor does. With several
+tasks the workers read ahead of the writer, and the pages leave in input
+order, as from the native ProjectionExec's workers.
+
+The rows before a row's compute error reach the writer before the error
+does. A failed read or a KILL fails the `Next` that waits. Close waits for
+the read that runs, as native does, and releases every charge of the run.

@@ -726,11 +726,11 @@ fn a_limit_hands_up_the_columns_its_plan_names() {
         assert!(!on.rows.is_empty());
         one_segment("picked", &on, layers.len() - 1);
     }
-    // Filtered on a column the Limit drops: the push route's.
+    // Filtered on a column the Limit drops.
     let on = fixture.sql_parity("SELECT v + 1 FROM t WHERE a > 2 LIMIT 5");
     let uppers = stacked(&on, "Projection", "Limit");
     assert_eq!(uppers.len(), 1, "{:?}", on.routes);
-    folded("push", &on, uppers[0]);
+    folded("picked", &on, uppers[0]);
     let sql = format!(
         "SELECT /*+ HASH_AGG() */ w, COUNT(v) FROM (SELECT v, w FROM {DERIVED} WHERE a > 2 LIMIT 1, 8) l GROUP BY w ORDER BY w"
     );
@@ -1133,8 +1133,7 @@ fn several_tasks_answer_the_first_error() {
 }
 
 /// A Limit counts its rows in order, which several tasks do not keep: the
-/// Projection below or above it keeps its tasks in a segment of its own,
-/// unless the push route runs the two.
+/// Projection below or above it keeps its tasks in a segment of its own.
 #[test]
 fn a_limit_and_several_tasks_record_their_cut() {
     let mut fixture = Fixture::new();
@@ -1159,14 +1158,14 @@ fn a_limit_and_several_tasks_record_their_cut() {
         assert_eq!(on.tasks(layer(&on, 1)), 1, "{list}: {:?}", on.events);
     }
     fixture.root_only = Some("gt");
-    // The push route: it charges a LIMIT every survivor of its last batch
-    // (TiForth tidb-stream/parallel.py), so RU differs by one row.
+    // RU is not compared: this Limit has its rows before the last child
+    // chunk, and the Projection's workers read ahead.
     let sql = "SELECT v, a < b FROM t WHERE a > 2 LIMIT 9";
     let [off, on] = [false, true].map(|on| fixture.run_sql(sql, on));
     agree(sql, &off, &on);
     let uppers = stacked(&on, "Projection", "Limit");
     assert_eq!(uppers.len(), 1, "{:?}", on.routes);
-    folded(sql, &on, uppers[0]);
+    two_segments(sql, &on, uppers[0], "segment.chain_tasks");
     assert_eq!(
         stacked(&on, "Limit", "Selection").len(),
         1,

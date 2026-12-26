@@ -897,8 +897,8 @@ mod child_chunk_draws {
         ))
     }
 
-    /// Reads `source` to its end as the push, window and join routes read
-    /// it: Open, every page, Close. The rows it read.
+    /// Reads `source` to its end as the window and join routes read it:
+    /// Open, every page, Close. The rows it read.
     fn read_source(source: &mut Source) -> usize {
         let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
         let schema = {
@@ -906,7 +906,7 @@ mod child_chunk_draws {
             page_schema(LogicalSchema::new(&fields).unwrap())
         };
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let outlet = Outlet::new(Arc::default());
+        let outlet = Outlet::new();
         source.open(&statement, 2).unwrap();
         let mut rows = 0;
         while let Some(page) = source.read(&schema, &memory, &statement, &outlet).unwrap() {
@@ -983,54 +983,54 @@ mod child_chunk_draws {
         }
     }
 
-    // The push route's source: the native SelectionExec's chunk, then a
-    // covered LIMIT's and a serial ProjectionExec's, each from the pool at
-    // its Open (the Projection's at the LIMIT's init cap).
+    // Under a LIMIT too: the native LimitExec's chunk, then the serial
+    // ProjectionExec's at the LIMIT's init cap (`build_limit`: its count, at
+    // most a chunk), each from the pool at its Open.
     #[test]
-    fn a_push_route_takes_its_child_chunks_as_the_native_selection_limit_and_projection() {
-        let cases = [
-            (0, None, vec![32_usize, 32]),
-            (3, None, vec![32]),
-            (0, Some(5), vec![32, 32, 5]),
-            (3, Some(5), vec![32, 32]),
-        ];
-        for (workers, limit, expected) in cases {
+    fn a_limit_route_takes_its_child_chunks_as_the_native_selection_limit_and_projection() {
+        for (count, expected) in [(5_usize, vec![32_usize, 32, 5]), (40, vec![32, 32, 32])] {
             let statement = crate::StatementMemory::default();
-            let (_, meta) = fixture(&statement);
+            let (mut binding, meta) = fixture(&statement);
+            let operator = StageOperator::Limit {
+                offset: 0,
+                count: count as u64,
+                columns: None,
+            };
+            binding.stages.insert(1, FragmentStage::new(4, operator));
             let counts = Arc::new(Counts::default());
-            let limit = limit.map(|rows: usize| (4, NonZeroUsize::new(rows).unwrap()));
             let routed = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
-            let chunks = push_chunks(workers, limit, None, &pooled_meta(&routed, &meta));
-            let mut source =
-                Source::new(Box::new(child), chunks, &Arc::default(), 0, Arc::default());
-            assert_eq!(read_source(&mut source), 64);
-            drop(source);
+            let mut fragment = binding.fragment(
+                Box::new(child),
+                pooled_meta(&routed, &meta),
+                statement.clone(),
+                1,
+                3,
+                1,
+            );
+            assert_eq!(run(&mut fragment), count, "LIMIT {count}");
+            drop(fragment);
             let native = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
-            let mut below = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
-            if let Some((_, rows)) = limit {
-                // `build_limit`: the LIMIT's init cap is its count, at most
-                // a chunk.
-                let limit_meta = ExecutorMeta::new(
-                    meta.schema().clone(),
-                    4,
-                    rows.get().min(meta.max_chunk_size()),
-                    meta.max_chunk_size(),
-                );
-                below = Box::new(crate::LimitExec::new(
-                    pooled_meta(&native, &limit_meta),
-                    0,
-                    rows.get() as u64,
-                    below,
-                ));
-            }
+            let selected = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
+            let limit_meta = ExecutorMeta::new(
+                meta.schema().clone(),
+                4,
+                count.min(meta.max_chunk_size()),
+                meta.max_chunk_size(),
+            );
+            let limited = Box::new(crate::LimitExec::new(
+                pooled_meta(&native, &limit_meta),
+                0,
+                count as u64,
+                selected,
+            ));
+            let workers = NativeCharge::workers_of(1);
             let mut native_projection =
-                projection(&pooled_meta(&native, &meta), below, &statement, workers);
-            run(native_projection.as_mut());
-            let case = format!("workers {workers}, limit {limit:?}");
-            assert_eq!(routed.draws(), native.draws(), "{case}");
-            assert_eq!(routed.capacities(), expected, "{case}");
+                projection(&pooled_meta(&native, &meta), limited, &statement, workers);
+            assert_eq!(run(native_projection.as_mut()), count, "LIMIT {count}");
+            assert_eq!(routed.draws(), native.draws(), "LIMIT {count}");
+            assert_eq!(routed.capacities(), expected, "LIMIT {count}");
         }
     }
 
@@ -1466,12 +1466,12 @@ mod child_chunk_draws {
             let (mut executor, _parent, steps) = scripted_reader();
             let ctx = crate::StmtContext::for_query();
             let pool = Arc::new(DrawnPool::default());
-            let schema = executor.meta.schema().clone();
+            let schema = two_columns();
             if partition {
                 let (binding, meta) = partition_json_window(&schema, &ctx);
                 into_partition_window_route(&mut executor, binding, pooled_meta(&pool, &meta));
             } else {
-                let (binding, meta) = row_number_window(&schema, &ctx);
+                let (binding, meta) = row_number_window(&schema, false, &ctx);
                 into_window_route(&mut executor, binding, pooled_meta(&pool, &meta));
             }
             // 40 rows: reads of 32 and 8, then the end.

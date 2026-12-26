@@ -24,18 +24,16 @@ pub(super) enum Route {
     Count,
     Projection,
     Selection,
-    Push,
     HashJoin,
     Window,
     StreamAgg,
 }
 
 impl Route {
-    const ALL: [Route; 7] = [
+    const ALL: [Route; 6] = [
         Route::Count,
         Route::Projection,
         Route::Selection,
-        Route::Push,
         Route::HashJoin,
         Route::Window,
         Route::StreamAgg,
@@ -51,7 +49,6 @@ impl Route {
             Route::Count => 'C',
             Route::Projection => 'P',
             Route::Selection => 'S',
-            Route::Push => 'U',
             Route::HashJoin => 'J',
             Route::Window => 'W',
             Route::StreamAgg => 'A',
@@ -72,7 +69,6 @@ impl RouteSet {
         Route::Count,
         Route::Projection,
         Route::Selection,
-        Route::Push,
         Route::HashJoin,
     ]);
     /// The routes that reach every node of the statement's tree that is not
@@ -126,7 +122,7 @@ impl RouteSet {
 }
 
 impl std::fmt::Debug for RouteSet {
-    /// `CPSUJWA`, one letter per route, `.` for a route not in the set.
+    /// `CPSJWA`, one letter per route, `.` for a route not in the set.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for route in Route::ALL {
             let code = if self.contains(route) {
@@ -256,8 +252,8 @@ pub(super) enum Role {
     /// workers, so its fetcher thread pulls the child.
     HashAggChild { parallel: bool },
     /// A reader that a TiForth route builds and reads itself. Examples: the
-    /// window partition route's reader, the push route's second reader, and
-    /// the COUNT/aggregate route's reader.
+    /// window partition route's reader and the COUNT/aggregate route's
+    /// reader.
     RouteReader,
     /// Child `index` of a native HashJoin. `v2`: the V2 join.
     HashJoin { index: usize, v2: bool },
@@ -296,7 +292,7 @@ pub(super) enum Role {
 /// | parent → child | grants |
 /// |---|---|
 /// | direct-column Projection → Selection | SELECTION |
-/// | direct-column Projection → Projection | SELECTION, PROJECTION, PUSH, HASHJOIN |
+/// | direct-column Projection → Projection | SELECTION, PROJECTION, HASHJOIN |
 /// | direct-column Projection → HashJoin | HASHJOIN, COUNT |
 /// | Projection → `build_projection_child` child that is a Limit | SELECTION if PROJECTION and SELECTION |
 /// | Projection → composed Selection | SELECTION if PROJECTION and SELECTION |
@@ -375,7 +371,6 @@ pub(super) fn child_edge(
                     Route::Projection,
                     granted(Route::Projection) && direct && to_projection,
                 )
-                .with_if(Route::Push, granted(Route::Push) && direct && to_projection)
                 .with_if(
                     Route::HashJoin,
                     granted(Route::HashJoin) && direct && (to_projection || to_join),

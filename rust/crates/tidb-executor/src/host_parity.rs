@@ -273,14 +273,13 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         witnesses.push((stage, owner));
     }
     for (id, operator) in opened {
-        // The push route logs no stage open of its own: its Selection and
-        // Projection run as one push executor.
-        assert!(
-            matches!(operator, "Selection" | "Projection" | "Limit" | "Window"),
+        // The window routes log no stage open.
+        assert_eq!(
+            operator, "Window",
             "{label}: unaccounted shared executor open {operator} {id}"
         );
-        actual.push("Push");
-        witnesses.push(("Push", id));
+        actual.push(operator);
+        witnesses.push((operator, id));
     }
     actual.extend(members);
     actual.sort_unstable();
@@ -1736,7 +1735,7 @@ fn selection_page_validity_switches_between_parked_pages() {
         .map(|event| value(event.as_str(), "rows=").parse::<usize>().unwrap())
         .filter(|&rows| rows != 0)
         .collect();
-    // Each handoff of the pull route is one page's survivors (or a slice of
+    // Each handoff of the fragment route is one page's survivors (or a slice of
     // them) and records which slots its page carries nullable under the
     // declared NOT NULL output.
     let handoffs: Vec<(usize, String)> = events

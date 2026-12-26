@@ -1,4 +1,4 @@
-//! A stored NULL under a declared NOT NULL column on the push Selection, the
+//! A stored NULL under a declared NOT NULL column on the Selection, the
 //! COUNT key route and the typed HashAgg route. Each page records only its
 //! physical validity; the host checks the declaration on the rows it
 //! receives (docs/requirements.md#declared-not-null-at-host-receipt). A NULL
@@ -192,14 +192,14 @@ fn rows_before_rejection_keep_types_multiplicity_and_the_declared_slot() {
     ));
 }
 
-const PUSH_ROWS: i64 = 80;
+const SELECTION_ROWS: i64 = 80;
 
 // Row 40 stores a NULL in v that `w > 0` filters; row 80 one that survives.
-fn push_v(id: i64) -> Option<i64> {
-    (id != 40 && id != PUSH_ROWS).then_some(id * 3)
+fn selection_v(id: i64) -> Option<i64> {
+    (id != 40 && id != SELECTION_ROWS).then_some(id * 3)
 }
 
-fn push_w(id: i64) -> i64 {
+fn selection_w(id: i64) -> i64 {
     if id == 40 {
         -1
     } else {
@@ -207,42 +207,40 @@ fn push_w(id: i64) -> i64 {
     }
 }
 
-/// The push route: Selection, then Projection, over a table whose handle
-/// is not a column (push refuses a PK handle). `gt` stays in TiDB.
+/// A Selection, then a Projection, in one segment. `gt` stays in TiDB.
 #[test]
-fn push_selection_checks_declared_not_null_at_receipt() {
+fn selection_checks_declared_not_null_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
-    let values = (1..=PUSH_ROWS)
+    let values = (1..=SELECTION_ROWS)
         .map(|id| {
-            let v = push_v(id).map_or("NULL".to_owned(), |v| v.to_string());
-            format!("({id},{v},{})", push_w(id))
+            let v = selection_v(id).map_or("NULL".to_owned(), |v| v.to_string());
+            format!("({id},{v},{})", selection_w(id))
         })
         .collect::<Vec<_>>()
         .join(",");
     let spec = json!({
-        "id": "receipt/push",
+        "id": "receipt/selection",
         "setup": [
-            "CREATE TABLE push_receipt (id BIGINT, v BIGINT, w BIGINT)",
-            format!("INSERT INTO push_receipt VALUES {values}"),
+            "CREATE TABLE selection_receipt (id BIGINT, v BIGINT, w BIGINT)",
+            format!("INSERT INTO selection_receipt VALUES {values}"),
         ],
-        "declare_not_null": ["push_receipt.v"],
+        "declare_not_null": ["selection_receipt.v"],
         "blacklist": ["gt", "lt", "eq"],
         "chunk_rows": 32,
     });
     let mut fixture = Fixture::new();
     fixture.setup(&spec);
     let ids = |keep: &dyn Fn(i64) -> bool| -> Vec<i64> {
-        (1..=PUSH_ROWS).filter(|&id| keep(id)).collect()
+        (1..=SELECTION_ROWS).filter(|&id| keep(id)).collect()
     };
-    // Push takes a Projection with a computed output that reports no
-    // error or warning (`can_push`): `w < 1000`, always 1 here.
-    let id_v = |id: i64| json!([id, push_v(id), 1]);
+    // `w < 1000`, always 1 here, keeps the Projection.
+    let id_v = |id: i64| json!([id, selection_v(id), 1]);
     // (SQL, expected rows, whether a NULL reaches a declared NOT NULL output)
     let cases: Vec<(&str, Vec<Value>, bool)> = vec![
         // The Selection filters row 40's NULL on w and stops before row 80.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0 AND w < 80",
-            ids(&|id| push_w(id) > 0 && id < 80)
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND w < 80",
+            ids(&|id| selection_w(id) > 0 && id < 80)
                 .into_iter()
                 .map(id_v)
                 .collect(),
@@ -250,8 +248,8 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         ),
         // The predicate reads the NULLs: `v > 0` is NULL for them.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0 AND v > 0",
-            ids(&|id| push_w(id) > 0 && push_v(id).is_some())
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND v > 0",
+            ids(&|id| selection_w(id) > 0 && selection_v(id).is_some())
                 .into_iter()
                 .map(id_v)
                 .collect(),
@@ -259,8 +257,8 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         ),
         // Row 80 survives `v > 0 OR w = 80`, but the output drops v.
         (
-            "SELECT id, w < 1000 AS x FROM push_receipt WHERE w > 0 AND (v > 0 OR w = 80)",
-            ids(&|id| push_w(id) > 0)
+            "SELECT id, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND (v > 0 OR w = 80)",
+            ids(&|id| selection_w(id) > 0)
                 .into_iter()
                 .map(|id| json!([id, 1]))
                 .collect(),
@@ -269,15 +267,15 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         // Row 80 reaches the declared NOT NULL v. Go and native return
         // [80, NULL, 1]; TiForth rejects it at receipt.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0",
-            ids(&|id| push_w(id) > 0).into_iter().map(id_v).collect(),
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0",
+            ids(&|id| selection_w(id) > 0).into_iter().map(id_v).collect(),
             true,
         ),
         // Rows 65..69 and 80 are separate runs in the last 32-row
         // input chunk. Compaction must preserve the surviving NULL.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0 AND (w < 70 OR w = 80)",
-            ids(&|id| push_w(id) > 0 && (id < 70 || id == 80))
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND (w < 70 OR w = 80)",
+            ids(&|id| selection_w(id) > 0 && (id < 70 || id == 80))
                 .into_iter()
                 .map(id_v)
                 .collect(),
@@ -286,11 +284,11 @@ fn push_selection_checks_declared_not_null_at_receipt() {
     ];
     for (sql, expected, survives) in cases {
         let observed = observe(&fixture, &spec, sql);
-        let stages: &[&str] = if enabled { &["Push"] } else { &[] };
+        let stages: &[&str] = if enabled { &["FilterProjection"] } else { &[] };
         check_shared_opens(&observed.events, stages, sql);
         if enabled && survives {
-            // The push Projection's own exit check (TiForth projection.rs,
-            // `slice_as_declared` on its declared output) stops the NULL
+            // The Projection's own exit check (TiForth projection.rs,
+            // `page_as_declared` on its declared output) stops the NULL
             // before the host's `write_page` check would.
             assert!(
                 observed.error.as_deref().is_some_and(
@@ -463,7 +461,7 @@ fn check_grouped(label: &str, case: &GroupedCase, observed: &Observed, enabled: 
         );
         if let Rejection::Output(_) = rejection {
             // In particular, typed ANY_VALUE(v) hands the NULL to write_page.
-            // It must not claim that a push Projection rejected its own output.
+            // It must not claim that a Projection rejected its own output.
             assert!(
                 !observed
                     .error
@@ -1148,8 +1146,8 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
         // The LIMIT over the window is a segment of its own.
         let stages: &[&str] = match (enabled, sql.contains("LIMIT")) {
             (false, _) => &[],
-            (true, false) => &["Push"],
-            (true, true) => &["Push", "Limit"],
+            (true, false) => &["Window"],
+            (true, true) => &["Window", "Limit"],
         };
         check_shared_opens(&observed.events, stages, &sql);
         assert_eq!(

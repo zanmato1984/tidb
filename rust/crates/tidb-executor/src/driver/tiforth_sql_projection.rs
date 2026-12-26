@@ -326,19 +326,6 @@ impl StageOperator {
         }
     }
 
-    /// Whether the push route can run it.
-    fn can_push(&self) -> bool {
-        match self {
-            Self::Selection { .. } => !self.may_report(),
-            Self::Limit { .. } => true,
-            Self::Projection {
-                outputs,
-                requirements,
-                ..
-            } => pushes_outputs(outputs, requirements),
-        }
-    }
-
     /// Whether an expression it evaluates may report a condition.
     fn may_report(&self) -> bool {
         match self {
@@ -517,18 +504,6 @@ enum PlannedOperator {
     },
 }
 
-/// Whether the push route can run a Projection of `outputs`.
-fn pushes_outputs(
-    outputs: &[(String, BoundExpression)],
-    requirements: &FunctionRequirements,
-) -> bool {
-    requirements.services().is_empty()
-        && !requirements.may_suspend()
-        && outputs
-            .iter()
-            .all(|(_, expr)| expr.references_column() && !expr.may_report())
-}
-
 impl PlannedBinding {
     /// Whether a fragment of it can open again for each outer row, task or
     /// iteration: it depends on no session effect and never suspends.
@@ -541,14 +516,6 @@ impl PlannedBinding {
     /// `Binding::projection_config`), be it a session effect or not.
     pub(super) fn on_one_task(&self) -> bool {
         !self.requirements.services().is_empty()
-    }
-
-    /// As [`StageOperator::can_push`].
-    fn can_push(&self) -> bool {
-        match &self.operator {
-            PlannedOperator::Selection { .. } => !self.may_report(),
-            PlannedOperator::Projection { outputs } => pushes_outputs(outputs, &self.requirements),
-        }
     }
 
     /// Whether an expression it evaluates may report a condition (a warning
@@ -847,17 +814,12 @@ pub(super) enum FragmentReopen {
 
 /// The executor of a fragment segment, its `members` root first, over
 /// `child`, its built native input, for an execution of `ctx`'s statement
-/// (#refine:#189). A Projection over a Selection, or over a Limit without
-/// OFFSET over a Selection, over a TiKV reader the fragment can read
-/// directly runs the push route when the statement's policy takes it
-/// (`push`) and nothing reopens it. A fragment with a Limit runs one task.
-/// Records the segment's route receipt.
-#[allow(clippy::too_many_arguments)]
+/// (#refine:#189). A fragment with a Limit runs one task. Records the
+/// segment's route receipt.
 pub(super) fn lower_fragment(
     members: &[FragmentMember<'_>],
-    mut child: Box<dyn Executor>,
+    child: Box<dyn Executor>,
     reopen: Option<FragmentReopen>,
-    push: bool,
     chain_cut: Option<&'static str>,
     ctx: &crate::StmtContext,
     state: &mut BuildState,
@@ -883,66 +845,6 @@ pub(super) fn lower_fragment(
     let parameters = fragment_parameters(members, &ctx.statement_memory())?;
     let folded: Vec<&PhysicalPlan> = members.iter().skip(1).map(|(plan, _)| *plan).collect();
     let boundary = Arc::<Boundary>::default();
-    // The push route's Limit counts rows from the first: no OFFSET.
-    let push_limit = match members {
-        [(PhysicalPlan::Projection(_), _), (PhysicalPlan::Selection(_), _)] => Some(None),
-        [(PhysicalPlan::Projection(_), _), (limit @ PhysicalPlan::Limit(physical), _), (PhysicalPlan::Selection(_), _)]
-            if physical.offset == 0 =>
-        {
-            usize::try_from(physical.count)
-                .ok()
-                .and_then(NonZeroUsize::new)
-                .map(|rows| Some((limit.id(), rows)))
-        }
-        _ => None,
-    };
-    if let (Some(push_limit), Some((selection, _))) = (push_limit, members.last()) {
-        let push = push
-            && reopen.is_none()
-            && binding.correlated.is_none()
-            && parameters.is_empty()
-            && !ctx.is_prepared_execution()
-            && binding.can_push();
-        if push && pushes_reader(selection, child.as_mut()) {
-            let native_workers =
-                super::native_projection_workers(root, output.max_chunk_size(), ctx, state);
-            let native = super::tiforth_tasks::tiforth_tasks(
-                super::tiforth_tasks::NativeWorkers::Projection(native_workers),
-            );
-            let mut executor = tiforth_sql_push::executor(
-                binding,
-                child,
-                native.tasks.get(),
-                native.ordered,
-                native_workers,
-                output,
-                ctx,
-                input_id,
-                root.id(),
-                push_limit,
-                &boundary,
-            );
-            let selection_stats = state.segment_stats(selection.id());
-            let limit_stats = push_limit.and_then(|(limit, _)| state.segment_stats(limit));
-            executor.cover(selection_stats.clone(), limit_stats.clone());
-            let executor = super::tiforth_route_stats::RouteStats::default()
-                .segment(selection_stats)
-                .segment(limit_stats)
-                .projection_concurrency(state, root.id(), native_workers)
-                .boundary(state, &ctx.statement_memory(), root.id(), &boundary)
-                .wrap(executor);
-            state.decisions.delegated(root, &folded);
-            if let Some(cause) = chain_cut {
-                state.decisions.segment_cut(root, cause);
-            }
-            return Ok(checked_executor_with_stats(
-                executor,
-                ctx.statement_memory(),
-                state.covered_stats(root.id()),
-                state.decisions.take(root, &ctx.statement_memory()),
-            ));
-        }
-    }
     let covered = binding.cover(|id| state.segment_stats(id));
     let mut route = super::tiforth_route_stats::RouteStats::default();
     for stats in covered {
@@ -1285,63 +1187,6 @@ fn bind_projection_traced(
     }))
 }
 
-/// Whether the push route can read `child`, the reader below `plan`.
-fn pushes_reader(plan: &PhysicalPlan, child: &mut dyn Executor) -> bool {
-    reads_pushable_scan(plan)
-        && child
-            .union_scan_reader()
-            .and_then(|reader| reader.downcast_ref::<crate::table_reader::TableReaderExecutor>())
-            .is_some_and(|reader| reader.supports_tiforth_input())
-}
-
-/// Whether the push route can read the reader below `plan` directly.
-fn reads_pushable_scan(plan: &PhysicalPlan) -> bool {
-    let scan = || {
-        let PhysicalPlan::TableReader(reader) = only_child(plan).ok()? else {
-            return None;
-        };
-        let mut storage_plan = reader.table_plan.as_deref()?;
-        if matches!(storage_plan, PhysicalPlan::Selection(_)) {
-            // The host reader still executes its pushed predicate. The local
-            // fragment sees exactly the reader's filtered output layout.
-            storage_plan = only_child(storage_plan).ok()?;
-        }
-        let PhysicalPlan::TableScan(scan) = storage_plan else {
-            return None;
-        };
-        let table = scan.table.as_ref()?.read();
-        Some(
-            reader.store_type == tidb_kv::store_type::StoreType::TiKv
-                && !scan.is_partition
-                && scan.dynamic_partition_access.is_none()
-                && scan.group_by_col_idxs.is_empty()
-                && !table.pk_is_handle
-                && !table.is_common_handle,
-        )
-    };
-    scan().unwrap_or(false)
-}
-
-/// Whether [`lower_fragment`] pushes `limit`, a Limit between a Projection
-/// and `selection`, each with its binding: the push route counts a Limit's
-/// rows across its tasks, where a pulled fragment runs one.
-pub(super) fn pushes_limit(
-    projection: &PlannedBinding,
-    limit: &PhysicalPlan,
-    selection: &PlannedBinding,
-    ctx: &crate::StmtContext,
-) -> bool {
-    let PhysicalPlan::Limit(physical) = limit else {
-        return false;
-    };
-    physical.offset == 0
-        && physical.count > 0
-        && !ctx.is_prepared_execution()
-        && projection.can_push()
-        && selection.can_push()
-        && only_child(limit).is_ok_and(reads_pushable_scan)
-}
-
 /// Whether the statement's memory gives TiForth pages a budget, noting why
 /// not. The routes run as many tasks as the native executor they replace has
 /// workers (#refine:#49 B2 PR3), so they are taken at any executor and
@@ -1524,14 +1369,6 @@ impl Binding {
         run(input).map_err(|error| error.to_string())
     }
 
-    /// The columns the one Limit of a push fragment hands up, if it has one.
-    fn pushed_limit_columns(&self) -> LimitColumns {
-        self.stages.iter().find_map(|stage| match &stage.operator {
-            StageOperator::Limit { columns, .. } => columns.clone(),
-            _ => None,
-        })
-    }
-
     /// For a segment of Limits alone, the columns of its native `input` ones
     /// each stage hands up, from the lowest: no stage computes a column, so
     /// the host hands up its own chunks' (`OwnRows`) and TiForth counts
@@ -1614,37 +1451,7 @@ impl Binding {
             .collect()
     }
 
-    /// The Selection below the Projection of a push fragment, whose members
-    /// are the two, with at most a Limit between them.
-    fn pushed(
-        &self,
-    ) -> Option<(
-        &FragmentStage,
-        &[BoundExpression],
-        &[(String, BoundExpression)],
-    )> {
-        let (selection, projection) = match self.stages.as_slice() {
-            [selection, projection] => (selection, projection),
-            [selection, FragmentStage {
-                operator: StageOperator::Limit { .. },
-                ..
-            }, projection] => (selection, projection),
-            _ => return None,
-        };
-        match (&selection.operator, &projection.operator) {
-            (
-                StageOperator::Selection { predicate },
-                StageOperator::Projection { outputs, .. },
-            ) => Some((selection, predicate, outputs)),
-            _ => None,
-        }
-    }
-
-    fn can_push(&self) -> bool {
-        self.pushed().is_some() && self.stages.iter().all(|stage| stage.operator.can_push())
-    }
-
-    /// The pull route's tasks: as many as the native ProjectionExecs its
+    /// The fragment route's tasks: as many as the native ProjectionExecs its
     /// Projections stand for have workers (`tiforth_tasks`), the most of
     /// them, but one with a Limit, which counts its rows in order, and for a
     /// Projection TiForth runs on its ordered lane only. A correlated
@@ -1773,7 +1580,7 @@ impl Binding {
         }))
     }
 
-    /// The pull route at `tasks` BP tasks: 1 for a Selection, whose native
+    /// The fragment route at `tasks` BP tasks: 1 for a Selection, whose native
     /// executor is serial. Its conversions count in `boundary`.
     pub(super) fn executor(
         self,
@@ -1994,27 +1801,12 @@ impl NativeCharge {
         }
     }
 
-    /// The floor at Open, and the floor the first Next sets. `child`: the
-    /// executor below the route. `child_chunk`: on the serial path, the
-    /// bytes of the native child chunk as opened, when the route does not
-    /// hold that chunk itself; 0 when it does, its chunk being live bytes
-    /// that change as the native one's do.
-    pub(super) fn floors(
-        self,
-        child: &dyn Executor,
-        child_chunk: i64,
-        meta: &ExecutorMeta,
-    ) -> (i64, Option<i64>) {
-        self.floors_over(
-            || tidb_executor_internal_exec::new_first_chunk(child).memory_usage(),
-            child_chunk,
-            meta,
-        )
-    }
-
-    /// [`Self::floors`] over a native child whose `new_first_chunk` takes
-    /// `first_chunk` bytes.
-    fn floors_over(
+    /// The floor at Open, and the floor the first Next sets. `first_chunk`:
+    /// the bytes the native child's `new_first_chunk` takes. `child_chunk`:
+    /// on the serial path, the bytes of the native child chunk as opened,
+    /// when the route does not hold that chunk itself; 0 when it does, its
+    /// chunk being live bytes that change as the native one's do.
+    fn floors(
         self,
         first_chunk: impl FnOnce() -> i64,
         child_chunk: i64,
@@ -3338,7 +3130,6 @@ impl RetainedSqlPage {
 }
 
 struct SqlProjectionPipe {
-    push: bool,
     projection: Projection<TiForthTypes>,
     statement: crate::StatementMemory,
     outputs: Arc<ProjectionOutputMemory>,
@@ -3347,23 +3138,6 @@ struct SqlProjectionPipe {
     // Per BP task: the Projection handed on the rows before a row's error
     // (#refine:#187) and raises that error when BP re-enters it with `None`.
     ahead_of_error: Vec<AtomicBool>,
-}
-
-// The push receipt distinguishes Projection's exit from the host's later
-// write_page check. Retain the original text only for a push program error.
-// A kernel failure with Go text stays typed for `window::diagnostic_error`.
-fn projection_diagnostic(push: bool, error: ArrowError) -> ArrowError {
-    let (true, ArrowError::ExternalError(cause)) = (push, &error) else {
-        return error;
-    };
-    match cause.downcast_ref::<ProgramError>() {
-        Some(ProgramError::MissingInput) => {
-            ArrowError::ComputeError("projection needs input".into())
-        }
-        Some(_) if go_kernel_text(&error).is_some() => error,
-        Some(program) => ArrowError::ComputeError(format!("expression projection: {program:?}")),
-        None => error,
-    }
 }
 
 /// The variant of a BP output, for an error that names it.
@@ -3408,18 +3182,12 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
         if input.is_none() && ahead_of_error.swap(false, Ordering::Relaxed) {
             // The rows before the error went on; the Projection now raises
             // it, unless a later operator settled it.
-            return self
-                .projection
-                .pipe(ctx, thread, None)
-                .map_err(|error| projection_diagnostic(self.push, error));
+            return self.projection.pipe(ctx, thread, None);
         }
         let (mut input, handoff, (input_bytes, input_columns)) = match input {
             Some(batch) => {
                 if pending_input.lock().unwrap().is_some() {
-                    return Err(projection_diagnostic(
-                        self.push,
-                        ProgramError::PendingBatch.into(),
-                    ));
+                    return Err(ProgramError::PendingBatch.into());
                 }
                 let objects = metadata_bytes(batch.page());
                 let metadata = retain(objects.0, PROJECTION_INPUT_OBJECTS)?;
@@ -3433,17 +3201,16 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
                 )
             }
             None => {
-                let input = pending_input.lock().unwrap().take().ok_or_else(|| {
-                    projection_diagnostic(self.push, ProgramError::MissingInput.into())
-                })?;
+                let input = pending_input
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or(ProgramError::MissingInput)?;
                 let objects = metadata_bytes(&input.batch);
                 (input, None, objects)
             }
         };
-        let progress = self
-            .projection
-            .pipe(ctx, thread, handoff)
-            .map_err(|error| projection_diagnostic(self.push, error))?;
+        let progress = self.projection.pipe(ctx, thread, handoff)?;
         let (output, ahead) = match progress {
             OpOutput::PipeEven(output) => (output, false),
             // The rows before a row's error, carrying it (#refine:#187).
@@ -3482,8 +3249,8 @@ impl PipeOperator<TiForthTypes> for SqlProjectionPipe {
     }
 }
 
-/// A pipe of a run of several tasks (the pull or the push route) whose
-/// failure fails the run in the order of the inputs (`host_run::InputOrderedFailure`): the native
+/// A pipe of a run of several tasks whose failure fails the run in the
+/// order of the inputs (`host_run::InputOrderedFailure`): the native
 /// ProjectionExec takes its workers' outputs in input order, so it returns
 /// the error of the earliest input that failed, whichever failed first. The
 /// error is the one its own task reported (`host_run::with_task_errors`):
@@ -3492,11 +3259,8 @@ struct InputOrderedPipe {
     inner: SharedPipeOp<TiForthTypes>,
     failure: host_run::InputOrderedFailure,
     statement: crate::StatementMemory,
-    // The route's slot for a reported error no task kept (the push route,
-    // whose calls report no condition, has none).
-    sql_error: Option<Arc<Mutex<Option<tidb_terror::MysqlError>>>>,
-    // What the route makes of a pipe's own error.
-    error: fn(&crate::StatementMemory, ArrowError) -> ExecError,
+    // The route's slot for a reported error no task kept.
+    sql_error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
     // Per BP task: its failure, waiting for its input's turn.
     failing: Vec<Mutex<Option<SpillFuture<()>>>>,
 }
@@ -3520,22 +3284,20 @@ impl InputOrderedPipe {
         tasks: usize,
         failure: &host_run::InputOrderedFailure,
         statement: &crate::StatementMemory,
-        sql_error: Option<&Arc<Mutex<Option<tidb_terror::MysqlError>>>>,
-        error: fn(&crate::StatementMemory, ArrowError) -> ExecError,
-    ) -> Result<Vec<SharedPipeOp<TiForthTypes>>, ExecError> {
-        Ok(pipes
+        sql_error: &Arc<Mutex<Option<tidb_terror::MysqlError>>>,
+    ) -> Vec<SharedPipeOp<TiForthTypes>> {
+        pipes
             .into_iter()
             .map(|inner| -> SharedPipeOp<TiForthTypes> {
                 Arc::new(Self {
                     inner,
                     failure: failure.clone(),
                     statement: statement.clone(),
-                    sql_error: sql_error.cloned(),
-                    error,
+                    sql_error: sql_error.clone(),
                     failing: (0..tasks).map(|_| Mutex::default()).collect(),
                 })
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -3591,21 +3353,17 @@ impl InputOrderedPipe {
             let (piped, reported) = host_run::with_task_errors(|| call(ctx));
             let error = match piped {
                 Ok(output) => {
-                    if let (Some(error), Some(slot)) = (reported, &self.sql_error) {
-                        *slot.lock().unwrap() = Some(error);
+                    if let Some(error) = reported {
+                        *self.sql_error.lock().unwrap() = Some(error);
                     }
                     return Ok(output);
                 }
                 Err(error) => error,
             };
             let error = reported
-                .or_else(|| {
-                    self.sql_error
-                        .as_ref()
-                        .and_then(|slot| slot.lock().unwrap().take())
-                })
+                .or_else(|| self.sql_error.lock().unwrap().take())
                 .map(ExecError::Mysql)
-                .unwrap_or_else(|| (self.error)(&self.statement, error));
+                .unwrap_or_else(|| run_error(&self.statement, error));
             *failing = Some(self.failure.fail(thread, error));
         }
         let future = failing.as_mut().expect("a failed task");
@@ -4418,7 +4176,68 @@ struct SqlFragment {
     tasks: usize,
     // Tests: called on each input of the Selection and of the Projection.
     #[cfg(test)]
-    hooks: tiforth_sql_push::TestHooks,
+    hooks: TestHooks,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    selection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
+    projection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
+    // The Projection returns to BP after this many rows.
+    projection_rows: Option<NonZeroUsize>,
+}
+
+#[cfg(test)]
+fn hooked(
+    pipe: SharedPipeOp<TiForthTypes>,
+    hook: Option<&Arc<dyn Fn(&Batch) + Send + Sync>>,
+) -> SharedPipeOp<TiForthTypes> {
+    match hook {
+        Some(hook) => Arc::new(HookPipe {
+            inner: pipe,
+            hook: hook.clone(),
+        }),
+        None => pipe,
+    }
+}
+
+/// Tests: runs `hook` on each input of the wrapped pipe before it.
+#[cfg(test)]
+struct HookPipe {
+    inner: SharedPipeOp<TiForthTypes>,
+    hook: Arc<dyn Fn(&Batch) + Send + Sync>,
+}
+
+#[cfg(test)]
+impl PipeOperator<TiForthTypes> for HookPipe {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        if let Some(page) = &input {
+            (self.hook)(page);
+        }
+        self.inner.pipe(ctx, task, input)
+    }
+
+    fn has_drain(&self) -> bool {
+        self.inner.has_drain()
+    }
+
+    fn drain(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        self.inner.drain(ctx, task)
+    }
 }
 
 /// The statement snapshot every TiForth task of this statement evaluates
@@ -5011,7 +4830,7 @@ impl SqlFragment {
                     full_reads |= at > 0;
                     let pipe: SharedPipeOp<TiForthTypes> = Arc::new(pipe);
                     #[cfg(test)]
-                    let pipe = tiforth_sql_push::hooked(pipe, self.hooks.selection.as_ref());
+                    let pipe = hooked(pipe, self.hooks.selection.as_ref());
                     pipe
                 }
                 // One instance for this round: its tasks share its counts.
@@ -5051,14 +4870,13 @@ impl SqlFragment {
                     ));
                     let pipe: SharedPipeOp<TiForthTypes> = Arc::new(SqlProjectionPipe {
                         projection,
-                        push: false,
                         statement: self.statement.clone(),
                         outputs: delivered.clone(),
                         pending_input: (0..tasks).map(|_| Mutex::default()).collect(),
                         ahead_of_error: (0..tasks).map(|_| AtomicBool::new(false)).collect(),
                     });
                     #[cfg(test)]
-                    let pipe = tiforth_sql_push::hooked(pipe, self.hooks.projection.as_ref());
+                    let pipe = hooked(pipe, self.hooks.projection.as_ref());
                     pipe
                 }
             };
@@ -5153,12 +4971,19 @@ impl SqlFragment {
             if taken(at) != ChildChunk::Pooled {
                 continue;
             }
+            let rows = match stages[..at].last().map(|below| &below.operator) {
+                // As `limit_meta`.
+                Some(StageOperator::Limit { count, .. }) => {
+                    (*count).min(self.meta.max_chunk_size() as u64) as usize
+                }
+                _ => self.meta.init_cap(),
+            };
             child_chunks = match self.binding.below(at) {
-                None => child_chunks.holding(&self.meta, [ChunkCap::Rows(self.meta.init_cap())]),
+                None => child_chunks.holding(&self.meta, [ChunkCap::Rows(rows)]),
                 Some(below) => child_chunks.holding_typed(
                     &self.meta,
                     below.meta.ret_field_types().to_vec(),
-                    self.meta.init_cap(),
+                    rows,
                 ),
             };
         }
@@ -5221,7 +5046,7 @@ impl SqlFragment {
             });
             let (open, first_next) = match stages[at].operator {
                 StageOperator::Projection { .. } => {
-                    NativeCharge::of(stages[at].native_workers, projection_meta(at)).floors_over(
+                    NativeCharge::of(stages[at].native_workers, projection_meta(at)).floors(
                         || match below {
                             Some(below) => below.meta.new_first_chunk().memory_usage(),
                             None => tidb_executor_internal_exec::new_first_chunk(child.child())
@@ -5332,9 +5157,8 @@ impl SqlFragment {
                 tasks,
                 &host.input_ordered_failure(),
                 &self.statement,
-                Some(&self.sql_error),
-                run_error,
-            )?
+                &self.sql_error,
+            )
         } else {
             pipes
         };
@@ -5707,32 +5531,6 @@ impl Executor for SqlFragment {
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
-
-    #[test]
-    fn only_push_restores_projection_program_diagnostics() {
-        assert_eq!(
-            projection_diagnostic(true, ProgramError::MissingInput.into()).to_string(),
-            "Compute error: projection needs input",
-        );
-        assert_eq!(
-            projection_diagnostic(true, ProgramError::PendingBatch.into()).to_string(),
-            "Compute error: expression projection: PendingBatch",
-        );
-        let ArrowError::ExternalError(cause) =
-            projection_diagnostic(false, ProgramError::MissingInput.into())
-        else {
-            panic!("pull must retain the typed cause");
-        };
-        assert!(matches!(
-            cause.downcast_ref::<ProgramError>(),
-            Some(ProgramError::MissingInput)
-        ));
-        let native = ArrowError::ExternalError(Box::new(std::io::Error::other("native")));
-        let ArrowError::ExternalError(cause) = projection_diagnostic(true, native) else {
-            panic!("push must retain a non-program cause");
-        };
-        assert!(cause.is::<std::io::Error>());
-    }
 
     #[test]
     fn integer_warning_precision_counts_original_runes_and_keeps_bytes() {

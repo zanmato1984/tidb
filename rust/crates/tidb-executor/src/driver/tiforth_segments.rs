@@ -538,8 +538,7 @@ struct Open {
 ///   such a Projection, or a HashAgg of several input tasks, over a Limit.
 ///   The tasks would reach TiForth's Limit in no order, and it counts rows
 ///   as they come; one task would take the native workers' parallelism
-///   away. The push route counts them across its tasks
-///   ([`tiforth_sql_projection::pushes_limit`]).
+///   away.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
 /// - `segment.chain_session`: a Projection that depends on a session effect
@@ -1202,7 +1201,6 @@ impl Cutter<'_> {
                 && !binding.on_one_task()
                 && open.has_limit()
                 && !open.has_aggregate()
-                && !self.pushes_limit(plan, binding, open)?
             {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
@@ -1214,34 +1212,6 @@ impl Cutter<'_> {
             output,
             cut: None,
         }))
-    }
-
-    /// Whether `plan`, a Projection bound as `projection`, and the members
-    /// of `open` run as one push fragment.
-    fn pushes_limit(
-        &self,
-        plan: &PhysicalPlan,
-        projection: &tiforth_sql_projection::PlannedBinding,
-        open: &Open,
-    ) -> Result<bool, DriverError> {
-        let [Member {
-            bound: BoundMember::Selection(selection),
-            ..
-        }, Member {
-            bound: BoundMember::Limit { .. },
-            ..
-        }] = open.members.as_slice()
-        else {
-            return Ok(false);
-        };
-        Ok(self.inputs.role == StatementRole::Query
-            && open.reopen.is_none()
-            && tiforth_sql_projection::pushes_limit(
-                projection,
-                only_child(plan)?,
-                selection,
-                self.ctx,
-            ))
     }
 
     /// The HashAgg `plan` over the members of `open`, which become its input
@@ -1790,11 +1760,6 @@ pub(super) fn lower(
             .fragment(root)
             .ok_or_else(|| internal("a TiForth segment folds over no HashAgg"))?;
         let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
-        let push = segment
-            .cut
-            .as_any()
-            .downcast_ref::<CutInputs>()
-            .is_some_and(|inputs| inputs.role == StatementRole::Query);
         let reopen = match reopen {
             Some(Reopen::ApplyInner) => Some(tiforth_sql_projection::FragmentReopen::ApplyInner),
             Some(Reopen::CteRecursive) => {
@@ -1811,7 +1776,6 @@ pub(super) fn lower(
             &members,
             child,
             reopen,
-            push,
             segment.chain_cut,
             ctx,
             state,

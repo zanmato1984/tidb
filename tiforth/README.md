@@ -51,6 +51,6 @@ A test process may set these too:
 
 ## Further reading
 
-- [Planned projection, selection and push binding](docs/sql-binding.md)
+- [Planned projection and selection binding](docs/sql-binding.md)
 - The host-test runners, fixtures and comparators stay in TiForth under
   `tests/host-parity/host-tests/tidb*`.
