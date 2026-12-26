@@ -224,7 +224,9 @@ enum Planning {
 /// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
 /// | page budget (the statement not registered with the memory arbitrator) | snapshot | Without it a route takes no page (R16). |
 /// | `tidb_hash_join_v2` | snapshot | It decides which HashJoin child the shared pool pulls (R12). |
-/// | parameter and deferred constant types, whether each value is NULL, and whether an error text can name it | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. The text names each execution's own value (`with_parameter_values`). |
+/// | parameter and deferred constant types, whether each value is NULL, and whether an error text can name it | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. The text names each execution's own value (`with_parameter_values`). A COUNT of one binds by whether it is NULL. |
+/// | APPROX_PERCENTILE's percentage | snapshot | The bound aggregate holds it. |
+/// | `group_concat_max_len` | execution | A HashAgg with a GROUP_CONCAT binds for each execution. |
 /// | session time zone | snapshot | TiForth binds a HashAgg's TIMESTAMP keys in it (`HashAgg::bind`). |
 #[cfg(feature = "tiforth")]
 #[derive(Debug, PartialEq)]
@@ -248,6 +250,8 @@ pub(super) struct CutInputs {
     /// (`tiforth_binding::parameter_types`); `None` before the execution
     /// that planned the plan planned its calls over them.
     parameters: Option<Vec<tidb_expr::tiforth_binding::BoundParameter>>,
+    /// The percentage of each APPROX_PERCENTILE.
+    percentages: Vec<tidb_datatype::Datum>,
     /// Parameters bind as literals: the plan is not cached (Go
     /// `SetSkipPlanCache`), so its planning is this execution's.
     literal_parameters: bool,
@@ -262,8 +266,8 @@ impl CutInputs {
         planning: Planning,
     ) -> Self {
         let gates = native_hash_agg(&[], ctx).gates;
-        let mut parameters = Vec::new();
-        collect_parameter_types(plan, ctx, &mut parameters);
+        let (mut parameters, mut percentages) = (Vec::new(), Vec::new());
+        collect_values(plan, ctx, &mut parameters, &mut percentages);
         let has_parameters = !parameters.is_empty();
         let mut recursive_entries = Vec::new();
         collect_recursive_entries(plan, ctx, role, &mut false, &mut recursive_entries);
@@ -284,6 +288,7 @@ impl CutInputs {
             time_zone: ctx.session_zone(),
             recursive_entries,
             parameters: (planning == Planning::Execution || !has_parameters).then_some(parameters),
+            percentages,
             literal_parameters: has_parameters && ctx.skip_plan_cache(),
         }
     }
@@ -297,20 +302,34 @@ impl TiForthCut for CutInputs {
 }
 
 /// How the parameters and deferred constants of `plan`'s Projections,
-/// Selections and joins bind, its CTE parts' and Shuffle data
-/// sources' included.
+/// Selections, HashAggs and joins bind, and the HashAggs' percentages, its
+/// CTE parts' and Shuffle data sources' included.
 #[cfg(feature = "tiforth")]
-fn collect_parameter_types(
+fn collect_values(
     plan: &PhysicalPlan,
     ctx: &crate::StmtContext,
     types: &mut Vec<tidb_expr::tiforth_binding::BoundParameter>,
+    percentages: &mut Vec<tidb_datatype::Datum>,
 ) {
+    use tidb_expression_aggregation::names::APPROX_PERCENTILE;
+
     match plan {
         PhysicalPlan::Projection(projection) => {
             tidb_expr::tiforth_binding::parameter_types(&projection.exprs, types);
         }
         PhysicalPlan::Selection(selection) => {
             tidb_expr::tiforth_binding::parameter_types(&selection.conditions, types);
+        }
+        PhysicalPlan::HashAgg(agg) => {
+            tidb_expr::tiforth_binding::parameter_types(&agg.group_by_items, types);
+            for call in &agg.agg_funcs {
+                tidb_expr::tiforth_binding::parameter_types(&call.base.args, types);
+                if let (APPROX_PERCENTILE, Some(Expression::Constant(percentage))) =
+                    (call.base.name.as_str(), call.base.args.get(1))
+                {
+                    percentages.push(percentage.value.clone());
+                }
+            }
         }
         _ => {
             let lists = JoinNode::of(plan, ctx).map(|join| join.condition_lists());
@@ -320,7 +339,7 @@ fn collect_parameter_types(
         }
     }
     for part in parts(plan) {
-        collect_parameter_types(part, ctx, types);
+        collect_values(part, ctx, types, percentages);
     }
 }
 

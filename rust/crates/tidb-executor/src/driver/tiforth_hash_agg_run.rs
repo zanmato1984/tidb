@@ -727,12 +727,13 @@ pub(super) struct ValueColumns {
 }
 
 impl ValueColumns {
-    /// Reads `values` for the opening that starts now.
-    pub(super) fn new(values: &InputValues, memory: HostMemory) -> Self {
+    /// Reads `row`, this execution's `values`, for the opening that starts
+    /// now.
+    pub(super) fn new(values: &InputValues, row: &[InputValue], memory: HostMemory) -> Self {
         let fields = values.schema.fields();
-        let child = fields.len() - values.values.len();
+        let child = fields.len() - values.len();
         Self {
-            row: values.values.iter().map(InputValue::open).collect(),
+            row: row.iter().map(InputValue::open).collect(),
             memory,
             schema: Arc::new(arrow_schema::Schema::new(fields[child..].to_vec())),
             aliases: (0..fields.len())
@@ -747,10 +748,7 @@ impl ValueColumns {
         if let Some(constants) = self.constants.get() {
             return Ok(constants);
         }
-        let values = self.values.values.iter().zip(&self.row);
-        let columns = values
-            .map(|(value, read)| value.column(read, &self.memory))
-            .collect::<Result<_, _>>()?;
+        let columns = self.values.columns(&self.row, &self.memory)?;
         let page = RecordBatch::try_new(self.schema.clone(), columns)?;
         Ok(self.constants.get_or_init(|| page))
     }
