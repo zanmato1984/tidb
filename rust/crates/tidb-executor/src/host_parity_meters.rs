@@ -2073,6 +2073,9 @@ fn shuffle_run_on(
         }
     };
     let memory = ctx.statement_memory();
+    // Recorded, each grant is charged alone: the peak holds none of the
+    // bytes a thread charges ahead (`tidb-tiforth-statement`, `Lane`).
+    tidb_tiforth_statement::host_parity_record_grants(&memory);
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let mut rs = crate::driver::open_query_meta_stmt_with_physical(
         &query,
@@ -2111,6 +2114,7 @@ fn shuffle_run_on(
     let peak = memory.stmt_tracker().max_consumed();
     rs.finish().unwrap();
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
     memory.finish_statement();
     ShuffleRun {
         rows,
@@ -2278,6 +2282,9 @@ fn partition_window_route_at_one_task() {
     // eeb096888f), the barrier waits on no read (the reads ended before the
     // first output page), no read keeps a result chunk and no Next fills a
     // page ahead.
+    // 180472 with TiForth #203 and #264: 224 B less, not traced to a block.
+    // The bytes a thread charges ahead since #264 are not in it, as
+    // `shuffle_run` records the grants; with them the peak was 189271.
     // The native run's peak for the same statement (switch off), and the
     // routed/native ratio, for the #229 memory comparison (not asserted).
     println!(
@@ -2286,7 +2293,7 @@ fn partition_window_route_at_one_task() {
         native.peak,
         route.peak as f64 / native.peak as f64
     );
-    assert_eq!(route.peak, 180696);
+    assert_eq!(route.peak, 180472);
 }
 
 /// One run of a plain window route's statement, or of the same statement
@@ -2349,6 +2356,9 @@ fn window_peak_run(
         (i64::from(window_plan.id()), i64::from(reader.id()))
     };
     let memory = ctx.statement_memory();
+    // Recorded, each grant is charged alone: the peak holds none of the
+    // bytes a thread charges ahead (`tidb-tiforth-statement`, `Lane`).
+    tidb_tiforth_statement::host_parity_record_grants(&memory);
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     crate::driver::kept_read_probe::start();
     let mut rs = crate::driver::open_query_meta_stmt_with_physical(
@@ -2390,6 +2400,7 @@ fn window_peak_run(
     rs.finish().unwrap();
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     let kept = crate::driver::kept_read_probe::take();
+    let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
     memory.finish_statement();
     WindowPeakRun {
         rows,
