@@ -19,7 +19,7 @@ use tidb_sessionctx::advisory_lock_state::{
 use tidb_sqlkiller::KillSignal;
 use tidb_txnkv::rpc::UnaryCancellation;
 use tiforth_expression::{CompiledExpressions, LocalHost, RowInvocation};
-use tiforth_functions::scalar::{EvalBudget, EvalProgress};
+use tiforth_functions::scalar::EvalProgress;
 use tiforth_types::LogicalSchema;
 
 use super::{install, AdvisoryLockError, Arc, Mutex, NativeFunctionContext, RowResources, Scalar};
@@ -144,7 +144,6 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
         },
     );
 
-    let mut budget = EvalBudget::unlimited();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -152,8 +151,8 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
     let acquired = runtime.block_on(async {
         tokio::time::timeout(
             DEADLINE,
-            poll_fn(|task| match run_a.advance(&mut budget, task) {
-                Ok(EvalProgress::Waiting | EvalProgress::Yielded) => Poll::Pending,
+            poll_fn(|task| match run_a.advance(task) {
+                Ok(EvalProgress::Waiting) => Poll::Pending,
                 result => Poll::Ready(result.unwrap()),
             }),
         )
@@ -166,7 +165,7 @@ fn shared_native_advisory_plan_keeps_cancel_and_late_grant_in_its_own_context() 
     ));
     assert_eq!(locks_a.owner(LOCK), Some(41));
 
-    let progress_b = run_b.advance(&mut budget, &mut Context::from_waker(Waker::noop()));
+    let progress_b = run_b.advance(&mut Context::from_waker(Waker::noop()));
     assert!(matches!(progress_b.unwrap(), EvalProgress::Waiting));
     waiting.recv_timeout(DEADLINE).unwrap();
     assert!(memory_b.bytes_consumed() > 0);

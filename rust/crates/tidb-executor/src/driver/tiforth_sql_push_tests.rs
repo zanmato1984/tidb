@@ -4720,15 +4720,13 @@ fn pull_ordered_tasks_complete_on_one_thread_with_the_first_input_slowest() {
     });
 }
 
-// Three tasks whose Projections return to BP after each row, all inside
-// their first page at once: each resumes its own input, and the writer
-// receives every row in read order.
+// Three tasks, all inside the Projection of their first page at once: the
+// writer receives every row in read order.
 #[test]
-fn pull_tasks_resume_their_own_projection_input() {
+fn pull_tasks_projecting_at_once_keep_the_read_order() {
     in_time(Duration::from_secs(60), || {
         const TASKS: usize = 3;
         let mut pull = ordered_pull(TASKS);
-        pull.fragment.hooks.projection_rows = NonZeroUsize::new(1);
         // The first inputs of all tasks enter the Projection together.
         let arrived = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
         pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
@@ -4937,16 +4935,15 @@ fn pairs(a: impl Fn(i64) -> i64, b: impl Fn(i64) -> i64) -> QueryResultSubset {
 const OUT_OF_RANGE: i64 = 1 << 62;
 
 // Two tasks, and both inputs fail. The input read later fails first: its
-// task waits for its turn, the earlier input's task evaluates on (one row
-// per call) to its own failure, and the writer receives the earlier
-// input's error, as the native ProjectionExec, which takes its workers'
-// outputs in input order. Last-writer-wins returns the later input's.
+// task waits for its turn, the earlier input's task evaluates on to its own
+// failure, and the writer receives the earlier input's error, as the native
+// ProjectionExec, which takes its workers' outputs in input order.
+// Last-writer-wins returns the later input's.
 // The earlier input's rows before its failing row go first (#refine:#187).
 #[test]
 fn pull_ordered_tasks_return_the_earliest_inputs_error() {
     in_time(Duration::from_secs(30), || {
         let mut pull = overflowing_pull(2);
-        pull.fragment.hooks.projection_rows = NonZeroUsize::new(1);
         let (outlet, sql_error) = (pull.outlet.clone(), pull.fragment.sql_error.clone());
         pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
             if first_a(page) != Some(1) {

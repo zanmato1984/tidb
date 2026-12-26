@@ -5506,13 +5506,6 @@ impl SqlFragment {
                         config.clone(),
                         self.sql_error.clone(),
                     );
-                    #[cfg(test)]
-                    let config = match self.hooks.projection_rows {
-                        Some(rows) => config.slice(
-                            tiforth_operator::expression_step::ExpressionSlice::Rows(rows),
-                        ),
-                        None => config,
-                    };
                     let projection = projection
                         .with_config(config)
                         .map_err(|e| diagnostic(&self.statement, e))?;

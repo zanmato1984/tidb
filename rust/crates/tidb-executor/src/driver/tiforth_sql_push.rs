@@ -4092,8 +4092,6 @@ pub(super) struct SqlPush {
 pub(super) struct TestHooks {
     pub(super) selection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
     pub(super) projection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
-    // The pull route's Projection returns to BP after this many rows.
-    pub(super) projection_rows: Option<NonZeroUsize>,
     // The push route's Projection fails an input this returns an error for.
     pub(super) projection_failure:
         Option<Arc<dyn Fn(&Batch) -> Result<(), ArrowError> + Send + Sync>>,
