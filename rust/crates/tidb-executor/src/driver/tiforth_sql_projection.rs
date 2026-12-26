@@ -194,16 +194,10 @@ fn declared_input<'a>(fields: &'a [LogicalField<'a>]) -> Option<LogicalSchema<'a
 }
 
 /// Whether TiForth declares the child output `input_schema` with result
-/// types `input_types` as a binder reads it, each by `resolve`, page layouts
-/// included (R24 where not): the input a member that binds no expression
-/// reads, and the one the typed aggregate binding builds
-/// (`input_fields_from`).
-pub(super) fn input_declared(
-    input_schema: &Schema,
-    input_types: &[FieldType],
-    resolve: impl Fn(&FieldType) -> Option<tiforth_types::SqlType>,
-) -> bool {
-    let Some(fields) = input_fields_from(input_schema, input_types, resolve) else {
+/// types `input_types` as a binder reads it, page layouts included (R24
+/// where not): the input a member that binds no expression reads.
+pub(super) fn input_declared(input_schema: &Schema, input_types: &[FieldType]) -> bool {
+    let Some(fields) = input_fields_from(input_schema, input_types, field_type) else {
         return false;
     };
     let Some(input) = declared_input(&fields) else {

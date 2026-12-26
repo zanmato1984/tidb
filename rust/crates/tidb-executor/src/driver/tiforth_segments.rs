@@ -1359,7 +1359,6 @@ impl Cutter<'_> {
                     && tiforth_sql_projection::input_declared(
                         input.schema(),
                         input.ret_field_types(),
-                        tidb_expr::tiforth_binding::field_type,
                     ))
                 .then_some(BoundMember::Limit {
                     offset: limit.offset,

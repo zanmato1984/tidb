@@ -201,4 +201,27 @@ fn unsigned_and_scaled_columns_return_go_rows() {
         );
         assert_tiforth_route(&routes, operator);
     }
+    // SUM and AVG keep the scale in the type of their result.
+    assert_eq!(
+        row_text(session.run("SELECT SUM(f), AVG(g) FROM u")),
+        [["5", "1.75"]]
+    );
+}
+
+/// Go reads a YEAR, BIT or ENUM column as an integer in the BIT functions, and
+/// an ENUM or SET key of JSON_OBJECTAGG as its name, all without a cast.
+#[test]
+fn uncast_columns_return_go_rows() {
+    let mut session = fixture();
+    let sql = "SELECT BIT_OR(y), BIT_OR(b), BIT_OR(e), BIT_AND(y), BIT_XOR(b) \
+               FROM (SELECT * FROM a LIMIT 9) s";
+    assert_eq!(
+        row_text(session.run(sql)),
+        [["2015", "513", "3", "1985", "0"]]
+    );
+    let sql = "SELECT JSON_OBJECTAGG(e, id), JSON_OBJECTAGG(st, id) FROM a WHERE id IN (1, 4)";
+    assert_eq!(
+        row_text(session.run(sql)),
+        [[r#"{"a": 4, "b": 1}"#, r#"{"": 4, "y,x": 1}"#]]
+    );
 }

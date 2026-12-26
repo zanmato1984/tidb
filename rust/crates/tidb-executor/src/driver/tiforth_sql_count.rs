@@ -212,9 +212,18 @@ fn hash_agg_tasks(agg: &PhysicalHashAgg, ctx: &crate::StmtContext) -> tiforth_ta
     }
 }
 
+fn hash_agg(plan: &PhysicalPlan) -> Result<&PhysicalHashAgg, DriverError> {
+    match plan {
+        PhysicalPlan::HashAgg(agg) => Ok(agg),
+        _ => Err(DriverError::from(ExecError::internal(
+            "a TiForth HashAgg segment has no HashAgg",
+        ))),
+    }
+}
+
 /// The HashAgg `agg_plan` bound for a segment its plan keeps, over any child
 /// (#refine:#189, #155). `member`: the child is a member of its segment and
-/// hands it this. `None` when it declines, at a check that noted why.
+/// hands it this. `None` where it stays native, for the cause a check noted.
 pub(super) fn plan_hash_agg(
     agg_plan: &PhysicalPlan,
     input_schema: &Schema,
@@ -222,9 +231,7 @@ pub(super) fn plan_hash_agg(
     ctx: &crate::StmtContext,
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedAggregate>, DriverError> {
-    let PhysicalPlan::HashAgg(agg) = agg_plan else {
-        return Ok(None);
-    };
+    let agg = hash_agg(agg_plan)?;
     let planned = bind_hash_agg(agg_plan, input_schema, input_types, ctx, member)?;
     // The binder resolves its expressions as the executor does, each
     // value installed as a literal: a binding that read an execution's
@@ -279,10 +286,7 @@ fn bind_hash_agg(
     ctx: &crate::StmtContext,
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedAggregate>, DriverError> {
-    let PhysicalPlan::HashAgg(agg) = agg_plan else {
-        return Ok(None);
-    };
-    let declared = member.as_ref();
+    let agg = hash_agg(agg_plan)?;
     // The route takes its position under the statement's page budget when
     // the native aggregate registers no spill action there, when it has no
     // grouping keys (`TaskPlan::ungrouped`), or when it runs the TiForth
@@ -293,19 +297,12 @@ fn bind_hash_agg(
     }
     let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
     let tasks = hash_agg_tasks(agg, ctx);
-    // The binding builds TiForth's input declaration of the child output
-    // (R24 where it cannot).
-    if declared.is_none()
-        && !tiforth_sql_projection::input_declared(input_schema, input_types, typed::input_type)
-    {
-        return Ok(None);
-    }
     let binding = typed::bind(
         agg_plan,
         agg,
         input_schema,
         input_types,
-        declared,
+        member.as_ref(),
         ctx,
         settings,
         product::hash_agg_shape(tasks),
@@ -336,11 +333,7 @@ pub(super) fn lower(
     state: &mut BuildState,
     reopen: bool,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    let PhysicalPlan::HashAgg(agg) = agg_plan else {
-        return Err(DriverError::from(ExecError::internal(
-            "a TiForth HashAgg segment has no HashAgg",
-        )));
-    };
+    let agg = hash_agg(agg_plan)?;
     let statement = ctx.statement_memory();
     let native = native_hash_agg(&agg.agg_funcs, ctx);
     let tasks = planned.tasks;
