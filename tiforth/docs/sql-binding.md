@@ -114,12 +114,10 @@ The external-UDF function registry adds only `Registry`.
 
 | Reason | Rule | Meaning |
 | --- | --- | --- |
-| `DeferredConstant` | | A parameter marker or a deferred constant, for example a folded `NOW()`, has no value while planning. |
-| `LiteralType` | | No literal form for this datum and declared type. |
-| `LiteralValue` | `ScaleExceedsDeclared`, `PrecisionOverflow`, `DateTimePacking`, `Unrepresentable` | The value does not fit its declared type. |
+| `Constant` | | A constant, a parameter or a deferred constant holds no value of its declared type. |
 | `FieldType` | | The declared field type has no shared mapping. |
-| `ColumnSlot` | `Index`, `Virtual`, `Identity`, `Declaration` | The column is not the matching reader slot. |
-| `CallNotPlanned` | `Unplanned`, `Unspecified`, `FloatAsString`, `Declaration`, `CallOption`, `Arity`, `Operand`, `OperandContract`, `Result`, `Diagnostic` | A host check did not offer the call, or the planned call no longer matches its operands. |
+| `ColumnSlot` | `Index`, `Declaration` | The column is not the matching reader slot. |
+| `CallNotPlanned` | `Unplanned`, `Unspecified`, `Declaration`, `CallOption`, `Arity`, `Operand`, `OperandContract`, `Result`, `Diagnostic`, `Unsupported`, `Layout`, `Statement` | A host check did not offer the call, or the planned call no longer matches its operands. |
 | `CatalogRejected` | | The shared catalog refused the call. The node stays native. |
 | `Registry` | | A registered native function did not bind (external-UDF registry). |
 | `ExpressionVariant` | | The expression kind has no bound form. |
@@ -129,24 +127,38 @@ When an enabled stage falls back for one of these reasons, the adapter emits
 one `tracing::info!` event with the fields `stage`, `reason`, `rule`, `path`
 and `node`, and for `CatalogRejected` also the resolved `signature`, the
 catalog's `cause` and the `error` text. The host unit suite records the same
-refusal as this text (from `declared/catalog_refusal_detail`):
+refusal as this text (from `declared/projection_catalog_refusal`):
 
 ```text
-TiForth experimental SQL Projection fallback reason=CatalogRejected path=1 node="eq(cast(test.declared_reals.f, var_string(87)), 12.35)" signature=eqstring cause=TypeMismatch error="TiForth does not support the resolved call eqstring with these types or call options"
+TiForth experimental SQL Projection fallback reason=CatalogRejected path=2.0 node="minus(test.declared_reals.id, 3)" signature=minusint error="TiForth does not support the resolved call minusint"
 ```
+
+`Constant`, `ColumnSlot`, `ResultIncompatible` and the rules of
+`CallNotPlanned` that only a malformed plan breaks are internal errors. They
+fail the statement, and no node stays native for them.
 
 Only the attempt that makes the final decision logs. A composed Projection
 over Selection does not log a filter refusal when the native Selection
 retries the standalone adapter, nor an output refusal when the root
 Projection retries the standalone adapter; each retry logs its own refusal.
-Binding can move a literal's bytes, so the logged node text is rendered from
-the plan node's untouched expressions.
 
-A DECIMAL constant binds at exactly its declared scale. A stored value with
-fewer fractional digits is padded. One with more digits is
-`ScaleExceedsDeclared`. A coefficient with more digits than the declared
-precision is `PrecisionOverflow`. A DECIMAL NULL is a typed NULL. Native
-DECIMAL results of the external-UDF registry use the same rule.
+## Constants, parameters and outer rows
+
+A constant, a parameter, a deferred constant such as `NOW()` and a column of
+an outer row have the value that Go's row evaluator reads. The shared rule is
+`tiforth_host_binding::Constant` (TiForth docs/host-binding.md). A FLOAT is
+the DOUBLE of its value. A DECIMAL is padded to its declared scale and never
+rounded. A value with more digits than its declaration keeps them, and its
+type is wide enough for them. A Projection output that is declared FLOAT
+stores the value as a FLOAT again.
+
+A binding that a cached plan keeps holds no value. Each parameter, deferred
+constant and outer column is a runtime input. Its values are read once at each
+open. An execution that gives an input another type binds the plan again. An
+input that is NULL binds as a literal.
+
+A call reads an ENUM column as its number where the planner sets
+`EnumSetAsIntFlag`. The flag does not change what the column stores.
 
 ## LOCATE and the statement that owns its diagnostics
 

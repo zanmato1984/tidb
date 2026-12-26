@@ -105,7 +105,8 @@ pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option
 fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'static str> {
     use tidb_expr::tiforth_binding::{PlanRule, Refusal};
     Some(match refusal {
-        Refusal::ColumnSlot(..)
+        Refusal::Constant(..)
+        | Refusal::ColumnSlot(..)
         | Refusal::ResultIncompatible(_)
         | Refusal::CallNotPlanned(
             _,
@@ -117,7 +118,6 @@ fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'sta
         ) => return None,
         Refusal::FieldType(_) => "R24",
         Refusal::CallNotPlanned(..) | Refusal::CatalogRejected(..) => "R26",
-        Refusal::DeferredConstant(_) | Refusal::LiteralType(_) | Refusal::LiteralValue(..) => "R27",
         Refusal::ExpressionVariant(_) => "R28",
         Refusal::Registry(_) => "R29",
     })
@@ -1059,8 +1059,8 @@ mod tests {
             assert_eq!(Err::<(), _>(()).or_decline_as("R16", "budget.x"), None);
             forget();
             assert_eq!(declined(), None);
-            assert_eq!(decline_as::<()>("R27", "b.second"), None);
-            assert_eq!(declined(), Some((Some("R27"), Cow::Borrowed("b.second"))));
+            assert_eq!(decline_as::<()>("R24", "b.second"), None);
+            assert_eq!(declined(), Some((Some("R24"), Cow::Borrowed("b.second"))));
         });
         assert!(rows.is_empty());
     }

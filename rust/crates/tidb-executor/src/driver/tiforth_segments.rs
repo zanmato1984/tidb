@@ -208,10 +208,10 @@ pub(super) struct CutInputs {
     /// Each recursive CTE entry's Projection, by its CTE node's plan id, and
     /// the workers its native ProjectionExec runs: a serial one qualifies.
     recursive_entries: Vec<(i32, usize)>,
-    /// The type and nullability each parameter and deferred constant binds with
+    /// The input each parameter and deferred constant binds as
     /// (`tiforth_binding::parameter_types`); `None` before the execution
     /// that planned the plan planned its calls over them.
-    parameters: Option<Vec<(i64, Option<tiforth_functions::scalar::ResultType>)>>,
+    parameters: Option<Vec<(i64, Option<tidb_expr::tiforth_binding::InputType>)>>,
     /// Parameters bind as literals: the plan is not cached (Go
     /// `SetSkipPlanCache`), so its planning is this execution's.
     literal_parameters: bool,
@@ -260,13 +260,13 @@ impl TiForthCut for CutInputs {
     }
 }
 
-/// The types the parameters and deferred constants of `plan`'s Projections
-/// and Selections bind with, its CTE parts' and Shuffle data sources'
+/// The inputs the parameters and deferred constants of `plan`'s Projections
+/// and Selections bind as, its CTE parts' and Shuffle data sources'
 /// included.
 #[cfg(feature = "tiforth")]
 fn collect_parameter_types(
     plan: &PhysicalPlan,
-    types: &mut Vec<(i64, Option<tiforth_functions::scalar::ResultType>)>,
+    types: &mut Vec<(i64, Option<tidb_expr::tiforth_binding::InputType>)>,
 ) {
     match plan {
         PhysicalPlan::Projection(projection) => {

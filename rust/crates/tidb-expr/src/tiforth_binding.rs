@@ -13,40 +13,44 @@ use std::{
     fmt,
     sync::{Arc, LazyLock, RwLock},
 };
-use tidb_datatype::{Datum, Decimal, FieldType, FieldTypeCode, SessionTimeZone};
+use tidb_datatype::{
+    Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone,
+};
 use tidb_proto::tipb::ScalarFuncSig;
-use tiforth_expression::{BoundExpression, RuntimeInputKind};
+use tiforth_expression::{BoundExpression, ExpressionError, RuntimeInputKind};
 use tiforth_functions::{
     cast::CivilTimeZone,
     scalar::{
-        BoundCall, FunctionRegistry, FunctionRequirements, RegistryError, ResultType, Scalar,
-        SessionCapabilities, UnsupportedCall,
+        BoundCall, CallOptions, FunctionRegistry, FunctionRequirements, RegistryError, ResultType,
+        Scalar, ScalarFunction, SessionCapabilities, UnsupportedCall, BIGINT,
     },
     statement::StatementSettings,
 };
 use tiforth_host_binding::{
-    CallMetadata, CarrierSupport, ConstantKind, DecimalCarrier, Decline, HostBinding, OperandNode,
-    ScalarSig, TreeError, WireCall, WireField, WireOperand,
+    cast_operands, stored, CallMetadata, CarrierSupport, Constant as WireConstant, ConstantKind,
+    DecimalCarrier, Decline, HostBinding, OperandNode, ScalarSig, TreeError, WireCall, WireField,
+    WireOperand,
 };
 use tiforth_types::{
-    mysql::{FieldMetadata, FieldPurpose, WireFieldType},
+    mysql::WireFieldType,
     statement::{KnownSourceFlags, RawSourceFlags},
-    LogicalSchema, PhysicalLayout, SqlKind, SqlType,
+    DecimalIntermediate, DecimalIntermediateLayout, LogicalSchema, PhysicalLayout, SqlKind,
+    SqlType,
 };
 
-/// The codes Rust TiDB's SQL readers and literal binding convert. Numeric
-/// ENUM/SET views have a different Arrow layout from the reader's packed
-/// name/value cells, so those host-selected views stay native. DECIMAL
-/// crosses fitted to its declaration.
+/// The codes Rust TiDB's SQL readers, writers and constants convert. A call
+/// can read an ENUM as its number ([`reads_enum_number`]). DECIMAL crosses
+/// fitted to its declaration.
 pub const TIDB_CARRIERS: CarrierSupport = CarrierSupport::new(
     &[
         // TINYINT, SMALLINT, INT, MEDIUMINT, BIGINT, FLOAT, DOUBLE
         1, 2, 3, 9, 8, 4, 5, // DATE, DATETIME, TIMESTAMP, TIME, YEAR, BIT
         10, 12, 7, 11, 13, 16, // DECIMAL, JSON, VECTOR
         0xf6, 0xf5, 0xe1, // VARCHAR, VAR_STRING, STRING, the BLOBs, ENUM, SET
-        15, 0xfd, 0xfe, 0xf9, 0xfa, 0xfb, 0xfc, 0xf7, 0xf8,
+        15, 0xfd, 0xfe, 0xf9, 0xfa, 0xfb, 0xfc, 0xf7, 0xf8, // NULL
+        6,
     ],
-    false,
+    true,
     DecimalCarrier::Fitted,
 );
 
@@ -108,25 +112,14 @@ pub fn wire_field(ty: &FieldType) -> WireFieldType {
     }
 }
 
-/// Apply the shared wire field rules to a declaration this host can carry.
-/// The host contributes its collation and its reader capabilities only.
-pub fn field_metadata(ty: &FieldType, purpose: FieldPurpose) -> Option<FieldMetadata> {
-    let field = wire(ty);
-    TIDB_CARRIERS.check(&field).ok()?;
-    field.metadata(purpose).ok()
-}
-
-/// The SQL type of a stored column or an already materialized value.
+/// The SQL type of a stored column or an evaluated value of type `ty`, by the
+/// shared wire field rules. A column that a call reads as the number of its
+/// ENUM stores the number and the name.
 pub fn field_type(ty: &FieldType) -> Option<SqlType> {
-    field_metadata(ty, FieldPurpose::InputColumn)?
-        .sql_type()
-        .ok()
-}
-
-/// The SQL type of a conversion target or an expression result, whose values
-/// TiForth would produce.
-pub fn result_type(ty: &FieldType) -> Option<SqlType> {
-    field_metadata(ty, FieldPurpose::Result)?.sql_type().ok()
+    let mut field = wire(ty);
+    field.ty.flags &= !FieldTypeFlags::ENUM_SET_AS_INT;
+    TIDB_CARRIERS.check(&field).ok()?;
+    field.sql_type().ok()
 }
 
 /// Preserve the host field's NOT NULL assertion.
@@ -140,13 +133,13 @@ fn as_nullable(ty: &FieldType) -> Cow<'_, FieldType> {
         return Cow::Borrowed(ty);
     }
     let mut ty = ty.clone();
-    ty.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    ty.del_flag(FieldTypeFlags::NOT_NULL);
     Cow::Owned(ty)
 }
 
-/// A column, an outer row's included, binds nullable whatever the plan
-/// declares: a stored column can hold a NULL under a NOT NULL declaration,
-/// and a UNION ALL column carries its NULL arm's NULL.
+/// A column binds nullable whatever the plan declares: a stored column can
+/// hold a NULL under a NOT NULL declaration, and a UNION ALL column carries
+/// its NULL arm's NULL.
 fn column_type(column: &Column) -> Result<ResultType, Refusal> {
     let ty = column
         .ret_type
@@ -158,14 +151,154 @@ fn column_type(column: &Column) -> Result<ResultType, Refusal> {
     })
 }
 
-/// A column passes stored values through; any other expression produces them.
-fn declared_type(expr: &Expression, ty: &FieldType) -> Option<SqlType> {
-    match expr {
-        Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::Constant(_) => {
-            field_type(ty)
-        }
-        _ => result_type(ty),
+/// The number of the ENUM in `column`, as a call reads it.
+fn enum_number(column: BoundExpression) -> Result<BoundExpression, ExpressionError> {
+    let options = CallOptions::result(BIGINT);
+    BoundExpression::call_with_options(ScalarFunction::CastIntAsSigned, [column], options)
+}
+
+/// Whether a call reads its operand `arg` as the number of an ENUM: Go marks
+/// the column and puts no cast over it (`WrapWithCastAsInt`,
+/// `EnumSetAsIntFlag`).
+fn reads_enum_number(arg: &Expression) -> bool {
+    let Expression::Column(column) = arg else {
+        return false;
+    };
+    column.ret_type.as_ref().is_some_and(|ty| {
+        ty.code() == FieldTypeCode::Enum && ty.has_flag(FieldTypeFlags::ENUM_SET_AS_INT)
+    })
+}
+
+/// The words of a DECIMAL cell, with every digit it has.
+pub fn decimal_words(value: &MyDecimal) -> tiforth_types::Result<DecimalIntermediate> {
+    let bytes = value.to_raw_bytes();
+    let mut words = [0; 9];
+    for (dest, src) in words.iter_mut().zip(bytes[4..].as_chunks::<4>().0) {
+        *dest = u32::from_ne_bytes(*src);
     }
+    DecimalIntermediate::from_words(bytes[3] != 0, bytes[0], bytes[1], bytes[2], words)
+}
+
+/// `value` as the shared rule for constants reads it ([`WireConstant`]).
+/// `encoded` takes the bytes of a JSON or a VECTOR.
+fn wire_constant<'a>(
+    value: &'a Datum,
+    encoded: &'a mut Vec<u8>,
+) -> Result<WireConstant<'a>, String> {
+    let invalid = |error: &dyn fmt::Debug| format!("constant {value:?}: {error:?}");
+    Ok(match value {
+        Datum::Null => WireConstant::Null,
+        Datum::Int(value) => WireConstant::Int64(*value),
+        Datum::UInt(value) => WireConstant::Uint64(*value),
+        Datum::Float32(value) => WireConstant::Float32(*value),
+        Datum::Real(value) => WireConstant::Float64(*value),
+        Datum::Decimal(decimal) => WireConstant::Decimal(
+            decimal_words(&decimal.to_chunk_my_decimal_lossy()).map_err(|error| invalid(&error))?,
+        ),
+        Datum::String(text) => WireConstant::Bytes(text.bytes()),
+        Datum::Bytes(bytes) => WireConstant::Bytes(bytes),
+        Datum::BinaryLiteral(bytes) => WireConstant::Bytes(bytes.as_bytes()),
+        Datum::Bit(bytes) => WireConstant::Bit(bytes.as_bytes()),
+        Datum::Time(time) => {
+            WireConstant::Time(time.to_packed_uint().map_err(|error| invalid(&error))?)
+        }
+        Datum::Duration(duration) => WireConstant::Duration(duration.nanoseconds()),
+        Datum::Enum(value, _) => WireConstant::Enum {
+            number: value.value(),
+            name: value.name_bytes(),
+        },
+        Datum::Set(value, _) => WireConstant::Set {
+            number: value.value(),
+            name: value.name_bytes(),
+        },
+        Datum::Json(json) => {
+            *encoded = json.encoded();
+            WireConstant::Json(encoded)
+        }
+        Datum::VectorFloat32(vector) => {
+            *encoded = vector.serialize();
+            WireConstant::Vector(encoded)
+        }
+        Datum::MinNotNull | Datum::MaxValue | Datum::Raw(_) => {
+            return Err(invalid(&"no value of SQL"));
+        }
+    })
+}
+
+/// The value Go evaluates for `value` declared `ty`, and its type.
+pub fn constant_value(
+    value: &Datum,
+    ty: &FieldType,
+) -> Result<(SqlType, Scalar<'static>), String> {
+    let mut encoded = Vec::new();
+    wire_constant(value, &mut encoded)?
+        .value(&wire(ty))
+        .map_err(|error| error.to_string())
+}
+
+/// The literal of `value` declared `ty`.
+fn literal(value: &Datum, ty: &FieldType) -> Result<BoundExpression, String> {
+    let mut encoded = Vec::new();
+    wire_constant(value, &mut encoded)?
+        .bind(&wire(ty))
+        .map_err(|error| error.to_string())
+}
+
+/// What a runtime input of a binding is: the type and the nullability of its
+/// values, and their layout.
+pub type InputType = (ResultType, PhysicalLayout);
+
+/// The input that `value` declared `ty` is; only NULL is nullable.
+fn constant_type(value: &Datum, ty: &FieldType) -> Result<InputType, String> {
+    let (sql_type, scalar) = match value {
+        // The bytes of a string are not copied for its type.
+        Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_) => {
+            WireConstant::Bytes(&[])
+                .value(&wire(ty))
+                .map_err(|error| error.to_string())?
+        }
+        _ => constant_value(value, ty)?,
+    };
+    let nullable = scalar.is_null();
+    Ok((ResultType { sql_type, nullable }, scalar.physical_layout()))
+}
+
+/// `value` declared `ty` as a value of the input `(input, layout)`.
+pub fn input_value(
+    value: &Datum,
+    ty: &FieldType,
+    (input, layout): InputType,
+) -> Result<Scalar<'static>, String> {
+    let (sql_type, scalar) = constant_value(value, ty)?;
+    if sql_type != input.sql_type || (scalar.is_null() && !input.nullable) {
+        let bound = input.sql_type.kind;
+        return Err(format!("{value:?} is no value of its input {bound:?}"));
+    }
+    scalar
+        .into_physical_layout(layout)
+        .map_err(|error| format!("{value:?}: {error:?}"))
+}
+
+/// The input that cells declared `ty` are, `value` among them. A cell can be
+/// NULL and is read as a constant, so a FLOAT is a DOUBLE, and a DECIMAL has
+/// every digit of the cell.
+pub fn cell_type(value: &Datum, ty: &FieldType) -> Result<InputType, String> {
+    let (mut input, _) = constant_type(value, ty)?;
+    input.nullable = true;
+    let layout = match input.sql_type.kind {
+        SqlKind::Decimal { .. } => {
+            PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words)
+        }
+        _ => PhysicalLayout::Default,
+    };
+    Ok((input, layout))
+}
+
+/// The input that a column of an outer row is.
+fn outer_type(column: &Column) -> Result<InputType, Refusal> {
+    let ty = column.ret_type.as_ref();
+    ty.and_then(|ty| cell_type(&Datum::Null, ty).ok())
+        .ok_or(Refusal::FieldType(Site::UNLOCATED))
 }
 
 /// Where a refusal happened: the root expression's index in the bound set,
@@ -203,19 +336,6 @@ impl Site {
     };
 }
 
-/// The constant's value cannot be represented at its declared SQL type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LiteralRule {
-    /// A DECIMAL value retains more fractional digits than its declared scale.
-    ScaleExceedsDeclared,
-    /// A DECIMAL coefficient at the declared scale exceeds the declared precision.
-    PrecisionOverflow,
-    /// A temporal value has no packed DATE/DATETIME/TIMESTAMP form.
-    DateTimePacking,
-    /// TiForth refused the literal for its declared type.
-    Unrepresentable,
-}
-
 /// The column has no slot in the reader layout, or one of another type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotRule {
@@ -232,8 +352,6 @@ pub enum PlanRule {
     Unplanned,
     /// The call has no protobuf signature.
     Unspecified,
-    /// castRealAsString of a FLOAT formats as float32; TiForth binds only DOUBLE.
-    FloatAsString,
     /// A result or argument field type is missing or not carried.
     Declaration,
     /// A collation, charset or width option has no shared mapping.
@@ -268,12 +386,8 @@ pub enum PlanRule {
 /// these; [`fmt::Display`] below is its only rendering.
 #[derive(Clone, Debug)]
 pub enum Refusal {
-    /// A parameter marker or deferred constant has no value while planning.
-    DeferredConstant(Site),
-    /// The constant's datum has no literal form for its declared SQL type.
-    LiteralType(Site),
-    /// The constant's value does not fit its declared type.
-    LiteralValue(Site, LiteralRule),
+    /// A constant of the node has no value of its declared type.
+    Constant(Site, String),
     /// The declared field type has no shared SQL mapping.
     FieldType(Site),
     /// A column is not the matching reader slot.
@@ -294,9 +408,7 @@ impl Refusal {
     /// The refused node.
     pub fn site(&self) -> &Site {
         match self {
-            Self::DeferredConstant(site)
-            | Self::LiteralType(site)
-            | Self::LiteralValue(site, _)
+            Self::Constant(site, _)
             | Self::FieldType(site)
             | Self::ColumnSlot(site, _)
             | Self::CallNotPlanned(site, _)
@@ -309,9 +421,7 @@ impl Refusal {
 
     fn site_mut(&mut self) -> &mut Site {
         match self {
-            Self::DeferredConstant(site)
-            | Self::LiteralType(site)
-            | Self::LiteralValue(site, _)
+            Self::Constant(site, _)
             | Self::FieldType(site)
             | Self::ColumnSlot(site, _)
             | Self::CallNotPlanned(site, _)
@@ -325,9 +435,7 @@ impl Refusal {
     /// The variant name, used as the `reason` field of a fallback log.
     pub fn reason(&self) -> &'static str {
         match self {
-            Self::DeferredConstant(_) => "DeferredConstant",
-            Self::LiteralType(_) => "LiteralType",
-            Self::LiteralValue(..) => "LiteralValue",
+            Self::Constant(..) => "Constant",
             Self::FieldType(_) => "FieldType",
             Self::ColumnSlot(..) => "ColumnSlot",
             Self::CallNotPlanned(..) => "CallNotPlanned",
@@ -341,7 +449,6 @@ impl Refusal {
     /// The rule that refused, for the variants that have more than one.
     pub fn rule(&self) -> Option<&dyn fmt::Debug> {
         match self {
-            Self::LiteralValue(_, rule) => Some(rule),
             Self::ColumnSlot(_, rule) => Some(rule),
             Self::CallNotPlanned(_, rule) => Some(rule),
             _ => None,
@@ -353,28 +460,6 @@ impl Refusal {
         match self {
             Self::CatalogRejected(_, error) => Some(error),
             _ => None,
-        }
-    }
-
-    /// Render the node text again from `roots`, the untouched expressions
-    /// the bound set was resolved from. Binding can move a literal's bytes
-    /// out of the bound set, so its own text can lack them.
-    pub fn describe_from(&mut self, roots: &[Expression]) {
-        let site = self.site_mut();
-        let Some((&root, args)) = site.path.0.split_first() else {
-            return;
-        };
-        let mut node = roots.get(root);
-        for &index in args {
-            node = match node {
-                Some(Expression::ScalarFunction(call)) => call.args.get(index),
-                _ => None,
-            };
-        }
-        if let Some(text) =
-            node.and_then(|node| crate::scalar_function::string_with_ctx(node, &crate::NoColumns))
-        {
-            site.node = Some(text);
         }
     }
 
@@ -412,6 +497,9 @@ impl fmt::Display for Refusal {
             }
             write!(f, " error={:?}", error.to_string())?;
         }
+        if let Self::Constant(_, error) = self {
+            write!(f, " error={error:?}")?;
+        }
         Ok(())
     }
 }
@@ -424,6 +512,8 @@ pub enum PlanRefusal {
     Catalog(Arc<UnsupportedCall>),
     /// A host check declined to offer the call.
     Host(PlanRule),
+    /// A constant operand has no value of its declared type.
+    Constant(String),
 }
 
 impl From<PlanRule> for PlanRefusal {
@@ -447,13 +537,6 @@ pub(crate) struct Planned {
     /// it is not the cached `ret_type` ([`plan_for_execution`]). The output
     /// keeps the cached type as its metadata, as Go's does.
     execution_type: Option<FieldType>,
-}
-
-impl Planned {
-    /// The type the call's values have: this execution's, or the declared.
-    fn produced_type<'a>(&'a self, declared: &'a FieldType) -> &'a FieldType {
-        self.execution_type.as_ref().unwrap_or(declared)
-    }
 }
 
 impl std::ops::Deref for Planned {
@@ -559,8 +642,7 @@ pub fn unplan(expr: &mut Expression) {
 /// them and before the plan is cached. Building an expression plans nothing
 /// (#refine:#177), since later rewrites replace operands, types and
 /// nullability in place. The TiForth route calls it before it reads a plan,
-/// and before binding can move a literal's bytes out of an operand, for an
-/// expression no optimizer planned.
+/// for an expression no optimizer planned.
 pub fn plan_unplanned(expressions: &mut [Expression]) {
     for expr in expressions {
         plan_unplanned_call(expr);
@@ -836,7 +918,7 @@ pub fn execution_reuses() -> Vec<String> {
 /// cached plan could not plan with.
 fn carries_marker(expr: &Expression) -> bool {
     match expr {
-        Expression::Constant(c) => c.param_marker.is_some() || c.deferred_expr.is_some(),
+        Expression::Constant(c) => is_marked(c),
         Expression::ScalarFunction(call) => call.args.iter().any(carries_marker),
         _ => false,
     }
@@ -857,35 +939,44 @@ fn parameter_type(c: &Constant) -> Option<FieldType> {
     (c.ret_type.as_ref().and_then(field_type) != field_type(&ty)).then_some(ty)
 }
 
-/// The type this planning gives operand `arg`. A parameter or a deferred
-/// constant has none while the plan is cached; while an execution plans, a
-/// parameter has this execution's type ([`parameter_type`]) and a deferred
-/// constant its cached one. An executor's copy of a parameter has none when
-/// its value types it otherwise than declared. A call planned for this
-/// execution has the type it was planned with; any other operand, its
+/// Whether `c` is a parameter or a deferred constant, whose value an
+/// execution installs.
+fn is_marked(c: &Constant) -> bool {
+    c.param_marker.is_some() || c.deferred_expr.is_some()
+}
+
+/// The type of the values `expr` produces: a parameter has this execution's
+/// type ([`parameter_type`]), and a call planned for this execution the type
+/// it was planned with ([`plan_for_execution`]); any other expression has its
 /// declared type.
+fn produced_type(expr: &Expression) -> Option<Cow<'_, FieldType>> {
+    let produced = match expr {
+        Expression::Constant(c) => parameter_type(c).map(Cow::Owned),
+        Expression::ScalarFunction(function) => match &function.tiforth_call {
+            Some(Ok(planned)) => planned.execution_type.as_ref().map(Cow::Borrowed),
+            _ => None,
+        },
+        _ => None,
+    };
+    produced.or_else(|| expr.static_type().map(Cow::Borrowed))
+}
+
+/// The type this planning gives operand `arg` ([`produced_type`]). A
+/// parameter or a deferred constant has none while the plan is cached. An
+/// executor's copy of a parameter has none when its value types it otherwise
+/// than declared: only an execution's planning types a call over it.
 fn operand_type(arg: &Expression, execution: bool) -> Option<Cow<'_, FieldType>> {
-    match arg {
-        Expression::Constant(c) if c.param_marker.is_some() || c.deferred_expr.is_some() => {
-            if !execution {
-                return None;
-            }
-            match parameter_type(c) {
-                Some(ty) => Some(Cow::Owned(ty)),
-                None => c.ret_type.as_ref().map(Cow::Borrowed),
-            }
+    if let Expression::Constant(c) = arg {
+        let typed = if is_marked(c) {
+            execution
+        } else {
+            parameter_type(c).is_none()
+        };
+        if !typed {
+            return None;
         }
-        // Only an execution's planning types a call over it, from the plan.
-        Expression::Constant(c) if parameter_type(c).is_some() => None,
-        Expression::ScalarFunction(function) => {
-            let declared = function.ret_type.as_ref()?;
-            Some(Cow::Borrowed(match &function.tiforth_call {
-                Some(Ok(planned)) => planned.produced_type(declared),
-                _ => declared,
-            }))
-        }
-        _ => arg.static_type().map(Cow::Borrowed),
     }
+    produced_type(arg)
 }
 
 /// Why [`execution_result`] cannot give a call its type for this execution.
@@ -1158,6 +1249,9 @@ fn plan_call_for(
     if code == ScalarFuncSig::Unspecified {
         return Ok(Err(declined(code, Decline::Unspecified)));
     }
+    if let Some(refusal) = unregistered(code) {
+        return Ok(Err(refusal));
+    }
     let typed = call
         .args
         .iter()
@@ -1165,7 +1259,7 @@ fn plan_call_for(
         .collect::<Vec<_>>();
     if typed.iter().any(Option::is_none) {
         return match execution {
-            None => Ok(Err(deferred(call, code, &typed))),
+            None => Ok(Err(deferred(call, &typed))),
             // The cached plan deferred the call only when every operand
             // without a type was one an execution types ([`deferred`]).
             Some(_) => internal_error(call, "an operand has no type"),
@@ -1205,40 +1299,43 @@ fn plan_call_for(
     ))
 }
 
-/// The cached plan's refusal of a call some of whose operands have no type
-/// until an execution installs its values ([`operand_type`]). The catalog
-/// decides first, by the call's signature alone (#refine:#172): a signature
-/// it never binds is refused now with the catalog's refusal, as binding it
-/// would be, whatever the values; so is a call with an operand the host
-/// cannot declare. Each execution then keeps the refusal without planning
-/// or binding the call ([`plan_for_execution`]). Any other call is deferred
-/// to its executions ([`PlanRule::Operand`]).
-fn deferred(
-    call: &crate::scalar_function::ScalarFunction,
-    code: ScalarFuncSig,
-    operands: &[Option<Cow<'_, FieldType>>],
-) -> PlanRefusal {
+/// The catalog decides first, by the call's signature alone
+/// (#refine:#172): a signature it never binds is refused with the refusal
+/// that binding it would give, whatever the operands are. Each execution of a
+/// cached plan keeps that refusal without planning or binding the call
+/// ([`plan_for_execution`]).
+fn unregistered(code: ScalarFuncSig) -> Option<PlanRefusal> {
     let name = ScalarSig::from_raw(code as i32)
         .name()
         .expect("TiForth names every signature of the protocol");
-    if !FunctionRegistry::new().contains(name) {
-        return declined(
-            code,
-            Decline::Catalog(RegistryError::Unregistered(name.to_owned())),
-        );
-    }
-    let declared = call.args.iter().zip(operands).all(|(arg, ty)| match ty {
-        Some(ty) => bound_type(arg, ty).is_some(),
-        // Only an execution's value types it, and the plan declares it.
-        None => matches!(
-            arg,
-            Expression::Constant(c)
-                if (c.param_marker.is_some() || c.deferred_expr.is_some() || c.detached_parameter)
-                    && c.ret_type.is_some()
-        ),
-    });
-    if !declared {
-        return PlanRule::Declaration.into();
+    (!FunctionRegistry::new().contains(name)).then(|| {
+        let error = RegistryError::Unregistered(name.to_owned());
+        declined(code, Decline::Catalog(error))
+    })
+}
+
+/// The cached plan's refusal of a call some of whose operands have no type
+/// until an execution installs its values ([`operand_type`]). A call with an
+/// operand the host cannot declare is refused for every execution; any other
+/// call is deferred to its executions ([`PlanRule::Operand`]).
+fn deferred(
+    call: &crate::scalar_function::ScalarFunction,
+    operands: &[Option<Cow<'_, FieldType>>],
+) -> PlanRefusal {
+    for (arg, ty) in call.args.iter().zip(operands) {
+        let declared = match (ty, arg) {
+            (Some(ty), _) => operand(arg, ty).map(drop),
+            // Only an execution's value types it, and the plan declares it.
+            (None, Expression::Constant(c))
+                if (is_marked(c) || c.detached_parameter) && c.ret_type.is_some() =>
+            {
+                Ok(())
+            }
+            (None, _) => Err(PlanRule::Declaration.into()),
+        };
+        if let Err(refusal) = declared {
+            return refusal;
+        }
     }
     PlanRule::Operand.into()
 }
@@ -1267,8 +1364,8 @@ fn internal_error(
 /// ([`ExecutionBindings`]); `attempt` says which.
 ///
 /// The call binds nullable operands and a nullable result whatever the plan
-/// declares ([`bound_type`]), so it is bound once: here, never again where
-/// it is attached to its inputs. The plan's NOT NULL is the route's output
+/// declares ([`operand`]), so it is bound once: here, never again where it
+/// is attached to its inputs. The plan's NOT NULL is the route's output
 /// declaration, which the host checks at receipt
 /// (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
 fn bind_call(
@@ -1290,35 +1387,15 @@ fn bind_call(
         .iter()
         .zip(operands)
         .map(|(arg, ty)| {
-            let bound = bound_type(arg, ty)?;
-            let ty = if bound.nullable {
+            let bound = operand(arg, ty)?;
+            let ty = if bound.result_type().nullable {
                 as_nullable(ty)
             } else {
                 Cow::Borrowed(&**ty)
             };
-            Some((bound, ty))
+            Ok((bound, ty))
         })
-        .collect::<Option<Vec<_>>>()
-        .ok_or(Declaration)?;
-    let arguments = args
-        .iter()
-        .zip(&operands)
-        .map(|(arg, (bound, ty))| {
-            let declared = wire(ty);
-            WireOperand {
-                bound: *bound,
-                layout: match arg {
-                    Expression::ScalarFunction(function) => match &function.tiforth_call {
-                        Some(Ok(planned)) => planned.result_layout(),
-                        _ => PhysicalLayout::Default,
-                    },
-                    _ => binding.column_layout(&declared),
-                },
-                declared,
-                node: operand_node(arg),
-            }
-        })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, PlanRefusal>>()?;
     let mut result = wire(&native);
     // A byte-string result declares the collation its values carry. Any
     // other result carries the call's evaluation collation, as Go
@@ -1333,6 +1410,19 @@ fn bind_call(
             result.collate = collate(call.collation.charset_and_collation().1);
         }
     }
+    let read = call_operands(sig, args, &operands, &result)
+        .map_err(|_| PlanRule::OperandContract)?;
+    let arguments = args
+        .iter()
+        .zip(&operands)
+        .zip(&read)
+        .map(|((arg, (_, ty)), bound)| WireOperand {
+            bound: bound.result_type(),
+            layout: bound.physical_layout(),
+            declared: wire(ty),
+            node: operand_node(arg),
+        })
+        .collect::<Vec<_>>();
     // A fitted division has a result scale below Go's scale cap. Its planned
     // types determine the precision increment, including a session value of
     // zero. Do not bind it against the generic planning snapshot's default.
@@ -1350,7 +1440,7 @@ fn bind_call(
             scale: result_scale,
             ..
         } = result
-            .result_type()
+            .sql_type()
             .map_err(|decline| declined(code, decline))?
             .kind
         else {
@@ -1490,12 +1580,6 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
             )));
         }
         Decline::Unspecified => PlanRule::Unspecified,
-        // Go castRealAsString formats a FLOAT argument as float32; TiForth
-        // binds castrealasstring only to CastDoubleAsBytes. This is the only
-        // case the shared binding keeps native for this signature.
-        Decline::Unsupported(_) if code == ScalarFuncSig::CastRealAsString => {
-            PlanRule::FloatAsString
-        }
         Decline::Unsupported(_) => Unsupported,
         Decline::FieldType(_) | Decline::Carrier(_) | Decline::Output(_) => Declaration,
         Decline::Collation(_) | Decline::Charset | Decline::Metadata | Decline::Policy => {
@@ -1555,163 +1639,80 @@ pub fn install_functions(install: impl FnOnce(&mut FunctionRegistry)) {
     });
 }
 
-/// A DECIMAL value at exactly the declared scale. Padding to a larger scale
-/// is exact; a value with more fractional digits than declared, or one
-/// whose coefficient needs more digits than the declared precision, is not
-/// representable and stays native.
-fn decimal_slot(value: &Decimal, precision: u8, scale: u8) -> Result<Scalar<'static>, LiteralRule> {
-    let target_scale = u32::from(scale);
-    if value.storage_scale() > target_scale {
-        return Err(LiteralRule::ScaleExceedsDeclared);
-    }
-    let padded =
-        (value.storage_scale() < target_scale).then(|| value.round_to_scale(i32::from(scale)));
-    let value = padded.as_ref().unwrap_or(value);
-    let digits = value.coefficient_digits();
-    if digits.trim_start_matches('0').len() > usize::from(precision) {
-        return Err(LiteralRule::PrecisionOverflow);
-    }
-    let coefficient = if value.is_negative() {
-        format!("-{digits}").parse()
-    } else {
-        digits.parse()
-    }
-    .map_err(|_| LiteralRule::PrecisionOverflow)?;
-    Ok(Scalar::Decimal { coefficient, scale })
-}
-
-/// The literal of `c`, of its type `parameter` for this execution when it is
-/// a parameter its value types otherwise than declared ([`parameter_type`]),
-/// else of its declared type.
-fn literal(
-    c: &mut Constant,
-    parameter: Option<&FieldType>,
-    moved_bytes: &mut bool,
-) -> Result<BoundExpression, Refusal> {
-    use Refusal::{DeferredConstant, FieldType as Field, LiteralType, LiteralValue};
-    const HERE: Site = Site::UNLOCATED;
-    if c.param_marker.is_some() || c.deferred_expr.is_some() {
-        return Err(DeferredConstant(HERE));
-    }
-    let ty = parameter
-        .or(c.ret_type.as_ref())
-        .and_then(field_type)
-        .ok_or(Field(HERE))?;
-    let unrepresentable = |_| LiteralValue(HERE, LiteralRule::Unrepresentable);
-    if matches!(ty.kind, SqlKind::Binary(_)) {
-        if c.value.is_null() {
-            return BoundExpression::bytes_literal(ty, None).map_err(unrepresentable);
-        }
-        if matches!(
-            c.value,
-            Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_)
-        ) {
-            // Transfer the normally slot-resolved execution plan's allocation.
-            // The physical template remains unchanged for native fallback.
-            let bytes = match std::mem::take(&mut c.value) {
-                Datum::String(s) => s.into_bytes(),
-                Datum::Bytes(s) => s,
-                Datum::BinaryLiteral(s) => s.into_bytes(),
-                _ => unreachable!(),
-            };
-            *moved_bytes = true;
-            return BoundExpression::owned_bytes_literal(ty, Some(bytes)).map_err(unrepresentable);
-        }
-        return Err(LiteralType(HERE));
-    }
-    BoundExpression::literal(ty, scalar_input(&c.value, ty)?).map_err(unrepresentable)
-}
-
-fn scalar_input(value: &Datum, ty: SqlType) -> Result<Scalar<'static>, Refusal> {
-    use Refusal::{LiteralType, LiteralValue};
-    const HERE: Site = Site::UNLOCATED;
-    let packed = |t: &tidb_datatype::Time, fsp| {
-        let packed = t
-            .to_packed_uint()
-            .map_err(|_| LiteralValue(HERE, LiteralRule::DateTimePacking))?;
-        tiforth_types::DateTimeValue::from_packed(packed, fsp)
-            .map_err(|_| LiteralValue(HERE, LiteralRule::DateTimePacking))
-    };
-    Ok(match (value, ty.kind) {
-        (Datum::String(text), SqlKind::Binary(_)) => {
-            Scalar::OwnedBytes(text.bytes().to_vec().into())
-        }
-        (Datum::Bytes(bytes), SqlKind::Binary(_)) => Scalar::OwnedBytes(bytes.clone().into()),
-        (Datum::BinaryLiteral(bytes), SqlKind::Binary(_)) => {
-            Scalar::OwnedBytes(bytes.clone().into_bytes().into())
-        }
-        (Datum::Null, SqlKind::Binary(_)) => Scalar::Bytes(None),
-        (Datum::Int(n), SqlKind::Signed { .. }) => Scalar::I64(Some(*n)),
-        (Datum::UInt(n), SqlKind::Unsigned { .. }) => Scalar::U64(Some(*n)),
-        (Datum::Real(n), SqlKind::Float64) => Scalar::F64(Some(*n)),
-        (Datum::Decimal(value), SqlKind::Decimal { precision, scale }) => {
-            decimal_slot(value, precision, scale).map_err(|rule| LiteralValue(HERE, rule))?
-        }
-        (Datum::Float32(n) | Datum::Real(n), SqlKind::Float32) => Scalar::F32(*n as f32),
-        (Datum::Time(t), SqlKind::Date) => Scalar::Date(packed(t, 0)?),
-        (Datum::Time(t), SqlKind::Timestamp { fsp }) => Scalar::Timestamp(packed(t, fsp)?),
-        (
-            Datum::Null,
-            SqlKind::Float32
-            | SqlKind::Date
-            | SqlKind::Timestamp { .. }
-            | SqlKind::Duration { .. }
-            | SqlKind::VectorFloat32 { .. }
-            | SqlKind::Decimal { .. },
-        ) => Scalar::TypedNull(ty),
-        (Datum::Time(t), SqlKind::DateTime { fsp }) => Scalar::DateTime(Some(packed(t, fsp)?)),
-        (Datum::Null, SqlKind::Signed { .. }) => Scalar::I64(None),
-        (Datum::Null, SqlKind::Unsigned { .. }) => Scalar::U64(None),
-        (Datum::Null, SqlKind::Float64) => Scalar::F64(None),
-        (Datum::Null, SqlKind::DateTime { .. }) => Scalar::DateTime(None),
-        _ => return Err(LiteralType(HERE)),
-    })
-}
-
-/// Whether [`scalar_input`] takes `value` as an input of type `ty`, for a
-/// value no binding keeps.
-fn check_input(value: &Datum, ty: SqlType) -> Result<(), Refusal> {
-    match (value, ty.kind) {
-        // Its bytes are not copied to be checked.
-        (
-            Datum::Null | Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_),
-            SqlKind::Binary(_),
-        ) => Ok(()),
-        _ => scalar_input(value, ty).map(drop),
-    }
-}
-
 /// The logical type of an operand while the plan is cached.
 #[cfg(test)]
 fn logical_type(expr: &Expression) -> Option<ResultType> {
     let ty = operand_type(expr, false)?;
-    bound_type(expr, &ty)
+    operand(expr, &ty).ok().map(|bound| bound.result_type())
 }
 
-/// The logical type operand `arg` binds with, of the type `ty` this
-/// planning gives it ([`operand_type`]). A column is nullable whatever the
-/// plan declares, as every TiForth input is ([`column_type`]), and so is a
-/// planned call over it ([`bind_call`]). A call only the host implements is
-/// nullable too ([`call_nullable`]).
-fn bound_type(arg: &Expression, ty: &FieldType) -> Option<ResultType> {
-    match arg {
-        Expression::Column(column) => column_type(column).ok(),
-        Expression::CorrelatedColumn(column) => column_type(&column.column).ok(),
-        Expression::Constant(c) => Some(ResultType {
-            sql_type: field_type(ty)?,
-            nullable: c.value.is_null(),
-        }),
-        Expression::ScalarFunction(function) => {
-            if let Some(Ok(bound)) = &function.tiforth_call {
-                return Some(bound.result_type());
-            }
-            Some(ResultType {
-                sql_type: result_type(ty)?,
-                nullable: call_nullable(function),
-            })
+/// Operand `arg` as a call over it is planned, of the type `ty` this planning
+/// gives it ([`operand_type`]): NULL, or an input with the type and the
+/// layout of its values. A column is nullable whatever the plan declares, as
+/// every TiForth input is ([`column_type`]), and so is a planned call over it
+/// ([`bind_call`]). A call only the host implements is nullable too
+/// ([`call_nullable`]).
+fn operand(arg: &Expression, ty: &FieldType) -> Result<BoundExpression, PlanRefusal> {
+    use PlanRule::Declaration;
+    let (input, layout) = match arg {
+        // The layout of a page is known where the call is attached.
+        Expression::Column(column) => (
+            column_type(column).map_err(|_| Declaration)?,
+            PhysicalLayout::Default,
+        ),
+        Expression::CorrelatedColumn(column) => {
+            outer_type(&column.column).map_err(|_| Declaration)?
         }
-        _ => None,
-    }
+        Expression::Constant(c) => {
+            let unread = |error| match field_type(ty) {
+                Some(_) => PlanRefusal::Constant(error),
+                None => Declaration.into(),
+            };
+            let input = constant_type(&c.value, ty).map_err(unread)?;
+            if input.0.nullable {
+                return literal(&Datum::Null, ty).map_err(unread);
+            }
+            input
+        }
+        Expression::ScalarFunction(function) => match &function.tiforth_call {
+            Some(Ok(planned)) => (planned.result_type(), planned.result_layout()),
+            _ => (
+                ResultType {
+                    sql_type: field_type(ty).ok_or(Declaration)?,
+                    nullable: call_nullable(function),
+                },
+                PhysicalLayout::Default,
+            ),
+        },
+        Expression::ScalarSubQuery(_) => return Err(Declaration.into()),
+    };
+    BoundExpression::runtime_input(RuntimeInputKind::Parameter, 0, input, layout)
+        .map_err(|_| Declaration.into())
+}
+
+/// `operands`, those of `args` with their types, as the call `sig` that
+/// returns `result` reads them: an ENUM as its number where Go marks it, and
+/// each under the casts that Go's plan does not spell out.
+fn call_operands(
+    sig: ScalarSig,
+    args: &[Expression],
+    operands: &[(BoundExpression, Cow<'_, FieldType>)],
+    result: &WireField<'_>,
+) -> Result<Vec<BoundExpression>, ExpressionError> {
+    let operands = args
+        .iter()
+        .zip(operands)
+        .map(|(arg, (bound, ty))| {
+            let bound = bound.clone();
+            let bound = if reads_enum_number(arg) {
+                enum_number(bound)?
+            } else {
+                bound
+            };
+            Ok((bound, wire(ty)))
+        })
+        .collect::<Result<Vec<_>, ExpressionError>>()?;
+    cast_operands(sig, operands, result)
 }
 
 /// The nullability of a call's result, wherever an operand or an attached
@@ -1726,15 +1727,20 @@ fn call_nullable(function: &crate::scalar_function::ScalarFunction) -> bool {
     }
 }
 
-fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &FieldType) -> bool {
-    let Some(native) = declared else {
-        return false;
-    };
-    // MySQL uses signed BIGINT for comparison results; it can conservatively
-    // declare nullable metadata, which the native executor keeps unchanged.
-    (result.sql_type == native
+/// Whether a call bound with `result` returns the values its plan declares
+/// `declared`. MySQL declares a comparison as signed BIGINT. A call declared
+/// FLOAT returns the double Go evaluates, until an output narrows it
+/// ([`output`]).
+///
+/// Nullability is not compared. TiForth declares every input column
+/// nullable, so it can infer a nullable result where the plan declares NOT
+/// NULL. The route declares the plan's nullability on its output, and the
+/// host checks a plan NOT NULL on the rows it receives
+/// (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
+fn compatible_result(result: ResultType, declared: SqlType) -> bool {
+    result.sql_type == declared
         || matches!(
-            (result.sql_type.kind, native.kind),
+            (result.sql_type.kind, declared.kind),
             (
                 SqlKind::Boolean
                     | SqlKind::Signed {
@@ -1745,15 +1751,8 @@ fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &Fiel
                     original_bits: 64,
                     ..
                 }
-            )
-        ))
-    // Nullability is not compared. TiForth declares every input column
-    // nullable, so it can infer a nullable result where the plan declares
-    // NOT NULL. The route declares the plan's nullability on its output,
-    // and the host checks a plan NOT NULL on the rows it receives
-    // (TiForth docs/requirements.md#declared-not-null-at-host-receipt).
-    // Type, width and the other properties are compared through
-    // `declared`, which the callers derive from `field`.
+            ) | (SqlKind::Float64, SqlKind::Float32)
+        )
 }
 
 /// The reader slot of `column`: its index decides, as in the native
@@ -1798,62 +1797,36 @@ struct Attachments<'a> {
 /// The parameters and deferred constants a binding made for a plan reads,
 /// in runtime slot order (#refine:#189 D1): per slot the expression list it
 /// was bound from (`source`), the constant's place there (the root's index,
-/// then each argument's) and the type it binds with. Bindings that run
-/// together share their slots: each binds its expressions under its own
-/// source ([`Self::bind_source`]). It holds no value: a cached plan serves
-/// every execution, and each one supplies the values its plan holds then
-/// ([`Self::values`]). A parameter binds with the type this planning gives
-/// it ([`parameter_type`]); a plan whose executions give it another type is
-/// bound again.
+/// then each argument's) and the input it is. Bindings that run together
+/// share their slots: each binds its expressions under its own source
+/// ([`Self::bind_source`]). It holds no value: a cached plan serves every
+/// execution, and each one supplies the values its plan holds then
+/// ([`Self::values`]). An execution that gives a parameter another type binds
+/// again ([`parameter_types`]).
 #[derive(Clone, Debug, Default)]
 pub struct ParameterSlots {
-    slots: Vec<(usize, Vec<usize>, ResultType)>,
+    slots: Vec<(usize, Vec<usize>, InputType)>,
     source: usize,
 }
 
 impl ParameterSlots {
     /// The slot of the parameter or deferred constant `constant` at `path`,
-    /// typed `produced` when this planning types it otherwise than declared.
-    /// A runtime input is a value the host converts as it converts a
-    /// correlated column's ([`CorrelatedSlots`]), so it takes those types.
-    /// It refuses a value its type cannot hold, as a literal does: a folded
-    /// deferred DECIMAL division keeps more digits than its declared scale.
-    /// An execution whose value differs in that binds again
-    /// ([`parameter_types`]).
+    /// typed `ty` ([`produced_type`]). A NULL has none and binds as the
+    /// literal: the calls over it are planned with it, and an execution with a
+    /// value binds again.
     fn slot(
         &mut self,
         path: &[usize],
         constant: &Constant,
-        produced: Option<&FieldType>,
-    ) -> Result<(usize, ResultType), Refusal> {
-        const HERE: Site = Site::UNLOCATED;
-        let ty = produced
-            .or(constant.ret_type.as_ref())
-            .and_then(field_type)
-            .ok_or(Refusal::FieldType(HERE))?;
-        match ty.kind {
-            SqlKind::Binary(_)
-            | SqlKind::Signed { .. }
-            | SqlKind::Unsigned { .. }
-            | SqlKind::Float32
-            | SqlKind::Float64
-            | SqlKind::Decimal { .. }
-            | SqlKind::Date
-            | SqlKind::Timestamp { .. }
-            | SqlKind::DateTime { .. } => {}
-            _ => return Err(Refusal::DeferredConstant(HERE)),
+        ty: &FieldType,
+    ) -> Result<Option<(usize, InputType)>, String> {
+        let input = constant_type(&constant.value, ty)?;
+        if input.0.nullable {
+            return Ok(None);
         }
-        check_input(&constant.value, ty)?;
-        // The call over it is planned with this value's nullability
-        // ([`bound_type`]); an execution that differs in it binds again
-        // ([`parameter_types`]).
-        let result = ResultType {
-            sql_type: ty,
-            nullable: constant.value.is_null(),
-        };
         let index = self.slots.len();
-        self.slots.push((self.source, path.to_vec(), result));
-        Ok((index, result))
+        self.slots.push((self.source, path.to_vec(), input));
+        Ok(Some((index, input)))
     }
 
     /// Records the slots of the next expressions bound under `source`.
@@ -1875,66 +1848,49 @@ impl ParameterSlots {
     ///
     /// A slot whose place holds no constant, or a value of another type or
     /// nullability.
-    pub fn values(&self, sources: &[&[Expression]]) -> Result<Vec<Scalar<'static>>, Refusal> {
-        const HERE: Site = Site::UNLOCATED;
+    pub fn values(&self, sources: &[&[Expression]]) -> Result<Vec<Scalar<'static>>, String> {
         self.slots
             .iter()
-            .map(|(source, path, result)| {
-                let expressions = sources
-                    .get(*source)
-                    .ok_or(Refusal::DeferredConstant(HERE))?;
-                let (first, rest) = path.split_first().ok_or(Refusal::DeferredConstant(HERE))?;
-                let mut node = expressions
-                    .get(*first)
-                    .ok_or(Refusal::DeferredConstant(HERE))?;
-                for index in rest {
-                    let Expression::ScalarFunction(function) = node else {
-                        return Err(Refusal::DeferredConstant(HERE));
-                    };
-                    node = function
-                        .args
-                        .get(*index)
-                        .ok_or(Refusal::DeferredConstant(HERE))?;
-                }
-                let Expression::Constant(constant) = node else {
-                    return Err(Refusal::DeferredConstant(HERE));
-                };
-                // The call over it would read a NULL its binding rules out.
-                if constant.value.is_null() && !result.nullable {
-                    return Err(Refusal::DeferredConstant(HERE));
-                }
-                scalar_input(&constant.value, result.sql_type)
+            .map(|(source, path, input)| {
+                let (constant, ty) = constant_at(sources.get(*source).copied(), path)
+                    .ok_or_else(|| format!("no constant at {source}:{}", ExprPath(path.clone())))?;
+                input_value(&constant.value, &ty, *input)
             })
             .collect()
     }
 }
 
-/// The type each parameter and deferred constant of `expressions` binds
-/// with in this planning ([`parameter_type`], else its declared type;
-/// nullable when its value is NULL), by its marker order (-1 for a deferred
-/// constant), added to `types`: `None` where its value does not fit that
-/// type, which no binding takes ([`ParameterSlots::slot`]). Two plannings
-/// that give the same types bind the same way (#refine:#172, #refine:#189
-/// D2).
-pub fn parameter_types(expressions: &[Expression], types: &mut Vec<(i64, Option<ResultType>)>) {
+/// The constant at `path` in `expressions`, and its type ([`produced_type`]).
+fn constant_at<'e>(
+    expressions: Option<&'e [Expression]>,
+    path: &[usize],
+) -> Option<(&'e Constant, Cow<'e, FieldType>)> {
+    let (first, rest) = path.split_first()?;
+    let mut node = expressions?.get(*first)?;
+    for index in rest {
+        let Expression::ScalarFunction(function) = node else {
+            return None;
+        };
+        node = function.args.get(*index)?;
+    }
+    match node {
+        Expression::Constant(constant) => Some((constant, produced_type(node)?)),
+        _ => None,
+    }
+}
+
+/// The input each parameter and deferred constant of `expressions` is in
+/// this planning ([`constant_type`]), by its marker order (-1 for a deferred
+/// constant), added to `types`: `None` where its value has no declared type.
+/// Two plannings that give the same types bind the same way (#refine:#172,
+/// #refine:#189 D2).
+pub fn parameter_types(expressions: &[Expression], types: &mut Vec<(i64, Option<InputType>)>) {
     for expr in expressions {
         match expr {
-            Expression::Constant(c) => {
-                if c.param_marker.is_some() || c.deferred_expr.is_some() {
-                    let ty = parameter_type(c);
-                    types.push((
-                        c.param_marker.as_ref().map_or(-1, |marker| marker.order),
-                        ty.as_ref()
-                            .or(c.ret_type.as_ref())
-                            .and_then(field_type)
-                            .filter(|ty| check_input(&c.value, *ty).is_ok())
-                            .map(|sql_type| ResultType {
-                                sql_type,
-                                nullable: c.value.is_null(),
-                            }),
-                    ));
-                }
-            }
+            Expression::Constant(c) if is_marked(c) => types.push((
+                c.param_marker.as_ref().map_or(-1, |marker| marker.order),
+                produced_type(expr).and_then(|ty| constant_type(&c.value, &ty).ok()),
+            )),
             Expression::ScalarFunction(function) => parameter_types(&function.args, types),
             _ => {}
         }
@@ -1942,47 +1898,37 @@ pub fn parameter_types(expressions: &[Expression], types: &mut Vec<(i64, Option<
 }
 
 /// The outer-row columns one bound fragment reads, in runtime slot order:
-/// per slot the column's identity (`unique_id`) and the type it binds with.
-/// It holds no cell: the cells are re-created per execution and per
-/// parallel Apply worker, and each build of the fragment finds its own
+/// per slot the column's identity (`unique_id`), its declaration and the
+/// input it is. It holds no cell: the cells are re-created per execution and
+/// per parallel Apply worker, and each build of the fragment finds its own
 /// ([`Self::resolve`]).
 #[derive(Clone, Debug, Default)]
 pub struct CorrelatedSlots {
-    slots: Vec<(i64, ResultType)>,
+    slots: Vec<(i64, FieldType, InputType)>,
 }
 
 impl CorrelatedSlots {
-    /// The slot of `column`, one per identity and type. A column without a
+    /// The slot of `column`, one per identity and input. A column without a
     /// cell (`data`) has no outer value to read and does not bind.
-    fn slot(&mut self, column: &CorrelatedColumn) -> Result<(usize, ResultType), Refusal> {
+    fn slot(&mut self, column: &CorrelatedColumn) -> Result<(usize, InputType), Refusal> {
         const HERE: Site = Site::UNLOCATED;
         if column.data.is_none() {
             return Err(Refusal::ExpressionVariant(HERE));
         }
-        let result = column_type(&column.column)?;
-        match result.sql_type.kind {
-            SqlKind::Binary(_)
-            | SqlKind::Signed { .. }
-            | SqlKind::Unsigned { .. }
-            | SqlKind::Float32
-            | SqlKind::Float64
-            | SqlKind::Decimal { .. }
-            | SqlKind::Date
-            | SqlKind::Timestamp { .. }
-            | SqlKind::DateTime { .. } => {}
-            _ => return Err(Refusal::ExpressionVariant(HERE)),
-        }
+        let input = outer_type(&column.column)?;
         let id = column.column.unique_id;
         if let Some(index) = self
             .slots
             .iter()
-            .position(|&(existing, ty)| existing == id && ty == result)
+            .position(|(existing, _, bound)| *existing == id && *bound == input)
         {
-            return Ok((index, result));
+            return Ok((index, input));
         }
+        let ty = column.column.ret_type.clone();
         let index = self.slots.len();
-        self.slots.push((id, result));
-        Ok((index, result))
+        self.slots
+            .push((id, ty.ok_or(Refusal::FieldType(HERE))?, input));
+        Ok((index, input))
     }
 
     /// This build's cells of these slots, from `expressions`: the
@@ -2004,12 +1950,12 @@ impl CorrelatedSlots {
         let cells = self
             .slots
             .iter()
-            .map(|&(id, result)| {
+            .map(|(id, ty, input)| {
                 let cell = columns
                     .iter()
-                    .filter(|column| column.column.unique_id == id)
+                    .filter(|column| column.column.unique_id == *id)
                     .find_map(|column| column.data.clone())?;
-                Some((cell, result))
+                Some((cell, ty.clone(), *input))
             })
             .collect::<Option<Vec<_>>>()?;
         Some(CorrelatedCells { cells })
@@ -2020,19 +1966,23 @@ impl CorrelatedSlots {
 /// order. Snapshot after Apply writes the row's values and before the inner
 /// opens.
 pub struct CorrelatedCells {
-    cells: Vec<(Arc<RwLock<Datum>>, ResultType)>,
+    cells: Vec<(Arc<RwLock<Datum>>, FieldType, InputType)>,
 }
 
 impl CorrelatedCells {
     /// The cells' current values, the fragment's correlated runtime inputs.
-    pub fn snapshot(&self) -> Result<Vec<Scalar<'static>>, Refusal> {
+    ///
+    /// # Errors
+    ///
+    /// A value its column does not declare.
+    pub fn snapshot(&self) -> Result<Vec<Scalar<'static>>, String> {
         self.cells
             .iter()
-            .map(|(cell, result)| {
+            .map(|(cell, ty, input)| {
                 let value = cell
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                scalar_input(&value, result.sql_type)
+                input_value(&value, ty, *input)
             })
             .collect()
     }
@@ -2055,119 +2005,133 @@ impl Attachments<'_> {
     /// Attach `expr` at the current path; a refusal names its deepest node.
     fn attach(
         &mut self,
-        expr: &mut Expression,
+        expr: &Expression,
         input: LogicalSchema<'_>,
-        moved_bytes: &mut bool,
     ) -> Result<(usize, BoundExpression), Refusal> {
-        self.attach_node(expr, input, moved_bytes)
+        self.attach_node(expr, input)
             .map_err(|refusal| refusal.locate(&self.path, expr))
     }
 
     fn attach_node(
         &mut self,
-        expr: &mut Expression,
+        expr: &Expression,
         input: LogicalSchema<'_>,
-        moved_bytes: &mut bool,
     ) -> Result<(usize, BoundExpression), Refusal> {
         const HERE: Site = Site::UNLOCATED;
-        // The type of the values the node produces, when it is not the
-        // declared type: this execution's ([`plan_for_execution`]).
-        let mut produced = None;
-        let node = match expr {
-            Expression::Constant(c)
-                if self.parameters.is_some()
-                    && (c.param_marker.is_some() || c.deferred_expr.is_some()) =>
-            {
-                produced = parameter_type(c);
-                let parameters = self
-                    .parameters
-                    .as_deref_mut()
-                    .ok_or(Refusal::DeferredConstant(HERE))?;
-                let (index, result) = parameters.slot(&self.path, c, produced.as_ref())?;
-                self.intern(PhysicalNode::Parameter(index), || {
-                    BoundExpression::runtime_input(RuntimeInputKind::Parameter, index, result)
-                        .map_err(|_| Refusal::DeferredConstant(HERE))
-                })?
-            }
+        let undeclared = |_| Refusal::FieldType(HERE);
+        match expr {
             Expression::Constant(c) => {
-                produced = parameter_type(c);
-                self.intern(PhysicalNode::Literal(c), || {
-                    literal(c, produced.as_ref(), moved_bytes)
-                })?
+                let ty = produced_type(expr).ok_or(Refusal::FieldType(HERE))?;
+                let unread = |error| match field_type(&ty) {
+                    Some(_) => Refusal::Constant(HERE, error),
+                    None => Refusal::FieldType(HERE),
+                };
+                let slot = match self.parameters.as_deref_mut() {
+                    Some(slots) if is_marked(c) => {
+                        slots.slot(&self.path, c, &ty).map_err(unread)?
+                    }
+                    _ => None,
+                };
+                match slot {
+                    Some((at, (ty, layout))) => self.intern(PhysicalNode::Parameter(at), || {
+                        BoundExpression::runtime_input(RuntimeInputKind::Parameter, at, ty, layout)
+                            .map_err(undeclared)
+                    }),
+                    None => self.intern(PhysicalNode::Literal(c), || {
+                        literal(&c.value, &ty).map_err(unread)
+                    }),
+                }
             }
             Expression::Column(column) => {
                 let index = slot(column, input)?;
                 self.intern(PhysicalNode::Column(index), || {
                     BoundExpression::column(index, input)
                         .map_err(|_| Refusal::ColumnSlot(HERE, SlotRule::Declaration))
-                })?
+                })
             }
             Expression::CorrelatedColumn(column) => {
-                let (index, result) = self
+                let (at, (ty, layout)) = self
                     .correlated
                     .as_deref_mut()
                     .ok_or(Refusal::ExpressionVariant(HERE))?
                     .slot(column)?;
-                self.intern(PhysicalNode::Correlated(index), || {
-                    BoundExpression::runtime_input(RuntimeInputKind::Correlated, index, result)
-                        .map_err(|_| Refusal::ExpressionVariant(HERE))
-                })?
+                self.intern(PhysicalNode::Correlated(at), || {
+                    BoundExpression::runtime_input(RuntimeInputKind::Correlated, at, ty, layout)
+                        .map_err(undeclared)
+                })
             }
             Expression::ScalarFunction(function) => {
-                let native = self.registry.and_then(|_| NativeScalar::resolved(function));
-                // A registered native function binds through the registry;
-                // every other call uses its planned binding.
-                let planned = match &function.tiforth_call {
-                    _ if native.is_some() => None,
-                    Some(Ok(planned)) => Some(planned),
-                    Some(Err(PlanRefusal::Catalog(error))) => {
-                        return Err(Refusal::CatalogRejected(HERE, error.clone()));
-                    }
-                    Some(Err(PlanRefusal::Host(rule))) => {
-                        return Err(Refusal::CallNotPlanned(HERE, *rule));
-                    }
-                    None => return Err(Refusal::CallNotPlanned(HERE, PlanRule::Unplanned)),
-                };
-                let mut children = Vec::with_capacity(function.args.len());
-                for (index, arg) in function.args.iter_mut().enumerate() {
-                    self.path.push(index);
-                    let child = self.attach(arg, input, moved_bytes);
-                    self.path.pop();
-                    children.push(child?);
-                }
-                let (ids, args): (Vec<_>, Vec<_>) = children.into_iter().unzip();
-                if let Some(planned) = planned {
-                    produced.clone_from(&planned.execution_type);
-                    self.intern(PhysicalNode::Call(Arc::as_ptr(planned), ids), || {
-                        BoundExpression::from_bound_call(planned.call.clone(), args)
-                            .map_err(|_| Refusal::CallNotPlanned(HERE, PlanRule::OperandContract))
-                    })?
+                let ty = produced_type(expr).ok_or(Refusal::FieldType(HERE))?;
+                let node = self.attach_call(function, &ty, input)?;
+                let declared = field_type(&ty).ok_or(Refusal::FieldType(HERE))?;
+                if compatible_result(node.1.result_type(), declared) {
+                    Ok(node)
                 } else {
-                    let kind = native.ok_or(Refusal::Registry(HERE))?;
-                    let field = function.ret_type.as_ref().ok_or(Refusal::FieldType(HERE))?;
-                    let result = ResultType {
-                        sql_type: field_type(field).ok_or(Refusal::FieldType(HERE))?,
-                        nullable: call_nullable(function),
-                    };
-                    let registry = self.registry.ok_or(Refusal::Registry(HERE))?;
-                    let call =
-                        bind_native(registry, self.capabilities, kind, function, &args, result)?;
-                    self.requirements = self.requirements.merge(call.requirements());
-                    self.intern(PhysicalNode::Native(function as *const _, ids), || {
-                        BoundExpression::from_bound_call(call, args)
-                            .map_err(|_| Refusal::Registry(HERE))
-                    })?
+                    Err(Refusal::ResultIncompatible(HERE))
                 }
             }
-            _ => return Err(Refusal::ExpressionVariant(HERE)),
-        };
-        let declared = expr.static_type().ok_or(Refusal::FieldType(HERE))?;
-        let field = produced.as_ref().unwrap_or(declared);
-        if compatible_field(node.1.result_type(), declared_type(expr, field), field) {
-            Ok(node)
-        } else {
-            Err(Refusal::ResultIncompatible(HERE))
+            Expression::ScalarSubQuery(_) => Err(Refusal::ExpressionVariant(HERE)),
         }
+    }
+
+    /// Attach the call `function`, whose values have the type `ty`.
+    fn attach_call(
+        &mut self,
+        function: &crate::scalar_function::ScalarFunction,
+        ty: &FieldType,
+        input: LogicalSchema<'_>,
+    ) -> Result<(usize, BoundExpression), Refusal> {
+        const HERE: Site = Site::UNLOCATED;
+        let native = self.registry.and_then(|_| NativeScalar::resolved(function));
+        // A registered native function binds through the registry; every
+        // other call uses its planned binding.
+        let planned = match &function.tiforth_call {
+            _ if native.is_some() => None,
+            Some(Ok(planned)) => Some(planned),
+            Some(Err(PlanRefusal::Catalog(error))) => {
+                return Err(Refusal::CatalogRejected(HERE, error.clone()));
+            }
+            Some(Err(PlanRefusal::Host(rule))) => {
+                return Err(Refusal::CallNotPlanned(HERE, *rule));
+            }
+            Some(Err(PlanRefusal::Constant(error))) => {
+                return Err(Refusal::Constant(HERE, error.clone()));
+            }
+            None => return Err(Refusal::CallNotPlanned(HERE, PlanRule::Unplanned)),
+        };
+        let mut children = Vec::with_capacity(function.args.len());
+        for (index, arg) in function.args.iter().enumerate() {
+            self.path.push(index);
+            let child = self.attach(arg, input);
+            self.path.pop();
+            children.push(child?);
+        }
+        let (ids, args): (Vec<_>, Vec<_>) = children.into_iter().unzip();
+        if let Some(planned) = planned {
+            return self.intern(PhysicalNode::Call(Arc::as_ptr(planned), ids), || {
+                let operands = args
+                    .into_iter()
+                    .zip(&function.args)
+                    .map(|(bound, arg)| Some((bound, produced_type(arg)?)))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Refusal::FieldType(HERE))?;
+                let sig = ScalarSig::from_raw(function.pb_code() as i32);
+                call_operands(sig, &function.args, &operands, &wire(ty))
+                    .and_then(|args| BoundExpression::from_bound_call(planned.call.clone(), args))
+                    .map_err(|_| Refusal::CallNotPlanned(HERE, PlanRule::OperandContract))
+            });
+        }
+        let kind = native.ok_or(Refusal::Registry(HERE))?;
+        let result = ResultType {
+            sql_type: field_type(ty).ok_or(Refusal::FieldType(HERE))?,
+            nullable: call_nullable(function),
+        };
+        let registry = self.registry.ok_or(Refusal::Registry(HERE))?;
+        let call = bind_native(registry, self.capabilities, kind, function, &args, result)?;
+        self.requirements = self.requirements.merge(call.requirements());
+        self.intern(PhysicalNode::Native(function as *const _, ids), || {
+            BoundExpression::from_bound_call(call, args).map_err(|_| Refusal::Registry(HERE))
+        })
     }
 
     /// Attach each root at its own index; the first refusal stops the set.
@@ -2175,28 +2139,24 @@ impl Attachments<'_> {
         &mut self,
         expressions: &mut [Expression],
         input: LogicalSchema<'_>,
-        moved_bytes: &mut bool,
     ) -> Result<Vec<BoundExpression>, Refusal> {
-        // Before any literal's bytes move: the check renders each planned
-        // call's overflow text.
         #[cfg(any(test, feature = "tiforth-plan-check"))]
         {
             #[cfg(test)]
             let keeps_stale_plan = tests::KEEPS_STALE_PLAN.get();
             #[cfg(not(test))]
             let keeps_stale_plan = false;
-            if !*moved_bytes && !keeps_stale_plan {
+            if !keeps_stale_plan {
                 check_built_plans(expressions);
             }
         }
         plan_unplanned(expressions);
         expressions
-            .iter_mut()
+            .iter()
             .enumerate()
             .map(|(index, expr)| {
                 self.path = vec![index];
-                self.attach(expr, input, moved_bytes)
-                    .map(|(_, bound)| bound)
+                self.attach(expr, input).map(|(_, bound)| bound)
             })
             .collect()
     }
@@ -2213,7 +2173,8 @@ pub struct AttachOptions<'a> {
     pub correlated: Option<&'a mut CorrelatedSlots>,
     /// For a binding made for a plan (#refine:#189 D1): the expressions keep
     /// their parameter markers, and each parameter or deferred constant
-    /// binds as a runtime input, its slot here.
+    /// binds as a runtime input, its slot here. Without it each binds as the
+    /// value it holds.
     pub parameters: Option<&'a mut ParameterSlots>,
 }
 
@@ -2223,7 +2184,6 @@ pub struct AttachOptions<'a> {
 pub fn attach(
     expressions: &mut [Expression],
     input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
     options: AttachOptions<'_>,
 ) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
     let registry = options
@@ -2237,7 +2197,7 @@ pub fn attach(
         capabilities: options.capabilities.unwrap_or_default(),
         ..Attachments::default()
     };
-    let bound = bindings.attach_all(expressions, input, moved_bytes)?;
+    let bound = bindings.attach_all(expressions, input)?;
     Ok((bound, bindings.requirements))
 }
 
@@ -2258,56 +2218,40 @@ fn bind_native(
         .map_err(|_| Refusal::Registry(Site::UNLOCATED))
 }
 
-/// An output can have more conservative native/wire nullability than the
-/// bound logical result. Never change the MySQL metadata to enable this path.
-/// A call planned for this execution produces values of this execution's
-/// type ([`plan_for_execution`]), and a parameter its value's
-/// ([`parameter_type`]): the output keeps the declared type as its metadata,
-/// as Go's does, and each value its own scale. A refusal names output
-/// `index`.
-pub fn compatible_output(
+/// `bound`, the values of `expr`, as output `index` of a Projection stores
+/// them, declared `wire_type`. A call planned for this execution produces
+/// values of this execution's type ([`plan_for_execution`]), and a constant
+/// can have a value past its declaration ([`constant_value`]): the output
+/// keeps the declared type as its metadata, as Go's does, and each value its
+/// own scale and width. A refusal names the output.
+pub fn output(
     index: usize,
     expr: &Expression,
-    bound: &BoundExpression,
-    wire: &FieldType,
-) -> Result<(), Refusal> {
-    // The wire field describes the same output as the expression, which
-    // either passes a stored column through or produces new values.
-    let declared = expr.static_type().and_then(|ty| declared_type(expr, ty));
-    let produced = match expr {
-        Expression::ScalarFunction(function) => match &function.tiforth_call {
-            Some(Ok(planned)) => planned.execution_type.clone(),
-            _ => None,
-        },
-        Expression::Constant(c) => parameter_type(c),
-        _ => None,
+    bound: BoundExpression,
+    wire_type: &FieldType,
+) -> Result<BoundExpression, Refusal> {
+    let refuse = |refusal: Refusal| refusal.locate(&[index], expr);
+    let declared = expr.static_type().and_then(field_type);
+    let (Some(produced), Some(output)) = (declared, field_type(wire_type)) else {
+        return Err(refuse(Refusal::FieldType(Site::UNLOCATED)));
     };
-    if declared.is_some()
-        && declared == declared_type(expr, wire)
-        && compatible_field(
-            bound.result_type(),
-            produced
-                .as_ref()
-                .map_or(declared, |ty| declared_type(expr, ty)),
-            wire,
-        )
-    {
-        Ok(())
-    } else {
-        Err(Refusal::ResultIncompatible(Site::UNLOCATED).locate(&[index], expr))
+    if produced != output {
+        return Err(refuse(Refusal::ResultIncompatible(Site::UNLOCATED)));
     }
+    stored(bound, &wire(wire_type))
+        .map_err(|_| refuse(Refusal::ResultIncompatible(Site::UNLOCATED)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::new_function::new_function;
-    use tidb_datatype::{Datum, FieldTypeFlags};
+    use tidb_charset::Collation;
+    use tidb_datatype::{BinaryLiteral, Decimal, MySqlDuration, MysqlEnum, MysqlSet};
     use tiforth_expression::RuntimeBindings;
-    use tiforth_functions::scalar::{BatchResult, Scalar, ScalarFunction};
+    use tiforth_functions::scalar::{EnumSetValue, ScalarBytes};
     use tiforth_test_expression::Programs;
-    use tiforth_test_host::TestHost;
-    use tiforth_types::{BatchView, LogicalField, RowDomain, Selection};
+    use tiforth_types::LogicalField;
 
     #[test]
     fn tiforth_knows_every_protocol_number() {
@@ -2331,10 +2275,8 @@ mod tests {
     fn attach(
         expressions: &mut [Expression],
         input: LogicalSchema<'_>,
-        moved_bytes: &mut bool,
     ) -> Result<Vec<BoundExpression>, Refusal> {
-        super::attach(expressions, input, moved_bytes, AttachOptions::default())
-            .map(|(bound, _)| bound)
+        super::attach(expressions, input, AttachOptions::default()).map(|(bound, _)| bound)
     }
 
     thread_local! {
@@ -2435,16 +2377,14 @@ mod tests {
         let mut expressions =
             [left.clone(), left.clone(), right.clone()].map(Expression::CorrelatedColumn);
         let schema = LogicalSchema::new(&[]).unwrap();
-        let mut moved = false;
         assert!(matches!(
-            attach(&mut expressions, schema, &mut moved),
+            attach(&mut expressions, schema),
             Err(Refusal::ExpressionVariant(_)),
         ));
         let mut correlated = CorrelatedSlots::default();
         let (bound, _) = super::attach(
             &mut expressions,
             schema,
-            &mut moved,
             AttachOptions {
                 correlated: Some(&mut correlated),
                 ..AttachOptions::default()
@@ -2459,7 +2399,6 @@ mod tests {
         left.bind(Datum::new_string_datum(b"next".to_vec()));
         right.bind(Datum::Null);
         let second = cells.snapshot().unwrap();
-        assert!(!moved);
         assert_eq!(first.len(), 2);
         assert_eq!(second.len(), 2);
         for (snapshot, expected) in [
@@ -2494,7 +2433,7 @@ mod tests {
     }
 
     #[test]
-    fn correlated_float_uses_the_chunk_datum_variant() {
+    fn a_correlated_float_is_the_double_go_evaluates() {
         let column = CorrelatedColumn::with_value(
             Column::new(10, FieldType::new(FieldTypeCode::Float)),
             Datum::Float32(1.25),
@@ -2503,40 +2442,139 @@ mod tests {
         assert_eq!(correlated.slot(&column).unwrap().0, 0);
         // Each build reads the cell its own plan gives the column.
         let rebuilt = CorrelatedColumn::with_value(column.column.clone(), Datum::Float32(2.5));
-        for (column, expected) in [(column, 1.25_f32), (rebuilt, 2.5_f32)] {
+        for (column, expected) in [(column, 1.25), (rebuilt, 2.5)] {
             let cells = correlated
                 .resolve([&Expression::CorrelatedColumn(column)])
                 .unwrap();
-            assert!(
-                matches!(&cells.snapshot().unwrap()[..], [Scalar::F32(value)] if *value == expected)
-            );
+            assert_eq!(cells.snapshot().unwrap(), [Scalar::F64(Some(expected))]);
         }
     }
 
+    /// Every kind of value a TiDB constant, a parameter or a cell of an outer
+    /// row has, as Go evaluates it under its declaration.
     #[test]
-    fn resolved_byte_literals_transfer_their_original_payload() {
-        let mut ty = FieldType::new(FieldTypeCode::VarString);
-        ty.set_collation_name("binary");
-        let schema = LogicalSchema::new(&[]).unwrap();
-        for value in [
-            Datum::new_string_datum(b"str".to_vec()),
-            Datum::new_bytes_datum(vec![0, 255]),
+    fn each_value_a_datum_holds_has_its_sql_value() {
+        use FieldTypeCode::*;
+        let declared = FieldType::new;
+        let decimal = |flen, scale| {
+            let mut ty = FieldType::new(NewDecimal);
+            ty.set_flen(flen);
+            ty.set_decimal(scale);
+            ty
+        };
+        let bytes = |value: &[u8]| Scalar::OwnedBytes(value.to_vec().into());
+        let owned = |value: &[u8]| ScalarBytes::Owned(value.to_vec().into());
+        let named = |number, name: &[u8]| EnumSetValue {
+            number,
+            label: owned(name),
+        };
+        let unsigned = declared(LongLong).with_added_flags(FieldTypeFlags::UNSIGNED);
+        let members = |code| declared(code).with_elems(["a", "b"]);
+        let mut bit = declared(Bit);
+        bit.set_flen(9);
+        let real = f64::from(1.1_f32);
+        let json = tidb_datatype::BinaryJSON::parse("1").unwrap();
+        let vector = tidb_datatype::VectorFloat32::must_create(vec![1.5, -0.0]);
+        let mut time = declared(Duration);
+        time.set_decimal(0);
+        let duration = MySqlDuration::new(1, 0, 0, 0, 0).unwrap();
+        for (value, ty, expected) in [
+            (Datum::Int(-5), declared(LongLong), Scalar::I64(Some(-5))),
+            (Datum::UInt(u64::MAX), unsigned, Scalar::U64(Some(u64::MAX))),
+            // An integer its declared width does not hold.
+            (Datum::Int(300), declared(Tiny), Scalar::I64(Some(300))),
+            (Datum::Int(2024), declared(Year), Scalar::I64(Some(2024))),
+            // Go evaluates a FLOAT as a double.
+            (Datum::Float32(real), declared(Float), Scalar::F64(Some(real))),
+            (Datum::Real(1.1), declared(Float), Scalar::F64(Some(1.1))),
+            (Datum::Real(1.1), declared(Double), Scalar::F64(Some(1.1))),
+            (
+                Datum::new_decimal(Decimal::from_signed_literal("-3.25")),
+                decimal(10, 4),
+                Scalar::Decimal {
+                    coefficient: "-32500".parse().unwrap(),
+                    scale: 4,
+                },
+            ),
+            (
+                Datum::new_string_datum("str"),
+                declared(VarString),
+                bytes(b"str"),
+            ),
+            (
+                Datum::new_bytes_datum(vec![0, 255]),
+                declared(Blob),
+                bytes(&[0, 255]),
+            ),
+            (
+                Datum::BinaryLiteral(BinaryLiteral::from_uint(65, None)),
+                declared(VarString),
+                bytes(b"A"),
+            ),
+            (
+                Datum::Bit(BinaryLiteral::from_uint(257, None)),
+                bit,
+                Scalar::Bit(owned(&[1, 1])),
+            ),
+            (
+                Datum::Duration(duration),
+                time,
+                Scalar::Duration {
+                    nanoseconds: 3_600_000_000_000,
+                    fsp: 0,
+                },
+            ),
+            (
+                Datum::Enum(MysqlEnum::new("b", 2), Collation::Binary),
+                members(Enum),
+                Scalar::Enum(named(2, b"b")),
+            ),
+            (
+                Datum::Enum(MysqlEnum::new("b", 2), Collation::Binary),
+                members(Enum).with_added_flags(FieldTypeFlags::ENUM_SET_AS_INT),
+                Scalar::I64(Some(2)),
+            ),
+            (
+                Datum::Set(MysqlSet::new("a,b", 3), Collation::Binary),
+                members(Set),
+                Scalar::Set(named(3, b"a,b")),
+            ),
+            (
+                Datum::Json(json.clone()),
+                declared(Json),
+                Scalar::Json(owned(&json.encoded())),
+            ),
+            (
+                Datum::VectorFloat32(vector),
+                declared(VectorFloat32),
+                Scalar::OwnedVectorFloat32(vec![1.5, -0.0].into()),
+            ),
         ] {
-            let original = value.as_raw_bytes().unwrap().as_ptr();
-            let mut constant = Constant::new(value, ty.clone());
-            let mut moved = false;
-            let bound = literal(&mut constant, None, &mut moved).unwrap();
-            assert!(moved && constant.value.is_null());
-            let program = Programs::from_bound(&[bound], schema).unwrap();
-            let one_row = RowDomain::new(1, Selection::All).unwrap();
-            let batch = BatchView::new(schema, &[], one_row).unwrap();
-            let result = program
-                .execute_batch(batch, &TestHost::new(0).memory(), 0)
-                .unwrap();
-            let BatchResult::SharedBytes { bytes, .. } = &result[0] else {
-                panic!("expected literal bytes");
+            let (sql_type, scalar) = constant_value(&value, &ty).unwrap();
+            assert_eq!(scalar, expected, "{value:?}");
+            let input = constant_type(&value, &ty).unwrap();
+            let bound = ResultType {
+                sql_type,
+                nullable: false,
             };
-            assert_eq!(bytes.as_ptr(), original);
+            assert_eq!(input, (bound, scalar.physical_layout()), "{value:?}");
+            assert_eq!(input_value(&value, &ty, input).unwrap(), expected);
+            // NULL has the declared type, and is no value of this input.
+            let (null_type, null) = constant_type(&Datum::Null, &ty).unwrap();
+            assert!(null_type.nullable, "{value:?}: {null:?}");
+            assert!(input_value(&Datum::Null, &ty, input).is_err());
+        }
+        // The type NULL has no other value.
+        let (sql_type, null) = constant_value(&Datum::Int(1), &declared(Null)).unwrap();
+        assert_eq!(sql_type.kind, SqlKind::Null);
+        assert!(null.is_null());
+        // No plan holds these.
+        for (value, ty) in [
+            (Datum::new_string_datum("1"), declared(LongLong)),
+            (Datum::Int(1), declared(Double)),
+            (Datum::MaxValue, declared(LongLong)),
+        ] {
+            assert!(constant_value(&value, &ty).is_err(), "{value:?}");
         }
     }
 
@@ -2625,22 +2663,18 @@ mod tests {
         });
         let input = LogicalSchema::new(&fields).unwrap();
         let mut bindings = Attachments::default();
-        let mut moved = false;
-        let (id, bound) = bindings.attach(&mut expr, input, &mut moved).unwrap();
-        assert!(compatible_output(0, &expr, &bound, &wire).is_ok());
-        let mut cloned = expr.clone();
-        assert_eq!(
-            bindings.attach(&mut cloned, input, &mut moved).unwrap().0,
-            id
-        );
+        let (id, bound) = bindings.attach(&expr, input).unwrap();
+        assert!(output(0, &expr, bound, &wire).is_ok());
+        let cloned = expr.clone();
+        assert_eq!(bindings.attach(&cloned, input).unwrap().0, id);
         // A rewritten clone of that same planned call is not the same producer.
         if let Expression::ScalarFunction(ref mut function) = expr {
             function.args.swap(0, 1);
         }
-        assert_ne!(bindings.attach(&mut expr, input, &mut moved).unwrap().0, id);
+        assert_ne!(bindings.attach(&expr, input).unwrap().0, id);
 
         // The bridge is usable without Projection or a MySQL result writer.
-        let roots = attach(&mut [cloned, expr.clone()], input, &mut moved).unwrap();
+        let roots = attach(&mut [cloned, expr.clone()], input).unwrap();
         let program = Programs::from_bound(&roots, input).unwrap();
         assert_eq!(
             program
@@ -2661,11 +2695,7 @@ mod tests {
         let mut changed = fields;
         changed[0].sql_type = field_type(ty).unwrap();
         let keeps = KEEPS_STALE_PLAN.replace(true);
-        let refusal = attach(
-            &mut [expr],
-            LogicalSchema::new(&changed).unwrap(),
-            &mut moved,
-        );
+        let refusal = attach(&mut [expr], LogicalSchema::new(&changed).unwrap());
         KEEPS_STALE_PLAN.set(keeps);
         let refusal = refusal.unwrap_err();
         assert!(
@@ -2673,7 +2703,6 @@ mod tests {
                 if site.path == ExprPath(vec![0])),
             "{refusal}"
         );
-        assert!(!moved);
     }
 
     fn decimal_constant(text: &str, flen: i64, scale: i64) -> Constant {
@@ -2683,39 +2712,33 @@ mod tests {
         Constant::new(Datum::new_decimal(Decimal::from_signed_literal(text)), ty)
     }
 
+    /// Go pads a DECIMAL to its declaration and never rounds it to it.
     #[test]
-    fn decimal_literals_bind_at_exactly_the_declared_scale() {
-        let slot = |text, precision, scale| {
-            decimal_slot(&Decimal::from_signed_literal(text), precision, scale)
+    fn a_decimal_constant_keeps_the_digits_it_has() {
+        let value = |text, flen, scale| {
+            let constant = decimal_constant(text, flen, scale);
+            constant_value(&constant.value, constant.ret_type.as_ref().unwrap())
+                .unwrap()
+                .1
         };
-        // Padding a stored 3.25 to DECIMAL(10,4) is exact.
-        assert_eq!(
-            slot("3.25", 10, 4),
-            Ok(Scalar::Decimal {
-                coefficient: "32500".parse().unwrap(),
-                scale: 4
-            })
-        );
-        assert_eq!(
-            slot("-3.25", 3, 2),
-            Ok(Scalar::Decimal {
-                coefficient: "-325".parse().unwrap(),
-                scale: 2
-            })
-        );
-        // More stored fractional digits than declared would round: refuse.
-        assert_eq!(slot("3.255", 10, 2), Err(LiteralRule::ScaleExceedsDeclared));
-        // 123.45 needs five digits; DECIMAL(4,2) holds four.
-        assert_eq!(slot("123.45", 4, 2), Err(LiteralRule::PrecisionOverflow));
-
-        assert!(literal(&mut decimal_constant("3.25", 3, 2), None, &mut false).is_ok());
-        let mut null = decimal_constant("0", 10, 2);
-        null.value = Datum::Null;
-        assert!(literal(&mut null, None, &mut false).is_ok());
-        assert!(matches!(
-            literal(&mut decimal_constant("3.255", 10, 2), None, &mut false),
-            Err(Refusal::LiteralValue(_, LiteralRule::ScaleExceedsDeclared))
-        ));
+        for (text, flen, scale, coefficient) in [("3.25", 10, 4, "32500"), ("-3.25", 3, 2, "-325")]
+        {
+            assert_eq!(
+                value(text, flen, scale),
+                Scalar::Decimal {
+                    coefficient: coefficient.parse().unwrap(),
+                    scale: scale as u8,
+                }
+            );
+        }
+        // More fraction digits, and more integer digits, than declared.
+        for (text, flen, scale) in [("3.255", 10, 2), ("123.45", 4, 2)] {
+            let decimal = Decimal::from_signed_literal(text).to_chunk_my_decimal_lossy();
+            assert_eq!(
+                value(text, flen, scale),
+                Scalar::DecimalIntermediate(decimal_words(&decimal).unwrap())
+            );
+        }
     }
 
     /// A planned column at reader slot `index`, with unique ID `id`.
@@ -2753,6 +2776,7 @@ mod tests {
             Ok(bound) => &bound.call,
             Err(PlanRefusal::Catalog(error)) => panic!("catalog refused: {error}"),
             Err(PlanRefusal::Host(rule)) => panic!("host declined: {rule:?}"),
+            Err(PlanRefusal::Constant(error)) => panic!("malformed constant: {error}"),
         }
     }
 
@@ -2957,7 +2981,7 @@ mod tests {
         for expr in &roots {
             let bound = planned_call(expr);
             let declared = expr.static_type().unwrap();
-            assert_eq!(bound.result_type().sql_type, result_type(declared).unwrap());
+            assert_eq!(bound.result_type().sql_type, field_type(declared).unwrap());
         }
         // A non-NULL last argument makes IFNULL and COALESCE NOT NULL.
         assert!(!planned_call(&roots[2]).result_type().nullable);
@@ -2965,8 +2989,7 @@ mod tests {
         let fields = special_form_input();
         let input = LogicalSchema::new(&fields).unwrap();
         let mut roots = roots;
-        let mut moved = false;
-        let bound = attach(&mut roots, input, &mut moved).unwrap();
+        let bound = attach(&mut roots, input).unwrap();
         let program = Programs::from_bound(&bound, input).unwrap();
         let row = |c, a, b, d| {
             program
@@ -3059,8 +3082,7 @@ mod tests {
         assert_eq!(first.signature(), "ifint");
         assert_eq!(first.cause(), Some(SignatureError::TypeMismatch));
 
-        // The second root would transfer its byte buffer during attachment.
-        // Neither binder should reach it, let alone return an executable plan.
+        // Neither binder returns an executable plan for the second root.
         for projection in [false, true] {
             let mut bytes = FieldType::new(FieldTypeCode::VarString);
             bytes.set_collation_name("binary");
@@ -3068,15 +3090,13 @@ mod tests {
                 refused.clone(),
                 Expression::Constant(Constant::new(Datum::new_bytes_datum(vec![1]), bytes)),
             ];
-            let mut moved = false;
             let options = AttachOptions {
                 capabilities: projection.then(SessionCapabilities::default),
                 ..AttachOptions::default()
             };
-            let refusal = super::attach(&mut roots, input, &mut moved, options).unwrap_err();
+            let refusal = super::attach(&mut roots, input, options).unwrap_err();
             assert_eq!(refusal.site().path, ExprPath(vec![0]));
             assert_eq!(refusal.catalog_error(), Some(first));
-            assert!(!moved);
         }
     }
 
@@ -3093,7 +3113,7 @@ mod tests {
         }];
         let input = LogicalSchema::new(&fields).unwrap();
         let mut expr = mixed_signedness_if_int(&signed);
-        let refusal = attach(std::slice::from_mut(&mut expr), input, &mut false).unwrap_err();
+        let refusal = attach(std::slice::from_mut(&mut expr), input).unwrap_err();
         assert!(
             matches!(refusal, Refusal::CatalogRejected(ref site, _) if site.path == ExprPath(vec![0])),
             "{refusal}"
@@ -3166,12 +3186,7 @@ mod tests {
             )
             .unwrap();
             let input = LogicalSchema::new(&[]).unwrap();
-            let roots = attach(
-                &mut [Expression::ScalarFunction(function)],
-                input,
-                &mut false,
-            )
-            .unwrap();
+            let roots = attach(&mut [Expression::ScalarFunction(function)], input).unwrap();
             let program = Programs::from_bound(&roots, input).unwrap();
             assert_eq!(
                 program.execute_row(&[]).unwrap(),
@@ -3357,7 +3372,7 @@ mod tests {
                 plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap();
                 let mut copy = expr.clone();
                 copy.detach_parameter_markers();
-                let bound = attach(std::slice::from_mut(&mut copy), input, &mut false).unwrap();
+                let bound = attach(std::slice::from_mut(&mut copy), input).unwrap();
                 let program = Programs::from_bound(&bound, input).unwrap();
                 let mut texts = vec![];
                 let statement =
@@ -3484,17 +3499,20 @@ mod tests {
                     "{value}"
                 );
             }
-            let bound = attach(std::slice::from_mut(&mut copy), input, &mut false).unwrap();
+            let bound = attach(std::slice::from_mut(&mut copy), input).unwrap();
             assert!(
-                compatible_output(0, &copy, &bound[0], &declared).is_ok(),
+                output(0, &copy, bound[0].clone(), &declared).is_ok(),
                 "{value}"
             );
             let program = Programs::from_bound(&bound, input).unwrap();
-            let row = [decimal_slot(&Decimal::from_signed_literal("1.50"), 10, 2).unwrap()];
-            let output = program.execute_row(&row).unwrap();
+            let row = [Scalar::Decimal {
+                coefficient: "150".parse().unwrap(),
+                scale: 2,
+            }];
+            let values = program.execute_row(&row).unwrap();
             assert_eq!(
-                output,
-                [decimal_scalar(&output[0], product, scale as u8)],
+                values,
+                [decimal_scalar(&values[0], product, scale as u8)],
                 "{value}"
             );
         }
@@ -3520,7 +3538,6 @@ mod tests {
         let (bound, _) = super::attach(
             std::slice::from_mut(&mut planned),
             input,
-            &mut false,
             AttachOptions {
                 parameters: Some(&mut slots),
                 ..AttachOptions::default()
@@ -3530,7 +3547,10 @@ mod tests {
         assert!(!slots.is_empty());
         let program = Programs::from_bound(&bound, input).unwrap();
         let values = slots.values(&[std::slice::from_ref(&expr)]).unwrap();
-        let row = [decimal_slot(&Decimal::from_signed_literal("1.50"), 10, 2).unwrap()];
+        let row = [Scalar::Decimal {
+            coefficient: "150".parse().unwrap(),
+            scale: 2,
+        }];
         let output = program
             .execute_row_with_bindings(
                 &row,
@@ -3569,9 +3589,9 @@ mod tests {
             let mut root = Expression::Constant(parameter.clone());
             root.detach_parameter_markers();
             let input = LogicalSchema::new(&[]).unwrap();
-            let bound = attach(std::slice::from_mut(&mut root), input, &mut false).unwrap();
+            let bound = attach(std::slice::from_mut(&mut root), input).unwrap();
             assert!(
-                compatible_output(0, &root, &bound[0], &declared).is_ok(),
+                output(0, &root, bound[0].clone(), &declared).is_ok(),
                 "{value}"
             );
             let program = Programs::from_bound(&bound, input).unwrap();
@@ -3789,9 +3809,9 @@ mod tests {
         }
         let (_, fields) = decimal_column();
         let input = LogicalSchema::new(&fields).unwrap();
-        let bound = attach(std::slice::from_mut(&mut copy), input, &mut false).unwrap();
+        let bound = attach(std::slice::from_mut(&mut copy), input).unwrap();
         let declared = expr.static_type().unwrap().clone();
-        assert!(compatible_output(0, &copy, &bound[0], &declared).is_ok());
+        assert!(output(0, &copy, bound[0].clone(), &declared).is_ok());
     }
 
     /// A constant that is not a parameter binds at its declared type, at a
@@ -3817,8 +3837,8 @@ mod tests {
             };
             assert_eq!(parameter_type(c), None);
             let input = LogicalSchema::new(&[]).unwrap();
-            let bound = attach(std::slice::from_mut(&mut root), input, &mut false).unwrap();
-            assert!(compatible_output(0, &root, &bound[0], &ty).is_ok());
+            let bound = attach(std::slice::from_mut(&mut root), input).unwrap();
+            assert!(output(0, &root, bound[0].clone(), &ty).is_ok());
             let program = Programs::from_bound(&bound, input).unwrap();
             assert_eq!(
                 program.execute_row(&[]).unwrap(),
@@ -3831,48 +3851,169 @@ mod tests {
     }
 
     /// A folded deferred division keeps more digits than its DECIMAL scale
-    /// declares: no runtime input holds that value, so the binding refuses
-    /// it, and an execution whose value fits, here NULL, does not share the
-    /// binding.
+    /// declares. The input binds in the words that hold them, and an
+    /// execution whose value fits its declaration, or is NULL, does not share
+    /// the binding.
     #[test]
-    fn a_deferred_value_its_type_cannot_hold_binds_no_input() {
+    fn a_deferred_value_past_its_declaration_binds_with_every_digit() {
         let mut deferred = decimal_constant("0.625", 6, 2);
         deferred.deferred_expr = Some(Box::new(Expression::Constant(decimal_parameter("1.25"))));
-        let bind = |constant: &Constant| {
-            super::attach(
-                &mut [Expression::Constant(constant.clone())],
-                LogicalSchema::new(&[]).unwrap(),
-                &mut false,
-                AttachOptions {
-                    parameters: Some(&mut ParameterSlots::default()),
-                    ..AttachOptions::default()
-                },
-            )
-            .map(drop)
-        };
-        let types = |constant: &Constant| {
-            let mut types = Vec::new();
-            parameter_types(&[Expression::Constant(constant.clone())], &mut types);
-            types
-        };
-        assert!(matches!(
-            bind(&deferred),
-            Err(Refusal::LiteralValue(_, LiteralRule::ScaleExceedsDeclared))
-        ));
-        assert_eq!(types(&deferred), [(-1, None)]);
-        deferred.replace_cached_value(Datum::Null);
-        bind(&deferred).unwrap();
         let sql_type = deferred.ret_type.as_ref().and_then(field_type).unwrap();
-        assert_eq!(
-            types(&deferred),
-            [(
-                -1,
-                Some(ResultType {
-                    sql_type,
-                    nullable: true
-                })
-            )]
+        let input = |nullable, layout| Some((ResultType { sql_type, nullable }, layout));
+        let words = PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words);
+        for (value, expected) in [
+            (Some("0.625"), input(false, words)),
+            (Some("1.25"), input(false, PhysicalLayout::Default)),
+            (None, input(true, PhysicalLayout::Default)),
+        ] {
+            let datum = value.map_or(Datum::Null, |text| {
+                Datum::new_decimal(Decimal::from_signed_literal(text))
+            });
+            deferred.replace_cached_value(datum);
+            let mut root = [Expression::Constant(deferred.clone())];
+            let mut types = Vec::new();
+            parameter_types(&root, &mut types);
+            assert_eq!(types, [(-1, expected)], "{value:?}");
+            let schema = LogicalSchema::new(&[]).unwrap();
+            let mut slots = ParameterSlots::default();
+            let options = AttachOptions {
+                parameters: Some(&mut slots),
+                ..AttachOptions::default()
+            };
+            let (bound, _) = super::attach(&mut root, schema, options).unwrap();
+            // A NULL is a literal of the binding and no input.
+            assert_eq!(slots.is_empty(), value.is_none());
+            let program = Programs::from_bound(&bound, schema).unwrap();
+            let parameters = slots.values(&[&root]).unwrap();
+            let values = program
+                .execute_row_with_bindings(
+                    &[],
+                    RuntimeBindings {
+                        parameters: &parameters,
+                        correlated: &[],
+                    },
+                    0,
+                    None,
+                )
+                .unwrap();
+            let ty = deferred.ret_type.as_ref().unwrap();
+            assert_eq!(values, [constant_value(&deferred.value, ty).unwrap().1]);
+        }
+    }
+
+    /// A call over a deferred constant whose value is NULL in one execution:
+    /// it binds over the NULL, and again over a value.
+    #[test]
+    fn a_deferred_null_binds_its_call_over_null() {
+        let mut deferred = Constant::new(Datum::Int(7), FieldType::new(FieldTypeCode::LongLong));
+        deferred.deferred_expr = Some(Box::new(Expression::Constant(deferred.clone())));
+        let mut expr = special_form(
+            "plus",
+            vec![
+                special_form_column(1, 0, FieldTypeCode::LongLong, true),
+                Expression::Constant(deferred),
+            ],
         );
+        let fields = special_form_input();
+        let input = LogicalSchema::new(&fields[..1]).unwrap();
+        for (value, sum, binds) in [
+            (Datum::Int(7), Some(9), 1),
+            (Datum::Null, None, 1),
+            (Datum::Int(8), Some(10), 0),
+        ] {
+            let Expression::ScalarFunction(function) = &mut expr else {
+                panic!("expected plus");
+            };
+            let Expression::Constant(deferred) = &mut function.args[1] else {
+                panic!("expected the deferred constant");
+            };
+            deferred.replace_cached_value(value.clone());
+            let before = BINDS.get();
+            plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap();
+            assert_eq!(BINDS.get() - before, binds, "{value:?}");
+            let mut slots = ParameterSlots::default();
+            let options = AttachOptions {
+                parameters: Some(&mut slots),
+                ..AttachOptions::default()
+            };
+            let mut planned = expr.clone();
+            let (bound, _) =
+                super::attach(std::slice::from_mut(&mut planned), input, options).unwrap();
+            assert_eq!(slots.is_empty(), value.is_null());
+            let parameters = slots.values(&[std::slice::from_ref(&expr)]).unwrap();
+            let program = Programs::from_bound(&bound, input).unwrap();
+            let row = program
+                .execute_row_with_bindings(
+                    &[Scalar::I64(Some(2))],
+                    RuntimeBindings {
+                        parameters: &parameters,
+                        correlated: &[],
+                    },
+                    0,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(row, [Scalar::I64(sum)], "{value:?}");
+        }
+    }
+
+    /// Operands that Go reads by their own `Eval*` and spells no cast for: the
+    /// number of an ENUM, the shortest text of a FLOAT and a column of type
+    /// NULL. A DOUBLE UNSIGNED is a DOUBLE.
+    #[test]
+    fn a_call_reads_an_operand_as_go_evaluates_it() {
+        use FieldTypeCode::{Double, Enum, Float, LongLong, Null, VarString};
+        let types = [
+            FieldType::new(Enum).with_elems(["a", "b"]),
+            FieldType::new(Float),
+            FieldType::new(Double).with_added_flags(FieldTypeFlags::UNSIGNED),
+            FieldType::new(Null),
+        ];
+        let column = |index: usize| {
+            let mut column = Column::new(index as i64 + 1, types[index].clone());
+            column.index = index as i64;
+            Expression::Column(column)
+        };
+        let constant = |value, code| {
+            Expression::Constant(Constant::new(value, FieldType::new(code)))
+        };
+        let mut roots = [
+            special_form("bitneg", vec![column(0)]),
+            special_form(
+                "concat",
+                vec![column(1), constant(Datum::new_string_datum(""), VarString)],
+            ),
+            special_form("mul", vec![column(2), constant(Datum::Real(2.0), Double)]),
+            special_form("ifnull", vec![column(3), constant(Datum::Int(9), LongLong)]),
+            column(3),
+        ];
+        let names = ["e", "f", "du", "n"];
+        let fields = [0, 1, 2, 3].map(|index| LogicalField {
+            id: index as u64 + 1,
+            name: names[index],
+            sql_type: field_type(&types[index]).unwrap(),
+            nullable: true,
+        });
+        let input = LogicalSchema::new(&fields).unwrap();
+        let bound = attach(&mut roots, input).unwrap_or_else(|refusal| panic!("{refusal}"));
+        let program = Programs::from_bound(&bound, input).unwrap();
+        let member = EnumSetValue {
+            number: 2,
+            label: ScalarBytes::Borrowed(b"b"),
+        };
+        let null = Scalar::null_for_type(fields[3].sql_type).unwrap();
+        let row = [
+            Scalar::Enum(member),
+            Scalar::F32(1.1),
+            Scalar::F64(Some(4.5)),
+            null,
+        ];
+        let values = program.execute_row(&row).unwrap();
+        assert_eq!(values[0], Scalar::U64(Some(!2)));
+        assert_eq!(values[1].as_bytes().unwrap(), Some(&b"1.1"[..]));
+        assert_eq!(values[2], Scalar::F64(Some(9.0)));
+        assert_eq!(values[3], Scalar::I64(Some(9)));
+        assert!(values[4].is_null());
     }
 
     /// `d * (? + 1)` with the plan cached for 1.25 and executed with 1.5
@@ -4111,7 +4252,7 @@ mod tests {
         )];
         let fields = special_form_input();
         let input = LogicalSchema::new(&fields).unwrap();
-        let bound = attach(&mut roots, input, &mut false).unwrap();
+        let bound = attach(&mut roots, input).unwrap();
         let program = Programs::from_bound(&bound, input).unwrap();
         let row = |c| {
             [
@@ -4146,12 +4287,12 @@ mod tests {
         assert_eq!(logical_type(&expr), Some(planned.result_type()));
         let fields = special_form_input();
         let input = LogicalSchema::new(&fields).unwrap();
-        let bound = attach(std::slice::from_mut(&mut expr), input, &mut false).unwrap();
+        let bound = attach(std::slice::from_mut(&mut expr), input).unwrap();
         assert!(!bound[0].result_type().nullable);
-        assert!(compatible_output(0, &expr, &bound[0], &declared).is_ok());
+        assert!(output(0, &expr, bound[0].clone(), &declared).is_ok());
         // The reverse, a NOT NULL declaration over a nullable result, binds
         // too: every input is nullable, so TiForth can infer a nullable
-        // result under a NOT NULL plan column (`compatible_field` does not
+        // result under a NOT NULL plan column (`compatible_result` does not
         // compare nullability). The route declares the plan's NOT NULL, and
         // a NULL that reaches the host in that column is rejected at the
         // host-receipt boundary (TiForth docs/requirements.md,
@@ -4166,8 +4307,8 @@ mod tests {
             ],
         );
         assert!(planned_call(&ifnull).result_type().nullable);
-        let bound = attach(std::slice::from_mut(&mut ifnull), input, &mut false).unwrap();
-        assert!(compatible_output(0, &ifnull, &bound[0], &not_null).is_ok());
+        let bound = attach(std::slice::from_mut(&mut ifnull), input).unwrap();
+        assert!(output(0, &ifnull, bound[0].clone(), &not_null).is_ok());
         let Expression::ScalarFunction(function) = &mut ifnull else {
             unreachable!()
         };
@@ -4182,29 +4323,30 @@ mod tests {
 
     #[test]
     fn refusals_render_their_reason_rule_path_and_node() {
-        let mut deferred = decimal_constant("3.25", 3, 2);
-        deferred.deferred_expr = Some(Box::new(Expression::Constant(deferred.clone())));
+        let malformed = Constant::new(
+            Datum::new_string_datum("a"),
+            FieldType::new(FieldTypeCode::LongLong),
+        );
         let refusal = attach(
-            &mut [Expression::Constant(deferred)],
+            &mut [Expression::Constant(malformed)],
             LogicalSchema::new(&[]).unwrap(),
-            &mut false,
         )
         .unwrap_err();
-        assert_eq!(refusal.reason(), "DeferredConstant");
+        assert_eq!(refusal.reason(), "Constant");
         assert_eq!(refusal.site().path, ExprPath(vec![0]));
+        let text = refusal.to_string();
         assert!(
-            refusal
-                .to_string()
-                .starts_with("reason=DeferredConstant path=0 node=\""),
-            "{refusal}"
+            text.starts_with("reason=Constant path=0 node=\""),
+            "{text}"
         );
+        assert!(text.contains(" error=\"constant "), "{text}");
         let site = Site {
             path: ExprPath(vec![2, 1]),
-            node: Some("3.255".into()),
+            node: Some("Column#3".into()),
         };
         assert_eq!(
-            Refusal::LiteralValue(site, LiteralRule::ScaleExceedsDeclared).to_string(),
-            "reason=LiteralValue rule=ScaleExceedsDeclared path=2.1 node=\"3.255\""
+            Refusal::ColumnSlot(site, SlotRule::Index).to_string(),
+            "reason=ColumnSlot rule=Index path=2.1 node=\"Column#3\""
         );
     }
 }

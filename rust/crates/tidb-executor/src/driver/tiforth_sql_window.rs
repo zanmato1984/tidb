@@ -635,18 +635,16 @@ mod tests {
         WindowBinding::bind_input(&plan, &input, &[ty], &meta, &ctx, page_rows)
     }
 
-    // The shared field mapping does not carry the ENUM/SET integer view
-    // (EnumSetAsIntFlag), so such a column keeps Go's native window.
+    // `EnumSetAsIntFlag` says how a call reads the column. The column stores
+    // the same values.
     #[test]
-    fn json_arrayagg_declines_enum_set_as_int() {
+    fn json_arrayagg_reads_a_column_marked_as_a_number_as_its_own_type() {
         for code in [FieldTypeCode::Enum, FieldTypeCode::Set] {
-            let binding = bind_json_arrayagg(members(code, false))
-                .unwrap_or_else(|| panic!("{code:?} without ENUM_SET_AS_INT binds"));
-            assert!(binding.json_binding().is_some(), "{code:?}");
-            assert!(
-                bind_json_arrayagg(members(code, true)).is_none(),
-                "{code:?} with ENUM_SET_AS_INT stays native"
-            );
+            for enum_set_as_int in [false, true] {
+                let binding = bind_json_arrayagg(members(code, enum_set_as_int))
+                    .unwrap_or_else(|| panic!("{code:?}, {enum_set_as_int}"));
+                assert!(binding.json_binding().is_some(), "{code:?}");
+            }
         }
     }
 

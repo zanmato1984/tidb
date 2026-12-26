@@ -2,23 +2,30 @@
 
 use super::super::tiforth_sql_projection as columns;
 use super::*;
-use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
+use crate::driver::physical_builder::tiforth_routes;
+use arrow_array::ArrayRef;
 use arrow_schema::{ArrowError, SchemaRef};
 use tidb_datatype::Datum;
-use tidb_expr::tiforth_binding::{field_type, nullable, result_type};
+use tidb_expr::tiforth_binding::{cell_type, field_type, input_value, nullable, InputType};
 use tidb_expression_aggregation::AggDescError;
-use tiforth_functions::aggregate::{AggregateCall, CutReport, GroupConcatArgument};
+use tiforth_expression::ExecutionError;
+use tiforth_functions::{
+    aggregate::{AggregateCall, CutReport, GroupConcatArgument},
+    scalar::{collect_arrow_with_layout, Scalar},
+};
 use tiforth_host_binding::{
     bind_aggregate, bind_approx_count_distinct, bind_approx_percentile, bind_group_concat,
     bind_json_aggregate, AggregateArgument, AggregateBinding, AggregateMode, ExprTypeId,
     RejectedValueText, WireAggregate, WireGroupConcat,
 };
+use tiforth_memory::HostMemory;
 use tiforth_operator::{
+    expression_program::ProgramError,
     hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
     ordered_agg::{OrderedAgg, OrderedAggPlan},
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
-use tiforth_types::{LogicalField, LogicalSchema, SqlType};
+use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 
 /// The most groups one ordered result page holds. A `LIMIT` above can be
 /// satisfied by the first page, and every further group of that page has been
@@ -72,29 +79,55 @@ fn refused(function: &str, what: impl std::fmt::Display) -> Unbound {
 pub(super) struct InputValues {
     /// The bound aggregate's whole input: the child's columns, then these.
     pub(super) schema: SchemaRef,
-    /// The native type of each value.
-    pub(super) native: Arc<[FieldType]>,
-    values: Arc<[InputValue]>,
+    pub(super) values: Arc<[InputValue]>,
+}
+
+/// One of [`InputValues`]: its native type and the input it is.
+#[derive(Clone)]
+pub(super) struct InputValue {
+    source: ValueSource,
+    native: FieldType,
+    input: InputType,
 }
 
 #[derive(Clone)]
-enum InputValue {
+enum ValueSource {
     /// A constant's, or this execution's of a parameter or deferred constant.
     Constant(Datum),
     /// Read at each Open: an Apply writes the cell between them.
     Correlated(tidb_expr::column::CorrelatedColumn),
 }
 
-impl InputValues {
-    /// The values of the opening that starts now.
-    pub(super) fn open(&self) -> Vec<Datum> {
-        self.values
-            .iter()
-            .map(|value| match value {
-                InputValue::Constant(value) => value.clone(),
-                InputValue::Correlated(column) => column.eval(),
-            })
-            .collect()
+impl InputValue {
+    /// The value of the opening that starts now.
+    pub(super) fn open(&self) -> Datum {
+        match &self.source {
+            ValueSource::Constant(value) => value.clone(),
+            ValueSource::Correlated(column) => column.eval(),
+        }
+    }
+
+    /// The column of one row that holds `value`, read at an opening.
+    pub(super) fn column(
+        &self,
+        value: &Datum,
+        memory: &HostMemory,
+    ) -> Result<ArrayRef, ArrowError> {
+        let (ty, layout) = self.input;
+        let single = ty.sql_type.kind == SqlKind::Float32;
+        let mut read = ty;
+        if single {
+            read.sql_type.kind = SqlKind::Float64;
+        }
+        let value = input_value(value, &self.native, (read, layout))
+            .map_err(ArrowError::ComputeError)?;
+        let row = |_: usize| match value {
+            Scalar::F64(Some(value)) if single => Ok(Scalar::F32(value as f32)),
+            _ if value.is_null() => Scalar::null_for_type(ty.sql_type),
+            _ => Ok(value.clone()),
+        };
+        collect_arrow_with_layout(ty, layout, 1, memory, 0, row)
+            .map_err(|error| ProgramError::from(ExecutionError::from(error)).into())
     }
 }
 
@@ -104,35 +137,28 @@ fn untyped(expression: &Expression) -> bool {
     ty.is_some_and(|ty| ty.code() == FieldTypeCode::Null)
 }
 
-/// The type an untyped NULL and a call over untyped NULLs, such as
-/// `MAX(NULL)`, have in TiForth. Each value of the native type is NULL.
-fn untyped_null() -> FieldType {
-    FieldType::new(FieldTypeCode::LongLong)
+/// Whether `function` adds a FLOAT as the double Go evaluates. Any other
+/// function, and a grouping key, stores it back into a FLOAT.
+fn adds(function: &str) -> bool {
+    use tidb_expression_aggregation::names::*;
+    matches!(
+        function,
+        SUM | AVG | VAR_POP | VAR_SAMP | STDDEV_POP | STDDEV_SAMP
+    )
 }
 
-/// The type an untyped NULL has as the argument at `index` of `function`,
-/// which returns `result`: SUM, AVG, the variances and GROUP_CONCAT read the
-/// type they return, and the key of JSON_OBJECTAGG is a string.
-fn null_argument(function: &str, index: usize, result: &FieldType) -> FieldType {
-    match result.code() {
-        FieldTypeCode::Float | FieldTypeCode::Double => FieldType::new(FieldTypeCode::Double),
-        FieldTypeCode::NewDecimal | FieldTypeCode::VarString => result.clone(),
-        FieldTypeCode::Json
-            if function == tidb_expression_aggregation::names::JSON_OBJECTAGG && index == 0 =>
-        {
-            FieldType::new(FieldTypeCode::VarString)
-        }
-        _ => untyped_null(),
-    }
-}
-
-/// The type an aggregate reads a child column of type `ty` as, and returns
-/// for an output of that type. The coprocessor's half of `MAX(NULL)` returns
-/// an untyped NULL column.
-fn input_type(ty: &FieldType) -> Option<SqlType> {
-    match ty.code() {
-        FieldTypeCode::Null => field_type(&untyped_null()),
-        _ => field_type(ty),
+/// The type that a NULL of no type has as the argument at `index` of
+/// `function`, which returns `result`, when the function reads no NULL
+/// column: the sums, the variances and GROUP_CONCAT read the type they
+/// return, and the key of JSON_OBJECTAGG is a string.
+fn null_argument(function: &str, index: usize, result: &FieldType) -> Option<FieldType> {
+    use tidb_expression_aggregation::names;
+    match function {
+        names::GROUP_CONCAT => Some(result.clone()),
+        names::JSON_OBJECTAGG if index == 0 => Some(FieldType::new(FieldTypeCode::VarString)),
+        _ if !adds(function) => None,
+        _ if result.code() == FieldTypeCode::NewDecimal => Some(result.clone()),
+        _ => Some(FieldType::new(FieldTypeCode::Double)),
     }
 }
 
@@ -141,57 +167,74 @@ fn input_type(ty: &FieldType) -> Option<SqlType> {
 struct Lifted {
     expressions: Vec<Expression>,
     values: Vec<InputValue>,
-    native: Vec<FieldType>,
 }
 
 impl Lifted {
     /// Makes `expression` the input column of its value, where it is the same
-    /// on every row, as in an untyped NULL column; `first` is the first
-    /// position after the child's columns, and `null` the type of an untyped
-    /// NULL.
+    /// on every row; `first` is the first position after the child's columns.
+    /// `null` is the type of an untyped NULL where the type NULL is not read,
+    /// be it a constant or a column. `double` keeps a FLOAT's double.
     fn lift(
         &mut self,
         expression: &mut Expression,
-        null: &FieldType,
+        null: Option<FieldType>,
+        double: bool,
         first: usize,
         ctx: &crate::StmtContext,
     ) -> Result<(), Unbound> {
-        let value = match &*expression {
-            Expression::Constant(constant) => InputValue::Constant(
+        let source = match &*expression {
+            Expression::Constant(constant) => ValueSource::Constant(
                 constant
                     .eval_in(ctx)
                     .map_err(|error| Unbound::Raised(crate::ExecError::from(error).into()))?,
             ),
-            Expression::CorrelatedColumn(column) => InputValue::Correlated(column.clone()),
-            Expression::Column(_) if untyped(expression) => InputValue::Constant(Datum::Null),
+            Expression::CorrelatedColumn(column) => ValueSource::Correlated(column.clone()),
+            Expression::Column(_) if null.is_some() && untyped(expression) => {
+                ValueSource::Constant(Datum::Null)
+            }
             // Only a plan that EXPLAIN shows and nothing runs holds one.
             Expression::ScalarSubQuery(_) => return Err(Unbound::Gap),
             _ => return Ok(()),
         };
-        let ty = expression.static_type();
-        let mut ty = ty
-            .ok_or_else(|| malformed(format!("{expression:?} has no type")))?
-            .clone();
-        if ty.code() == FieldTypeCode::Null {
-            ty = null.clone();
+        let native = expression.static_type();
+        let native = native.ok_or_else(|| malformed(format!("{expression:?} has no type")))?;
+        let native = null
+            .filter(|_| untyped(expression))
+            .unwrap_or_else(|| native.clone());
+        let declared = field_type(&native);
+        let value = match &source {
+            ValueSource::Constant(value) => value,
+            ValueSource::Correlated(_) => &Datum::Null,
+        };
+        let mut input = cell_type(value, &native).map_err(|error| {
+            if declared.is_some() {
+                return malformed(error);
+            }
+            tiforth_routes::note_as("R24", "input.field_type");
+            Unbound::Gap
+        })?;
+        if let Some(declared) = declared.filter(|ty| ty.kind == SqlKind::Float32 && !double) {
+            input.0.sql_type = declared;
         }
         // A group key and the FIRST_ROW of it read one column. Constants of
         // two types can be equal.
         let seen = self
             .expressions
             .iter()
-            .zip(&self.native)
-            .position(|(seen, native)| seen.equal(expression) && native.equal(&ty));
-        let at = match seen {
-            Some(at) => at,
-            None => {
-                self.expressions.push(expression.clone());
-                self.values.push(value);
-                self.native.push(ty);
-                self.values.len() - 1
-            }
-        };
-        let mut column = Column::new(0, self.native[at].clone());
+            .zip(&self.values)
+            .position(|(seen, value)| {
+                seen.equal(expression) && value.native.equal(&native) && value.input == input
+            });
+        let at = seen.unwrap_or_else(|| {
+            self.expressions.push(expression.clone());
+            self.values.push(InputValue {
+                source,
+                native,
+                input,
+            });
+            self.values.len() - 1
+        });
+        let mut column = Column::new(0, self.values[at].native.clone());
         column.index = (first + at) as i64;
         *expression = Expression::Column(column);
         Ok(())
@@ -213,9 +256,6 @@ fn lift_values(
 
     let mut lifted = Lifted::default();
     for descriptor in descriptors {
-        if descriptor.base.ret_type.code() == FieldTypeCode::Null {
-            descriptor.base.ret_type = untyped_null();
-        }
         let distinct = descriptor.has_distinct;
         let (name, ret_type) = (&descriptor.base.name, &descriptor.base.ret_type);
         let args = &mut descriptor.base.args;
@@ -230,12 +270,12 @@ fn lift_values(
             };
             if !bound {
                 let null = null_argument(name, index, ret_type);
-                lifted.lift(argument, &null, first, ctx)?;
+                lifted.lift(argument, null, adds(name), first, ctx)?;
             }
         }
     }
     for group in groups {
-        lifted.lift(group, &untyped_null(), first, ctx)?;
+        lifted.lift(group, None, false, first, ctx)?;
     }
     Ok(lifted)
 }
@@ -394,35 +434,14 @@ fn approx_percentile(
         .map_err(|decline| refused(name, format!("{decline:?}")))
 }
 
-/// Whether TiForth does not read or return a type of `descriptor`, the call
-/// `tp`, yet.
-fn missing_type(
-    tp: ExprTypeId,
-    mode: AggregateMode,
-    descriptor: &AggFuncDesc,
-    native: &[FieldType],
-) -> bool {
-    let code = |argument: usize| {
-        let column = slot(descriptor.base.args.get(argument)?)?;
-        Some(native.get(column)?.code())
-    };
-    match tp {
-        // A DOUBLE result keeps the argument's (M,D).
-        ExprTypeId::SUM | ExprTypeId::AVG => {
-            matches!(mode, AggregateMode::Complete | AggregateMode::Final)
-                && result_type(&descriptor.base.ret_type).is_none()
-        }
-        // Go reads each as its integer, without a cast.
-        ExprTypeId::AGG_BIT_AND | ExprTypeId::AGG_BIT_OR | ExprTypeId::AGG_BIT_XOR => matches!(
-            code(0),
-            Some(FieldTypeCode::Year | FieldTypeCode::Bit | FieldTypeCode::Enum)
-        ),
-        // Go reads a key of either as its name, without a cast.
-        ExprTypeId::JSON_OBJECT_AGG => {
-            matches!(code(0), Some(FieldTypeCode::Enum | FieldTypeCode::Set))
-        }
-        _ => false,
-    }
+/// Whether TiForth does not read the key of `descriptor`, the call `tp`, yet:
+/// Go reads an ENUM or a SET as its name, without a cast.
+fn missing_type(tp: ExprTypeId, descriptor: &AggFuncDesc, native: &[FieldType]) -> bool {
+    let key = descriptor.base.args.first().and_then(slot);
+    tp == ExprTypeId::JSON_OBJECT_AGG
+        && key.and_then(|key| native.get(key)).is_some_and(|key| {
+            matches!(key.code(), FieldTypeCode::Enum | FieldTypeCode::Set)
+        })
 }
 
 fn resolve_column(
@@ -443,7 +462,7 @@ fn resolve_column(
         return Err(refused(name, format!("grouping id {id}")));
     }
     let tp = ExprTypeId::from_raw(descriptor.base.get_tipb_expr(false) as i32);
-    if missing_type(tp, mode, descriptor, native) {
+    if missing_type(tp, descriptor, native) {
         tiforth_routes::note(format!("aggregate.call:{name}"));
         return Err(Unbound::Gap);
     }
@@ -489,6 +508,21 @@ fn resolve_column(
     };
     calls.push(call);
     Ok(HashAggColumn::Aggregate(calls.len() - 1))
+}
+
+/// Whether a function whose plan declares `declared` can return `result`: its
+/// type, or the wider one that a constant past its declaration has
+/// (`tiforth_binding::constant_value`).
+fn returns(result: SqlType, declared: SqlType) -> bool {
+    use SqlKind::{Duration, Signed, Unsigned};
+    let wide = 64;
+    result == declared
+        || match (result.kind, declared.kind) {
+            (Signed { original_bits, .. }, Signed { .. })
+            | (Unsigned { original_bits, .. }, Unsigned { .. }) => original_bits == wide,
+            (Duration { fsp }, Duration { .. }) => fsp == 6,
+            _ => false,
+        }
 }
 
 /// The typed HashAgg `agg` over its child output: the child's schema and
@@ -643,21 +677,21 @@ fn bind_typed(
         .collect::<Result<Vec<_>, _>>()?;
     let mut fields = match declared {
         Some(declared) => declared.logical_fields(),
-        None => columns::input_fields_from(input_schema, input_types, input_type)
+        None => columns::input_fields_from(input_schema, input_types, field_type)
             .ok_or(Unbound::Gap)?,
     };
     let child_columns = fields.len();
-    for (at, ty) in lifted.native.iter().enumerate() {
-        fields.push(LogicalField {
+    fields.extend(lifted.values.iter().enumerate().map(|(at, value)| {
+        let (ty, _) = value.input;
+        LogicalField {
             id: (child_columns + at) as u64,
             name: "value",
-            nullable: true,
-            sql_type: field_type(ty)
-                .or_decline_as("R24", "input.field_type")
-                .ok_or(Unbound::Gap)?,
-        });
-    }
-    let native: Arc<[FieldType]> = input_types.iter().chain(&lifted.native).cloned().collect();
+            nullable: ty.nullable,
+            sql_type: ty.sql_type,
+        }
+    }));
+    let values = lifted.values.iter().map(|value| &value.native);
+    let native = input_types.iter().chain(values).cloned().collect::<Vec<_>>();
     let logical = LogicalSchema::new(&fields)
         .map_err(|error| malformed(format!("input schema: {error:?}")))?;
     // The page layouts preserve every MyDecimal word for keys, DISTINCT and
@@ -736,8 +770,12 @@ fn bind_typed(
         )
     } else {
         // The child's order makes the rows of a group contiguous under the
-        // declaration of the key, which TiForth takes from its column.
+        // declaration of the key, which TiForth takes from its column. A
+        // value is the same on every row.
         for (at, (group, &slot)) in group_items.iter().zip(&groups).enumerate() {
+            if slot >= child_columns {
+                continue;
+            }
             let key = group.static_type().and_then(field_type).map(|ty| ty.kind);
             let column = fields.get(slot).map(|field| field.sql_type.kind);
             if key.is_none() || key != column {
@@ -765,11 +803,14 @@ fn bind_typed(
     // plan's too, whatever TiForth infers from the nullable inputs.
     let mut declared = Vec::with_capacity(output.columns.len());
     for (at, (result, col)) in bound.output_types().iter().zip(&output.columns).enumerate() {
+        let plan = col.ret_type.as_ref().and_then(field_type);
         match col.ret_type.as_ref() {
-            Some(ty) if input_type(ty) == Some(result.sql_type) => declared.push(nullable(ty)),
-            ty => {
+            Some(ty) if plan.is_some_and(|plan| returns(result.sql_type, plan)) => {
+                declared.push(nullable(ty));
+            }
+            _ => {
                 let result = result.sql_type.kind;
-                let plan = ty.and_then(input_type).map(|ty| ty.kind);
+                let plan = plan.map(|ty| ty.kind);
                 let what = format!("output {at} is {result:?}, in the plan {plan:?}");
                 return Err(refused(&descriptors[at].base.name, what));
             }
@@ -785,7 +826,6 @@ fn bind_typed(
         let child = schema.project(&(0..child_columns).collect::<Vec<_>>());
         let values = InputValues {
             schema,
-            native: lifted.native.into(),
             values: lifted.values.into(),
         };
         let child = child.map_err(|error| malformed(error.to_string()))?;
@@ -931,6 +971,7 @@ fn test_page_memory() -> (crate::StatementMemory, tiforth_memory::HostMemory) {
 /// made at the opening's first page.
 #[test]
 fn values_make_their_columns_once_an_opening() {
+    use arrow_schema::DataType;
     use tidb_exprctx::NoColumns;
     use tidb_expression_aggregation::names;
 
@@ -999,7 +1040,7 @@ fn values_make_their_columns_once_an_opening() {
         assert!(!output.column(0).is_constant());
         let (fives, nulls) = (output.column(1), output.column(2));
         assert!(fives.is_constant() && nulls.is_constant());
-        assert_eq!(nulls.into_array().null_count(), 1);
+        assert_eq!(nulls.into_array().data_type(), &DataType::Null);
         let fives = fives.into_array();
         let words = fives.as_any().downcast_ref::<arrow_array::Int64Array>();
         assert_eq!(words.unwrap().values(), &[5]);

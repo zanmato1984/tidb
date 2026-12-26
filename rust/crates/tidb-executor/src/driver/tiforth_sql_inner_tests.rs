@@ -299,11 +299,23 @@ fn retained_child_takes_new_correlated_and_parameter_slots_each_time() {
     let outputs = vec![
         (
             "outer".into(),
-            BoundExpression::runtime_input(RuntimeInputKind::Correlated, 0, ty).unwrap(),
+            BoundExpression::runtime_input(
+                RuntimeInputKind::Correlated,
+                0,
+                ty,
+                PhysicalLayout::Default,
+            )
+            .unwrap(),
         ),
         (
             "parameter".into(),
-            BoundExpression::runtime_input(RuntimeInputKind::Parameter, 0, ty).unwrap(),
+            BoundExpression::runtime_input(
+                RuntimeInputKind::Parameter,
+                0,
+                ty,
+                PhysicalLayout::Default,
+            )
+            .unwrap(),
         ),
     ];
     binding.output_schema =
@@ -353,6 +365,7 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
             sql_type: input_fields(&child).unwrap()[0].sql_type,
             nullable: false,
         },
+        PhysicalLayout::Default,
     )
     .unwrap();
     keep_below(&mut binding, &child, bound);

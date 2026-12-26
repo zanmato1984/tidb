@@ -272,13 +272,22 @@ pub(crate) fn execute_binary(
     prepared: &crate::domain::session_api::PreparedGeneral,
     params: &[i64],
 ) -> StmtOutput {
-    use crate::domain::resultset_source::ResultSetSource;
-    use crate::domain::session_api::GeneralExecuteOutcome;
     let values: Vec<_> = params
         .iter()
         .map(|value| tidb_param::PreparedValue::SignedLongLong(*value))
         .collect();
-    match session.node_conn().execute_general(prepared, &values).unwrap() {
+    execute_binary_values(session, prepared, &values)
+}
+
+/// [`execute_binary`] with parameters of any type.
+pub(crate) fn execute_binary_values(
+    session: &mut Session,
+    prepared: &crate::domain::session_api::PreparedGeneral,
+    values: &[tidb_param::PreparedValue],
+) -> StmtOutput {
+    use crate::domain::resultset_source::ResultSetSource;
+    use crate::domain::session_api::GeneralExecuteOutcome;
+    match session.node_conn().execute_general(prepared, values).unwrap() {
         GeneralExecuteOutcome::Write(outcome) => StmtOutput::Affected(outcome.affected_rows),
         GeneralExecuteOutcome::Rows(mut result) => {
             let source = result.source();

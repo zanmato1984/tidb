@@ -1,0 +1,407 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A value of every type on TiForth, as a literal, a parameter, a deferred
+//! constant, a column of an outer row and a stored column (#refine:#205).
+//! Each test runs again in a process with TiForth off, on the same rows.
+
+use crate::tests_support::{
+    assert_tiforth_route, cell_text, execute_binary_values, prepare_binary, ran_natively, row_text,
+};
+use crate::{Session, StmtOutput};
+use tidb_executor::driver::{capture_routes, CapturedRoute};
+use tidb_param::PreparedValue;
+
+/// The columns of [`fixture`]'s `v`, in order.
+const COLUMNS: &[(&str, &str, &str)] = &[
+    ("ti", "TINYINT", "-7"),
+    ("bu", "BIGINT UNSIGNED", "18446744073709551615"),
+    ("d", "DECIMAL(10,4)", "-2.5"),
+    ("f", "FLOAT", "0.1"),
+    ("fd", "FLOAT(7,2)", "1.25"),
+    ("r", "DOUBLE", "1e100"),
+    ("ru", "DOUBLE UNSIGNED", "3.5"),
+    ("y", "YEAR", "2024"),
+    ("b", "BIT(9)", "b'101000001'"),
+    ("s", "VARCHAR(20)", "'a\u{e9}'"),
+    ("c", "CHAR(5)", "'c'"),
+    ("vb", "VARBINARY(8)", "x'00ff'"),
+    ("e", "ENUM('b','a')", "'a'"),
+    ("st", "SET('x','y')", "'x,y'"),
+    ("da", "DATE", "'2024-02-29'"),
+    ("dt", "DATETIME(3)", "'2024-02-29 01:02:03.456'"),
+    ("ts", "TIMESTAMP(2)", "'2024-02-29 01:02:03.45'"),
+    ("tm", "TIME(1)", "'-12:34:56.7'"),
+    ("j", "JSON", "'{\"a\": 1}'"),
+    ("vec", "VECTOR(2)", "'[1,2.5]'"),
+];
+
+/// `t` has one row. `v` has a value in every column of row 1, and NULL in
+/// every column of row 2.
+fn fixture() -> Session {
+    let mut session = Session::new();
+    let list = |of: fn(&(&str, &str, &str)) -> String| {
+        COLUMNS.iter().map(of).collect::<Vec<_>>().join(", ")
+    };
+    let columns = list(|(name, ty, _)| format!("{name} {ty}"));
+    let values = list(|(_, _, value)| (*value).to_owned());
+    for sql in [
+        "SET time_zone = '+00:00'",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, r DOUBLE, s VARCHAR(20))",
+        "INSERT INTO t VALUES (1, 2, 0.5, 'x')",
+        &format!("CREATE TABLE v (id BIGINT PRIMARY KEY, {columns})"),
+        &format!("INSERT INTO v VALUES (1, {values})"),
+        "INSERT INTO v (id) VALUES (2)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    session
+}
+
+/// TiForth ran an `operator`, and left none native for a type or a value.
+fn assert_no_type_gap(routes: &[CapturedRoute], operator: &str) {
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let gap = |route: &CapturedRoute| matches!(route.reason, Some("R24" | "R28"));
+    assert!(!routes.iter().any(gap), "{routes:?}");
+    let ran = |route: &CapturedRoute| route.operator == operator && route.engine == "tiforth";
+    assert!(routes.iter().any(ran), "no {operator} in {routes:?}");
+}
+
+fn check(session: &mut Session, sql: &str, operator: &str, expected: &[&[&str]]) {
+    let (result, routes) = capture_routes(|| session.run(sql));
+    assert_eq!(row_text(result), expected, "{sql}");
+    assert_no_type_gap(&routes, operator);
+}
+
+#[test]
+fn literals_of_every_type_return_go_values() {
+    ran_natively("tests_value_types::literals_of_every_type_return_go_values");
+    let mut session = fixture();
+    let digits = format!("{}.5", "9".repeat(64));
+    for (literal, expected) in [
+        ("-7", "-7"),
+        ("9223372036854775807", "9223372036854775807"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("TRUE", "1"),
+        ("-1.50", "-1.50"),
+        (&*digits, &*digits),
+        ("1.5e0", "1.5"),
+        ("'a\u{e9}'", "a\u{e9}"),
+        ("''", ""),
+        ("x'4142'", "AB"),
+        ("b'1000001'", "A"),
+        ("DATE'2024-02-29'", "2024-02-29"),
+        (
+            "TIMESTAMP'2024-02-29 01:02:03.456'",
+            "2024-02-29 01:02:03.456",
+        ),
+        ("TIME'-12:34:56.7'", "-12:34:56.7"),
+        ("CAST('{\"a\": 1}' AS JSON)", "{\"a\": 1}"),
+        ("VEC_FROM_TEXT('[1,2.5]')", "[1,2.5]"),
+        ("NULL", "NULL"),
+    ] {
+        let sql = format!("SELECT {literal}, id FROM t");
+        let (result, routes) = capture_routes(|| session.run(&sql));
+        assert_eq!(row_text(result), [[expected, "1"]], "{sql}");
+        assert_tiforth_route(&routes, "Projection");
+    }
+}
+
+/// Each statement runs twice, the second time from the plan cache with
+/// another value of the same type.
+#[test]
+fn parameters_of_every_type_follow_each_execution() {
+    ran_natively("tests_value_types::parameters_of_every_type_follow_each_execution");
+    use PreparedValue::{
+        Bytes, Decimal, Double, Float, SignedLongLong as Int, String as Text,
+        UnsignedLongLong as Uint,
+    };
+
+    let text = |text: &str| text.as_bytes().to_vec();
+    let mut session = fixture();
+    for (sql, executions) in [
+        ("SELECT ?, id FROM t", [(Int(-7), "-7"), (Int(8), "8")]),
+        (
+            "SELECT a + ?, id FROM t",
+            [(Int(-7), "-5"), (Int(5), "7")],
+        ),
+        (
+            "SELECT ?, id FROM t",
+            [(Uint(u64::MAX), "18446744073709551615"), (Uint(3), "3")],
+        ),
+        (
+            "SELECT a + ?, id FROM t",
+            [(Uint(u64::MAX - 2), "18446744073709551615"), (Uint(3), "5")],
+        ),
+        (
+            "SELECT ?, id FROM t",
+            [(Double(1.5), "1.5"), (Double(-0.5), "-0.5")],
+        ),
+        (
+            "SELECT r + ?, id FROM t",
+            [(Double(0.25), "0.75"), (Double(-0.5), "0")],
+        ),
+        (
+            "SELECT ?, id FROM t",
+            [(Float(0.1), "0.1"), (Float(-2.5), "-2.5")],
+        ),
+        // The double of a FLOAT enters a call.
+        (
+            "SELECT r + ?, id FROM t",
+            [(Float(0.1), "0.6000000014901161"), (Float(-2.5), "-2")],
+        ),
+        (
+            "SELECT ?, id FROM t",
+            [
+                (Decimal(text("-1.25")), "-1.25"),
+                (Decimal(text("-3.75")), "-3.75"),
+            ],
+        ),
+        (
+            "SELECT ?, id FROM t",
+            [(Text(text("a\u{e9}")), "a\u{e9}"), (Text(text("")), "")],
+        ),
+        (
+            "SELECT CONCAT(s, ?), id FROM t",
+            [(Text(text("yz")), "xyz"), (Text(text("")), "x")],
+        ),
+        (
+            "SELECT ?, id FROM t",
+            [(Bytes(text("AB")), "AB"), (Bytes(text("C")), "C")],
+        ),
+    ] {
+        let prepared = prepare_binary(&mut session, sql);
+        for (at, (value, expected)) in executions.into_iter().enumerate() {
+            let what = format!("{sql} with {value:?}");
+            let (result, routes) =
+                capture_routes(|| execute_binary_values(&mut session, &prepared, &[value]));
+            let StmtOutput::Rows { rows, .. } = result else {
+                panic!("{what}: no rows");
+            };
+            let row = rows.iter().flatten().map(cell_text).collect::<Vec<_>>();
+            assert_eq!(row, [expected, "1"], "{what}");
+            assert_tiforth_route(&routes, "Projection");
+            let hit = row_text(session.run("SELECT @@last_plan_from_cache"));
+            assert_eq!(hit, [[at.to_string()]], "{what}");
+        }
+    }
+}
+
+/// A NULL has the type NULL, so a value after it plans the statement again.
+#[test]
+fn a_null_parameter_and_a_value_follow_each_other() {
+    ran_natively("tests_value_types::a_null_parameter_and_a_value_follow_each_other");
+    let mut session = fixture();
+    for sql in [
+        "PREPARE p FROM 'SELECT ?, a + ?, r * ? FROM t'",
+        "PREPARE q FROM 'SELECT id FROM (SELECT * FROM t LIMIT 5) l WHERE a < ? OR a IS NULL'",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (value, output, filtered) in [
+        ("NULL", ["NULL"; 3], vec![]),
+        ("5", ["5", "7", "2.5"], vec!["1"]),
+        ("NULL", ["NULL"; 3], vec![]),
+        ("1", ["1", "3", "0.5"], vec![]),
+    ] {
+        session.run(&format!("SET @v = {value}")).unwrap();
+        let sql = "EXECUTE p USING @v, @v, @v";
+        check(&mut session, sql, "Projection", &[&output]);
+        let rows = row_text(session.run("EXECUTE q USING @v"));
+        assert_eq!(rows.concat(), filtered, "{value}");
+    }
+}
+
+/// A cached plan reads the clock of each execution.
+#[test]
+fn deferred_constants_follow_the_clock_of_each_execution() {
+    ran_natively("tests_value_types::deferred_constants_follow_the_clock_of_each_execution");
+    let mut session = fixture();
+    session
+        .run(
+            "PREPARE p FROM 'SELECT CURTIME(), CURTIME(3), NOW(2), CURDATE(), \
+             a * UNIX_TIMESTAMP(), id FROM t'",
+        )
+        .unwrap();
+    for (hit, clock, row) in [
+        (
+            "0",
+            "1700000000.25",
+            [
+                "22:13:20",
+                "22:13:20.250",
+                "2023-11-14 22:13:20.25",
+                "2023-11-14",
+                "3400000000",
+                "1",
+            ],
+        ),
+        (
+            "1",
+            "1700010001.5",
+            [
+                "01:00:01",
+                "01:00:01.500",
+                "2023-11-15 01:00:01.50",
+                "2023-11-15",
+                "3400020002",
+                "1",
+            ],
+        ),
+    ] {
+        session.run(&format!("SET timestamp = {clock}")).unwrap();
+        let (result, routes) = capture_routes(|| session.run("EXECUTE p"));
+        assert_eq!(row_text(result), [row], "{clock}");
+        assert_tiforth_route(&routes, "Projection");
+        assert_eq!(
+            row_text(session.run("SELECT @@last_plan_from_cache")),
+            [[hit]]
+        );
+    }
+}
+
+/// An inner Projection hands on each outer cell as the column holds it, and
+/// an inner aggregate counts and groups by it.
+#[test]
+fn outer_columns_of_every_type_follow_the_outer_row() {
+    ran_natively("tests_value_types::outer_columns_of_every_type_follow_the_outer_row");
+    let mut session = fixture();
+    for (column, _, _) in COLUMNS {
+        let sql = format!(
+            "SELECT o.{column}, (SELECT /*+ NO_DECORRELATE() */ o.{column} FROM t) \
+             FROM v o ORDER BY o.id"
+        );
+        let (result, routes) = capture_routes(|| session.run(&sql));
+        let rows = row_text(result);
+        assert_eq!(rows[0][0], rows[0][1], "{sql}");
+        assert_ne!(rows[0][0], "NULL", "{sql}");
+        assert_eq!(rows[1..], [["NULL", "NULL"]], "{sql}");
+        assert_no_type_gap(&routes, "Projection");
+        if *column == "vec" {
+            continue;
+        }
+        for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+            let hint = format!("/*+ NO_DECORRELATE() {hint} */");
+            let sql = format!(
+                "SELECT (SELECT {hint} COUNT(DISTINCT o.{column}) FROM t) FROM v o ORDER BY o.id"
+            );
+            check(&mut session, &sql, operator, &[&["1"], &["0"]]);
+            let sql =
+                format!("SELECT (SELECT {hint} MAX(t.id) FROM t GROUP BY o.{column}) FROM v o");
+            check(&mut session, &sql, operator, &[&["1"], &["1"]]);
+        }
+    }
+    // The sum adds the double of the FLOAT, and the calls read it.
+    check(
+        &mut session,
+        "SELECT (SELECT /*+ NO_DECORRELATE() */ o.f + t.r FROM t), \
+         (SELECT /*+ NO_DECORRELATE() */ SUM(o.f) FROM t), \
+         (SELECT /*+ NO_DECORRELATE() */ ~o.e FROM t) FROM v o ORDER BY o.id",
+        "Projection",
+        &[
+            &[
+                "0.6000000014901161",
+                "0.10000000149011612",
+                "18446744073709551613",
+            ],
+            &["NULL", "NULL", "NULL"],
+        ],
+    );
+}
+
+/// An ENUM is its number where Go marks it, and a FLOAT is its double in a
+/// call and its own text in a string.
+#[test]
+fn calls_read_stored_columns_as_go_does() {
+    ran_natively("tests_value_types::calls_read_stored_columns_as_go_does");
+    let mut session = fixture();
+    let (result, routes) = capture_routes(|| {
+        session.run("SELECT ~e, ru * 2, CONCAT(f, ''), CONCAT(fd, ''), f + 0e0 FROM v ORDER BY id")
+    });
+    assert_eq!(
+        row_text(result),
+        [
+            [
+                "18446744073709551613",
+                "7",
+                "0.1",
+                "1.25",
+                "0.10000000149011612",
+            ],
+            ["NULL"; 5]
+        ]
+    );
+    assert_tiforth_route(&routes, "Projection");
+    // The LIMIT keeps the condition out of the table scan.
+    let sql = "SELECT id FROM (SELECT * FROM v LIMIT 5) l WHERE f > 0.1 AND ~e > 5 AND ru < 4";
+    check(&mut session, sql, "Selection", &[&["1"]]);
+}
+
+/// A column of a UNION or of a derived table that is only NULL has the type
+/// NULL.
+#[test]
+fn null_columns_pass_every_operator() {
+    ran_natively("tests_value_types::null_columns_pass_every_operator");
+    let mut session = fixture();
+    let sql = "SELECT a + 1, n FROM (SELECT a, NULL AS n FROM t UNION ALL SELECT a, NULL FROM t) u";
+    let expected: &[&[&str]] = &[&["3", "NULL"], &["3", "NULL"]];
+    check(&mut session, sql, "Projection", expected);
+    let nulls = "(SELECT NULL AS n, id FROM v LIMIT 5) l";
+    let sql = format!("SELECT id, n FROM {nulls} WHERE id + 1 > 2 AND n IS NULL");
+    check(&mut session, &sql, "Selection", &[&["2", "NULL"]]);
+    // The window is native: on TiForth it reads a table scan only.
+    let sql = format!(
+        "SELECT id, n, ROW_NUMBER() OVER (PARTITION BY n ORDER BY id) FROM {nulls} ORDER BY id"
+    );
+    check(
+        &mut session,
+        &sql,
+        "Projection",
+        &[&["1", "NULL", "1"], &["2", "NULL", "2"]],
+    );
+    let sql = format!(
+        "SELECT /*+ HASH_AGG() */ n, MAX(n), COUNT(n), SUM(id) FROM {nulls} GROUP BY n"
+    );
+    check(&mut session, &sql, "HashAgg", &[&["NULL", "NULL", "0", "3"]]);
+}
+
+/// The bit functions read a YEAR, a BIT and an ENUM as their integers, and a
+/// sum of FLOAT(M,D) is a DOUBLE.
+#[test]
+fn aggregates_read_stored_columns_as_go_does() {
+    ran_natively("tests_value_types::aggregates_read_stored_columns_as_go_does");
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE g (f FLOAT(7,2), y YEAR, b BIT(9), e ENUM('b','a'))",
+        "INSERT INTO g VALUES (1.25, 2023, b'101', 'b'), (2.5, 2024, b'110', 'a'), \
+         (NULL, NULL, NULL, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        for (function, y, b, e) in [
+            ("BIT_AND", "2016", "4", "0"),
+            ("BIT_OR", "2031", "7", "3"),
+            ("BIT_XOR", "15", "3", "3"),
+        ] {
+            let sql = format!(
+                "SELECT /*+ {hint} */ {function}(y), {function}(b), {function}(e), SUM(f), MAX(f) \
+                 FROM (SELECT * FROM g LIMIT 5) l"
+            );
+            check(&mut session, &sql, operator, &[&[y, b, e, "3.75", "2.5"]]);
+        }
+    }
+}
