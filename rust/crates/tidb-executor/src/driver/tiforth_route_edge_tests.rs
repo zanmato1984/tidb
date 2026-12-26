@@ -616,9 +616,9 @@ Projection_4 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Cal
 + HashAgg_9 route=folded:4
 == stream_agg
 Projection_4 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=tiforth
-  StreamAgg_10 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=tiforth
-    Sort_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=native:R44:sort.no_route
-      TableReader_15 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=host
+  Sort_16 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=native:R44:sort.no_route
+    TableReader_15 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=host
++ StreamAgg_10 route=folded:4
 == sort_window
 Window_15 grants=CPSJ.. sw=....WA shuffle=0 allowed=CPSJWA open=Once pull=Caller route=native:R45:window.source
   Sort_13 grants=...... sw=....WA shuffle=0 allowed=....WA open=Once pull=Caller route=native:R44:sort.no_route

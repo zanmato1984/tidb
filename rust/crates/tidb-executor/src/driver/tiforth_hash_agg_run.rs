@@ -818,7 +818,9 @@ pub(super) struct Stages {
 
 /// The stages of `bound`. The tasks that consume its input run `input`, the
 /// pipes below it. The tasks that merge it run `result`, the pipes above it
-/// in its segment, with the Limits `limits` among them.
+/// in its segment, with the Limits `limits` among them: once one has its
+/// rows, a breaker hands up no more, and the driver of an OrderedAgg reads no
+/// more.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stages(
     bound: &BoundAggregate,

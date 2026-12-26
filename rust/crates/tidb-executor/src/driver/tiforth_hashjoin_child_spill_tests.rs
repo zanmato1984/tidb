@@ -1502,15 +1502,14 @@ fn a_stream_agg_hands_up_the_groups_before_a_failing_one() {
     let fixture = Fixture::new();
     let member = "JSON_OBJECTAGG(IF(a = 40, NULL, v), w)";
     let argument = "SUM(v * IF(a = 40, 9223372036854775807, 1))";
-    // A failed read of the child also drops the rows of its own Next, past
-    // the first 32; and the last group before it is still open.
+    // Where an argument fails, the last group before it is still open.
     for (call, code, limit, rows, failed) in [
         (member, 3158, "", 39, true),
         (member, 3158, " LIMIT 40", 39, true),
         (member, 3158, " LIMIT 39", 39, false),
         (member, 3158, " LIMIT 1", 1, false),
-        (argument, 1690, "", 32, true),
-        (argument, 1690, " LIMIT 39", 32, true),
+        (argument, 1690, "", 38, true),
+        (argument, 1690, " LIMIT 39", 38, true),
         (argument, 1690, " LIMIT 38", 38, false),
         (argument, 1690, " LIMIT 1", 1, false),
     ] {

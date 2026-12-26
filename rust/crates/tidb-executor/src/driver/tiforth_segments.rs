@@ -25,11 +25,11 @@
 //! ([`tiforth_routes::noted`]). A bound node joins its child's segment when
 //! its child is bound, else it starts a segment that reads its child
 //! natively. A segment is one fragment: a chain of Selections, Projections,
-//! Limits and at most one HashAgg, each bound over the output of the one
-//! below it. The members below the HashAgg are its input pipes, those above
-//! it its result pipes. A StreamAgg is a segment of its own. A member that
-//! cannot join the chain below it starts its own segment over that one and
-//! records why ([`CHAIN_CUTS`]).
+//! Limits and at most one HashAgg or StreamAgg, each bound over the output
+//! of the one below it. The members below the aggregate are its input pipes,
+//! those above it its result pipes. A member that cannot join the chain
+//! below it starts its own segment over that one and records why
+//! ([`CHAIN_CUTS`]).
 //!
 //! A segment holds no statement: it keeps the bound members, the correlated
 //! columns and parameters they read as slots (D1), and the inputs the cut
@@ -514,21 +514,23 @@ struct Open {
 /// run as one chain yet (#refine:#189 C1b), in its root's receipt
 /// (`segment_cut`):
 ///
-/// - `segment.chain_tasks`: a Limit over a Projection of several tasks, or
-///   such a Projection, or a HashAgg of several input tasks, over a Limit.
-///   The tasks would reach TiForth's Limit in no order, and it counts rows
-///   as they come; one task would take the native workers' parallelism
-///   away.
+/// - `segment.chain_tasks`: a Limit or a StreamAgg over a Projection of
+///   several tasks, such a Projection over a Limit or a StreamAgg, or a
+///   HashAgg of several input tasks over a Limit. The tasks would pass
+///   their rows on in no order, and TiForth's Limit counts rows, and its
+///   StreamAgg closes groups, as they come; one task would take the native
+///   workers' parallelism away.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
 /// - `segment.chain_session`: a Projection that depends on a session effect
 ///   sees each chunk of a native Selection below it whole; the native
 ///   Selection or Limit above one decides how many of its rows it
-///   evaluates; and TiForth runs a member that asks for a host service, a
-///   session effect or not, on one task, which a HashAgg of several input
-///   tasks above it, or of several merge tasks below it, is not.
-/// - `segment.chain_shape`: a HashAgg over another one's result, or a
-///   StreamAgg over or below any member.
+///   evaluates, through a StreamAgg too; the native StreamAgg fills a chunk
+///   of groups, reading on, before a Projection above it sees them; and
+///   TiForth runs a member that asks for a host service, a session effect
+///   or not, on one task, which a HashAgg of several input tasks above it,
+///   or of several merge tasks below it, is not.
+/// - `segment.chain_shape`: an aggregate over another one's result.
 #[cfg(feature = "tiforth")]
 pub(super) const CHAIN_CUTS: [&str; 4] = [
     "segment.chain_tasks",
@@ -628,6 +630,26 @@ impl Open {
 
     fn has_aggregate(&self) -> bool {
         self.aggregate().is_some()
+    }
+
+    /// Whether its aggregate is a StreamAgg, which hands up groups while it
+    /// reads.
+    fn has_stream_agg(&self) -> bool {
+        self.aggregate().is_some_and(|below| below.is_stream())
+    }
+
+    /// Whether a member evaluates session effects while the segment hands up
+    /// rows: a HashAgg has read its whole input before.
+    fn has_session_effects(&self) -> bool {
+        let running = if self.has_stream_agg() {
+            &self.members[..]
+        } else {
+            self.fragment()
+        };
+        running.iter().any(|member| match &member.bound {
+            BoundMember::Projection { binding, .. } => !binding.can_reopen(),
+            _ => false,
+        })
     }
 
     /// The bindings of its top fragment's Selections and Projections, from
@@ -1043,21 +1065,21 @@ impl Cutter<'_> {
         open: &Open,
         input: &ExecutorMeta,
     ) -> Result<Join, DriverError> {
-        let over_stream = open.aggregate().is_some_and(|below| below.is_stream());
-        let over_aggregate = operator == Operator::HashAgg && open.has_aggregate();
-        if operator == Operator::StreamAgg || over_stream || over_aggregate {
-            return Ok(Join::Cut("segment.chain_shape"));
-        }
-        if operator == Operator::HashAgg {
-            return self.chain_hash_agg(plan, open, input);
+        if matches!(operator, Operator::HashAgg | Operator::StreamAgg) {
+            if open.has_aggregate() {
+                return Ok(Join::Cut("segment.chain_shape"));
+            }
+            if operator == Operator::StreamAgg && open.several_tasks() {
+                return Ok(Join::Cut("segment.chain_tasks"));
+            }
+            return self.chain_aggregate(plan, open, input);
         }
         let index_join = context.reopen == Some(Reopen::IndexJoinInner);
         let recursive = context.reopen == Some(Reopen::CteRecursive);
-        let session = open.bindings().any(|binding| !binding.can_reopen());
         let selection = open.has_selection();
         // What the native SelectionExec or LimitExec pulls of its child's
         // rows decides which rows' session effects happen.
-        if session && operator != Operator::Projection {
+        if open.has_session_effects() && operator != Operator::Projection {
             return Ok(Join::Cut("segment.chain_session"));
         }
         let Some(declared) = open.output.as_ref() else {
@@ -1115,13 +1137,14 @@ impl Cutter<'_> {
             return Ok(Join::Demoted("R15", "selection.recursive_composition"));
         }
         // A Projection that enters a session service sees each of the
-        // Selection's chunks as the native Selection hands them up: a lone
-        // Selection stays native (R20), and the Projection binds
-        // alone over it.
-        if !reopens && selection {
-            return Ok(match open.members.as_slice() {
-                [_] => Join::Demoted("R20", "selection.kept_under_session_projection"),
-                _ => Join::Cut("segment.chain_session"),
+        // Selection's chunks, or the StreamAgg's, as the native one hands
+        // them up: a lone Selection stays native (R20), and the Projection
+        // binds alone over it.
+        if !reopens && (selection || open.has_stream_agg()) {
+            return Ok(if selection && open.members.len() == 1 {
+                Join::Demoted("R20", "selection.kept_under_session_projection")
+            } else {
+                Join::Cut("segment.chain_session")
             });
         }
         if one_task
@@ -1132,11 +1155,9 @@ impl Cutter<'_> {
             return Ok(Join::Cut("segment.chain_session"));
         }
         if let BoundMember::Projection { binding, tasks, .. } = &member {
-            if tasks.tasks.get() > 1
-                && !binding.on_one_task()
-                && open.has_limit()
-                && !open.has_aggregate()
-            {
+            // The Limits over a HashAgg count its groups, in any order.
+            let ordered = open.has_stream_agg() || (open.has_limit() && !open.has_aggregate());
+            if tasks.tasks.get() > 1 && !binding.on_one_task() && ordered {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
         }
@@ -1149,9 +1170,9 @@ impl Cutter<'_> {
         }))
     }
 
-    /// The HashAgg `plan` over the members of `open`, which become its input
-    /// pipes, as [`Self::chain`].
-    fn chain_hash_agg(
+    /// The aggregate `plan` over the members of `open`, which become its
+    /// input pipes, as [`Self::chain`].
+    fn chain_aggregate(
         &self,
         plan: &PhysicalPlan,
         open: &Open,
