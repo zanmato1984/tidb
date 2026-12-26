@@ -21,9 +21,9 @@ use tiforth_functions::scalar::Scalar;
 use tiforth_operator::hash_join::{
     BuildSide, HashJoin, HashJoinExecution, HashJoinPlan, HashJoinProbe, HashJoinSpill,
     HashJoinTemplate, InputColumn, JoinConditions, JoinKey, JoinMode, JoinPredicate, KeyEquality,
-    OutputColumn,
+    NullCondition, OutputColumn, PairCondition,
 };
-use tiforth_types::RecordBatchLayout;
+use tiforth_types::{RecordBatchLayout, SqlType};
 
 #[path = "tiforth_sql_join_binding.rs"]
 pub(in crate::driver::physical_builder) mod binding;
@@ -314,8 +314,6 @@ struct JoinRead {
     charge: Option<Arc<AtomicUsize>>,
     // Only the first page is charged (V2's probe side).
     charge_first_only: bool,
-    // The build side: the rows it delivered, counted here.
-    built_rows: Option<Arc<AtomicUsize>>,
     // The rows the join's parent asked for last, where they limit a read of
     // this side.
     required: Option<Arc<AtomicUsize>>,
@@ -328,9 +326,6 @@ impl NativeRead for JoinRead {
             .as_ref()
             .map(|rows| rows.load(Ordering::Acquire));
         let page = lock(&self.reader).read(required, &self.memory, &self.scope)?;
-        if let (Some(page), Some(built)) = (&page, &self.built_rows) {
-            built.fetch_add(page.num_rows(), Ordering::AcqRel);
-        }
         if let (Some(page), Some(charge)) = (&page, &self.charge) {
             charge.fetch_add(page.num_rows(), Ordering::AcqRel);
             if self.charge_first_only {
@@ -342,7 +337,7 @@ impl NativeRead for JoinRead {
 }
 
 /// The warnings of the probe side of a join that an empty build settles
-/// (`PlannedJoin::settled_empty`), which its executors give to `held`: the
+/// (`PlannedJoin::settled_by_empty_build`), which its executors give to `held`: the
 /// statement's from the moment the build is known to hold a row, and nobody's
 /// before.
 pub(in crate::driver::physical_builder) struct ProbeWarnings {
@@ -389,7 +384,7 @@ impl ProbeWarnings {
 /// The probe side. Its first page is read while the build runs, as Go's
 /// fetcher reads its first chunk (`fetchProbeSideChunks`), and handed on once
 /// the build is done. Where the build settles the result
-/// (`PlannedJoin::settled_empty`) nothing of that page counts, an error
+/// (`PlannedJoin::settled_by_empty_build`) nothing of that page counts, an error
 /// included, and no other is read.
 struct ProbeRead {
     read: JoinRead,
@@ -572,7 +567,7 @@ pub(in crate::driver::physical_builder) fn lower(
     let id = plan.id();
     let boundary = Arc::<Boundary>::default();
     let lists = PlannedJoin::condition_lists(join);
-    let mut executor = executor(id, planned, lists, inputs, meta, reopen, ctx, &boundary)?;
+    let mut executor = executor(id, planned, &lists, inputs, meta, reopen, ctx, &boundary)?;
     executor.warnings = warnings;
     executor.stats = state
         .executor_runtime_stats_source
@@ -603,7 +598,7 @@ pub(in crate::driver::physical_builder) fn lower(
 fn executor(
     id: i32,
     planned: &PlannedJoin,
-    lists: [&[Expression]; 2],
+    lists: &[&[Expression]],
     mut inputs: [Box<dyn Executor>; 2],
     meta: ExecutorMeta,
     reopen: bool,
@@ -627,15 +622,17 @@ fn executor(
     let conditions = ConditionInputs {
         parameters: slots
             .parameters
-            .values(&lists)
+            .values(lists)
             .map_err(|error| diagnostic(&statement, error))?,
         correlated: slots
             .correlated
             .as_ref()
             .map(|slots| {
-                slots.resolve(lists.into_iter().flatten()).ok_or_else(|| {
-                    diagnostic(&statement, "a correlated column has no cell in its plan")
-                })
+                slots
+                    .resolve(lists.iter().copied().flatten())
+                    .ok_or_else(|| {
+                        diagnostic(&statement, "a correlated column has no cell in its plan")
+                    })
             })
             .transpose()?,
         context: statement_context(ctx)?,
@@ -683,10 +680,7 @@ fn executor(
     // Several tasks only (B2 PR3's convention): one-task traces are unchanged.
     let (build_tasks, probe_tasks) = (tasks.build_tasks.get(), tasks.tasks.get());
     if build_tasks > 1 || probe_tasks > 1 {
-        eprintln!(
-            "HASHJOIN tasks id={id} build_tasks={build_tasks} probe_tasks={probe_tasks} ordered={}",
-            tasks.ordered
-        );
+        eprintln!("HASHJOIN tasks id={id} build_tasks={build_tasks} probe_tasks={probe_tasks}");
         let probe = (probe_tasks > 1)
             .then(|| format!(" tasks={probe_tasks}"))
             .unwrap_or_default();
@@ -714,9 +708,9 @@ fn executor(
         tcp_probe: None,
         tasks,
         v2: planned.v2,
-        settled_empty: planned.settled_empty,
+        settled_by_empty_build: planned.settled_by_empty_build(),
         warnings: None,
-        limits_probe: planned.limits_probe,
+        limits_probe: planned.limits_probe(),
         required: Arc::default(),
         read_charge: Arc::default(),
         boundary: boundary.clone(),
@@ -731,7 +725,7 @@ struct SqlHashJoin {
     conditions: ConditionInputs,
     id: i32,
     build: usize,
-    // Build and probe tasks, and the probe-order release.
+    // Build and probe tasks.
     tasks: TaskPlan,
     output_schema: SchemaRef,
     template: Arc<HashJoinTemplate>,
@@ -750,8 +744,8 @@ struct SqlHashJoin {
     tcp_probe: Option<Arc<Probe>>,
     // The native join is V2.
     v2: bool,
-    // `PlannedJoin::settled_empty` and `limits_probe`.
-    settled_empty: bool,
+    // `PlannedJoin::settled_by_empty_build` and `limits_probe`.
+    settled_by_empty_build: bool,
     warnings: Option<Arc<ProbeWarnings>>,
     limits_probe: bool,
     // The rows the last Next asked for.
@@ -768,11 +762,6 @@ struct SqlHashJoin {
 }
 
 impl SqlHashJoin {
-    /// The probe tasks release their outputs in probe-input order.
-    fn ordered_tasks(&self) -> bool {
-        self.tasks.ordered && self.tasks.tasks.get() > 1
-    }
-
     /// Starts the run, once for each open.
     fn start(&mut self) -> Result<(), ExecError> {
         let run = self
@@ -823,7 +812,6 @@ impl Executor for SqlHashJoin {
             .then(|| self.statement.clone());
         let build_tasks = self.tasks.build_tasks;
         let probe_tasks = self.tasks.tasks;
-        let ordered = self.ordered_tasks();
         self.times = self.stats.as_ref().map(|stats| stats.times(&self.tasks));
         let times = self.times.clone();
         let ends = times.clone();
@@ -884,14 +872,12 @@ impl Executor for SqlHashJoin {
         // the probe fetcher's later reads inherit none). Each read adds its
         // page's rows here and the join's next `Next` charges them.
         self.read_charge = Arc::default();
-        let built_rows = Arc::new(AtomicUsize::new(0));
         let read = |side: usize| JoinRead {
             reader: self.readers[side].clone(),
             memory: memory.clone(),
             scope: host.reader_scope().clone(),
             charge: Some(self.read_charge.clone()),
             charge_first_only: self.v2 && side == probe,
-            built_rows: (side == build).then(|| built_rows.clone()),
             required: (self.limits_probe && side == probe).then(|| self.required.clone()),
         };
         let build_source =
@@ -902,26 +888,17 @@ impl Executor for SqlHashJoin {
             started: false,
             first: None,
             published: published.clone(),
-            settled: self.settled_empty.then(|| settled.clone()),
+            settled: self.settled_by_empty_build.then(|| settled.clone()),
             warnings: self.warnings.clone(),
         }));
         let probe_source = host.input::<TiForthTypes>("tidb-hashjoin-reader", probe_read.clone());
-        if ordered {
-            // V1's probe order, as PR3's ordered projection: each probe page
-            // carries its read number, and the outlet releases the probe
-            // tasks' outputs in that order. The restore stage after probing
-            // (a spill) holds no number: its rows go to the outlet's
-            // unsequenced tail, after every probe input ended.
-            host.release_in_order(probe_tasks.get());
-            probe_source.in_order();
-        }
         let accepted = self.tcp_probe.clone().map(|tcp_probe| {
             Arc::new(move |rows| tcp_probe.accepted(rows)) as Arc<dyn Fn(usize) + Send + Sync>
         });
         let result = host.outlet::<TiForthTypes>(probe_tasks.get(), &memory, accepted);
         let statement = host.statement().clone();
         let template = self.template.clone();
-        let (settled_empty, warnings) = (self.settled_empty, self.warnings.clone());
+        let warnings = self.warnings.clone();
         let producer = async move {
             let produced = async {
                 let spilling = spill.map(|service| {
@@ -971,13 +948,9 @@ impl Executor for SqlHashJoin {
                     }),
                 );
                 host.run(&pipeline, build_tasks.get(), &context).await?;
-                // The build is done: its rows are all counted. A build of
-                // rows that can match none is empty to an inner or a semi
-                // join, as to Go's, which count the rows of the hash table.
-                let empty = settled_empty
-                    && (built_rows.load(Ordering::Acquire) == 0 || join.can_skip_local_probe()?);
-                settled.store(empty, Ordering::Release);
-                if let (false, Some(warnings)) = (empty, &warnings) {
+                let done = join.is_settled()?;
+                settled.store(done, Ordering::Release);
+                if let (false, Some(warnings)) = (done, &warnings) {
                     warnings.count();
                 }
                 let probe = join.probe()?;
@@ -1055,17 +1028,7 @@ impl Executor for SqlHashJoin {
         }
         // A producer no Next started holds the run's host.
         self.producer = None;
-        let run = self.run.take();
-        if let Some(rows) = run.as_ref().and_then(StatementRound::ordered_tail_rows) {
-            // The rows the restore after probing delivered after every
-            // probe input, out of V1's probe order.
-            eprintln!("HASHJOIN ordered_tail id={} rows={rows}", self.id);
-            sql_proof_trace!(
-                "TiForth experimental SQL HashJoin ordered_tail id={} rows={rows}",
-                self.id
-            );
-        }
-        drop(run);
+        self.run = None;
         if let (Some(stats), Some(times)) = (&self.stats, self.times.take()) {
             stats.register(&times);
         }
@@ -1203,9 +1166,9 @@ mod tests {
         }
     }
 
-    /// The probe side reads what the join's parent asked for where Go's
-    /// fetcher does (`PlannedJoin::limits_probe`), and whole chunks elsewhere
-    /// and on the build side.
+    /// The probe side reads what the join's parent asked for where the join
+    /// outputs its every row (`PlannedJoin::limits_probe`), and whole chunks
+    /// elsewhere and on the build side.
     #[test]
     fn a_limited_probe_reads_what_the_parent_asked_for() {
         let cop = ScriptedCop(Arc::new(Mutex::new(std::sync::mpsc::channel().1)));
@@ -1214,7 +1177,7 @@ mod tests {
                 .with_client(Arc::new(cop));
         let ctx = crate::StmtContext::for_query_with_memory(crate::StatementMemory::default())
             .with_txn_store(Box::new(store));
-        for limited in [true, false] {
+        for (mode, limited) in [(JoinMode::ProbeOuter, true), (JoinMode::Inner, false)] {
             let (_, _, _, meta) = native_projection(&ctx, false);
             let asked = [0, 1].map(|_| Arc::<Mutex<Vec<usize>>>::default());
             let [left, right] = [(4, 0), (64, 1)].map(|(rows, side)| {
@@ -1225,18 +1188,17 @@ mod tests {
                     asked: asked[side].clone(),
                 }) as Box<dyn Executor>
             });
-            let mut planned = PlannedJoin::inner_for_test(
+            let planned = PlannedJoin::inner_for_test(
                 [(1, left.as_ref()), (2, right.as_ref())],
                 1,
                 [InputColumn::left(0), InputColumn::right(0)],
-            );
-            planned.limits_probe = limited;
-            let lists: [&[Expression]; 2] = [&[]; 2];
+            )
+            .with_mode(mode);
             let max = meta.max_chunk_size();
             let boundary = Arc::default();
             let inputs = [left, right];
             let mut join =
-                executor(3, &planned, lists, inputs, meta, false, &ctx, &boundary).unwrap();
+                executor(3, &planned, &[], inputs, meta, false, &ctx, &boundary).unwrap();
             join.open().unwrap();
             let mut req = join.new_chunk();
             req.set_required_rows(3, max);

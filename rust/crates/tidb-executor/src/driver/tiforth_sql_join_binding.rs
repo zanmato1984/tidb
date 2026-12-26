@@ -6,11 +6,12 @@
 
 use super::*;
 use tidb_expr::expression::is_eq_cond_from_in;
-use tiforth_functions::scalar::{ScalarFunction as Call, BOOLEAN};
+use tiforth_functions::scalar::BOOLEAN;
 use tiforth_types::ErrorCode;
 
 /// Where a parameter's slot was bound from (`ParameterSlots::bind_source`),
-/// the order [`PlannedJoin::condition_lists`] gives the lists in.
+/// the order [`PlannedJoin::condition_lists`] gives the lists in: the outer
+/// side's conditions, then each pair condition.
 const OUTER_CONDITIONS: usize = 0;
 const PAIR_CONDITIONS: usize = 1;
 
@@ -47,8 +48,8 @@ pub(super) struct JoinInput {
     /// preserved side's conditions.
     joined: SchemaRef,
     read: MemberOutput,
-    /// `joined`, each key column under the type the join compares it as.
-    keyed: MemberOutput,
+    /// `joined`, as the join declares it.
+    logical: MemberOutput,
     filter: Option<OuterFilter>,
     /// The first key's column.
     pub(super) key: Option<usize>,
@@ -90,21 +91,25 @@ impl JoinInput {
     }
 }
 
-/// Conditions on a pair of rows as one Boolean expression, over the columns
-/// they read.
-struct PairCondition {
+/// A condition on a pair of rows, over the columns it reads.
+struct BoundPair {
     columns: Box<[InputColumn]>,
     input: MemberOutput,
     root: BoundExpression,
+    null: NullCondition,
 }
 
-impl PairCondition {
-    fn predicate(&self) -> Result<JoinPredicate, String> {
-        declared(&self.input, |input| {
+impl BoundPair {
+    fn condition(&self) -> Result<PairCondition, String> {
+        let predicate = declared(&self.input, |input| {
             JoinPredicate::from_bound(self.columns.clone(), input, self.root.clone())
         })
         .map_err(|error| format!("{error:?}"))?
-        .map_err(|error| format!("{error:?}"))
+        .map_err(|error| format!("{error:?}"))?;
+        Ok(PairCondition {
+            predicate,
+            null: self.null,
+        })
     }
 }
 
@@ -114,8 +119,8 @@ pub(in crate::driver::physical_builder) struct PlannedJoin {
     build: BuildSide,
     pub(super) inputs: [JoinInput; 2],
     keys: Box<[JoinKey]>,
-    residual: Option<PairCondition>,
-    in_equality: Option<PairCondition>,
+    /// In the plan's order.
+    pairs: Vec<BoundPair>,
     output: Box<[OutputColumn]>,
     /// The rows the host receives, with the plan's nullability of each
     /// output (docs/requirements.md#declared-not-null-at-host-receipt).
@@ -124,40 +129,6 @@ pub(in crate::driver::physical_builder) struct PlannedJoin {
     pub(super) tasks: TaskPlan,
     /// The native join is V2 (`native_hash_join_uses_v2`).
     pub(super) v2: bool,
-    /// An empty build settles the result ([`settled_by_an_empty_build`]).
-    pub(in crate::driver::physical_builder) settled_empty: bool,
-    /// A read of the probe side takes the rows the join's parent asked for.
-    pub(super) limits_probe: bool,
-}
-
-/// Whether a join whose build side holds no row has no row, whatever its
-/// probe side holds: then no row of the probe side is needed, and none of its
-/// errors and warnings is the statement's (docs/requirements.md, "Design
-/// decisions at semantic boundaries"). Go 455ad14a reads on in some of these
-/// (V1's outer joins, V2's semi and anti joins that build on the left), and
-/// always reads the probe side's first chunk. Exhaustive, without a wildcard.
-fn settled_by_an_empty_build(join_type: LogicalJoinType, build: BuildSide) -> bool {
-    match join_type {
-        LogicalJoinType::Inner | LogicalJoinType::Semi => true,
-        LogicalJoinType::RightOuter => build == BuildSide::Right,
-        LogicalJoinType::LeftOuter
-        | LogicalJoinType::AntiSemi
-        | LogicalJoinType::LeftOuterSemi
-        | LogicalJoinType::AntiLeftOuterSemi => build == BuildSide::Left,
-    }
-}
-
-/// Go 455ad14a: whether the probe fetcher asks its child for the rows the
-/// join's parent asked it for, so that a LIMIT above the join reaches the
-/// child: V1's `IsOuterJoin` (`JoinType.IsOuterJoin`), V2's
-/// `shouldLimitProbeFetchSize`. Exhaustive, without a wildcard.
-fn limits_probe_reads(join_type: LogicalJoinType, build: BuildSide, v2: bool) -> bool {
-    match join_type {
-        LogicalJoinType::LeftOuter => !v2 || build == BuildSide::Right,
-        LogicalJoinType::RightOuter => !v2 || build == BuildSide::Left,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi => !v2,
-        LogicalJoinType::Inner | LogicalJoinType::Semi | LogicalJoinType::AntiSemi => false,
-    }
 }
 
 /// The core join's mode, and the plan's inner child where the join type
@@ -184,56 +155,56 @@ pub(in crate::driver::physical_builder) struct ResolvedConditions {
     pub(in crate::driver::physical_builder) pairs: Vec<Expression>,
 }
 
-/// A side's keys as they are collected.
-struct KeySide<'a> {
-    input: &'a ExecutorMeta,
-    keyed: MemberOutput,
-    /// The key columns so far.
-    declared: Vec<usize>,
+/// Where `input` has `column`.
+fn position(input: &ExecutorMeta, column: &Column) -> Option<usize> {
+    input
+        .schema()
+        .columns
+        .iter()
+        .position(|of_input| of_input.unique_id == column.unique_id)
 }
 
-impl KeySide<'_> {
-    fn position(&self, column: &Column) -> Option<usize> {
-        self.input
-            .schema()
-            .columns
-            .iter()
-            .position(|input| input.unique_id == column.unique_id)
+/// The slot of the key `column` in `input`, and the type the join compares
+/// it as, as Go's builder types it: the child's column with the key's flags,
+/// under `collation`, the equality's own. An ENUM that the planner compares
+/// with an integer has the flag that makes it its number.
+fn key_side(
+    input: &ExecutorMeta,
+    column: &Column,
+    collation: Option<tidb_charset::Collation>,
+) -> Option<(usize, SqlType)> {
+    let slot = position(input, column).or_decline_as("R42", "hashjoin.input.key_not_column")?;
+    let flags = column
+        .ret_type
+        .as_ref()
+        .or_decline_as("R24", "input.field_type")?
+        .flags();
+    let mut ty = input.ret_field_types()[slot].clone().with_flags(flags);
+    if let Some(collation) = collation {
+        ty = ty.with_collation(collation);
     }
+    Some((
+        slot,
+        field_type(&ty).or_decline_as("R24", "input.field_type")?,
+    ))
+}
 
-    /// The slot of the key `column`, declared as Go's builder types it: the
-    /// child's column with the key's flags, compared under `collation`, the
-    /// equality's own.
-    fn key(
-        &mut self,
-        column: &Column,
-        collation: Option<tidb_charset::Collation>,
-    ) -> Option<usize> {
-        let slot = self
-            .position(column)
-            .or_decline_as("R42", "hashjoin.input.key_not_column")?;
-        let flags = column
-            .ret_type
-            .as_ref()
-            .or_decline("hashjoin.key_type")?
-            .flags();
-        let mut ty = self.input.ret_field_types()[slot].clone().with_flags(flags);
-        if let Some(collation) = collation {
-            ty = ty.with_collation(collation);
-        }
-        // Such an ENUM or SET compares by number.
-        if ty.flags() & tidb_datatype::FieldTypeFlags::ENUM_SET_AS_INT != 0 {
-            return tiforth_routes::decline("hashjoin.key_type");
-        }
-        let ty = field_type(&ty).or_decline("hashjoin.key_type")?;
-        let field = &mut self.keyed.fields[slot].2;
-        if self.declared.contains(&slot) && *field != ty {
-            return tiforth_routes::decline("hashjoin.key_declared_twice");
-        }
-        self.declared.push(slot);
-        *field = ty;
-        Some(slot)
-    }
+/// The key that compares the columns `[left, right]` of `inputs`.
+fn join_key(
+    inputs: [&ExecutorMeta; 2],
+    [left, right]: [&Column; 2],
+    collation: Option<tidb_charset::Collation>,
+    equality: KeyEquality,
+) -> Option<JoinKey> {
+    let (left, left_type) = key_side(inputs[0], left, collation)?;
+    let (right, right_type) = key_side(inputs[1], right, collation)?;
+    Some(JoinKey {
+        left,
+        right,
+        equality,
+        collation: None,
+        types: Some([left_type, right_type]),
+    })
 }
 
 /// The HashJoin `plan` bound over its children's native output, `inputs`,
@@ -250,13 +221,6 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
 ) -> Option<PlannedJoin> {
     if !page_context(ctx) {
         return None;
-    }
-    // What an unmatched outer row takes for the inner side's columns where an
-    // aggregate was pushed below the join (`tidb_opt_agg_push_down`). The
-    // core extends a row with NULLs, as V2 does whatever these say.
-    let defaults_to_null = |value: &tidb_datatype::Datum| value.is_null();
-    if !v2 && !join.default_values.iter().all(defaults_to_null) {
-        return tiforth_routes::decline("hashjoin.default_values");
     }
     let (mode, fixed_inner) = join_mode(join.join_type, join.use_outer_to_build);
     let inner = join.inner_child_idx;
@@ -280,11 +244,6 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
     let [left, right] = [read(0)?, read(1)?];
 
     // The keys, in Go's order: the equalities, then the null-aware ones.
-    let mut sides = [(inputs[0], &left), (inputs[1], &right)].map(|(input, read)| KeySide {
-        input,
-        keyed: read.clone(),
-        declared: Vec::new(),
-    });
     let mut keys = Vec::new();
     if join.left_join_keys.len() != join.right_join_keys.len() {
         return tiforth_routes::decline("hashjoin.key_count");
@@ -299,42 +258,35 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
             .equal_conditions
             .get(index)
             .map(|equality| equality.derived_collation());
-        let null_safe = join.is_null_eq.get(index).copied().unwrap_or(false);
-        keys.push(JoinKey {
-            equality: if null_safe {
-                KeyEquality::NullSafe
-            } else {
-                KeyEquality::Equal
-            },
-            ..JoinKey::equal(
-                sides[0].key(left_key, collation)?,
-                sides[1].key(right_key, collation)?,
-            )
-        });
+        let equality = if join.is_null_eq.get(index).copied().unwrap_or(false) {
+            KeyEquality::NullSafe
+        } else {
+            KeyEquality::Equal
+        };
+        keys.push(join_key(
+            inputs,
+            [left_key, right_key],
+            collation,
+            equality,
+        )?);
     }
     for equality in &join.na_equal_conditions {
         let [Expression::Column(first), Expression::Column(second)] = equality.get_args() else {
             return tiforth_routes::decline("hashjoin.null_aware_key");
         };
-        let (left_key, right_key) = if sides[0].position(first).is_some() {
-            (first, second)
+        let columns = if position(inputs[0], first).is_some() {
+            [first, second]
         } else {
-            (second, first)
+            [second, first]
         };
         let collation = Some(equality.derived_collation());
-        keys.push(JoinKey {
-            equality: KeyEquality::In,
-            ..JoinKey::equal(
-                sides[0].key(left_key, collation)?,
-                sides[1].key(right_key, collation)?,
-            )
-        });
+        keys.push(join_key(inputs, columns, collation, KeyEquality::In)?);
     }
     let first_keys = keys
         .first()
         .map_or([None; 2], |key| [Some(key.left), Some(key.right)]);
 
-    let mut reads = [left, right];
+    let reads = [left, right];
     let mut filter = if conditions.outer.is_empty() {
         None
     } else {
@@ -343,30 +295,34 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
             LogicalJoinType::Inner | LogicalJoinType::Semi
         );
         Some(OuterFilter {
-            predicates: bind_outer_filter(&reads[outer], &mut conditions.outer, ctx, &mut slots)?,
+            predicates: bind_outer_filter(&reads[outer], &mut conditions.outer, &mut slots)?,
             preserved,
         })
     };
-    let (residual, in_equality) =
-        bind_pair_conditions(join, inputs, &mut conditions.pairs, ctx, &mut slots, v2)?;
+    let pairs = conditions
+        .pairs
+        .iter_mut()
+        .enumerate()
+        .map(|(index, condition)| bind_pair(join, inputs, condition, index, &mut slots))
+        .collect::<Option<Vec<_>>>()?;
 
     let mut joined = Vec::with_capacity(2);
-    for (side, KeySide { mut keyed, .. }) in sides.into_iter().enumerate() {
-        let read = std::mem::replace(&mut reads[side], keyed.clone());
+    for (side, read) in reads.into_iter().enumerate() {
         let pages = declared(&read, page_schema)
             .ok()
             .or_decline_as("R24", "input.field_type")?;
+        let mut logical = read.clone();
         let filter = filter.take_if(|_| side == outer);
         let flagged = filter.as_ref().is_some_and(|filter| filter.preserved);
         if flagged {
-            keyed
+            logical
                 .fields
                 .push((FLAG_FIELD, "selected".to_owned(), BOOLEAN));
             // No layouts at all are the default ones.
-            if !keyed.layouts.is_empty() {
-                keyed.layouts.push(PhysicalLayout::default());
+            if !logical.layouts.is_empty() {
+                logical.layouts.push(PhysicalLayout::default());
             }
-            keyed.computed.push(false);
+            logical.computed.push(false);
         }
         joined.push(JoinInput {
             id: plan.children().get(side)?.id(),
@@ -377,7 +333,7 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
             },
             pages,
             read,
-            keyed,
+            logical,
             filter,
             key: first_keys[side],
         });
@@ -389,8 +345,7 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
         build,
         inputs: inputs_bound,
         keys: keys.into(),
-        residual,
-        in_equality,
+        pairs,
         output,
         output_schema,
         slots,
@@ -399,8 +354,6 @@ pub(in crate::driver::physical_builder) fn plan_hash_join(
             v2,
         }),
         v2,
-        settled_empty: settled_by_an_empty_build(join.join_type, build),
-        limits_probe: limits_probe_reads(join.join_type, build, v2),
     };
     // The core join decides here whether it takes the key types, the mode
     // and the conditions, so that no execution finds out.
@@ -458,15 +411,13 @@ fn attach(
     }
 }
 
-/// Go runs them as `VectorizedFilter` on every chunk of the outer side it
-/// reads: as a Selection's.
+/// The conditions of the outer side alone, run on every page of it as a
+/// Selection's.
 fn bind_outer_filter(
     read: &MemberOutput,
     conditions: &mut [Expression],
-    ctx: &crate::StmtContext,
     slots: &mut RuntimeSlots,
 ) -> Option<Vec<BoundExpression>> {
-    let mode = selection_mode(ctx, conditions);
     let bound = declared(read, |input| {
         attach(conditions, input, OUTER_CONDITIONS, slots)
     })
@@ -474,34 +425,38 @@ fn bind_outer_filter(
     .or_decline_as("R24", "input.field_type")??;
     bound
         .into_iter()
-        .map(|condition| predicate_truth(condition).map(|truth| truth.with_evaluation_mode(mode)))
+        .map(predicate_truth)
         .collect::<Result<_, _>>()
         .or_decline("hashjoin.predicate_truth")
 }
 
-/// The pair `conditions` as the join's filter and its IN equality.
+/// The pair `condition`, the plan's `index`th.
 ///
 /// Go evaluates them in order and stops at the first that is FALSE, or NULL
-/// but for an IN equality (`EvalBool`, `IsEQCondFromIn`): a NULL of that one
-/// makes the pair UNKNOWN once no other rules it out. The core evaluates its
-/// filter first and then its IN equality. A join that outputs pairs, and a
-/// semi join, take UNKNOWN as FALSE, so all of theirs are the filter.
-fn bind_pair_conditions(
+/// but for an equality an IN produced (`EvalBool`, `IsEQCondFromIn`): a NULL
+/// of that one makes the pair UNKNOWN once no other rules it out. A join that
+/// outputs pairs, and a semi join, take UNKNOWN as FALSE.
+fn bind_pair(
     join: &PhysicalHashJoin,
     inputs: [&ExecutorMeta; 2],
-    conditions: &mut [Expression],
-    ctx: &crate::StmtContext,
+    condition: &mut Expression,
+    index: usize,
     slots: &mut RuntimeSlots,
-    v2: bool,
-) -> Option<(Option<PairCondition>, Option<PairCondition>)> {
-    if conditions.is_empty() {
-        return Some((None, None));
-    }
-    // The columns they read, of the left child's and then the right's.
-    let width = inputs[0].schema().len();
-    let columns = || inputs.iter().flat_map(|input| &input.schema().columns);
-    let types = || inputs.iter().flat_map(|input| input.ret_field_types());
-    let mut used = tidb_expr::simple_expr::extract_columns_from_expressions(conditions, None)
+) -> Option<BoundPair> {
+    let marks_unknown = matches!(
+        join.join_type,
+        LogicalJoinType::AntiSemi
+            | LogicalJoinType::LeftOuterSemi
+            | LogicalJoinType::AntiLeftOuterSemi
+    );
+    let null = if marks_unknown && is_eq_cond_from_in(condition) {
+        NullCondition::Unknown
+    } else {
+        NullCondition::NoMatch
+    };
+    // The columns it reads, of the left child's and then the right's.
+    let condition = std::slice::from_mut(condition);
+    let mut used = tidb_expr::simple_expr::extract_columns_from_expressions(condition, None)
         .iter()
         .map(|column| usize::try_from(column.index).ok())
         .collect::<Option<Vec<_>>>()
@@ -512,90 +467,42 @@ fn bind_pair_conditions(
     if used.is_empty() {
         used.push(0);
     }
-    let schema = used
-        .iter()
-        .map(|&slot| columns().nth(slot).cloned())
-        .collect::<Option<Vec<_>>>()
-        .map(Schema::new)
-        .or_decline("hashjoin.pair_columns")?;
-    let types = used
-        .iter()
-        .map(|&slot| types().nth(slot).cloned())
-        .collect::<Option<Vec<_>>>()
-        .or_decline("hashjoin.pair_columns")?;
+    let width = inputs[0].schema().len();
     let columns: Box<[InputColumn]> = used
-        .iter()
-        .map(|&slot| match slot.checked_sub(width) {
+        .into_iter()
+        .map(|slot| match slot.checked_sub(width) {
             Some(slot) => InputColumn::right(slot),
             None => InputColumn::left(slot),
         })
         .collect();
-    let input = MemberOutput::of_input(&schema, &types)?;
-
-    let marks_unknown = matches!(
-        join.join_type,
-        LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
-    );
-    // Go V1 evaluates a semi join's pairs one by one, the others' and all of
-    // V2's as a vector where it can.
-    let by_row = !v2 && (marks_unknown || join.join_type == LogicalJoinType::Semi);
-    let mode = if by_row {
-        EvaluationMode::Row
-    } else {
-        selection_mode(ctx, conditions)
-    };
-    let from_in: Vec<bool> = conditions
+    let (schema, types): (Vec<_>, Vec<_>) = columns
         .iter()
-        .map(|condition| marks_unknown && is_eq_cond_from_in(condition))
-        .collect();
-    for condition in &mut *conditions {
-        resolve_by_identity_or_bound_position(condition, &schema)
-            .ok()
-            .or_decline_as("R27", "hashjoin.column_slot:index")?;
-    }
+        .map(|column| {
+            let input = inputs[usize::from(column.side == BuildSide::Right)];
+            let ty = input.ret_field_types().get(column.slot)?;
+            Some((input.schema().columns.get(column.slot)?.clone(), ty.clone()))
+        })
+        .collect::<Option<Vec<_>>>()
+        .or_decline_as("R27", "hashjoin.column_slot:index")?
+        .into_iter()
+        .unzip();
+    let schema = Schema::new(schema);
+    let input = MemberOutput::of_input(&schema, &types)?;
+    resolve_by_identity_or_bound_position(&mut condition[0], &schema)
+        .ok()
+        .or_decline_as("R27", "hashjoin.column_slot:index")?;
     let bound = declared(&input, |input| {
-        attach(conditions, input, PAIR_CONDITIONS, slots)
+        attach(condition, input, PAIR_CONDITIONS + index, slots)
     })
     .ok()
     .or_decline_as("R24", "input.field_type")??;
-    // A filter after an IN equality runs before it here: neither may then
-    // report what the other's result would have kept from running.
-    let first_in = from_in.iter().position(|&from_in| from_in);
-    if let Some(first) = first_in {
-        let reordered = from_in[first..].iter().any(|&from_in| !from_in);
-        if reordered && bound[first..].iter().any(BoundExpression::may_report) {
-            return tiforth_routes::decline("hashjoin.condition_order");
-        }
-    }
-    let (equalities, filters): (Vec<_>, Vec<_>) = bound
-        .into_iter()
-        .zip(from_in)
-        .partition(|&(_, from_in)| from_in);
-    let conjunction = |conditions: Vec<(BoundExpression, bool)>, stops_at_null: bool| {
-        let last = conditions.len();
-        let mut root: Option<BoundExpression> = None;
-        for (index, (condition, _)) in conditions.into_iter().enumerate() {
-            let mut truth = predicate_truth(condition)?;
-            // AND goes on after a NULL; Go's filter does not.
-            if stops_at_null && index + 1 < last {
-                truth = BoundExpression::call(Call::IntIsTrue, [truth])?;
-            }
-            root = Some(match root {
-                Some(root) => BoundExpression::call(Call::And, [root, truth])?,
-                None => truth,
-            });
-        }
-        Ok::<_, tiforth_expression::ExpressionError>(root.map(|root| PairCondition {
-            columns: columns.clone(),
-            input: input.clone(),
-            root: root.with_evaluation_mode(mode),
-        }))
-    };
-    let residual = conjunction(filters, true).or_decline("hashjoin.predicate_truth")?;
-    let in_equality = conjunction(equalities, false).or_decline("hashjoin.predicate_truth")?;
-    Some((residual, in_equality))
+    let [root] = <[BoundExpression; 1]>::try_from(bound).ok()?;
+    Some(BoundPair {
+        columns,
+        input,
+        root: predicate_truth(root).or_decline("hashjoin.predicate_truth")?,
+        null,
+    })
 }
 
 /// The columns the join outputs, and the schema the host receives them
@@ -662,10 +569,8 @@ impl PlannedJoin {
     ) -> Result<HashJoinTemplate, String> {
         let [left, right] = &self.inputs;
         let layout = |input: &JoinInput| {
-            declared(&input.keyed, RecordBatchLayout::new).map_err(|error| format!("{error:?}"))
+            declared(&input.logical, RecordBatchLayout::new).map_err(|error| format!("{error:?}"))
         };
-        let predicate =
-            |condition: &Option<PairCondition>| condition.as_ref().map(PairCondition::predicate);
         let plan = HashJoinPlan {
             mode: self.mode,
             build_side: self.build,
@@ -674,8 +579,11 @@ impl PlannedJoin {
             conditions: JoinConditions {
                 left_filter: left.flag(),
                 right_filter: right.flag(),
-                residual: predicate(&self.residual).transpose()?,
-                in_equality: predicate(&self.in_equality).transpose()?,
+                pairs: self
+                    .pairs
+                    .iter()
+                    .map(BoundPair::condition)
+                    .collect::<Result<_, _>>()?,
                 declared_inputs: [layout(left)?, layout(right)?],
             },
             output: self.output.clone(),
@@ -711,13 +619,17 @@ impl PlannedJoin {
             .iter()
             .map(|key| format!("{:?}", key.equality))
             .collect();
+        let pairs: Vec<_> = self
+            .pairs
+            .iter()
+            .map(|pair| format!("{:?}", pair.null))
+            .collect();
         format!(
-            "mode={:?} keys=[{}] filter={} residual={} in_equality={} output=[{}]",
+            "mode={:?} keys=[{}] filter={} pairs=[{}] output=[{}]",
             self.mode,
             keys.join(","),
             u8::from(self.inputs.iter().any(|input| input.filter.is_some())),
-            u8::from(self.residual.is_some()),
-            u8::from(self.in_equality.is_some()),
+            pairs.join(","),
             output.join(",")
         )
     }
@@ -726,11 +638,37 @@ impl PlannedJoin {
     /// execution runs, holds them.
     pub(in crate::driver::physical_builder) fn condition_lists(
         join: &PhysicalHashJoin,
-    ) -> [&[Expression]; 2] {
-        let mut lists: [&[Expression]; 2] = [&[]; 2];
-        lists[OUTER_CONDITIONS] = outer_conditions(join);
-        lists[PAIR_CONDITIONS] = &join.other_conditions;
-        lists
+    ) -> Vec<&[Expression]> {
+        std::iter::once(outer_conditions(join))
+            .chain(join.other_conditions.chunks(1))
+            .collect()
+    }
+
+    /// Whether an empty build settles the join: then no row of the probe side
+    /// is needed, and none of its errors and warnings is the statement's
+    /// (docs/requirements.md, "Design decisions at semantic boundaries").
+    pub(in crate::driver::physical_builder) fn settled_by_empty_build(&self) -> bool {
+        self.mode.settled_by_empty_build()
+    }
+
+    /// Whether the join outputs every row of its probe side, so that a LIMIT
+    /// above it bounds the rows it needs from there: a read of the probe side
+    /// then takes the rows the join's parent asked for. Exhaustive, without a
+    /// wildcard.
+    pub(super) fn limits_probe(&self) -> bool {
+        match self.mode {
+            JoinMode::ProbeOuter | JoinMode::FullOuter | JoinMode::Mark | JoinMode::AntiMark => {
+                true
+            }
+            JoinMode::Inner
+            | JoinMode::BuildOuter
+            | JoinMode::BuildSemi
+            | JoinMode::BuildAnti
+            | JoinMode::BuildMark
+            | JoinMode::BuildAntiMark
+            | JoinMode::Semi
+            | JoinMode::Anti => false,
+        }
     }
 
     /// Whether this execution's native join would be another one, or run
@@ -779,7 +717,7 @@ impl PlannedJoin {
                 id,
                 joined: pages.clone(),
                 pages,
-                keyed: read.clone(),
+                logical: read.clone(),
                 read,
                 filter: None,
                 key: Some(key),
@@ -795,8 +733,7 @@ impl PlannedJoin {
             build: BuildSide::Left,
             inputs,
             keys: Box::new([JoinKey::equal(key, key)]),
-            residual: None,
-            in_equality: None,
+            pairs: Vec::new(),
             output: Box::new(output.map(OutputColumn::Input)),
             output_schema,
             slots: RuntimeSlots::default(),
@@ -805,54 +742,12 @@ impl PlannedJoin {
                 v2: false,
             }),
             v2: false,
-            settled_empty: true,
-            limits_probe: false,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const BUILDS: [BuildSide; 2] = [BuildSide::Left, BuildSide::Right];
-
-    /// The joins without a row where the build side has none, by a left and
-    /// a right build: all but those that return rows of the probe side.
-    #[test]
-    fn an_empty_build_settles_the_joins_that_return_no_probe_row_alone() {
-        use LogicalJoinType::*;
-        for (join_type, sides) in [
-            (Inner, [true; 2]),
-            (Semi, [true; 2]),
-            (LeftOuter, [true, false]),
-            (RightOuter, [false, true]),
-            (AntiSemi, [true, false]),
-            (LeftOuterSemi, [true, false]),
-            (AntiLeftOuterSemi, [true, false]),
-        ] {
-            let settled = BUILDS.map(|build| settled_by_an_empty_build(join_type, build));
-            assert_eq!(settled, sides, "{join_type:?}");
         }
     }
 
-    // Go 455ad14a `JoinType.IsOuterJoin` (V1) and
-    // `shouldLimitProbeFetchSize` (V2).
-    #[test]
-    fn the_parent_limits_the_probe_reads_go_limits() {
-        use LogicalJoinType::*;
-        for (join_type, versions) in [
-            (Inner, [[false; 2]; 2]),
-            (LeftOuter, [[true; 2], [false, true]]),
-            (RightOuter, [[true; 2], [true, false]]),
-            (Semi, [[false; 2]; 2]),
-            (AntiSemi, [[false; 2]; 2]),
-            (LeftOuterSemi, [[true; 2], [false; 2]]),
-            (AntiLeftOuterSemi, [[true; 2], [false; 2]]),
-        ] {
-            let limited = [false, true]
-                .map(|v2| BUILDS.map(|build| limits_probe_reads(join_type, build, v2)));
-            assert_eq!(limited, versions, "{join_type:?}");
-        }
+    /// The same join in another mode.
+    pub(super) fn with_mode(mut self, mode: JoinMode) -> Self {
+        self.mode = mode;
+        self
     }
 }

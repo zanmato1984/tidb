@@ -391,6 +391,14 @@ fn in_and_not_in_answer_as_go() {
     answers_as_go("in/");
 }
 
+/// Key columns of two types, which Go compares without a cast: as the wider
+/// one of two, an ENUM as its number or as its label, and one column in two
+/// keys. A NULL's column (`SELECT NULL`) matches a NULL alone, by `<=>`.
+#[test]
+fn keys_of_two_types_answer_as_go() {
+    answers_as_go("types/");
+}
+
 /// An aggregate pushed below the join gives an unmatched row its values.
 #[test]
 fn joins_over_a_pushed_aggregate_answer_as_go() {

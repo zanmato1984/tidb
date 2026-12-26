@@ -1732,12 +1732,6 @@ impl StatementRound {
         &self.run.scope.outlet
     }
 
-    /// The rows an ordered run delivered from its unsequenced tail
-    /// (`OrderState`); None for a run without an order.
-    pub(in crate::driver::physical_builder) fn ordered_tail_rows(&self) -> Option<u64> {
-        self.run.scope.outlet.ordered_tail_rows()
-    }
-
     /// The run's BP tasks and its stage counts so far.
     #[cfg(test)]
     pub(super) fn tasks_and_counts(&self) -> (usize, StageCounts) {
@@ -5299,7 +5293,6 @@ mod tests {
             let mut tail = values[2..].to_vec();
             tail.sort_unstable();
             assert_eq!(tail, [100, 101, 102], "{at}: {values:?}");
-            assert_eq!(run.run.ordered_tail_rows(), Some(3 * 256), "{at}");
             let OrderedRun { statement, run, .. } = run;
             drop(run);
             let deadline = Instant::now() + TIMEOUT;
@@ -5374,7 +5367,6 @@ mod tests {
                 error.contains("injected native read failure"),
                 "{at}: {error}"
             );
-            assert_eq!(run.ordered_tail_rows(), Some(0), "{at}");
             assert_eq!(reads.load(Ordering::SeqCst), 5, "{at}");
             joined_and_released(run, &statement, &at);
         }

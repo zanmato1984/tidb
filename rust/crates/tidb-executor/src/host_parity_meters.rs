@@ -3518,157 +3518,13 @@ fn joined_replay_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
     )
 }
 
-/// The side of `JOINED`'s output (`lhs`: columns 0..2, `rhs`: 2..4) whose
-/// rows come contiguously in `rows`: V1's probe side, whose order the
-/// output follows.
-#[cfg(feature = "tiforth")]
-fn probe_columns(rows: &[Value]) -> std::ops::Range<usize> {
-    let contiguous = |side: std::ops::Range<usize>| {
-        let key = |row: &Value| side.clone().map(|i| row[i].to_string()).collect::<Vec<_>>();
-        let runs = 1 + rows
-            .windows(2)
-            .filter(|pair| key(&pair[0]) != key(&pair[1]))
-            .count();
-        let distinct = rows
-            .iter()
-            .map(|row| key(row))
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        runs == distinct
-    };
-    match (contiguous(0..2), contiguous(2..4)) {
-        (true, false) => 0..2,
-        (false, true) => 2..4,
-        // One to one (unique keys on both sides): every group is one row,
-        // on either side.
-        (true, true)
-            if rows
-                .iter()
-                .map(|row| row[0].to_string())
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                == rows.len() =>
-        {
-            0..2
-        }
-        sides => panic!("no single probe side {sides:?} in {} rows", rows.len()),
-    }
-}
-
-/// The HashJoin V1 order criterion (#refine:#49 B2 PR4, ruling 3b281f53):
-/// rows in probe-input order, probe row by probe row; the matches of one
-/// probe row compared as a multiset. A probe row is identified by all the
-/// probe side's output columns (`probe`); adjacent identical probe rows
-/// merge into one group.
-#[cfg(feature = "tiforth")]
-fn probe_row_groups<'a>(
-    rows: impl IntoIterator<Item = &'a Value>,
-    probe: std::ops::Range<usize>,
-) -> Vec<(Vec<Value>, Vec<String>)> {
-    let mut groups: Vec<(Vec<Value>, Vec<String>)> = vec![];
-    for row in rows {
-        let key: Vec<Value> = probe.clone().map(|i| row[i].clone()).collect();
-        match groups.last_mut() {
-            Some((last, matches)) if *last == key => matches.push(row.to_string()),
-            _ => groups.push((key, vec![row.to_string()])),
-        }
-    }
-    for (_, matches) in &mut groups {
-        matches.sort_unstable();
-    }
-    groups
-}
-
-/// `rows` without `removed` (as a multiset), in `rows`' order.
-#[cfg(feature = "tiforth")]
-fn without<'a>(rows: &'a [Value], removed: &[Value]) -> Vec<&'a Value> {
-    let mut left = std::collections::HashMap::<String, usize>::new();
-    for row in removed {
-        *left.entry(row.to_string()).or_default() += 1;
-    }
-    rows.iter()
-        .filter(|row| match left.get_mut(&row.to_string()) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                false
-            }
-            _ => true,
-        })
-        .collect()
-}
-
-/// V1 with duplicate build keys (ruling 3b281f53): the route's rows equal
-/// native V1's probe row by probe row, at several probe tasks and at one.
-/// Within one probe row the matches come in TiForth's kernel order, which
-/// is not native V1's (its chain appends: build order); that holds at one
-/// task too, so it predates PR4's ordered release (the kernel and the
-/// route's build path are unchanged by PR4). Returns what it observed.
-#[cfg(feature = "tiforth")]
-fn v1_duplicate_build_keys(fixture: &Fixture) -> Vec<String> {
-    use tidb_vardef::OomAction::Cancel;
-    let tasks_line = "TiForth experimental SQL HashJoin tasks ";
-    let mut observed = vec![];
-    for workers in [4, 3, 1] {
-        let native = joined(fixture, workers, false, NORMAL_QUOTA, Cancel, true);
-        let route = joined(fixture, workers, false, NORMAL_QUOTA, Cancel, false);
-        let at = format!("V1 duplicate build keys at {workers}");
-        assert!(
-            native.error.is_none() && route.error.is_none(),
-            "{at}: {:?} {:?}",
-            native.error,
-            route.error
-        );
-        assert!(
-            native.units.get("HashJoinV1Exec").is_some(),
-            "{}",
-            native.units
-        );
-        let probe = probe_columns(&native.rows);
-        let groups = probe_row_groups(&native.rows, probe.clone());
-        assert!(
-            groups.iter().any(|(_, matches)| matches.len() > 1),
-            "{at}: no probe row with several matches"
-        );
-        assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
-        assert!(
-            probe_row_groups(&route.rows, probe.clone()) == groups,
-            "{at}: not native V1's rows probe row by probe row"
-        );
-        if workers > 1 {
-            assert_eq!(
-                route.field(tasks_line, "tasks"),
-                Some(workers as u64),
-                "{:#?}",
-                route.events
-            );
-        }
-        let first = route
-            .rows
-            .iter()
-            .zip(&native.rows)
-            .position(|(a, b)| a != b);
-        if workers == 1 {
-            // Expected, not a defect: at one task (no ordered release) the
-            // route's row-by-row order already differs from native V1's,
-            // inside probe rows only (checked above).
-            assert_ne!(
-                route.rows, native.rows,
-                "{at}: the kernel's within-row order now equals native V1's"
-            );
-        }
-        observed.push(format!("{at}: probe columns {probe:?}, {} rows in {} probe rows, exact order equal {}, first difference at {first:?}",
-            route.rows.len(), groups.len(), first.is_none()));
-    }
-    observed
-}
-
 /// #refine:#49 B2 PR4: the HashJoin route at the native join's workers.
 /// V1 (`tidb_hash_join_version=legacy`) builds in one task and probes in
-/// `concurrency` tasks in probe order: its rows come in native V1's order.
-/// V2 builds and probes in `concurrency` tasks: its rows equal native's as
-/// a multiset. Both fill the parent's chunk (`RunOptions::fill`), and the
-/// join is metered as the native join it replaces. Run with
-/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
+/// `concurrency` tasks; V2 builds and probes in `concurrency` tasks. The rows
+/// equal native's as a multiset: a join's rows have no order in SQL, and the
+/// route keeps none where V1 does (#refine:#202). Both fill the parent's
+/// chunk (`RunOptions::fill`), and the join is metered as the native join it
+/// replaces. Run with `TIDB_TIFORTH_ENABLED=on`, one test thread.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the hash join route switch set"]
@@ -3676,83 +3532,55 @@ fn hashjoin_route_at_native_workers() {
     use tidb_vardef::OomAction::Cancel;
     assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let tasks_line = "TiForth experimental SQL HashJoin tasks ";
-    let tail_line = "TiForth experimental SQL HashJoin ordered_tail ";
     let mut observed = vec![];
-    for dense in [false, true] {
-        let (fixture, _dir) = joined_fixture("hashjoin_tasks/route", dense);
-        for workers in [4, 3] {
-            // V1: probe order across the probe tasks.
-            let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
+    let fixtures = [
+        ("dense true", joined_fixture("hashjoin_tasks/dense", true)),
+        (
+            "dense false",
+            joined_fixture("hashjoin_tasks/sparse", false),
+        ),
+        (
+            "duplicate build keys",
+            joined_duplicate_keys_fixture("hashjoin_tasks/duplicates"),
+        ),
+    ];
+    for (rows, (fixture, _dir)) in &fixtures {
+        for (workers, v2) in [(4, false), (3, false), (4, true), (3, true)] {
+            let native = joined(fixture, workers, v2, NORMAL_QUOTA, Cancel, true);
+            let route = joined(fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
+            let at = format!("V{} at {workers} {rows}", if v2 { 2 } else { 1 });
             assert!(
                 native.error.is_none() && !native.rows.is_empty(),
-                "{:?}",
+                "{at}: {:?}",
                 native.error
             );
-            let route = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
-            let at = format!("V1 at {workers} dense {dense}");
             assert!(route.error.is_none(), "{at}: {:?}", route.error);
-            assert_eq!(route.rows.len(), native.rows.len(), "{at}");
-            assert!(
-                route.rows == native.rows,
-                "{at}: the rows are not in native V1's order"
-            );
-            assert_eq!(
-                route.field(tasks_line, "tasks"),
-                Some(workers as u64),
-                "{:#?}",
-                route.events
-            );
-            assert_eq!(
-                route.field(tasks_line, "build_tasks"),
-                None,
-                "{:#?}",
-                route.events
-            );
-            assert_eq!(
-                route.field(tail_line, "rows"),
-                Some(0),
-                "{:#?}",
-                route.events
-            );
-            // The RU units are native V1's, region and counts: the join
-            // charges every build and probe row it read, as native's.
-            assert!(
-                native.units.get("HashJoinV1Exec").is_some(),
-                "{}",
-                native.units
-            );
-            assert_eq!(route.units, native.units, "{at}");
-            observed.push((at, route.chunks.clone(), native.chunks.clone()));
-
-            // V2: build and probe tasks, any order.
-            let native = joined(&fixture, workers, true, NORMAL_QUOTA, Cancel, true);
-            assert!(native.error.is_none(), "{:?}", native.error);
-            let route = joined(&fixture, workers, true, NORMAL_QUOTA, Cancel, false);
-            let at = format!("V2 at {workers} dense {dense}");
-            assert!(route.error.is_none(), "{at}: {:?}", route.error);
-            assert_eq!(
-                route.field(tasks_line, "tasks"),
-                Some(workers as u64),
-                "{:#?}",
-                route.events
-            );
-            assert_eq!(
-                route.field(tasks_line, "build_tasks"),
-                Some(workers as u64),
-                "{:#?}",
-                route.events
-            );
-            assert!(route.event(tail_line).is_none(), "{:#?}", route.events);
             assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
-            // The RU units are native V2's, region and counts: every build
-            // row and the probe's first chunk, as native's.
-            assert!(
-                native.units.get("HashJoinV2Exec").is_some(),
-                "{}",
-                native.units
+            assert_eq!(
+                route.field(tasks_line, "tasks"),
+                Some(workers as u64),
+                "{:#?}",
+                route.events
             );
+            assert_eq!(
+                route.field(tasks_line, "build_tasks"),
+                v2.then_some(workers as u64),
+                "{:#?}",
+                route.events
+            );
+            // The RU units are native's, region and counts: V1 charges every
+            // build and probe row it read, V2 every build row and the probe's
+            // first chunk.
+            let region = if v2 {
+                "HashJoinV2Exec"
+            } else {
+                "HashJoinV1Exec"
+            };
+            assert!(native.units.get(region).is_some(), "{}", native.units);
             assert_eq!(route.units, native.units, "{at}");
-            observed.push((at, route.chunks.clone(), native.chunks.clone()));
+            if rows.starts_with("dense") {
+                observed.push((at, route.chunks.clone(), native.chunks.clone()));
+            }
         }
     }
     // Chunks: the route fills the parent's chunk across its tasks' pages.
@@ -3784,10 +3612,6 @@ fn hashjoin_route_at_native_workers() {
         }
     }
     println!("chunks (route, native): {observed:?}");
-    let (fixture, _dir) = joined_duplicate_keys_fixture("hashjoin_tasks/route_duplicates");
-    for line in v1_duplicate_build_keys(&fixture) {
-        println!("{line}");
-    }
 }
 
 /// #refine:#49 B2 PR4: the route's RU units equal the native join's at one
@@ -4009,125 +3833,47 @@ fn hashjoin_route_v1_kill_units_bound() {
     println!("killed (delivered, route units, native delivered, native units): {observed:?}");
 }
 
-/// #refine:#49 B2 PR4: V1 over several probe tasks whose build spills in
-/// part, at a quota (the route asks for a build spill above half of it).
-/// Native V1 keeps the probe order across its spill; the route releases
-/// its resident rows in probe order and the restored rows after every
-/// probe input (the ordered release's unsequenced tail). So the rows
-/// before the tail are native's rows without the tail's, probe row by
-/// probe row (ruling 3b281f53; with unique build keys, in native's exact
-/// order), and all rows equal native's as a multiset. Both parts are
-/// nonempty at the chosen quota. Under LOG, so that a quota low enough to
-/// spill the build fails neither run. Unique build keys (`dense`) and
-/// duplicate ones. Run with `TIDB_TIFORTH_ENABLED=on`, one test
-/// thread.
+/// #refine:#49 B2 PR4: V1 over several probe tasks whose build spills at a
+/// quota (the route asks for a build spill above half of it) answers native
+/// V1's rows, as a multiset. Under LOG, so that a quota low enough to spill
+/// the build fails neither run. Unique build keys (`dense`) and duplicate
+/// ones. Run with `TIDB_TIFORTH_ENABLED=on`, one test thread.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_v1_spill_at_native_workers() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    let (fixture, dir) = joined_fixture("hashjoin_tasks/spill", true);
-    println!("unique build keys: {}", v1_partial_spill(&fixture, true));
-    drop(fixture);
-    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-    let (fixture, dir) = joined_duplicate_keys_fixture("hashjoin_tasks/spill_duplicates");
-    println!(
-        "duplicate build keys: {}",
-        v1_partial_spill(&fixture, false)
-    );
-    drop(fixture);
-    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-}
-
-/// `hashjoin_route_v1_spill_at_native_workers` on `fixture`; `exact`: the
-/// build keys are unique, so the resident rows are in native's exact order.
-#[cfg(feature = "tiforth")]
-fn v1_partial_spill(fixture: &Fixture, exact: bool) -> String {
     use tidb_vardef::OomAction::{Cancel, Log};
-    let workers = 4;
-    let native = joined(fixture, workers, false, NORMAL_QUOTA, Cancel, true);
-    let resident = joined(fixture, workers, false, NORMAL_QUOTA, Cancel, false);
-    assert!(native.error.is_none() && resident.error.is_none());
-    let tail_line = "TiForth experimental SQL HashJoin ordered_tail ";
-    let mut tried = vec![];
-    let mut spilled = None;
-    for tenths in [20, 16, 14, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2] {
-        let quota = resident.peak * tenths / 10;
-        let route = joined(fixture, workers, false, quota, Log, false);
-        let tail = route.field(tail_line, "rows");
-        tried.push((quota, route.error, tail));
-        if route.error.is_none()
-            && tail.is_some_and(|rows| rows > 0 && rows < route.rows.len() as u64)
-        {
-            spilled = Some((quota, route));
-            break;
+    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
+    for (keys, (fixture, dir)) in [
+        ("unique", joined_fixture("hashjoin_tasks/spill", true)),
+        (
+            "duplicate",
+            joined_duplicate_keys_fixture("hashjoin_tasks/spill_duplicates"),
+        ),
+    ] {
+        let workers = 4;
+        let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
+        let resident = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
+        assert!(native.error.is_none() && resident.error.is_none());
+        assert_eq!(resident.disk_peak, 0, "{keys} build keys");
+        for tenths in [9, 5, 2] {
+            let quota = resident.peak * tenths / 10;
+            let route = joined(&fixture, workers, false, quota, Log, false);
+            let at = format!("{keys} build keys at quota {quota} of {}", resident.peak);
+            assert!(route.error.is_none(), "{at}: {:?}", route.error);
+            assert!(route.disk_peak > 0, "{at}: no spill");
+            assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
         }
+        drop(fixture);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
-    let (quota, route) = spilled.unwrap_or_else(|| {
-        panic!(
-            "no quota spilled part of the build: {tried:?} of peak {}",
-            resident.peak
-        )
-    });
-    let native_spilled = joined(fixture, workers, false, quota, Log, true);
-    assert!(
-        native_spilled.error.is_none(),
-        "native at quota {quota}: {:?}",
-        native_spilled.error
-    );
-    assert!(
-        native_spilled.rows == native.rows,
-        "native V1 keeps its order across its spill"
-    );
-    let (tail, resident_rows) = partial_release(&route, &native, &format!("quota {quota}"));
-    if exact {
-        let expected = without(&native.rows, &route.rows[resident_rows..]);
-        assert!(
-            route.rows[..resident_rows]
-                .iter()
-                .eq(expected.iter().copied()),
-            "quota {quota}: the resident rows are not in native V1's order ({tail} restored of {})",
-            route.rows.len()
-        );
-    }
-    format!("quota {quota} of peak {}: route resident {resident_rows} + tail {tail} of {} rows, disk peak {}; \
-             native at the quota: disk peak {} (spilled {}), {} rows in probe order; tried {tried:?}",
-        resident.peak, route.rows.len(), route.disk_peak, native_spilled.disk_peak, native_spilled.disk_peak > 0,
-        native_spilled.rows.len())
-}
-
-/// A partial spill's release (`route`, V1 at several probe tasks) against
-/// native V1's rows: resident rows > 0 and tail rows > 0; all rows native's
-/// as a multiset; the resident rows native's without the tail's, probe row
-/// by probe row (ruling 3b281f53). Returns (tail, resident) rows.
-#[cfg(feature = "tiforth")]
-fn partial_release(route: &Joined, native: &Joined, at: &str) -> (usize, usize) {
-    let tail_line = "TiForth experimental SQL HashJoin ordered_tail ";
-    assert!(route.error.is_none(), "{at}: {:?}", route.error);
-    let tail = usize::try_from(route.field(tail_line, "rows").expect("an ordered run")).unwrap();
-    let resident_rows = route.rows.len() - tail;
-    assert!(
-        resident_rows > 0 && tail > 0,
-        "{at}: resident {resident_rows}, tail {tail}"
-    );
-    assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
-    let probe = probe_columns(&native.rows);
-    let expected = without(&native.rows, &route.rows[resident_rows..]);
-    assert_eq!(expected.len(), resident_rows, "{at}");
-    assert!(
-        probe_row_groups(route.rows[..resident_rows].iter(), probe.clone()) == probe_row_groups(expected, probe),
-        "{at}: the resident rows are not native V1's probe row by probe row ({tail} restored of {})",
-        route.rows.len()
-    );
-    (tail, resident_rows)
 }
 
 /// #refine:#49 B2 PR4: the build's eviction target switch
 /// (`TIFORTH_HASHJOIN_SPILL_TARGET`, as the tidb-hashjoin replay's partial
-/// arm sets it) spills part of the build with no quota and no forced
-/// spill: on the replay's input, V1 at the replay's five probe tasks
-/// releases resident rows in probe order and restored rows in the tail,
-/// both nonempty. Run with `TIDB_TIFORTH_ENABLED=on
+/// arm sets it) spills the build with no quota and no forced spill: on the
+/// replay's input, V1 at the replay's five probe tasks answers native V1's
+/// rows. Run with `TIDB_TIFORTH_ENABLED=on
 /// TIFORTH_HASHJOIN_SPILL_TARGET=4096`, one test thread.
 #[cfg(feature = "tiforth")]
 #[test]
@@ -4146,9 +3892,11 @@ fn hashjoin_route_v1_spill_target_partial() {
     let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
     assert!(native.error.is_none());
     let route = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
-    let (tail, resident) = partial_release(&route, &native, "spill target");
+    assert!(route.error.is_none(), "{:?}", route.error);
+    assert!(route.disk_peak > 0, "no spill");
+    assert_eq!(route.sorted_rows(), native.sorted_rows());
     println!(
-        "spill target {}: resident {resident} + tail {tail} of {} rows, route disk peak {}",
+        "spill target {}: {} rows, route disk peak {}",
         env::var("TIFORTH_HASHJOIN_SPILL_TARGET").unwrap(),
         route.rows.len(),
         route.disk_peak

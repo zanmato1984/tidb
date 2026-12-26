@@ -57,7 +57,31 @@ def setup():
         statements.append(f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT, s VARCHAR(20))")
         statements.append(f"INSERT INTO {name} VALUES " + ",".join(
             f"({i},{i},{9223372036854775000 if i in fails else i},'{'x' if i in fails else ''}{i}')" for i in range(1, 69)))
+    # Columns that Go joins to each other without a cast.
+    for name, first in (("tl", 1), ("tr", 11)):
+        statements.append(f"CREATE TABLE {name} (id BIGINT PRIMARY KEY, f FLOAT, d DOUBLE, dt DATE, dtm DATETIME, ts TIMESTAMP NULL, "
+                          "y YEAR, i INT, b BIT(8), e ENUM('1','x','2'), s VARCHAR(10), u BIGINT UNSIGNED)")
+        statements.append(f"INSERT INTO {name} VALUES " + ",".join(f"({first + i},{row})" for i, row in enumerate(TYPED)))
     return statements
+
+
+TYPED = [
+    "0.5,0.5,'2020-01-01','2020-01-01 00:00:00','2020-01-01 00:00:00',2001,1,1,'1','1',1",
+    "0.1,0.1,'2020-01-02','2020-01-02 01:00:00','2020-01-02 00:00:00',2002,2,2,'x','x',2",
+    "-0.0,0.0,'2020-01-03','2020-01-03 00:00:00','2020-01-03 01:00:00',2001,2001,3,'2','2',2001",
+    "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL",
+    "0.25,0.5,'2020-01-01','2020-01-03 00:00:00','2020-01-02 01:00:00',2003,-1,1,'x','X',18446744073709551615",
+    "2.5,2.5,'2020-01-02','2020-01-01 00:00:00','2020-01-01 00:00:00',2001,3,3,'2','1',3",
+]
+TYPES = {
+    "float_double": "l.f = r.d", "double_float": "l.d = r.f", "date_datetime": "l.dt = r.dtm", "timestamp_datetime": "l.ts = r.dtm",
+    "date_timestamp": "l.dt = r.ts", "year_int": "l.y = r.i", "bit_int": "l.b = r.i", "bit_unsigned": "l.b = r.u",
+    "enum_int": "l.e = r.i", "unsigned_enum": "l.u = r.e", "enum_bit": "l.e = r.b", "enum_year": "l.e = r.y",
+    "enum_string": "l.e = r.s", "enum_enum": "l.e = r.e",
+    # One column under two types, and an ENUM as its number and as its label.
+    "int_twice": "l.i = r.u AND l.i = r.b", "enum_twice": "l.e = r.i AND l.e = r.s",
+}
+NULL_TYPED = "SELECT /*+ HASH_JOIN(l, z) */ l.id, z.n FROM tl l {join} JOIN (SELECT NULL AS n FROM tr LIMIT 2) z ON l.{column} {equals} z.n"
 
 
 CHUNKS = {"first": range(1, 5), "second": range(33, 37), "third": range(65, 69)}
@@ -118,6 +142,15 @@ def cases():
                 yield f"in/{name}/{key}/{l}{r}", sql.format(k=key, l=l, r=r, on="1 = 1")
         for pair, on in {"key": "l.i = r.i", "pair": "l.v < r.v", "pair_null": "l.v + r.v"}.items():
             yield f"in/{name}/{pair}", sql.format(k="k", l="a", r="b", on=on)
+    for name, on in TYPES.items():
+        for kind in ("inner/build_left", "inner/build_right", "left/build_right", "exists", "not_exists"):
+            yield f"types/{kind}/{name}", kinds[kind].format(l="tl", r="tr", on=on)
+    for join in ("", "LEFT"):
+        for column in "se":
+            for name, equals in (("equal", "="), ("null_safe", "<=>")):
+                yield f"types/{join.lower() or 'inner'}/null_{name}/{column}", NULL_TYPED.format(join=join, column=column, equals=equals)
+    for l, r in ("ei", "es", "fd"):
+        yield f"types/not_in/{l}{r}", f"SELECT l.id, l.{l} NOT IN (SELECT {r} FROM tr r WHERE r.id - l.id > 9) FROM tl l"
     yield "around/over_agg", "SELECT /*+ HASH_JOIN(l, z) */ l.id, z.n FROM a l JOIN (SELECT k, COUNT(*) AS n FROM b GROUP BY k) z ON l.k = z.k"
     yield "around/under_agg", "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v"
     yield "around/over_join", "SELECT /*+ HASH_JOIN(l, r, x) */ l.id, r.id, x.id FROM a l JOIN b r ON l.k = r.k JOIN a x ON r.v = x.v"

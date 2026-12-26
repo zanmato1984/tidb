@@ -117,7 +117,11 @@ The cut binds a HashJoin once for every execution of its plan
 ([`tiforth_sql_join_binding.rs`](../../rust/crates/tidb-executor/src/driver/tiforth_sql_join_binding.rs)):
 every join type, `=`, `<=>` and `IN` keys, no key at all, and the conditions on
 one side or on a pair. It is a segment of its own over its two children, which
-it reads natively. It follows Go TiDB 455ad14a, except where noted:
+it reads natively. It answers as Go TiDB 455ad14a, except where noted. Go's two
+versions (`tidb_hash_join_version`) differ in which rows they read ahead, how
+many pairs they evaluate at once and the order of their output; TiForth has one
+rule for both. The version decides the build tasks, the RU units and what
+EXPLAIN ANALYZE shows.
 
 - Both children open with the join. The run starts at the first Next.
 - The probe side's first page is read beside the build. Where an empty build
@@ -131,8 +135,17 @@ it reads natively. It follows Go TiDB 455ad14a, except where noted:
   ends the statement at once.
 - A condition on the side a join preserves flags its rows
   (`SelectionPipe::with_flag_column`); on any other side it removes them.
-- The probe side of an outer join reads as many rows as the join's parent asked
-  for, where Go's fetcher does.
+- A join that outputs every row of its probe side (an outer join that preserves
+  it, and `EXISTS` and `IN` as a value) reads as many of those rows at a time as
+  the join's parent asked for, so that a LIMIT above it bounds them.
+- A key compares its two columns as Go does without a cast: FLOAT with DOUBLE,
+  DATE with DATETIME and TIMESTAMP, integers, YEAR and BIT by value, and an ENUM
+  as its number with an integer or as its label with a string. Two keys can read
+  one column as two types.
+- The conditions on a pair run in the plan's order and end at the first that
+  rejects it. A NULL rejects it, except that of an equality an `IN` made, which
+  leaves it unknown.
+- The rows have no order, also where Go's V1 keeps the probe side's.
 - A semi join stops at a row's first match, as Go's V1. Go's V2 evaluates up to
   four pairs at once and can warn more often (TiForth `docs/requirements.md`).
 - EXPLAIN ANALYZE shows `hashJoinRuntimeStatsV2` for a V2 join. A spill's rounds

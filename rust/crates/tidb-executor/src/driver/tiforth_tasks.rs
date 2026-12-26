@@ -57,8 +57,9 @@ pub(super) struct TaskPlan {
     pub(super) tasks: NonZeroUsize,
     /// HashJoin's build tasks; the same as `tasks` for every other operator.
     pub(super) build_tasks: NonZeroUsize,
-    /// The native executor keeps its input's order across its workers, so
-    /// the route must deliver in input order too.
+    /// The route delivers in input order: the native executor keeps its
+    /// input's order across its workers. HashJoin's V1 does too, but no
+    /// statement can tell: a join's rows have no order.
     pub(super) ordered: bool,
     pub(super) spill: SpillKind,
 }
@@ -106,12 +107,11 @@ pub(super) fn tiforth_tasks(native: NativeWorkers) -> TaskPlan {
             (tasks, false)
         }
         // V1 builds on the session thread (`JoinExec::build_table`) and
-        // probes on `concurrency` workers, releasing in probe-input order.
-        // V2 builds and probes on `concurrency` workers each and takes
-        // outputs as they come.
+        // probes on `concurrency` workers. V2 builds and probes on
+        // `concurrency` workers each.
         NativeWorkers::HashJoin { concurrency, v2 } => {
             build = Some(if v2 { concurrency } else { 1 });
-            (concurrency, !v2)
+            (concurrency, false)
         }
     };
     let tasks = NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN);
@@ -167,16 +167,16 @@ mod tests {
         assert_eq!(tiforth_tasks(hash_agg(Some((1, 5)), none)), plan(1, true));
     }
 
-    /// V1 builds serially and probes on `concurrency` workers in probe
-    /// order; V2 builds and probes on `concurrency` workers, unordered.
+    /// V1 builds serially and probes on `concurrency` workers; V2 builds and
+    /// probes on `concurrency` workers.
     #[test]
     fn a_hash_join_builds_and_probes_on_the_native_workers() {
         let join = |concurrency, v2| tiforth_tasks(NativeWorkers::HashJoin { concurrency, v2 });
         let tasks = |n| NonZeroUsize::new(n).unwrap();
         for (concurrency, v2, build, probe, ordered) in [
             (5, true, 5, 5, false),
-            (5, false, 1, 5, true),
-            (3, false, 1, 3, true),
+            (5, false, 1, 5, false),
+            (3, false, 1, 3, false),
             (2, true, 2, 2, false),
             (1, true, 1, 1, true),
             (1, false, 1, 1, true),

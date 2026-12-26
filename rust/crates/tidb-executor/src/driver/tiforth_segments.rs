@@ -1213,17 +1213,11 @@ impl Cutter<'_> {
         ) else {
             return Ok(None);
         };
-        let pairs = if join.other_conditions.is_empty() {
-            Vec::new()
-        } else {
-            let both = tidb_expr::schema::merge_schema(Some(left.schema()), Some(right.schema()))
-                .or_decline("hashjoin.pair_columns");
-            let Some(pairs) = both.and_then(|both| {
-                self.expressions(Operator::HashJoin, &join.other_conditions, &both)
-            }) else {
-                return Ok(None);
-            };
-            pairs
+        let columns = [&left, &right].map(|side| &side.schema().columns);
+        let both = Schema::new(columns.into_iter().flatten().cloned().collect());
+        let Some(pairs) = self.expressions(Operator::HashJoin, &join.other_conditions, &both)
+        else {
+            return Ok(None);
         };
         Ok(join_binding::plan_hash_join(
             plan,
@@ -2096,7 +2090,7 @@ fn lower_hash_join(
     let routes = state.routes_at(&edge);
     let probe = 1 - planned.build_index();
     let warnings = planned
-        .settled_empty
+        .settled_by_empty_build()
         .then(|| tiforth_sql_projection::hashjoin::ProbeWarnings::new(ctx));
     let mut input = |index: usize, child: &PhysicalPlan| {
         let ctx = match &warnings {
