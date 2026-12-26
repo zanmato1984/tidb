@@ -1983,8 +1983,8 @@ impl ShuffleRun {
 /// concurrency `stream_agg`, its Shuffle's concurrency set to `shuffle`
 /// when given (as the planner's NDV cap would). At window concurrency 1 a
 /// window has no Shuffle: the run is of its Window and inner Sort. `spill`:
-/// with temporary storage on, which every window route declines
-/// (`allows_tiforth_serial_budget`).
+/// with temporary storage on, where the partition window declines
+/// (`budget.no_serial_budget`).
 #[cfg(feature = "tiforth")]
 fn shuffle_run(
     fixture: &Fixture,

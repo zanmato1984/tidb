@@ -413,7 +413,6 @@ impl Decisions {
         plan: &PhysicalPlan,
         policy: RoutePolicy,
         edge: RouteEdge,
-        ctx: &crate::StmtContext,
     ) {
         // A parent that offered this node its route first (a HashJoin's or
         // Projection's aggregate attempt) recorded why it declined.
@@ -453,8 +452,6 @@ impl Decisions {
                 ("R11", "edge.not_granted")
             };
             self.native(plan, reason, cause);
-        } else if !ctx.statement_memory().allows_tiforth_page_budget() {
-            self.native(plan, "R16", "budget.no_page_budget");
         }
     }
 
