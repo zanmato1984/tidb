@@ -1110,7 +1110,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     let mut expected_stages = Vec::new();
     if enabled {
         if joined_count {
-            expected_stages.extend(["HashAgg", "HashAgg"]);
+            expected_stages.extend(["HashAgg", "HashAgg", "HashJoin"]);
         } else if let Some(stage) = spec["stage"].as_str() {
             expected_stages.push(stage);
         }
@@ -1126,7 +1126,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     assert!(native_calls > 0, "{id} missing native children: {events:?}");
     if id == "count/joined" && route_checks() {
         for (kind, expected) in [
-            (" HashJoin native", 1),
+            (" HashJoin native", if joined_count { 0 } else { 1 }),
             (" HashAgg native", if joined_count { 0 } else { 2 }),
             (" TableReader host", 2),
         ] {
@@ -1242,13 +1242,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     if id.starts_with("count/") {
         rows.sort_by_key(|r| (r[0].as_i64(), r[1].as_i64()));
     }
-    let route = if joined_count && bp_opens != 0 {
-        "tiforth_partial"
-    } else if bp_opens > 0 {
-        "tiforth"
-    } else {
-        "native"
-    };
+    let route = if bp_opens > 0 { "tiforth" } else { "native" };
     result["result"] = json!({"route":route, "rows":rows,
         "fields":fields, "handoff_rows":handoff_rows, "adapter_handoff_rows":adapter_handoff_rows, "error":error, "diagnostics":statement_warnings,
         "statement_warnings":statement_warnings, "conditions":conditions, "chunks":chunks,
@@ -1258,10 +1252,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     }
     if !spec["fetch"].is_null() {
         result["result"]["cursor_detached"] = json!(cursor_detached);
-    }
-    // Asserted above (count/joined opens one HashJoinV2Executor).
-    if joined_count && route_checks() {
-        result["result"]["route_evidence"]["native_parent"] = json!("HashJoinV2");
     }
     if let Some(input) = stored_input {
         result["result"]["stored_input"] = input;
