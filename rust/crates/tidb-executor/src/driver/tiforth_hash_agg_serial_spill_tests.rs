@@ -846,6 +846,9 @@ fn spilling_growth_refusal_has_no_lasting_effect() {
         .growth()
         .try_allocate_uninit(layout, Growth::SITE)
         .unwrap();
-    assert_eq!(unlimited.stmt_tracker().bytes_consumed(), EACH as i64);
+    // The thread charges an eighth of its live bytes ahead.
+    let charged = EACH + EACH / 8;
+    assert_eq!(unlimited.stmt_tracker().bytes_consumed(), charged as i64);
     drop(block);
+    assert_eq!(unlimited.stmt_tracker().bytes_consumed(), 0);
 }

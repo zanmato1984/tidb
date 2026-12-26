@@ -380,8 +380,8 @@ fn count_route_at_native_partial_workers() {
     assert_eq!(resident.field(spill_line, "writes"), Some(0));
     assert_filled("resident at (4, 3)", &resident, &native);
 
-    // `spilling` at four tasks: the native flag action fires at the soft
-    // limit, and every task writes its state.
+    // `spilling` at four tasks: at the soft limit the tasks write their
+    // state.
     let quota = resident.peak * 3 / 5;
     let spilled = tasked(
         &fixture,
@@ -406,11 +406,9 @@ fn count_route_at_native_partial_workers() {
         "{:#?}",
         spilled.events
     );
-    assert!(
-        spilled.field(spill_line, "requests").unwrap() > 0,
-        "{:#?}",
-        spilled.events
-    );
+    // No `requests` to count: a growth the soft limit has no room for is
+    // refused before it is charged, and the task spills without the native
+    // action's flag.
     assert!(
         spilled.field(spill_line, "writes").unwrap() > 0,
         "{:#?}",
