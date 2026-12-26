@@ -642,6 +642,13 @@ impl OpenInput {
         SideRead(self.members.reader.clone())
     }
 
+    /// Reads it on this thread.
+    pub(in crate::driver::physical_builder) fn read(
+        &self,
+    ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+        lock_read(&self.members.reader).read()
+    }
+
     /// Charges `tracker`, that of the operator above, for the chunk its
     /// native executor reads its child into, which no row of the segment
     /// passes through.

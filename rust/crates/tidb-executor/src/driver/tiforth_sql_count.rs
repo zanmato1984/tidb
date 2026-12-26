@@ -6,9 +6,10 @@ use super::tiforth_sql_projection::{
     members::{
         InputMembers, JoinPages, MemberFailure, OpenInput, OpenMembers, OpenResult, ResultMembers,
     },
+    serial::SerialRun,
     tiforth_sql_push::{
-        hashjoin::{JoinBelow, LoweredJoin, RunChannel},
-        host_run::{context, HostError, NativeRead, RunOptions, StatementRound},
+        hashjoin::{JoinBelow, LoweredJoin, OpenJoin},
+        host_run::{NativeRead, RunHost, RunOptions, StatementRound},
     },
     FragmentMember, MemberOutput,
 };
@@ -22,6 +23,7 @@ use product::Proof;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use tidb_executor_internal_exec::ruv2;
+use tiforth_memory::HostMemory;
 use tiforth_operator::TiForthTypes;
 
 #[path = "tiforth_input.rs"]
@@ -140,6 +142,7 @@ pub(super) fn build_stream(
             tasks: STREAM_TASKS,
             merge_tasks: STREAM_TASKS,
             reopened: reopen.then(ReopenedAggregate::default),
+            serial: None,
             run: None,
             output_check: Default::default(),
             boundary: boundary.clone(),
@@ -452,6 +455,7 @@ pub(super) fn lower(
         tasks: input_tasks,
         merge_tasks: planned.result_tasks(),
         reopened: reopen.then(ReopenedAggregate::default),
+        serial: None,
         run: None,
         output_check: Default::default(),
         boundary: boundary.clone(),
@@ -480,11 +484,14 @@ pub(super) fn lower(
 
 struct Run {
     proof: Arc<Proof>,
-    // Joined before the input is released and the spill service closes.
-    run: Option<StatementRound>,
+    // Several tasks: their run, joined before the input is released and the
+    // spill service closes. One task runs in `SqlCountExec::serial`.
+    round: Option<StatementRound>,
     input: RunInput,
     // The rows of the join below, until they ended (`SqlCountExec::join`).
     join: Option<Arc<JoinPages>>,
+    // What the segment's members report of a failure.
+    failures: Arc<[MemberFailure]>,
     spill: Option<product::Spill>,
     // The segment's members above the aggregate (`SqlCountExec::result`).
     result: Option<OpenResult>,
@@ -496,7 +503,7 @@ struct Run {
 impl Drop for Run {
     fn drop(&mut self) {
         // No step of the run can be running after the producer joins.
-        drop(self.run.take());
+        drop(self.round.take());
         self.result = None;
         self.input.release();
     }
@@ -535,6 +542,22 @@ enum RunInput {
 }
 
 impl RunInput {
+    /// The native input, for the read service of a run on several tasks.
+    fn reader(&self) -> Arc<Mutex<dyn NativeRead>> {
+        match self {
+            Self::Native(reader) => reader.clone(),
+            Self::Members(members) => members.input(),
+        }
+    }
+
+    /// Reads it on this thread.
+    fn read(&self) -> Result<Option<Arc<RecordBatch>>, ExecError> {
+        match self {
+            Self::Native(reader) => lock_input(reader).read(),
+            Self::Members(members) => members.read(),
+        }
+    }
+
     /// Releases the input's chunks and charges, once the run has joined.
     fn release(&mut self) {
         match self {
@@ -573,8 +596,9 @@ pub(super) fn hash_agg_chunks(workers: Option<(usize, usize)>, meta: &ExecutorMe
     }
 }
 
-/// The aggregate's native child as the run's read service calls it, on
-/// whichever thread runs the read step.
+/// The aggregate's native child: with one task the thread in Next reads it
+/// (`SerialRun`), with several the run's read service, on whichever thread
+/// runs the read step.
 struct AggRead {
     reader: Box<dyn Executor>,
     statement: crate::StatementMemory,
@@ -686,10 +710,13 @@ fn producer_error(
 }
 
 impl Run {
-    /// The next rows of the result, at most `limit`. `next_io`: the RU input
-    /// meter of the native HashAgg's Next, which waits for its child's rows.
+    /// The next rows of the result, at most `limit`. `serial`: the run of
+    /// one task. `next_io`: the RU input meter of the native HashAgg's Next,
+    /// which waits for its child's rows.
     fn next_page(
         &mut self,
+        serial: &mut Option<SerialRun>,
+        statement: &crate::StatementMemory,
         limit: NonZeroUsize,
         next_io: Option<Arc<ruv2::NextIoAcc>>,
     ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
@@ -701,8 +728,16 @@ impl Run {
             (RunInput::Native(_), Some(join)) => join.begin_next(next_io),
             (RunInput::Native(reader), None) => lock_input(reader).next_io = next_io,
         }
-        let run = self.run.as_mut().expect("an open aggregate run");
-        let taken = run.take(limit.get())?;
+        let rows = limit.get();
+        let taken = match (&mut self.round, serial) {
+            (Some(round), _) => round.take(rows)?,
+            (None, Some(serial)) => serial.take(
+                rows,
+                || self.input.read(),
+                |error| producer_error(statement, error, &self.failures),
+            )?,
+            (None, None) => return Err(ExecError::internal("TiForth aggregate is not open")),
+        };
         // A HashAgg hands up rows once its input has ended.
         if let Some(join) = self.join.take() {
             join.end();
@@ -771,6 +806,9 @@ struct SqlCountExec {
     /// Its merge tasks: the native final workers.
     merge_tasks: NonZeroUsize,
     reopened: Option<ReopenedAggregate>,
+    /// The run of one task, for all openings. Its pages are dropped before
+    /// `run` releases the input.
+    serial: Option<SerialRun>,
     run: Option<Run>,
     output_check: super::tiforth_sql_projection::OutputCheck,
     /// The route's conversions in and out, which its root reports
@@ -782,6 +820,13 @@ struct SqlCountExec {
     /// row itself.
     _default_val: Option<Chunk>,
 }
+
+/// Demand drives a round as it drives the native serial aggregate.
+const ON_DEMAND: RunOptions = RunOptions {
+    on_demand: true,
+    step_events: true,
+    fill: 0,
+};
 
 impl SqlCountExec {
     /// The segment's members below and above the aggregate in its trace,
@@ -799,6 +844,58 @@ impl SqlCountExec {
             .chain(above)
             .map(|ids| format!(" {ids}"))
             .collect()
+    }
+
+    /// Whether one task runs the whole aggregate over a native input: on the
+    /// thread that calls Next, as a native serial aggregate does.
+    fn is_serial(&self) -> bool {
+        self.join.is_none()
+            && self.spill != SpillKind::Spilling
+            && self.binding.bound.tasks() == (NonZeroUsize::MIN, NonZeroUsize::MIN)
+    }
+
+    /// Runs `stages` over the opened input of `self.run`: as the producer of
+    /// `round`, over the rows of `joined` if the segment starts with a join,
+    /// or without a round in the thread that calls Next. Nothing is read
+    /// before the first Next.
+    fn start(
+        &mut self,
+        stages: Result<product::Stages, ArrowError>,
+        memory: HostMemory,
+        round: Option<(StatementRound, RunHost)>,
+        joined: Option<OpenJoin>,
+    ) -> Result<(), ExecError> {
+        let run = self.run.as_mut().expect("the run of this opening");
+        let failures = run.failures.clone();
+        let failed = |error| producer_error(&self.statement, error, &failures);
+        let stages = stages.map_err(failed)?;
+        let Some((round, host)) = round else {
+            let serial = self
+                .serial
+                .get_or_insert_with(|| SerialRun::new("statement aggregate", &self.statement));
+            return serial
+                .open(stages.breaker, stages.result, memory)
+                .map_err(failed);
+        };
+        let input = match joined {
+            Some(join) => product::RunFeed::Join(join),
+            None => {
+                let reader = run.input.reader();
+                let source = host.input::<TiForthTypes>("statement-backed TiDB reader", reader);
+                // A StreamAgg, whose groups go on as it reads, has one task
+                // and no round.
+                source.read_to_end();
+                product::RunFeed::Native(source)
+            }
+        };
+        let tasks = self.binding.bound.tasks();
+        round.spawn(async move {
+            let produced = product::produce(stages, tasks, input, memory, &host).await;
+            host.join().await;
+            produced.map_err(|error| producer_error(host.statement(), error, &failures))
+        });
+        run.round = Some(round);
+        Ok(())
     }
 
     /// Joins and closes what a failed Open of a reopened aggregate opened;
@@ -836,7 +933,7 @@ impl Executor for SqlCountExec {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
-        if self.reopened.is_some() && self.run.is_some() {
+        if self.run.is_some() {
             self.close()?;
         }
         if let Some(reopened) = &self.reopened {
@@ -864,7 +961,6 @@ impl Executor for SqlCountExec {
             self.binding.schema.clone(),
             self.binding.native.clone(),
         );
-        let bound = self.binding.bound.clone();
         let chunk_tracker = if let Some(reopened) = &mut self.reopened {
             reopened
                 .chunk_tracker
@@ -873,16 +969,12 @@ impl Executor for SqlCountExec {
         } else {
             self.statement.operator_tracker(id)
         };
-        // Demand drives the run as it drives the native serial aggregate.
-        let options = || RunOptions {
-            on_demand: true,
-            step_events: true,
-            fill: 0,
-        };
+        let is_serial = self.is_serial();
         let prepared = self
             .reopened
             .as_mut()
-            .map(|reopened| reopened.rounds.begin_scoped(&self.run_statement, options()))
+            .filter(|_| !is_serial)
+            .map(|reopened| reopened.rounds.begin_scoped(&self.run_statement, ON_DEMAND))
             .transpose()?;
         let joined = self.join.as_mut().map_or(Ok(()), JoinBelow::open);
         let opened = joined.and_then(|()| match &mut self.input {
@@ -939,111 +1031,75 @@ impl Executor for SqlCountExec {
             }
         };
         let proof = Arc::new(Proof::default());
-        let (run, host) = prepared.unwrap_or_else(|| {
-            let run = StatementRound::open(&self.run_statement, options());
-            let host = run.host("tidb-tiforth-aggregate-io", 2);
-            (run, host)
+        let round = prepared.or_else(|| {
+            (!is_serial).then(|| {
+                let round = StatementRound::open(&self.run_statement, ON_DEMAND);
+                let host = round.host("tidb-tiforth-aggregate-io", 2);
+                (round, host)
+            })
         });
-        let joined = self.join.as_mut().map(|join| match &run_input {
-            RunInput::Members(members) => {
-                join.feed(&host, members.pages.clone(), members.lowest_meter())
-            }
-            RunInput::Native(_) => join.feed(&host, self.binding.schema.clone(), None),
-        });
+        let joined = match (&mut self.join, &round) {
+            (Some(join), Some((_, host))) => Some(match &run_input {
+                RunInput::Members(members) => {
+                    join.feed(host, members.pages.clone(), members.lowest_meter())
+                }
+                RunInput::Native(_) => join.feed(host, self.binding.schema.clone(), None),
+            }),
+            _ => None,
+        };
         let joined = match joined.transpose() {
             Ok(joined) => joined,
             Err(error) => {
-                drop((run, host));
+                drop(round);
                 run_input.release();
                 self.abandon_open();
                 return Err(error);
             }
         };
-        let join_pages = joined.as_ref().map(|join| join.pages().clone());
-        let source = joined.is_none().then(|| {
-            let native: Arc<Mutex<dyn NativeRead>> = match &run_input {
-                RunInput::Members(members) => members.input(),
-                RunInput::Native(reader) => reader.clone(),
-            };
-            let source = host.input::<TiForthTypes>("statement-backed TiDB reader", native);
-            if self.stream.is_none() {
-                source.read_to_end();
-            }
-            source
-        });
-        let producer = {
-            // The join's own first, whose rows the members read.
-            let mut failures: Vec<_> = joined.iter().flat_map(|join| join.failures()).collect();
-            let mut pipes = |members: &mut OpenMembers| {
-                failures.push(members.failure());
-                members.take_pipes()
-            };
-            let mut input_pipes = match &mut run_input {
-                RunInput::Members(input) => pipes(&mut input.members),
-                RunInput::Native(_) => Vec::new(),
-            };
-            if let Some(values) = &self.binding.values {
-                input_pipes.push(Arc::new(product::ValueColumns::new(values, memory.clone())));
-            }
-            let (result_pipes, limits) = match &mut result {
-                Some(result) => (pipes(&mut result.members), result.members.limits().to_vec()),
-                None => Default::default(),
-            };
-            let spill = spill.as_ref().map(product::Spill::binding);
-            let proof = proof.clone();
-            async move {
-                let produced = async {
-                    let mut feed = match (joined, source) {
-                        (Some(join), _) => {
-                            let context = context::<TiForthTypes>();
-                            let probe = join.build(&host, &context).await?;
-                            product::AggregateFeed {
-                                channels: probe.channels,
-                                pipes: probe.pipes,
-                                joined: Some(probe.end),
-                            }
-                        }
-                        (None, Some(source)) => product::AggregateFeed {
-                            channels: vec![RunChannel {
-                                source,
-                                pipes: Vec::new(),
-                            }],
-                            pipes: Vec::new(),
-                            joined: None,
-                        },
-                        (None, None) => {
-                            return Err(ArrowError::host("an aggregate has no input"));
-                        }
-                    };
-                    feed.pipes.extend(input_pipes);
-                    product::produce(
-                        bound,
-                        feed,
-                        memory,
-                        spill,
-                        result_pipes,
-                        limits,
-                        proof,
-                        &host,
-                    )
-                    .await
-                }
-                .await;
-                host.join().await;
-                produced.map_err(|error| producer_error(host.statement(), error, &failures))
-            }
+        // The join's own first, whose rows the members read.
+        let mut failures: Vec<_> = joined.iter().flat_map(OpenJoin::failures).collect();
+        let mut pipes = |members: &mut OpenMembers| {
+            failures.push(members.failure());
+            members.take_pipes()
         };
-        run.spawn(producer);
+        let mut input_pipes = match &mut run_input {
+            RunInput::Members(input) => pipes(&mut input.members),
+            RunInput::Native(_) => Vec::new(),
+        };
+        if let Some(values) = &self.binding.values {
+            input_pipes.push(Arc::new(product::ValueColumns::new(values, memory.clone())));
+        }
+        let (result_pipes, limits) = match &mut result {
+            Some(result) => (pipes(&mut result.members), result.members.limits().to_vec()),
+            None => Default::default(),
+        };
+        let stages = product::stages(
+            &self.binding.bound,
+            input_pipes,
+            memory.clone(),
+            spill.as_ref().map(product::Spill::binding),
+            result_pipes,
+            limits,
+            &proof,
+            &self.statement,
+        );
         self.run = Some(Run {
             proof,
-            run: Some(run),
+            round: None,
             input: run_input,
-            join: join_pages,
+            join: joined.as_ref().map(|join| join.pages().clone()),
+            failures: failures.into(),
             spill,
             result,
             finished: false,
             held: Default::default(),
         });
+        if let Err(error) = self.start(stages, memory, round, joined) {
+            if self.reopened.is_some() {
+                let _ = self.close();
+            }
+            return Err(error);
+        }
         if self.tasks.get() > 1 {
             sql_proof_trace!("TiForth BP aggregate={} tasks={}", self.agg_id, self.tasks);
         }
@@ -1085,8 +1141,9 @@ impl Executor for SqlCountExec {
             .run
             .as_mut()
             .ok_or_else(|| ExecError::internal("TiForth aggregate is not open"))?;
+        let (serial, statement) = (&mut self.serial, &self.statement);
         if let (Some(result), Some(mut open)) = (&self.result, run.result.take()) {
-            let take = |limit, next_io| run.next_page(limit, next_io);
+            let take = |limit, next_io| run.next_page(serial, statement, limit, next_io);
             let filled = result.next(&mut open, req, take, || false);
             run.result = Some(open);
             return filled;
@@ -1112,7 +1169,9 @@ impl Executor for SqlCountExec {
         // TiForth's result pages are 32 rows. BP can emit a shorter page
         // between groups.
         let Some(ctx) = &self.stream else {
-            let read = |demand| run.next_page(demand, ruv2::current_next_io_acc());
+            let read = |demand| {
+                run.next_page(serial, statement, demand, ruv2::current_next_io_acc())
+            };
             return fill_aggregate_chunk(req, limit, read, write);
         };
         run.held.release(ctx);
@@ -1120,7 +1179,7 @@ impl Executor for SqlCountExec {
         let mut failed = None;
         let read = |demand| {
             let reported = ctx.warning_count();
-            run.next_page(demand, ruv2::current_next_io_acc())
+            run.next_page(serial, statement, demand, ruv2::current_next_io_acc())
                 .inspect_err(|_| failed = Some(reported))
         };
         let mut result = fill_aggregate_chunk(req, limit, read, write);
@@ -1132,7 +1191,7 @@ impl Executor for SqlCountExec {
                         RunInput::Native(reader) => lock_input(reader).read_failed,
                         RunInput::Members(input) => input.members.read_failed(),
                     };
-                    let (rows, statement) = (req.num_rows(), &self.statement);
+                    let rows = req.num_rows();
                     run.held
                         .hold(error, rows, reported, read_failed, statement, ctx)
                 }
@@ -1154,8 +1213,11 @@ impl Executor for SqlCountExec {
             return Ok(());
         }
         let mut joined = Ok(());
+        if let Some(serial) = &mut self.serial {
+            serial.close();
+        }
         if let Some(mut run) = self.run.take() {
-            drop(run.run.take());
+            drop(run.round.take());
             if let Some(reopened) = &self.reopened {
                 joined = reopened.rounds.wait();
             }

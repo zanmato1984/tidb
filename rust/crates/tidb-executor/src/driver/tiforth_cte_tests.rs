@@ -119,14 +119,7 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
             rounds
         );
         assert_eq!(route_opens(&trace, filter.id()), 0);
-        assert_eq!(
-            lifecycle_counts(),
-            (
-                c + usize::from(enabled),
-                r + usize::from(enabled),
-                i + opens
-            )
-        );
+        assert_eq!(lifecycle_counts(), (c + usize::from(enabled), r, i + opens));
         let observed = [projection, filter, delta].map(|p| (p.id(), stats(&coll, p.id())));
         assert_eq!(observed[0].1 .1, 4);
         assert_eq!(observed[2].1 .1, 5);
