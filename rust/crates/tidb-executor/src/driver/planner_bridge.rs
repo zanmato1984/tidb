@@ -43,8 +43,9 @@ use tidb_planner_core_operator_logicalop::plan_context::{RuleContext};
 use tidb_planner_core_operator_logicalop::{
     BaseLogicalPlan, LogicalPlan, LogicalSelection, prepare_possible_properties,
 };
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_planner_core_operator_physicalop::{PhysicalPlan, TiForthSegmenter};
 use tidb_planner_core_base::PlanIdAllocator;
+use super::physical_builder::{Segmenter, StatementRole};
 use tidb_planner::plan_builder::PlanBuilder;
 use tidb_infoschema::table_source::TableSource;
 use super::{CatalogStatisticsLoad, PlannerCatalogContext};
@@ -910,18 +911,7 @@ pub(crate) fn admin_check_table_plan(
 /// after its current value has been materialized. The cache-owned physical
 /// tree keeps its markers and is rebuilt before this executor copy is made.
 pub(super) fn materialize_physical_expression(expression: &mut Expression) {
-    match expression {
-        Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
-        Expression::Constant(constant) => {
-            constant.param_marker = None;
-            constant.deferred_expr = None;
-        }
-        Expression::ScalarFunction(function) => {
-            for argument in &mut function.args {
-                materialize_physical_expression(argument);
-            }
-        }
-    }
+    expression.detach_parameter_markers();
 }
 
 struct InitStats<'a> {
@@ -1237,7 +1227,18 @@ enum QueryBuild {
     Statement,
     /// The read of a DML, which Go builds inside the DML's `PlanBuilder`:
     /// the DML's plan is no logical plan, so its one round is the only one.
-    DmlRead,
+    /// It runs in `role`, the write's source.
+    DmlRead(StatementRole),
+}
+
+impl QueryBuild {
+    /// What the plan built is run as.
+    const fn role(self) -> StatementRole {
+        match self {
+            Self::Statement => StatementRole::Query,
+            Self::DmlRead(role) => role,
+        }
+    }
 }
 
 /// What one query build does with its `PlanBuilder`'s visit infos (Go
@@ -1375,12 +1376,17 @@ impl tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder for S
     }
 }
 
+/// The physical plan of `logical`, cut into TiForth segments for `role`,
+/// what its statement runs it as; `None` for a plan no TiForth executor
+/// runs on its own: a CTE's part, which the plan holding it is cut with, or
+/// IMPORT INTO's SELECT, which this tree does not execute.
 pub(crate) fn physical_plan_for_logical(
     logical: &LogicalPlan,
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
+    role: Option<StatementRole>,
 ) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
     physical_plan_for_logical_with_update_refs(
         logical,
@@ -1389,6 +1395,7 @@ pub(crate) fn physical_plan_for_logical(
         catalog,
         ctx,
         &std::collections::BTreeSet::new(),
+        role,
     )
 }
 
@@ -1402,7 +1409,9 @@ pub(crate) fn physical_plan_for_logical_with_update_refs(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
+    role: Option<StatementRole>,
 ) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
+    let segmenter = role.map(|role| Segmenter::new(ctx, role));
     tidb_planner::optimize::physical_optimize(
         logical,
         plan_ids,
@@ -1410,6 +1419,7 @@ pub(crate) fn physical_plan_for_logical_with_update_refs(
         ctx,
         col_ref_from_update_plan,
         &StatementUsedStats { catalog, context: ctx },
+        segmenter.as_ref().map(|segmenter| segmenter as &dyn TiForthSegmenter),
     )
     .map(|(physical, _)| physical)
 }
@@ -1579,7 +1589,15 @@ impl DriverCteOptimizer<'_> {
                 .finish_stats_derive(begin_physical_opt);
         }
         let logical = tidb_planner::optimize::prepare_possible_properties_for(ctx, optimized);
-        let physical = physical_plan_for_logical(&logical, self.plan_ids, self.column_ids, self.catalog, ctx)?;
+        // The plan holding the CTE cuts its parts (`tiforth_segments`).
+        let physical = physical_plan_for_logical(
+            &logical,
+            self.plan_ids,
+            self.column_ids,
+            self.catalog,
+            ctx,
+            None,
+        )?;
         Ok((logical, physical))
     }
 }
@@ -1640,7 +1658,8 @@ pub(crate) fn physical_query_plan_with_scalar_subqueries(
 /// Builds a query below a non-query physical root using that statement's
 /// plan and column allocators. Go's DML builders allocate the write root and
 /// its `SelectPlan` from the same session counters; keeping those counters
-/// shared preserves both tree ownership and explain identities.
+/// shared preserves both tree ownership and explain identities. `role` is
+/// the source the write runs it as.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn physical_query_plan_with_allocators(
     query: &tidb_ast::QueryStmt,
@@ -1651,6 +1670,7 @@ pub(crate) fn physical_query_plan_with_allocators(
     plan_ids: &PlanIdAllocator,
     column_ids: &ColumnIdAllocator,
     visits: BuildVisits<'_>,
+    role: StatementRole,
 ) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
     planner_physical_query_with_allocators(
         query,
@@ -1661,7 +1681,7 @@ pub(crate) fn physical_query_plan_with_allocators(
         plan_ids,
         column_ids,
         visits,
-        QueryBuild::DmlRead,
+        QueryBuild::DmlRead(role),
     )
     .map(|(_, physical)| physical)
 }
@@ -1788,7 +1808,7 @@ fn driver_error_to_eval(error: crate::DriverError) -> tidb_exprctx::EvalError {
 /// the driver layer owns have to survive the round trip through
 /// [`tidb_planner_core_base::PlanError`]; `planner_error_to_driver` maps them
 /// back when the statement unwinds.
-fn driver_error_to_plan(error: crate::DriverError) -> tidb_planner_core_base::PlanError {
+pub(super) fn driver_error_to_plan(error: crate::DriverError) -> tidb_planner_core_base::PlanError {
     match error {
         // Go's `EvalSubqueryFirstRow` returns the executor's error as it is.
         crate::DriverError::Mysql(error) => tidb_planner_core_base::PlanError::from(error),
@@ -1906,7 +1926,14 @@ fn subquery_evaluator<'a>(
             column_ids,
             session_zone,
         )?;
-        let mut physical = physical_plan_for_logical(&logical, plan_ids, column_ids, catalog, ctx)?;
+        let mut physical = physical_plan_for_logical(
+            &logical,
+            plan_ids,
+            column_ids,
+            catalog,
+            ctx,
+            Some(StatementRole::Standalone),
+        )?;
         // Go allocates `outputColIDs` from `np.Schema()` before it runs the
         // child, so the ids precede any execution-time allocation.
         let width = subquery_output_width(
@@ -2130,7 +2157,7 @@ fn planner_optimized_query_with_allocators(
 ) -> Result<(LogicalPlan, PhysicalPlan), tidb_planner_core_base::PlanError> {
     let mut checked = false;
     let mut best_plan = None;
-    if build == QueryBuild::DmlRead || !ctx.enable_alternative_logical_plans() {
+    if matches!(build, QueryBuild::DmlRead(_)) || !ctx.enable_alternative_logical_plans() {
         return build_logical_plan_and_do_optimize(
             query,
             catalog,
@@ -2143,6 +2170,7 @@ fn planner_optimized_query_with_allocators(
             &mut visits,
             &mut checked,
             |flag| flag,
+            build.role(),
         )
         .map(|(logical, physical, _)| (logical, physical));
     }
@@ -2265,6 +2293,7 @@ fn build_and_optimize_logical_plan_round(
         visits,
         checked,
         opt_flag_adjust,
+        StatementRole::Query,
     )?;
     let signals = ctx.alternative_logical_plan_signals();
     if signals.predicate_match.load(Ordering::Acquire) {
@@ -2303,6 +2332,7 @@ fn build_logical_plan_and_do_optimize(
     visits: &mut BuildVisits<'_>,
     checked: &mut bool,
     opt_flag_adjust: fn(u64) -> u64,
+    role: StatementRole,
 ) -> Result<(LogicalPlan, PhysicalPlan, f64), tidb_planner_core_base::PlanError> {
     use std::sync::atomic::Ordering;
     // Go `buildLogicalPlan`: `RewritePhaseInfo.Reset()`, then
@@ -2366,6 +2396,7 @@ fn build_logical_plan_and_do_optimize(
         ctx,
         &std::collections::BTreeSet::new(),
         &StatementUsedStats { catalog, context: ctx },
+        Some(&Segmenter::new(ctx, role)),
     )?;
     Ok((logical, physical, cost))
 }
@@ -2415,8 +2446,15 @@ pub(crate) fn physical_show_plan(
         &column_ids,
         &ctx.session_zone(),
     )?;
-    physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
-        .map(|physical| (tidb_planner::common_plans::Plan::Physical(physical), visits))
+    physical_plan_for_logical(
+        &logical,
+        &plan_ids,
+        &column_ids,
+        catalog,
+        ctx,
+        Some(StatementRole::Standalone),
+    )
+    .map(|physical| (tidb_planner::common_plans::Plan::Physical(physical), visits))
 }
 
 /// Go `buildSet` for a `SET` statement: the plan and its visit infos.
@@ -2492,7 +2530,9 @@ pub(crate) fn statement_plan(
             };
             let logical = optimize_built_logical(logical, opt_flag, catalog, ctx, false,
                 &plan_ids, &column_ids, &ctx.session_zone())?;
-            let physical = physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)?;
+            // This tree executes no IMPORT INTO, so no TiForth cut runs it.
+            let physical =
+                physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx, None)?;
             import.select_plan = Some(Box::new(tidb_planner::common_plans::Plan::Physical(physical)));
         }
     }
@@ -2535,7 +2575,14 @@ pub(crate) fn physical_admin_show_ddl_jobs_plan(
         &column_ids,
         &ctx.session_zone(),
     )?;
-    physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
+    physical_plan_for_logical(
+        &logical,
+        &plan_ids,
+        &column_ids,
+        catalog,
+        ctx,
+        Some(StatementRole::Standalone),
+    )
 }
 
 /// Go `PlanBuilder.Build` for a query: the logical plan before any
@@ -2904,7 +2951,14 @@ pub(crate) fn insert_plan(
                     logical, opt_flag, catalog, ctx, use_plan_cache,
                     &plan_ids, &column_ids, &ctx.session_zone(),
                 )?;
-                physical_plan_for_logical(&logical, &plan_ids, &column_ids, catalog, ctx)
+                physical_plan_for_logical(
+                    &logical,
+                    &plan_ids,
+                    &column_ids,
+                    catalog,
+                    ctx,
+                    Some(StatementRole::InsertSource),
+                )
             },
             |target, on_duplicate_columns| {
                 let spec = super::fk_trigger_plan::FkPlanSpec {
@@ -3183,6 +3237,7 @@ pub(crate) fn physical_dml_source_plan_with_allocators(
         catalog,
         ctx,
         &col_ref_from_update_plan,
+        Some(StatementRole::UpdateDeleteSource),
     )?;
     let schema = physical.schema().ok_or_else(|| {
         tidb_planner_core_base::PlanError::internal("physical DML source has no schema")

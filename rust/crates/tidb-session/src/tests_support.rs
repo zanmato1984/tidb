@@ -272,13 +272,26 @@ pub(crate) fn execute_binary(
     prepared: &crate::domain::session_api::PreparedGeneral,
     params: &[i64],
 ) -> StmtOutput {
-    use crate::domain::resultset_source::ResultSetSource;
-    use crate::domain::session_api::GeneralExecuteOutcome;
     let values: Vec<_> = params
         .iter()
         .map(|value| tidb_param::PreparedValue::SignedLongLong(*value))
         .collect();
-    match session.node_conn().execute_general(prepared, &values).unwrap() {
+    execute_binary_values(session, prepared, &values)
+}
+
+/// [`execute_binary`] with parameters of any type.
+pub(crate) fn execute_binary_values(
+    session: &mut Session,
+    prepared: &crate::domain::session_api::PreparedGeneral,
+    values: &[tidb_param::PreparedValue],
+) -> StmtOutput {
+    use crate::domain::resultset_source::ResultSetSource;
+    use crate::domain::session_api::GeneralExecuteOutcome;
+    match session
+        .node_conn()
+        .execute_general(prepared, values)
+        .unwrap()
+    {
         GeneralExecuteOutcome::Write(outcome) => StmtOutput::Affected(outcome.affected_rows),
         GeneralExecuteOutcome::Rows(mut result) => {
             let source = result.source();
@@ -504,4 +517,46 @@ pub(crate) fn process_switch_tests() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Runs the test `name` again in a process with TiForth off, and returns
+/// whether it did: a process that has TiForth off runs the test itself. The
+/// switch is the process's, so a test of the native operators needs its own.
+pub(crate) fn ran_natively(name: &str) -> bool {
+    if !tidb_config::config_tree::config::global_tiforth_enabled() {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads", "1"])
+        .env("TIDB_TIFORTH_ENABLED", "off")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "TiForth off: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+/// With the TiForth switch on, every `operator` node of the captured builds
+/// takes the TiForth route (#refine:#154); with it off, or without TiForth,
+/// each runs natively. At least one such node must have been built.
+pub(crate) fn assert_tiforth_route(
+    routes: &[tidb_executor::driver::CapturedRoute],
+    operator: &str,
+) {
+    let switched_on = routes.iter().any(|route| {
+        route.engine == "tiforth" || route.reason.is_some_and(|reason| reason != "switch_off")
+    });
+    let nodes: Vec<_> = routes
+        .iter()
+        .filter(|route| route.operator == operator)
+        .collect();
+    assert!(!nodes.is_empty(), "no {operator} in {routes:?}");
+    let expected = if switched_on { "tiforth" } else { "native" };
+    for node in nodes {
+        assert_eq!(node.engine, expected, "{operator} in {routes:?}");
+    }
 }
