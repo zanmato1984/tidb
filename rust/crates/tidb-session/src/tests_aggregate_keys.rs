@@ -208,10 +208,11 @@ fn unsigned_and_scaled_columns_return_go_rows() {
     );
 }
 
-/// Go reads a YEAR, BIT or ENUM column as an integer in the BIT functions, and
-/// an ENUM or SET key of JSON_OBJECTAGG as its name, all without a cast.
+/// Go reads a YEAR, BIT or ENUM column as an integer in the BIT functions,
+/// without a cast. Known failure: these run natively, and the native functions
+/// refuse a BIT or ENUM value.
 #[test]
-fn uncast_columns_return_go_rows() {
+fn uncast_bit_aggregates_return_go_rows() {
     let mut session = fixture();
     let sql = "SELECT BIT_OR(y), BIT_OR(b), BIT_OR(e), BIT_AND(y), BIT_XOR(b) \
                FROM (SELECT * FROM a LIMIT 9) s";
@@ -219,6 +220,12 @@ fn uncast_columns_return_go_rows() {
         row_text(session.run(sql)),
         [["2015", "513", "3", "1985", "0"]]
     );
+}
+
+/// Go reads an ENUM or SET key of JSON_OBJECTAGG as its name, without a cast.
+#[test]
+fn uncast_json_object_keys_return_go_rows() {
+    let mut session = fixture();
     let sql = "SELECT JSON_OBJECTAGG(e, id), JSON_OBJECTAGG(st, id) FROM a WHERE id IN (1, 4)";
     assert_eq!(
         row_text(session.run(sql)),
