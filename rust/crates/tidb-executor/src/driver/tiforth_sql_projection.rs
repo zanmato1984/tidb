@@ -5374,31 +5374,27 @@ mod carried_page_tests {
             let projection = binding
                 .compile_projection(0, logical, memory.clone())
                 .unwrap();
-            let projected = projection.project(&input);
+            let page = projection.project(&input).unwrap();
+            let native = [result_type];
+            let mut chunk = Chunk::new(&native, 2, 2);
+            let written = write_page(
+                &page,
+                0..2,
+                binding.page_output(),
+                &native,
+                &mut chunk,
+                &OutputCheck::default(),
+                &Boundary::default(),
+            );
             if is_nullable {
-                let page = projected.unwrap();
-                let native = [result_type];
-                let mut chunk = Chunk::new(&native, 2, 2);
-                write_page(
-                    &page,
-                    0..2,
-                    binding.page_output(),
-                    &native,
-                    &mut chunk,
-                    &OutputCheck::default(),
-                    &Boundary::default(),
-                )
-                .unwrap();
+                written.unwrap();
                 // Go 455ad14a: SELECT c + 1 with stored [7, NULL] and NOT NULL c.
                 assert_eq!(chunk.get_row(0).get_datum_row(&native), vec![Datum::Int(8)]);
                 assert_eq!(chunk.get_row(1).get_datum_row(&native), vec![Datum::Null]);
             } else {
-                assert!(matches!(
-                    projected,
-                    Err(ProgramError::Layout(
-                        tiforth_types::ErrorCode::NullabilityViolation
-                    ))
-                ));
+                // The host checks the rows it receives, not the Projection.
+                let error = format!("{:?}", written.unwrap_err());
+                assert!(error.contains("NullabilityViolation"), "{error}");
             }
         }
     }

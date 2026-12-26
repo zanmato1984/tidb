@@ -73,7 +73,7 @@ fn consume_tikv_diagnostics() {
                     });
                 if reads_table {
                     if let Some(raw) = replay.lock().unwrap().take() {
-                        response.data = raw;
+                        response.data = raw.into();
                     }
                 }
             })));

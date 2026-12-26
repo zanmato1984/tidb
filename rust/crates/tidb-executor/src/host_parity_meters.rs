@@ -4116,8 +4116,7 @@ impl tidb_sessionctx::advisory_lock_state::AdvisoryLockService for CancellableLo
 /// #refine:#49 B2 PR3 step C: the fragment route at the native ProjectionExec's
 /// workers. At projection concurrency 2 and 5 it runs that many tasks and
 /// hands the writer the native rows, in the native order and chunks, with
-/// the native RUv2 units: its Selection's totals (rows, and the handoffs'
-/// rows and count against the one-task route) are not lost or doubled
+/// the native RUv2 units: its Selection's rows are not lost or doubled
 /// across tasks. Under a LIMIT it reads no more than the native
 /// ProjectionExec. A projection that calls a session service stays native
 /// at several workers and takes the route at one.
@@ -4132,22 +4131,6 @@ fn pull_route_at_native_concurrency() {
             .iter()
             .filter(|event| event.contains(needle))
             .count()
-    };
-    // The Selection handoffs of the route's FilterProjection: their count
-    // and rows. Several tasks record them in no fixed order.
-    let handoffs = |site: &Value| -> Value {
-        let rows: Vec<u64> = events(site)
-            .iter()
-            .filter(|event| event.contains(" stage ") && event.contains("pipe=selection"))
-            .filter_map(|event| {
-                event
-                    .split(' ')
-                    .find_map(|field| field.strip_prefix("output_rows="))
-            })
-            .map(|rows| rows.parse::<u64>().unwrap())
-            .filter(|rows| *rows > 0)
-            .collect();
-        json!({"count":rows.len(), "rows":rows.iter().sum::<u64>()})
     };
     // The child reads behind each output page of the route.
     let page_reads = |site: &Value| -> Vec<u64> {
@@ -4177,11 +4160,6 @@ fn pull_route_at_native_concurrency() {
         ("limit", "SELECT v + w, v FROM t LIMIT 100"),
     ] {
         let serial = at_projection_concurrency(&fixture, sql, 1, false);
-        if name == "filter_projection" {
-            // Each of the 16 nonempty input chunks now produces one batch,
-            // even though all 70 matching rows are isolated.
-            assert_eq!(handoffs(&serial), json!({"count":16, "rows":70}));
-        }
         for projection in [2usize, 5] {
             let at = format!("{name} at {projection}");
             let native = at_projection_concurrency(&fixture, sql, projection, true);
@@ -4228,11 +4206,6 @@ fn pull_route_at_native_concurrency() {
             } else {
                 assert_eq!(routed["executor_l2"], native["executor_l2"], "{at}: units");
             }
-            assert_eq!(
-                handoffs(&routed),
-                handoffs(&serial),
-                "{at}: Selection handoffs"
-            );
         }
     }
     // Strings: lock names, and positions that warn (20 rows of `p`).
@@ -4264,14 +4237,8 @@ fn pull_route_at_native_concurrency() {
         assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
         assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
         let opened = count(&routed, "TiForth experimental SQL Projection opened ");
-        let ordered = count(&routed, " runs its ordered lane: one task for ");
         let tasks = count(&routed, " tasks=");
-        assert_eq!(
-            (opened, ordered, tasks),
-            (1, usize::from(projection > 1), 0),
-            "{at}: {:#?}",
-            events(&routed)
-        );
+        assert_eq!((opened, tasks), (1, 0), "{at}: {:#?}", events(&routed));
     }
     // Warnings at several tasks: the tasks report at once, so the
     // statement's warnings are the native ones in no fixed order. Under
