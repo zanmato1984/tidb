@@ -219,6 +219,11 @@ fn lift_values(
         let distinct = descriptor.has_distinct;
         let (name, ret_type) = (&descriptor.base.name, &descriptor.base.ret_type);
         let args = &mut descriptor.base.args;
+        // The planner drops the DISTINCT over a unique key and keeps every
+        // argument. Go's COUNT then reads the first one only.
+        if name == names::COUNT && !distinct {
+            args.truncate(1);
+        }
         let count = args.len();
         for (index, argument) in args.iter_mut().enumerate() {
             let constant = matches!(argument, Expression::Constant(_));
