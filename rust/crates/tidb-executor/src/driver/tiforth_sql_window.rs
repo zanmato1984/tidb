@@ -1,10 +1,10 @@
 //! A serial, ordered Window over the native SQL reader. SQL planning, ordering
-//! and field metadata remain with the host; the existing Push driver owns the
-//! native reader and both BP terminals.
+//! and field metadata remain with the host; the window route's executor
+//! (`SqlWindow`) owns the native reader and both BP terminals.
 
 use super::*;
 use crate::driver::physical_builder::tiforth_routes::{
-    decline_as, note_unknown_expr_type, OrDecline,
+    decline_as, OrDecline,
 };
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, TaskContext, ThreadId};
 use std::cmp::Ordering;
@@ -13,7 +13,7 @@ use tiforth_functions::window::{
     RangeBoundOverflow, RangeOffset, RangeOffsetOp, RangeOffsetValue,
 };
 use tiforth_host_binding::{
-    frame_geometry, window_function, Decline, ExprTypeId, RejectedValueText, WindowFunction,
+    frame_geometry, window_function, ExprTypeId, RejectedValueText, WindowFunction,
     WireBoundKind, WireFrame, WireFrameBound, WireFrameKind,
 };
 use tiforth_operator::{
@@ -357,10 +357,6 @@ impl WindowBinding {
             },
         ) {
             Ok(function) => function,
-            Err(Decline::UnknownExprType(raw)) => {
-                note_unknown_expr_type(raw);
-                return None;
-            }
             Err(_) => return decline_as("R46", "window.function_signature"),
         };
         let (function, output) = match function {
@@ -509,19 +505,6 @@ impl WindowBinding {
             Function::RowNumber(_) => "ROW_NUMBER",
             Function::JsonArrayAgg(_) => "JSON_ARRAYAGG",
         }
-    }
-
-    /// The Window pipe the run drives, with the window probes attached.
-    pub(super) fn run_pipe(
-        &self,
-        memory: &HostMemory,
-        statement: &crate::StatementMemory,
-        probe: Option<&Arc<crate::tiforth_window_tcp_probe::Probe>>,
-        tasks: NonZeroUsize,
-    ) -> Result<SharedPipeOp<TiForthTypes>, ExecError> {
-        let pip = self.pipe(memory, statement, tasks)?;
-        let pip = crate::tiforth_window_probe::wrap(pip, statement);
-        Ok(crate::tiforth_window_tcp_probe::wrap(pip, probe))
     }
 
     pub(super) fn json_binding(&self) -> Option<&FramedAggregateBinding> {
@@ -1743,6 +1726,41 @@ fn range_compare_row(
     Ok(chunk)
 }
 
+/// Go's error for a value, a key or a document that a JSON aggregate refuses.
+pub(in crate::driver::physical_builder) fn json_aggregate_error(
+    error: &(dyn std::error::Error + Send + Sync + 'static),
+) -> Option<ExecError> {
+    use tidb_datatype::types_errors as errors;
+    use tiforth_functions::aggregate::JsonArrayError;
+
+    let error = if let Some(value) = error.downcast_ref::<UnsupportedJsonArrayValue>() {
+        errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE
+            .gen_with_stack_by_args(&[value.0.clone().into()])
+    } else {
+        match error.downcast_ref::<JsonArrayError>()? {
+            JsonArrayError::TooDeep => {
+                errors::ERR_JSON_DOCUMENT_TOO_DEEP.gen_with_stack_by_args(&[])
+            }
+            JsonArrayError::KeyTooLong => {
+                errors::ERR_JSON_OBJECT_KEY_TOO_LONG.gen_with_stack_by_args(&[])
+            }
+            JsonArrayError::BinaryKey => errors::ERR_INVALID_JSON_CHARSET
+                .gen_with_stack_by_args(&["binary".to_owned().into()]),
+            // Go records no warning beside this one.
+            JsonArrayError::NullKey => {
+                let error = errors::ERR_JSON_DOCUMENT_NULL_KEY.gen_with_stack_by_args(&[]);
+                return Some(ExecError::Mysql(
+                    tidb_terror::MysqlError::from_terror(&error).from_evaluation(),
+                ));
+            }
+            _ => return None,
+        }
+    };
+    Some(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
+        &error,
+    )))
+}
+
 pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowError) -> ExecError {
     if let Err(stop) = statement.check() {
         return ExecError::Mysql(stop.to_mysql_error());
@@ -1762,19 +1780,8 @@ pub(super) fn diagnostic_error(statement: &crate::StatementMemory, error: ArrowE
                 &tidb_datatype::types_errors::ERR_OVERFLOW.generate(text.to_string()),
             ));
         }
-        if let Some(value) = error.downcast_ref::<UnsupportedJsonArrayValue>() {
-            return ExecError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE
-                    .gen_with_stack_by_args(&[value.0.clone().into()]),
-            ));
-        }
-        if error.downcast_ref::<tiforth_functions::aggregate::JsonArrayError>()
-            == Some(&tiforth_functions::aggregate::JsonArrayError::TooDeep)
-        {
-            return ExecError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_JSON_DOCUMENT_TOO_DEEP
-                    .gen_with_stack_by_args(&[]),
-            ));
+        if let Some(error) = json_aggregate_error(error.as_ref()) {
+            return error;
         }
         return diagnostic(statement, error);
     }

@@ -1323,11 +1323,6 @@ impl ScalarFunction {
         Some(write)
     }
 
-    #[cfg(feature = "tiforth-binding")]
-    pub(crate) fn tiforth_digest_lookup(&self) -> bool {
-        matches!(self.sig, crate::builtin::SigFields::DigestLookup)
-    }
-
     /// The user-variable name a `getvar`/`setvar` call carries in its first
     /// argument, which the rewriter built as a constant because the name is a
     /// build-time token rather than a value.

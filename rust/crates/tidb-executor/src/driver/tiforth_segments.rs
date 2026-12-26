@@ -180,20 +180,16 @@ enum Planning {
 /// | TiForth switch (the statement's snapshot, `StatementMemory::tiforth_enabled`) | snapshot | Off marks every node native. |
 /// | statement role | snapshot | It decides which operators the policy admits; a plan is always run in the role that planned it. |
 /// | `tidb_projection_concurrency`, `tidb_hashagg_*_concurrency` | snapshot | They decide the native workers, hence each pipeline's tasks. |
-/// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: whether it routes (R31) and the bound aggregate's shape. |
+/// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: the bound aggregate's shape. |
 /// | `tidb_enable_tmp_storage_on_oom` | snapshot | It decides the same spill action; the spill store itself is the lowering's. |
 /// | `tidb_max_chunk_size` | execution | Chunk sizes are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
-/// | `tidb_enable_vectorized_expression` | execution | The native executors read it per build; the lowering sets each bound expression's evaluation mode. |
+/// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | The HashAgg binding computes AVG's division with it; bound result types stay the plan's (README v2 item 7). |
-/// | session function capabilities (user variables, digest lookup) | snapshot | A call needing an absent service does not bind. |
+/// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
 /// | page budget (the statement not registered with the memory arbitrator) | snapshot | Without it a route takes no page (R16). |
-/// | memory quota | snapshot | Below the default quota no Projection folds over a key-only COUNT. |
-/// | statement settings TiForth evaluates under | snapshot | Settings TiForth cannot take keep every node native. |
 /// | `tidb_hash_join_v2` | snapshot | It decides which HashJoin child the shared pool pulls (R12). |
-/// | chunk RPC (`tikv-client.enable-chunk-rpc`) | snapshot | Off, no route reads pages (R16). |
-/// | COUNT route test mode | snapshot | It refuses the HashAgg route (R31). |
 /// | parameter and deferred constant types, and whether each value is NULL | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. |
-/// | session time zone | snapshot | TiForth binds a HashAgg's TIMESTAMP keys in it (`HashAgg::bind`); the key-only COUNT binds when it opens, in the execution's. |
+/// | session time zone | snapshot | TiForth binds a HashAgg's TIMESTAMP keys in it (`HashAgg::bind`). |
 #[cfg(feature = "tiforth")]
 #[derive(Debug, PartialEq)]
 pub(super) struct CutInputs {
@@ -207,11 +203,7 @@ pub(super) struct CutInputs {
     div_precision_increment: u32,
     capabilities: tiforth_functions::scalar::SessionCapabilities,
     page_budget: bool,
-    default_quota: bool,
-    statement_settings: bool,
     hash_join_v2: bool,
-    chunk_rpc: bool,
-    count_mode: tiforth_sql_count::Mode,
     time_zone: tidb_datatype::SessionTimeZone,
     /// Each recursive CTE entry's Projection, by its CTE node's plan id, and
     /// the workers its native ProjectionExec runs: a serial one qualifies.
@@ -237,11 +229,10 @@ impl CutInputs {
         let mut parameters = Vec::new();
         collect_parameter_types(plan, &mut parameters);
         let has_parameters = !parameters.is_empty();
-        let quota = ctx.statement_memory().quota();
         let mut recursive_entries = Vec::new();
         collect_recursive_entries(plan, ctx, role, &mut false, &mut recursive_entries);
         Self {
-            switch: ctx.tiforth_enabled() && !row_executor_trace::native_fixture(ctx),
+            switch: ctx.tiforth_enabled(),
             role,
             projection_concurrency: ctx.projection_concurrency(),
             hash_agg_concurrency: ctx.hashagg_concurrency(),
@@ -251,15 +242,9 @@ impl CutInputs {
             div_precision_increment: ctx.div_precision_increment(),
             capabilities: tiforth_sql_projection::session_capabilities(ctx),
             page_budget: ctx.statement_memory().allows_tiforth_page_budget(),
-            default_quota: quota <= 0 || quota >= tidb_memory::DEF_MEM_QUOTA_QUERY,
-            statement_settings: tiforth_sql_projection::statement_settings_valid(ctx),
             hash_join_v2: tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
                 .session
                 .use_hash_join_v2,
-            chunk_rpc: tidb_config::tikvcfg::get_global_config()
-                .tikv_client
-                .enable_chunk_rpc,
-            count_mode: tiforth_sql_count::mode(),
             time_zone: ctx.session_zone(),
             recursive_entries,
             parameters: (planning == Planning::Execution || !has_parameters).then_some(parameters),
@@ -343,33 +328,6 @@ fn cut(
     role: StatementRole,
     planning: Planning,
 ) -> Result<(), DriverError> {
-    cut_in(plan, ctx, role, planning, Context::root())
-}
-
-/// Cuts `plan` as an Apply's inner side: what the cut of a whole plan
-/// decides for it below the Apply. For a test that builds the inner side
-/// alone.
-#[cfg(all(test, feature = "tiforth"))]
-pub(super) fn cut_as_apply_inner(
-    plan: &mut PhysicalPlan,
-    ctx: &crate::StmtContext,
-) -> Result<(), DriverError> {
-    let inner = Context {
-        reopen: Some(Reopen::ApplyInner),
-        ..Context::root()
-    };
-    cut_in(plan, ctx, StatementRole::Query, Planning::Execution, inner)
-}
-
-/// [`cut`] of a plan run in `context`.
-#[cfg(feature = "tiforth")]
-fn cut_in(
-    plan: &mut PhysicalPlan,
-    ctx: &crate::StmtContext,
-    role: StatementRole,
-    planning: Planning,
-    context: Context,
-) -> Result<(), DriverError> {
     let inputs = Arc::new(CutInputs::of(plan, ctx, role, planning));
     let cutter = Cutter {
         ctx,
@@ -379,7 +337,7 @@ fn cut_in(
         inputs,
         locked: std::cell::Cell::new(false),
     };
-    cutter.visit_closed(plan, context)
+    cutter.visit_closed(plan, Context::root())
 }
 
 /// Where a node runs, as the plan above it decides.
@@ -492,16 +450,6 @@ impl Operator {
             Self::HashAgg => "R38",
         }
     }
-
-    /// The operator's name in a cause.
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Selection => "selection",
-            Self::Projection => "projection",
-            Self::Limit => "limit",
-            Self::HashAgg => "hash_agg",
-        }
-    }
 }
 
 #[cfg(feature = "tiforth")]
@@ -573,8 +521,7 @@ struct Open {
 ///   such a Projection, or a HashAgg of several input tasks, over a Limit.
 ///   The tasks would reach TiForth's Limit in no order, and it counts rows
 ///   as they come; one task would take the native workers' parallelism
-///   away. The push route counts them across its tasks
-///   ([`tiforth_sql_projection::pushes_limit`]).
+///   away.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
 /// - `segment.chain_session`: a Projection that depends on a session effect
@@ -582,10 +529,8 @@ struct Open {
 ///   Selection or Limit above one decides how many of its rows it
 ///   evaluates; and TiForth runs a member that asks for a host service, a
 ///   session effect or not, on one task, which a HashAgg of several input
-///   tasks above it is not.
-/// - `segment.chain_shape`: a HashAgg over another one's result, or a member
-///   over the Projection a key-only COUNT takes as its result pipe
-///   ([`BoundMember::FusedProjection`]).
+///   tasks above it, or of several merge tasks below it, is not.
+/// - `segment.chain_shape`: a HashAgg over another one's result.
 #[cfg(feature = "tiforth")]
 pub(super) const CHAIN_CUTS: [&str; 4] = [
     "segment.chain_tasks",
@@ -642,9 +587,6 @@ enum BoundMember {
         offset: u64,
         count: u64,
     },
-    /// A Projection folded over the key-only COUNT below it as the
-    /// aggregate's result pipe.
-    FusedProjection(tiforth_sql_count::PlannedFusedProjection),
     HashAgg(tiforth_sql_count::PlannedAggregate),
 }
 
@@ -676,8 +618,18 @@ impl Open {
         &self.members[aggregate.map_or(0, |at| at + 1)..]
     }
 
+    fn aggregate(&self) -> Option<&tiforth_sql_count::PlannedAggregate> {
+        self.members
+            .iter()
+            .rev()
+            .find_map(|member| match &member.bound {
+                BoundMember::HashAgg(aggregate) => Some(aggregate),
+                _ => None,
+            })
+    }
+
     fn has_aggregate(&self) -> bool {
-        self.fragment().len() != self.members.len()
+        self.aggregate().is_some()
     }
 
     /// The bindings of its top fragment's Selections and Projections, from
@@ -730,18 +682,6 @@ impl Open {
             matches!(&member.bound, BoundMember::Projection { tasks, .. } if tasks.tasks.get() > 1)
         }) && !self.has_limit()
             && !self.has_aggregate()
-    }
-
-    /// The HashAgg a Projection over this segment may fold over: the
-    /// segment's only member.
-    fn lone_aggregate(&self) -> Option<&tiforth_sql_count::PlannedAggregate> {
-        match self.members.as_slice() {
-            [Member {
-                bound: BoundMember::HashAgg(aggregate),
-                ..
-            }] => Some(aggregate),
-            _ => None,
-        }
     }
 }
 
@@ -1006,15 +946,6 @@ impl Cutter<'_> {
         if let Err(refusal) = context.admits() {
             return refuse(refusal);
         }
-        if !self.inputs.statement_settings {
-            return Ok((
-                Decision::Native(
-                    operator.reason(),
-                    tiforth_routes::Cause::Owned(format!("{}.statement_settings", operator.name())),
-                ),
-                None,
-            ));
-        }
         let child = only_child(plan)?;
         // An index join's inner fragment reads the task's reader; the chain
         // above it stays native.
@@ -1025,9 +956,7 @@ impl Cutter<'_> {
             return refuse(("R14", "index_join.above_fragment"));
         }
         // Every binder declines at the check it notes. An error left is a
-        // plan invariant the native builder fails on as well (a node without
-        // its one child, a node without a schema): the statement fails with
-        // it, as it does without TiForth.
+        // malformed plan, and the statement fails with it.
         let (bound, noted) = tiforth_routes::noted(|| self.bind(plan, operator, context, below));
         let (bound, demoted) = bound?;
         let index_join = context.reopen == Some(Reopen::IndexJoinInner);
@@ -1105,7 +1034,6 @@ impl Cutter<'_> {
         // The output it hands a member above it: over its child's output
         // as natively read (a Selection or a Limit passes it on).
         let output = match &mut member {
-            BoundMember::FusedProjection(_) => None,
             BoundMember::HashAgg(aggregate) => self.aggregate_output(plan, aggregate)?,
             member => tiforth_sql_projection::MemberOutput::of_input(
                 input.schema(),
@@ -1146,29 +1074,10 @@ impl Cutter<'_> {
         input: &ExecutorMeta,
     ) -> Result<Join, DriverError> {
         if operator == Operator::HashAgg && !open.has_aggregate() {
-            return self.chain_hash_agg(plan, context, open, input);
+            return self.chain_hash_agg(plan, open, input);
         }
-        let folded = |member: &Member| matches!(member.bound, BoundMember::FusedProjection(_));
-        if operator == Operator::HashAgg || open.members.iter().any(folded) {
+        if operator == Operator::HashAgg {
             return Ok(Join::Cut("segment.chain_shape"));
-        }
-        // Over a key-only COUNT, a column remap folds as the aggregate's
-        // result pipe.
-        if let Some(aggregate) = open
-            .lone_aggregate()
-            .filter(|_| operator == Operator::Projection)
-        {
-            let agg_plan = only_child(plan)?;
-            if let Some(fused) =
-                tiforth_sql_count::plan_fused_projection(plan, agg_plan, aggregate, self.ctx)?
-            {
-                return Ok(Join::Chained(Bound {
-                    member: BoundMember::FusedProjection(fused),
-                    join: true,
-                    output: None,
-                    cut: None,
-                }));
-            }
         }
         let index_join = context.reopen == Some(Reopen::IndexJoinInner);
         let recursive = context.reopen == Some(Reopen::CteRecursive);
@@ -1210,11 +1119,13 @@ impl Cutter<'_> {
                 Join::Cut("segment.chain_declaration")
             });
         };
-        let (reports, reopens) = match &member {
-            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
-                (binding.may_report(), binding.can_reopen())
-            }
-            _ => (false, true),
+        let (reports, reopens, one_task) = match &member {
+            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => (
+                binding.may_report(),
+                binding.can_reopen(),
+                binding.on_one_task(),
+            ),
+            _ => (false, true, false),
         };
         // Where the fragment opens again for each task or iteration, a
         // reporting expression sees each of the native Selection's chunks
@@ -1233,7 +1144,7 @@ impl Cutter<'_> {
         }
         // A Projection that enters a session service sees each of the
         // Selection's chunks as the native Selection hands them up: a lone
-        // Selection stays native (R20, until C3), and the Projection binds
+        // Selection stays native (R20), and the Projection binds
         // alone over it.
         if !reopens && selection {
             return Ok(match open.members.as_slice() {
@@ -1241,12 +1152,18 @@ impl Cutter<'_> {
                 _ => Join::Cut("segment.chain_session"),
             });
         }
+        if one_task
+            && open
+                .aggregate()
+                .is_some_and(|below| below.result_tasks().get() > 1)
+        {
+            return Ok(Join::Cut("segment.chain_session"));
+        }
         if let BoundMember::Projection { binding, tasks, .. } = &member {
             if tasks.tasks.get() > 1
                 && !binding.on_one_task()
                 && open.has_limit()
                 && !open.has_aggregate()
-                && !self.pushes_limit(plan, binding, open)?
             {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
@@ -1260,47 +1177,18 @@ impl Cutter<'_> {
         }))
     }
 
-    /// Whether `plan`, a Projection bound as `projection`, and the members
-    /// of `open` run as one push fragment.
-    fn pushes_limit(
-        &self,
-        plan: &PhysicalPlan,
-        projection: &tiforth_sql_projection::PlannedBinding,
-        open: &Open,
-    ) -> Result<bool, DriverError> {
-        let [Member {
-            bound: BoundMember::Selection(selection),
-            ..
-        }, Member {
-            bound: BoundMember::Limit { .. },
-            ..
-        }] = open.members.as_slice()
-        else {
-            return Ok(false);
-        };
-        Ok(self.inputs.role == StatementRole::Query
-            && open.reopen.is_none()
-            && tiforth_sql_projection::pushes_limit(
-                projection,
-                only_child(plan)?,
-                selection,
-                self.ctx,
-            ))
-    }
-
     /// The HashAgg `plan` over the members of `open`, which become its input
     /// pipes, as [`Self::chain`].
     fn chain_hash_agg(
         &self,
         plan: &PhysicalPlan,
-        context: Context,
         open: &Open,
         input: &ExecutorMeta,
     ) -> Result<Join, DriverError> {
         let Some(declared) = open.output.clone() else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
-        let Some(aggregate) = self.bind_hash_agg(plan, context, input, Some(declared))? else {
+        let Some(aggregate) = self.bind_hash_agg(plan, input, Some(declared))? else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
         if aggregate.input_tasks().get() > 1 {
@@ -1327,17 +1215,14 @@ impl Cutter<'_> {
     fn bind_hash_agg(
         &self,
         plan: &PhysicalPlan,
-        context: Context,
         input: &ExecutorMeta,
         member: Option<tiforth_sql_projection::MemberOutput>,
     ) -> Result<Option<tiforth_sql_count::PlannedAggregate>, DriverError> {
         tiforth_sql_count::plan_hash_agg(
             plan,
-            only_child(plan)?,
             input.schema(),
             input.ret_field_types(),
             self.ctx,
-            context.reopen == Some(Reopen::ApplyInner),
             member,
         )
     }
@@ -1364,11 +1249,7 @@ impl Cutter<'_> {
         let PhysicalPlan::Selection(selection) = plan else {
             return Ok(None);
         };
-        let Some(mut filters) =
-            self.expressions(Operator::Selection, &selection.conditions, input.schema())
-        else {
-            return Ok(None);
-        };
+        let mut filters = self.expressions(&selection.conditions, input.schema())?;
         let output = executor_schema(plan)?;
         let bound = tiforth_sql_projection::plan_selection(
             plan,
@@ -1394,11 +1275,7 @@ impl Cutter<'_> {
         let PhysicalPlan::Projection(projection) = plan else {
             return Ok(None);
         };
-        let Some(mut expressions) =
-            self.expressions(Operator::Projection, &projection.exprs, input.schema())
-        else {
-            return Ok(None);
-        };
+        let mut expressions = self.expressions(&projection.exprs, input.schema())?;
         let output = meta(self.ctx, plan, plan_schema(plan)?);
         let bound = tiforth_sql_projection::plan_projection(
             plan,
@@ -1455,7 +1332,7 @@ impl Cutter<'_> {
             // (R24), as a binder over it would.
             (Operator::Limit, PhysicalPlan::Limit(limit)) => {
                 let output = executor_schema(plan)?;
-                (tiforth_sql_projection::page_admitted(self.ctx)
+                (tiforth_sql_projection::page_budget(self.ctx)
                     && tiforth_sql_projection::limit_columns(&output, input.schema())
                         .or_decline("limit.output_not_input")
                         .is_some()
@@ -1469,7 +1346,7 @@ impl Cutter<'_> {
                 })
             }
             (Operator::HashAgg, _) => self
-                .bind_hash_agg(plan, context, input, None)?
+                .bind_hash_agg(plan, input, None)?
                 .map(BoundMember::HashAgg),
             _ => None,
         })
@@ -1479,30 +1356,23 @@ impl Cutter<'_> {
     /// child's plan `schema` as the executor resolves them. A parameter keeps
     /// its marker and binds as a runtime input (D1), unless the plan is not
     /// cached: its planning is then this execution's, and it binds as the
-    /// literal it holds. `None` where a column has no slot in `schema`
-    /// (R27 `<operator>.column_slot:index`): the native builder resolves it
-    /// against its built child, whose schema can differ from the plan's.
+    /// literal it holds.
     fn expressions(
         &self,
-        operator: Operator,
         expressions: &[Expression],
         schema: &Schema,
-    ) -> Option<Vec<Expression>> {
-        let resolved = expressions
+    ) -> Result<Vec<Expression>, DriverError> {
+        expressions
             .iter()
             .cloned()
             .map(|mut expression| {
                 if self.inputs.literal_parameters {
                     super::super::planner_bridge::materialize_physical_expression(&mut expression);
                 }
-                resolve_by_identity_or_bound_position(&mut expression, schema).ok()?;
-                Some(expression)
+                resolve_by_identity_or_bound_position(&mut expression, schema)?;
+                Ok(expression)
             })
-            .collect::<Option<Vec<_>>>();
-        if resolved.is_none() {
-            tiforth_routes::note_as("R27", format!("{}.column_slot:index", operator.name()));
-        }
-        resolved
+            .collect()
     }
 
     /// Closes the segments `plan`'s children root.
@@ -1546,7 +1416,7 @@ fn handed_up(
         BoundMember::Limit { .. } => {
             let output = executor_schema(plan).ok()?;
             match tiforth_sql_projection::limit_columns(&output, input)? {
-                Some(columns) => read.limited(&columns, &output),
+                Some(columns) => read.limited(&columns),
                 None => Some(read),
             }
         }
@@ -1663,12 +1533,10 @@ impl Segment {
                     ..
                 } => projection_tasks(node, ctx, *workers_allowed) != *tasks,
                 BoundMember::HashAgg(aggregate) => match node {
-                    PhysicalPlan::HashAgg(agg) => aggregate.stale_tasks(&agg.agg_funcs, ctx),
+                    PhysicalPlan::HashAgg(agg) => aggregate.stale_tasks(agg, ctx),
                     _ => true,
                 },
-                BoundMember::Selection(_)
-                | BoundMember::Limit { .. }
-                | BoundMember::FusedProjection(_) => false,
+                BoundMember::Selection(_) | BoundMember::Limit { .. } => false,
             };
             if stale {
                 return Ok(true);
@@ -1687,7 +1555,7 @@ impl Segment {
     }
 
     /// The fragment `members` of the nodes `nodes` with their bindings;
-    /// `None` when one is a HashAgg or folds over one.
+    /// `None` when one is a HashAgg.
     fn fragment_of<'a>(
         nodes: &[&'a PhysicalPlan],
         members: &'a [Member],
@@ -1701,7 +1569,7 @@ impl Segment {
                     Some((node, Some(binding)))
                 }
                 BoundMember::Limit { .. } => Some((node, None)),
-                BoundMember::FusedProjection(_) | BoundMember::HashAgg(_) => None,
+                BoundMember::HashAgg(_) => None,
             })
             .collect()
     }
@@ -1739,7 +1607,6 @@ impl std::fmt::Debug for Member {
             BoundMember::Limit { offset, count } => {
                 member.field("offset", offset).field("count", count)
             }
-            BoundMember::FusedProjection(fused) => member.field("fused_projection", fused),
             BoundMember::HashAgg(aggregate) => member.field("hash_agg", aggregate),
         };
         member.finish()
@@ -1806,11 +1673,11 @@ pub(super) fn lower(
         let child = nodes.get(at + 1).copied().unwrap_or(input_plan);
         let above = edges[at];
         let (role, routes) = match (parent, aggregate) {
-            // The key-only COUNT and the bounded GROUP_CONCAT read their
-            // reader themselves, on an edge that grants it no route; any
-            // other child is built on the HashAgg's own child edge.
-            (PhysicalPlan::HashAgg(_), Some((_, aggregate)))
-                if aggregate.group_concat() || matches!(child, PhysicalPlan::TableReader(_)) =>
+            // The aggregate reads its reader itself, on an edge that grants
+            // it no route; any other child is built on the HashAgg's own
+            // child edge.
+            (PhysicalPlan::HashAgg(_), Some(_))
+                if matches!(child, PhysicalPlan::TableReader(_)) =>
             {
                 (Role::RouteReader, RouteSet::EMPTY)
             }
@@ -1824,7 +1691,6 @@ pub(super) fn lower(
         };
         edges.push(child_edge(parent, child, role, above, routes));
     }
-    let lowest_edge = edges[nodes.len() - 1];
     let input_edge = edges[nodes.len()];
     let reopen = segment.reopen;
     let scoped =
@@ -1833,13 +1699,8 @@ pub(super) fn lower(
     let Some((at, aggregate)) = aggregate else {
         let members = segment
             .fragment(root)
-            .ok_or_else(|| internal("a TiForth segment folds over no HashAgg"))?;
+            .ok_or_else(|| internal("a TiForth segment holds an unsupported member"))?;
         let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
-        let push = segment
-            .cut
-            .as_any()
-            .downcast_ref::<CutInputs>()
-            .is_some_and(|inputs| inputs.role == StatementRole::Query);
         let reopen = match reopen {
             Some(Reopen::ApplyInner) => Some(tiforth_sql_projection::FragmentReopen::ApplyInner),
             Some(Reopen::CteRecursive) => {
@@ -1856,10 +1717,7 @@ pub(super) fn lower(
             &members,
             child,
             reopen,
-            push,
             segment.chain_cut,
-            lowest_edge,
-            catalog,
             ctx,
             state,
         );
@@ -1868,20 +1726,13 @@ pub(super) fn lower(
         Segment::fragment_of(nodes, members)
             .ok_or_else(|| internal("a TiForth segment holds an unsupported member chain"))
     };
-    let (fused, above) = match &segment.members[..at] {
-        [Member {
-            bound: BoundMember::FusedProjection(fused),
-            ..
-        }] => (Some(fused), Vec::new()),
-        above => (None, fragment(&nodes[..at], above)?),
-    };
+    let above = fragment(&nodes[..at], &segment.members[..at])?;
     let members = fragment(&nodes[at + 1..], &segment.members[at + 1..])?;
     let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
     tiforth_sql_count::lower(
         nodes[at],
         root,
         aggregate,
-        fused,
         &above,
         &members,
         segment.chain_cut,

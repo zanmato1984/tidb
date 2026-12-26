@@ -1,9 +1,9 @@
-//! A stored NULL under a declared NOT NULL column on the push Selection, the
-//! COUNT key route and the typed HashAgg route. Each page records only its
-//! physical validity; the host checks the declaration on the rows it
-//! receives (docs/requirements.md#declared-not-null-at-host-receipt). A NULL
-//! filtered away, or one in a column the result drops, succeeds; one that
-//! reaches a declared NOT NULL output is rejected with NullabilityViolation.
+//! A stored NULL under a declared NOT NULL column on the Selection and the
+//! HashAgg route. Each page records only its physical validity; the host
+//! checks the declaration on the rows it receives
+//! (docs/requirements.md#declared-not-null-at-host-receipt). A NULL filtered
+//! away, or one in a column the result drops, succeeds; one that reaches a
+//! declared NOT NULL output is rejected with NullabilityViolation.
 //!
 //! Each test runs under its route switch, `off` (native) or `on`. Both
 //! settings compare their rows one by one with the same expectation,
@@ -60,11 +60,8 @@ fn observe_in(fixture: &Fixture, ctx: crate::StmtContext, sql: &str) -> Observed
     let aggs: Vec<i64> = events
         .iter()
         .filter_map(|event| {
-            event
-                .strip_prefix("plan ")?
-                .strip_suffix(" HashAgg")?
-                .parse()
-                .ok()
+            let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
+            node.starts_with("HashAgg ").then(|| id.parse().ok())?
         })
         .collect();
     let agg_peak = ctx
@@ -195,14 +192,14 @@ fn rows_before_rejection_keep_types_multiplicity_and_the_declared_slot() {
     ));
 }
 
-const PUSH_ROWS: i64 = 80;
+const SELECTION_ROWS: i64 = 80;
 
 // Row 40 stores a NULL in v that `w > 0` filters; row 80 one that survives.
-fn push_v(id: i64) -> Option<i64> {
-    (id != 40 && id != PUSH_ROWS).then_some(id * 3)
+fn selection_v(id: i64) -> Option<i64> {
+    (id != 40 && id != SELECTION_ROWS).then_some(id * 3)
 }
 
-fn push_w(id: i64) -> i64 {
+fn selection_w(id: i64) -> i64 {
     if id == 40 {
         -1
     } else {
@@ -210,42 +207,40 @@ fn push_w(id: i64) -> i64 {
     }
 }
 
-/// The push route: Selection, then Projection, over a table whose handle
-/// is not a column (push refuses a PK handle). `gt` stays in TiDB.
+/// A Selection, then a Projection, in one segment. `gt` stays in TiDB.
 #[test]
-fn push_selection_checks_declared_not_null_at_receipt() {
+fn selection_checks_declared_not_null_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
-    let values = (1..=PUSH_ROWS)
+    let values = (1..=SELECTION_ROWS)
         .map(|id| {
-            let v = push_v(id).map_or("NULL".to_owned(), |v| v.to_string());
-            format!("({id},{v},{})", push_w(id))
+            let v = selection_v(id).map_or("NULL".to_owned(), |v| v.to_string());
+            format!("({id},{v},{})", selection_w(id))
         })
         .collect::<Vec<_>>()
         .join(",");
     let spec = json!({
-        "id": "receipt/push",
+        "id": "receipt/selection",
         "setup": [
-            "CREATE TABLE push_receipt (id BIGINT, v BIGINT, w BIGINT)",
-            format!("INSERT INTO push_receipt VALUES {values}"),
+            "CREATE TABLE selection_receipt (id BIGINT, v BIGINT, w BIGINT)",
+            format!("INSERT INTO selection_receipt VALUES {values}"),
         ],
-        "declare_not_null": ["push_receipt.v"],
+        "declare_not_null": ["selection_receipt.v"],
         "blacklist": ["gt", "lt", "eq"],
         "chunk_rows": 32,
     });
     let mut fixture = Fixture::new();
     fixture.setup(&spec);
     let ids = |keep: &dyn Fn(i64) -> bool| -> Vec<i64> {
-        (1..=PUSH_ROWS).filter(|&id| keep(id)).collect()
+        (1..=SELECTION_ROWS).filter(|&id| keep(id)).collect()
     };
-    // Push takes a Projection with a computed output that reports no
-    // error or warning (`can_push`): `w < 1000`, always 1 here.
-    let id_v = |id: i64| json!([id, push_v(id), 1]);
+    // `w < 1000`, always 1 here, keeps the Projection.
+    let id_v = |id: i64| json!([id, selection_v(id), 1]);
     // (SQL, expected rows, whether a NULL reaches a declared NOT NULL output)
     let cases: Vec<(&str, Vec<Value>, bool)> = vec![
         // The Selection filters row 40's NULL on w and stops before row 80.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0 AND w < 80",
-            ids(&|id| push_w(id) > 0 && id < 80)
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND w < 80",
+            ids(&|id| selection_w(id) > 0 && id < 80)
                 .into_iter()
                 .map(id_v)
                 .collect(),
@@ -253,8 +248,8 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         ),
         // The predicate reads the NULLs: `v > 0` is NULL for them.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0 AND v > 0",
-            ids(&|id| push_w(id) > 0 && push_v(id).is_some())
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND v > 0",
+            ids(&|id| selection_w(id) > 0 && selection_v(id).is_some())
                 .into_iter()
                 .map(id_v)
                 .collect(),
@@ -262,8 +257,8 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         ),
         // Row 80 survives `v > 0 OR w = 80`, but the output drops v.
         (
-            "SELECT id, w < 1000 AS x FROM push_receipt WHERE w > 0 AND (v > 0 OR w = 80)",
-            ids(&|id| push_w(id) > 0)
+            "SELECT id, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND (v > 0 OR w = 80)",
+            ids(&|id| selection_w(id) > 0)
                 .into_iter()
                 .map(|id| json!([id, 1]))
                 .collect(),
@@ -272,15 +267,15 @@ fn push_selection_checks_declared_not_null_at_receipt() {
         // Row 80 reaches the declared NOT NULL v. Go and native return
         // [80, NULL, 1]; TiForth rejects it at receipt.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0",
-            ids(&|id| push_w(id) > 0).into_iter().map(id_v).collect(),
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0",
+            ids(&|id| selection_w(id) > 0).into_iter().map(id_v).collect(),
             true,
         ),
         // Rows 65..69 and 80 are separate runs in the last 32-row
         // input chunk. Compaction must preserve the surviving NULL.
         (
-            "SELECT id, v, w < 1000 AS x FROM push_receipt WHERE w > 0 AND (w < 70 OR w = 80)",
-            ids(&|id| push_w(id) > 0 && (id < 70 || id == 80))
+            "SELECT id, v, w < 1000 AS x FROM selection_receipt WHERE w > 0 AND (w < 70 OR w = 80)",
+            ids(&|id| selection_w(id) > 0 && (id < 70 || id == 80))
                 .into_iter()
                 .map(id_v)
                 .collect(),
@@ -289,7 +284,7 @@ fn push_selection_checks_declared_not_null_at_receipt() {
     ];
     for (sql, expected, survives) in cases {
         let observed = observe(&fixture, &spec, sql);
-        let stages: &[&str] = if enabled { &["Push"] } else { &[] };
+        let stages: &[&str] = if enabled { &["FilterProjection"] } else { &[] };
         check_shared_opens(&observed.events, stages, sql);
         if enabled && survives {
             let rejection = Rejection::Output(1);
@@ -401,26 +396,22 @@ fn grouped_cases(table: &str, groups: &BTreeMap<Option<i64>, Group>) -> Vec<Grou
     // Stages (#refine:#216): a statement whose select list reorders the
     // aggregate's output keeps a root Projection (the planner removes only
     // an identity one, `eliminate_physical_projection`). That Projection
-    // runs in the aggregate's segment (#refine:#189): fused into the COUNT
-    // route's CountProjection when `build_count` may project (key-only
-    // COUNT(*), statement quota at least the default), otherwise as a member
-    // above the HashAgg. `check_shared_opens` counts both as the aggregate
-    // and a Projection, so both give the same list.
+    // runs in the aggregate's segment (#refine:#189), as a member above the
+    // HashAgg.
     vec![
-        // The COUNT key route.
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ k AS k, COUNT(*) AS n FROM {table} GROUP BY k"),
-            stages: vec!["COUNT", "Projection"],
+            stages: vec!["HashAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.rows])),
         },
         GroupedCase {
             sql: format!("SELECT /*+ HASH_AGG() */ k AS k, COUNT(k) AS n FROM {table} GROUP BY k"),
-            stages: vec!["COUNT", "Projection"],
+            stages: vec!["HashAgg", "Projection"],
             rejected: Some(Rejection::Output(0)),
             expected: rows(&|key, group| json!([key, group.keys])),
         },
-        // The typed HashAgg route: the NULL key forms a NULL group, which
+        // The NULL key forms a NULL group, which
         // the host rejects where it receives it in the NOT NULL `k`. Before
         // the key took its NULLs from the page, the page was refused at
         // input ("HashAgg input: NullabilityViolation").
@@ -465,7 +456,7 @@ fn check_grouped(label: &str, case: &GroupedCase, observed: &Observed, enabled: 
         );
         if let Rejection::Output(_) = rejection {
             // In particular, typed ANY_VALUE(v) hands the NULL to write_page.
-            // It must not claim that a push Projection rejected its own output.
+            // It must not claim that a Projection rejected its own output.
             assert!(
                 !observed
                     .error
@@ -530,8 +521,7 @@ fn grouped_null_key_checks_declared_not_null_at_receipt() {
     }
 }
 
-/// The bounded GROUP_CONCAT route (TiForth's GlobalGroupConcat over a
-/// bounded ordered read) over `s`, declared NOT NULL, which stores NULLs at
+/// An ordered GROUP_CONCAT over `s`, declared NOT NULL, which stores NULLs at
 /// ids 3 and 6. GROUP_CONCAT skips a NULL argument, and its result is
 /// nullable, so no row the host receives violates a declaration: every
 /// statement returns Go's rows, with no error. Before the aggregate read
@@ -701,7 +691,7 @@ fn argument_k(i: i64) -> Option<i64> {
 
 /// COUNT of a non-key column declared NOT NULL that stores a NULL counts
 /// only its non-NULL rows, as Go TiDB 455ad14a does (`[9, 0]` and
-/// `[NULL, 0]`), both natively and on the COUNT key route.
+/// `[NULL, 0]`), both natively and through TiForth.
 #[test]
 fn count_argument_counts_its_non_null_rows() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
@@ -711,7 +701,7 @@ fn count_argument_counts_its_non_null_rows() {
     let case = GroupedCase {
         sql: "SELECT /*+ HASH_AGG() */ k AS k, COUNT(v) AS n FROM count_argument GROUP BY k"
             .to_owned(),
-        stages: vec!["COUNT", "Projection"],
+        stages: vec!["HashAgg", "Projection"],
         rejected: None,
         expected: groups
             .iter()
@@ -1150,8 +1140,8 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
         // The LIMIT over the window is a segment of its own.
         let stages: &[&str] = match (enabled, sql.contains("LIMIT")) {
             (false, _) => &[],
-            (true, false) => &["Push"],
-            (true, true) => &["Push", "Limit"],
+            (true, false) => &["Window"],
+            (true, true) => &["Window", "Limit"],
         };
         check_shared_opens(&observed.events, stages, &sql);
         assert_eq!(
@@ -1203,8 +1193,7 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
     for (sql, operator) in &cases {
         let mut seen = Vec::new();
         for enabled in [false, true] {
-            fixture.session.set_tiforth_enabled(enabled);
-            let ctx = fixture.ctx(&spec);
+            let ctx = fixture.ctx(&spec).with_tiforth_enabled(enabled);
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             let (result, routes) = crate::driver::capture_routes(|| {
                 collect_query(
@@ -1251,5 +1240,4 @@ fn a_union_child_keeps_the_native_rows_and_column_metadata() {
             "{sql}: rows on vs off"
         );
     }
-    fixture.session.set_tiforth_enabled(false);
 }

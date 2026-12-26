@@ -111,7 +111,7 @@ fn fixture(statement: &crate::StatementMemory) -> (Binding, ExecutorMeta) {
         .with_client(Arc::new(cop));
     let ctx = crate::StmtContext::for_query_with_memory(statement.clone())
         .with_txn_store(Box::new(store));
-    let (binding, _, _, meta) = native_projection(&ctx, false);
+    let (binding, _, meta) = native_projection(&ctx);
     (binding, meta)
 }
 
@@ -126,6 +126,23 @@ fn read_all(executor: &mut dyn Executor) -> Vec<(i64, i64)> {
         rows.extend(writer_rows(&req));
         assert!(rows.len() <= 64, "reading an old page twice");
     }
+}
+
+/// `binding` as one Selection of the child rows whose first column is below
+/// `cut`.
+fn keep_below(binding: &mut Binding, child: &ChildRows, cut: BoundExpression) {
+    let fields = input_fields(child).unwrap();
+    let input = LogicalSchema::new(&fields).unwrap();
+    let below = [BoundExpression::column(0, input).unwrap(), cut];
+    let predicate = BoundExpression::call(ScalarFunction::LtI64, below).unwrap();
+    binding.output_schema = Arc::new(input_schema(&fields));
+    binding.stages = vec![selection_stage(3, vec![predicate])];
+}
+
+/// The value `keep_below` compares with.
+fn cut_at(child: &ChildRows, cut: i64) -> BoundExpression {
+    let ty = input_fields(child).unwrap()[0].sql_type;
+    BoundExpression::literal(ty, Scalar::I64(Some(cut))).unwrap()
 }
 
 fn retained() -> Result<(Child, Bindings), ExecError> {
@@ -204,11 +221,9 @@ fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
                 let mut page = executor.new_chunk();
                 executor.next(&mut page).unwrap();
                 assert_eq!(writer_rows(&page).collect::<Vec<_>>(), expected[..32]);
-                // Row 32 fills the parent exactly at the child chunk boundary.
-                // Native SelectionExec reads and filters the next chunk before
-                // it checks the full parent at the next physical row. The
-                // fused path holds that chunk before Projection until Next.
-                assert_eq!(counts.seen(), [1, 2, 0, 0]);
+                // Row 32 fills the parent: the next chunk waits for the next
+                // Next.
+                assert_eq!(counts.seen(), [1, 1, 0, 0]);
             } else {
                 assert_eq!(read_all(&mut *executor), expected, "round {round}");
             }
@@ -222,13 +237,13 @@ fn early_close_and_hundreds_of_opens_reuse_the_template_and_lane() {
             // One floor, one child chunk, no new attached trackers per open.
             assert_eq!(trackers(), initial + 2);
             if round == 0 {
-                assert_eq!(counts.seen(), [1, 2, 1, 0]);
+                assert_eq!(counts.seen(), [1, 1, 1, 0]);
             }
         }
         drop(executor);
         // Early close makes no further request. Each complete round reads
-        // two chunks, observes EOF while priming and asks again on Next.
-        assert_eq!(counts.seen(), [257, 2 + 256 * 4, 257, 1]);
+        // two chunks and the end.
+        assert_eq!(counts.seen(), [257, 1 + 256 * 3, 257, 1]);
         assert_eq!(lock(&counts.lanes).len(), 1);
     });
 }
@@ -331,24 +346,16 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
     let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let child = ChildRows::new(&meta, &counts, 0);
-    let fields = input_fields(&child).unwrap();
-    let input = LogicalSchema::new(&fields).unwrap();
     let bound = BoundExpression::runtime_input(
         RuntimeInputKind::Correlated,
         0,
         ResultType {
-            sql_type: fields[0].sql_type,
+            sql_type: input_fields(&child).unwrap()[0].sql_type,
             nullable: false,
         },
     )
     .unwrap();
-    let lt = BoundExpression::call(
-        ScalarFunction::LtI64,
-        [BoundExpression::column(0, input).unwrap(), bound],
-    )
-    .unwrap();
-    binding.output_schema = Arc::new(input_schema(&fields));
-    binding.stages = vec![selection_stage(3, vec![lt])];
+    keep_below(&mut binding, &child, bound);
     let mut cut = -20;
     let before = inner::build_counts();
     let mut executor = binding.reopenable_executor(
@@ -386,10 +393,12 @@ fn standalone_selection_rebinds_its_filter_without_compiling_again() {
 #[test]
 fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     let statement = crate::StatementMemory::default();
-    let (binding, meta) = fixture(&statement);
+    let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let mut child = ChildRows::new(&meta, &counts, 0);
     child.fail_on_read = Some(4);
+    let cut = cut_at(&child, 40);
+    keep_below(&mut binding, &child, cut);
     let mut executor = binding.reopenable_executor(
         Some(Box::new(child)),
         Box::new(retained),
@@ -401,10 +410,11 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     let baseline = statement.bytes_consumed();
     executor.open().unwrap();
     let mut req = executor.new_chunk();
-    for _ in 0..2 {
+    for rows in [32, 8] {
         executor.next(&mut req).unwrap();
-        assert_eq!(req.num_rows(), 32);
+        assert_eq!(req.num_rows(), rows);
     }
+    // The second Next read the child to its end to fill its chunk.
     assert_eq!(counts.seen(), [1, 3, 0, 0]);
     let error = executor.next(&mut req).unwrap_err();
     assert!(format!("{error:?}").contains("inner input data error"));
@@ -412,7 +422,7 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
     assert_eq!(counts.seen(), [1, 4, 1, 0]);
     assert_eq!(statement.bytes_consumed(), baseline);
     executor.open().unwrap();
-    assert_eq!(read_all(&mut *executor).len(), 64);
+    assert_eq!(read_all(&mut *executor).len(), 40);
     executor.close().unwrap();
     assert_eq!(counts.seen(), [2, 8, 2, 0]);
     assert_eq!(statement.bytes_consumed(), baseline);
@@ -423,11 +433,13 @@ fn reopened_selection_propagates_a_child_error_after_a_nonempty_final_batch() {
 #[test]
 fn a_failed_read_fails_the_next_that_holds_rows() {
     let statement = crate::StatementMemory::default();
-    let (binding, meta) = fixture(&statement);
+    let (mut binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let mut child = ChildRows::new(&meta, &counts, 0);
-    // The read after the first 32 rows, in the same Next.
+    // The first read leaves 20 rows; the second is in the same Next.
     child.fail_on_read = Some(2);
+    let cut = cut_at(&child, 20);
+    keep_below(&mut binding, &child, cut);
     let mut executor = binding.reopenable_executor(
         Some(Box::new(child)),
         Box::new(retained),
@@ -565,7 +577,7 @@ fn a_different_child_schema_is_rejected_closed_and_does_not_rebind() {
     let (binding, meta) = fixture(&statement);
     let counts = Arc::new(Counts::default());
     let mut other = meta.schema().clone();
-    other.columns[0].unique_id += 100;
+    other.columns[0].orig_name = "other".into();
     let other = ExecutorMeta::new(other, 1, 32, 32);
     let mut children = [
         ChildRows::new(&meta, &counts, 0),
@@ -885,8 +897,8 @@ mod child_chunk_draws {
         ))
     }
 
-    /// Reads `source` to its end as the push, window and join routes read
-    /// it: Open, every page, Close. The rows it read.
+    /// Reads `source` to its end as the window and join routes read it:
+    /// Open, every page, Close. The rows it read.
     fn read_source(source: &mut Source) -> usize {
         let statement = crate::StatementMemory::new(1 << 20, tidb_vardef::OomAction::Log, 1);
         let schema = {
@@ -894,7 +906,7 @@ mod child_chunk_draws {
             page_schema(LogicalSchema::new(&fields).unwrap())
         };
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let outlet = Outlet::new(3, Proof::Off, Arc::default());
+        let outlet = Outlet::new();
         source.open(&statement, 2).unwrap();
         let mut rows = 0;
         while let Some(page) = source.read(&schema, &memory, &statement, &outlet).unwrap() {
@@ -971,54 +983,54 @@ mod child_chunk_draws {
         }
     }
 
-    // The push route's source: the native SelectionExec's chunk, then a
-    // covered LIMIT's and a serial ProjectionExec's, each from the pool at
-    // its Open (the Projection's at the LIMIT's init cap).
+    // Under a LIMIT too: the native LimitExec's chunk, then the serial
+    // ProjectionExec's at the LIMIT's init cap (`build_limit`: its count, at
+    // most a chunk), each from the pool at its Open.
     #[test]
-    fn a_push_route_takes_its_child_chunks_as_the_native_selection_limit_and_projection() {
-        let cases = [
-            (0, None, vec![32_usize, 32]),
-            (3, None, vec![32]),
-            (0, Some(5), vec![32, 32, 5]),
-            (3, Some(5), vec![32, 32]),
-        ];
-        for (workers, limit, expected) in cases {
+    fn a_limit_route_takes_its_child_chunks_as_the_native_selection_limit_and_projection() {
+        for (count, expected) in [(5_usize, vec![32_usize, 32, 5]), (40, vec![32, 32, 32])] {
             let statement = crate::StatementMemory::default();
-            let (_, meta) = fixture(&statement);
+            let (mut binding, meta) = fixture(&statement);
+            let operator = StageOperator::Limit {
+                offset: 0,
+                count: count as u64,
+                columns: None,
+            };
+            binding.stages.insert(1, FragmentStage::new(4, operator));
             let counts = Arc::new(Counts::default());
-            let limit = limit.map(|rows: usize| (4, NonZeroUsize::new(rows).unwrap()));
             let routed = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
-            let chunks = push_chunks(workers, limit, None, &pooled_meta(&routed, &meta));
-            let mut source =
-                Source::new(Box::new(child), chunks, &Arc::default(), 0, Arc::default());
-            assert_eq!(read_source(&mut source), 64);
-            drop(source);
+            let mut fragment = binding.fragment(
+                Box::new(child),
+                pooled_meta(&routed, &meta),
+                statement.clone(),
+                1,
+                3,
+                1,
+            );
+            assert_eq!(run(&mut fragment), count, "LIMIT {count}");
+            drop(fragment);
             let native = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
-            let mut below = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
-            if let Some((_, rows)) = limit {
-                // `build_limit`: the LIMIT's init cap is its count, at most
-                // a chunk.
-                let limit_meta = ExecutorMeta::new(
-                    meta.schema().clone(),
-                    4,
-                    rows.get().min(meta.max_chunk_size()),
-                    meta.max_chunk_size(),
-                );
-                below = Box::new(crate::LimitExec::new(
-                    pooled_meta(&native, &limit_meta),
-                    0,
-                    rows.get() as u64,
-                    below,
-                ));
-            }
+            let selected = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
+            let limit_meta = ExecutorMeta::new(
+                meta.schema().clone(),
+                4,
+                count.min(meta.max_chunk_size()),
+                meta.max_chunk_size(),
+            );
+            let limited = Box::new(crate::LimitExec::new(
+                pooled_meta(&native, &limit_meta),
+                0,
+                count as u64,
+                selected,
+            ));
+            let workers = NativeCharge::workers_of(1);
             let mut native_projection =
-                projection(&pooled_meta(&native, &meta), below, &statement, workers);
-            run(native_projection.as_mut());
-            let case = format!("workers {workers}, limit {limit:?}");
-            assert_eq!(routed.draws(), native.draws(), "{case}");
-            assert_eq!(routed.capacities(), expected, "{case}");
+                projection(&pooled_meta(&native, &meta), limited, &statement, workers);
+            assert_eq!(run(native_projection.as_mut()), count, "LIMIT {count}");
+            assert_eq!(routed.draws(), native.draws(), "LIMIT {count}");
+            assert_eq!(routed.capacities(), expected, "LIMIT {count}");
         }
     }
 
@@ -1454,12 +1466,12 @@ mod child_chunk_draws {
             let (mut executor, _parent, steps) = scripted_reader();
             let ctx = crate::StmtContext::for_query();
             let pool = Arc::new(DrawnPool::default());
-            let schema = executor.meta.schema().clone();
+            let schema = two_columns();
             if partition {
                 let (binding, meta) = partition_json_window(&schema, &ctx);
                 into_partition_window_route(&mut executor, binding, pooled_meta(&pool, &meta));
             } else {
-                let (binding, meta) = row_number_window(&schema, &ctx);
+                let (binding, meta) = row_number_window(&schema, false, &ctx);
                 into_window_route(&mut executor, binding, pooled_meta(&pool, &meta));
             }
             // 40 rows: reads of 32 and 8, then the end.
@@ -1587,47 +1599,6 @@ mod child_chunk_draws {
         };
         assert_eq!(capacities(&draws(None)), [32_usize, 32]);
         assert_eq!(capacities(&draws(Some((4, 5)))), [0_usize; 4]);
-    }
-
-    // The HashAgg route that covers the HashAgg's parent Projection: after
-    // the serial HashAgg's two chunks, the chunk of the HashAgg's output
-    // the native ProjectionExec takes at Open on its serial path; none on
-    // its parallel path.
-    #[test]
-    fn a_hash_agg_route_takes_the_chunk_of_its_covered_serial_projection() {
-        let statement = crate::StatementMemory::default();
-        let (_, meta) = fixture(&statement);
-        // The HashAgg's output: other types than its child's.
-        let agg = window_meta(&meta);
-        let counts = Arc::new(Counts::default());
-        for workers in [0, 3] {
-            let routed = Arc::new(DrawnPool::default());
-            let child = ChildRows::new(&pooled_meta(&routed, &meta), &counts, 0);
-            let mut chunks =
-                crate::driver::physical_builder::tiforth_sql_count::hash_agg_route_chunks(
-                    None,
-                    &pooled_meta(&routed, &agg),
-                    Some((&pooled_meta(&routed, &agg), workers)),
-                );
-            let read = chunks.take_read(&child);
-            let held = chunks.take_held(&child);
-            drop((read, held));
-            let native = Arc::new(DrawnPool::default());
-            let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
-            // The serial HashAgg's `childResult` and `tmpChkForSpill`.
-            let hash_agg = (child.new_chunk(), child.new_chunk());
-            // Its parent, over the HashAgg's output.
-            let output = ChildRows::new(&pooled_meta(&native, &agg), &counts, 0);
-            let mut projection = projection(&agg, Box::new(output), &statement, workers);
-            run(projection.as_mut());
-            drop(hash_agg);
-            assert_eq!(routed.draws(), native.draws(), "workers {workers}");
-            assert_eq!(
-                routed.draws().len(),
-                2 + usize::from(workers == 0),
-                "workers {workers}"
-            );
-        }
     }
 
     // The fused Selection + Projection over a recursive CTE's delta: each

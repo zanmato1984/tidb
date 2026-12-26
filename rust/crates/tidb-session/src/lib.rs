@@ -3695,6 +3695,12 @@ mod tests_global_vars;
 #[cfg(test)]
 mod tests_grants;
 #[cfg(test)]
+mod tests_aggregate_keys;
+#[cfg(test)]
+mod tests_aggregate_values;
+#[cfg(test)]
+mod tests_group_concat;
+#[cfg(test)]
 mod tests_harvested_relation_engine;
 #[cfg(test)]
 mod tests_hash_agg_child;
@@ -3718,6 +3724,8 @@ mod tests_join_predicate_placement;
 mod tests_join_reorder_cost;
 #[cfg(test)]
 mod tests_json;
+#[cfg(test)]
+mod tests_json_approx;
 #[cfg(test)]
 mod tests_mem_quota;
 #[cfg(test)]

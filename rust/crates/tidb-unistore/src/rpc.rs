@@ -100,8 +100,9 @@ pub type UnistoreRPCClientSendHook = Arc<dyn Fn(&dyn Request) + Send + Sync>;
 /// A test's hook on each coprocessor response before the client receives
 /// it, as a Go test's hijacking client sees it (#refine:#172: a test zeroes
 /// the response's durations so its memory does not depend on the machine's
-/// speed).
-pub type UnistoreCopResponseHook = Arc<dyn Fn(&mut coprocessor::Response) + Send + Sync>;
+/// speed), with the request it answers. The store is not locked meanwhile.
+pub type UnistoreCopResponseHook =
+    Arc<dyn Fn(&coprocessor::Request, &mut coprocessor::Response) + Send + Sync>;
 
 /// Go `RPCClient`, addressed to one store (client-rust hands out a client
 /// per store address; Go checks the address per request).
@@ -516,7 +517,7 @@ impl tikv_client::tikv::Client for RpcClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(hook) = hook {
-                hook(&mut response);
+                hook(request, &mut response);
             }
             return Ok(Box::new(response));
         }

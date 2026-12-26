@@ -732,15 +732,13 @@ fn plan_final_calls(plan: &mut PhysicalPlan) {
 /// rebuilds, carry this plan and plan nothing; see
 /// [`tidb_expr::plan_tiforth_calls_for_execution`] for why a cached plan is
 /// planned again for each execution. `statement` is the executing
-/// statement, `enabled` its TiForth switch, which plans on a node with
-/// TiForth off too. An error is internal: the execution fails with it.
+/// statement. An error is internal: the execution fails with it.
 pub fn plan_tiforth_calls_for_execution(
     plan: &mut PhysicalPlan,
     statement: &dyn tidb_exprctx::Columns,
-    enabled: bool,
 ) -> Result<(), String> {
-    if tidb_expr::plans_execution_calls(enabled) {
-        plan_execution_calls(plan, statement, enabled)?;
+    if tidb_expr::plans_tiforth_calls() {
+        plan_execution_calls(plan, statement)?;
     }
     Ok(())
 }
@@ -748,34 +746,29 @@ pub fn plan_tiforth_calls_for_execution(
 fn plan_execution_calls(
     plan: &mut PhysicalPlan,
     statement: &dyn tidb_exprctx::Columns,
-    enabled: bool,
 ) -> Result<(), String> {
     match plan {
         PhysicalPlan::Projection(projection) => {
-            tidb_expr::plan_tiforth_calls_for_execution(&mut projection.exprs, statement, enabled)?;
+            tidb_expr::plan_tiforth_calls_for_execution(&mut projection.exprs, statement)?;
         }
         PhysicalPlan::Selection(selection) => {
-            tidb_expr::plan_tiforth_calls_for_execution(
-                &mut selection.conditions,
-                statement,
-                enabled,
-            )?;
+            tidb_expr::plan_tiforth_calls_for_execution(&mut selection.conditions, statement)?;
         }
         PhysicalPlan::CTE(cte) => {
-            plan_execution_calls(cte.seed_plan.as_mut(), statement, enabled)?;
+            plan_execution_calls(cte.seed_plan.as_mut(), statement)?;
             if let Some(recursive) = cte.recur_plan.as_deref_mut() {
-                plan_execution_calls(recursive, statement, enabled)?;
+                plan_execution_calls(recursive, statement)?;
             }
         }
         PhysicalPlan::Dml(dml) => {
             if let Some(select_plan) = dml.select_plan.as_deref_mut() {
-                plan_execution_calls(select_plan, statement, enabled)?;
+                plan_execution_calls(select_plan, statement)?;
             }
         }
         _ => {}
     }
     for child in plan.base_mut().children_mut() {
-        plan_execution_calls(child, statement, enabled)?;
+        plan_execution_calls(child, statement)?;
     }
     Ok(())
 }

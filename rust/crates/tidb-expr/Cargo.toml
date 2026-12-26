@@ -18,10 +18,6 @@ tiforth-binding = ["dep:tiforth-expression", "dep:tiforth-functions", "dep:tifor
 # TiForth route checks that each call planned while it was built plans the same
 # when it is bound.
 tiforth-plan-check = []
-# Test builds only (`tidb-executor/tiforth-count-test`): the diagnostic traces
-# a run reads through environment variables (`TIDB_TIFORTH_EXECUTION_TRACE`).
-# A build without it neither reads nor names them.
-test-util = []
 
 [dependencies]
 tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }

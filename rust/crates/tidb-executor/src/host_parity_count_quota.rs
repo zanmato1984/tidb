@@ -42,7 +42,7 @@ fn execute(fixture: &Fixture, spec: &Value, cap: i64, selected: bool) -> Value {
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
     let opened = events
         .iter()
-        .filter(|event| event.starts_with("TiForth experimental SQL COUNT opened "))
+        .filter(|event| event.starts_with("TiForth experimental SQL HashAgg opened "))
         .count();
     assert_eq!(opened, usize::from(selected), "{events:?}");
     #[cfg(feature = "tiforth")]
@@ -179,11 +179,8 @@ impl Tasked {
         self.events.iter().any(|event| event.starts_with(needle))
     }
 
-    /// The key-only COUNT's route opened: alone, or with the Projection that
-    /// orders its outputs in its segment.
     fn opened_count(&self) -> bool {
-        self.opened("TiForth experimental SQL COUNT opened ")
-            || self.opened("TiForth experimental SQL CountProjection opened ")
+        self.opened("TiForth experimental SQL HashAgg opened ")
     }
 
     fn event(&self, prefix: &str) -> Option<&str> {
@@ -234,9 +231,9 @@ fn tasked_spill(
     let spec = json!({"spill": spill, "blacklist": ["count"], "chunk_rows": 32, "max_chunk_rows": TASKED_MAX_CHUNK});
     let ctx = statement(&fixture.store, &spec, fixture.session.statement(), false)
         .with_hashagg_concurrency(workers.0, workers.1);
+    let ctx = super::natively(ctx, native);
     assert_eq!(ctx.hashagg_concurrency(), workers);
     let memory = ctx.statement_memory();
-    let _native = native.then(|| crate::driver::begin_native_fixture(&fixture.session));
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     let outcome = collect_query(
@@ -327,13 +324,10 @@ const TASKED_DISTINCT: &str =
 
 /// #refine:#49 B2 PR4: the COUNT/HashAgg route at the native HashAgg's
 /// partial workers, resident and with the native parallel spill
-/// (`spilling`), returns the native rows. Run with
-/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
+/// (`spilling`), returns the native rows.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the COUNT route switch set"]
 fn count_route_at_native_partial_workers() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, dir) = tasked_fixture("count_tasks/route");
     let normal = 1 << 30;
     let native = tasked(
@@ -547,13 +541,10 @@ fn count_route_at_native_partial_workers() {
 /// #refine:#49 B2 PR4: native parallel DISTINCT registers no spill action,
 /// so the route takes it under temporary storage too and runs resident at
 /// the partial workers: over the quota CANCEL fails with 8175 as natively,
-/// and LOG runs on to the native rows. Run with
-/// `TIDB_TIFORTH_ENABLED=on`, one test thread.
+/// and LOG runs on to the native rows.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the COUNT route switch set"]
 fn count_route_parallel_distinct_over_quota() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let (fixture, _dir) = tasked_fixture("count_tasks/distinct");
     let normal = 1 << 30;
     let native = tasked(

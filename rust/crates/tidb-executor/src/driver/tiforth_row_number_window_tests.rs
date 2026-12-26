@@ -1,17 +1,14 @@
 //! ROW_NUMBER over the ordered TiKV reader (#refine:#36): the shapes the
-//! window route now takes, each run with the window switch on against the
-//! same statement with every switch off (the native window), and the shapes
+//! window route now takes, each run with the TiForth switch on against the
+//! same statement with it off (the native window), and the shapes
 //! it still leaves native.
 //!
-//! Each routed statement must open the window route (`SqlPush` at the
-//! Window's plan id) and return the native rows in the native order. Each
+//! Each routed statement must open the window route (its root the Window)
+//! and return the native rows in the native order. Each
 //! declined one must open the native window with the switch on and return
 //! the same rows. Every statement ends with no statement memory charged.
 use super::*;
 use tidb_datatype::Datum;
-
-const OFF: &[Route] = &[];
-const WINDOW: &[Route] = &[Route::Window];
 
 /// Rows per table: three reader chunks of 32 and a short one, so pages
 /// cross partition boundaries.
@@ -245,22 +242,14 @@ struct Run {
 impl Run {
     /// The window route's opens at the Window.
     fn routed(&self) -> bool {
-        let prefix = format!("open_plan {} ", self.window);
-        self.events.iter().any(|event| {
-            event
-                .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.ends_with("::SqlPush"))
-        })
+        let open = format!("open_plan {} Window tiforth", self.window);
+        self.events.contains(&open)
     }
 
     /// The native window's opens at the Window.
     fn native(&self) -> bool {
-        let prefix = format!("open_plan {} ", self.window);
-        self.events.iter().any(|event| {
-            event
-                .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.contains("tidb_executor_windows::"))
-        })
+        let open = format!("open_plan {} Window native", self.window);
+        self.events.iter().any(|event| event.starts_with(&open))
     }
 }
 
@@ -312,8 +301,8 @@ impl Fixture {
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    fn run(&self, sql: &str, grants: &[Route]) -> Run {
-        let ctx = self.ctx().with_tiforth_enabled(!grants.is_empty());
+    fn run(&self, sql: &str, switch: bool) -> Run {
+        let ctx = self.ctx().with_tiforth_enabled(switch);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -322,7 +311,7 @@ impl Fixture {
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let window = window_id(&physical).unwrap_or_else(|| panic!("{sql}: no Window"));
         let (rows, events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(&ctx, grants);
+            let state = query_build_state(&ctx);
             let mut executor = build_root(&physical, &self.catalog, &ctx, state)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
@@ -356,7 +345,7 @@ impl Fixture {
         }
     }
 
-    /// Runs `sql` native and with the window switch on: the same rows, and
+    /// Runs `sql` with the TiForth switch off and on: the same rows, and
     /// the route taken exactly when `routed`. Returns the rows.
     fn compare(&self, case: &str, sql: &str, routed: bool) -> Vec<Vec<Datum>> {
         self.compare_rows(case, sql, routed, ROWS)
@@ -364,13 +353,13 @@ impl Fixture {
 
     /// [`Self::compare`] of a statement returning `rows` rows.
     fn compare_rows(&self, case: &str, sql: &str, routed: bool, rows: usize) -> Vec<Vec<Datum>> {
-        let native = self.run(sql, OFF);
+        let native = self.run(sql, false);
         assert!(
             native.native() && !native.routed(),
             "{case}: switch off: {:#?}",
             native.events
         );
-        let on = self.run(sql, WINDOW);
+        let on = self.run(sql, true);
         assert_eq!(on.routed(), routed, "{case}: routed: {:#?}", on.events);
         assert_eq!(on.native(), !routed, "{case}: native: {:#?}", on.events);
         assert_eq!(on.rows.len(), rows, "{case}");

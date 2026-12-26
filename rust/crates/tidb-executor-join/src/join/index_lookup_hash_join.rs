@@ -552,6 +552,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         if let Ok(chk) = self.resource_rx.try_recv() {
             return Some(chk);
         }
+        #[cfg(feature = "test-util")]
         let _waiting = super::join_chunk_waits::Waiting::enter(self.shared.memory.stmt_tracker());
         crossbeam_channel::select! {
             recv(self.resource_rx) -> chk => chk.ok(),

@@ -48,7 +48,7 @@ tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }
 
 [features]
-test-util = []
+test-util = ["tidb-variable/test-util"]
 
 [lints]
 workspace = true

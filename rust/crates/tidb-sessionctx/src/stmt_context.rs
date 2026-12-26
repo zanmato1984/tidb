@@ -3853,7 +3853,6 @@ impl StmtContext {
         let tmp_storage_on_oom = self.memory.tmp_storage_on_oom();
         let spill_storage = self.memory.configured_spill_storage();
         let mut memory = StatementMemory::new(quota, oom_action, self.connection_id.unwrap_or(0))
-            .with_tiforth_enabled(self.memory.tiforth_enabled())
             .with_tmp_storage_on_oom(tmp_storage_on_oom);
         if let Some(storage) = spill_storage {
             memory = memory.with_spill_storage(storage);
@@ -3934,7 +3933,7 @@ impl StmtContext {
 
     /// This statement with its TiForth switch `enabled`. Set it before the
     /// statement is planned: a plan is cut for the switch it is planned with.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(feature = "test-util")]
     #[must_use]
     pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
         self.memory = self.memory.clone().with_tiforth_enabled(enabled);
@@ -6705,12 +6704,6 @@ impl StmtContext {
             .len()
     }
 
-    /// Detail slots available to this statement's local diagnostic handler.
-    #[must_use]
-    pub fn remaining_warning_slots(&self) -> usize {
-        MAX_WARNING_COUNT.saturating_sub(self.warning_count())
-    }
-
     /// Go `StatementContext.TruncateWarnings`: drops the warnings recorded
     /// after the first `start`, for work that is redone from that point.
     pub fn truncate_warnings(&self, start: usize) {
@@ -8204,15 +8197,5 @@ pub const fn scanner_sql_mode(mode: tidb_mysql::SqlMode) -> tidb_lexer::SqlMode 
         ignore_space: mode.has_ignore_space_mode(),
         pipes_as_concat: mode.has_pipes_as_concat_mode(),
         strict_mode: mode.has_strict_mode(),
-    }
-}
-
-impl StmtContext {
-    pub fn row_parity_local_warnings(&self, offset: usize) -> Vec<SqlWarn> {
-        let warnings = self
-            .warnings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        warnings.iter().skip(offset).cloned().collect()
     }
 }

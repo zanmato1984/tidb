@@ -1,23 +1,20 @@
-# Planned Rust TiDB projection and selection
+# Rust TiDB projection and selection binding
 
-_Moved from TiForth `experiments/catalog-host/README.md` at 7a45c7b4, where this adapter was applied by `prepare.sh` at prepare time. The code now lives in this branch's commit; see [the adapter README](../README.md)._
+At the end of physical planning the adapter cuts the plan into segments
+(`tidb-executor/src/driver/tiforth_segments.rs`). A segment is a chain of
+Selections, Projections, Limits and at most one HashAgg that TiForth runs as
+one fragment. The segment reads the native executor below it. The planner has
+decided the pushdown before the cut, and the adapter does not change it.
 
-The TiForth adapter binds computed projections in the Rust TiDB physical planner. It handles a root Projection over an
-ordinary serial TableReader. Each projected term must be a bound column
-or an eligible expression built from supported signatures; at least one
-term must be computed. The shared catalog binds integer `<` and `>`
-with both operands' signedness, Boolean `AND`, the four LOCATE overloads,
-and the conversions described below. Result count,
-order, repeated columns and repeated operands come from the physical plan.
-For example, both `SELECT b, a < b, b FROM t` and
-`SELECT b < a, c, a < b, a FROM t` use the same adapter. The complete
-physical projection must bind before TiForth can open it. If a resolved
-output or any of its operands cannot bind, Rust TiDB builds the native
-projection. Once TiForth opens the projection, execution errors follow the
-ordinary SQL result path.
+A node joins a segment only when it binds as a whole. If an expression or one
+of its operands cannot bind, Rust TiDB builds the native executor for that
+node and records the reason. Result count, order, repeated columns and
+repeated operands come from the physical plan. Once TiForth opens a segment,
+execution errors follow the ordinary SQL result path.
 
-Rust TiDB's scalar-function constructor offers its resolved tipb signature,
-post-coercion operand types and call options to the shared catalog. The node
+Before the cut, `plan_tiforth_calls` offers each call of these nodes to the
+shared catalog: its resolved tipb signature, its operand types after coercion
+and its call options. The expression node
 retains the resulting `BoundFunction` across planner clones. A parent reads
 its logical result type from that binding.
 Once physical slots are known, `tidb_expr::tiforth_binding::attach` walks
@@ -30,13 +27,12 @@ Native result names, display widths and wire nullability remain TiDB's.
 The physical BP channel runs a demand-driven source, the compiled product
 pipe, and a result sink. The host retains its reader and MySQL writer, including
 the conversion from Arrow Boolean to native signed integer or NULL. Plan IDs,
-Chunk conversion, statement allocation and tracing stay in this host adapter;
-the SQL query shapes live in the verification fixture, not the library.
+Chunk conversion, statement allocation and tracing stay in this host adapter.
 
 ## Execution statistics for routed queries
 
-An eligible SELECT can use the enabled Projection, Selection, push,
-COUNT, grouped HashAgg and StreamAgg routes while the session collects
+An eligible SELECT can use the enabled Projection, Selection, COUNT,
+grouped HashAgg and StreamAgg routes while the session collects
 execution information. EXPLAIN ANALYZE of the query applies the same route
 selection. Plain EXPLAIN still builds an unopened plan. The host switch does
 not change the other eligibility checks, including the storage requirements
@@ -74,7 +70,7 @@ native order, with the same capacities, except in the case below.
   chunk only from TiForth's rows at the Next that returns it, so the same
   chunk returns unwritten and the next statement's first 8-byte column has no
   capacity. The test `tests_window_pool` pins this difference
-  (`LIMIT_PIPELINED`) and measures the next statement's memory against native.
+  (`LIMIT_PIPELINED`).
 - For a pipelined window over a RANGE frame with both edges bounded, the
   route makes native's fetches by asking native's own RANGE edge code
   (`RangeFrameWindowProcessor`) at the points where native's Next asks it,
@@ -124,14 +120,16 @@ The external-UDF function registry adds only `Registry`.
 | `FieldType` | | The declared field type has no shared mapping. |
 | `ColumnSlot` | `Index`, `Virtual`, `Identity`, `Declaration` | The column is not the matching reader slot. |
 | `CallNotPlanned` | `Unplanned`, `Unspecified`, `FloatAsString`, `Declaration`, `CallOption`, `Arity`, `Operand`, `OperandContract`, `Result`, `Diagnostic` | A host check did not offer the call, or the planned call no longer matches its operands. |
-| `CatalogRejected` | | The shared catalog refused the call. Selection still returns SQL error 1235. Projection stays native. |
+| `CatalogRejected` | | The shared catalog refused the call. The node stays native. |
 | `Registry` | | A registered native function did not bind (external-UDF registry). |
 | `ExpressionVariant` | | The expression kind has no bound form. |
 | `ResultIncompatible` | | The bound result type or nullability differs from the host field. |
 
-When an enabled stage falls back for one of these
-reasons, the adapter logs one line. The `sql_proof_trace!` form, which the
-host unit suite records as an event, is (from `declared/catalog_refusal_detail`):
+When an enabled stage falls back for one of these reasons, the adapter emits
+one `tracing::info!` event with the fields `stage`, `reason`, `rule`, `path`
+and `node`, and for `CatalogRejected` also the resolved `signature`, the
+catalog's `cause` and the `error` text. The host unit suite records the same
+refusal as this text (from `declared/catalog_refusal_detail`):
 
 ```text
 TiForth experimental SQL Projection fallback reason=CatalogRejected path=1 node="eq(cast(test.declared_reals.f, var_string(87)), 12.35)" signature=eqstring cause=TypeMismatch error="TiForth does not support the resolved call eqstring with these types or call options"
@@ -144,170 +142,62 @@ Projection retries the standalone adapter; each retry logs its own refusal.
 Binding can move a literal's bytes, so the logged node text is rendered from
 the plan node's untouched expressions.
 
-The same refusal is a `tracing::info!` event with the fields `stage`,
-`reason`, `rule`, `path` and `node`, and for `CatalogRejected` also the
-resolved `signature`, the catalog's `cause` and the `error` text.
-
 A DECIMAL constant binds at exactly its declared scale. A stored value with
 fewer fractional digits is padded. One with more digits is
 `ScaleExceedsDeclared`. A coefficient with more digits than the declared
 precision is `PrecisionOverflow`. A DECIMAL NULL is a typed NULL. Native
 DECIMAL results of the external-UDF registry use the same rule.
 
-## Run the native fixture
-
-The [Rust TiDB host unit suite](https://github.com/zanmato1984/tiforth/blob/7a45c7b44824175acc97393dc811057c7ee71d4d/experiments/host-parity/host-tests/tidb/README.md) creates the catalog and tables in memory, runs each SQL statement through the host physical planner, and drains its record set. The group runner uses jemalloc for the SQL corpus and runs focused statement-memory checks with the system allocator.
-
 ## LOCATE and the statement that owns its diagnostics
-
-The SQL host suite exercises the statement diagnostics. The [expression unit tests](https://github.com/zanmato1984/tiforth/blob/7a45c7b44824175acc97393dc811057c7ee71d4d/tests/locate/README.md) cover the underlying functions.
 
 The binding uses the planner's selected byte/character signature, call
 collation and explicit child casts. `FromBinary` takes its storage charset
 from the result field, and `ToBinary` takes it from the input field.
-Mixed operands in the source tests
-include signed/unsigned integers, DOUBLE and civil DATETIME converted to
-strings, plus a string position converted to signed integer. A column
+Integer, DOUBLE and DATETIME operands become strings through the planner's
+casts, and a string position becomes a signed integer. A column
 `COLLATE` can re-label existing bytes without padding or transcoding.
-Returning a plausible position is not proof that any of these paths ran:
-the verifier matches native rows, MySQL field definitions and ordered
-conditions, and checks the executed fragment against the physical plan.
 
 `INSERT … SELECT` keeps its real TiDB write executor. Only the eligible
-SELECT source uses the projection. A third-page failure must roll back
-the preceding successful pages. The same bad position generates a warning
+SELECT source uses the projection. A failure on a later page rolls back
+the pages before it. The same bad position generates a warning
 in strict SELECT, an error in strict INSERT, and a warning in INSERT IGNORE.
-For how these typed fixtures were derived, see the
-[function-porting guide](https://github.com/zanmato1984/tiforth/blob/7a45c7b44824175acc97393dc811057c7ee71d4d/docs/function-porting.md).
 
-## WHERE consumer of the same planned expression
+## Selection and Projection in one segment
 
-The host switch also enables a
-planned Boolean predicate in a SELECT's local Selection over the same eligible
-reader. The Selection may be the root or the immediate child of a root
-direct-column Projection. For `SELECT id FROM t WHERE a < b`, Rust TiDB still
-opens its ordinary Projection: it maps the filtered reader columns to `id` and
-retains native names, order, repeated slots and MySQL metadata. TiForth
-owns the predicate, not the outer projection. Its trace reports the Selection
-and reader IDs and the Selection's output width, not the wire result width.
+If the optimizer splits a WHERE conjunction into several conditions, the
+expression bridge attaches the planned children and keeps the order of the
+conditions. A condition that is not Boolean uses the shared SQL truth
+conversion. A refused condition leaves the whole Selection native.
 
-Projection and Selection both accept `(a < b) AND (c < d)`. If the
-optimizer splits a WHERE conjunction into multiple physical conditions, the
-expression bridge attaches the planned children and preserves the physical
-predicate list. Non-Boolean roots use the shared SQL truth conversion.
-An unsupported child leaves the entire predicate native. The
-same TiForth function produces values and validity for both consumers. The
-wire fixture projects the result alongside its row ID for all nine SQL
-truth-value pairs, filters the same data, and checks the pushed plan with
-the ordinary optimizer before forcing a local Selection.
+The Selection pipe compiles each condition once with `tiforth-expression` and
+evaluates it on each new input batch. A later condition runs only over the
+rows that passed the one before it. FALSE and NULL never pass. When every row
+of a batch is rejected, the pipe asks for another batch. Rust TiDB uses
+`with_compacted_survivors`. A single run of passing rows shares the input
+buffers. Two or more separate runs on one input page produce one batch in
+input order, charged to the host allocator.
 
-The adapter does not change pushdown. In the normal TiKV-pushed plan there
-is no local Selection to replace. A reader with another pushed operator,
-an unsupported parent expression, unsupported predicate or operand type,
-and a disabled host switch all retain native execution. The INSERT test above
-concerns its query source, not replacement of a write operator.
+A Projection above the Selection evaluates each batch of survivors without a
+host Chunk between the two. The native writer produces MySQL fields and rows.
+Native RU metrics count the width of the Selection's input even when the
+output width differs.
 
-[The Selection pipe](https://github.com/zanmato1984/tiforth/blob/157df6a70bd247e95709b90ea15a33013e7975e6/crates/tiforth-operator/src/selection.rs) compiles
-the attached `BoundExpression` once with
-`tiforth-expression`. It evaluates the predicate directly on each new input
-through the dense RecordBatch view used by Projection; it consumes the
-evaluator's Boolean values and validity without projecting a field.
-Successive predicates run only over the prior predicate's surviving rows. At DOP 1, the pipe requests another batch when every row
-is rejected. For batched filtering, Rust TiDB opts into
-`with_compacted_survivors` on both pull and push. A single TRUE run
-shares the input buffers. Two or more disjoint runs on one input page
-produce one batch in input order, charged to the host allocator.
-A rejected tail still defers the next child read when the parent fills.
-The row-at-a-time path preserves the order of diagnostics. FALSE and
-NULL never pass.
+A full parent chunk ends the `Next`: no further batch is read before the next
+`Next` asks for rows.
 
-The MySQL verifier runs the exact projected-ID query in four databases that
-differ only in their operand declarations. After checking ordinary pushdown,
-it uses TiDB's expression pushdown blacklist to obtain the local physical
-Selection. It compares ordered IDs and raw column definitions with native SQL,
-matches each Selection and reader to EXPLAIN, and checks progress past whole
-rejected pages including an all-UNKNOWN result. The serial scan is a fixture
-for order preservation, not a SQL ordering guarantee without ORDER BY.
+## Running a fragment for the result writer
 
-From the TiForth workspace, run the Selection regression through the pinned
-BP executor with scripted sources and sinks.
+Fragments and windows run their BP pipelines on the adapter's statement
+runner (`tidb-executor/src/driver/tiforth_sql_run.rs`). A text statement and
+a prepared one run the same way.
 
-```sh
-cargo test --locked -p tiforth-operator --test selection_binding
-```
+A fragment has as many tasks as the native ProjectionExec it stands for has
+workers, but one with a Limit, without a Projection, or with a call that
+needs the session in row order. With one task it reads its child only while
+the writer waits in `Next`, as a serial native executor does. With several
+tasks the workers read ahead of the writer, and the pages leave in input
+order, as from the native ProjectionExec's workers.
 
-It covers terminal input, source and sink errors, three sink parks on separate
-runs of a single input, zero-copy output, exact mask allocations across resume,
-and host allocation refusal after a delivered prefix. The product pipe lives in `tiforth-operator`.
-The Rust TiDB adapter owns physical plan matching and tracing.
-
-## Local Selection followed by computed Projection
-
-With TiForth enabled, a root computed Projection above an eligible local
-Selection can replace the pair. The native builder decides pushdown first;
-it builds one unopened reader and keeps that reader on any fallback. Both
-operators must bind, and Selection must forward the reader's field identities,
-types and order unchanged. A direct-column parent still follows the separate
-Selection-only route described above.
-
-At DOP 1, the reader, Selection, Projection and pull sink share one BP
-channel. Projection evaluates each batch of survivors without an intermediate
-host Chunk. The native writer produces MySQL fields and rows. Native RU
-metrics count the selected input width even when the output width differs.
-
-When a full parent chunk ends at the child batch boundary, the writer
-releases the copied page before reading one more batch. For a batched
-Selection under Projection, this read stops after Selection. Any survivors
-stay with Selection until the next `Next` resumes the pipe and runs
-Projection. Closing the run releases a parked batch even when the caller
-never asks for more rows.
-
-The host tests exercise the 32-row rejected prefix, empty inputs, partial pushdown, repeated output slots and the prepared cursor. They check rows, output metadata, fragment events and statement diagnostics. The platform-allocator build also tests the native fallback. Evidence for TCP flush ordering from the retired server fixture is available in the [original run notes](https://github.com/zanmato1984/tiforth/blob/b10c44336a08316444dbb932781f76528b793ee8/experiments/catalog-host/README.md#local-selection-followed-by-computed-projection).
-
-## A once-started SELECT with bounded result delivery
-
-The native SQL push and window bindings run their BP pipelines on the
-adapter's statement runner (`tidb-executor/src/driver/tiforth_sql_run.rs`),
-as the pull route does.
-
-The push route handles an ordinary SELECT at BP compute DOP 1 with a
-local Selection, optional positive zero-offset Limit, and a computed Projection.
-The host attaches its already-bound expressions. Reporting expressions keep
-their existing execution paths. The result outlet belongs to the host. It
-holds one accepted Arrow batch. A producer with another batch parks on the
-ready-task pool until the writer frees that slot. Writer calls consume accepted
-rows, including any remainder of a batch. Each open creates a cancellation scope shared by its readers. A KILL on the active statement signals this scope while the
-writer is idle. Close cancels a pending read before joining the producer.
-An upstream read or compute error follows any batch already accepted by the
-outlet. Closing the result or explicitly cancelling a query can discard it.
-
-The wire fixture runs this query over 448 rows, with no matches in the first
-32 rows. The sparse matches include a NULL projected value and the tenth
-qualifying row cuts through a run of matches.
-
-```sql
-SELECT b AS kept_b, a < b AS comparison
-FROM sparse_rows WHERE a < 0 LIMIT 10;
-```
-
-The bounded SQL unit test checks this query, ordered and unordered controls, prepared statements, cursor fetches and the native platform fallback. Rust TiDB’s executor component tests cover full output queues, cancellation, failed reads and partial output. See the [bounded test](../../rust/crates/tidb-executor/src/host_parity_bounded.rs) and the [native component test entry](https://github.com/zanmato1984/tiforth/blob/7a45c7b44824175acc97393dc811057c7ee71d4d/experiments/host-parity/host-tests/tidb-components.sh).
-
-### Concurrent ranges behind one source
-
-For an unordered full scan of a table with a signed hidden row handle and no
-LIMIT, the push adapter can open two native TableReaders on the same statement
-snapshot. The experiment splits the handle domain at 256: the lower reader
-excludes the pivot and the upper reader includes it. This fixed split makes
-the boundary reproducible. Restricted scans and queries with LIMIT keep their
-single reader. A plan that requires ordered storage reads stays native.
-
-The BP data task group still runs at DOP 1. The source requests one page from
-each active reader on TiDB I/O workers. It hands pages to the single compute
-task, retaining at most one additional ready page after delivery. It starts
-another refill only after those pages have been consumed. The result writer
-continues to drain the same bounded outlet. On close, query cancellation or a
-read error, admitted reads retire before the host releases their resources.
-
-The in-process test inspects all 448 physical handles. It runs an unlimited SELECT with two BP tasks over one reader and then over two disjoint physical ranges. For each layout the host trace accounts for delivered pages and both tasks reaching EOF. The next LIMIT on the same catalog and store opens a serial group.
-
-The [previous server experiment](https://github.com/zanmato1984/tiforth/blob/b10c44336a08316444dbb932781f76528b793ee8/experiments/catalog-host/README.md#two-compute-tasks-on-the-tidb-ready-pool) recorded the original worker and wire observations.
+The rows before a row's compute error reach the writer before the error
+does. A failed read or a KILL fails the `Next` that waits. Close waits for
+the read that runs, as native does, and releases every charge of the run.

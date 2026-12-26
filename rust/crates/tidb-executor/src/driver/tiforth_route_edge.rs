@@ -20,22 +20,20 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 /// A TiForth route a node may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
-    /// The COUNT/aggregate route in its mode.
+    /// The HashAgg route.
     Count,
     Projection,
     Selection,
-    Push,
     HashJoin,
     Window,
     StreamAgg,
 }
 
 impl Route {
-    const ALL: [Route; 7] = [
+    const ALL: [Route; 6] = [
         Route::Count,
         Route::Projection,
         Route::Selection,
-        Route::Push,
         Route::HashJoin,
         Route::Window,
         Route::StreamAgg,
@@ -51,7 +49,6 @@ impl Route {
             Route::Count => 'C',
             Route::Projection => 'P',
             Route::Selection => 'S',
-            Route::Push => 'U',
             Route::HashJoin => 'J',
             Route::Window => 'W',
             Route::StreamAgg => 'A',
@@ -72,7 +69,6 @@ impl RouteSet {
         Route::Count,
         Route::Projection,
         Route::Selection,
-        Route::Push,
         Route::HashJoin,
     ]);
     /// The routes that reach every node of the statement's tree that is not
@@ -123,17 +119,10 @@ impl RouteSet {
     pub(super) const fn intersection(self, other: RouteSet) -> RouteSet {
         RouteSet(self.0 & other.0)
     }
-
-    /// The routes of `self` not in `other`.
-    #[cfg(test)]
-    #[must_use]
-    pub(super) const fn difference(self, other: RouteSet) -> RouteSet {
-        RouteSet(self.0 & !other.0)
-    }
 }
 
 impl std::fmt::Debug for RouteSet {
-    /// `CPSUJWA`, one letter per route, `.` for a route not in the set.
+    /// `CPSJWA`, one letter per route, `.` for a route not in the set.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for route in Route::ALL {
             let code = if self.contains(route) {
@@ -263,8 +252,7 @@ pub(super) enum Role {
     /// workers, so its fetcher thread pulls the child.
     HashAggChild { parallel: bool },
     /// A reader that a TiForth route builds and reads itself. Examples: the
-    /// window partition route's reader, the push route's second reader, and
-    /// the COUNT/aggregate route's reader.
+    /// window partition route's reader and the HashAgg route's reader.
     RouteReader,
     /// Child `index` of a native HashJoin. `v2`: the V2 join.
     HashJoin { index: usize, v2: bool },
@@ -303,7 +291,7 @@ pub(super) enum Role {
 /// | parent → child | grants |
 /// |---|---|
 /// | direct-column Projection → Selection | SELECTION |
-/// | direct-column Projection → Projection | SELECTION, PROJECTION, PUSH, HASHJOIN |
+/// | direct-column Projection → Projection | SELECTION, PROJECTION, HASHJOIN |
 /// | direct-column Projection → HashJoin | HASHJOIN, COUNT |
 /// | Projection → `build_projection_child` child that is a Limit | SELECTION if PROJECTION and SELECTION |
 /// | Projection → composed Selection | SELECTION if PROJECTION and SELECTION |
@@ -367,9 +355,10 @@ pub(super) fn child_edge(
     let mut grants = RouteSet::EMPTY;
     match (parent, role) {
         (PhysicalPlan::Projection(projection), Role::Child) => {
-            let direct = projection.exprs.iter().all(
-                |expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()),
-            );
+            let direct = projection
+                .exprs
+                .iter()
+                .all(|expr| matches!(expr, Expression::Column(_)));
             let to_selection = matches!(child, PhysicalPlan::Selection(_));
             let to_projection = matches!(child, PhysicalPlan::Projection(_));
             let to_join = matches!(child, PhysicalPlan::HashJoin(_));
@@ -382,7 +371,6 @@ pub(super) fn child_edge(
                     Route::Projection,
                     granted(Route::Projection) && direct && to_projection,
                 )
-                .with_if(Route::Push, granted(Route::Push) && direct && to_projection)
                 .with_if(
                     Route::HashJoin,
                     granted(Route::HashJoin) && direct && (to_projection || to_join),
@@ -605,8 +593,6 @@ struct Narrowed {
     dml_source: bool,
     /// A detached parallel Apply worker (`for_apply_worker`).
     apply_worker: bool,
-    /// Routes a test removed (`restrict_to`).
-    restricted: RouteSet,
 }
 
 #[cfg(feature = "tiforth")]
@@ -639,15 +625,6 @@ impl RoutePolicy {
         }
     }
 
-    /// Exercise individual grants in the edge matrix without exposing additional
-    /// routing controls to host applications.
-    #[cfg(test)]
-    pub(super) fn restrict_to(mut self, eligible: RouteSet) -> Self {
-        self.narrowed.restricted = self.routes.difference(eligible);
-        self.routes = self.routes.intersection(eligible);
-        self
-    }
-
     /// Detached parallel Apply workers only inherit routes with per-open binding support.
     pub(super) fn for_apply_worker(self) -> Self {
         Self {
@@ -669,9 +646,7 @@ impl RoutePolicy {
     /// (`for_statement`); should it happen, the receipt shows a gap.
     pub(super) fn missing(&self, route: Route) -> Option<(&'static str, &'static str)> {
         let n = &self.narrowed;
-        if n.restricted.contains(route) {
-            Some(("R55", "policy.test_restriction"))
-        } else if n.dml_source {
+        if n.dml_source {
             Some(("R10", "policy.dml_source"))
         } else if n.apply_worker {
             Some(("R13", "policy.apply_worker"))
@@ -785,15 +760,6 @@ mod missing_tests {
         let cases = [
             (
                 Narrowed {
-                    restricted: RouteSet::of(&[Route::Projection]),
-                    dml_source: true,
-                    ..all
-                },
-                Route::Projection,
-                ("R55", "policy.test_restriction"),
-            ),
-            (
-                Narrowed {
                     dml_source: true,
                     apply_worker: true,
                     ..all
@@ -835,16 +801,6 @@ mod missing_tests {
         assert_eq!(
             worker.missing(Route::HashJoin),
             Some(("R13", "policy.apply_worker"))
-        );
-        let restricted =
-            RoutePolicy::for_dml_source(true).restrict_to(RouteSet::of(&[Route::Selection]));
-        assert_eq!(
-            restricted.missing(Route::Projection),
-            Some(("R55", "policy.test_restriction"))
-        );
-        assert_eq!(
-            restricted.missing(Route::Count),
-            Some(("R10", "policy.dml_source"))
         );
     }
 }

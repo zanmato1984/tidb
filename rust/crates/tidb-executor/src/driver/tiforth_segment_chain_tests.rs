@@ -89,6 +89,15 @@ impl Run {
             .map_or(1, |(_, tasks)| tasks.parse().unwrap())
     }
 
+    /// The merge tasks of the HashAgg `node`.
+    fn merge_tasks(&self, node: &Row) -> usize {
+        let prefix = format!("TiForth BP aggregate={} merge_tasks=", node.node);
+        self.events
+            .iter()
+            .find_map(|event| event.strip_prefix(&prefix))
+            .map_or(1, |tasks| tasks.parse().unwrap())
+    }
+
     /// The RU of the hand-built layers. The native UNION ALL of [`SOURCE`]
     /// reads ahead on its own thread, so how many rows it charges below it
     /// when a LIMIT stops the chain depends on timing: 1 RU a row for its
@@ -103,8 +112,17 @@ impl Run {
     }
 }
 
+/// Set in the process that runs every case over rows
+/// ([`every_case_runs_without_chunk_rpc`]).
+const WITHOUT_CHUNK_RPC: &str = "TIDB_EXECUTOR_SEGMENTS_WITHOUT_CHUNK_RPC";
+
 impl Fixture {
     fn new() -> Self {
+        if std::env::var_os(WITHOUT_CHUNK_RPC).is_some() {
+            tidb_config::config_tree::config::update_global(|config| {
+                config.tikv_client.enable_chunk_rpc = false;
+            });
+        }
         let mut fixture = Self {
             catalog: tidb_infoschema_perfschema::mock_catalog(),
             store: Default::default(),
@@ -125,9 +143,7 @@ impl Fixture {
 
     fn ctx(&self, on: bool) -> crate::StmtContext {
         self.ctx_with(
-            // An aggregate without GROUP BY that may spill stays native (R31).
             crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
-                .with_tmp_storage_on_oom(false)
                 .with_tiforth_enabled(on),
         )
     }
@@ -170,15 +186,14 @@ impl Fixture {
         lower: &Schema,
         ctx: &crate::StmtContext,
     ) -> (Vec<Expression>, Schema) {
-        // Unplanned: a planned call holds the columns it was planned over.
-        let plan = tidb_expr::tiforth_binding::build_unplanned(|| {
-            self.plan(&format!("SELECT {list} FROM d"), ctx)
-        });
+        let plan = self.plan(&format!("SELECT {list} FROM d"), ctx);
         let PhysicalPlan::Projection(projection) = &plan else {
             panic!("{list}: no Projection: {plan:?}")
         };
         let mut exprs = projection.exprs.clone();
         for expr in &mut exprs {
+            // A planned call holds the columns it was planned over.
+            tidb_expr::tiforth_binding::unplan(expr);
             over(expr, lower);
         }
         (exprs, plan.schema().cloned().unwrap())
@@ -493,6 +508,29 @@ fn stacked<'r>(run: &'r Run, upper: &str, lower: &str) -> Vec<&'r Row> {
         .collect()
 }
 
+/// Every case of this module with `tikv-client.enable-chunk-rpc = false`:
+/// the store answers in rows, the reader decodes them into chunks, and the
+/// same nodes run on TiForth. The setting is the process's, so the cases run
+/// in another one.
+#[test]
+fn every_case_runs_without_chunk_rpc() {
+    if std::env::var_os(WITHOUT_CHUNK_RPC).is_some() {
+        return;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(format!("{module}::"))
+        .env(WITHOUT_CHUNK_RPC, "on")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && !stdout.contains("running 0 tests"),
+        "{stdout}\n{stderr}"
+    );
+}
+
 /// P over P, S over P, and P over S over P.
 fn shapes(
     lower: &'static str,
@@ -695,11 +733,11 @@ fn a_limit_hands_up_the_columns_its_plan_names() {
         assert!(!on.rows.is_empty());
         one_segment("picked", &on, layers.len() - 1);
     }
-    // Filtered on a column the Limit drops: the push route's.
+    // Filtered on a column the Limit drops.
     let on = fixture.sql_parity("SELECT v + 1 FROM t WHERE a > 2 LIMIT 5");
     let uppers = stacked(&on, "Projection", "Limit");
     assert_eq!(uppers.len(), 1, "{:?}", on.routes);
-    folded("push", &on, uppers[0]);
+    folded("picked", &on, uppers[0]);
     let sql = format!(
         "SELECT /*+ HASH_AGG() */ w, COUNT(v) FROM (SELECT v, w FROM {DERIVED} WHERE a > 2 LIMIT 1, 8) l GROUP BY w ORDER BY w"
     );
@@ -882,6 +920,25 @@ fn a_hash_agg_of_several_tasks_over_a_host_service_records_its_cut() {
     two_segments(sql, &on, aggregate(sql, &on), "segment.chain_session");
 }
 
+/// So does a member above an aggregate of several merge tasks.
+#[test]
+fn a_host_service_over_several_merge_tasks_records_its_cut() {
+    let sql = "SELECT /*+ HASH_AGG() */ w, @chain := MAX(v) FROM t GROUP BY w ORDER BY 1";
+    let mut fixture = Fixture::new();
+    for (workers, cut) in [((1, 1), false), ((3, 1), false), ((3, 2), true)] {
+        fixture.hashagg_concurrency = workers;
+        let on = fixture.sql_parity(sql);
+        let aggregate = aggregate(sql, &on);
+        assert_eq!(
+            aggregate_uppers(sql, &on).is_empty(),
+            cut,
+            "{sql} {workers:?}: {:?}",
+            on.routes
+        );
+        assert_eq!(on.merge_tasks(aggregate), workers.1, "{:?}", on.events);
+    }
+}
+
 /// The BIGINT to DECIMAL cast the planner adds below SUM and AVG and to the
 /// operands of `/` is TiForth's own and asks no host service: a HashAgg of
 /// several input tasks reads it in its segment, on all of them.
@@ -998,7 +1055,7 @@ fn a_member_above_a_hash_agg_fails_after_the_rows_before() {
     assert_eq!(before, all[..failing]);
 }
 
-/// A Limit over a HashAgg counts the rows of its one result task.
+/// A Limit over a HashAgg counts the rows of all its result tasks.
 #[test]
 fn a_limit_over_a_hash_agg_counts_its_result() {
     let mut fixture = Fixture::new();
@@ -1102,8 +1159,7 @@ fn several_tasks_answer_the_first_error() {
 }
 
 /// A Limit counts its rows in order, which several tasks do not keep: the
-/// Projection below or above it keeps its tasks in a segment of its own,
-/// unless the push route runs the two.
+/// Projection below or above it keeps its tasks in a segment of its own.
 #[test]
 fn a_limit_and_several_tasks_record_their_cut() {
     let mut fixture = Fixture::new();
@@ -1128,14 +1184,14 @@ fn a_limit_and_several_tasks_record_their_cut() {
         assert_eq!(on.tasks(layer(&on, 1)), 1, "{list}: {:?}", on.events);
     }
     fixture.root_only = Some("gt");
-    // The push route: it charges a LIMIT every survivor of its last batch
-    // (TiForth tidb-stream/parallel.py), so RU differs by one row.
+    // RU is not compared: this Limit has its rows before the last child
+    // chunk, and the Projection's workers read ahead.
     let sql = "SELECT v, a < b FROM t WHERE a > 2 LIMIT 9";
     let [off, on] = [false, true].map(|on| fixture.run_sql(sql, on));
     agree(sql, &off, &on);
     let uppers = stacked(&on, "Projection", "Limit");
     assert_eq!(uppers.len(), 1, "{:?}", on.routes);
-    folded(sql, &on, uppers[0]);
+    two_segments(sql, &on, uppers[0], "segment.chain_tasks");
     assert_eq!(
         stacked(&on, "Limit", "Selection").len(),
         1,
@@ -1258,26 +1314,44 @@ fn a_chain_reads_each_executions_parameter() {
             let mut fixture = Fixture::new();
             fixture.hashagg_concurrency = hashagg_concurrency;
             fixture.projection_concurrency = hashagg_concurrency.0 as f64;
-            each_executions_parameter(&fixture, sql, operator, below);
+            each_executions_parameter(&fixture, sql, [2, 40], operator, below);
         }
     }
 }
 
-fn each_executions_parameter(fixture: &Fixture, sql: &str, operator: &str, below: &str) {
+/// A prepared filter over no table: the Selection reads the one-row dual
+/// table, which has no columns, and one value drops its row.
+#[test]
+fn a_prepared_filter_over_the_dual_table_runs() {
+    let sql = "SELECT 1 WHERE ? > 0";
+    each_executions_parameter(&Fixture::new(), sql, [1, 0], "Projection", "Selection");
+}
+
+fn each_executions_parameter(
+    fixture: &Fixture,
+    sql: &str,
+    values: [i64; 2],
+    operator: &str,
+    below: &str,
+) {
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 46)
         .with_tmp_storage_on_oom(false);
     let environment = crate::PreparedPlanCacheEnvironment::default();
     let stmt = tidb_parser::parse(sql).unwrap();
     let execute = |on: bool| {
-        session.set_tiforth_enabled(on);
-        let ctx = fixture.ctx_with(session.statement());
+        let statement = || {
+            fixture
+                .ctx_with(session.statement())
+                .with_tiforth_enabled(on)
+        };
+        let ctx = statement();
         let plan = Arc::new(
             crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
         );
         ctx.statement_memory().finish_statement();
         let cache = crate::SessionPlanCache::default();
-        [2, 40].map(|value| {
-            let ctx = fixture.ctx_with(session.statement());
+        values.map(|value| {
+            let ctx = statement();
             let execution = plan
                 .bind(
                     &cache,

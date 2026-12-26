@@ -574,7 +574,6 @@ pub(crate) enum SigFields {
     /// read at build.
     Aes { mode: tidb_exprctx::BlockEncryptionMode },
     AdvisoryLock(AdvisoryCall),
-    DigestLookup,
     /// Native GETVAR and SETVAR signatures, which have no protobuf code.
     UserVariable {
         write: bool,

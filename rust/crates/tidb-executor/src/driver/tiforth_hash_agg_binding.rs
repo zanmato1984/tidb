@@ -2,26 +2,23 @@
 
 use super::super::tiforth_sql_projection as columns;
 use super::*;
-use crate::driver::physical_builder::tiforth_routes::{self, decline, OrDecline};
-use arrow_schema::SchemaRef;
+use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
+use arrow_schema::{ArrowError, SchemaRef};
 use tidb_datatype::Datum;
 use tidb_expr::tiforth_binding::{field_type, nullable, result_type};
-use tidb_proto::tipb::ScalarFuncSig;
-use tiforth_functions::aggregate::{AggregateCall, GroupConcat};
+use tidb_expression_aggregation::AggDescError;
+use tiforth_functions::aggregate::{AggregateCall, CutReport, GroupConcatArgument};
 use tiforth_host_binding::{
-    bind_aggregate, AggregateArgument, AggregateBinding, AggregateMode, Decline, ExprTypeId,
-    WireAggregate,
+    bind_aggregate, bind_approx_count_distinct, bind_approx_percentile, bind_group_concat,
+    bind_json_aggregate, AggregateArgument, AggregateBinding, AggregateMode, ExprTypeId,
+    RejectedValueText, WireAggregate, WireGroupConcat,
 };
 use tiforth_operator::{
-    hash_agg::{
-        GlobalGroupConcat, GlobalGroupConcatMode, HashAgg, HashAggColumn, HashAggOutput,
-        HashAggPlan, HashAggShape,
-    },
+    hash_agg::{HashAgg, HashAggColumn, HashAggOutput, HashAggPlan, HashAggShape},
     ordered_agg::{OrderedAgg, OrderedAggPlan},
-    ordering::SortDirection,
     scalar_agg::{ScalarAgg, ScalarAggEmptyInput, ScalarAggPlan},
 };
-use tiforth_types::{LogicalSchema, SqlKind, SqlType};
+use tiforth_types::{LogicalField, LogicalSchema, SqlType};
 
 #[derive(Clone)]
 pub(super) struct TypedAggregate {
@@ -37,13 +34,209 @@ pub(super) struct TypedAggregate {
     pub(super) declared_output: SchemaRef,
     /// Output positions and scales rounded only when writing the result Chunk.
     pub(super) decimal_output_scales: Box<[(usize, i32)]>,
+    /// The arguments and grouping keys that are no input column. The
+    /// aggregate binds them as the columns after `schema`'s.
+    pub(super) values: Option<InputValues>,
+}
+
+/// Why an aggregate does not bind.
+enum Unbound {
+    /// TiForth does not read or return one of its types yet, for the cause
+    /// the check noted. The aggregate runs natively.
+    Gap,
+    /// No plan has this shape.
+    Malformed(String),
+    /// Go raises this.
+    Raised(DriverError),
+}
+
+fn malformed(text: impl Into<String>) -> Unbound {
+    Unbound::Malformed(text.into())
+}
+
+/// No plan calls `function` with `what`.
+fn refused(function: &str, what: impl std::fmt::Display) -> Unbound {
+    malformed(format!("{function}: {what}"))
+}
+
+/// Values an aggregate reads that are the same on every row of one opening:
+/// constants, parameters and correlated columns. Each is an input column of
+/// the bound aggregate, after its child's.
+#[derive(Clone)]
+pub(super) struct InputValues {
+    /// The bound aggregate's whole input: the child's columns, then these.
+    pub(super) schema: SchemaRef,
+    /// The native type of each value.
+    pub(super) native: Arc<[FieldType]>,
+    values: Arc<[InputValue]>,
+}
+
+#[derive(Clone)]
+enum InputValue {
+    /// A constant's, or this execution's of a parameter or deferred constant.
+    Constant(Datum),
+    /// Read at each Open: an Apply writes the cell between them.
+    Correlated(tidb_expr::column::CorrelatedColumn),
+}
+
+impl InputValues {
+    /// The values of the opening that starts now.
+    pub(super) fn open(&self) -> Vec<Datum> {
+        self.values
+            .iter()
+            .map(|value| match value {
+                InputValue::Constant(value) => value.clone(),
+                InputValue::Correlated(column) => column.eval(),
+            })
+            .collect()
+    }
+}
+
+/// Whether `expression` has the type of an untyped NULL.
+fn untyped(expression: &Expression) -> bool {
+    let ty = expression.static_type();
+    ty.is_some_and(|ty| ty.code() == FieldTypeCode::Null)
+}
+
+/// The type an untyped NULL and a call over untyped NULLs, such as
+/// `MAX(NULL)`, have in TiForth. Each value of the native type is NULL.
+fn untyped_null() -> FieldType {
+    FieldType::new(FieldTypeCode::LongLong)
+}
+
+/// The type an untyped NULL has as the argument at `index` of `function`,
+/// which returns `result`: SUM, AVG, the variances and GROUP_CONCAT read the
+/// type they return, and the key of JSON_OBJECTAGG is a string.
+fn null_argument(function: &str, index: usize, result: &FieldType) -> FieldType {
+    match result.code() {
+        FieldTypeCode::Float | FieldTypeCode::Double => FieldType::new(FieldTypeCode::Double),
+        FieldTypeCode::NewDecimal | FieldTypeCode::VarString => result.clone(),
+        FieldTypeCode::Json
+            if function == tidb_expression_aggregation::names::JSON_OBJECTAGG && index == 0 =>
+        {
+            FieldType::new(FieldTypeCode::VarString)
+        }
+        _ => untyped_null(),
+    }
+}
+
+/// The type an aggregate reads a child column of type `ty` as, and returns
+/// for an output of that type. The coprocessor's half of `MAX(NULL)` returns
+/// an untyped NULL column.
+fn input_type(ty: &FieldType) -> Option<SqlType> {
+    match ty.code() {
+        FieldTypeCode::Null => field_type(&untyped_null()),
+        _ => field_type(ty),
+    }
+}
+
+/// The arguments and grouping keys [`lift_values`] took out of an aggregate.
+#[derive(Default)]
+struct Lifted {
+    expressions: Vec<Expression>,
+    values: Vec<InputValue>,
+    native: Vec<FieldType>,
+}
+
+impl Lifted {
+    /// Makes `expression` the input column of its value, where it is the same
+    /// on every row, as in an untyped NULL column; `first` is the first
+    /// position after the child's columns, and `null` the type of an untyped
+    /// NULL.
+    fn lift(
+        &mut self,
+        expression: &mut Expression,
+        null: &FieldType,
+        first: usize,
+        ctx: &crate::StmtContext,
+    ) -> Result<(), Unbound> {
+        let value = match &*expression {
+            Expression::Constant(constant) => InputValue::Constant(
+                constant
+                    .eval_in(ctx)
+                    .map_err(|error| Unbound::Raised(crate::ExecError::from(error).into()))?,
+            ),
+            Expression::CorrelatedColumn(column) => InputValue::Correlated(column.clone()),
+            Expression::Column(_) if untyped(expression) => InputValue::Constant(Datum::Null),
+            // Only a plan that EXPLAIN shows and nothing runs holds one.
+            Expression::ScalarSubQuery(_) => return Err(Unbound::Gap),
+            _ => return Ok(()),
+        };
+        let ty = expression.static_type();
+        let mut ty = ty
+            .ok_or_else(|| malformed(format!("{expression:?} has no type")))?
+            .clone();
+        if ty.code() == FieldTypeCode::Null {
+            ty = null.clone();
+        }
+        // A group key and the FIRST_ROW of it read one column. Constants of
+        // two types can be equal.
+        let seen = self
+            .expressions
+            .iter()
+            .zip(&self.native)
+            .position(|(seen, native)| seen.equal(expression) && native.equal(&ty));
+        let at = match seen {
+            Some(at) => at,
+            None => {
+                self.expressions.push(expression.clone());
+                self.values.push(value);
+                self.native.push(ty);
+                self.values.len() - 1
+            }
+        };
+        let mut column = Column::new(0, self.native[at].clone());
+        column.index = (first + at) as i64;
+        *expression = Expression::Column(column);
+        Ok(())
+    }
+}
+
+/// Takes the constant and correlated arguments and grouping keys out of
+/// `descriptors` and `groups`: each becomes an input column at `first` or
+/// after it. What an aggregate binds as a constant stays: a COUNT's row, the
+/// separator and texts of GROUP_CONCAT and the percentage of
+/// APPROX_PERCENTILE.
+fn lift_values(
+    descriptors: &mut [AggFuncDesc],
+    groups: &mut [Expression],
+    first: usize,
+    ctx: &crate::StmtContext,
+) -> Result<Lifted, Unbound> {
+    use tidb_expression_aggregation::names;
+
+    let mut lifted = Lifted::default();
+    for descriptor in descriptors {
+        if descriptor.base.ret_type.code() == FieldTypeCode::Null {
+            descriptor.base.ret_type = untyped_null();
+        }
+        let distinct = descriptor.has_distinct;
+        let (name, ret_type) = (&descriptor.base.name, &descriptor.base.ret_type);
+        let args = &mut descriptor.base.args;
+        let count = args.len();
+        for (index, argument) in args.iter_mut().enumerate() {
+            let constant = matches!(argument, Expression::Constant(_));
+            let bound = match name.as_str() {
+                names::COUNT => constant && !distinct,
+                names::GROUP_CONCAT => constant || index + 1 == count,
+                names::APPROX_PERCENTILE => index == 1,
+                _ => false,
+            };
+            if !bound {
+                let null = null_argument(name, index, ret_type);
+                lifted.lift(argument, &null, first, ctx)?;
+            }
+        }
+    }
+    for group in groups {
+        lifted.lift(group, &untyped_null(), first, ctx)?;
+    }
+    Ok(lifted)
 }
 
 fn slot(expression: &Expression) -> Option<usize> {
     match expression {
-        Expression::Column(column) if column.virtual_expr.is_none() => {
-            usize::try_from(column.index).ok()
-        }
+        Expression::Column(column) => usize::try_from(column.index).ok(),
         _ => None,
     }
 }
@@ -62,271 +255,197 @@ fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
 /// An aggregate argument as far as the shared binding reads it.
 fn aggregate_argument(argument: &Expression) -> AggregateArgument {
     match argument {
-        Expression::Constant(value)
-            if value.param_marker.is_none() && value.deferred_expr.is_none() =>
-        {
-            AggregateArgument::Constant {
-                null: value.value.is_null(),
-            }
-        }
+        Expression::Constant(value) => AggregateArgument::Constant {
+            null: value.value.is_null(),
+        },
         _ => slot(argument).map_or(AggregateArgument::Other, AggregateArgument::Column),
     }
 }
 
-pub(super) struct GroupConcatProof {
-    max_rows: usize,
-    input: GroupConcatInput,
-    max_len: u64,
-}
+/// A cut GROUP_CONCAT's error 1260, as `Error::native_error` reads it back
+/// from the run.
+#[derive(Debug)]
+pub(super) struct GroupConcatCut(pub(super) tidb_exprctx::EvalError);
 
-impl GroupConcatProof {
-    /// The aggregate binds TiForth's `GlobalGroupConcat`, which runs one
-    /// task (`tiforth_tasks`).
-    pub(super) fn binds_global_group_concat(&self) -> bool {
-        matches!(self.input, GroupConcatInput::OrderedColumn { .. })
+impl std::fmt::Display for GroupConcatCut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
     }
 }
 
-enum GroupConcatInput {
-    Projection(Vec<Option<usize>>),
-    OrderedColumn {
-        mode: GlobalGroupConcatMode,
-        id: i64,
-        max_bytes: usize,
-    },
-}
+impl std::error::Error for GroupConcatCut {}
 
-fn cast_width(expression: &Expression) -> Option<usize> {
-    let Expression::ScalarFunction(cast) = expression else {
-        return None;
-    };
-    let [input @ Expression::Column(column)] = cast.get_args() else {
-        return None;
-    };
-    let source = input.static_type()?;
-    let target = cast.ret_type.as_ref()?;
-    // This is the native decimal spelling of one signed BIGINT. A
-    // var_string(20) accommodates the sign plus every possible digit.
-    // Keep the native projection and use its value bytes as-is.
-    (column.virtual_expr.is_none()
-        && signed_bigint(source)
-        && cast.pb_code() == ScalarFuncSig::CastIntAsString
-        && target.code() == FieldTypeCode::VarString
-        && !target.is_array()
-        && target.flen() == 20
-        && matches!(result_type(target)?.kind, SqlKind::Binary(_)))
-    .then_some(20)
-}
-
-fn root_row_bound(plan: &PhysicalPlan) -> Option<usize> {
-    let (offset, count) = match plan {
-        PhysicalPlan::TopN(topn) if topn.partition_by.is_empty() => (topn.offset, topn.count),
-        PhysicalPlan::Limit(limit) if limit.partition_by.is_empty() => (limit.offset, limit.count),
-        PhysicalPlan::TableDual(dual) => return Some(dual.row_count),
-        _ => return None,
-    };
-    usize::try_from(count.min(u64::MAX - offset)).ok()
-}
-
-fn ordered_string_column(
-    descriptor: &AggFuncDesc,
-    root_bound: &PhysicalPlan,
-) -> Option<GroupConcatInput> {
-    let [Expression::Column(argument), _separator] = descriptor.base.args.as_slice() else {
-        return None;
-    };
-    let argument_type = argument.ret_type.as_ref()?;
-    if argument.virtual_expr.is_some() {
-        return None;
-    }
-    let mode = match (
-        descriptor.has_distinct,
-        descriptor.order_by_items.as_slice(),
-    ) {
-        (true, []) => GlobalGroupConcatMode::Distinct,
-        (false, [item]) => {
-            let Expression::Column(order) = &item.expr else {
-                return None;
-            };
-            if order.virtual_expr.is_some()
-                || order.unique_id != argument.unique_id
-                || field_type(order.ret_type.as_ref()?)? != field_type(argument_type)?
-            {
-                return None;
-            }
-            GlobalGroupConcatMode::OrderBy(if item.desc {
-                SortDirection::Descending
-            } else {
-                SortDirection::Ascending
-            })
-        }
-        _ => return None,
-    };
-    let PhysicalPlan::TableReader(reader) = only_child(root_bound).ok()? else {
-        return None;
-    };
-    if reader.store_type != tidb_kv::store_type::StoreType::TiKv {
-        return None;
-    }
-    let storage = reader.table_plan.as_deref()?;
-    let scan = match storage {
-        PhysicalPlan::Limit(limit) if limit.partition_by.is_empty() => only_child(storage).ok()?,
-        _ => storage,
-    };
-    let PhysicalPlan::TableScan(scan) = scan else {
-        return None;
-    };
-    // The root Limit enforces the row bound. The ordered table reader
-    // establishes the input order before the serial aggregate sees any row.
-    // Refuse scans whose storage fans out by partition or grouped range.
-    if !scan.keep_order
-        || scan.is_partition
-        || scan.dynamic_partition_access.is_some()
-        || !scan.group_by_col_idxs.is_empty()
-        || scan
-            .table
-            .as_ref()
-            .is_none_or(|table| table.read().is_common_handle)
-    {
-        return None;
-    }
-    let column = scan
-        .columns
-        .iter()
-        .find(|column| column.read().id == argument.id)?
-        .read();
-    let ty = &column.field_type;
-    if !column.generated_expr_string.is_empty()
-        || ty.code() != FieldTypeCode::Varchar
-        || ty.is_array()
-        || field_type(ty)? != field_type(argument_type)?
-        || !matches!(field_type(ty)?.kind, SqlKind::Binary(_))
-    {
-        return None;
-    }
-    let max_bytes = usize::try_from(ty.flen().checked_mul(ty.charset().maxlen())?).ok()?;
-    Some(GroupConcatInput::OrderedColumn {
-        mode,
-        id: column.id,
-        max_bytes,
-    })
-}
-
-pub(super) fn group_concat_proof(
-    agg: &PhysicalHashAgg,
-    child: &PhysicalPlan,
-    ctx: &crate::StmtContext,
-) -> Result<Option<GroupConcatProof>, DriverError> {
-    let [descriptor] = agg.agg_funcs.as_slice() else {
-        return Ok(None);
-    };
-    if descriptor.base.name != "group_concat"
-        || descriptor.mode != AggFunctionMode::Complete
-        || descriptor.grouping_id != 0
-    {
-        return Ok(None);
-    }
-    let (root_bound, input) = if !descriptor.has_distinct && descriptor.order_by_items.is_empty() {
-        let PhysicalPlan::Projection(project) = child else {
-            return Ok(None);
-        };
-        (
-            only_child(child)?,
-            GroupConcatInput::Projection(project.exprs.iter().map(cast_width).collect()),
-        )
-    } else if agg.group_by_items.is_empty() && root_row_bound(child).is_some() {
-        let Some(input) = ordered_string_column(descriptor, child) else {
-            return Ok(None);
-        };
-        (child, input)
-    } else {
-        return Ok(None);
-    };
-    Ok(root_row_bound(root_bound).map(|max_rows| GroupConcatProof {
-        max_rows,
-        input,
-        max_len: tidb_executor_aggfuncs::aggfuncs::group_concat_max_len(ctx),
-    }))
-}
-
-fn group_concat_options(
-    args: &[Expression],
-    descriptor: &AggFuncDesc,
-    proof: &GroupConcatProof,
-) -> Option<(GroupConcat, Vec<usize>)> {
-    let (separator, arguments) = args.split_last().or_decline("group_concat.separator")?;
-    let Expression::Constant(separator) = separator else {
-        return decline("group_concat.separator");
-    };
-    if separator.param_marker.is_some()
-        || separator.deferred_expr.is_some()
-        || !matches!(&separator.value, Datum::String(_) | Datum::Bytes(_))
-    {
-        return decline("group_concat.separator");
-    }
-    let slots = arguments
-        .iter()
-        .map(slot)
-        .collect::<Option<Vec<_>>>()
-        .or_decline("group_concat.argument_not_column")?;
-    let widths = match &proof.input {
-        GroupConcatInput::Projection(widths) => slots
-            .iter()
-            .map(|&slot| widths.get(slot).copied().flatten())
-            .collect::<Option<Vec<_>>>()
-            .or_decline("group_concat.argument_width")?,
-        GroupConcatInput::OrderedColumn { id, max_bytes, .. } => {
-            let [Expression::Column(column)] = arguments else {
-                return decline("group_concat.ordered_argument");
-            };
-            if column.id != *id {
-                return decline("group_concat.ordered_argument");
-            }
-            vec![*max_bytes]
-        }
-    };
-    Some((
-        GroupConcat {
-            arguments: slots,
-            separator: separator
-                .value
-                .sql_bytes()
-                .or_decline("group_concat.separator")?,
-            result: result_type(&descriptor.base.ret_type)
-                .or_decline("group_concat.result_type")?,
-            max_len: proof.max_len,
-            max_group_rows: Some(proof.max_rows),
+/// The text of a constant argument of GROUP_CONCAT; `None` is NULL. The
+/// planner casts it to a string, except a hexadecimal literal, an ENUM and a
+/// SET; the text of the last two is their name.
+fn constant_text(value: &tidb_expr::constant::Constant) -> Result<Option<Vec<u8>>, Unbound> {
+    match &value.value {
+        Datum::Null => Ok(None),
+        text => match text.sql_bytes() {
+            Ok(text) => Ok(Some(text)),
+            Err(error) => Err(refused("group_concat", error)),
         },
-        widths,
-    ))
+    }
+}
+
+/// GROUP_CONCAT with this statement's `group_concat_max_len`. A cut is
+/// reported to the statement once, whichever tasks and groups see it.
+fn group_concat(
+    descriptor: &AggFuncDesc,
+    mode: AggregateMode,
+    ctx: &crate::StmtContext,
+) -> Result<AggregateCall, Unbound> {
+    let name = &descriptor.base.name;
+    let separated = match descriptor.base.args.split_last() {
+        Some((Expression::Constant(separator), arguments)) => {
+            constant_text(separator)?.zip(Some(arguments))
+        }
+        _ => None,
+    };
+    let (separator, arguments) =
+        separated.ok_or_else(|| refused(name, "its separator is no constant text"))?;
+    let first = arguments
+        .first()
+        .ok_or_else(|| refused(name, "no argument"))?;
+    let report = {
+        let (ctx, first) = (ctx.clone(), first.clone());
+        let reported = std::sync::atomic::AtomicBool::new(false);
+        move || {
+            if reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            tidb_executor_aggfuncs::func_group_concat::report_cut(&ctx, &first)
+                .map_err(|error| ArrowError::ExternalError(Box::new(GroupConcatCut(error))))
+        }
+    };
+    let arguments = arguments
+        .iter()
+        .enumerate()
+        .map(|(at, argument)| match argument {
+            Expression::Constant(value) => constant_text(value).map(GroupConcatArgument::Constant),
+            _ => slot(argument)
+                .map(GroupConcatArgument::Column)
+                .ok_or_else(|| refused(name, format!("argument {at} is no input column"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let order_by = descriptor
+        .order_by_items
+        .iter()
+        // The same value for every row orders nothing.
+        .filter(|item| {
+            !matches!(
+                item.expr,
+                Expression::Constant(_)
+                    | Expression::CorrelatedColumn(_)
+                    | Expression::ScalarSubQuery(_)
+            )
+        })
+        .map(|item| (aggregate_argument(&item.expr), item.desc))
+        .collect::<Vec<_>>();
+    bind_group_concat(WireGroupConcat {
+        mode,
+        distinct: descriptor.has_distinct,
+        arguments,
+        separator: &separator,
+        order_by: &order_by,
+        result: tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type),
+        grouping_id: 0,
+        max_len: tidb_executor_aggfuncs::aggfuncs::group_concat_max_len(ctx),
+        on_cut: CutReport::new(report),
+    })
+    .map_err(|decline| refused(name, format!("{decline:?}")))
+}
+
+/// APPROX_PERCENTILE of a column at its constant percentage. As in Go,
+/// DISTINCT changes nothing. The planner checks the percentage against
+/// [1, 100], but a cached plan takes each execution's: one over 100 selects
+/// the last value, as 100 does, and one that selects none fails as planned.
+fn approx_percentile(
+    descriptor: &AggFuncDesc,
+    mode: AggregateMode,
+    ctx: &crate::StmtContext,
+) -> Result<AggregateCall, Unbound> {
+    let name = &descriptor.base.name;
+    let [value, percent] = descriptor.base.args.as_slice() else {
+        return Err(refused(name, "it takes a value and a percentage"));
+    };
+    if mode != AggregateMode::Complete {
+        return Err(refused(name, format!("mode {mode:?}")));
+    }
+    let value = slot(value).ok_or_else(|| refused(name, "its value is no input column"))?;
+    let percent = match tidb_expression_aggregation::approx_percentile_percent(percent, ctx) {
+        Ok((_, true)) => Err(AggDescError::ApproxPercentileNullPercentage),
+        Ok((percent @ ..=0, _)) => Err(AggDescError::ApproxPercentileOutOfRange(percent)),
+        Ok((percent, _)) => Ok(percent.min(100)),
+        Err(error) => Err(error),
+    };
+    let percent = percent.map_err(|error| {
+        let error = tidb_terror::MysqlError::unknown(error.to_string());
+        Unbound::Raised(DriverError::Mysql(error))
+    })?;
+    let result = tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type);
+    bind_approx_percentile(value, percent, &result)
+        .map_err(|decline| refused(name, format!("{decline:?}")))
+}
+
+/// Whether TiForth does not read or return a type of `descriptor`, the call
+/// `tp`, yet.
+fn missing_type(
+    tp: ExprTypeId,
+    mode: AggregateMode,
+    descriptor: &AggFuncDesc,
+    native: &[FieldType],
+) -> bool {
+    let code = |argument: usize| {
+        let column = slot(descriptor.base.args.get(argument)?)?;
+        Some(native.get(column)?.code())
+    };
+    match tp {
+        // A DOUBLE result keeps the argument's (M,D).
+        ExprTypeId::SUM | ExprTypeId::AVG => {
+            matches!(mode, AggregateMode::Complete | AggregateMode::Final)
+                && result_type(&descriptor.base.ret_type).is_none()
+        }
+        // Go reads each as its integer, without a cast.
+        ExprTypeId::AGG_BIT_AND | ExprTypeId::AGG_BIT_OR | ExprTypeId::AGG_BIT_XOR => matches!(
+            code(0),
+            Some(FieldTypeCode::Year | FieldTypeCode::Bit | FieldTypeCode::Enum)
+        ),
+        // Go reads a key of either as its name, without a cast.
+        ExprTypeId::JSON_OBJECT_AGG => {
+            matches!(code(0), Some(FieldTypeCode::Enum | FieldTypeCode::Set))
+        }
+        _ => false,
+    }
 }
 
 fn resolve_column(
     descriptor: &AggFuncDesc,
     groups: &[usize],
+    fields: &[LogicalField<'_>],
+    native: &[FieldType],
     calls: &mut Vec<AggregateCall>,
-    group_concat_proof: Option<&GroupConcatProof>,
+    ctx: &crate::StmtContext,
     division_increment: u8,
-) -> Option<HashAggColumn> {
+) -> Result<HashAggColumn, Unbound> {
     let args = descriptor.base.args.as_slice();
-    let mode = aggregate_mode(descriptor.mode).or_decline("aggregate.mode")?;
+    let name = descriptor.base.name.as_str();
+    let mode = aggregate_mode(descriptor.mode)
+        .ok_or_else(|| refused(name, format!("mode {:?}", descriptor.mode)))?;
+    if descriptor.grouping_id != 0 {
+        let id = descriptor.grouping_id;
+        return Err(refused(name, format!("grouping id {id}")));
+    }
     let tp = ExprTypeId::from_raw(descriptor.base.get_tipb_expr(false) as i32);
+    if missing_type(tp, mode, descriptor, native) {
+        tiforth_routes::note(format!("aggregate.call:{name}"));
+        return Err(Unbound::Gap);
+    }
     let call = if tp == ExprTypeId::GROUP_CONCAT {
-        // The shared binding declines GROUP_CONCAT: its result bound needs
-        // this planner's proof of the row bound and argument widths.
-        if descriptor.grouping_id != 0
-            || !descriptor.order_by_items.is_empty()
-            || descriptor.has_distinct
-            || mode != AggregateMode::Complete
-        {
-            return decline("group_concat.shape");
-        }
-        let proof = group_concat_proof.or_decline("group_concat.no_row_bound")?;
-        let (call, max_argument_bytes) = group_concat_options(args, descriptor, proof)?;
-        AggregateCall::GroupConcatPrepared {
-            call,
-            max_argument_bytes,
-        }
+        group_concat(descriptor, mode, ctx)?
+    } else if name == tidb_expression_aggregation::names::APPROX_PERCENTILE {
+        // tipb has no number for it.
+        approx_percentile(descriptor, mode, ctx)?
     } else {
         let arguments = args.iter().map(aggregate_argument).collect::<Vec<_>>();
         let aggregate = WireAggregate {
@@ -336,31 +455,34 @@ fn resolve_column(
             arguments: &arguments,
             result: tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type),
             ordered: !descriptor.order_by_items.is_empty(),
-            grouping_id: u64::try_from(descriptor.grouping_id)
-                .or_decline("aggregate.grouping_id")?,
+            grouping_id: 0,
         };
-        let binding = match bind_aggregate(&aggregate, groups, division_increment) {
-            Ok(binding) => binding,
-            Err(Decline::UnknownExprType(raw)) => {
-                tiforth_routes::note_unknown_expr_type(raw);
-                return None;
-            }
-            Err(_) => {
-                tiforth_routes::note(format!(
-                    "aggregate.call:{}",
-                    descriptor.base.name.to_ascii_lowercase()
-                ));
-                return None;
-            }
+        let binding = if tp == ExprTypeId::APPROX_COUNT_DISTINCT {
+            let hash = tidb_executor_aggfuncs::approx_count_distinct::value_hash;
+            bind_approx_count_distinct(&aggregate, hash).map(AggregateBinding::Call)
+        } else if matches!(tp, ExprTypeId::JSON_ARRAY_AGG | ExprTypeId::JSON_OBJECT_AGG) {
+            let value = args.last().and_then(slot);
+            let value = value.and_then(|at| Some((fields.get(at)?, native.get(at)?)));
+            let (field, ty) = value.ok_or_else(|| refused(name, "its value is no input column"))?;
+            bind_json_aggregate(
+                &aggregate,
+                (tidb_expr::tiforth_binding::wire(ty), field.sql_type),
+                RejectedValueText {
+                    enum_or_set: columns::describe_enum_or_set,
+                    vector: columns::describe_vector,
+                },
+            )
+            .map(AggregateBinding::Call)
+        } else {
+            bind_aggregate(&aggregate, groups, division_increment)
         };
-        match binding {
-            AggregateBinding::GroupKey(index) => return Some(HashAggColumn::Group(index)),
+        match binding.map_err(|decline| refused(name, format!("{decline:?}")))? {
+            AggregateBinding::GroupKey(index) => return Ok(HashAggColumn::Group(index)),
             AggregateBinding::Call(call) => call,
         }
     };
-    let index = calls.len();
     calls.push(call);
-    Some(HashAggColumn::Aggregate(index))
+    Ok(HashAggColumn::Aggregate(calls.len() - 1))
 }
 
 /// The typed HashAgg `agg` over its child output: the child's schema and
@@ -373,18 +495,13 @@ pub(super) fn bind(
     input_schema: &Schema,
     input_types: &[FieldType],
     declared: Option<&columns::MemberOutput>,
-    group_concat: Option<&GroupConcatProof>,
+    ctx: &crate::StmtContext,
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let Some(descriptors) = resolved_descriptors(&agg.agg_funcs, input_schema)? else {
-        return Ok(decline("aggregate.descriptors"));
-    };
-    let group_items = resolve_expressions(&agg.group_by_items, input_schema)?;
     let output = plan_schema(plan)?;
-    if output.len() != descriptors.len() {
-        return Ok(decline("aggregate.output_count"));
-    }
+    let descriptors = calls_of_output(&agg.agg_funcs, input_schema, &output)?;
+    let group_items = resolve_expressions(&agg.group_by_items, input_schema)?;
     bind_resolved(
         &descriptors,
         &group_items,
@@ -392,11 +509,29 @@ pub(super) fn bind(
         input_schema,
         input_types,
         declared,
-        group_concat,
+        ctx,
         false,
         settings,
         shape,
     )
+}
+
+/// The plan's functions over `input_schema`, one for each column of `output`.
+fn calls_of_output(
+    descriptors: &[AggFuncDesc],
+    input_schema: &Schema,
+    output: &Schema,
+) -> Result<Vec<AggFuncDesc>, DriverError> {
+    resolved_descriptors(descriptors, input_schema)?
+        .filter(|resolved| resolved.len() == output.len())
+        .ok_or_else(|| {
+            crate::ExecError::internal(format!(
+                "an aggregate plan of {} functions has {} output columns",
+                descriptors.len(),
+                output.len()
+            ))
+            .into()
+        })
 }
 
 /// The StreamAgg `plan` of `descriptors` grouped by `group_items` over its
@@ -407,23 +542,13 @@ pub(super) fn bind_stream(
     group_items: &[Expression],
     input_schema: &Schema,
     input_types: &[FieldType],
+    ctx: &crate::StmtContext,
     settings: AggregateSettings,
     tasks: NonZeroUsize,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let Some(descriptors) = resolved_descriptors(descriptors, input_schema)? else {
-        return Ok(decline("aggregate.descriptors"));
-    };
-    let groups = resolve_expressions(group_items, input_schema)?;
     let output = plan_schema(plan)?;
-    if output.len() != descriptors.len() {
-        return Ok(decline("aggregate.output_count"));
-    }
-    if descriptors
-        .iter()
-        .any(|call| call.has_distinct && call.mode != AggFunctionMode::Complete)
-    {
-        return Ok(decline("stream_agg.partial_distinct"));
-    }
+    let descriptors = calls_of_output(descriptors, input_schema, &output)?;
+    let groups = resolve_expressions(group_items, input_schema)?;
     bind_resolved(
         &descriptors,
         &groups,
@@ -431,13 +556,15 @@ pub(super) fn bind_stream(
         input_schema,
         input_types,
         None,
-        None,
+        ctx,
         true,
         settings,
         HashAggShape::resident(tasks),
     )
 }
 
+/// [`bind_typed`]'s aggregate, `None` where it stays native for the cause a
+/// check noted.
 #[allow(clippy::too_many_arguments)]
 fn bind_resolved(
     descriptors: &[AggFuncDesc],
@@ -446,24 +573,32 @@ fn bind_resolved(
     input_schema: &Schema,
     input_types: &[FieldType],
     declared: Option<&columns::MemberOutput>,
-    group_concat: Option<&GroupConcatProof>,
+    ctx: &crate::StmtContext,
     stream: bool,
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    bind_typed(
+    let bound = bind_typed(
         descriptors,
         group_items,
         output,
         input_schema,
         input_types,
         declared,
-        group_concat,
+        ctx,
         stream,
         settings,
         shape,
-    )
-    .transpose()
+    );
+    match bound {
+        Ok(bound) => Ok(Some(bound)),
+        Err(Unbound::Gap) => Ok(None),
+        Err(Unbound::Raised(error)) => Err(error),
+        Err(Unbound::Malformed(text)) => {
+            let operator = if stream { "StreamAgg" } else { "HashAgg" };
+            Err(crate::ExecError::internal(format!("TiForth {operator}: {text}")).into())
+        }
+    }
 }
 
 /// The aggregate over the child output's input fields, every one nullable
@@ -484,164 +619,78 @@ fn bind_typed(
     input_schema: &Schema,
     input_types: &[FieldType],
     declared: Option<&columns::MemberOutput>,
-    group_concat: Option<&GroupConcatProof>,
+    ctx: &crate::StmtContext,
     stream: bool,
     settings: AggregateSettings,
     shape: HashAggShape,
-) -> Option<Result<TypedAggregate, DriverError>> {
+) -> Result<TypedAggregate, Unbound> {
+    let mut descriptors = descriptors.to_vec();
+    let mut group_items = group_items.to_vec();
+    let lifted = lift_values(&mut descriptors, &mut group_items, input_types.len(), ctx)?;
+    let descriptors = descriptors.as_slice();
     let groups = group_items
         .iter()
-        .map(slot)
-        .collect::<Option<Vec<_>>>()
-        .or_decline("aggregate.group_not_column")?;
+        .enumerate()
+        .map(|(at, group)| {
+            slot(group).ok_or_else(|| malformed(format!("grouping key {at} is no input column")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let mut fields = match declared {
         Some(declared) => declared.logical_fields(),
-        None => columns::input_fields_from(input_schema, input_types, field_type)?,
+        None => columns::input_fields_from(input_schema, input_types, input_type)
+            .ok_or(Unbound::Gap)?,
     };
-    if stream || groups.is_empty() {
-        let mut unsigned_counts = Vec::new();
-        for descriptor in descriptors.iter().filter(|call| {
-            call.mode == AggFunctionMode::Final && call.base.name.eq_ignore_ascii_case("avg")
-        }) {
-            let [count, _] = descriptor.base.args.as_slice() else {
-                return decline("aggregate.final_avg_arguments");
-            };
-            let index = slot(count).or_decline("aggregate.final_avg_arguments")?;
-            if matches!(
-                fields
-                    .get(index)
-                    .or_decline("aggregate.final_avg_arguments")?
-                    .sql_type
-                    .kind,
-                SqlKind::Unsigned {
-                    original_bits: 64,
-                    ..
-                }
-            ) {
-                unsigned_counts.push(index);
-            }
-        }
-        // The page conversion narrows a native count; a member's page
-        // carries its own.
-        if declared.is_some() && !unsigned_counts.is_empty() {
-            return decline("aggregate.final_avg_unsigned_count");
-        }
-        for count in unsigned_counts {
-            if groups.contains(&count)
-                || descriptors.iter().any(|call| {
-                    call.base.args.iter().enumerate().any(|(i, arg)| {
-                        slot(arg) == Some(count)
-                            && !(i == 0
-                                && call.mode == AggFunctionMode::Final
-                                && call.base.name.eq_ignore_ascii_case("avg"))
-                    })
-                })
-            {
-                // The requested slot also needs its original unsigned type.
-                return decline("aggregate.final_avg_unsigned_count");
-            }
-            // Endpoint AVG declares U64. Retain the native FieldType for the
-            // decoder and narrow only the final AVG's Arrow input carrier.
-            fields[count].sql_type = SqlType::new(SqlKind::Signed {
-                original_bits: 64,
-                display_width: None,
-            })
-            .or_decline("aggregate.final_avg_unsigned_count")?;
-        }
+    let child_columns = fields.len();
+    for (at, ty) in lifted.native.iter().enumerate() {
+        fields.push(LogicalField {
+            id: (child_columns + at) as u64,
+            name: "value",
+            nullable: true,
+            sql_type: field_type(ty)
+                .or_decline_as("R24", "input.field_type")
+                .ok_or(Unbound::Gap)?,
+        });
     }
-    let logical = match LogicalSchema::new(&fields) {
-        Ok(schema) => schema,
-        Err(error) => {
-            return Some(Err(crate::ExecError::internal(format!(
-                "TiForth aggregate input schema: {error:?}"
-            ))
-            .into()))
-        }
-    };
+    let native: Arc<[FieldType]> = input_types.iter().chain(&lifted.native).cloned().collect();
+    let logical = LogicalSchema::new(&fields)
+        .map_err(|error| malformed(format!("input schema: {error:?}")))?;
     // The page layouts preserve every MyDecimal word for keys, DISTINCT and
     // arguments.
-    let layouts = match declared {
-        Some(declared) => declared.layouts().to_vec(),
-        None => columns::page_layouts(logical),
-    };
-    let logical = match logical.with_layouts(&layouts) {
-        Ok(schema) => schema,
-        Err(error) => {
-            return Some(Err(crate::ExecError::internal(format!(
-                "TiForth aggregate input layout: {error:?}"
-            ))
-            .into()))
-        }
-    };
+    let mut layouts = columns::page_layouts(logical);
+    if let Some(declared) = declared {
+        // No layouts at all are the default ones.
+        let own = std::mem::take(&mut layouts);
+        let layout = |at: usize| match at < child_columns {
+            true => declared.layouts().get(at),
+            false => own.get(at),
+        };
+        layouts.extend((0..fields.len()).map(|at| layout(at).copied().unwrap_or_default()));
+    }
+    let logical = logical
+        .with_layouts(&layouts)
+        .map_err(|error| malformed(format!("input layout: {error:?}")))?;
     // Every field nullable: the aggregate binds the same schema a page
     // converts under.
     let schema = columns::page_schema(logical);
-    if let Some(
-        proof @ GroupConcatProof {
-            input: GroupConcatInput::OrderedColumn { mode, .. },
-            ..
-        },
-    ) = group_concat
-    {
-        let [descriptor] = descriptors else {
-            return decline("group_concat.ordered_shape");
-        };
-        let [native_column] = output.columns.as_slice() else {
-            return decline("group_concat.ordered_shape");
-        };
-        let (call, widths) = group_concat_options(&descriptor.base.args, descriptor, proof)?;
-        let [max_argument_bytes] = widths.as_slice() else {
-            return decline("group_concat.ordered_shape");
-        };
-        // GROUP_CONCAT skips a NULL argument.
-        let bound = GlobalGroupConcat::bind(
-            schema.clone(),
-            logical,
-            *mode,
-            call,
-            *max_argument_bytes,
-            native_column.orig_name.clone(),
-            NonZeroUsize::new(32).unwrap(),
-        )
-        .or_decline("group_concat.ordered_bind")?;
-        let result = bound.result_type();
-        let ty = native_column
-            .ret_type
-            .as_ref()
-            .or_decline("aggregate.output_type")?;
-        if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
-            return decline("aggregate.output_type");
-        }
-        let bound = product::BoundAggregate::GlobalGroupConcat(bound);
-        let binding = TypedAggregate {
-            declared_output: Arc::new(columns::with_plan_nullability(
-                &product::declared_output(&bound),
-                [nullable(ty)],
-            )),
-            decimal_output_scales: Box::default(),
-            bound,
-            schema,
-            native: input_types.into(),
-        };
-        return Some(Ok(binding));
-    }
     let mut calls = Vec::new();
     let outputs = descriptors
         .iter()
         .zip(&output.columns)
         .map(|(descriptor, native_column)| {
-            Some(HashAggOutput {
+            Ok(HashAggOutput {
                 column: resolve_column(
                     descriptor,
                     &groups,
+                    &fields,
+                    &native,
                     &mut calls,
-                    group_concat,
+                    ctx,
                     settings.division_increment,
                 )?,
                 name: native_column.orig_name.clone(),
             })
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Result<Vec<_>, Unbound>>()?;
     let all_first_row = tidb_expression_aggregation::is_all_first_row(descriptors);
     let final_agg = is_final_agg(descriptors);
     let page_rows = NonZeroUsize::new(32).unwrap();
@@ -658,7 +707,7 @@ fn bind_typed(
                 ScalarAggPlan { calls, outputs },
                 empty_input,
             )
-            .or_decline("aggregate.scalar_bind")?
+            .map_err(|error| malformed(error.to_string()))?
             .with_input_tasks(shape.input_tasks),
         )
     } else if !stream {
@@ -672,27 +721,19 @@ fn bind_typed(
         product::BoundAggregate::Single(
             HashAgg::bind_plan(schema.clone(), logical, plan, settings.time_zone, page_rows)
                 .and_then(|bound| bound.with_shape(shape))
-                .or_decline("aggregate.hash_bind")?,
+                .map_err(|error| malformed(error.to_string()))?,
         )
     } else {
-        // The original StreamAgg physical plan supplies contiguous SQL key
-        // classes. Use the group expression's native comparison declaration;
-        // a child column bound to a different collation stays on the host.
-        if !group_items.iter().zip(&groups).all(|(group, &slot)| {
-            let Some(field) = fields.get(slot) else {
-                return false;
-            };
-            group.static_type().and_then(field_type) == Some(field.sql_type)
-                && matches!(
-                    field.sql_type.kind,
-                    SqlKind::Signed { .. }
-                        | SqlKind::Unsigned { .. }
-                        | SqlKind::Binary(_)
-                        | SqlKind::Decimal { .. }
-                        | SqlKind::DateTime { .. }
-                )
-        }) {
-            return decline("stream_agg.group_key_type");
+        // The child's order makes the rows of a group contiguous under the
+        // declaration of the key, which TiForth takes from its column.
+        for (at, (group, &slot)) in group_items.iter().zip(&groups).enumerate() {
+            let key = group.static_type().and_then(field_type).map(|ty| ty.kind);
+            let column = fields.get(slot).map(|field| field.sql_type.kind);
+            if key.is_none() || key != column {
+                return Err(malformed(format!(
+                    "grouping key {at} is {key:?}, its input column {column:?}"
+                )));
+            }
         }
         product::BoundAggregate::Ordered(
             OrderedAgg::bind(
@@ -706,35 +747,47 @@ fn bind_typed(
                 settings.time_zone,
                 page_rows,
             )
-            .or_decline("stream_agg.ordered_bind")?,
+            .map_err(|error| malformed(error.to_string()))?,
         )
     };
     // Each result's type is the plan's; its declared nullability is the
     // plan's too, whatever TiForth infers from the nullable inputs.
-    let types = bound.output_types().or_decline("aggregate.output_type")?;
-    if types.len() != output.columns.len() {
-        return decline("aggregate.output_type");
-    }
     let mut declared = Vec::with_capacity(output.columns.len());
-    for (result, col) in types.iter().zip(&output.columns) {
-        let ty = col.ret_type.as_ref().or_decline("aggregate.output_type")?;
-        if result.sql_type != result_type(ty).or_decline("aggregate.output_type")? {
-            return decline("aggregate.output_type");
+    for (at, (result, col)) in bound.output_types().iter().zip(&output.columns).enumerate() {
+        match col.ret_type.as_ref() {
+            Some(ty) if input_type(ty) == Some(result.sql_type) => declared.push(nullable(ty)),
+            ty => {
+                let result = result.sql_type.kind;
+                let plan = ty.and_then(input_type).map(|ty| ty.kind);
+                let what = format!("output {at} is {result:?}, in the plan {plan:?}");
+                return Err(refused(&descriptors[at].base.name, what));
+            }
         }
-        declared.push(nullable(ty));
     }
     let declared_output = Arc::new(columns::with_plan_nullability(
         &product::declared_output(&bound),
         declared,
     ));
-    let binding = TypedAggregate {
+    let (child, values) = if lifted.values.is_empty() {
+        (schema, None)
+    } else {
+        let child = schema.project(&(0..child_columns).collect::<Vec<_>>());
+        let values = InputValues {
+            schema,
+            native: lifted.native.into(),
+            values: lifted.values.into(),
+        };
+        let child = child.map_err(|error| malformed(error.to_string()))?;
+        (Arc::new(child), Some(values))
+    };
+    Ok(TypedAggregate {
         decimal_output_scales: columns::decimal_output_scales(descriptors),
         declared_output,
         bound,
-        schema,
+        schema: child,
         native: input_types.into(),
-    };
-    Some(Ok(binding))
+        values,
+    })
 }
 
 #[test]
@@ -755,7 +808,7 @@ fn scalar_first_row_declares_the_plan_nullability() {
     let first =
         AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![argument.clone()], false).unwrap();
     let count = AggFuncDesc::new(&NoColumns, names::COUNT, vec![argument], false).unwrap();
-    let bind = |calls: &[AggFuncDesc], output: &Schema| {
+    let try_bind = |calls: &[AggFuncDesc], output: &Schema| {
         bind_resolved(
             calls,
             &[],
@@ -763,13 +816,13 @@ fn scalar_first_row_declares_the_plan_nullability() {
             empty.schema(),
             empty.ret_field_types(),
             None,
-            None,
+            &crate::StmtContext::for_query(),
             false,
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
             HashAggShape::resident(NonZeroUsize::MIN),
         )
-        .unwrap()
     };
+    let bind = |calls: &[AggFuncDesc], output: &Schema| try_bind(calls, output).unwrap();
 
     // FIRST_ROW alone skips empty input. Its input is nullable, so TiForth
     // infers a nullable result; the host receives it under the plan's NOT
@@ -778,7 +831,7 @@ fn scalar_first_row_declares_the_plan_nullability() {
     assert!(!nullable(first.ret_type()));
     let binding = bind(std::slice::from_ref(&first), &output).expect("NOT NULL FIRST_ROW");
     assert!(binding.schema.field(0).is_nullable());
-    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    assert!(binding.bound.output_types()[0].nullable);
     assert!(!binding.declared_output.field(0).is_nullable());
 
     // The native planner clears NOT NULL for FIRST_ROW with a COUNT
@@ -795,7 +848,7 @@ fn scalar_first_row_declares_the_plan_nullability() {
         Column::new(3, calls[1].ret_type().clone()),
     ]);
     let binding = bind(&calls, &output).expect("nullable scalar FIRST_ROW");
-    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    assert!(binding.bound.output_types()[0].nullable);
     assert!(binding.declared_output.field(0).is_nullable());
 
     // A NOT NULL output declaration binds too: the declared output is the
@@ -808,25 +861,28 @@ fn scalar_first_row_declares_the_plan_nullability() {
         .unwrap()
         .add_flags(FieldTypeFlags::NOT_NULL);
     let binding = bind(&calls, &output).expect("a NOT NULL FIRST_ROW declaration");
-    assert!(binding.bound.output_types().unwrap()[0].nullable);
+    assert!(binding.bound.output_types()[0].nullable);
     assert!(!binding.declared_output.field(0).is_nullable());
-    // A different output type keeps it native.
+    // No plan declares another type than the function returns.
     output.columns[0]
         .ret_type
         .as_mut()
         .unwrap()
         .set_code(FieldTypeCode::Double);
+    let error = try_bind(&calls, &output).err().unwrap();
+    let text = format!("{error:?}");
     assert!(
-        bind(&calls, &output).is_none(),
-        "a different output type must preserve the native fallback"
+        text.contains("TiForth HashAgg: firstrow: output 0 is Signed"),
+        "{text}"
     );
 }
 
 #[test]
-fn decimal_sum_and_avg_distinct_still_decline() {
+fn decimal_sum_and_avg_distinct_bind() {
     use tidb_exprctx::NoColumns;
     use tidb_expression_aggregation::names;
 
+    let ctx = crate::StmtContext::for_query();
     let mut ty = FieldType::new(FieldTypeCode::NewDecimal);
     ty.set_flen(40);
     ty.set_decimal(26);
@@ -837,12 +893,18 @@ fn decimal_sum_and_avg_distinct_still_decline() {
         let mut desc = AggFuncDesc::new(&NoColumns, name, vec![arg.clone()], false).unwrap();
         let mut calls = Vec::new();
         assert!(
-            resolve_column(&desc, &[], &mut calls, None, 4).is_some(),
+            resolve_column(&desc, &[], &[], &[], &mut calls, &ctx, 4).is_ok(),
             "{name}"
         );
         desc.has_distinct = true;
-        assert!(resolve_column(&desc, &[], &mut calls, None, 4).is_none());
-        assert_eq!(calls.len(), 1);
+        assert!(resolve_column(&desc, &[], &[], &[], &mut calls, &ctx, 4).is_ok());
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [AggregateCall::Decimal(_), AggregateCall::DecimalDistinct(_)]
+            ),
+            "{name}"
+        );
     }
 }
 
@@ -854,12 +916,92 @@ fn test_page_memory() -> (crate::StatementMemory, tiforth_memory::HostMemory) {
     (statement, memory)
 }
 
-/// I1: `GROUP_CONCAT(s ORDER BY s)` over a bounded ordered read of `s`,
-/// declared NOT NULL, that stores a NULL. The aggregate's input declares
-/// `s` nullable, as every input field (`input_fields_from`), so a page with
-/// the NULL enters TiForth, and GROUP_CONCAT skips it as Go does. Its
-/// result is nullable in the plan, so no row the host receives can violate
-/// a declaration.
+/// `SUM(5)` and `MAX(NULL)`: each value is a constant column of every page,
+/// made at the opening's first page.
+#[test]
+fn values_make_their_columns_once_an_opening() {
+    use tidb_exprctx::NoColumns;
+    use tidb_expression_aggregation::names;
+
+    let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
+    column.index = 0;
+    let input = Schema::new(vec![column]);
+    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let constant = |value, code| {
+        Expression::Constant(tidb_expr::constant::Constant::new(
+            value,
+            FieldType::new(code),
+        ))
+    };
+    let calls = [
+        (names::SUM, constant(Datum::Int(5), FieldTypeCode::LongLong)),
+        (names::MAX, constant(Datum::Null, FieldTypeCode::Null)),
+    ]
+    .map(|(name, argument)| AggFuncDesc::new(&NoColumns, name, vec![argument], false).unwrap());
+    assert_eq!(calls[1].ret_type().code(), FieldTypeCode::Null);
+    let output = Schema::new(
+        (2..)
+            .zip(&calls)
+            .map(|(id, call)| Column::new(id, call.ret_type().clone()))
+            .collect(),
+    );
+    let binding = bind_resolved(
+        &calls,
+        &[],
+        &output,
+        child.schema(),
+        child.ret_field_types(),
+        None,
+        &crate::StmtContext::for_query(),
+        false,
+        AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
+        HashAggShape::resident(NonZeroUsize::MIN),
+    )
+    .unwrap()
+    .expect("constant arguments bind");
+    let values = binding.values.as_ref().unwrap();
+    assert_eq!(binding.schema.fields().len(), 1);
+    assert_eq!(values.schema.fields().len(), 3);
+
+    let (_statement, memory) = test_page_memory();
+    let input = super::input::Input::new(
+        memory.clone(),
+        binding.schema.clone(),
+        binding.native.clone(),
+    );
+    let columns = product::ValueColumns::new(values, memory);
+    let mut first = None;
+    for rows in [3, 8, 1] {
+        let mut chunk = Chunk::new(&binding.native, 8, 8);
+        for row in 0..rows {
+            chunk.append_int64(0, row);
+        }
+        let page = input
+            .page(
+                &chunk,
+                super::super::tiforth_route_stats::Boundary::default().inlet(0),
+            )
+            .unwrap();
+        let output = columns.append(&tiforth_operator::Batch::all(page)).unwrap();
+        let output = output.page();
+        assert_eq!(output.num_rows(), rows as usize);
+        assert!(!output.column(0).is_constant());
+        let (fives, nulls) = (output.column(1), output.column(2));
+        assert!(fives.is_constant() && nulls.is_constant());
+        assert_eq!(nulls.into_array().null_count(), 1);
+        let fives = fives.into_array();
+        let words = fives.as_any().downcast_ref::<arrow_array::Int64Array>();
+        assert_eq!(words.unwrap().values(), &[5]);
+        let first = first.get_or_insert_with(|| fives.clone());
+        assert!(Arc::ptr_eq(first, fives), "one array for every page");
+    }
+}
+
+/// I1: `GROUP_CONCAT(s ORDER BY s)` over a read of `s`, declared NOT NULL,
+/// that stores a NULL. The aggregate's input declares `s` nullable, as
+/// every input field (`input_fields_from`), so a page with the NULL enters
+/// TiForth, and GROUP_CONCAT skips it as Go does. Its result is nullable in
+/// the plan, so no row the host receives can violate a declaration.
 ///
 /// Before the fix this path converted the page under the plan's NOT NULL, and
 /// `Input::page` failed it with an input `NullabilityViolation`
@@ -896,15 +1038,6 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
         .order_by_items
         .push(ByItems::new(argument, false));
     let output = Schema::new(vec![Column::new(2, descriptor.ret_type().clone())]);
-    let proof = GroupConcatProof {
-        max_rows: 8,
-        input: GroupConcatInput::OrderedColumn {
-            mode: GlobalGroupConcatMode::OrderBy(SortDirection::Ascending),
-            id: column.id,
-            max_bytes: 40,
-        },
-        max_len: 1024,
-    };
     let binding = bind_resolved(
         std::slice::from_ref(&descriptor),
         &[],
@@ -912,20 +1045,20 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
         child.schema(),
         child.ret_field_types(),
         None,
-        Some(&proof),
+        &crate::StmtContext::for_query(),
         false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
         HashAggShape::resident(NonZeroUsize::MIN),
     )
     .unwrap()
     .expect("ordered GROUP_CONCAT binds");
-    assert_eq!(binding.bound.name(), "GlobalGroupConcat");
+    assert_eq!(binding.bound.name(), "ScalarAgg");
     // The argument takes its NULLs from the page.
     assert!(binding.schema.field(0).is_nullable());
     assert!(binding.declared_output.field(0).is_nullable());
 
     let (_statement, memory) = test_page_memory();
-    let input = super::input::Input::typed(memory, binding.schema.clone(), binding.native.clone());
+    let input = super::input::Input::new(memory, binding.schema.clone(), binding.native.clone());
     let mut chunk = Chunk::new(&binding.native, 4, 4);
     for value in [Some(&b"b"[..]), None, Some(&b"a"[..])] {
         match value {
@@ -995,7 +1128,7 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
         child.schema(),
         child.ret_field_types(),
         None,
-        None,
+        &crate::StmtContext::for_query(),
         false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &groups).unwrap(),
         HashAggShape::resident(NonZeroUsize::MIN),
@@ -1009,7 +1142,7 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     assert!(!binding.declared_output.field(0).is_nullable());
 
     let (_statement, memory) = test_page_memory();
-    let input = super::input::Input::typed(memory, binding.schema.clone(), binding.native.clone());
+    let input = super::input::Input::new(memory, binding.schema.clone(), binding.native.clone());
     let mut chunk = Chunk::new(&binding.native, 4, 4);
     for (k, v) in [(Some(1), 10), (None, 20), (Some(1), 30)] {
         match k {
@@ -1035,8 +1168,8 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     let groups_page = tiforth_types::record_batch_with_source_validity(
         binding.bound.output_schema(),
         vec![
-            Arc::new(Int64Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
-            Arc::new(Int64Array::from(vec![2, 1])) as arrow_array::ArrayRef,
+            Arc::new(arrow_array::Int64Array::from(vec![Some(1), None])) as arrow_array::ArrayRef,
+            Arc::new(arrow_array::Int64Array::from(vec![2, 1])) as arrow_array::ArrayRef,
         ],
         2,
     )

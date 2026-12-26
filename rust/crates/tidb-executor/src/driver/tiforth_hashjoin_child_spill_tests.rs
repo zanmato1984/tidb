@@ -1,4 +1,4 @@
-//! The COUNT/aggregate route's spill mode below a native HashJoin (#34).
+//! The HashAgg route's spill mode below a native HashJoin (#34).
 //!
 //! With spill storage configured and `tmp_storage_on_oom` on, the native
 //! HashAgg registers its soft-limit spill action, and the route would run
@@ -7,9 +7,8 @@
 //! child on the shared CPU pool, whose threads hand the spill I/O to the
 //! lane (#34 PR 2). Each case runs the statement at a quota below the
 //! resident peak with the routes off and on, asserts which HashAgg node the
-//! route opens (its `open_plan` event with a TiForth type) and that each
-//! routed one wrote spill pages, and compares the rows with the expected
-//! rows.
+//! route opens (its `open_plan` event) and that each routed one wrote spill
+//! pages, and compares the rows with the expected rows.
 //!
 //! The statements run under the LOG action. The join and the readers hold
 //! memory no spill releases: under CANCEL the native V1 statement fails
@@ -18,7 +17,7 @@
 //! the test quota and the eligible children spill.
 //!
 //! The same V1 join on an Apply's inner side (reopened per outer row, serial
-//! and parallel Apply) takes no COUNT route: its child edges are reopened,
+//! and parallel Apply) takes no HashAgg route: its child edges are reopened,
 //! and `child_edge` grants them none. Those cases assert the HashAggs spill
 //! natively, that neither of the join's HashAgg children opens a route,
 //! and that the statement's close (after an outer LIMIT too) leaves no
@@ -29,6 +28,7 @@
 //! keeps its spilled build rows and some statement memory until the drop;
 //! the routes are compared with that round by round. The expected rows are
 //! computed from the fixture data.
+use super::tiforth_reopened_route_tests::prepared_below_apply;
 use super::tiforth_route_edge::record;
 use super::*;
 use std::time::Duration;
@@ -36,18 +36,6 @@ use tidb_datatype::Datum;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_sqlkiller::KillSignal;
 use tidb_vardef::OomAction;
-
-const OFF: &[Route] = &[];
-
-const ALL_ON: &[Route] = &[
-    Route::Count,
-    Route::Projection,
-    Route::Selection,
-    Route::Push,
-    Route::HashJoin,
-    Route::Window,
-    Route::StreamAgg,
-];
 
 /// Groups per side. Enough that a quota below the resident peak makes both
 /// HashAggs spill.
@@ -66,8 +54,7 @@ fn setup() -> Vec<String> {
     let o: Vec<_> = OUTER.iter().map(|k| format!("({k})")).collect();
     vec![
         // `a` is NOT NULL: the inner join's derived `a IS NOT NULL` filter
-        // would otherwise sit in each reader's coprocessor plan, and the
-        // COUNT route binds a reader over a bare TableScan only.
+        // would otherwise sit in each reader's coprocessor plan.
         "CREATE TABLE t (a BIGINT NOT NULL, b BIGINT, v BIGINT, w BIGINT)".to_owned(),
         "CREATE TABLE u (a BIGINT NOT NULL, b BIGINT, v BIGINT, w BIGINT)".to_owned(),
         "CREATE TABLE o (k BIGINT)".to_owned(),
@@ -212,18 +199,18 @@ impl Fixture {
         }
     }
 
-    fn run(&self, v2: bool, quota: i64, grants: &[Route]) -> Run {
-        self.run_sql(SQL, v2, quota, false, grants)
+    fn run(&self, v2: bool, quota: i64, switch: bool) -> Run {
+        self.run_sql(SQL, v2, quota, false, switch)
     }
 
-    fn run_sql(&self, sql: &str, v2: bool, quota: i64, parallel: bool, grants: &[Route]) -> Run {
+    fn run_sql(&self, sql: &str, v2: bool, quota: i64, parallel: bool, switch: bool) -> Run {
         let ctx = self.apply_ctx(v2, quota, parallel, OomAction::Log);
-        self.run_with(sql, &ctx, grants)
+        self.run_with(sql, &ctx, switch)
     }
 
     /// Run the full query in an already configured context.
-    fn run_with(&self, sql: &str, ctx: &crate::StmtContext, grants: &[Route]) -> Run {
-        let result = self.run_in_context(sql, ctx, grants, Fetch::All);
+    fn run_with(&self, sql: &str, ctx: &crate::StmtContext, switch: bool) -> Run {
+        let result = self.run_in_context(sql, ctx, switch, Fetch::All);
         assert_eq!(result.error, None, "{sql}: {:#?}", result.events);
         result
     }
@@ -232,10 +219,10 @@ impl Fixture {
         &self,
         sql: &str,
         ctx: &crate::StmtContext,
-        grants: &[Route],
+        switch: bool,
         fetch: Fetch,
     ) -> Run {
-        let ctx = &ctx.clone().with_tiforth_enabled(!grants.is_empty());
+        let ctx = &ctx.clone().with_tiforth_enabled(switch);
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("not a query: {sql}")
         };
@@ -248,7 +235,7 @@ impl Fixture {
         collect_segment_roots(&physical, &mut segment_roots);
         let plan = physical_text(&physical, 0);
         let ((mut rows, error, table), events) = crate::host_parity::record_events(|| {
-            let state = query_build_state_with(ctx, grants);
+            let state = query_build_state(ctx);
             let (built, table) =
                 record::entries(|| build_root(&physical, &self.catalog, ctx, state));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
@@ -387,8 +374,8 @@ fn join_aggs(table: &[record::Entry]) -> Vec<(i32, super::tiforth_route_edge::Pu
         .collect()
 }
 
-/// The opens of a TiForth route executor at node `id`: its
-/// `open_plan <id> <type>` events with a TiForth type.
+/// The opens of the TiForth route rooted at node `id`: its
+/// `open_plan <id> <operator> tiforth` events.
 fn route_opens(events: &[String], id: i32) -> usize {
     let prefix = format!("open_plan {id} ");
     events
@@ -396,7 +383,7 @@ fn route_opens(events: &[String], id: i32) -> usize {
         .filter(|event| {
             event
                 .strip_prefix(&prefix)
-                .is_some_and(|kind| kind.contains("::tiforth_"))
+                .is_some_and(|node| node.ends_with(" tiforth"))
         })
         .count()
 }
@@ -425,7 +412,7 @@ fn explain_keeps_routed_hashagg_disk_peaks_after_close() {
 
     let fixture = Fixture::new();
     for v2 in [false, true] {
-        let resident = fixture.run(v2, 1 << 30, ALL_ON);
+        let resident = fixture.run(v2, 1 << 30, true);
         let spill_quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
         for (quota, tmp_storage, spills) in [
             (spill_quota, true, true),
@@ -437,8 +424,8 @@ fn explain_keeps_routed_hashagg_disk_peaks_after_close() {
                     &fixture.ctx(v2, quota).with_tmp_storage_on_oom(tmp_storage),
                 )
             };
-            let native = fixture.run_with(SQL, &context(), OFF);
-            let routed = fixture.run_with(SQL, &context(), ALL_ON);
+            let native = fixture.run_with(SQL, &context(), false);
+            let routed = fixture.run_with(SQL, &context(), true);
             let targets: Vec<_> = join_aggs(&native.table)
                 .into_iter()
                 .filter(|(_, pull)| !v2 || *pull == Pull::Lane)
@@ -526,9 +513,9 @@ fn v2_probe_child_spill_under_cancel_on_one_pool_worker() {
         || {
             let fixture = Fixture::new();
             let expected = rows();
-            let resident = fixture.run(true, 1 << 30, ALL_ON);
+            let resident = fixture.run(true, 1 << 30, true);
             assert_eq!(resident.rows, expected, "resident");
-            let native = fixture.run(true, 1 << 30, OFF);
+            let native = fixture.run(true, 1 << 30, false);
             let probe: Vec<_> = join_aggs(&native.table)
                 .into_iter()
                 .filter(|(_, pull)| *pull == Pull::Pool)
@@ -542,7 +529,7 @@ fn v2_probe_child_spill_under_cancel_on_one_pool_worker() {
                 let quota = resident.peak * num / den;
                 let label = format!("CANCEL at {num}/{den} of {} = {quota}", resident.peak);
                 let ctx = fixture.apply_ctx(true, quota, false, OomAction::Cancel);
-                let run = fixture.run_in_context(SQL, &ctx, ALL_ON, Fetch::All);
+                let run = fixture.run_in_context(SQL, &ctx, true, Fetch::All);
                 assert_eq!(run.route_opens(probe), 1, "{label}: {:#?}", run.events);
                 match run.error {
                     None => assert_eq!(run.rows, expected, "{label}"),
@@ -572,10 +559,10 @@ fn check_spill_route(v2: bool, pulls: [super::tiforth_route_edge::Pull; 2]) {
     let fixture = Fixture::new();
     let expected = rows();
     let name = if v2 { "v2" } else { "v1" };
-    let resident = fixture.run(v2, 1 << 30, ALL_ON);
+    let resident = fixture.run(v2, 1 << 30, true);
     assert_eq!(resident.rows, expected, "{name}: resident");
     let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-    let off = fixture.run(v2, quota, OFF);
+    let off = fixture.run(v2, quota, false);
     assert_eq!(off.rows, expected, "{name}: routes off at quota {quota}");
     let aggs = join_aggs(&off.table);
     let mut actual_pulls: Vec<_> = aggs.iter().map(|(_, pull)| *pull as u8).collect();
@@ -586,7 +573,7 @@ fn check_spill_route(v2: bool, pulls: [super::tiforth_route_edge::Pull; 2]) {
     for &(id, _) in &aggs {
         assert_eq!(off.route_opens(id), 0, "{name}: {:#?}", off.events);
     }
-    let on = fixture.run(v2, quota, ALL_ON);
+    let on = fixture.run(v2, quota, true);
     assert_eq!(on.rows, expected, "{name}: routes on at quota {quota}");
     for &(id, pull) in &aggs {
         assert_eq!(
@@ -821,7 +808,7 @@ fn serial_hashagg_reopen_after_partial_read() {
     prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let plan_text = physical_text(&plan, 0);
     assert!(plan_text.contains("HashAgg"), "{plan_text}");
-    let state = query_build_state_with(&ctx, &[]);
+    let state = query_build_state(&ctx);
     let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
 
     for (round, expected_rows) in [(1, 64), (2, 32), (3, 64)] {
@@ -860,9 +847,9 @@ fn reopened_v1_hashjoin_children_spill_and_refund_under_apply() {
     // parallel Apply's executor concurrency), the same join opened once
     // takes item 1's route at both HashAgg children. So the Apply case's
     // missing route comes from the reopened edge, not from serial HashAggs.
-    let resident = fixture.run_sql(APPLY_SQL, false, 1 << 30, true, ALL_ON);
+    let resident = fixture.run_sql(APPLY_SQL, false, 1 << 30, true, true);
     let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-    let once = fixture.run_sql(ONCE_SQL, false, quota, true, ALL_ON);
+    let once = fixture.run_sql(ONCE_SQL, false, quota, true, true);
     assert_eq!(once.rows, vec![once_sum()], "opened once");
     assert_eq!(once.apply_concurrency, None, "opened once:\n{}", once.plan);
     assert_eq!(once.join_child_aggs.len(), 2, "opened once:\n{}", once.plan);
@@ -897,7 +884,7 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
     let expected = apply_rows();
     for parallel in [false, true] {
         let name = if parallel { "parallel" } else { "serial" };
-        let resident = fixture.run_sql(APPLY_SQL, false, 1 << 30, parallel, ALL_ON);
+        let resident = fixture.run_sql(APPLY_SQL, false, 1 << 30, parallel, true);
         assert_eq!(resident.rows, expected, "{name}: resident");
         assert_eq!(
             resident.disk_peak, 0,
@@ -918,10 +905,10 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
             );
         }
         let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
-        for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
+        for (arm, switch) in [("off", false), ("on", true)] {
             let at = format!("{name} routes {arm} at quota {quota}");
             eprintln!("apply case: {at}");
-            let run = fixture.run_sql(APPLY_SQL, false, quota, parallel, grants);
+            let run = fixture.run_sql(APPLY_SQL, false, quota, parallel, switch);
             assert_eq!(run.rows, expected, "{at}");
             // The Apply builds its inner side when it opens, so the recorded
             // build holds only the Apply's root edge: the trace events are
@@ -956,7 +943,7 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
         // An outer LIMIT stops the Apply after one row.
         let at = format!("{name} LIMIT at quota {quota}");
         eprintln!("apply case: {at}");
-        let limited = fixture.run_sql(APPLY_LIMIT_SQL, false, quota, parallel, ALL_ON);
+        let limited = fixture.run_sql(APPLY_LIMIT_SQL, false, quota, parallel, true);
         assert_eq!(limited.rows.len(), 1, "{at}: {:?}", limited.rows);
         assert!(
             expected.contains(&limited.rows[0]) && !limited.rows[0].ends_with("<nil>"),
@@ -1008,8 +995,8 @@ fn apply_inner_spill_and_refund(fixture: &Fixture) {
 /// its host allocator; it keeps no separate reservation to check.
 #[test]
 fn reopened_v1_hashjoin_children_refund_after_each_round() {
-    let off = refund_after_each_round("off", OFF);
-    let on = refund_after_each_round("on", ALL_ON);
+    let off = refund_after_each_round("off", false);
+    let on = refund_after_each_round("on", true);
     eprintln!("off: {off:?}\non: {on:?}");
     for (arm, rounds) in [("off", &off), ("on", &on)] {
         for round in 0..ROUNDS.len() {
@@ -1067,28 +1054,27 @@ struct Rounds {
     after_drop: i64,
 }
 
-/// Runs the [`ROUNDS`] with `grants`. Disk, spill storage and spill files
-/// are empty after the drop.
-fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
+/// Runs the [`ROUNDS`] with the TiForth switch `switch`. Disk, spill storage
+/// and spill files are empty after the drop.
+fn refund_after_each_round(arm: &str, switch: bool) -> Rounds {
     use super::tiforth_route_edge::{Open, Route, RouteSet};
     let fixture = Fixture::new();
-    let resident = fixture.run(false, 1 << 30, OFF);
+    let resident = fixture.run(false, 1 << 30, false);
     let quota = resident.peak * SPILL_QUOTA.0 / SPILL_QUOTA.1;
     let ctx = fixture
         .ctx(false, quota)
-        .with_tiforth_enabled(!grants.is_empty());
+        .with_tiforth_enabled(switch);
     let memory = ctx.statement_memory();
     let tidb_ast::Stmt::Query(query) = ctx.parse(SQL).unwrap() else {
         panic!("not a query: {SQL}")
     };
-    let mut physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
+    let physical = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
         .unwrap_or_else(|e| panic!("{SQL}: {e:?}"));
-    prepare_execution_plan(&mut physical, &fixture.catalog, &ctx).unwrap();
-    tiforth_segments::cut_as_apply_inner(&mut physical, &ctx).unwrap();
+    let physical = prepared_below_apply(physical, &fixture.catalog, &ctx);
     let files = || fixture.dir.path().read_dir().unwrap().count();
     let expected = rows();
     let ((ids, rounds), events) = crate::host_parity::record_events(|| {
-        let mut state = query_build_state_with(&ctx, grants);
+        let mut state = query_build_state(&ctx);
         // The Apply's inner edge (`child_edge` grants APPLY_INNER there).
         let edge = RouteEdge {
             open: Open::Reopened,
@@ -1182,7 +1168,7 @@ fn refund_after_each_round(arm: &str, grants: &[Route]) -> Rounds {
     rounds
 }
 
-/// The COUNT route the V2 join's probe edge already admits, resident (no
+/// The HashAgg route the V2 join's probe edge already admits, resident (no
 /// spill action is registered). The probe fetcher waits for it from a
 /// shared pool thread, so its native reads now go to the run's I/O lane
 /// instead of running inline there (#tiforth-general:#34 item 3, PR 1).
@@ -1196,7 +1182,7 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
     use tidb_execdetails::ruv2_metrics::{total_ru, RUV2Metrics};
     let fixture = Fixture::new();
     let expected = rows();
-    let measure = |grants: &[Route]| {
+    let measure = |switch: bool| {
         let metrics = Arc::new(RUV2Metrics::new());
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = fixture
@@ -1204,7 +1190,7 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
             .with_tmp_storage_on_oom(false)
             .with_ruv2_metrics(Some(metrics.clone()))
             .with_executor_runtime_stats_source(Some(coll.clone()));
-        let run = fixture.run_with(SQL, &ctx, grants);
+        let run = fixture.run_with(SQL, &ctx, switch);
         let nodes: Vec<_> = (0..512_i64)
             .map(|id| {
                 (
@@ -1228,8 +1214,8 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
         );
         (run, nodes, ru)
     };
-    let (off, off_nodes, off_ru) = measure(OFF);
-    let (on, on_nodes, on_ru) = measure(ALL_ON);
+    let (off, off_nodes, off_ru) = measure(false);
+    let (on, on_nodes, on_ru) = measure(true);
     assert_eq!(off.rows, expected);
     assert_eq!(on.rows, expected);
     let probe: Vec<_> = join_aggs(&off.table)
@@ -1242,7 +1228,7 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
     assert_eq!(
         on.route_opens(probe[0]),
         1,
-        "the probe-side COUNT route: {:#?}",
+        "the probe-side HashAgg route: {:#?}",
         on.events
     );
     assert!(!off_nodes.is_empty());
@@ -1341,7 +1327,7 @@ fn nested_v2_build_lane_hashaggs_spill_under_both_oom_actions() {
     let fixture = Fixture::serial_hashagg();
     for (parent, build) in nested_build_lane_cases() {
         let sql = nested_build_lane_sql(parent, &build);
-        let resident = fixture.run_sql(&sql, true, 1 << 30, false, OFF);
+        let resident = fixture.run_sql(&sql, true, 1 << 30, false, false);
         let id = build_lane_hashagg(&resident.table, parent).unwrap_or_else(|| {
             panic!(
                 "{parent}: no direct HashAgg child on the build lane:\n{}",
@@ -1354,7 +1340,7 @@ fn nested_v2_build_lane_hashaggs_spill_under_both_oom_actions() {
             (OomAction::Cancel, resident.peak * 7 / 8),
         ] {
             let ctx = fixture.apply_ctx(true, quota, false, action);
-            let run = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::All);
+            let run = fixture.run_in_context(&sql, &ctx, true, Fetch::All);
             let label = format!("{parent} {action:?} {quota}");
             assert_eq!(run.error, None, "{label}: {:#?}", run.events);
             assert_eq!(run.rows, resident.rows, "{label}");
@@ -1374,25 +1360,181 @@ fn nested_v2_build_lane_hashaggs_spill_under_both_oom_actions() {
 fn nested_v2_build_lane_hashagg_refunds_before_eof_and_after_kill() {
     let fixture = Fixture::serial_hashagg();
     let sql = nested_build_lane_sql("Limit", &format!("{COUNT_SIDE} LIMIT 4000"));
-    let resident = fixture.run_sql(&sql, true, 1 << 30, false, OFF);
+    let resident = fixture.run_sql(&sql, true, 1 << 30, false, false);
     let id = build_lane_hashagg(&resident.table, "Limit")
         .unwrap_or_else(|| panic!("no Limit → HashAgg on the build lane:\n{}", resident.plan));
     let quota = resident.peak / 4;
 
     let ctx = fixture.apply_ctx(true, quota, false, OomAction::Log);
-    let early = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::FirstChunk);
+    let early = fixture.run_in_context(&sql, &ctx, true, Fetch::FirstChunk);
     assert_eq!(early.error, None);
     assert!(!early.rows.is_empty() && early.rows.len() < resident.rows.len());
     assert!(spill_writes(&early.events, id).is_some_and(|writes| writes > 0));
     assert_clean(&fixture, &early, "early close");
 
     let ctx = fixture.apply_ctx(true, quota, false, OomAction::Log);
-    let killed = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::KillAtSpillSeal);
+    let killed = fixture.run_in_context(&sql, &ctx, true, Fetch::KillAtSpillSeal);
     let (code, state, message) = killed.error.as_ref().expect("the KILL ends the statement");
     assert_eq!((*code, *state), (1317, *b"70100"), "{message}");
     assert!(killed.rows.is_empty());
     assert!(killed.disk_peak > 0);
     assert_clean(&fixture, &killed, "kill during spill seal");
+}
+
+/// The `writes` of the one spilling aggregate of `run`, if it has one.
+fn aggregate_writes(run: &Run) -> Option<u64> {
+    let line = run
+        .events
+        .iter()
+        .find(|event| event.starts_with("TiForth BP native spill aggregate="))?;
+    line.split(' ')
+        .find_map(|field| field.strip_prefix("writes="))
+        .map(|writes| writes.parse().unwrap())
+}
+
+/// The merge tasks of the one TiForth aggregate of `run`.
+fn merge_tasks(run: &Run) -> usize {
+    run.events
+        .iter()
+        .find_map(|event| event.split_once(" merge_tasks="))
+        .map_or(1, |(_, tasks)| tasks.parse().unwrap())
+}
+
+/// The HashAgg merges on the native final workers' tasks, which also run
+/// the members above it: the native rows in memory and spilled, whatever
+/// the two concurrencies.
+#[test]
+fn a_hash_agg_merges_on_the_native_final_workers() {
+    let mut fixture = Fixture::new();
+    for (sql, distinct) in [
+        ("SELECT /*+ HASH_AGG() */ a, COUNT(v), SUM(w), MAX(v) FROM t GROUP BY a", false),
+        // Members above it.
+        (
+            "SELECT /*+ HASH_AGG() */ a + 1, COUNT(v) * 2, MAX(v) / 0 FROM t GROUP BY a HAVING MIN(v) > 9",
+            false,
+        ),
+        ("SELECT /*+ HASH_AGG() */ a, COUNT(DISTINCT v), COUNT(w) FROM t GROUP BY a", true),
+    ] {
+        for partial in [1, 4, 5] {
+            for final_ in [1, 4, 5] {
+                fixture.hashagg = Some((partial, final_));
+                let at = format!("({partial}, {final_}) {sql}");
+                let run = |quota, switch| {
+                    let ctx = fixture.ctx(false, quota);
+                    let run = fixture.run_with(sql, &ctx, switch);
+                    (run, ctx.take_warnings().len())
+                };
+                let (native, warnings) = run(1 << 30, false);
+                assert!(native.rows.len() > 1900, "{at}");
+                let (resident, on_warnings) = run(1 << 30, true);
+                assert_eq!(resident.rows, native.rows, "{at}");
+                assert_eq!(on_warnings, warnings, "{at}");
+                assert_eq!(merge_tasks(&resident), final_, "{at}: {:#?}", resident.events);
+                assert_eq!(aggregate_writes(&resident).unwrap_or(0), 0, "{at}");
+                assert_clean(&fixture, &resident, &at);
+                let (spilled, on_warnings) = run(resident.peak / 4, true);
+                assert_eq!(spilled.rows, native.rows, "{at}: over the quota");
+                assert_eq!(on_warnings, warnings, "{at}: over the quota");
+                assert_eq!(merge_tasks(&spilled), final_, "{at}");
+                // A parallel native DISTINCT registers no spill action.
+                if distinct && (partial, final_) != (1, 1) {
+                    assert_eq!(aggregate_writes(&spilled), None, "{at}");
+                } else {
+                    assert!(aggregate_writes(&spilled) > Some(0), "{at}: {:#?}", spilled.events);
+                }
+                assert_clean(&fixture, &spilled, &at);
+            }
+        }
+    }
+}
+
+/// A LIMIT with its rows, an early close, a KILL and the quota end the
+/// aggregate's merge tasks, in memory and while they restore.
+#[test]
+fn a_hash_agg_of_several_merge_tasks_stops_early() {
+    let mut fixture = Fixture::new();
+    fixture.hashagg = Some((4, 5));
+    let sql = "SELECT /*+ HASH_AGG() */ a, COUNT(v) FROM t GROUP BY a";
+    let native = fixture.run_with(sql, &fixture.ctx(false, 1 << 30), false);
+    let peak = fixture
+        .run_with(sql, &fixture.ctx(false, 1 << 30), true)
+        .peak;
+    for quota in [1 << 30, peak / 4] {
+        for limit in [1, 7, 1999, 3000] {
+            let limited = format!("{sql} LIMIT {limit}");
+            let run = fixture.run_with(&limited, &fixture.ctx(false, quota), true);
+            assert_eq!(run.rows.len(), limit.min(native.rows.len()), "{limited}");
+            assert!(
+                run.rows
+                    .iter()
+                    .all(|row| native.rows.binary_search(row).is_ok()),
+                "{limited}: {:?}",
+                run.rows
+            );
+            assert_eq!(merge_tasks(&run), 5, "{limited}");
+            assert_clean(&fixture, &run, &limited);
+        }
+        let ctx = fixture.ctx(false, quota);
+        let early = fixture.run_in_context(sql, &ctx, true, Fetch::FirstChunk);
+        assert_eq!((early.rows.len(), early.error.as_ref()), (32, None));
+        assert_clean(&fixture, &early, "early close");
+    }
+    let ctx = fixture.ctx(false, peak / 4);
+    let killed = fixture.run_in_context(sql, &ctx, true, Fetch::KillAtSpillSeal);
+    let error = killed
+        .error
+        .as_ref()
+        .map(|(code, state, _)| (*code, *state));
+    assert_eq!(error, Some((1317, *b"70100")));
+    assert_clean(&fixture, &killed, "kill");
+    let sql = "SELECT /*+ HASH_AGG() */ a, COUNT(DISTINCT v) FROM t GROUP BY a";
+    let ctx = fixture.apply_ctx(false, peak / 4, false, OomAction::Cancel);
+    let over = fixture.run_in_context(sql, &ctx, true, Fetch::All);
+    assert_eq!(over.error.as_ref().map(|error| error.0), Some(8175));
+    assert_clean(&fixture, &over, "over the quota");
+}
+
+/// A StreamAgg hands up the groups before a failing one, and a LIMIT they
+/// satisfy never sees its error, whether the aggregate fails (its member name
+/// is NULL) or its argument does.
+#[test]
+fn a_stream_agg_hands_up_the_groups_before_a_failing_one() {
+    let fixture = Fixture::new();
+    let member = "JSON_OBJECTAGG(IF(a = 40, NULL, v), w)";
+    let argument = "SUM(v * IF(a = 40, 9223372036854775807, 1))";
+    // A failed read of the child also drops the rows of its own Next, past
+    // the first 32; and the last group before it is still open.
+    for (call, code, limit, rows, failed) in [
+        (member, 3158, "", 39, true),
+        (member, 3158, " LIMIT 40", 39, true),
+        (member, 3158, " LIMIT 39", 39, false),
+        (member, 3158, " LIMIT 1", 1, false),
+        (argument, 1690, "", 32, true),
+        (argument, 1690, " LIMIT 39", 32, true),
+        (argument, 1690, " LIMIT 38", 38, false),
+        (argument, 1690, " LIMIT 1", 1, false),
+    ] {
+        let sql = format!("SELECT /*+ STREAM_AGG() */ a, {call} FROM t GROUP BY a{limit}");
+        let ctx = fixture.ctx(false, 1 << 30);
+        let run = fixture.run_in_context(&sql, &ctx, ALL_ON, Fetch::All);
+        let error = run.error.as_ref().map(|(code, ..)| *code);
+        assert_eq!(error, failed.then_some(code), "{sql}");
+        let mut keys: Vec<i64> = run
+            .rows
+            .iter()
+            .map(|row| row.split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        keys.sort();
+        assert!(keys.iter().copied().eq(1..=rows), "{sql}: {keys:?}");
+        assert!(
+            run.events
+                .iter()
+                .any(|event| event.contains("physical=StreamAgg")),
+            "{sql}: {:#?}",
+            run.events
+        );
+        assert_clean(&fixture, &run, &sql);
+    }
 }
 
 #[test]
@@ -1413,7 +1555,7 @@ fn check_reopened_v2_hashjoin_build_spill(
     use super::tiforth_route_edge::{Open, Pull, Route, RouteSet};
 
     let fixture = Fixture::serial_hashagg();
-    let resident = fixture.run_sql(sql, true, 1 << 30, false, OFF);
+    let resident = fixture.run_sql(sql, true, 1 << 30, false, false);
     let build = join_children(&resident.table, "HashAgg");
     let direct = build
         .iter()
@@ -1431,17 +1573,16 @@ fn check_reopened_v2_hashjoin_build_spill(
         .as_ref()
         .unwrap_or(&resident.rows);
     assert_eq!(&resident.rows, expected, "fully drained resident result");
-    for (arm, grants) in [("off", OFF), ("on", ALL_ON)] {
+    for (arm, switch) in [("off", false), ("on", true)] {
         let ctx = crate::explain::explain_analyze_context(&fixture.ctx(true, quota))
-            .with_tiforth_enabled(!grants.is_empty());
+            .with_tiforth_enabled(switch);
         let memory = ctx.statement_memory();
         let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
             panic!("expected SELECT");
         };
-        let mut plan =
+        let plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        tiforth_segments::cut_as_apply_inner(&mut plan, &ctx).unwrap();
+        let plan = prepared_below_apply(plan, &fixture.catalog, &ctx);
         let edge = RouteEdge {
             open: Open::Reopened,
             grants: RouteSet::of(&[
@@ -1452,9 +1593,13 @@ fn check_reopened_v2_hashjoin_build_spill(
             ]),
             ..RouteEdge::root()
         };
-        let mut state = query_build_state_with(&ctx, grants);
-        let mut executor =
-            build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true).unwrap();
+        let mut state = query_build_state(&ctx);
+        // Built while events are recorded, so each round's open reports its
+        // nodes.
+        let (built, _) = crate::host_parity::record_events(|| {
+            build_with_apply_reopen(&plan, &fixture.catalog, &ctx, &mut state, edge, true)
+        });
+        let mut executor = built.unwrap();
         let types = executor.ret_field_types().to_vec();
         let mut previous_disk_peak = 0;
         let mut previous_tracker = None;
@@ -1572,7 +1717,7 @@ mod probe_pool_routes {
     /// Projection on the caller.
     const PROJECTION_ABOVE: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.v + l.w, r.b + 1 FROM (SELECT a, v, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
 
-    fn run(fixture: &Fixture, sql: &str, grants: &[Route]) -> Run {
+    fn run(fixture: &Fixture, sql: &str, switch: bool) -> Run {
         let blacklist: HashMap<String, u32> = [
             ("count".to_owned(), 1),
             ("gt".to_owned(), 1),
@@ -1583,7 +1728,7 @@ mod probe_pool_routes {
             .ctx(true, 1 << 30)
             .with_tmp_storage_on_oom(false)
             .with_pushdown_blacklists((blacklist.into(), Default::default()));
-        fixture.run_with(sql, &ctx, grants)
+        fixture.run_with(sql, &ctx, switch)
     }
 
     /// The probe child: the node the join pulls on the pool.
@@ -1601,8 +1746,8 @@ mod probe_pool_routes {
     /// `sql` with the routes on, against `native_sql` with the routes off.
     fn check(sql: &str, native_sql: &str, kind: &str) {
         let fixture = Fixture::new();
-        let off = run(&fixture, native_sql, OFF);
-        let on = run(&fixture, sql, ALL_ON);
+        let off = run(&fixture, native_sql, false);
+        let on = run(&fixture, sql, true);
         assert!(!off.rows.is_empty(), "{sql}");
         assert_eq!(on.rows, off.rows, "{sql}");
         let id = probe_child(&on);

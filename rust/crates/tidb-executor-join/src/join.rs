@@ -163,7 +163,7 @@ use tidb_executor_internal_exec::fast_bytes_map::FastBytesMap;
 use tidb_variable::mem_quota::StatementMemory;
 mod index_join_workers;
 mod index_lookup_hash_join;
-#[doc(hidden)]
+#[cfg(feature = "test-util")]
 pub mod join_chunk_waits;
 mod index_lookup_join;
 pub use index_lookup_hash_join::IndexNestedLoopHashJoin;

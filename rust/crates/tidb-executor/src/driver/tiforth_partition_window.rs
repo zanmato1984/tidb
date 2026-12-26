@@ -3,8 +3,8 @@
 
 use super::*;
 use broken_pipeline::{
-    OpOutput, Pipeline, PipelineChannel, SharedSinkOp, SharedSourceOp, SinkOperator,
-    SourceOperator, TaskContext, TaskGroup, TaskId,
+    OpOutput, Pipeline, PipelineChannel, SharedSinkOp, SharedSourceOp, SourceOperator, TaskContext,
+    TaskId,
 };
 use tiforth_functions::window::{
     frame::{FrameBound, WindowFrame},
@@ -27,7 +27,6 @@ type OpResult = Result<OpOutput<Batch>, ArrowError>;
 pub(in crate::driver::physical_builder) struct PartitionWindowBinding {
     pub(super) window: window::WindowBinding,
     sort: Sort,
-    keys: [usize; 2],
     pub(super) sort_id: i32,
 }
 
@@ -156,7 +155,6 @@ impl PartitionWindowBinding {
         Some(Self {
             window,
             sort,
-            keys,
             sort_id: sort_plan.id(),
         })
     }
@@ -165,7 +163,6 @@ impl PartitionWindowBinding {
         &self,
         memory: &HostMemory,
         statement: &crate::StatementMemory,
-        window_id: i32,
     ) -> Result<PartitionRun, ExecError> {
         let json = self
             .window
@@ -173,7 +170,6 @@ impl PartitionWindowBinding {
             .expect("partitioned JSON_ARRAYAGG");
         let dop = self.sort.output_tasks();
         let pipe = self.window.pipe(memory, statement, dop)?;
-        let pipe = crate::tiforth_window_probe::wrap(pipe, statement);
         // The local sort's pages count under the inner Sort's id, as the
         // native SortExec's tracker on the statement's (one for all its
         // buckets, kept across a reopen).
@@ -188,17 +184,11 @@ impl PartitionWindowBinding {
             memory,
             &sort_memory,
             statement,
-            Trace {
-                id: window_id,
-                enabled: std::env::var("TIFORTH_PARTITION_WINDOW_TRACE").as_deref() == Ok("on"),
-            },
-            self.keys,
         )
     }
 }
 
 impl PartitionRun {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         input: SchemaRef,
         partition_keys: &[tiforth_operator::partition_keys::PartitionKey],
@@ -207,8 +197,6 @@ impl PartitionRun {
         memory: &HostMemory,
         sort_memory: &HostMemory,
         statement: &crate::StatementMemory,
-        trace: Trace,
-        keys: [usize; 2],
     ) -> Result<Self, ExecError> {
         let failure = |error| window::diagnostic_error(statement, error);
         let (exchange, leases, buckets) =
@@ -230,10 +218,6 @@ impl PartitionRun {
             sort: sort_sink,
             pipe,
             dop: sort.output_tasks(),
-            trace,
-            keys,
-            #[cfg(test)]
-            sort_fault: None,
             #[cfg(test)]
             reject_window: false,
         })
@@ -244,84 +228,8 @@ fn host_error(error: ExecError) -> ArrowError {
     ArrowError::ExternalError(Box::new(window::NativeWindowError(error)))
 }
 
-/// The repartition stage's source: the run's read service over the native
-/// reader, with the fixture's read events. A task's `request` is traced
-/// before the call that asks for a read, and `blocked` once that call has
-/// returned without its page, so a read the same thread runs later is
-/// traced after both.
-struct TracedInput {
-    input: SharedSourceOp<TiForthTypes>,
-    // Per task: the last call returned `Blocked`.
-    waiting: Vec<std::sync::atomic::AtomicBool>,
-    trace: Trace,
-    keys: [usize; 2],
-}
-
-impl SourceOperator<TiForthTypes> for TracedInput {
-    fn name(&self) -> &str {
-        self.input.name()
-    }
-
-    fn source(&self, ctx: &BpContext, task: TaskId) -> OpResult {
-        use std::sync::atomic::Ordering;
-        let waiting = &self.waiting[task];
-        if !waiting.load(Ordering::SeqCst) {
-            self.trace
-                .event(format_args!("phase=read event=request task={task}"));
-        }
-        let output = self.input.source(ctx, task)?;
-        waiting.store(matches!(output, OpOutput::Blocked(_)), Ordering::SeqCst);
-        match &output {
-            OpOutput::Blocked(_) => self
-                .trace
-                .event(format_args!("phase=read event=blocked task={task}")),
-            OpOutput::SourcePipeHasMore(page) => {
-                if self.trace.enabled {
-                    let page = page.page();
-                    let keys = self.keys.map(|slot| {
-                        page.column(slot)
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .expect("bound BIGINT key")
-                    });
-                    let unordered = (1..page.num_rows())
-                        .filter(|&row| {
-                            let key =
-                                |row| keys.map(|col| (!col.is_null(row)).then(|| col.value(row)));
-                            key(row) < key(row - 1)
-                        })
-                        .count();
-                    self.trace.event(format_args!(
-                        "phase=read event=page task={task} rows={} descents={unordered}",
-                        page.num_rows()
-                    ));
-                }
-            }
-            OpOutput::Finished(_) => self
-                .trace
-                .event(format_args!("phase=read event=eof task={task}")),
-            _ => (),
-        }
-        Ok(output)
-    }
-}
-
-/// The native reader as the read service calls it, tracing when each read
-/// has returned.
-pub(super) struct TracedRead<R> {
-    pub(super) read: R,
-    trace: Trace,
-}
-
-impl<R: host_run::NativeRead> host_run::NativeRead for TracedRead<R> {
-    fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        let page = self.read.read();
-        self.trace.event(format_args!("phase=read event=ready"));
-        page
-    }
-}
-
-struct BucketSources(Vec<BucketSource>, Trace);
+/// The sort stage's source: one bucket per task.
+struct BucketSources(Vec<BucketSource>);
 
 impl SourceOperator<TiForthTypes> for BucketSources {
     fn name(&self) -> &str {
@@ -329,123 +237,7 @@ impl SourceOperator<TiForthTypes> for BucketSources {
     }
 
     fn source(&self, ctx: &BpContext, task: TaskId) -> OpResult {
-        let source = &self.0[task];
-        let output = source.source(ctx, task)?;
-        let event = match output {
-            OpOutput::Blocked(_) => "blocked",
-            OpOutput::Finished(_) => "eof",
-            _ => "page",
-        };
-        self.1.event(format_args!(
-            "phase=bucket event={event} task={task} bucket={}",
-            source.bucket()
-        ));
-        Ok(output)
-    }
-}
-
-struct SortInput {
-    statement: crate::StatementMemory,
-    sink: SharedSinkOp<TiForthTypes>,
-    trace: Trace,
-    // Tests: fail at this accepted page (counted here).
-    #[cfg(test)]
-    fault: Option<(usize, std::sync::atomic::AtomicUsize)>,
-}
-
-impl SinkOperator<TiForthTypes> for SortInput {
-    fn name(&self) -> &str {
-        self.sink.name()
-    }
-
-    fn sink(&self, ctx: &BpContext, task: TaskId, input: Option<Batch>) -> OpResult {
-        let rows = input.as_ref().map(|page| page.len());
-        #[cfg(test)]
-        if let (Some(_), Some((page, seen))) = (rows, &self.fault) {
-            if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == *page {
-                return Err(ArrowError::ComputeError("sort fault".into()));
-            }
-        }
-        let output = self.sink.sink(ctx, task, input)?;
-        if let (Some(rows), OpOutput::PipeSinkNeedsMore) = (rows, &output) {
-            self.trace.event(format_args!(
-                "phase=sort event=accepted task={task} rows={rows}"
-            ));
-            if crate::tiforth_window_probe::stop_partition(&self.statement) {
-                self.trace.event(format_args!(
-                    "phase=sort event=cancel_requested task={task}"
-                ));
-            }
-        }
-        Ok(output)
-    }
-
-    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
-        self.sink.frontend()
-    }
-
-    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
-        self.sink.backend()
-    }
-
-    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
-        self.sink.implicit_source()
-    }
-}
-
-struct SortedSource(SharedSourceOp<TiForthTypes>, Trace);
-
-impl SourceOperator<TiForthTypes> for SortedSource {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    fn source(&self, ctx: &BpContext, task: TaskId) -> OpResult {
-        let output = self.0.source(ctx, task)?;
-        match &output {
-            OpOutput::SourcePipeHasMore(page) => self.1.event(format_args!(
-                "phase=window event=sorted_page task={task} rows={}",
-                page.len()
-            )),
-            OpOutput::Finished(page) => self.1.event(format_args!(
-                "phase=window event=sorted_eof task={task} rows={}",
-                page.as_ref().map_or(0, |p| p.len())
-            )),
-            _ => (),
-        }
-        Ok(output)
-    }
-
-    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
-        self.0.frontend()
-    }
-
-    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
-        self.0.backend()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Trace {
-    enabled: bool,
-    id: i32,
-}
-
-#[cfg(test)]
-pub(super) static TRACE_EVENTS: Mutex<Vec<(i32, String, std::thread::ThreadId)>> =
-    Mutex::new(Vec::new());
-
-impl Trace {
-    fn event(self, event: std::fmt::Arguments<'_>) {
-        if self.enabled {
-            let worker = std::thread::current().id();
-            #[cfg(test)]
-            lock(&TRACE_EVENTS).push((self.id, event.to_string(), worker));
-            eprintln!(
-                "TiForth Partition Window window={} {event} worker={worker:?}",
-                self.id
-            );
-        }
+        self.0[task].source(ctx, task)
     }
 }
 
@@ -458,11 +250,6 @@ pub(super) struct PartitionRun {
     sort: SharedSinkOp<TiForthTypes>,
     pipe: SharedPipeOp<TiForthTypes>,
     dop: NonZeroUsize,
-    trace: Trace,
-    keys: [usize; 2],
-    // Tests: the sort stage fails at this accepted page.
-    #[cfg(test)]
-    sort_fault: Option<usize>,
     // Tests: BP's compile rejects the window stage (zero tasks).
     #[cfg(test)]
     reject_window: bool,
@@ -481,14 +268,6 @@ impl PartitionRun {
         self.dop.get()
     }
 
-    /// The native reader as this run's read service calls it.
-    pub(super) fn traced<R: host_run::NativeRead>(&self, read: R) -> TracedRead<R> {
-        TracedRead {
-            read,
-            trace: self.trace,
-        }
-    }
-
     /// The stages: native repartition and the local sort of its buckets at
     /// once, then the window over the sorted buckets into the outlet.
     pub(super) async fn run(
@@ -504,47 +283,28 @@ impl PartitionRun {
             sort,
             pipe,
             dop,
-            trace,
-            keys,
-            #[cfg(test)]
-            sort_fault,
             #[cfg(test)]
             reject_window,
         } = self;
         let scope = host.reader_scope().clone();
         let context = host_run::context::<TiForthTypes>();
         let produce = async {
-            let source = Arc::new(TracedInput {
-                input,
-                waiting: (0..1).map(|_| Default::default()).collect(),
-                trace,
-                keys,
-            });
             let pipeline = Pipeline::new(
                 "TiDB Window Repartition",
-                vec![PipelineChannel::new(source, vec![])],
+                vec![PipelineChannel::new(input, vec![])],
                 exchange,
             );
             stage(host.run(&pipeline, 1, &context).await, &scope)?;
             // The buckets end only once the lease is finished: the sort
             // stage, which runs meanwhile, waits for that.
-            stage(lease.finish(), &scope)?;
-            trace.event(format_args!("phase=read event=finished"));
-            Ok::<(), ExecError>(())
+            stage(lease.finish(), &scope)
         };
         let consume = async {
-            let buckets = Arc::new(BucketSources(buckets, trace));
-            let sink = Arc::new(SortInput {
-                sink: sort,
-                trace,
-                statement: scope.statement.clone(),
-                #[cfg(test)]
-                fault: sort_fault.map(|page| (page, Default::default())),
-            });
+            let buckets = Arc::new(BucketSources(buckets));
             let pipeline = Pipeline::new(
                 "TiDB Window Local Sort",
                 vec![PipelineChannel::new(buckets.clone(), vec![])],
-                sink,
+                sort,
             );
             let result = stage(host.run(&pipeline, dop.get(), &context).await, &scope);
             if result.is_err() {
@@ -567,21 +327,15 @@ impl PartitionRun {
         let sorted = sorted?.ok_or_else(|| {
             ExecError::internal("TiForth Local Sort completed without its implicit source")
         })?;
-        trace.event(format_args!("phase=sort event=published"));
         let pipeline = Pipeline::new(
             "TiDB Partition Window",
-            vec![PipelineChannel::new(
-                Arc::new(SortedSource(sorted, trace)),
-                vec![pipe],
-            )],
+            vec![PipelineChannel::new(sorted, vec![pipe])],
             outlet,
         );
         let tasks = dop.get();
         #[cfg(test)]
         let tasks = if reject_window { 0 } else { tasks };
-        stage(host.run(&pipeline, tasks, &context).await, &scope)?;
-        trace.event(format_args!("phase=window event=finished"));
-        Ok(())
+        stage(host.run(&pipeline, tasks, &context).await, &scope).map(drop)
     }
 }
 

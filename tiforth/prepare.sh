@@ -6,9 +6,7 @@
 # The adapter's manifests and #[path] modules name TiForth as the sibling
 # directory `tiforth` next to this checkout (../tiforth). This script points
 # that name at TIFORTH_DIR, so a build always uses the caller's TiForth tree.
-# For TiForth's host tests the caller passes its instrumented copy (TiForth
-# experiments/host-parity/host-tests/tidb/fork.py); for anything else,
-# a plain checkout. Nothing in this checkout is rewritten.
+# Nothing in this checkout is rewritten.
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'usage: tiforth/prepare.sh TIFORTH_DIR' >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd -P)

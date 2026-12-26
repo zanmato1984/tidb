@@ -1,5 +1,4 @@
 //! Resolved SQL declarations and native scalar adaptations for the registry.
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tidb_datatype::Datum;
 use tidb_exprctx::{Columns, EvalError};
 use tidb_proto::tipb::ScalarFuncSig;
@@ -26,11 +25,10 @@ pub enum NativeScalar {
     PreviousLastId,
     SetLastId,
     Crc32,
-    DecodeDigest,
 }
 
 impl NativeScalar {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::AdvisoryAcquire,
         Self::AdvisoryAccess,
         Self::VariableRead,
@@ -38,7 +36,6 @@ impl NativeScalar {
         Self::PreviousLastId,
         Self::SetLastId,
         Self::Crc32,
-        Self::DecodeDigest,
     ];
 
     pub fn resolved(function: &ScalarFunction) -> Option<Self> {
@@ -54,9 +51,6 @@ impl NativeScalar {
             } else {
                 Self::VariableRead
             });
-        }
-        if function.tiforth_digest_lookup() {
-            return Some(Self::DecodeDigest);
         }
         match function.pb_code() {
             ScalarFuncSig::LastInsertId => Some(Self::PreviousLastId),
@@ -75,7 +69,6 @@ impl NativeScalar {
             Self::PreviousLastId => "tidb/last_insert_id/read",
             Self::SetLastId => "tidb/last_insert_id/write",
             Self::Crc32 => "tidb/crc32",
-            Self::DecodeDigest => "tidb/digest/decode",
         }
     }
 
@@ -103,49 +96,7 @@ impl NativeScalar {
             (Self::PreviousLastId, []) => integer(&result),
             (Self::SetLastId, [value]) => integer(value) && integer(&result),
             (Self::Crc32, [value]) => bytes(value) && integer(&result),
-            (Self::DecodeDigest, [text, rest @ ..]) => {
-                bytes(text)
-                    && bytes(&result)
-                    && (rest.is_empty() || matches!(rest, [length] if integer(length)))
-            }
             _ => false,
-        }
-    }
-}
-
-pub fn trace_sample_calls() -> bool {
-    std::env::var("TIFORTH_EXPERIMENT_SQL_UDF").as_deref() == Ok("on")
-}
-
-static CRC32_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ID_READS: AtomicUsize = AtomicUsize::new(0);
-static ID_WRITE_CALLS: AtomicUsize = AtomicUsize::new(0);
-static ID_WRITES: AtomicUsize = AtomicUsize::new(0);
-
-/// Entered CRC32 calls, native reads, entered write calls and actual writes.
-pub fn counts() -> [usize; 4] {
-    [&CRC32_CALLS, &ID_READS, &ID_WRITE_CALLS, &ID_WRITES]
-        .map(|count| count.load(Ordering::Relaxed))
-}
-
-struct NativeColumns<'a>(&'a dyn Columns);
-
-impl Columns for NativeColumns<'_> {
-    fn get(&self, name: &[String]) -> Option<Datum> {
-        self.0.get(name)
-    }
-
-    fn last_insert_id(&self) -> Option<u64> {
-        let result = self.0.last_insert_id();
-        ID_READS.fetch_add(1, Ordering::Relaxed);
-        result
-    }
-
-    fn set_last_insert_id(&self, value: u64) {
-        self.0.set_last_insert_id(value);
-        ID_WRITES.fetch_add(1, Ordering::Relaxed);
-        if std::env::var("TIFORTH_EXPERIMENT_SQL_UDF_TRACE_WRITES").as_deref() == Ok("on") {
-            eprintln!("TiForth experimental SQL UDF LAST_INSERT_ID write {value}");
         }
     }
 }
@@ -182,15 +133,8 @@ pub fn advisory_arguments<'a>(
 }
 
 /// CRC32 consumes bytes already coerced by the resolved SQL call.
-pub fn crc32(
-    value: Scalar<'_>,
-    result: ResultType,
-    trace: bool,
-) -> Result<Scalar<'static>, KernelError> {
+pub fn crc32(value: Scalar<'_>, result: ResultType) -> Result<Scalar<'static>, KernelError> {
     let value = value.as_bytes().ok_or(KernelError::TypeMismatch)?;
-    if trace {
-        CRC32_CALLS.fetch_add(1, Ordering::Relaxed);
-    }
     let value = value.map(|bytes| i64::from(crate::math_fn::crc32_bytes(bytes)));
     Ok(match result.sql_type.kind {
         SqlKind::Signed { .. } => Scalar::I64(value),
@@ -205,19 +149,11 @@ pub fn invoke_native<'a>(
     result: ResultType,
     arguments: &mut dyn Iterator<Item = Scalar<'a>>,
     native: &dyn Columns,
-    trace: bool,
 ) -> Result<Scalar<'static>, NativeScalarError> {
     let values = native_arguments(arguments)?;
     let value = match kind {
         NativeScalar::AdvisoryAccess | NativeScalar::PreviousLastId | NativeScalar::SetLastId => {
-            if trace && matches!(kind, NativeScalar::SetLastId) {
-                ID_WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
-            }
-            if trace && matches!(kind, NativeScalar::PreviousLastId | NativeScalar::SetLastId) {
-                function.eval_for_tiforth(values, &NativeColumns(native))
-            } else {
-                function.eval_for_tiforth(values, native)
-            }
+            function.eval_for_tiforth(values, native)
         }
         _ => return Err(NativeScalarError::Kernel(KernelError::TypeMismatch)),
     }

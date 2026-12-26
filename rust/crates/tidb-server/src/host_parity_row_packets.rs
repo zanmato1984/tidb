@@ -1,8 +1,12 @@
-//! Replay real serialized storage responses at the Rust reader's receive boundary.
+//! Replay real serialized storage responses as the store's answers to the Rust reader.
 use super::row_corpus::observe;
 use serde::Deserialize;
 use serde_json::json;
-use std::{collections::BTreeMap, env, fs};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    sync::{Arc, Mutex},
+};
 use tidb_session::domain::mock_store::MockStoreDomain;
 
 #[derive(Deserialize)]
@@ -51,11 +55,33 @@ fn consume_tikv_diagnostics() {
             .map(|byte| u8::from_str_radix(std::str::from_utf8(byte).unwrap(), 16).unwrap())
             .collect();
         assert!(bytes.remainder().is_empty());
-        tidb_executor::cop_reader::row_parity_replay_response(raw);
+        let table_id = observe(
+            &mut session,
+            &format!("SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema='test' AND table_name='{table}'"),
+            false,
+            32,
+        );
+        let table_id = table_id["rows"][0][0].as_i64().expect("the table's id");
+        let undelivered = Arc::new(Mutex::new(Some(raw)));
+        let replay = Arc::clone(&undelivered);
+        domain
+            .rpc()
+            .set_cop_response_hook(Some(Arc::new(move |request, response| {
+                let reads_table = request.tp == 103
+                    && request.ranges.iter().any(|range| {
+                        tidb_tablecodec::table_key::decode_table_id(&range.start) == table_id
+                    });
+                if reads_table {
+                    if let Some(raw) = replay.lock().unwrap().take() {
+                        response.data = raw;
+                    }
+                }
+            })));
         let statement = observe(&mut session, &format!("SELECT * FROM {table}"), false, 32);
+        domain.rpc().set_cop_response_hook(None);
         assert!(
-            tidb_executor::cop_reader::row_parity_replay_consumed(),
-            "{id}: no DistSQL reader consumed the packet"
+            undelivered.lock().unwrap().is_none(),
+            "{id}: no DistSQL reader asked for the packet"
         );
         let diagnostics = observe(&mut session, "SHOW WARNINGS", false, 32);
         assert!(

@@ -1,4 +1,4 @@
-//! TiDB expression-side bridge for the opted-in TiForth signatures.
+//! TiDB expression-side bridge for the TiForth signatures.
 //! Planner construction fixes the function and result, not physical reader slots.
 use crate::tiforth_scalar::NativeScalar;
 use crate::{
@@ -216,15 +216,11 @@ pub enum LiteralRule {
     Unrepresentable,
 }
 
-/// The column does not name the matching slot of the reader layout.
+/// The column has no slot in the reader layout, or one of another type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotRule {
     /// The column's index is negative or past the reader layout.
     Index,
-    /// A virtual (generated) column has no stored slot.
-    Virtual,
-    /// The slot holds another column.
-    Identity,
     /// The slot's SQL type or nullability differs from the column's.
     Declaration,
 }
@@ -236,10 +232,6 @@ pub enum PlanRule {
     Unplanned,
     /// The call has no protobuf signature.
     Unspecified,
-    /// A scalar signature outside the protocol version known to the binder.
-    UnknownScalar(i32),
-    /// An expression type outside the protocol version known to the binder.
-    UnknownExprType(i32),
     /// castRealAsString of a FLOAT formats as float32; TiForth binds only DOUBLE.
     FloatAsString,
     /// A result or argument field type is missing or not carried.
@@ -272,8 +264,8 @@ pub enum PlanRule {
     Statement,
 }
 
-/// Why a host expression set stays on the native evaluator. Every binder
-/// refusal is one of these; [`fmt::Display`] below is its only rendering.
+/// Why a host expression set does not bind. Every binder refusal is one of
+/// these; [`fmt::Display`] below is its only rendering.
 #[derive(Clone, Debug)]
 pub enum Refusal {
     /// A parameter marker or deferred constant has no value while planning.
@@ -546,46 +538,16 @@ fn constant_renders(constant: &Constant) -> bool {
     }
 }
 
-thread_local! {
-    /// Set inside [`build_unplanned`].
-    static BUILD_UNPLANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a final physical plan's calls are planned (#refine:#177). Calls
-/// are planned once, when `physical_optimize` has finished rewriting them
-/// and before the plan is cached ([`crate::plan_tiforth_calls`]); building
-/// an expression plans nothing, since later rewrites replace operands, types
-/// and nullability in place. Only a node with TiForth on plans; with the
-/// switch off, optimizing runs no TiForth code. The switch is per statement,
-/// so a plan can be optimized by one switch and executed by the other (a
-/// cached prepared plan, a session that overrides the node). Every reader of
-/// a plan therefore first plans what is still unplanned ([`plan_unplanned`]);
-/// a plan made at the end of optimizing is kept.
-pub(crate) fn plans_final_calls() -> bool {
-    tidb_config::config_tree::config::global_tiforth_enabled() && !BUILD_UNPLANNED.get()
-}
-
-/// Whether an execution plans its calls: on a node that plans final calls
-/// ([`plans_final_calls`]), and for a statement that turns TiForth on
-/// (`enabled`) on a node that has it off.
-pub(crate) fn plans_execution_calls(enabled: bool) -> bool {
-    (enabled || tidb_config::config_tree::config::global_tiforth_enabled())
-        && !BUILD_UNPLANNED.get()
-}
-
-/// Run `build` as a node with TiForth off would: the plans it optimizes on
-/// this thread stay unplanned. For tests of a plan optimized by one switch
-/// and executed by the other.
-#[doc(hidden)]
-pub fn build_unplanned<R>(build: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BUILD_UNPLANNED.set(self.0);
-        }
+/// A call of a test without its plan, for a test that changes its operands
+/// after the plan was made.
+#[cfg(any(test, feature = "tiforth-plan-check"))]
+pub fn unplan(expr: &mut Expression) {
+    if let Expression::ScalarFunction(function) = expr {
+        function.args.iter_mut().for_each(unplan);
+        function.tiforth_call = None;
+        function.tiforth_for_execution = false;
+        function.tiforth_executions = None;
     }
-    let _restore = Restore(BUILD_UNPLANNED.replace(true));
-    build()
 }
 
 /// Plan each still unplanned call in `expressions`, operands first. A call
@@ -593,9 +555,12 @@ pub fn build_unplanned<R>(build: impl FnOnce() -> R) -> R {
 /// operand's layout and result while it was unplanned. A failed plan is
 /// stored too, so the route refuses it. The end of `physical_optimize`
 /// calls this for root Projection and Selection expressions
-/// ([`crate::plan_tiforth_calls`]); the TiForth route calls it before it
-/// reads a plan, and before binding can move a literal's bytes out of an
-/// operand, for a plan that was not optimized with TiForth on.
+/// ([`crate::plan_tiforth_calls`]): once, when it has finished rewriting
+/// them and before the plan is cached. Building an expression plans nothing
+/// (#refine:#177), since later rewrites replace operands, types and
+/// nullability in place. The TiForth route calls it before it reads a plan,
+/// and before binding can move a literal's bytes out of an operand, for an
+/// expression no optimizer planned.
 pub fn plan_unplanned(expressions: &mut [Expression]) {
     for expr in expressions {
         plan_unplanned_call(expr);
@@ -626,14 +591,6 @@ fn plan_unplanned_call(expr: &mut Expression) -> bool {
         Ok(planned) => planned,
         Err(error) => unreachable!("{error}"),
     };
-    // An executor's copy of a parameter plans while its statement executes.
-    #[cfg(any(test, feature = "test-util"))]
-    if let Err(refusal) = &planned {
-        if function.args.iter().any(carries_detached_parameter) {
-            let rule = refusal_rule(refusal);
-            trace_execution(&format!("copy-refused\t{rule}\t{}", function.func_name));
-        }
-    }
     let executes = matches!(&planned, Ok(_) | Err(PlanRefusal::Host(PlanRule::Operand)));
     function.tiforth_executions = bindings.filter(|_| executes);
     function.tiforth_call = Some(planned);
@@ -712,13 +669,6 @@ fn plan_execution_call(expr: &mut Expression, statement: &dyn Columns) -> Result
         if !function.tiforth_for_execution
             && !matches!(refusal, PlanRefusal::Host(PlanRule::Operand))
         {
-            #[cfg(any(test, feature = "test-util"))]
-            trace_execution(&format!(
-                "skip\t{}\t{}\t{}",
-                refusal_rule(refusal),
-                function.func_name,
-                statement.context_id()
-            ));
             return Ok(false);
         }
     }
@@ -730,21 +680,6 @@ fn plan_execution_call(expr: &mut Expression, statement: &dyn Columns) -> Result
     );
     let mut attempt = Attempt::None;
     let planned = plan_call_for(function, Some(statement), Some(&bindings), &mut attempt)?;
-    #[cfg(any(test, feature = "test-util"))]
-    trace_execution(&format!(
-        "{}\t{}>{}\t{}\t{}\t{:p}\t{}",
-        match attempt {
-            Attempt::None => "host",
-            Attempt::Bound => "bind",
-            Attempt::Reused => "reuse",
-        },
-        call_outcome(function.tiforth_call.as_ref()),
-        call_outcome(Some(&planned)),
-        function.func_name,
-        statement.context_id(),
-        Arc::as_ptr(&bindings),
-        bindings.len(),
-    ));
     function.tiforth_call = Some(planned);
     function.tiforth_for_execution = true;
     #[cfg(any(test, feature = "tiforth-plan-check"))]
@@ -798,15 +733,6 @@ impl ExecutionBindings {
             .iter()
             .find(|(bound, _)| bound == input)
             .map(|(_, outcome)| outcome.clone())
-    }
-
-    /// How many bindings it keeps.
-    #[cfg(any(test, feature = "test-util"))]
-    fn len(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
     }
 
     fn insert(&self, input: BindingInput, outcome: &BindingOutcome) {
@@ -876,62 +802,6 @@ impl BindingInput {
             explicit_cast_policy: call.explicit_cast_policy,
             statement: statement.clone(),
         }
-    }
-}
-
-/// Test builds only (`test-util`): with `TIDB_TIFORTH_EXECUTION_TRACE`
-/// naming a file, one line for each call an execution plans: `bind` when it
-/// called the shared binding, `reuse` when an earlier execution's binding
-/// served it, `host` when the host refused it first, each with the outcome
-/// it had and the one it has now, the statement's context, the call's
-/// shared bindings ([`ExecutionBindings`]) and how many they keep now;
-/// `skip` for each call it leaves with the cached plan's refusal; `unbuilt`
-/// and `internal` for each call [`unbuilt_call`] or [`internal_error`]
-/// decides; and `copy-refused` for each call over a parameter an executor's
-/// copy refuses ([`plan_unplanned`]). Each line ends with the test that ran
-/// it, so a run counts them (#refine:#172).
-#[cfg(any(test, feature = "test-util"))]
-fn call_outcome(call: Option<&PlannedCall>) -> String {
-    match call {
-        None => "Unplanned".to_owned(),
-        Some(Ok(_)) => "Ok".to_owned(),
-        Some(Err(refusal)) => refusal_rule(refusal),
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn carries_detached_parameter(expr: &Expression) -> bool {
-    match expr {
-        Expression::Constant(c) => c.detached_parameter,
-        Expression::ScalarFunction(call) => call.args.iter().any(carries_detached_parameter),
-        _ => false,
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn refusal_rule(refusal: &PlanRefusal) -> String {
-    match refusal {
-        PlanRefusal::Catalog(_) => "Catalog".to_owned(),
-        PlanRefusal::Host(rule) => format!("{rule:?}"),
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn trace_execution(line: &str) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os("TIDB_TIFORTH_EXECUTION_TRACE") else {
-        return;
-    };
-    let test = std::env::args()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .unwrap_or_default();
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = file.write_all(format!("{line}\t{test}\n").as_bytes());
     }
 }
 
@@ -1138,8 +1008,6 @@ fn unbuilt_call(
     );
     match cached {
         Err(PlanRefusal::Catalog(unsupported)) if unsupported.cause().is_none() => {
-            #[cfg(any(test, feature = "test-util"))]
-            trace_execution(&format!("unbuilt\t{unbuilt:?}\t{}", call.func_name));
             Ok(Err(PlanRefusal::Catalog(unsupported)))
         }
         _ => internal_error(call, &format!("{unbuilt:?}")),
@@ -1236,15 +1104,7 @@ fn check_built_plans(expressions: &[Expression]) {
             continue;
         }
         if let Some(built) = &function.tiforth_call {
-            let now = {
-                // Only tidb-executor's tests turn the check on, and they build
-                // the instrumented TiForth copy, which records each resolution
-                // for the host-parity reports. This second planning is the
-                // check's own, so this thread's resolutions stay out of them.
-                #[cfg(feature = "tiforth-plan-check")]
-                let _unrecorded = tiforth_functions::scalar::host_parity_binding::unrecorded();
-                plan_call(function)
-            };
+            let now = plan_call(function);
             let text = call_text(expr);
             let built = format!("{built:?}");
             let now = format!("{now:?}");
@@ -1358,9 +1218,9 @@ fn deferred(
     code: ScalarFuncSig,
     operands: &[Option<Cow<'_, FieldType>>],
 ) -> PlanRefusal {
-    let Some(name) = ScalarSig::from_raw(code as i32).name() else {
-        return declined(code, Decline::UnknownScalar(code as i32));
-    };
+    let name = ScalarSig::from_raw(code as i32)
+        .name()
+        .expect("TiForth names every signature of the protocol");
     if !FunctionRegistry::new().contains(name) {
         return declined(
             code,
@@ -1390,8 +1250,6 @@ fn internal_error(
     call: &crate::scalar_function::ScalarFunction,
     what: &str,
 ) -> Result<PlannedCall, String> {
-    #[cfg(any(test, feature = "test-util"))]
-    trace_execution(&format!("internal\t{what}\t{}", call.func_name));
     let error = format!(
         "TiForth planning of {} for an execution: {what}",
         call.func_name
@@ -1619,10 +1477,13 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
         Decline::Catalog(RegistryError::Standard(error)) => {
             return PlanRefusal::Catalog(Arc::new(error));
         }
-        Decline::UnknownScalar(raw) | Decline::Catalog(RegistryError::UnknownScalar(raw)) => {
-            PlanRule::UnknownScalar(raw)
+        // Both sides are built from one protocol, which
+        // `tiforth_knows_every_protocol_number` checks.
+        Decline::UnknownScalar(_)
+        | Decline::UnknownExprType(_)
+        | Decline::Catalog(RegistryError::UnknownScalar(_)) => {
+            unreachable!("TiForth planning of {}: {decline}", code.as_str_name())
         }
-        Decline::UnknownExprType(raw) => PlanRule::UnknownExprType(raw),
         Decline::Catalog(_) => {
             return PlanRefusal::Catalog(Arc::new(UnsupportedCall::unavailable(
                 code.as_str_name(),
@@ -1692,26 +1553,6 @@ pub fn install_functions(install: impl FnOnce(&mut FunctionRegistry)) {
             })
             .unwrap_or_else(|_| unreachable!("the installer reports no registry error"));
     });
-}
-
-/// Find the first catalog refusal in a row-bound Projection. Native scalars
-/// bind through the Projection registry and do not use their planned call.
-/// The caller plans unplanned calls first ([`plan_unplanned`]).
-pub fn first_projection_rejection(expressions: &[Expression]) -> Option<&UnsupportedCall> {
-    expressions.iter().find_map(|expr| {
-        let Expression::ScalarFunction(call) = expr else {
-            return None;
-        };
-        first_projection_rejection(&call.args).or_else(|| {
-            if NativeScalar::resolved(call).is_some() {
-                return None;
-            }
-            match call.tiforth_call.as_ref()? {
-                Err(PlanRefusal::Catalog(error)) => Some(error.as_ref()),
-                _ => None,
-            }
-        })
-    })
 }
 
 /// A DECIMAL value at exactly the declared scale. Padding to a larger scale
@@ -1915,38 +1756,13 @@ fn compatible_field(result: ResultType, declared: Option<SqlType>, _field: &Fiel
     // `declared`, which the callers derive from `field`.
 }
 
-/// Native unique IDs are nonnegative i64. A repeated slot uses the high
-/// bit and two plan indices so that binding can still validate the identity
-/// against the first slot, even for three or more references.
-pub fn input_field_id(unique_id: i64, first: usize, index: usize) -> Option<u64> {
-    let id = u64::try_from(unique_id).ok()?;
-    if first == index {
-        return Some(id);
-    }
-    if first > index || first > i32::MAX as usize {
-        return None;
-    }
-    Some((1 << 63) | ((first as u64) << 32) | u64::from(u32::try_from(index).ok()?))
-}
-
+/// The reader slot of `column`: its index decides, as in the native
+/// evaluator.
 fn slot(column: &Column, schema: LogicalSchema<'_>) -> Result<usize, Refusal> {
     let refuse = |rule| Refusal::ColumnSlot(Site::UNLOCATED, rule);
     let index = usize::try_from(column.index).map_err(|_| refuse(SlotRule::Index))?;
     let field = schema.fields().get(index).ok_or(refuse(SlotRule::Index))?;
     let ty = column_type(column)?;
-    if column.virtual_expr.is_some() {
-        return Err(refuse(SlotRule::Virtual));
-    }
-    let first = if field.id >> 63 == 0 {
-        index
-    } else {
-        ((field.id >> 32) & 0x7fff_ffff) as usize
-    };
-    if input_field_id(column.unique_id, first, index) != Some(field.id)
-        || u64::try_from(column.unique_id).ok() != Some(schema.fields()[first].id)
-    {
-        return Err(refuse(SlotRule::Identity));
-    }
     // Every TiForth input is declared nullable, where the plan's column is
     // NOT NULL too ([`column_type`]).
     if field.sql_type != ty.sql_type || field.nullable != ty.nullable {
@@ -2386,48 +2202,43 @@ impl Attachments<'_> {
     }
 }
 
-/// Attach a whole set of host expressions to one reader layout. The expression
-/// slice keeps all planned identities alive until the local memo is discarded.
+/// What a set of expressions may bind besides the columns of its input.
+#[derive(Default)]
+pub struct AttachOptions<'a> {
+    /// The session's capabilities, for the outputs of a Projection: only
+    /// they may call the host's functions.
+    pub capabilities: Option<SessionCapabilities>,
+    /// For a fragment that reopens: each correlated column the expressions
+    /// read binds to its slot here.
+    pub correlated: Option<&'a mut CorrelatedSlots>,
+    /// For a binding made for a plan (#refine:#189 D1): the expressions keep
+    /// their parameter markers, and each parameter or deferred constant
+    /// binds as a runtime input, its slot here.
+    pub parameters: Option<&'a mut ParameterSlots>,
+}
+
+/// Attach a whole set of host expressions to one reader layout, with what
+/// they require of the session. The expression slice keeps all planned
+/// identities alive until the local memo is discarded.
 pub fn attach(
     expressions: &mut [Expression],
     input: LogicalSchema<'_>,
     moved_bytes: &mut bool,
-) -> Result<Vec<BoundExpression>, Refusal> {
-    Attachments::default().attach_all(expressions, input, moved_bytes)
-}
-
-/// As [`attach`], for a fragment that reopens: each correlated column the
-/// expressions read binds to its slot in `correlated`.
-pub fn attach_reopened(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    correlated: &mut CorrelatedSlots,
-) -> Result<Vec<BoundExpression>, Refusal> {
-    Attachments {
-        correlated: Some(correlated),
+    options: AttachOptions<'_>,
+) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
+    let registry = options
+        .capabilities
+        .is_some()
+        .then(|| BINDING.read().unwrap());
+    let mut bindings = Attachments {
+        registry: registry.as_deref(),
+        correlated: options.correlated,
+        parameters: options.parameters,
+        capabilities: options.capabilities.unwrap_or_default(),
         ..Attachments::default()
-    }
-    .attach_all(expressions, input, moved_bytes)
-}
-
-/// As [`attach`] and [`attach_reopened`], for a binding made for a plan
-/// (#refine:#189 D1): the expressions keep their parameter markers, and each
-/// parameter or deferred constant binds as a runtime input, its slot in
-/// `parameters`.
-pub fn attach_planned(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    correlated: Option<&mut CorrelatedSlots>,
-    parameters: &mut ParameterSlots,
-) -> Result<Vec<BoundExpression>, Refusal> {
-    Attachments {
-        correlated,
-        parameters: Some(parameters),
-        ..Attachments::default()
-    }
-    .attach_all(expressions, input, moved_bytes)
+    };
+    let bound = bindings.attach_all(expressions, input, moved_bytes)?;
+    Ok((bound, bindings.requirements))
 }
 
 fn bind_native(
@@ -2445,74 +2256,6 @@ fn bind_native(
     registry
         .bind_host_function(kind.name(), &arguments, result, function, capabilities)
         .map_err(|_| Refusal::Registry(Site::UNLOCATED))
-}
-
-pub fn attach_projection(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(expressions, input, moved_bytes, capabilities, None, None)
-}
-
-/// As [`attach_projection`], for a binding made for a plan: see
-/// [`attach_planned`].
-pub fn attach_projection_planned(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-    correlated: Option<&mut CorrelatedSlots>,
-    parameters: &mut ParameterSlots,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(
-        expressions,
-        input,
-        moved_bytes,
-        capabilities,
-        correlated,
-        Some(parameters),
-    )
-}
-
-/// As [`attach_projection`], for a fragment that reopens: each correlated
-/// column the expressions read binds to its slot in `correlated`.
-pub fn attach_projection_reopened(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-    correlated: &mut CorrelatedSlots,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    attach_projection_with_bindings(
-        expressions,
-        input,
-        moved_bytes,
-        capabilities,
-        Some(correlated),
-        None,
-    )
-}
-
-fn attach_projection_with_bindings(
-    expressions: &mut [Expression],
-    input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    capabilities: SessionCapabilities,
-    correlated: Option<&mut CorrelatedSlots>,
-    parameters: Option<&mut ParameterSlots>,
-) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    let registry = BINDING.read().unwrap();
-    let mut bindings = Attachments {
-        registry: Some(&registry),
-        correlated,
-        parameters,
-        capabilities,
-        ..Attachments::default()
-    };
-    let outputs = bindings.attach_all(expressions, input, moved_bytes)?;
-    Ok((outputs, bindings.requirements))
 }
 
 /// An output can have more conservative native/wire nullability than the
@@ -2567,24 +2310,31 @@ mod tests {
     use tiforth_types::{BatchView, LogicalField, RowDomain, Selection};
 
     #[test]
-    fn unknown_wire_ids_keep_their_domain_and_signed_number() {
-        let refuse = |cause| declined(ScalarFuncSig::PlusInt, cause);
-        assert!(matches!(
-            refuse(Decline::UnknownScalar(-1)),
-            PlanRefusal::Host(PlanRule::UnknownScalar(-1))
-        ));
-        assert!(matches!(
-            refuse(Decline::Catalog(RegistryError::UnknownScalar(i32::MIN))),
-            PlanRefusal::Host(PlanRule::UnknownScalar(i32::MIN))
-        ));
-        assert!(matches!(
-            refuse(Decline::UnknownExprType(-1)),
-            PlanRefusal::Host(PlanRule::UnknownExprType(-1))
-        ));
-        assert!(matches!(
-            refuse(Decline::Unspecified),
-            PlanRefusal::Host(PlanRule::Unspecified)
-        ));
+    fn tiforth_knows_every_protocol_number() {
+        use tidb_proto::tipb::ExprType;
+        use tiforth_host_binding::ExprTypeId;
+        for raw in -1..=20_000 {
+            assert_eq!(
+                ScalarSig::from_raw(raw).is_known(),
+                ScalarFuncSig::try_from(raw).is_ok(),
+                "scalar signature {raw}"
+            );
+            assert_eq!(
+                ExprTypeId::from_raw(raw).is_known(),
+                ExprType::try_from(raw).is_ok(),
+                "expression type {raw}"
+            );
+        }
+    }
+
+    /// Expressions that bind nothing but the columns of their input.
+    fn attach(
+        expressions: &mut [Expression],
+        input: LogicalSchema<'_>,
+        moved_bytes: &mut bool,
+    ) -> Result<Vec<BoundExpression>, Refusal> {
+        super::attach(expressions, input, moved_bytes, AttachOptions::default())
+            .map(|(bound, _)| bound)
     }
 
     thread_local! {
@@ -2691,7 +2441,16 @@ mod tests {
             Err(Refusal::ExpressionVariant(_)),
         ));
         let mut correlated = CorrelatedSlots::default();
-        let bound = attach_reopened(&mut expressions, schema, &mut moved, &mut correlated).unwrap();
+        let (bound, _) = super::attach(
+            &mut expressions,
+            schema,
+            &mut moved,
+            AttachOptions {
+                correlated: Some(&mut correlated),
+                ..AttachOptions::default()
+            },
+        )
+        .unwrap();
         let program = Programs::from_bound(&bound, schema).unwrap();
         let cells = correlated.resolve(&expressions).unwrap();
         left.bind(Datum::new_bytes_datum(vec![0, 255]));
@@ -2810,35 +2569,38 @@ mod tests {
         }
     }
 
+    /// The index names the slot, for a virtual column and for one column the
+    /// reader hands up twice too.
     #[test]
-    fn repeated_input_slots_still_validate_the_planner_identity() {
-        let ty = FieldType::new(FieldTypeCode::LongLong);
-        let make_field = |id| LogicalField {
+    fn a_column_reads_the_slot_of_its_index() {
+        let bigint = FieldType::new(FieldTypeCode::LongLong);
+        let double = FieldType::new(FieldTypeCode::Double);
+        let fields = [(0, &bigint), (1, &bigint), (2, &double)].map(|(id, ty)| LogicalField {
             id,
             name: "",
-            sql_type: field_type(&ty).unwrap(),
+            sql_type: field_type(ty).unwrap(),
             nullable: true,
-        };
-        let fields = [
-            1,
-            10,
-            input_field_id(10, 1, 2).unwrap(),
-            input_field_id(10, 1, 3).unwrap(),
-        ]
-        .map(make_field);
+        });
         let input = LogicalSchema::new(&fields).unwrap();
-        for index in 1..=3 {
-            let mut col = Column::new(10, ty.clone());
-            col.index = index;
-            assert_eq!(slot(&col, input).unwrap(), index as usize);
-            col.unique_id = 1;
-            assert!(matches!(
-                slot(&col, input),
-                Err(Refusal::ColumnSlot(_, SlotRule::Identity))
-            ));
+        let mut column = Column::new(10, bigint);
+        for virtual_expr in [None, Some(Expression::Column(column.clone()))] {
+            column.virtual_expr = virtual_expr.map(Box::new);
+            for index in 0..2 {
+                column.index = index;
+                assert_eq!(slot(&column, input).unwrap(), index as usize);
+            }
         }
-        assert_eq!(input_field_id(-1, 1, 2), None);
-        assert_eq!(input_field_id(10, 2, 1), None);
+        for (index, expected) in [
+            (-1, SlotRule::Index),
+            (3, SlotRule::Index),
+            (2, SlotRule::Declaration),
+        ] {
+            column.index = index;
+            match slot(&column, input) {
+                Err(Refusal::ColumnSlot(_, rule)) => assert_eq!(rule, expected, "{index}"),
+                other => panic!("{index}: {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -3029,14 +2791,10 @@ mod tests {
             };
             [&root.tiforth_call, &plus.tiforth_call].map(|call| format!("{call:?}"))
         };
-        let mut unplanned = build_unplanned(build);
-        assert_eq!(plans(&unplanned), ["None", "None"]);
         let mut built = build();
         assert_eq!(plans(&built), ["None", "None"]);
         plan_unplanned(std::slice::from_mut(&mut built));
-        plan_unplanned(std::slice::from_mut(&mut unplanned));
-        assert!(!planned_call(&unplanned).result_type().nullable);
-        assert_eq!(plans(&unplanned), plans(&built));
+        assert!(!planned_call(&built).result_type().nullable);
     }
 
     /// An arithmetic call's plan keeps the operands of its overflow text,
@@ -3291,7 +3049,13 @@ mod tests {
         }];
         let input = LogicalSchema::new(&fields).unwrap();
         let refused = mixed_signedness_if_int(&signed);
-        let first = first_projection_rejection(std::slice::from_ref(&refused)).unwrap();
+        let Expression::ScalarFunction(call) = &refused else {
+            unreachable!()
+        };
+        let Some(Err(PlanRefusal::Catalog(first))) = &call.tiforth_call else {
+            unreachable!()
+        };
+        let first = first.as_ref();
         assert_eq!(first.signature(), "ifint");
         assert_eq!(first.cause(), Some(SignatureError::TypeMismatch));
 
@@ -3305,17 +3069,11 @@ mod tests {
                 Expression::Constant(Constant::new(Datum::new_bytes_datum(vec![1]), bytes)),
             ];
             let mut moved = false;
-            let refusal = if projection {
-                attach_projection(
-                    &mut roots,
-                    input,
-                    &mut moved,
-                    SessionCapabilities::default(),
-                )
-                .unwrap_err()
-            } else {
-                attach(&mut roots, input, &mut moved).unwrap_err()
+            let options = AttachOptions {
+                capabilities: projection.then(SessionCapabilities::default),
+                ..AttachOptions::default()
             };
+            let refusal = super::attach(&mut roots, input, &mut moved, options).unwrap_err();
             assert_eq!(refusal.site().path, ExprPath(vec![0]));
             assert_eq!(refusal.catalog_error(), Some(first));
             assert!(!moved);
@@ -3759,12 +3517,14 @@ mod tests {
         plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap();
         let mut planned = expr.clone();
         let mut slots = ParameterSlots::default();
-        let bound = attach_planned(
+        let (bound, _) = super::attach(
             std::slice::from_mut(&mut planned),
             input,
             &mut false,
-            None,
-            &mut slots,
+            AttachOptions {
+                parameters: Some(&mut slots),
+                ..AttachOptions::default()
+            },
         )
         .unwrap_or_else(|refusal| panic!("the parameter operand binds: {refusal:?}"));
         assert!(!slots.is_empty());
@@ -4079,12 +3839,14 @@ mod tests {
         let mut deferred = decimal_constant("0.625", 6, 2);
         deferred.deferred_expr = Some(Box::new(Expression::Constant(decimal_parameter("1.25"))));
         let bind = |constant: &Constant| {
-            attach_planned(
+            super::attach(
                 &mut [Expression::Constant(constant.clone())],
                 LogicalSchema::new(&[]).unwrap(),
                 &mut false,
-                None,
-                &mut ParameterSlots::default(),
+                AttachOptions {
+                    parameters: Some(&mut ParameterSlots::default()),
+                    ..AttachOptions::default()
+                },
             )
             .map(drop)
         };
