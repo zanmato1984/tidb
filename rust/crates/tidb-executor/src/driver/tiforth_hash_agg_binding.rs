@@ -482,6 +482,8 @@ fn approx_percentile(
         return Err(refused(name, format!("mode {mode:?}")));
     }
     let value = slot(value).ok_or_else(|| refused(name, "its value is no input column"))?;
+    // The copy to bind holds a literal, also for a deferred constant
+    // (`resolved_descriptors`), so nothing here reads the statement.
     let quiet = &tidb_exprctx::NoColumns;
     let percent = match tidb_expression_aggregation::approx_percentile_percent(percent, quiet) {
         Ok((_, true)) => Err(AggDescError::ApproxPercentileNullPercentage),
