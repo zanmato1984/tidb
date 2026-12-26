@@ -1,0 +1,4653 @@
+//! The outlet and the producer of a TiForth run: one BP group on TiDB's
+//! ready-task pool. Each data task is polled independently. Synchronous native
+//! reads use TiDB I/O workers. A full outlet parks the publishers until there
+//! is capacity. And the window routes, which read ahead of their writer.
+
+use super::*;
+use futures::channel::oneshot;
+use futures::future::{poll_fn, BoxFuture, FutureExt};
+use futures::task::{waker_ref, ArcWake};
+use std::collections::VecDeque;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
+use tidb_cpuprofile::labels;
+use tidb_executor_internal_exec::ruv2::{
+    add_ruv2_executor_metric_cached, calc_cell_count, Ruv2NextCache,
+};
+use tidb_goruntime::worker_pool::{self, LanePool};
+use tiforth_pipeline::wake::GroupNotify;
+#[path = "tiforth_sql_run.rs"]
+pub(in crate::driver::physical_builder) mod host_run;
+#[path = "tiforth_partition_window.rs"]
+pub(in crate::driver::physical_builder) mod partition_window;
+#[path = "tiforth_pipeline_run.rs"]
+mod pipeline_run;
+#[path = "tiforth_sql_window.rs"]
+pub(in crate::driver::physical_builder) mod window;
+
+/// Test probe, on for the current thread: counts deliveries whose `take`
+/// still counted its demand after releasing the outlet.
+#[cfg(test)]
+mod delivery_probe {
+    use super::{lock, Outlet};
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static ON: Cell<bool> = const { Cell::new(false) };
+        pub(super) static WITH_DEMAND: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn check(outlet: &Outlet) {
+        if ON.get()
+            && lock(&outlet.state)
+                .help
+                .as_ref()
+                .is_some_and(|help| help.waiting > 0)
+        {
+            WITH_DEMAND.set(WITH_DEMAND.get() + 1);
+        }
+    }
+}
+
+/// Test probe (host parity meters): the window route's kept reads
+/// (`Source::read_kept`), on whichever thread reads, while started: for
+/// each, whether its window had passthrough columns, the bytes charged for
+/// it at `WINDOW_KEPT_READ` (0 when none are) and the read Chunk's
+/// `memory_usage()`; and the most bytes charged at that site at once.
+#[cfg(test)]
+pub(crate) mod kept_read_probe {
+    use std::sync::{Mutex, PoisonError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct KeptRead {
+        pub(crate) passthrough: bool,
+        pub(crate) charged: usize,
+        pub(crate) read_bytes: usize,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct KeptReads {
+        /// Oldest first.
+        pub(crate) reads: Vec<KeptRead>,
+        /// Charged at `WINDOW_KEPT_READ` now: 0 once every kept read's
+        /// result chunk dropped.
+        pub(crate) live: usize,
+        pub(crate) max_live: usize,
+    }
+
+    static PROBE: Mutex<Option<KeptReads>> = Mutex::new(None);
+
+    fn with<R>(f: impl FnOnce(&mut Option<KeptReads>) -> R) -> R {
+        f(&mut PROBE.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Records the kept reads of the statements run from here.
+    pub(crate) fn start() {
+        with(|probe| *probe = Some(KeptReads::default()));
+    }
+
+    /// Stops recording; what was recorded.
+    pub(crate) fn take() -> KeptReads {
+        with(Option::take).unwrap_or_default()
+    }
+
+    /// A kept read's charge, released with its result chunk.
+    pub(crate) struct Held(usize);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            with(|probe| {
+                if let Some(probe) = probe {
+                    probe.live = probe.live.saturating_sub(self.0);
+                }
+            });
+        }
+    }
+
+    pub(super) fn kept(passthrough: bool, charged: usize, read_bytes: usize) -> Option<Held> {
+        with(|probe| {
+            let probe = probe.as_mut()?;
+            probe.reads.push(KeptRead {
+                passthrough,
+                charged,
+                read_bytes,
+            });
+            probe.live += charged;
+            probe.max_live = probe.max_live.max(probe.live);
+            Some(Held(charged))
+        })
+    }
+}
+
+/// Test hook: runs once, on the writer's thread, after a Next wrote rows
+/// and before it checks the statement.
+#[cfg(test)]
+mod after_write {
+    use std::cell::RefCell;
+
+    thread_local! {
+        pub(super) static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+}
+
+// Test hook: the host pool jobs a run submitted (lane pulls and producer
+// polls) and the producer polls run outside a waiting loop.
+#[cfg(test)]
+mod test_jobs {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    pub(super) struct Jobs {
+        pub(super) pool_jobs: AtomicUsize,
+        pub(super) pool_polls: AtomicUsize,
+        // Steps and reads the waiting thread ran inside its producer poll.
+        pub(super) inline_steps: AtomicUsize,
+        // Steps and reads queued for a lane, the pool or a waiting thread.
+        pub(super) queued_steps: AtomicUsize,
+        // Every step and read is queued, as without inline steps.
+        pub(super) no_inline: std::sync::atomic::AtomicBool,
+        // No lane or pool pull is submitted: the waiting thread runs every
+        // queued step (`tiforth_sql_run::run_steps_on_writer`).
+        pub(super) writer_only: std::sync::atomic::AtomicBool,
+        // Producer polls a pool thread ran after its own pool job instead
+        // of queuing them (`HostTask::carry`).
+        pub(super) carried_polls: AtomicUsize,
+        // Every producer wake that needs the pool queues a pool job, as
+        // before polls were carried.
+        pub(super) no_carry: std::sync::atomic::AtomicBool,
+        // A waiting `take` has seen the run finished or closed.
+        pub(super) saw_end: std::sync::atomic::AtomicBool,
+        // Runs on a lane thread (true: I/O) after a pulled step returned and
+        // before it is counted done.
+        pub(super) before_step_done:
+            std::sync::Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>>,
+    }
+
+    impl Jobs {
+        pub(super) fn pool_job(&self) {
+            self.pool_jobs.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn pool_poll(&self) {
+            self.pool_polls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn inline_step(&self) {
+            self.inline_steps.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn carried_poll(&self) {
+            self.carried_polls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn queued_step(&self) {
+            self.queued_steps.fetch_add(1, Ordering::SeqCst);
+        }
+
+        pub(super) fn before_step_done(&self, io: bool) {
+            let hook = super::lock(&self.before_step_done).clone();
+            if let Some(hook) = hook {
+                hook(io);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tiforth_sql_push_tests.rs"]
+pub(in crate::driver::physical_builder) mod tests;
+
+fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn check(statement: &crate::StatementMemory) -> Result<(), ExecError> {
+    statement
+        .check()
+        .map_err(|e| ExecError::Mysql(e.to_mysql_error()))
+}
+
+// Unlike a newly spawned goroutine, a persistent worker already has its own
+// labels. Restore them even if a synchronous native read unwinds.
+fn with_worker_labels<T>(wanted: Option<&labels::LabelSet>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<labels::LabelSet>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if labels::goroutine_labels() != self.0 {
+                labels::set_goroutine_labels(self.0.take());
+            }
+        }
+    }
+    let previous = labels::goroutine_labels();
+    let restore = Restore(previous);
+    if restore.0.as_ref() != wanted {
+        labels::set_goroutine_labels(wanted.cloned());
+    }
+    run()
+}
+
+fn with_producer_labels<F: Future + Send + 'static>(future: F) -> BoxFuture<'static, F::Output> {
+    // Also clear an unrelated worker digest for a statement without labels.
+    let statement_labels = labels::goroutine_labels();
+    let mut future = Box::pin(future);
+    poll_fn(move |cx| with_worker_labels(statement_labels.as_ref(), || future.as_mut().poll(cx)))
+        .boxed()
+}
+
+type Page = Arc<RecordBatch>;
+
+#[derive(Default)]
+struct OutletState {
+    page: Option<Page>,
+    // The writer has taken this page (freeing sink capacity) and still
+    // needs its rows starting at this offset.
+    remainder: Option<(Page, usize)>,
+    // A filled outlet (`Outlet::filled`) holds its accepted pages here,
+    // oldest first, instead of in `page`. The writer takes up to `fill` rows
+    // across these pages; a publisher waits unless the writer waits for more
+    // rows than are queued.
+    fill: usize,
+    // A window route's filled outlet (`Outlet::per_read`): the rows of each
+    // native window result chunk not yet delivered, oldest first. A Next
+    // takes exactly the oldest one's rows, whatever its parent asks for,
+    // as the native window returns one result chunk per Next. A chunk's
+    // rows are known only once its read ran (`Outlet::result_rows`), so
+    // the writer reads them again under this lock on every turn.
+    per_read: Option<VecDeque<usize>>,
+    // A window route's reads ended (`Outlet::reads_ended`): no read follows
+    // the last result chunk, whose Next then waits for none.
+    reads_ended: bool,
+    queue: VecDeque<Page>,
+    // The queued rows the writer has not taken. The first page's rows
+    // before `queue_taken` are already taken.
+    queued_rows: usize,
+    queue_taken: usize,
+    // The rows the waiting writer of a filled outlet needs: a publication
+    // that reaches them wakes it, one that does not leaves it waiting.
+    wanted: usize,
+    accepted: usize,
+    blocked: Vec<Waker>,
+    // Indices into the stable list of publishers on the first held page.
+    #[cfg(test)]
+    first_page_yields: std::collections::BTreeSet<usize>,
+    #[cfg(test)]
+    retired_producers: usize,
+    // Tests: the producer gave its poll up while a page waits for the
+    // writer, until the writer's next take.
+    #[cfg(test)]
+    parked: bool,
+    closed: bool,
+    finished: bool,
+    // A producer failure stops further reads and publications. The writer
+    // can drain accepted pages while the group joins all tasks and reads.
+    error: Option<Arc<ExecError>>,
+    killed_pages: Option<Vec<Page>>,
+    releasing_killed_pages: bool,
+    // Releases queued by `release_on_pool` and not started: the pool task
+    // or the writer's join takes them, whichever comes first.
+    pending_releases: Vec<Step>,
+    // Releases taken from `pending_releases` that have not finished.
+    releasing_inputs: usize,
+    // Tests: the pool tasks of `release_on_pool` do not start.
+    #[cfg(test)]
+    pool_releases_stalled: bool,
+    // Set for a run whose waiting writer helps run its own work.
+    help: Option<RunHelp>,
+    // Set for a run of several tasks that delivers in input order
+    // (`Outlet::release_in_order`).
+    order: Option<OrderState>,
+    // A one-page outlet's publisher returns only once the writer took its
+    // page (`Outlet::hold_until_taken`).
+    hold_until_taken: bool,
+    // The pages the writer took from a one-page outlet.
+    taken: usize,
+}
+
+/// The ordered release of a run of several tasks (#refine:#49 B2 PR3): the
+/// native ProjectionExec hands its parent its workers' outputs in fetch
+/// order. Each input a task takes has a number, in the order its run read
+/// them (`seq`). A task publishes its outputs only while its input's number
+/// is `next_release`; an input is done once its task asks for its next input
+/// or its end, which it does only after its sink accepted all its outputs,
+/// whether it had any (a Selection can keep no row) or not. A publication
+/// waiting for its number holds its page in its task's sink, outside the
+/// outlet's queue and its filled-outlet gate: at most one page per task, and
+/// the task holding `next_release` is never held back by later pages.
+///
+/// The unsequenced tail (#refine:#49 B2 PR4, ruling 3a): an output of a
+/// task that holds no input number (a pipe's drain, which BP calls only
+/// after the task took its source's end and so finished its last number,
+/// or a later stage's implicit source, such as the HashJoin restore after
+/// probing) has no place among the numbered ones. It waits, as a numbered
+/// one does, until every ordered input has ended: the input's read reached
+/// its end (`issued`, from `Outlet::order_end`) and every number it issued
+/// is done (`next_release == issued`). The tail is then released in the
+/// order its publications arrived, one at a time (`tail`). A tail page
+/// waits in its task's sink like a numbered one, and close, a failure or a
+/// KILL wake it the same way (`take_waiting`). Numbered outputs keep their
+/// order: the tail opens only after the last of them was accepted.
+///
+/// A read of the ordered input that fails with the child's own error
+/// (#216, `Outlet::order_end_failed`) ends the input there: it issued no
+/// number, and its task fails the run once every number issued is done
+/// (`Outlet::fail_in_order`, a task holding no number). The tail would go
+/// after that error, as the native parent stops at its child's error, so it
+/// never opens: a tail publication, whether it arrives before or after that
+/// error, waits until the run fails and then fails with it.
+struct OrderState {
+    next_release: u64,
+    // Per task: the number of the input it works on, until it asks for its
+    // next input or its end.
+    task_seq: Vec<Option<u64>>,
+    // Done inputs above `next_release`.
+    done: std::collections::BTreeSet<u64>,
+    // Per task: its publication waiting for its number, or for the tail,
+    // or its failure waiting for its input's turn.
+    waiting: Vec<Option<Waker>>,
+    // The numbers the ordered input issued in all, once its read reached
+    // its end. Its last read issues none.
+    issued: Option<u64>,
+    // The ordered input's last read failed with the child's error: the
+    // tail stays closed (the run fails once the inputs ended).
+    read_failed: bool,
+    // The tasks whose publication waits in the tail, in arrival order. The
+    // first goes on once the inputs ended; the next once it was accepted.
+    tail: VecDeque<usize>,
+}
+
+impl OrderState {
+    fn new(tasks: usize) -> Self {
+        Self {
+            next_release: 0,
+            task_seq: vec![None; tasks],
+            done: std::collections::BTreeSet::new(),
+            waiting: (0..tasks).map(|_| None).collect(),
+            issued: None,
+            read_failed: false,
+            tail: VecDeque::new(),
+        }
+    }
+
+    /// Every ordered input has ended: its read reached its end and every
+    /// number it issued is done. Only the tail can publish from now on.
+    fn inputs_ended(&self) -> bool {
+        self.issued == Some(self.next_release)
+    }
+
+    /// The task's current input is done. Returns the publications that may
+    /// go on now: the one waiting for the next number, or, once the inputs
+    /// ended, every waiting one (the tail's first goes on, the others wait
+    /// again for their turn).
+    fn finish_input(&mut self, task: usize) -> Vec<Waker> {
+        let Some(seq) = self.task_seq.get_mut(task).and_then(Option::take) else {
+            return Vec::new();
+        };
+        self.done.insert(seq);
+        let released = self.next_release;
+        while self.done.remove(&self.next_release) {
+            self.next_release += 1;
+        }
+        if self.next_release == released {
+            return Vec::new();
+        }
+        if self.inputs_ended() {
+            return self.take_waiting();
+        }
+        self.task_seq
+            .iter()
+            .position(|seq| *seq == Some(self.next_release))
+            .and_then(|holder| self.waiting[holder].take())
+            .into_iter()
+            .collect()
+    }
+
+    /// The ordered input's read reached its end after issuing `issued`
+    /// numbers, or, `failed`, the child's error there. Returns the waiting
+    /// publications (and failures) if the inputs ended.
+    fn end_input(&mut self, issued: u64, failed: bool) -> Vec<Waker> {
+        debug_assert!(self.issued.is_none_or(|before| before == issued));
+        self.issued = Some(issued);
+        self.read_failed |= failed;
+        if self.inputs_ended() {
+            self.take_waiting()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether `task`'s tail publication may go on now; queues it in
+    /// arrival order on its first call. Never after a failed read: the
+    /// run's failure, not the tail, follows the inputs then.
+    fn tail_turn(&mut self, task: usize) -> bool {
+        if !self.tail.contains(&task) {
+            self.tail.push_back(task);
+        }
+        self.inputs_ended() && !self.read_failed && self.tail.front() == Some(&task)
+    }
+
+    /// The tail's first publication was accepted: the next one goes on.
+    fn pass_tail(&mut self) -> Option<Waker> {
+        self.tail.pop_front();
+        let next = *self.tail.front()?;
+        self.waiting[next].take()
+    }
+
+    fn take_waiting(&mut self) -> Vec<Waker> {
+        self.waiting.iter_mut().filter_map(Option::take).collect()
+    }
+
+    fn has_waiting(&self) -> bool {
+        self.waiting.iter().any(Option::is_some)
+    }
+}
+
+type Step = Box<dyn FnOnce() + Send>;
+
+/// The work of one run that the thread waiting on its outlet may take over:
+/// steps that the run's dispatch queued for the host pool or an I/O lane,
+/// and the run's producer polls. Only this run's work is here. Each queued
+/// step is removed under the outlet lock, so it runs exactly once, on
+/// whichever thread removes it first.
+#[derive(Default)]
+struct RunHelp {
+    cpu: VecDeque<Step>,
+    io: VecDeque<Step>,
+    // Held until it finishes: a wake left to a waiting thread queues no
+    // pool job that would keep it alive.
+    producers: Vec<Arc<HostTask>>,
+    // Whether the waiting thread runs this work. Off only under the starved
+    // pool replay's test hook; the lanes then run every queued step.
+    assist: bool,
+    // A strictly on-demand run starts queued steps only while the writer
+    // waits for a page that is not there yet. Its writer returns only once
+    // no step of the run is still running.
+    on_demand: bool,
+    waiting: usize,
+    // Threads in a waiting loop (`take` or the producer join) that are not
+    // running work: queued work up to this many needs no lane pull, and a
+    // producer wake needs no pool poll.
+    idle: usize,
+    // Those of `idle` that are threads of the shared CPU pool (the V2
+    // HashJoin's probe fetcher waits here from one): they take CPU steps and
+    // producer polls, never an I/O step, which may block on a native read
+    // (`worker_pool::on_shared_pool`).
+    idle_pool: usize,
+    running: usize,
+    // Lane pulls submitted and not yet run, [CPU, I/O].
+    pulls: [usize; 2],
+    // Submits one more pull to a lane (`Repost`).
+    repost: Option<Repost>,
+    // Tests: the steps and producer polls the waiting thread ran itself.
+    #[cfg(test)]
+    helped_steps: usize,
+    #[cfg(test)]
+    helped_polls: usize,
+}
+
+enum Help {
+    Step(Step),
+    Poll(Arc<HostTask>),
+}
+
+impl RunHelp {
+    /// Counts the calling thread as idle in this run's waiting loop.
+    fn add_idle(&mut self) {
+        self.idle += 1;
+        self.idle_pool += usize::from(worker_pool::on_shared_pool());
+    }
+
+    /// The calling thread, counted by `add_idle`, leaves the idle count.
+    fn remove_idle(&mut self) {
+        self.idle -= 1;
+        self.idle_pool -= usize::from(worker_pool::on_shared_pool());
+    }
+
+    /// The next piece of work for the calling waiting thread. A thread of
+    /// the shared CPU pool takes no I/O step: it would block a pool thread
+    /// on a native read, which goes to the run's I/O lane instead.
+    fn take(&mut self) -> Option<Help> {
+        if !self.assist {
+            return None;
+        }
+        // A notified producer first: once this thread starts a step, what
+        // is left to it goes to the pool (`OutletState::handoff`).
+        // Lock order: outlet state, then the producer's poll slot.
+        if let Some(producer) = self.producers.iter().find(|task| task.is_ready()).cloned() {
+            #[cfg(test)]
+            {
+                self.helped_polls += 1;
+            }
+            return Some(Help::Poll(producer));
+        }
+        let step = if worker_pool::on_shared_pool() {
+            self.cpu.pop_front()?
+        } else {
+            self.cpu.pop_front().or_else(|| self.io.pop_front())?
+        };
+        #[cfg(test)]
+        {
+            self.helped_steps += 1;
+        }
+        self.running += 1;
+        Some(Help::Step(step))
+    }
+}
+
+fn outlet_error(error: Option<Arc<ExecError>>) -> ExecError {
+    error.map_or_else(
+        || ExecError::internal("TiForth result outlet closed"),
+        Arc::unwrap_or_clone,
+    )
+}
+
+impl OutletState {
+    fn accepts_work(&self) -> bool {
+        !self.closed && self.error.is_none()
+    }
+
+    /// Whether accepted rows wait for the writer.
+    fn holds_rows(&self) -> bool {
+        self.page.is_some() || self.remainder.is_some() || self.queued_rows > 0
+    }
+
+    /// Whether queued steps may start now.
+    fn gate_open(&self) -> bool {
+        let Some(help) = &self.help else {
+            return true;
+        };
+        !help.on_demand
+            || self.closed
+            || self.finished
+            || self.error.is_some()
+            || (help.waiting > 0 && !self.holds_rows())
+    }
+
+    /// The queued steps that need a lane pull once the gate is open: those
+    /// beyond what idle waiting threads take themselves. `here` counts the
+    /// calling thread when it runs this run's help work: it returns to its
+    /// loop right after. The pulls are counted here; the caller submits them
+    /// after releasing the lock.
+    fn missing_pulls(&mut self, outlet: &Outlet, here: bool) -> [usize; 2] {
+        if !self.gate_open() {
+            return [0, 0];
+        }
+        let Some(help) = self.help.as_mut() else {
+            return [0, 0];
+        };
+        // Only a run whose waiting thread helps: it then runs them all.
+        #[cfg(test)]
+        if help.assist
+            && outlet
+                .jobs
+                .writer_only
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return [0, 0];
+        }
+        let this = usize::from(here && helping(outlet));
+        let (capacity, pool) = if help.assist {
+            let this_pool = if worker_pool::on_shared_pool() {
+                this
+            } else {
+                0
+            };
+            (help.idle + this, help.idle_pool + this_pool)
+        } else {
+            (0, 0)
+        };
+        let cpu = help.cpu.len().saturating_sub(help.pulls[0]);
+        let io = help.io.len().saturating_sub(help.pulls[1]);
+        // A waiting thread takes CPU steps first (`RunHelp::take`), and a
+        // shared pool thread takes nothing else: count the CPU steps it
+        // takes against it first, so the I/O steps left to the others are
+        // those that other idle threads can take.
+        let cpu_kept = capacity.min(cpu);
+        let cpu_by_others = cpu_kept - pool.min(cpu_kept);
+        let io_kept = (capacity - pool - cpu_by_others).min(io);
+        let missing = [cpu - cpu_kept, io - io_kept];
+        help.pulls[0] += missing[0];
+        help.pulls[1] += missing[1];
+        missing
+    }
+
+    /// What no idle waiting thread will take once the gate is open: lane
+    /// pulls for the queued steps beyond them, and the producers notified
+    /// but not yet given to the pool. Called where a waiting thread leaves
+    /// or starts work, and when the run is closed or fails; the caller
+    /// submits it after releasing the lock.
+    fn handoff(&mut self, outlet: &Outlet) -> Handoff {
+        let pulls = self.missing_pulls(outlet, false);
+        let repost = self.help.as_ref().and_then(|help| help.repost.clone());
+        let mut producers = Vec::new();
+        if self.gate_open() {
+            if let Some(help) = self
+                .help
+                .as_ref()
+                .filter(|help| !help.assist || help.idle == 0)
+            {
+                // Lock order: outlet state, then the producer's poll slot.
+                for task in &help.producers {
+                    if task.claim_for_pool() {
+                        producers.push(task.clone());
+                    }
+                }
+            }
+        }
+        Handoff {
+            pulls,
+            repost,
+            producers,
+            queue_io: false,
+        }
+    }
+
+    fn check_open(&self) -> Result<(), ExecError> {
+        if self.closed {
+            Err(outlet_error(self.error.clone()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Submits one more pull of a helped run to a lane: `(io, queue)`. `io`: an
+/// I/O pull, which goes to the run's I/O lanes. `queue`: the caller must
+/// not wait for a lane slot, so on a full lane the pull is queued and the
+/// lane task that frees a slot starts it (`LanePool::submit_or_queue`).
+type Repost = Arc<dyn Fn(bool, bool) + Send + Sync>;
+
+/// Work handed to the lanes and the host pool, submitted after the outlet
+/// lock is released.
+#[must_use]
+struct Handoff {
+    pulls: [usize; 2],
+    repost: Option<Repost>,
+    producers: Vec<Arc<HostTask>>,
+    // Never wait for a lane slot (`Outlet::close`).
+    queue_io: bool,
+}
+
+impl Handoff {
+    fn submit(self) {
+        if let Some(repost) = self.repost {
+            for _ in 0..self.pulls[0] {
+                repost(false, self.queue_io);
+            }
+            for _ in 0..self.pulls[1] {
+                repost(true, self.queue_io);
+            }
+        }
+        for task in &self.producers {
+            HostTask::enqueue(task);
+        }
+    }
+}
+
+thread_local! {
+    // The outlet whose help work (a queued step or a producer poll) this
+    // thread is running from a waiting loop, if any.
+    static HELPING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // The outlet whose producer this thread polls from a waiting loop, if
+    // any: a step that run dispatches meanwhile may run inline.
+    static POLLING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn helping(outlet: &Outlet) -> bool {
+    HELPING.get() == std::ptr::from_ref(outlet) as usize
+}
+
+/// The calling thread's `HELPING` and `POLLING` marks, for tests.
+#[cfg(test)]
+pub(super) fn help_marks() -> (usize, usize) {
+    (HELPING.get(), POLLING.get())
+}
+
+/// `HELPING`, and `POLLING` for a producer poll, set to one outlet while the
+/// calling waiting thread runs that run's help work; the outer values come
+/// back on drop, an unwind included.
+struct HelpMarks {
+    outer: usize,
+    outer_poll: usize,
+}
+
+impl HelpMarks {
+    fn enter(outlet: &Outlet, polling: bool) -> Self {
+        let here = std::ptr::from_ref(outlet) as usize;
+        Self {
+            outer: HELPING.replace(here),
+            outer_poll: POLLING.replace(if polling { here } else { 0 }),
+        }
+    }
+}
+
+impl Drop for HelpMarks {
+    fn drop(&mut self) {
+        POLLING.set(self.outer_poll);
+        HELPING.set(self.outer);
+    }
+}
+
+/// The waiting writer's demand on an outlet, from `take` until it returns.
+/// It opens an on-demand run's gate while no page is there, and the writer
+/// counts as an idle waiting thread while it can take the run's work.
+/// Withdrawing it, under the lock that decides to return or on drop, hands
+/// what was left to this thread to the lanes and the pool in that lock (an
+/// on-demand run's gate is closed then: it waits for the next `take`).
+struct WriterDemand<'a> {
+    outlet: Option<&'a Outlet>,
+    // Counted in `RunHelp::idle`. A waiting thread counted there must take
+    // the run's work: queued steps up to `idle` get no lane pull and a
+    // producer wake gets no pool poll (`keeps_poll`).
+    counted: bool,
+}
+
+impl<'a> WriterDemand<'a> {
+    fn enter(outlet: &'a Outlet) -> Self {
+        // A writer waits here, and may run native reads when it is not a
+        // shared CPU pool thread: never from an async runtime's worker,
+        // which the coprocessor client's responses need.
+        debug_assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "a TiForth writer waits on an async runtime thread"
+        );
+        let mut counted = false;
+        if let Some(help) = lock(&outlet.state).help.as_mut() {
+            help.waiting += 1;
+            counted = help.assist;
+            if counted {
+                help.add_idle();
+            }
+        }
+        Self {
+            outlet: Some(outlet),
+            counted,
+        }
+    }
+
+    /// The writer waits without taking work: no longer an idle waiting
+    /// thread. What was left to it goes to the lanes and the pool.
+    fn stand_by(&mut self, state: &mut OutletState) -> Option<Handoff> {
+        if !self.counted {
+            return None;
+        }
+        let outlet = self.outlet?;
+        self.counted = false;
+        state.help.as_mut()?.remove_idle();
+        Some(state.handoff(outlet))
+    }
+
+    /// The writer can take work again.
+    fn resume(&mut self, state: &mut OutletState) {
+        if self.counted || self.outlet.is_none() {
+            return;
+        }
+        if let Some(help) = state.help.as_mut().filter(|help| help.assist) {
+            help.add_idle();
+            self.counted = true;
+        }
+    }
+
+    fn withdraw(&mut self, state: &mut OutletState) -> Option<Handoff> {
+        let outlet = self.outlet.take()?;
+        let help = state.help.as_mut()?;
+        help.waiting -= 1;
+        if std::mem::take(&mut self.counted) {
+            help.remove_idle();
+        }
+        Some(state.handoff(outlet))
+    }
+}
+
+impl Drop for WriterDemand<'_> {
+    fn drop(&mut self) {
+        if let Some(outlet) = self.outlet {
+            let handoff = self.withdraw(&mut lock(&outlet.state));
+            if let Some(handoff) = handoff {
+                handoff.submit();
+            }
+        }
+    }
+}
+
+struct Outlet {
+    state: Mutex<OutletState>,
+    changed: Condvar,
+    #[cfg(test)]
+    jobs: test_jobs::Jobs,
+}
+
+impl Outlet {
+    /// The thread waiting on this outlet also runs this run's queued steps
+    /// and polls its producer, so the run finishes even when the host pool
+    /// has no free thread (for example under a native HashJoin probe fetcher
+    /// that waits here from a pool thread).
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutletState {
+                help: Some(RunHelp {
+                    assist: true,
+                    ..RunHelp::default()
+                }),
+                ..OutletState::default()
+            }),
+            changed: Condvar::new(),
+            #[cfg(test)]
+            jobs: test_jobs::Jobs::default(),
+        }
+    }
+
+    /// Run queued steps only while the writer waits for a page: no step
+    /// runs ahead of the writer's demand.
+    fn on_demand(self) -> Self {
+        lock(&self.state)
+            .help
+            .as_mut()
+            .expect("an on-demand run queues its steps")
+            .on_demand = true;
+        self
+    }
+
+    /// Hand the writer the rows it asks for, at most `rows`, across the
+    /// accepted pages, as a native operator fills its chunk across its
+    /// input's batches. Pages are accepted only for the waiting writer's
+    /// rows, so the run reads ahead of the writer no further than one page
+    /// per sink task.
+    fn filled(self, rows: usize) -> Self {
+        lock(&self.state).fill = rows.max(1);
+        self
+    }
+
+    /// A window route's filled outlet: each Next takes the rows of one
+    /// native window result chunk (`OutletState::per_read`), not the rows
+    /// its parent asks for. Set before the run reads.
+    fn per_read(&self) {
+        let mut state = lock(&self.state);
+        debug_assert!(state.fill > 0, "a per-read outlet is a filled one");
+        state.per_read = Some(VecDeque::new());
+    }
+
+    /// A native window result chunk of `rows` rows was taken, after the
+    /// result chunks before it: a writer waiting for its rows learns how
+    /// many it takes.
+    fn result_rows(&self, rows: usize) {
+        let mut state = lock(&self.state);
+        let Some(reads) = state.per_read.as_mut() else {
+            return;
+        };
+        reads.push_back(rows);
+        if state.wanted > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// A window route's reads ended (its read that returned no row ran): the
+    /// Next of its last result chunk waits for no read after it.
+    fn reads_ended(&self) {
+        let mut state = lock(&self.state);
+        if state.per_read.is_none() {
+            return;
+        }
+        state.reads_ended = true;
+        if state.wanted > 0 {
+            self.changed.notify_all();
+        }
+    }
+
+    /// A window route's reads registered and not yet taken (their result
+    /// chunks' rows, oldest first, `OutletState::per_read`), and whether its
+    /// reads ended: once they did, the pages taken and these are every page
+    /// there is.
+    fn read_state(&self) -> (Vec<usize>, bool) {
+        let state = lock(&self.state);
+        let pending = state
+            .per_read
+            .as_ref()
+            .map(|reads| reads.iter().copied().collect())
+            .unwrap_or_default();
+        (pending, state.reads_ended)
+    }
+
+    fn set_repost(&self, repost: Repost) {
+        if let Some(help) = lock(&self.state).help.as_mut() {
+            help.repost = Some(repost);
+        }
+    }
+
+    /// Queues a step of this run for the waiting thread. Returns the lane
+    /// pulls, [CPU, I/O], the caller submits now: none while the gate is
+    /// closed (the thread that opens it submits them), and none for what an
+    /// idle waiting thread, or this thread returning to its waiting loop,
+    /// takes itself. `busy`: this thread goes on with its own step first.
+    fn queue_step(&self, io: bool, busy: bool, step: Step) -> [usize; 2] {
+        let mut state = lock(&self.state);
+        let help = state.help.as_mut().expect("a helped run");
+        if io {
+            help.io.push_back(step)
+        } else {
+            help.cpu.push_back(step)
+        }
+        let missing = state.missing_pulls(self, !busy);
+        drop(state);
+        self.changed.notify_all();
+        missing
+    }
+
+    /// Whether a producer wake leaves the poll to this run's waiting
+    /// threads: one is idle in its loop, or the wake comes from the waiting
+    /// thread's own help work, or an on-demand run's gate is closed (the
+    /// next `take` polls it). Otherwise the pool polls it.
+    fn keeps_poll(&self) -> bool {
+        let state = lock(&self.state);
+        state.help.as_ref().is_some_and(|help| {
+            help.assist && (help.idle > 0 || helping(self) || !state.gate_open())
+        })
+    }
+
+    /// Whether a step or read the run dispatches now runs on the calling
+    /// thread, inside the producer poll, instead of being queued: the
+    /// calling thread is this run's waiting thread polling its producer and
+    /// the gate is open. A wake of the producer meanwhile is kept as for any
+    /// wake during a poll, so the producer is polled again after it.
+    ///
+    /// `io`: an I/O step or a native read. Those never run on a shared CPU
+    /// pool thread (the V2 HashJoin's probe fetcher polls from one): they go
+    /// to the run's I/O lane.
+    fn runs_inline(&self, io: bool) -> bool {
+        if POLLING.get() != std::ptr::from_ref(self) as usize {
+            return false;
+        }
+        if io && worker_pool::on_shared_pool() {
+            return false;
+        }
+        #[cfg(test)]
+        if self
+            .jobs
+            .no_inline
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        let state = lock(&self.state);
+        state.help.as_ref().is_some_and(|help| help.assist) && state.gate_open()
+    }
+
+    /// One lane pull: removes a queued step if the gate is open.
+    fn pop_step(&self, io: bool) -> Option<Step> {
+        let mut state = lock(&self.state);
+        let open = state.gate_open();
+        let help = state.help.as_mut()?;
+        help.pulls[usize::from(io)] = help.pulls[usize::from(io)].saturating_sub(1);
+        if !open {
+            return None;
+        }
+        let step = if io {
+            help.io.pop_front()
+        } else {
+            help.cpu.pop_front()
+        };
+        if step.is_some() {
+            help.running += 1;
+        }
+        step
+    }
+
+    /// A step removed by `pop_step` or by the waiting thread has returned.
+    fn step_done(&self) {
+        let mut state = lock(&self.state);
+        if let Some(help) = state.help.as_mut() {
+            help.running -= 1;
+            let wake = help.on_demand && help.running == 0;
+            drop(state);
+            if wake {
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// The lane pulls the gate now admits, beyond the calling waiting
+    /// thread and any other idle one.
+    fn deficit(&self, state: &mut OutletState) -> Option<Handoff> {
+        let pulls = state.missing_pulls(self, false);
+        if pulls == [0, 0] {
+            return None;
+        }
+        let repost = state.help.as_ref().and_then(|help| help.repost.clone());
+        Some(Handoff {
+            pulls,
+            repost,
+            producers: Vec::new(),
+            queue_io: false,
+        })
+    }
+
+    /// The one wake-up for the waiting thread. Every event it acts on (a
+    /// page, a queued step, a producer that needs a poll, the run's end)
+    /// signals the same condition under the same lock, so an event between
+    /// its last check and its wait cannot be lost.
+    fn signal(&self) {
+        let state = lock(&self.state);
+        if state.help.is_some() {
+            drop(state);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Runs one piece of this run's work on the calling thread, if any is
+    /// ready. Returns the reacquired guard and whether it ran something.
+    fn help<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, OutletState>,
+    ) -> (MutexGuard<'a, OutletState>, bool) {
+        let Some(work) = state.help.as_mut().and_then(RunHelp::take) else {
+            return (state, false);
+        };
+        // Busy now. A producer poll is short and this thread returns to its
+        // loop right after, so it keeps what was left to it. A step may run
+        // long: what was left to this thread goes to the lanes and the pool,
+        // unless another waiting thread is idle.
+        state.help.as_mut().expect("a helped run").remove_idle();
+        let handoff = matches!(work, Help::Step(_)).then(|| state.handoff(self));
+        drop(state);
+        if let Some(handoff) = handoff {
+            handoff.submit();
+        }
+        let polling = matches!(work, Help::Poll(_));
+        {
+            // Restored on every exit, an unwind included: a caller up the
+            // stack (the V2 probe fetcher on a pool thread) may recover the
+            // panic and keep the thread for other runs.
+            let _marks = HelpMarks::enter(self, polling);
+            match work {
+                Help::Step(step) => {
+                    step();
+                    self.step_done();
+                }
+                Help::Poll(task) => HostTask::poll_once(&task),
+            }
+        }
+        let mut state = lock(&self.state);
+        state.help.as_mut().expect("a helped run").add_idle();
+        (state, true)
+    }
+
+    fn register_producer(&self, task: &Arc<HostTask>) {
+        if let Some(help) = lock(&self.state).help.as_mut() {
+            help.producers.push(task.clone());
+        }
+    }
+
+    fn retire_producer(&self, task: &Arc<HostTask>) {
+        if let Some(help) = lock(&self.state).help.as_mut() {
+            help.producers.retain(|held| !Arc::ptr_eq(held, task));
+        }
+    }
+
+    /// Waits for the producer group to retire, helping its run meanwhile.
+    fn join_producers(&self, done: &mpsc::Receiver<()>) {
+        let mut state = lock(&self.state);
+        let help = state.help.as_mut().expect("a helped run");
+        let counted = help.assist;
+        if counted {
+            help.add_idle();
+        }
+        loop {
+            if !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                break;
+            }
+            if let Some(missing) = self.deficit(&mut state) {
+                drop(state);
+                missing.submit();
+                state = lock(&self.state);
+                continue;
+            }
+            let helped;
+            (state, helped) = self.help(state);
+            if !helped {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+        if counted {
+            state.help.as_mut().expect("a helped run").remove_idle();
+        }
+    }
+
+    fn check_producer(&self) -> Result<(), ExecError> {
+        let state = lock(&self.state);
+        if state.accepts_work() {
+            return Ok(());
+        }
+        let error = state.error.clone();
+        drop(state);
+        Err(outlet_error(error))
+    }
+
+    fn fail_producer(&self, statement: &crate::StatementMemory, error: ExecError) {
+        let mut state = lock(&self.state);
+        if !state.accepts_work() {
+            return;
+        }
+        // Retire admission before waking any peer. Accepted deliveries belong
+        // to the writer, including its partial page. Unaccepted offers do not.
+        state.error = Some(Arc::new(error));
+        let mut wake = std::mem::take(&mut state.blocked);
+        // A publication waiting for its number fails as well: no task
+        // waits for an input that will never be done.
+        wake.extend(
+            state
+                .order
+                .as_mut()
+                .map(OrderState::take_waiting)
+                .unwrap_or_default(),
+        );
+        // The gate is open now: no step or poll may wait for a `take`.
+        let handoff = state.handoff(self);
+        drop(state);
+        handoff.submit();
+        statement.cancel_coprocessor_workers();
+        for publisher in wake {
+            publisher.wake();
+        }
+        self.changed.notify_all();
+    }
+
+    /// Releases this run's outputs in input order across its `tasks` sink
+    /// tasks (`OrderState`). Set before the run's producer starts.
+    fn release_in_order(&self, tasks: usize) {
+        lock(&self.state).order = Some(OrderState::new(tasks));
+    }
+
+    /// A publisher to this one-page outlet returns once the writer took
+    /// its page, not once the page is accepted: its task holds the page,
+    /// and reads no further, until then. Each task then holds at most one
+    /// page read and not yet delivered, the accepted one included. Set
+    /// before the run's producer starts.
+    fn hold_until_taken(&self) {
+        lock(&self.state).hold_until_taken = true;
+    }
+
+    /// Sink task `task` of an ordered run asks for its next input: it has
+    /// delivered every output of its current one.
+    fn order_next(&self, task: usize) {
+        let mut state = lock(&self.state);
+        let Some(order) = state.order.as_mut() else {
+            return;
+        };
+        let wake = order.finish_input(task);
+        drop(state);
+        for publisher in wake {
+            publisher.wake();
+        }
+    }
+
+    /// The ordered input of this run reached its end after issuing `issued`
+    /// numbers (`OrderState::end_input`): once they are all done, the
+    /// unsequenced tail goes on. Called with no lock of the read held.
+    fn order_end(&self, issued: u64) {
+        self.end_order(issued, false);
+    }
+
+    /// The ordered input's read failed with the child's own error after
+    /// `issued` numbers (#216): the input ends there, as at its end, and
+    /// the task that asked for that read fails the run once they are all
+    /// done (`fail_in_order`); the unsequenced tail stays closed
+    /// (`OrderState`). Called with no lock of the read held.
+    fn order_end_failed(&self, issued: u64) {
+        self.end_order(issued, true);
+    }
+
+    fn end_order(&self, issued: u64, failed: bool) {
+        let mut state = lock(&self.state);
+        let Some(order) = state.order.as_mut() else {
+            return;
+        };
+        let wake = order.end_input(issued, failed);
+        drop(state);
+        for publisher in wake {
+            publisher.wake();
+        }
+    }
+
+    /// Task `task` of an ordered run failed on its current input with
+    /// `error`: the run fails with it once every earlier input is done, as
+    /// the native ProjectionExec takes its workers' outputs in input order
+    /// and returns the earliest failed input's error, after the outputs
+    /// before it. An earlier input's failure fails the run first; this one
+    /// then only returns. A task holding no input number (its drain, after
+    /// it took its source's end) fails once every ordered input has ended,
+    /// as its outputs would go after them (`OrderState`, the tail). So does
+    /// the task whose read of the ordered input failed with the child's
+    /// error (`NativeInput`, #216): that read issued no number, and every
+    /// number issued before it goes first. Without an order the run fails
+    /// now.
+    async fn fail_in_order(
+        &self,
+        statement: &crate::StatementMemory,
+        task: usize,
+        error: ExecError,
+    ) {
+        let turn = poll_fn(|cx| {
+            let mut state = lock(&self.state);
+            if !state.accepts_work() {
+                return Poll::Ready(false);
+            }
+            if let Some(order) = state.order.as_mut() {
+                let turn = match order.task_seq.get(task).copied().flatten() {
+                    Some(seq) => seq == order.next_release,
+                    None => order.inputs_ended(),
+                };
+                // `finish_input` wakes it when its number is next, or (no
+                // number) when the inputs ended, as does `end_input`;
+                // `fail_producer` when an earlier input failed.
+                if let Some(waiting) = order.waiting.get_mut(task) {
+                    *waiting = (!turn).then(|| cx.waker().clone());
+                }
+                if !turn {
+                    return Poll::Pending;
+                }
+            }
+            Poll::Ready(true)
+        });
+        if turn.await {
+            self.fail_producer(statement, error);
+        }
+    }
+
+    /// Sink task `task` of an ordered run took input number `seq`.
+    fn order_take(&self, task: usize, seq: u64) {
+        if let Some(order) = lock(&self.state).order.as_mut() {
+            debug_assert!(order.task_seq[task].is_none());
+            order.task_seq[task] = Some(seq);
+        }
+    }
+
+    /// Tests: a publication from no task of an ordered run.
+    #[cfg(test)]
+    async fn publish(&self, page: Page) -> Result<(), ExecError> {
+        self.publish_from(page, None).await
+    }
+
+    /// Delivers `page`, an output of sink task `task` (None: a publisher
+    /// that is no task of an ordered run).
+    async fn publish_from(&self, page: Page, task: Option<usize>) -> Result<(), ExecError> {
+        let rows = page.num_rows();
+        self.check_producer()?;
+        // An empty page is no delivery: the writer would write its 0-row
+        // chunk, which ends the parent's input. The producer goes on to its
+        // next page or its end.
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut page = Some(page);
+        // The accepted page this publisher waits for the writer to take.
+        let mut held = None;
+        poll_fn(|cx| {
+            let mut state = lock(&self.state);
+            let index = state.accepted + 1;
+            if !state.accepts_work() {
+                let error = state.error.clone();
+                drop(state);
+                return Poll::Ready(Err(outlet_error(error)));
+            }
+            if let Some(accepted) = held {
+                // The writer wakes the publishers in `blocked` when it takes
+                // the page, under this lock.
+                if state.taken >= accepted {
+                    return Poll::Ready(Ok(()));
+                }
+                if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
+                    state.blocked.push(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            // Whether this publication is the unsequenced tail's turn: once
+            // accepted, it lets the next tail publication go on.
+            let mut tail = false;
+            if let (Some(order), Some(task)) = (state.order.as_mut(), task) {
+                // An ordered run: only the task whose input is next goes on
+                // to the gates below. A page waiting here stays in its
+                // task's sink, outside the queue: the filled-outlet gate
+                // and the writer's rows count accepted pages only. Its
+                // waker is the order's, not `blocked`: the writer wakes the
+                // publishers waiting for room, which this one is not.
+                match order.task_seq.get(task).copied().flatten() {
+                    Some(seq) if seq == order.next_release => order.waiting[task] = None,
+                    Some(_) => {
+                        order.waiting[task] = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    // A task holding no input number: the unsequenced tail
+                    // (`OrderState`), after every ordered input ended.
+                    None if order.tail_turn(task) => {
+                        order.waiting[task] = None;
+                        tail = true;
+                    }
+                    None => {
+                        order.waiting[task] = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                }
+            }
+            // The next tail publication, woken once this one is accepted.
+            let pass_tail =
+                |state: &mut OutletState| tail.then(|| state.order.as_mut()?.pass_tail()).flatten();
+            if state.fill > 0 {
+                // Invariant: a publication is accepted only while the writer
+                // waits (`wanted > 0`, set and cleared under this lock) and
+                // the queued rows are short of what it asks for; the
+                // accepted page may run past them. Once they are queued no
+                // page is accepted, even before the woken writer takes them,
+                // and none while no writer waits. Each sink task then holds
+                // at most one page it cannot publish, and reads no further
+                // while it waits here: the run reads at most the pages whose
+                // rows the writer received and one page more per sink task
+                // (window and partition window: one), the reads a native
+                // window makes ahead of its parent.
+                // This check and the waker's registration hold the outlet
+                // state lock, under which the writer sets `wanted` and takes
+                // the waiting publishers' wakers (`take_rows`): either this
+                // publisher sees the writer waiting or the writer finds it
+                // registered, so no wake is lost.
+                if !(state.wanted > 0 && state.queued_rows < state.wanted) {
+                    if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
+                        state.blocked.push(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                state
+                    .queue
+                    .push_back(page.take().expect("one accepted delivery"));
+                state.queued_rows += rows;
+                state.accepted = index;
+                // The waiting writer wakes once its rows are there; the
+                // run's end and a failure wake it on their own.
+                if state.wanted > 0 && state.queued_rows >= state.wanted {
+                    self.changed.notify_all();
+                }
+                let next = pass_tail(&mut *state);
+                drop(state);
+                if let Some(next) = next {
+                    next.wake();
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if state.page.is_some() {
+                if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
+                    state.blocked.push(cx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            state.page = Some(page.take().expect("one accepted delivery"));
+            state.accepted = index;
+            self.changed.notify_all();
+            let next = pass_tail(&mut *state);
+            let hold = state.hold_until_taken;
+            if hold {
+                held = Some(index);
+                state.blocked.push(cx.waker().clone());
+            }
+            drop(state);
+            if let Some(next) = next {
+                next.wake();
+            }
+            if hold {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
+    // Tests: called only AFTER the producer future returned Pending to the
+    // host pool. Counts the first page's yields by the producer's waker.
+    #[cfg(test)]
+    fn yielded(self: &Arc<Self>, waker: &Waker) {
+        let mut state = lock(&self.state);
+        if let Some(index) = state.blocked.iter().position(|w| w.will_wake(waker)) {
+            if state.accepted == 1 && state.first_page_yields.insert(index) {
+                self.changed.notify_all();
+            }
+        }
+        // The producer gave its poll up while a page waits for the writer:
+        // the producer's own delivery, or a step of its outlet sink.
+        let waiting =
+            !state.blocked.is_empty() || state.order.as_ref().is_some_and(OrderState::has_waiting);
+        if !state.parked && waiting {
+            state.parked = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn finish(&self) {
+        lock(&self.state).finished = true;
+        self.changed.notify_all();
+    }
+
+    fn close(&self, error: Option<ExecError>) -> Vec<Page> {
+        let error = error.map(Arc::new);
+        let mut state = lock(&self.state);
+        if !state.closed && error.is_some() {
+            // A writer abort or KILL pre-empts pending deliveries and their
+            // later producer terminal.
+            state.error = error;
+        }
+        state.closed = true;
+        // Rows the writer has not taken are not delivered.
+        let mut pages: Vec<_> = state
+            .page
+            .take()
+            .into_iter()
+            .chain(state.remainder.take().map(|(page, _)| page))
+            .collect();
+        pages.extend(state.queue.drain(..));
+        state.queued_rows = 0;
+        state.queue_taken = 0;
+        let mut wake = std::mem::take(&mut state.blocked);
+        wake.extend(
+            state
+                .order
+                .as_mut()
+                .map(OrderState::take_waiting)
+                .unwrap_or_default(),
+        );
+        // The gate is open now: the run ends without another `take`.
+        let mut handoff = state.handoff(self);
+        // A memory-quota KILL closes the run from its kill callback, which
+        // runs under the statement tracker's action lock (`CancelOnExceed`
+        // in `ActionSlot::try_action`) on whichever thread crossed the
+        // quota. A lane read that charges the statement waits for that
+        // lock, so waiting here for its lane slot would deadlock: queue the
+        // close's lane pulls instead.
+        handoff.queue_io = true;
+        drop(state);
+        handoff.submit();
+        for publisher in wake {
+            publisher.wake();
+        }
+        self.changed.notify_all();
+        pages
+    }
+
+    fn interrupt(self: &Arc<Self>, error: ExecError) {
+        let pages = self.close(Some(error));
+        if !pages.is_empty() {
+            // A quota KILL can originate inside the TiForth allocator's
+            // tracker lock. Releasing its Arrow buffers on that stack would
+            // recursively acquire the lock. Close can also claim this work.
+            let mut state = lock(&self.state);
+            state.killed_pages = Some(pages);
+            state.releasing_killed_pages = true;
+            drop(state);
+            let outlet = Arc::downgrade(self);
+            worker_pool::enqueue_public(Box::new(move || {
+                if let Some(outlet) = outlet.upgrade() {
+                    outlet.release_killed_pages();
+                }
+            }));
+        }
+    }
+
+    fn release_killed_pages(&self) {
+        let pages = lock(&self.state).killed_pages.take();
+        if let Some(pages) = pages {
+            drop(pages);
+            lock(&self.state).releasing_killed_pages = false;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Runs `release` off the calling stack: a quota KILL can call from
+    /// inside the TiForth allocator's tracker lock, as for `killed_pages`.
+    /// It is queued in the outlet's state, and a public pool task or the
+    /// writer's [`Self::join_killed_page_release`] runs it, whichever takes
+    /// it first: the writer does not wait for a pool that is full.
+    fn release_on_pool(self: &Arc<Self>, release: Step) {
+        lock(&self.state).pending_releases.push(release);
+        let outlet = Arc::downgrade(self);
+        worker_pool::enqueue_public(Box::new(move || {
+            if let Some(outlet) = outlet.upgrade() {
+                #[cfg(test)]
+                if lock(&outlet.state).pool_releases_stalled {
+                    return;
+                }
+                outlet.run_pending_releases();
+            }
+        }));
+    }
+
+    /// Runs the queued releases not started yet, on this stack.
+    fn run_pending_releases(&self) {
+        let mut state = lock(&self.state);
+        let releases = std::mem::take(&mut state.pending_releases);
+        if releases.is_empty() {
+            return;
+        }
+        state.releasing_inputs += releases.len();
+        drop(state);
+        let count = releases.len();
+        for release in releases {
+            release();
+        }
+        lock(&self.state).releasing_inputs -= count;
+        self.changed.notify_all();
+    }
+
+    /// The writer, before it returns: it runs the releases the pool has not
+    /// started (it holds no TiForth lock), and waits only for those already
+    /// running.
+    fn join_killed_page_release(&self) {
+        loop {
+            self.release_killed_pages();
+            self.run_pending_releases();
+            let state = self
+                .changed
+                .wait_while(lock(&self.state), |state| {
+                    state.pending_releases.is_empty()
+                        && state.killed_pages.is_none()
+                        && (state.releasing_killed_pages || state.releasing_inputs > 0)
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.pending_releases.is_empty() && state.killed_pages.is_none() {
+                return;
+            }
+        }
+    }
+
+    /// Takes `need` queued rows, or all of them if fewer, oldest first, and
+    /// the publishers waiting for room.
+    fn take_queued(
+        &self,
+        state: &mut OutletState,
+        need: usize,
+    ) -> (Vec<(Page, std::ops::Range<usize>)>, Vec<Waker>) {
+        let rows = need.min(state.queued_rows);
+        let mut pages = Vec::new();
+        let mut left = rows;
+        while left > 0 {
+            let start = state.queue_taken;
+            let page_rows = state.queue.front().expect("queued rows").num_rows();
+            let end = page_rows.min(start + left);
+            left -= end - start;
+            if end == page_rows {
+                pages.push((state.queue.pop_front().expect("queued page"), start..end));
+                state.queue_taken = 0;
+            } else {
+                let page = Arc::clone(state.queue.front().expect("queued page"));
+                pages.push((page, start..end));
+                state.queue_taken = end;
+            }
+        }
+        state.queued_rows -= rows;
+        #[cfg(test)]
+        {
+            state.parked = false;
+        }
+        (pages, std::mem::take(&mut state.blocked))
+    }
+
+    // Only the native result writer waits. It never polls the producer.
+    fn take(
+        &self,
+        required_rows: usize,
+    ) -> Result<Option<(Page, std::ops::Range<usize>)>, ExecError> {
+        let taken = self.take_rows(required_rows)?;
+        Ok(taken.map(|mut pages| {
+            assert_eq!(pages.len(), 1, "a one-page outlet delivers one page");
+            pages.pop().expect("one page")
+        }))
+    }
+
+    /// The writer's next rows: one page's (or the rest of one) from a
+    /// one-page outlet; from a filled outlet, `required_rows` rows across
+    /// its queued pages, fewer only at the run's end or after a failure;
+    /// from a per-read one (`Outlet::per_read`), the oldest native window
+    /// result chunk's rows, whatever `required_rows` is.
+    fn take_rows(
+        &self,
+        required_rows: usize,
+    ) -> Result<Option<Vec<(Page, std::ops::Range<usize>)>>, ExecError> {
+        // A delivery withdraws the demand under the lock that takes the
+        // page, so no step starts once the page is taken.
+        let mut demand = WriterDemand::enter(self);
+        let mut state = lock(&self.state);
+        loop {
+            if let Some(missing) = self.deficit(&mut state) {
+                drop(state);
+                missing.submit();
+                state = lock(&self.state);
+                continue;
+            }
+            // An on-demand writer returns only once no step of its run runs,
+            // on every return: with a page, at the run's end (a lane thread
+            // may still be returning the last step, whose admission ended
+            // before it is counted done) and after a kill (a step may still
+            // be inside a native read; the kill cancels its transport).
+            let delivered = state.holds_rows();
+            #[cfg(test)]
+            if state.finished || state.closed {
+                self.jobs
+                    .saw_end
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if (delivered || state.finished || state.closed)
+                && state
+                    .help
+                    .as_ref()
+                    .is_some_and(|help| help.on_demand && help.running > 0)
+            {
+                // This wait only lets the running steps return and takes no
+                // work, so the writer is not an idle waiting thread meanwhile:
+                // a step queued after a close goes to a lane and a producer
+                // wake to the pool.
+                if let Some(handoff) = demand.stand_by(&mut state) {
+                    drop(state);
+                    handoff.submit();
+                    state = lock(&self.state);
+                    continue;
+                }
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            }
+            demand.resume(&mut state);
+            let terminal = state.finished || state.closed;
+            if state.fill > 0 {
+                // A native operator fills its chunk across its input and
+                // returns a short one only at its input's end; after a
+                // failure the accepted rows go first. A close (KILL or
+                // stop) took the queue: its rows are not delivered. With
+                // none queued at the run's end the writer asks for nothing.
+                // A window route's Next takes the oldest result chunk's
+                // rows, re-read here on every turn: a read the writer runs
+                // itself (`help`) or another thread runs adds its chunk
+                // meanwhile. Before it is there, nothing is queued and the
+                // writer waits for the fill.
+                let read = state
+                    .per_read
+                    .as_ref()
+                    .and_then(|reads| reads.front().copied());
+                let need = match (&state.per_read, read) {
+                    (_, Some(rows)) => rows,
+                    (Some(_), None) => state.fill,
+                    (None, None) => required_rows.max(1).min(state.fill),
+                };
+                // It delivers whole result chunks only: after a failure, or
+                // at the end, a chunk's rows short of all of them are not
+                // delivered, as the native window fails or ends before it
+                // returns a chunk it has not filled.
+                let short = read.is_some_and(|rows| state.queued_rows < rows);
+                if terminal && (state.queued_rows == 0 || short) {
+                    state.wanted = 0;
+                    let error = state.error.clone();
+                    drop(state);
+                    return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
+                }
+                // The native window fetches the child chunk after the one
+                // whose result chunk a Next returns before that Next returns
+                // (the last group of a fetch fetches the next one:
+                // `window.rs` `consume_one_group`, `pipelined_window.rs`
+                // `get_rows_in_partition`). So a window route's chunk goes
+                // out once the read after it ran (its chunk is known), or
+                // the reads ended: that read's pool chunks come before the
+                // chunk its parent takes after this Next, as native's. The
+                // sink accepts no page while the rows are queued, so no read
+                // runs further ahead.
+                let read_after = match (&state.per_read, read) {
+                    (Some(reads), Some(_)) => reads.len() > 1 || state.reads_ended,
+                    _ => true,
+                };
+                // The native window fails the Next whose fetch failed, the
+                // fetch after its result chunk included (`window.rs`
+                // `next`: `consume_one_group`'s error fails the Next, its
+                // prepared chunks unreturned): a run that failed before the
+                // read after this chunk ran fails this Next, its rows
+                // undelivered.
+                if !read_after {
+                    if let Some(error) = state.error.clone() {
+                        state.wanted = 0;
+                        drop(state);
+                        return Err(Arc::unwrap_or_clone(error));
+                    }
+                }
+                let ready = (state.queued_rows >= need && (read_after || terminal))
+                    || (!short
+                        && state.queued_rows > 0
+                        && (state.finished || state.error.is_some()));
+                if ready {
+                    state.wanted = 0;
+                    let (pages, wake) = self.take_queued(&mut state, need);
+                    // The oldest result chunk's rows were all queued and
+                    // are taken.
+                    if let (Some(reads), Some(_)) = (state.per_read.as_mut(), read) {
+                        reads.pop_front();
+                    }
+                    let handoff = demand.withdraw(&mut state);
+                    drop(state);
+                    if let Some(handoff) = handoff {
+                        handoff.submit();
+                    }
+                    for publisher in wake {
+                        publisher.wake();
+                    }
+                    #[cfg(test)]
+                    delivery_probe::check(self);
+                    return Ok(Some(pages));
+                }
+                // The writer now waits for `need` rows: the publishers waiting
+                // for room (registered under this lock) go on.
+                state.wanted = need;
+                if !state.blocked.is_empty() {
+                    let wake = std::mem::take(&mut state.blocked);
+                    drop(state);
+                    for publisher in wake {
+                        publisher.wake();
+                    }
+                    state = lock(&self.state);
+                    continue;
+                }
+                let helped;
+                (state, helped) = self.help(state);
+                if helped {
+                    continue;
+                }
+            } else {
+                let delivery = if let Some((page, offset)) = state.remainder.take() {
+                    Some((page, offset, Vec::new()))
+                } else if let Some(page) = state.page.take() {
+                    state.taken += 1;
+                    #[cfg(test)]
+                    {
+                        state.parked = false;
+                    }
+                    Some((page, 0, std::mem::take(&mut state.blocked)))
+                } else {
+                    None
+                };
+                if let Some((page, offset, wake)) = delivery {
+                    let end = offset + required_rows.max(1).min(page.num_rows() - offset);
+                    if end < page.num_rows() {
+                        state.remainder = Some((Arc::clone(&page), end));
+                    }
+                    let handoff = demand.withdraw(&mut state);
+                    drop(state);
+                    if let Some(handoff) = handoff {
+                        handoff.submit();
+                    }
+                    for publisher in wake {
+                        publisher.wake();
+                    }
+                    #[cfg(test)]
+                    delivery_probe::check(self);
+                    return Ok(Some(vec![(page, offset..end)]));
+                }
+                if terminal {
+                    let error = state.error.clone();
+                    drop(state);
+                    return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
+                }
+                let helped;
+                (state, helped) = self.help(state);
+                if helped {
+                    continue;
+                }
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+// Only one ready job can hold the future. A wake during a poll schedules
+// another job after Pending, so another CPU worker never waits for that poll.
+struct HostTask {
+    state: Mutex<PollState>,
+    outlet: Arc<Outlet>,
+}
+
+struct PollState {
+    future: Option<BoxFuture<'static, ()>>,
+    notified: bool,
+    // A pool job for this task is queued and has not started.
+    scheduled: bool,
+}
+
+impl HostTask {
+    /// Marks a pending notification for a pool poll unless one is queued.
+    fn claim_for_pool(&self) -> bool {
+        let mut state = lock(&self.state);
+        if state.notified && state.future.is_some() && !state.scheduled {
+            state.scheduled = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Queues the pool poll `claim_for_pool` marked.
+    fn enqueue(this: &Arc<Self>) {
+        let task = Arc::clone(this);
+        #[cfg(test)]
+        this.outlet.jobs.pool_job();
+        worker_pool::enqueue_public(Box::new(move || {
+            let outlet = Arc::clone(&task.outlet);
+            carrying(&outlet, true, || {
+                lock(&task.state).scheduled = false;
+                Self::poll_once(&task);
+            });
+        }));
+    }
+
+    /// After a wake: the pool polls unless the run's waiting threads do.
+    fn schedule(this: &Arc<Self>) {
+        if !this.outlet.keeps_poll() && this.claim_for_pool() && !Self::carry(this) {
+            Self::enqueue(this);
+        }
+        this.outlet.signal();
+    }
+
+    /// Keeps the pool poll `claim_for_pool` marked for the calling thread
+    /// when it is a pool thread running a job of the same run (`carrying`)
+    /// past its step: it polls the producer once that job returns, instead
+    /// of waking another pool thread for it. A wake while the step runs is
+    /// not kept: the step may run long. At most one poll is kept per job.
+    fn carry(this: &Arc<Self>) -> bool {
+        #[cfg(test)]
+        if this
+            .outlet
+            .jobs
+            .no_carry
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
+        CARRIED.with(|carried| {
+            let mut carried = carried.borrow_mut();
+            match &mut *carried {
+                Some((outlet, next @ None, true))
+                    if *outlet == std::ptr::from_ref(&*this.outlet) as usize =>
+                {
+                    *next = Some(Arc::clone(this));
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// A notification is pending and no thread holds the future.
+    fn is_ready(&self) -> bool {
+        let state = lock(&self.state);
+        state.notified && state.future.is_some()
+    }
+
+    /// Polls the future once if a notification is pending. A thread that
+    /// finds the future taken by another poll, or the notification already
+    /// consumed, returns at once instead of waiting for that poll.
+    fn poll_once(task: &Arc<Self>) {
+        let mut future = {
+            let mut state = lock(&task.state);
+            if !state.notified {
+                return;
+            }
+            let Some(future) = state.future.take() else {
+                return;
+            };
+            state.notified = false;
+            future
+        };
+        #[cfg(test)]
+        if !helping(&task.outlet) {
+            task.outlet.jobs.pool_poll();
+        }
+        let waker = waker_ref(task);
+        if future
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+        {
+            #[cfg(test)]
+            task.outlet.yielded(&waker);
+            let mut state = lock(&task.state);
+            state.future = Some(future);
+            if state.notified {
+                drop(state);
+                Self::schedule(task);
+            }
+        } else {
+            task.outlet.retire_producer(task);
+        }
+    }
+}
+
+thread_local! {
+    // The run a pool thread runs a job of (a CPU lane pull or a producer
+    // poll), the producer poll it keeps for after that job (`carry`), and
+    // whether it keeps one now: not while a pulled step runs.
+    static CARRIED: std::cell::RefCell<Option<(usize, Option<Arc<HostTask>>, bool)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The producer polls one pool thread runs in a row for a run before the
+/// next one goes back to the pool queue behind other jobs.
+const CARRIED_POLLS: usize = 16;
+
+/// Runs a pool job of `outlet`'s run, then the producer polls that the run's
+/// wakes on this thread kept for it (`HostTask::carry`): the thread whose
+/// step woke the producer polls it next, as a queued pool job would, without
+/// waking another pool thread.
+///
+/// `open`: from the job's start (a producer poll); a pulled step opens it
+/// once it returns (`carry_from_here`).
+fn carrying(outlet: &Outlet, open: bool, job: impl FnOnce()) {
+    let here = std::ptr::from_ref(outlet) as usize;
+    let carried = Carried(CARRIED.replace(Some((here, None, open))));
+    job();
+    for _ in 0..CARRIED_POLLS {
+        let next = CARRIED.with(|carried| {
+            carried.borrow_mut().as_mut().and_then(|(_, next, open)| {
+                *open = true;
+                next.take()
+            })
+        });
+        let Some(task) = next else {
+            break;
+        };
+        #[cfg(test)]
+        task.outlet.jobs.carried_poll();
+        lock(&task.state).scheduled = false;
+        HostTask::poll_once(&task);
+    }
+    drop(carried);
+}
+
+/// Restores the outer `CARRIED` when a carrying job returns or unwinds. A
+/// poll still kept (past the budget, or after an unwind) goes to the pool
+/// queue, still marked for it.
+struct Carried(Option<(usize, Option<Arc<HostTask>>, bool)>);
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        if let Some((_, Some(task), _)) = CARRIED.replace(self.0.take()) {
+            HostTask::enqueue(&task);
+        }
+    }
+}
+
+/// The pulled step of `outlet`'s run on this thread has returned: a
+/// producer wake from here on is kept for this thread (`HostTask::carry`),
+/// such as the one its result sends. Only for the run whose pool job this
+/// thread carries: a step of another run that this thread ran meanwhile
+/// (helping that run from a waiting loop inside the job) opens nothing.
+fn carry_from_here(outlet: &Outlet) {
+    let here = std::ptr::from_ref(outlet) as usize;
+    CARRIED.with(|carried| {
+        if let Some((carried, _, open)) = carried.borrow_mut().as_mut() {
+            if *carried == here {
+                *open = true;
+            }
+        }
+    });
+}
+
+impl ArcWake for HostTask {
+    fn wake_by_ref(this: &Arc<Self>) {
+        let mut state = lock(&this.state);
+        if !state.notified {
+            state.notified = true;
+            if state.future.is_some() {
+                drop(state);
+                Self::schedule(this);
+            }
+        }
+    }
+}
+
+struct ChargedChunk {
+    chunk: Chunk,
+    tracker: Arc<tidb_memory::Tracker>,
+}
+
+impl Drop for ChargedChunk {
+    fn drop(&mut self) {
+        self.tracker.replace_bytes_used(0);
+    }
+}
+
+// NativeCopResponse retains its request-local leaf, but not the execution
+// handle its transport bound it under. CancelHandle registers children weakly.
+// Keep that intermediate owner alive exactly as long as the real response;
+// otherwise retiring the fragment cannot wake an already running RPC.
+#[derive(Debug)]
+struct ScopedClient(Arc<dyn tidb_txnkv::Client>);
+
+impl tidb_txnkv::Client for ScopedClient {
+    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
+        Box::new(ScopedResponse {
+            response: self.0.send(request),
+            _execution: Arc::clone(request.execution_cancellation()),
+        })
+    }
+
+    fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
+        self.0.is_request_type_supported(request_type, sub_type)
+    }
+}
+
+struct ScopedResponse {
+    response: Box<dyn tidb_txnkv::Response + Send>,
+    _execution: Arc<tidb_txnkv::CancelHandle>,
+}
+
+impl tidb_txnkv::Response for ScopedResponse {
+    fn next(
+        &mut self,
+    ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+        self.response.next()
+    }
+
+    fn next_with_required_rows(
+        &mut self,
+        rows: usize,
+    ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
+        self.response.next_with_required_rows(rows)
+    }
+
+    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
+        self.response.close()
+    }
+
+    fn limiter_wait_stats(&self) -> tidb_txnkv::LimiterWaitStats {
+        self.response.limiter_wait_stats()
+    }
+
+    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
+        self.response.cop_info()
+    }
+
+    fn store_batch_counts(&self) -> Option<Arc<tidb_txnkv::StoreBatchCounts>> {
+        self.response.store_batch_counts()
+    }
+}
+
+struct Source {
+    reader: Box<dyn Executor>,
+    input: Option<ChargedChunk>,
+    // How the native operators the route replaces take chunks of the
+    // reader's rows (`ChildChunks`).
+    chunks: ChildChunks,
+    // Of them, the ones only held: from Open until the next Open, or until
+    // the source drops, as native holds them.
+    _held: Vec<Chunk>,
+    // The one a native PipelinedWindowExec takes when it is built, until
+    // the first read replaces it.
+    _built: Option<Chunk>,
+    // The rows its reads returned since Open, and whether a read ended
+    // them: a partition window's native window takes its first result
+    // chunk then (`ChildChunks::sorted_pages`), once.
+    read_since_open: usize,
+    started: bool,
+    ended: bool,
+    // A window route's: the native window's result chunks, kept for its
+    // writer (`WindowResults`); and a partition window's first fetch of
+    // the sorted rows (`ChildChunks::take_sorted_fetch`), which its
+    // first result chunk's input columns are, until the child ends.
+    results: Option<Arc<WindowResults>>,
+    first_fetch: Option<Chunk>,
+    // A partition window's sorted pages after the child ended whose fetch
+    // the native window has not taken yet, oldest first: it takes the next
+    // fetch, and its result chunk, at the Next that returns the result
+    // chunk before it (`Self::fetch_after_delivery`). None before the end,
+    // and once the fetch that ends the sorted rows is taken.
+    sorted: Option<VecDeque<usize>>,
+    // The route's conversions, its reads' pages counted in on input edge
+    // `edge` (`Boundary::inlet`).
+    boundary: Arc<Boundary>,
+    edge: u32,
+    // The rows its reads returned, shared with the route
+    // (`SqlWindow::rows_read`).
+    rows_read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Source {
+    /// The source of `reader`, the route's input edge `edge`, whose rows
+    /// the native operators the route replaces take chunks of as `chunks`
+    /// describes.
+    fn new(
+        reader: Box<dyn Executor>,
+        chunks: ChildChunks,
+        boundary: &Arc<Boundary>,
+        edge: u32,
+        rows_read: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        let built = chunks.take_built(reader.as_ref());
+        Self {
+            reader,
+            input: None,
+            chunks,
+            _held: Vec::new(),
+            _built: built,
+            read_since_open: 0,
+            started: false,
+            ended: false,
+            results: None,
+            first_fetch: None,
+            sorted: None,
+            boundary: boundary.clone(),
+            edge,
+            rows_read,
+        }
+    }
+
+    /// A window route's source: it keeps the native window's result
+    /// chunks in `results` for the route's writer (`WindowDelivery`).
+    fn with_window_results(mut self, results: Arc<WindowResults>) -> Self {
+        self.results = Some(results);
+        self
+    }
+
+    fn open(&mut self, statement: &crate::StatementMemory, operator: i32) -> Result<(), ExecError> {
+        self.open_accounted(statement, operator, &mut None)
+    }
+
+    fn open_accounted(
+        &mut self,
+        statement: &crate::StatementMemory,
+        operator: i32,
+        chunk_tracker: &mut Option<Arc<tidb_memory::Tracker>>,
+    ) -> Result<(), ExecError> {
+        self.reader.open()?;
+        // Taken at Open, or for every read (`read_kept`).
+        let chunk = if self.chunks.reads_anew() {
+            Chunk::default()
+        } else {
+            self.chunks.take_read(self.reader.as_ref())
+        };
+        let input = ChargedChunk {
+            chunk,
+            tracker: chunk_tracker
+                .get_or_insert_with(|| statement.operator_tracker(i64::from(operator)))
+                .clone(),
+        };
+        input.tracker.consume(input.chunk.memory_usage());
+        // After it, as the native operators above the reading one open
+        // after it.
+        let held = self.chunks.take_held(self.reader.as_ref());
+        self._held = held;
+        self.read_since_open = 0;
+        self.started = false;
+        self.ended = false;
+        self.first_fetch = None;
+        self.sorted = None;
+        check(statement)?;
+        self.input = Some(input);
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        schema: &SchemaRef,
+        memory: &HostMemory,
+        statement: &crate::StatementMemory,
+        outlet: &Outlet,
+    ) -> Result<Option<Page>, ExecError> {
+        self.read_kept(schema, None, memory, statement, outlet, None)
+    }
+
+    /// [`Self::read`]; with a window's passthrough, the page of its sent
+    /// columns only. A window route keeps the native window's result chunk
+    /// of each read ([`WindowResult`]): its input columns are the read
+    /// Chunk's (the reader reads on into a new Chunk, as the native window
+    /// fetches each child chunk). A window's page converts under its bound
+    /// input `carrier` (`WindowBinding::input`), else under `schema` as every
+    /// input page.
+    fn read_kept(
+        &mut self,
+        schema: &SchemaRef,
+        carrier: Option<&SchemaRef>,
+        memory: &HostMemory,
+        statement: &crate::StatementMemory,
+        outlet: &Outlet,
+        passthrough: Option<&Passthrough>,
+    ) -> Result<Option<Page>, ExecError> {
+        check(statement)?;
+        let input = self.input.as_mut().expect("opened reader");
+        // The source mutex is held. This is the admission point even for a
+        // worker queued before Close or a peer failure. Native Next can
+        // consume buffered rows without ever consulting its transport.
+        outlet.check_producer()?;
+        if !self.started {
+            self.started = true;
+            // A partition window's first fetch of the sorted rows: the
+            // Sort fills it, so it is kept until the child ends.
+            self.first_fetch = self.chunks.take_sorted_fetch(self.reader.as_ref());
+        }
+        if self.chunks.reads_anew() {
+            // A new chunk for every read, as native fetches each child
+            // chunk (Go `fetchChild`, `fetchBuildSideRows`); the one before
+            // is converted, or its columns are a kept result chunk's.
+            let read = self.chunks.take_read(self.reader.as_ref());
+            let replaced = std::mem::replace(&mut input.chunk, read);
+            input
+                .tracker
+                .consume(input.chunk.memory_usage() - replaced.memory_usage());
+            // Native drops the chunk it took when built at its first fetch.
+            self._built = None;
+        }
+        let before = input.chunk.memory_usage();
+        let result = {
+            // No executor's Next counts this read, wherever the step runs.
+            // A step the writer runs inline would otherwise add the native
+            // rows to the input of the Next the writer is in.
+            let _no_next = ruv2::with_next_io_acc(None);
+            self.reader.next(&mut input.chunk)
+        };
+        input.tracker.consume(input.chunk.memory_usage() - before);
+        result?;
+        let rows = input.chunk.num_rows();
+        self.chunks.read_returned(rows);
+        if rows == 0 {
+            if !self.ended {
+                self.ended = true;
+                // The native window's fetches of the sorted rows and their
+                // result chunks: each result chunk's input columns are the
+                // fetch before it (Go `copyChk`), which the Sort filled; the
+                // writer writes the sorted rows through them. Its first
+                // fetch returned the first page: that page's result chunk
+                // is taken now, each later fetch and its result chunk at
+                // the Next that returns the result chunk before it
+                // (`Self::fetch_after_delivery`), as native takes them. A
+                // fetch that ends the sorted rows is never filled.
+                let mut pages: VecDeque<usize> =
+                    self.chunks.sorted_pages(self.read_since_open).into();
+                let each: Vec<usize> = pages.iter().copied().collect();
+                if let (Some(fetch), Some(rows)) = (self.first_fetch.take(), pages.pop_front()) {
+                    self.keep_sorted(fetch, rows)?;
+                    self.sorted = Some(pages);
+                }
+                // Each sorted page is one Next's result chunk.
+                if self.results.is_some() {
+                    for rows in each {
+                        outlet.result_rows(rows);
+                    }
+                    // No read follows the last result chunk.
+                    outlet.reads_ended();
+                }
+            }
+            return Ok(None);
+        }
+        self.read_since_open += rows;
+        // The native window's result chunk for this fetch.
+        let result = self.chunks.take_after_read(rows);
+        self.rows_read
+            .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+        // An already-admitted Next may return rows after retirement.
+        // Recheck before charging the statement for a frozen Arrow page.
+        outlet.check_producer()?;
+        let types = self.reader.ret_field_types();
+        let page = match (passthrough, carrier) {
+            (None, Some(carrier)) => input_page_under(
+                &input.chunk,
+                schema,
+                types,
+                memory,
+                carrier,
+                self.boundary.inlet(self.edge),
+            ),
+            (None, None) => input_page(
+                &input.chunk,
+                schema,
+                types,
+                memory,
+                self.boundary.inlet(self.edge),
+            ),
+            (Some(passthrough), carrier) => {
+                let sent: Vec<FieldType> = passthrough
+                    .sent
+                    .iter()
+                    .map(|&slot| types[slot].clone())
+                    .collect();
+                input_page_of(
+                    &input.chunk,
+                    schema,
+                    &sent,
+                    &passthrough.sent,
+                    memory,
+                    carrier.unwrap_or(schema),
+                    self.boundary.inlet(self.edge),
+                )
+            }
+        }
+        .map_err(|e| diagnostic(statement, e))?;
+        let (Some(results), Some(result)) = (&self.results, result) else {
+            // No writer takes it: the pool gets its columns back as they
+            // were taken.
+            return Ok(Some(page));
+        };
+        // The native window's result chunk: its input columns are the read
+        // Chunk's (Go `copyChk`). Its own input columns go back to the pool
+        // as native's do; TiForth's window column is written into its last
+        // (`Run::write_next`), and the chunk is swapped into its Next.
+        let mut kept = WindowResult::of(result, &mut input.chunk, rows)?;
+        #[cfg(test)]
+        let read_bytes = usize::try_from(input.chunk.memory_usage()).unwrap_or(0);
+        // The read Chunk's bytes move from the reader chunk's tracker to the
+        // kept result chunk's charge, from this read until the Next that
+        // returns the chunk: with passthrough as many as before its sent
+        // columns were kept too (`kept_bytes`), else all of them. A native
+        // window holds its fetches in its result chunks until it returns
+        // them, and its Next may fetch several (`Run::look_ahead`): each
+        // stays charged, not only the reader's latest. The new Chunk, if one
+        // is taken here, is charged as the reader's. Taken for every read,
+        // the next read takes it.
+        //
+        // Refunded first, then charged. Charged first, the retain's own quota
+        // check would count this read twice (on the reader's tracker and on
+        // `WINDOW_KEPT_READ`, the same buffers), every time, at the peak: a
+        // false refusal. Refunded first, that check counts it once; the cost
+        // is that for the few instructions between the two updates another
+        // thread charging the statement (the reader's cop workers, other
+        // lanes) can check against a statement one read low. An undercount
+        // of one read in that race window is the lesser error.
+        let bytes = match passthrough {
+            Some(passthrough) => kept_bytes(&input.chunk, &passthrough.kept, types),
+            None => usize::try_from(input.chunk.memory_usage()).unwrap_or(0),
+        };
+        let replacement = if self.chunks.reads_anew() {
+            Chunk::default()
+        } else {
+            self.chunks.take_read(self.reader.as_ref())
+        };
+        let read = std::mem::replace(&mut input.chunk, replacement);
+        input
+            .tracker
+            .consume(input.chunk.memory_usage() - read.memory_usage());
+        kept._charge = Some(
+            tidb_tiforth_statement::retain_bytes(statement, bytes, WINDOW_KEPT_READ)
+                .map_err(|error| diagnostic(statement, error))?,
+        );
+        kept.charged = bytes;
+        #[cfg(test)]
+        {
+            let charged = kept._charge.as_ref().map_or(0, |_| kept.charged);
+            kept._probe = kept_read_probe::kept(passthrough.is_some(), charged, read_bytes);
+        }
+        // Kept before the page reaches TiForth: no output row of it comes
+        // before its chunk, and the writer's Next takes its rows.
+        results.push(kept);
+        outlet.result_rows(rows);
+        Ok(Some(page))
+    }
+
+    /// A partition window's: the native window's result chunk of its fetch
+    /// `fetch`, which returned `rows` sorted rows, taken now. Its input
+    /// columns are the fetch's (Go `copyChk`), which the writer fills with
+    /// TiForth's sorted rows, as the Sort fills the fetch.
+    fn keep_sorted(&mut self, mut fetch: Chunk, rows: usize) -> Result<(), ExecError> {
+        let Some(result) = self.chunks.take_sorted_result(rows) else {
+            return Ok(());
+        };
+        if let Some(results) = &self.results {
+            results.push(WindowResult::of(result, &mut fetch, rows)?);
+        }
+        Ok(())
+    }
+
+    /// A partition window's next fetch of the sorted rows. The native
+    /// window completes a result chunk only after it fetched the next page
+    /// at least (the last group of a fetch always fetches the next one:
+    /// `window.rs` `consume_one_group`, `pipelined_window.rs`
+    /// `get_rows_in_partition`), and further while its condition needs
+    /// (`NativeFetches::target`). So the Next that returns a result chunk
+    /// takes each such fetch and, if it returns rows, its result chunk:
+    /// taken here, on the Next's thread after the chunk its parent took for
+    /// it, in native's order (`Run::look_ahead`). The fetch after the last
+    /// page ends the sorted rows and drops unwritten. Whether a fetch was
+    /// taken.
+    fn fetch_after_delivery(&mut self) -> Result<bool, ExecError> {
+        let Some(pages) = self.sorted.as_mut() else {
+            return Ok(false);
+        };
+        let next = pages.pop_front();
+        let Some(fetch) = self.chunks.take_sorted_fetch(self.reader.as_ref()) else {
+            self.sorted = None;
+            return Ok(false);
+        };
+        match next {
+            Some(rows) => self.keep_sorted(fetch, rows)?,
+            None => self.sorted = None,
+        }
+        Ok(true)
+    }
+}
+
+/// The statement-memory site of the native input pages the window route
+/// keeps in its result chunks (`WindowResult`), from the read until the
+/// Next that returns them, with or without passthrough columns, as native
+/// `fetch_child` holds each fetched child chunk through its result chunk.
+const WINDOW_KEPT_READ: SiteId = SiteId::host(0x4914);
+
+/// The statement-memory site of the result chunks a window route's Next
+/// filled for later Nexts, as the native window fills its result chunks
+/// ahead (`Run::look_ahead`): what each holds past its read's charge
+/// (`WindowResult::charged`), until the Next that returns it.
+const WINDOW_LOOK_AHEAD: SiteId = SiteId::host(0x4915);
+
+/// The bytes the window route charges for a read Chunk it keeps for its
+/// passthrough columns `kept` (`WINDOW_KEPT_READ`): the Chunk's, its
+/// other columns but column 0 (which carries its physical row count)
+/// counted as empty. Those are the columns TiForth reads; the result chunk
+/// that keeps the read holds them too, uncharged.
+fn kept_bytes(chunk: &Chunk, kept: &[usize], types: &[FieldType]) -> usize {
+    let bytes: i64 = types
+        .iter()
+        .enumerate()
+        .map(|(slot, ty)| {
+            if slot == 0 || kept.contains(&slot) {
+                chunk.column(slot).memory_usage()
+            } else {
+                tidb_chunk::column::Column::new_empty_column(ty).memory_usage()
+            }
+        })
+        .sum();
+    usize::try_from(bytes).unwrap_or(0)
+}
+
+/// A native window's result chunk (Go `fetchChild`'s `resultChk`), kept
+/// from its fetch until the Next that returns it: from the pool at
+/// capacity 0 (`ChildChunks::take_after_read` / `take_sorted_result`), its
+/// input columns the fetch's (Go `copyChk`, `Chunk::make_ref_to`), so its
+/// own input columns go back to the pool unwritten, as native's. The
+/// writer converts TiForth's window column into its last column and swaps
+/// its columns into the Next's chunk (`Run::write_next`), as the native
+/// window's Next does (`chk.swap_columns`).
+pub(super) struct WindowResult {
+    chunk: Chunk,
+    rows: usize,
+    // A kept read's charge (`kept_bytes`, or the whole read without
+    // passthrough), released with it, and its bytes.
+    _charge: Option<tidb_tiforth_statement::RetainedBytes>,
+    charged: usize,
+    // Filled ahead of its Next (`Run::look_ahead`): the rest of its bytes,
+    // released with it.
+    _ahead: Option<tidb_tiforth_statement::RetainedBytes>,
+    // The kept read's charge as the meters' probe saw it, released with it.
+    #[cfg(test)]
+    _probe: Option<kept_read_probe::Held>,
+}
+
+impl WindowResult {
+    /// `result`, a result chunk of the `rows` rows of `fetch`, whose
+    /// columns become its input columns.
+    pub(super) fn of(mut result: Chunk, fetch: &mut Chunk, rows: usize) -> Result<Self, ExecError> {
+        for slot in 0..fetch.num_cols() {
+            result
+                .make_ref_to(slot, fetch, slot)
+                .map_err(ExecError::internal)?;
+        }
+        Ok(Self {
+            chunk: result,
+            rows,
+            _charge: None,
+            charged: 0,
+            _ahead: None,
+            #[cfg(test)]
+            _probe: None,
+        })
+    }
+}
+
+/// The native window's result chunks the route keeps (Go `resultChunks`),
+/// oldest first: one per read that returned rows (the window route) or per
+/// sorted page (the partition window). Each Next returns the oldest, with
+/// exactly its rows (`OutletState::per_read`). This holds because a
+/// window's output rows are its input rows, one for one: in input order
+/// for the window route -- TiForth's contract for every window it runs
+/// here (ROW_NUMBER and the framed JSON_ARRAYAGG: "each row answered once,
+/// in input order", tiforth-operator
+/// tests/window/differential/ranking_paths.rs:564, `check_finished`) on
+/// the route's one serial task -- and in TiForth's sorted order for the
+/// partition window, whose input columns TiForth returns too. A count
+/// that does not match (TiForth returns rows past the kept input, or ends
+/// with kept rows unreturned) fails the statement: nothing is truncated,
+/// padded or skipped.
+#[derive(Default)]
+pub(super) struct WindowResults(Mutex<VecDeque<WindowResult>>);
+
+impl WindowResults {
+    /// The result chunk of the rows TiForth receives next.
+    pub(super) fn push(&self, result: WindowResult) {
+        lock(&self.0).push_back(result);
+    }
+
+    /// The oldest result chunk, for a Next of `rows` TiForth rows.
+    pub(super) fn pop(&self, rows: usize) -> Result<WindowResult, ExecError> {
+        let mut results = lock(&self.0);
+        let Some(oldest) = results.front() else {
+            return Err(ExecError::internal(format!(
+                "TiForth window returned {rows} rows past its input"
+            )));
+        };
+        if oldest.rows != rows {
+            return Err(ExecError::internal(format!(
+                "TiForth window returned {rows} rows for a result chunk of {}",
+                oldest.rows
+            )));
+        }
+        Ok(results.pop_front().expect("the oldest result chunk"))
+    }
+
+    /// At the window's end: every kept row was returned.
+    pub(super) fn finish(&self) -> Result<(), ExecError> {
+        let left = self.pending_rows();
+        if left > 0 {
+            return Err(ExecError::internal(format!(
+                "TiForth window ended with {left} of its input rows unreturned"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Drops the kept result chunks (Open, Close, or a run that stopped
+    /// early).
+    pub(super) fn clear(&self) {
+        lock(&self.0).clear();
+    }
+
+    /// The rows kept and not yet returned.
+    pub(super) fn pending_rows(&self) -> usize {
+        lock(&self.0).iter().map(|result| result.rows).sum()
+    }
+
+    /// Calls `see` on each kept result chunk after the first `skip`, oldest
+    /// first: the window route's reads, whose columns its result chunks
+    /// are (`WindowResult::of`). Mutable so that `see` may alias those
+    /// columns (`NativeFetches::see`); it changes no value.
+    pub(super) fn each_from(
+        &self,
+        skip: usize,
+        mut see: impl FnMut(&mut Chunk) -> Result<(), ExecError>,
+    ) -> Result<(), ExecError> {
+        lock(&self.0)
+            .iter_mut()
+            .skip(skip)
+            .try_for_each(|result| see(&mut result.chunk))
+    }
+}
+
+/// An edge of a ROWS frame as the native PipelinedWindowExec computes it
+/// from the current row's index in its partition (`pipelined_window.rs`
+/// `get_start` / `get_end`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowsEdge {
+    Preceding(usize),
+    CurrentRow,
+    Following(usize),
+}
+
+impl RowsEdge {
+    /// Go `getStart`: the frame's first row of row `row`.
+    fn start(self, row: usize) -> usize {
+        match self {
+            Self::Preceding(rows) => row.saturating_sub(rows),
+            Self::CurrentRow => row,
+            // Native `get_start` adds with `wrapping_add`.
+            Self::Following(rows) => row.wrapping_add(rows),
+        }
+    }
+
+    /// Go `getEnd`: the row after the frame's last of row `row`.
+    fn end(self, row: usize) -> usize {
+        match self {
+            Self::Preceding(rows) if row >= rows => row - rows + 1,
+            Self::Preceding(_) => 0,
+            Self::CurrentRow => row.saturating_add(1),
+            // Native `get_end` adds with `wrapping_add`.
+            Self::Following(rows) => row.wrapping_add(rows).wrapping_add(1),
+        }
+    }
+}
+
+/// How far the native window the route replaces fetches before its Next
+/// returns a result chunk (`NativeFetches::target`), by the executor it
+/// builds (`tidb_executor_windows::build`, pipelined as the statement's
+/// `tidb_enable_pipelined_window_function`) and its frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FetchRule {
+    /// Through the fetch that shows where the partition of the chunk's last
+    /// row ends: the WindowExec, whose Next consumes whole partitions
+    /// (`window.rs` `consume_one_group`: `meet_last_group` fetches while the
+    /// partition reaches the fetched chunk's end); and the
+    /// PipelinedWindowExec over a frame with an unbounded edge, which
+    /// produces no row of a partition before its end (an unbounded end:
+    /// `get_end` is `row_cnt`, `enough_to_produce` needs `whole`) or drops
+    /// none before then (an unbounded start: `produce` drops below
+    /// `last_start_row`, 0, so `first_result_chunk_not_ready` holds until
+    /// `reset`), or a RANGE frame without ORDER BY (every row a peer).
+    Partitions,
+    /// The PipelinedWindowExec over a ROWS frame of bounded edges: a chunk
+    /// is ready once its last row is produced and dropped
+    /// (`first_result_chunk_not_ready`), a row is produced once the row past
+    /// its frame is fetched or its partition ended (`enough_to_produce`),
+    /// and a row is dropped once a row whose frame starts past it is
+    /// produced (`produce`'s `extend`), or its partition ends (`reset`).
+    Rows { start: RowsEdge, end: RowsEdge },
+    /// The PipelinedWindowExec over a RANGE frame of bounded edges, whose
+    /// edges compare ORDER BY values: its Nexts are replayed over the pages
+    /// seen (`RangeFetches`), each edge by native's own RANGE code
+    /// (`tidb_executor_windows::RangeFrameWindowProcessor`).
+    Range,
+}
+
+impl FetchRule {
+    /// The rule of the native window over `frame` (`ordered`: with ORDER BY
+    /// keys), `pipelined` or not.
+    pub(super) fn of(
+        frame: Option<&tidb_planner_core_operator_logicalop::window::WindowFrame>,
+        ordered: bool,
+        pipelined: bool,
+    ) -> Self {
+        use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType};
+        // `build_window`: no frame is the whole partition.
+        let Some(frame) = frame.filter(|_| pipelined) else {
+            return Self::Partitions;
+        };
+        // `frame_bound`: an absent edge is unbounded on its side.
+        let edge = |bound: Option<&FrameBound>| {
+            let bound = bound.filter(|bound| !bound.unbounded)?;
+            let rows = usize::try_from(bound.num).unwrap_or(usize::MAX);
+            Some(match bound.bound_type {
+                BoundType::Preceding => RowsEdge::Preceding(rows),
+                BoundType::CurrentRow => RowsEdge::CurrentRow,
+                BoundType::Following => RowsEdge::Following(rows),
+            })
+        };
+        match (edge(frame.start.as_ref()), edge(frame.end.as_ref())) {
+            (Some(start), Some(end)) if frame.frame_type == FrameType::Rows => {
+                Self::Rows { start, end }
+            }
+            (Some(_), Some(_)) if ordered => Self::Range,
+            _ => Self::Partitions,
+        }
+    }
+}
+
+/// What a window route mirrors of its native window's fetches: the native
+/// window's PARTITION BY over its child's columns, compared by native's own
+/// group checker under the statement's context (so collation and NULL
+/// equality are native's), and its `FetchRule`; for `FetchRule::Range` its
+/// ORDER BY and frame, of which native sets up the RANGE edges
+/// (`tidb_executor_windows::range_frame_processor`).
+#[derive(Clone)]
+pub(super) struct NativeFetchPlan {
+    partition_by: Vec<tidb_expr::expression::Expression>,
+    rule: FetchRule,
+    ctx: crate::StmtContext,
+    range: Option<(
+        Vec<(tidb_expr::column::Column, bool)>,
+        tidb_planner_core_operator_logicalop::window::WindowFrame,
+    )>,
+}
+
+impl NativeFetchPlan {
+    /// The native window `plan` builds under `ctx`, its expressions over
+    /// the window's child (the route's reads, or the Sort's rows).
+    pub(super) fn new(
+        plan: &tidb_executor_windows::WindowPlan,
+        ctx: &crate::StmtContext,
+    ) -> Result<Self, ExecError> {
+        Self::of(
+            plan.partition_by.clone(),
+            plan.order_by.clone(),
+            plan.frame.as_ref(),
+            ctx.enable_pipelined_window_exec(),
+            ctx,
+        )
+    }
+
+    /// A RANGE frame's edges are set up here once, as native's builder
+    /// sets them up (`range_frame_processor`): a frame native refuses
+    /// fails here, and the route is not bound.
+    pub(super) fn of(
+        partition_by: Vec<tidb_expr::expression::Expression>,
+        order_by: Vec<(tidb_expr::column::Column, bool)>,
+        frame: Option<&tidb_planner_core_operator_logicalop::window::WindowFrame>,
+        pipelined: bool,
+        ctx: &crate::StmtContext,
+    ) -> Result<Self, ExecError> {
+        let rule = FetchRule::of(frame, !order_by.is_empty(), pipelined);
+        let range = match (rule, frame) {
+            (FetchRule::Range, Some(frame)) => {
+                tidb_executor_windows::range_frame_processor(ctx, &order_by, frame.clone())?;
+                Some((order_by, frame.clone()))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            partition_by,
+            rule,
+            ctx: ctx.clone(),
+            range,
+        })
+    }
+}
+
+/// What a window route's writer does next in a Next that returned a result
+/// chunk (`NativeFetches::step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FetchStep {
+    /// The native window's Next made all its fetches: it returns.
+    Done,
+    /// It makes the next fetch.
+    Fetch,
+    /// It looks at the rows of the fetch after the pages seen, which it
+    /// made.
+    See,
+}
+
+/// The native window's fetches over the pages a window route delivers,
+/// each page one native result chunk (a read, or a sorted page), numbered
+/// from 1; the fetch after the last page, which ends the input, is the
+/// last page's number plus one. It sees each page's rows in order, splits
+/// them by native's group checker (`VecGroupChecker`, as `window.rs` and
+/// `pipelined_window.rs` do), and answers which fetch the native window's
+/// Next has made by the time it returns a page's result chunk. It keeps
+/// the pages from the last one asked about on, and the partition starts
+/// from that page's last row's on: one page's at most, past the pages it
+/// must see (each answer needs at most the page holding the partition end
+/// or the frame's row after the last asked about).
+pub(super) struct NativeFetches {
+    rule: FetchRule,
+    checker: tidb_executor_internal_vecgroupchecker::VecGroupChecker,
+    ctx: crate::StmtContext,
+    // The rows of each page seen from page `first_page` on, its first row
+    // the input's row `first_row`.
+    pages: VecDeque<usize>,
+    first_page: usize,
+    first_row: usize,
+    // The rows seen.
+    rows: usize,
+    // The pages seen.
+    seen: usize,
+    // The first row of each partition seen, from the one holding the last
+    // row of the page last asked about on.
+    starts: VecDeque<usize>,
+    // Every page there is, once the input ended.
+    total: Option<usize>,
+    // The rows of the pages after those seen, known before they are seen
+    // (`NativeFetches::unseen`).
+    unseen: VecDeque<usize>,
+    // `FetchRule::Range`: the native window's Nexts replayed; `pages` and
+    // `starts` stay empty.
+    range: Option<RangeFetches>,
+}
+
+impl NativeFetches {
+    pub(super) fn new(plan: &NativeFetchPlan) -> Result<Self, ExecError> {
+        let range = match &plan.range {
+            Some((order_by, frame)) => Some(RangeFetches::new(
+                tidb_executor_windows::range_frame_processor(&plan.ctx, order_by, frame.clone())?,
+                // Native's evaluation, its warnings apart: the route's are
+                // TiForth's comparison's, as before.
+                plan.ctx.with_isolated_warnings(),
+                order_by
+                    .iter()
+                    .filter_map(|(column, _)| usize::try_from(column.index).ok())
+                    .max()
+                    .map_or(0, |last| last + 1),
+            )),
+            None => None,
+        };
+        Ok(Self {
+            rule: plan.rule,
+            checker: tidb_executor_internal_vecgroupchecker::VecGroupChecker::new(
+                plan.partition_by.clone(),
+            ),
+            ctx: plan.ctx.clone(),
+            pages: VecDeque::new(),
+            first_page: 1,
+            first_row: 0,
+            rows: 0,
+            seen: 0,
+            starts: VecDeque::new(),
+            total: None,
+            unseen: VecDeque::new(),
+            range,
+        })
+    }
+
+    /// The pages seen.
+    pub(super) fn seen(&self) -> usize {
+        self.seen
+    }
+
+    /// The next page, `chunk`: where its partitions start, by the native
+    /// window's group checker (Go `splitIntoGroups`: its first group
+    /// continues the page before's when their boundary keys are equal).
+    /// `FetchRule::Range` keeps the split for its replay, and the page's
+    /// input columns, aliased (`RangeFetches::see`).
+    pub(super) fn see(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
+        let rows = chunk.num_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+        let first = self.rows;
+        let same = self.checker.split_into_groups(&self.ctx, chunk)?;
+        if let Some(range) = &mut self.range {
+            let mut groups = VecDeque::new();
+            while !self.checker.is_exhausted() {
+                groups.push_back(self.checker.get_next_group());
+            }
+            range.see(chunk, same, groups);
+        } else {
+            if first == 0 || !same {
+                self.starts.push_back(first);
+            }
+            while !self.checker.is_exhausted() {
+                let (begin, _) = self.checker.get_next_group();
+                if begin > 0 {
+                    self.starts.push_back(first + begin);
+                }
+            }
+            self.pages.push_back(rows);
+        }
+        self.rows += rows;
+        self.seen += 1;
+        self.unseen.pop_front();
+        Ok(())
+    }
+
+    /// The input ended after `pages` pages.
+    pub(super) fn end(&mut self, pages: usize) {
+        self.total = Some(pages);
+    }
+
+    /// The rows of the pages after those seen, oldest first, known before
+    /// their rows are: the partition window's sorted pages, every one known
+    /// once its child ended (`Source::read_kept`). With them a target that
+    /// turns on no key of those pages is known without looking at them.
+    pub(super) fn unseen(&mut self, rows: impl IntoIterator<Item = usize>) {
+        self.unseen = rows.into_iter().collect();
+    }
+
+    /// Given the fetches made so far (`fetched`, the first page's
+    /// included), what the Next that returns page `page`'s result chunk
+    /// does next: the native window's Next fetches through `target`'s
+    /// fetch before it returns; it looks at one more page while the target
+    /// is not known. `FetchRule::Range` replays native's Nexts instead
+    /// (`RangeFetches::target`), whose RANGE edges may fail (an overflow in
+    /// an edge's `plus` or `minus`): that fails this Next, as native's Next
+    /// fails at that edge.
+    pub(super) fn step(&mut self, page: usize, fetched: usize) -> Result<FetchStep, ExecError> {
+        let target = match self.range.as_mut() {
+            Some(range) => range.target(page, self.total)?,
+            None => self.target(page),
+        };
+        Ok(match target {
+            Some(target) if fetched < target => FetchStep::Fetch,
+            Some(_) => FetchStep::Done,
+            None if fetched <= self.seen() => FetchStep::Fetch,
+            None => FetchStep::See,
+        })
+    }
+
+    /// Charges what the RANGE replay holds past the route's own pages
+    /// (`RangeFetches::charge`).
+    pub(super) fn charge(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
+        match self.range.as_mut() {
+            Some(range) => range.charge(statement),
+            None => Ok(()),
+        }
+    }
+
+    /// The last fetch the native window has made when its Next returns
+    /// page `page`'s result chunk; None while that turns on a page not seen
+    /// yet. Asked for each page in order: the pages before it are forgotten.
+    ///
+    /// Let `last` be the page's last row and `[begin, end)` its partition
+    /// (`end` the input's row count when the partition is the input's
+    /// last). The fetch made last is the one of the page holding:
+    /// - `Partitions`: row `end` (WindowExec: the partition is consumed and
+    ///   `meet_last_group` fetches once more when it ends at a fetch's end,
+    ///   whose first group then differs; the fetch that ends the input when
+    ///   it is the last);
+    /// - `Rows`: row `end` if the row whose production drops `last`
+    ///   (`freed`: `last` itself for a FOLLOWING start, the row after it
+    ///   for CURRENT ROW, `last + n + 1` for `n PRECEDING`) is past the
+    ///   partition (`reset` drops it once the next partition shows); else
+    ///   the row that row's production needs (`enough_to_produce`: its
+    ///   index in the partition, its frame's start and its frame's end
+    ///   below the rows fetched of the partition), or row `end` if that is
+    ///   past the partition (`whole`). The rows before `freed` need no more
+    ///   (the edges grow with the row), and a Next fetches only while its
+    ///   current row cannot be produced (`get_rows_in_partition`, one page
+    ///   at a time). While the partition's end is not seen, that row is on
+    ///   the page after those seen if the row needed is (`unseen`);
+    /// - `Range`: none here (`RangeFetches::target`).
+    pub(super) fn target(&mut self, page: usize) -> Option<usize> {
+        if page < self.first_page || page > self.seen() || self.rule == FetchRule::Range {
+            return None;
+        }
+        while self.first_page < page {
+            let rows = self.pages.pop_front().expect("a seen page");
+            self.first_page += 1;
+            self.first_row += rows;
+        }
+        let last = self.first_row + self.pages[0] - 1;
+        while self.starts.get(1).is_some_and(|&start| start <= last) {
+            self.starts.pop_front();
+        }
+        let begin = *self.starts.front()?;
+        let all_seen = self.total.is_some_and(|total| total <= self.seen());
+        let end = self
+            .starts
+            .get(1)
+            .copied()
+            .or_else(|| all_seen.then_some(self.rows));
+        let row = match self.rule {
+            FetchRule::Range => return None,
+            FetchRule::Partitions => end?,
+            FetchRule::Rows { start, end: edge } => {
+                let freed = match start {
+                    RowsEdge::Following(_) => last,
+                    RowsEdge::CurrentRow => last + 1,
+                    RowsEdge::Preceding(rows) => last.saturating_add(rows).saturating_add(1),
+                };
+                match end {
+                    Some(end) if freed >= end => end,
+                    _ => {
+                        let at = freed - begin;
+                        let needed =
+                            begin.saturating_add(at.max(edge.end(at)).max(start.start(at)));
+                        match end {
+                            Some(end) => needed.min(end),
+                            None if needed < self.rows => needed,
+                            // The partition goes on past the rows seen, so
+                            // the row is at least the first unseen one, and
+                            // at most `needed`: if both are on the next page,
+                            // that page holds it, whatever its keys.
+                            None if self
+                                .unseen
+                                .front()
+                                .is_some_and(|&rows| needed < self.rows + rows) =>
+                            {
+                                self.rows
+                            }
+                            None => return None,
+                        }
+                    }
+                }
+            }
+        };
+        Some(self.page_of(row))
+    }
+
+    /// The page holding row `row`; past the rows seen, the fetch that ends
+    /// the input.
+    fn page_of(&self, row: usize) -> usize {
+        let mut first = self.first_row;
+        for (index, rows) in self.pages.iter().enumerate() {
+            if row < first + rows {
+                return self.first_page + index;
+            }
+            first += rows;
+        }
+        self.seen() + 1
+    }
+}
+
+/// A page of the window route's input the RANGE replay saw
+/// (`RangeFetches::see`).
+struct RangePage {
+    // Its input columns through the last ORDER BY key, aliased from its
+    // result chunk (`Chunk::prune`): no value is copied.
+    chunk: Arc<Chunk>,
+    rows: usize,
+    // As native's group checker splits it (Go `splitIntoGroups`): whether
+    // its first group continues the page before's, and its groups not yet
+    // consumed (`get_next_group`).
+    same: bool,
+    groups: VecDeque<(usize, usize)>,
+    // Go `dataInfo.accumulated`: the input's rows through this page, once
+    // fetched.
+    accumulated: u64,
+    // The bytes it holds past its result chunk's (the alias, its handles,
+    // its groups), charged at `WINDOW_LOOK_AHEAD` until it is dropped.
+    bytes: usize,
+    _charge: Option<tidb_tiforth_statement::RetainedBytes>,
+}
+
+/// The native PipelinedWindowExec's Nexts over a RANGE frame of bounded
+/// edges (`FetchRule::Range`), replayed over the pages seen to count their
+/// fetches (`pipelined_window.rs` `next`, `get_rows_in_partition`,
+/// `enough_to_produce`, `produce`, `reset`). Its state is native's; each
+/// frame edge is native's own RANGE code
+/// (`RangeFrameWindowProcessor::get_start_offset` / `get_end_offset`, the
+/// comparisons native's `get_start` / `get_end` make, over the rows of the
+/// partition from `row_start` to `row_cnt`, resumed from native's
+/// `max(last_*_row, staged_*_row)`). Only the window functions are not
+/// evaluated: the route's are TiForth's. It holds the rows native holds,
+/// from the oldest not dropped through the last consumed, as `RowRef`s into
+/// its pages, and drops them where native's `produce` and `reset` do.
+pub(super) struct RangeFetches {
+    processor: Mutex<tidb_executor_windows::RangeFrameWindowProcessor>,
+    ctx: crate::StmtContext,
+    // The input columns a page keeps: through the last ORDER BY key.
+    inputs: usize,
+    // The pages seen and not dropped, page `first` first: those fetched,
+    // then those not yet.
+    pages: VecDeque<RangePage>,
+    first: usize,
+    // The pages fetched, and the fetches made (with the one that found the
+    // input's end).
+    fetched_pages: usize,
+    fetches: usize,
+    // The Nexts replayed, and the fetches made when the last returned.
+    nexts: usize,
+    returned: usize,
+    // A replay that failed fails every later Next.
+    failed: bool,
+    // Native's.
+    done: bool,
+    // `data`: each fetched page's `remaining` and `accumulated`.
+    data: VecDeque<(u64, u64)>,
+    data_idx: usize,
+    accumulated: u64,
+    dropped: u64,
+    row_to_consume: u64,
+    new_partition: bool,
+    cur_row_idx: u64,
+    last_start_row: u64,
+    last_end_row: u64,
+    staged_start_row: u64,
+    staged_end_row: u64,
+    row_start: u64,
+    rows: VecDeque<tidb_executor_windows::RowRef>,
+    row_cnt: u64,
+    whole: bool,
+    // The bytes of `rows`', `data`'s and `pages`' buffers charged (their
+    // capacities only grow), held until the replay is dropped.
+    buffers_charged: usize,
+    buffer_charge: Option<tidb_tiforth_statement::RetainedBytes>,
+}
+
+impl RangeFetches {
+    fn new(
+        processor: tidb_executor_windows::RangeFrameWindowProcessor,
+        ctx: crate::StmtContext,
+        inputs: usize,
+    ) -> Self {
+        Self {
+            processor: Mutex::new(processor),
+            ctx,
+            inputs,
+            pages: VecDeque::new(),
+            first: 1,
+            fetched_pages: 0,
+            fetches: 0,
+            nexts: 0,
+            returned: 0,
+            failed: false,
+            done: false,
+            data: VecDeque::new(),
+            data_idx: 0,
+            accumulated: 0,
+            dropped: 0,
+            row_to_consume: 0,
+            new_partition: false,
+            cur_row_idx: 0,
+            last_start_row: 0,
+            last_end_row: 0,
+            staged_start_row: 0,
+            staged_end_row: 0,
+            row_start: 0,
+            rows: VecDeque::new(),
+            row_cnt: 0,
+            whole: false,
+            buffers_charged: 0,
+            buffer_charge: None,
+        }
+    }
+
+    /// The next page, `chunk`, as native's group checker split it (`same`,
+    /// `groups`). Its input columns are aliased, not copied: they are the
+    /// route's kept result chunk's (`WindowResult`), charged with it, and
+    /// the replay drops a page's rows before the Next that returns the page
+    /// ends (native returns a page once `produce` or `reset` dropped all its
+    /// rows: `first_result_chunk_not_ready`), so no alias outlives the
+    /// chunk's columns' charge.
+    fn see(&mut self, chunk: &mut Chunk, same: bool, groups: VecDeque<(usize, usize)>) {
+        let columns: Vec<usize> = (0..self.inputs.min(chunk.num_cols())).collect();
+        let rows = chunk.num_rows();
+        let alias = chunk.prune(&columns);
+        let bytes = std::mem::size_of::<Chunk>()
+            + 2 * std::mem::size_of::<usize>()
+            + columns.len() * std::mem::size_of::<tidb_chunk::ColumnHandle>()
+            + alias
+                .sel()
+                .map_or(0, |sel| sel.len() * std::mem::size_of::<usize>())
+            + groups.capacity() * std::mem::size_of::<(usize, usize)>();
+        self.pages.push_back(RangePage {
+            chunk: Arc::new(alias),
+            rows,
+            same,
+            groups,
+            accumulated: 0,
+            bytes,
+            _charge: None,
+        });
+    }
+
+    /// The fetches native has made when its Next returns page `page`
+    /// (`NativeFetches::target`), every page there is being `total` once
+    /// known: its Nexts replayed through that one. None while a Next needs
+    /// the fetch of a page not seen: the replay stops before it changes
+    /// anything, and runs again from there once the page is seen. A Next
+    /// that fails (a RANGE edge's `plus` or `minus` overflows, as native's
+    /// does at that edge) fails here; the rows held are dropped then.
+    fn target(&mut self, page: usize, total: Option<usize>) -> Result<Option<usize>, ExecError> {
+        if self.failed {
+            return Err(ExecError::internal(
+                "TiForth window route: the native RANGE frame's replay failed",
+            ));
+        }
+        while self.nexts < page {
+            match self.next(total) {
+                Ok(true) => {
+                    self.nexts += 1;
+                    self.returned = self.fetches;
+                }
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    self.failed = true;
+                    self.rows.clear();
+                    self.pages.clear();
+                    return Err(error);
+                }
+            }
+        }
+        Ok((self.nexts == page).then_some(self.returned))
+    }
+
+    /// Native's Next (`PipelinedWindowExec::next`), but for its window
+    /// functions: whether it returned (false: it needs a page not seen).
+    fn next(&mut self, total: Option<usize>) -> Result<bool, ExecError> {
+        while self.first_result_chunk_not_ready() {
+            let mut enough = self.enough_to_produce()?;
+            if !enough {
+                if !self.done && self.row_to_consume == 0 && !self.get_rows_in_partition(total) {
+                    return Ok(false);
+                }
+                if self.done || self.new_partition {
+                    // Go `finish`.
+                    self.whole = true;
+                    enough = self.enough_to_produce()?;
+                    if enough {
+                        continue;
+                    }
+                    self.new_partition = false;
+                    self.reset();
+                    if self.row_to_consume == 0 {
+                        break;
+                    }
+                }
+                self.row_cnt += self.row_to_consume;
+                self.row_to_consume = 0;
+            }
+            if self.data.len() > self.data_idx && self.data[self.data_idx].0 != 0 {
+                let remaining = self.data[self.data_idx].0;
+                let produced = self.produce(remaining)?;
+                self.data[self.data_idx].0 -= produced;
+                if self.data[self.data_idx].0 == 0 {
+                    self.data_idx += 1;
+                }
+            }
+        }
+        if self.data.pop_front().is_some() {
+            self.data_idx = self.data_idx.saturating_sub(1);
+        }
+        Ok(true)
+    }
+
+    fn first_result_chunk_not_ready(&self) -> bool {
+        if !self.done && self.data.is_empty() {
+            return true;
+        }
+        self.data
+            .front()
+            .is_some_and(|&(remaining, accumulated)| remaining != 0 || accumulated > self.dropped)
+    }
+
+    /// The page native's group checker splits now, its last fetched.
+    fn current(&mut self) -> Option<&mut RangePage> {
+        let index = self.fetched_pages.checked_sub(self.first)?;
+        self.pages.get_mut(index)
+    }
+
+    /// Go `getRowsInPartition`; false, before any change, when its fetch is
+    /// of a page not seen and the input's end is not known.
+    fn get_rows_in_partition(&mut self, total: Option<usize>) -> bool {
+        let exhausted = self.current().is_none_or(|page| page.groups.is_empty());
+        let seen = self.first - 1 + self.pages.len();
+        // The fetch is past the pages seen: the input's end once every page
+        // is seen, else not known yet.
+        let past = exhausted && self.fetched_pages == seen;
+        if past && total.is_none_or(|total| total > seen) {
+            return false;
+        }
+        self.new_partition = !self.rows.is_empty();
+        if exhausted {
+            // Go `fetchChild`.
+            self.fetches += 1;
+            if past {
+                self.done = true;
+                return true;
+            }
+            self.fetched_pages += 1;
+            let index = self.fetched_pages - self.first;
+            let rows = self.pages[index].rows as u64;
+            self.accumulated += rows;
+            self.pages[index].accumulated = self.accumulated;
+            self.data.push_back((rows, self.accumulated));
+            if self.pages[index].same {
+                self.new_partition = false;
+            }
+        }
+        let Some(page) = self.current() else {
+            return true;
+        };
+        let Some((begin, end)) = page.groups.pop_front() else {
+            return true;
+        };
+        let chunk = Arc::clone(&page.chunk);
+        self.row_to_consume += (end - begin) as u64;
+        self.rows
+            .extend((begin..end).map(|row| (Arc::clone(&chunk), row)));
+        true
+    }
+
+    fn enough_to_produce(&mut self) -> Result<bool, ExecError> {
+        if self.cur_row_idx >= self.row_cnt {
+            return Ok(false);
+        }
+        if self.whole {
+            return Ok(true);
+        }
+        let start = self.edge(true)?;
+        let end = self.edge(false)?;
+        Ok(end < self.row_cnt && start < self.row_cnt)
+    }
+
+    /// Go `getStart` (`start`) or `getEnd` of a RANGE frame: native's
+    /// processor over the rows `row_start .. row_cnt`, the current row and
+    /// the scan's resumption relative to `row_start` (never below it:
+    /// `produce` drops below the last frame's start).
+    fn edge(&mut self, start: bool) -> Result<u64, ExecError> {
+        let base = self.row_start;
+        let resume = if start {
+            self.last_start_row.max(self.staged_start_row)
+        } else {
+            self.last_end_row.max(self.staged_end_row)
+        };
+        let rows = self.rows.make_contiguous();
+        let len = usize::try_from(self.row_cnt - base)
+            .unwrap_or(usize::MAX)
+            .min(rows.len());
+        let rows = &rows[..len];
+        let processor = self
+            .processor
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The replay sets these fields rather than reading them: the
+        // processor's offset methods scan from them, and the pipelined
+        // window keeps that state itself (`cur_row_idx`, and its resume
+        // point `max(last_*_row, staged_*_row)`) relative to `row_start`,
+        // so each call positions the processor at the pipelined window's
+        // own state, rebased to the rows it is asked over.
+        processor.cur_row_idx = self.cur_row_idx - base;
+        let row = base
+            + if start {
+                processor.last_start_offset = resume - base;
+                processor.get_start_offset(&self.ctx, rows)?
+            } else {
+                processor.last_end_offset = resume - base;
+                processor.get_end_offset(&self.ctx, rows)?
+            };
+        if start {
+            self.staged_start_row = row;
+        } else {
+            self.staged_end_row = row;
+        }
+        Ok(row)
+    }
+
+    /// Go `produce`, its rows' frames only.
+    fn produce(&mut self, mut remained: u64) -> Result<u64, ExecError> {
+        let mut produced = 0;
+        while remained > 0 {
+            if !self.enough_to_produce()? {
+                break;
+            }
+            let start = self.edge(true)?.min(self.row_cnt);
+            let end = self.edge(false)?.min(self.row_cnt);
+            self.cur_row_idx += 1;
+            (self.last_start_row, self.last_end_row) = (start, end);
+            produced += 1;
+            remained -= 1;
+        }
+        let extend = self
+            .cur_row_idx
+            .min(self.last_end_row)
+            .min(self.last_start_row);
+        if extend > self.row_start {
+            self.drop_rows(extend - self.row_start);
+            self.row_start = extend;
+        }
+        Ok(produced)
+    }
+
+    /// Go `reset`.
+    fn reset(&mut self) {
+        (self.last_start_row, self.last_end_row) = (0, 0);
+        (self.staged_start_row, self.staged_end_row) = (0, 0);
+        self.cur_row_idx = 0;
+        self.whole = false;
+        self.drop_rows(self.row_cnt - self.row_start);
+        self.row_start = 0;
+        self.row_cnt = 0;
+    }
+
+    /// Drops the oldest `rows` rows held, as native drops them, and the
+    /// pages fetched none of whose rows is held any more.
+    fn drop_rows(&mut self, rows: u64) {
+        self.dropped += rows;
+        self.rows.drain(
+            ..usize::try_from(rows)
+                .unwrap_or(usize::MAX)
+                .min(self.rows.len()),
+        );
+        while self.fetched_pages >= self.first
+            && self
+                .pages
+                .front()
+                .is_some_and(|page| page.groups.is_empty() && page.accumulated <= self.dropped)
+        {
+            self.pages.pop_front();
+            self.first += 1;
+        }
+    }
+
+    /// Charges the pages seen since, and the growth of its buffers, at
+    /// `WINDOW_LOOK_AHEAD`; a page's charge goes with the page.
+    fn charge(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
+        let retain = |bytes: usize| {
+            tidb_tiforth_statement::retain_bytes(statement, bytes, WINDOW_LOOK_AHEAD)
+                .map_err(|error| diagnostic(statement, error))
+        };
+        for page in self.pages.iter_mut().filter(|page| page._charge.is_none()) {
+            page._charge = Some(retain(page.bytes)?);
+        }
+        let buffers = self.rows.capacity() * std::mem::size_of::<tidb_executor_windows::RowRef>()
+            + self.data.capacity() * std::mem::size_of::<(u64, u64)>()
+            + self.pages.capacity() * std::mem::size_of::<RangePage>();
+        if buffers > self.buffers_charged {
+            let grown = buffers - self.buffers_charged;
+            let mut charge = retain(grown)?;
+            match self.buffer_charge.as_mut() {
+                Some(held) => charge.transfer_to(held, grown),
+                None => self.buffer_charge = Some(charge),
+            }
+            self.buffers_charged = buffers;
+        }
+        Ok(())
+    }
+}
+
+/// A window route's mirror of its native window's fetches within each Next
+/// (`Run::look_ahead`): the pages it took from its outlet, the result
+/// chunks a Next returned, the partition window's fetches of the sorted
+/// rows, and the result chunks a Next filled for later Nexts, oldest first.
+pub(super) struct LookAhead {
+    fetches: NativeFetches,
+    // The partition window: its fetches are of the sorted rows
+    // (`Source::fetch_after_delivery`), whose rows it sees once written.
+    // Else the fetches are the reads, seen at the read.
+    sorted: bool,
+    taken: usize,
+    delivered: usize,
+    // The native window's fetches made by now: the partition window's
+    // fetches of the sorted rows, counted as taken; the window's reads that
+    // ran, the one that ended them included (`LookAhead::note_end`).
+    fetched: usize,
+    filled: VecDeque<WindowResult>,
+}
+
+impl LookAhead {
+    pub(super) fn new(plan: &NativeFetchPlan, sorted: bool) -> Result<Self, ExecError> {
+        Ok(Self {
+            fetches: NativeFetches::new(plan)?,
+            sorted,
+            taken: 0,
+            delivered: 0,
+            // The partition window takes its first fetch of the sorted rows
+            // when its child ends (`Source::read_kept`).
+            fetched: usize::from(sorted),
+            filled: VecDeque::new(),
+        })
+    }
+
+    /// The window route's reads not seen yet, kept in `results` (its pages
+    /// not taken), oldest first.
+    fn see_reads(&mut self, results: &WindowResults) -> Result<(), ExecError> {
+        if self.sorted {
+            return Ok(());
+        }
+        let skip = self.fetches.seen().saturating_sub(self.taken);
+        let fetches = &mut self.fetches;
+        results.each_from(skip, |chunk| fetches.see(chunk))
+    }
+
+    /// What the outlet knows of the pages not taken (`Outlet::read_state`).
+    /// Once the reads ended, every page there is: those taken and those
+    /// registered after them. The partition window's pages registered and
+    /// not taken are those not seen (it sees each page as it is written),
+    /// whose rows are known. The window's reads that ran: the pages taken,
+    /// those registered after them, and the one that ended them (the one
+    /// after the last page taken among them, which a page waits for,
+    /// `Outlet::take_rows`). A read registers after its result chunk is
+    /// kept (`Source::read_kept`), so the reads seen after this are at least
+    /// those registered now.
+    fn note_end(&mut self, outlet: &Outlet) {
+        let (pending, ended) = outlet.read_state();
+        let ran = self.taken + pending.len();
+        if ended {
+            self.fetches.end(ran);
+        }
+        if self.sorted {
+            self.fetches.unseen(pending);
+        } else {
+            self.fetched = ran + usize::from(ended);
+        }
+    }
+}
+
+/// A window run's delivery (`Run::write_next`): each Next returns the
+/// oldest of `results`, into which it writes the TiForth rows it took, or
+/// the oldest result chunk an earlier Next filled (`ahead`).
+pub(super) struct WindowDelivery {
+    pub(super) results: Arc<WindowResults>,
+    /// The window route: only its pages' last column, the window
+    /// function's (of the one field here), converts, into the result
+    /// chunk's column `slot`; the input columns are the read's own, so only
+    /// the window column's declared NOT NULL field is checked at receipt
+    /// (`write_page_column`). None: the partition window, whose pages carry
+    /// every output column in TiForth's order, all converted and all
+    /// checked (its input columns are the fetches' the native Sort fills,
+    /// with TiForth's values). Its parent is always a full Sort
+    /// (`physical_builder` marks the route only under one), which reads
+    /// every page before any LIMIT above it, so each page's rows reached
+    /// the check before #229 too.
+    pub(super) result_column: Option<(SchemaRef, usize)>,
+    /// The native window's fetches within each Next (`Run::look_ahead`).
+    pub(super) ahead: LookAhead,
+}
+
+impl WindowDelivery {
+    /// The result chunk of the TiForth rows `taken`, which are its rows:
+    /// the oldest kept one, its rows written into it (only the window
+    /// column, or every column: `result_column`). The window route's
+    /// native group checker sees each read before its chunk goes; the
+    /// partition window's sees the sorted rows once written.
+    fn write(
+        &mut self,
+        taken: &[(Page, std::ops::Range<usize>)],
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        output_check: &OutputCheck,
+        boundary: &Boundary,
+    ) -> Result<WindowResult, ExecError> {
+        let rows = taken.iter().map(|(_, rows)| rows.len()).sum::<usize>();
+        self.ahead.see_reads(&self.results)?;
+        let mut result = self.results.pop(rows)?;
+        for (page, rows) in taken {
+            match &self.result_column {
+                Some((field, slot)) => write_page_column(
+                    &page,
+                    rows.clone(),
+                    field,
+                    types,
+                    &mut result.chunk,
+                    output_check,
+                    *slot,
+                    boundary,
+                )?,
+                None => write_page(
+                    &page,
+                    rows.clone(),
+                    output,
+                    types,
+                    &mut result.chunk,
+                    output_check,
+                    boundary,
+                )?,
+            }
+        }
+        if self.ahead.sorted {
+            self.ahead.fetches.see(&mut result.chunk)?;
+        }
+        self.ahead.taken += 1;
+        Ok(result)
+    }
+
+    /// Takes the next result chunk's rows from `outlet` and writes them
+    /// into it, for a later Next, as the native window's Next fills the
+    /// result chunks of the fetches it made (`Run::look_ahead`). The chunk
+    /// is charged from here until the Next that returns it
+    /// (`WINDOW_LOOK_AHEAD`: its bytes past its read's charge; all of them
+    /// for the partition window's), before TiForth's pages go. Whether
+    /// there were rows to take.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_next(
+        &mut self,
+        outlet: &Outlet,
+        statement: &crate::StatementMemory,
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        output_check: &OutputCheck,
+        boundary: &Boundary,
+    ) -> Result<bool, ExecError> {
+        let Some(taken) = outlet.take_rows(0)? else {
+            return Ok(false);
+        };
+        let mut result = self.write(&taken, output, types, output_check, boundary)?;
+        let bytes = usize::try_from(result.chunk.memory_usage())
+            .unwrap_or(0)
+            .saturating_sub(result.charged);
+        result._ahead = Some(
+            tidb_tiforth_statement::retain_bytes(statement, bytes, WINDOW_LOOK_AHEAD)
+                .map_err(|error| diagnostic(statement, error))?,
+        );
+        self.ahead.filled.push_back(result);
+        drop(taken);
+        Ok(true)
+    }
+}
+
+/// The window route's passthrough columns (Joe 9d19e00e): the input
+/// columns the window does not read stay native and skip TiForth. They are
+/// the kept read's own columns in its result chunk ([`WindowResult`]).
+pub(super) struct Passthrough {
+    /// The input slots TiForth reads (`WindowBinding::sent`).
+    sent: Arc<[usize]>,
+    /// The input slots that pass around TiForth.
+    kept: Vec<usize>,
+}
+
+impl Passthrough {
+    pub(super) fn new(sent: Arc<[usize]>, inputs: usize) -> Self {
+        let kept = (0..inputs).filter(|slot| !sent.contains(slot)).collect();
+        Self { sent, kept }
+    }
+}
+
+fn close_source(source: &Mutex<Source>) -> Result<(), ExecError> {
+    tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+        let mut source = lock(source);
+        source.input.take();
+        source.reader.close()
+    })
+}
+
+pub(super) fn native_reader(
+    reader: &mut Box<dyn Executor>,
+) -> &mut crate::table_reader::TableReaderExecutor {
+    reader
+        .union_scan_reader()
+        .and_then(|reader| reader.downcast_mut())
+        .expect("a TiForth route reads an unopened ordinary TableReader")
+}
+
+enum SqlWindowBinding {
+    Window(window::WindowBinding),
+    PartitionWindow(partition_window::PartitionWindowBinding),
+}
+
+impl SqlWindowBinding {
+    fn page_output(&self) -> PageOutput<'_> {
+        // Only the input columns can be decimal. The added column is
+        // ROW_NUMBER or JSON_ARRAYAGG.
+        match self {
+            Self::Window(binding) => PageOutput::original(&binding.output),
+            Self::PartitionWindow(binding) => PageOutput::original(&binding.window.output),
+        }
+    }
+}
+
+pub(super) struct SqlWindow {
+    meta: ExecutorMeta,
+    binding: SqlWindowBinding,
+    statement: crate::StatementMemory,
+    source: Arc<Mutex<Source>>,
+    // The ordinary window's BP tasks.
+    tasks: NonZeroUsize,
+    // The run's input, whose reads are held from Open until the first Next
+    // (`open_window`, `open_partition_window`).
+    reads_held_until_next: Option<Arc<host_run::NativeInput<TiForthTypes>>>,
+    reader_id: i32,
+    window_id: i32,
+    // The partition window: the inner Sort's RU v2 recording (SortExec).
+    sort_meter: Option<Ruv2NextCache>,
+    // The rows its source's reads returned, and of them the rows a Next
+    // has charged as its input (the ordinary window).
+    rows_read: Arc<std::sync::atomic::AtomicUsize>,
+    charged_reads: usize,
+    // The route's run, on the adapter's runner.
+    runner: Option<host_run::StatementRound>,
+    // The route's conversions in and out, which its root reports
+    // (`RouteStats::boundary`).
+    boundary: Arc<Boundary>,
+}
+
+/// The window routes' chunks of their reader's rows (`ChildChunks`): one
+/// from the pool for every fetch, the fetch that ends the input included,
+/// as the native WindowExec and PipelinedWindowExec (`fetch_child`, Go
+/// `fetchChild`) and the SortExec a partition window replaces (Go
+/// `fetchChunksUnparallel`); and, `pipelined`, the one the native
+/// PipelinedWindowExec takes when it is built; and the native window's
+/// own: its result chunk of `window`'s output after every fetch that
+/// returned rows, and, `over_sort` (a partition window), its fetches of
+/// the Sort's output too.
+pub(super) fn window_chunks(
+    pipelined: bool,
+    window: &ExecutorMeta,
+    over_sort: bool,
+) -> ChildChunks {
+    ChildChunks::per_read()
+        .built_by_pipelined_window(pipelined)
+        .with_window_results(window, over_sort)
+}
+
+/// A single ordered child chunk stream feeds one Window pipe.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::driver::physical_builder) fn window_executor(
+    binding: window::WindowBinding,
+    reader: Box<dyn Executor>,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    window_id: i32,
+    tasks: NonZeroUsize,
+    boundary: &Arc<Boundary>,
+) -> Box<dyn Executor> {
+    make_window_executor(
+        SqlWindowBinding::Window(binding),
+        reader,
+        meta,
+        ctx,
+        reader_id,
+        window_id,
+        tasks,
+        None,
+        boundary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::driver::physical_builder) fn partition_window_executor(
+    binding: partition_window::PartitionWindowBinding,
+    reader: Box<dyn Executor>,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    window_id: i32,
+    sort_meter: Option<Ruv2NextCache>,
+    boundary: &Arc<Boundary>,
+) -> Box<dyn Executor> {
+    // Its buckets are its tasks: the run takes them from the binding.
+    make_window_executor(
+        SqlWindowBinding::PartitionWindow(binding),
+        reader,
+        meta,
+        ctx,
+        reader_id,
+        window_id,
+        NonZeroUsize::MIN,
+        sort_meter,
+        boundary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_window_executor(
+    binding: SqlWindowBinding,
+    mut reader: Box<dyn Executor>,
+    meta: ExecutorMeta,
+    ctx: &crate::StmtContext,
+    reader_id: i32,
+    window_id: i32,
+    tasks: NonZeroUsize,
+    sort_meter: Option<Ruv2NextCache>,
+    boundary: &Arc<Boundary>,
+) -> Box<SqlWindow> {
+    let scoped = ctx.clone().with_coprocessor_worker_scope();
+    native_reader(&mut reader)
+        .scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
+    let rows_read = Arc::default();
+    let over_sort = matches!(binding, SqlWindowBinding::PartitionWindow(_));
+    let chunks = window_chunks(ctx.enable_pipelined_window_exec(), &meta, over_sort);
+    Box::new(SqlWindow {
+        binding,
+        meta,
+        statement: scoped.statement_memory(),
+        source: Arc::new(Mutex::new(
+            Source::new(reader, chunks, boundary, 0, Arc::clone(&rows_read))
+                .with_window_results(Arc::default()),
+        )),
+        tasks,
+        reads_held_until_next: None,
+        reader_id,
+        window_id,
+        sort_meter,
+        rows_read,
+        charged_reads: 0,
+        runner: None,
+        boundary: boundary.clone(),
+    })
+}
+
+pub(in crate::driver::physical_builder) fn is_window_reader(
+    reader: &mut Box<dyn Executor>,
+) -> bool {
+    reader
+        .union_scan_reader()
+        .is_some_and(|native| native.is::<crate::table_reader::TableReaderExecutor>())
+}
+
+// Armed before the native reader opens (and creates its requests).
+struct ReaderScope {
+    statement: crate::StatementMemory,
+    outlet: Arc<Outlet>,
+    // The run's pipeline drivers, woken on KILL and stop.
+    wakes: Mutex<Vec<GroupNotify>>,
+    // Called on KILL, after the outlet is interrupted, on the KILL's own
+    // stack: each only sets a flag and queues its work with
+    // `Outlet::release_on_pool`.
+    kills: Mutex<Vec<KillHook>>,
+}
+
+type KillHook = Arc<dyn Fn() + Send + Sync>;
+
+impl ReaderScope {
+    fn new(statement: crate::StatementMemory, outlet: Arc<Outlet>) -> Self {
+        Self {
+            statement,
+            outlet,
+            wakes: Mutex::default(),
+            kills: Mutex::default(),
+        }
+    }
+
+    fn on_kill(&self, hook: KillHook) {
+        lock(&self.kills).push(hook);
+    }
+
+    fn register_wake(&self, wake: GroupNotify) {
+        lock(&self.wakes).push(wake);
+    }
+
+    fn notify_partition(&self) {
+        let wakes = lock(&self.wakes).clone();
+        for wake in wakes {
+            wake.notify();
+        }
+    }
+
+    fn subscribe(self: &Arc<Self>) -> tidb_sqlkiller::KillSubscription {
+        let scope = Arc::downgrade(self);
+        self.statement.sql_killer().subscribe_kill(move |error| {
+            if let Some(scope) = scope.upgrade() {
+                scope.outlet.interrupt(error.into());
+                let kills = lock(&scope.kills).clone();
+                for kill in kills {
+                    kill();
+                }
+                scope.statement.cancel_coprocessor_workers();
+                scope.notify_partition();
+            }
+        })
+    }
+}
+
+impl Drop for ReaderScope {
+    fn drop(&mut self) {
+        self.statement.cancel_coprocessor_workers();
+    }
+}
+
+struct GroupJoin {
+    remaining: usize,
+}
+
+struct ProducerGroup {
+    outlet: Arc<Outlet>,
+    statement: crate::StatementMemory,
+    join: Mutex<GroupJoin>,
+    complete: mpsc::Sender<()>,
+}
+
+impl ProducerGroup {
+    /// Spawns one producer.
+    fn spawn(
+        self: &Arc<Self>,
+        producer: impl Future<Output = Result<(), ExecError>> + Send + 'static,
+    ) {
+        // Capture the statement's labels before submitting each independent poll.
+        let producer = with_producer_labels(AssertUnwindSafe(producer).catch_unwind());
+        let group = self.clone();
+        let future = async move {
+            let end = producer
+                .await
+                .unwrap_or_else(|_| Err(ExecError::internal("TiForth producer panicked")));
+            group.retire(end);
+        }
+        .boxed();
+        let task = Arc::new(HostTask {
+            state: Mutex::new(PollState {
+                future: Some(future),
+                notified: false,
+                scheduled: false,
+            }),
+            outlet: self.outlet.clone(),
+        });
+        self.outlet.register_producer(&task);
+        HostTask::wake_by_ref(&task);
+    }
+
+    fn retire(&self, end: Result<(), ExecError>) {
+        if let Err(error) = end {
+            self.outlet.fail_producer(&self.statement, error);
+        }
+        let mut join = lock(&self.join);
+        join.remaining -= 1;
+        #[cfg(test)]
+        {
+            lock(&self.outlet.state).retired_producers += 1;
+            self.outlet.changed.notify_all();
+        }
+        if join.remaining != 0 {
+            return;
+        }
+        // Only the last retirement publishes a terminal.
+        drop(join);
+        self.outlet.finish();
+        let _ = self.complete.send(());
+        self.outlet.signal();
+    }
+}
+
+struct Run {
+    scope: Arc<ReaderScope>,
+    kill_subscription: Option<tidb_sqlkiller::KillSubscription>,
+    done: mpsc::Receiver<()>,
+    output_check: OutputCheck,
+    // A window run's result chunks: each Next returns one, with exactly its
+    // rows (`WindowDelivery`).
+    window: Option<WindowDelivery>,
+}
+
+impl Run {
+    fn stop(&self, error: Option<ExecError>) {
+        drop(self.scope.outlet.close(error));
+        // A writer wake only reaches a blocked sink. A refill waiting on
+        // transport must receive native cancellation BEFORE the producer join.
+        self.scope.statement.cancel_coprocessor_workers();
+        self.scope.notify_partition();
+    }
+
+    fn write_next(
+        &mut self,
+        statement: &crate::StatementMemory,
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        req: &mut Chunk,
+        boundary: &Boundary,
+    ) -> Result<(), ExecError> {
+        check(statement)?;
+        // A result chunk an earlier Next filled (`Run::look_ahead`), as the
+        // native window's prepared chunk: this Next returns it and takes
+        // nothing.
+        if let Some(window) = self.window.as_mut() {
+            if let Some(mut result) = window.ahead.filled.pop_front() {
+                window.ahead.delivered += 1;
+                req.swap_columns(&mut result.chunk);
+                #[cfg(test)]
+                if req.num_rows() > 0 {
+                    after_write::run();
+                }
+                let returned =
+                    check(statement).and_then(|()| lock(&self.scope.outlet.state).check_open());
+                if returned.is_err() {
+                    // As a failed write: no row (`req` holds the chunk's
+                    // columns now, the chunk `req`'s).
+                    req.reset();
+                }
+                return returned;
+            }
+        }
+        let taken = self.scope.outlet.take_rows(req.required_rows())?;
+        let written = (|| {
+            let Some(taken) = taken else {
+                check(statement)?;
+                lock(&self.scope.outlet.state).check_open()?;
+                // The window's end: every kept input row was returned.
+                return self
+                    .window
+                    .as_ref()
+                    .map_or(Ok(()), |window| window.results.finish());
+            };
+            match self.window.as_mut() {
+                None => {
+                    for (page, rows) in taken {
+                        write_page(
+                            &page,
+                            rows,
+                            output,
+                            types,
+                            req,
+                            &self.output_check,
+                            boundary,
+                        )?;
+                    }
+                }
+                // The native window's Next: its oldest result chunk, the
+                // taken rows its window column (or, for the partition
+                // window, all its columns, the input ones through the
+                // fetch's), swapped into `req`, which the Next reset
+                // (`SqlWindow::next`). `req`'s columns go to the result
+                // chunk, dropped with it (Go `SwapColumns`).
+                Some(window) => {
+                    let mut result =
+                        window.write(&taken, output, types, &self.output_check, boundary)?;
+                    window.ahead.delivered += 1;
+                    req.swap_columns(&mut result.chunk);
+                }
+            }
+            #[cfg(test)]
+            if req.num_rows() > 0 {
+                after_write::run();
+            }
+            check(statement)?;
+            lock(&self.scope.outlet.state).check_open()
+        })();
+        if written.is_err() {
+            // A failed Next delivers no row (#refine:#49 B2 PR4, ruling
+            // c1a10256 item 3): the pages written before the failure are
+            // dropped.
+            req.reset();
+        }
+        written
+    }
+}
+
+impl Run {
+    /// A window run's Next returned a result chunk: before the native
+    /// window's Next returns it, it fetches past it as far as its own
+    /// condition needs (`NativeFetches::target`: WindowExec to the end of
+    /// the chunk's last partition, PipelinedWindowExec to the row its frame
+    /// needs), so this Next makes the same fetches, in native's order, on
+    /// the Next's thread: the partition window's next fetches of the sorted
+    /// rows and their result chunks (`fetch`, `Source::fetch_after_delivery`),
+    /// the window's next reads. A fetch whose page must be looked at, or
+    /// whose read must run, takes that page's rows from the outlet and
+    /// fills its result chunk now (`WindowDelivery::fill_next`): a window's
+    /// read runs once the page before it is taken (`Outlet::take_rows`).
+    /// Any failure on the way fails this Next, as native's fetch failure
+    /// fails its Next.
+    fn look_ahead(
+        &mut self,
+        statement: &crate::StatementMemory,
+        output: PageOutput<'_>,
+        types: &[FieldType],
+        boundary: &Boundary,
+        fetch: &mut dyn FnMut() -> Result<bool, ExecError>,
+    ) -> Result<(), ExecError> {
+        let Run {
+            scope,
+            output_check,
+            window,
+            ..
+        } = self;
+        let Some(window) = window.as_mut() else {
+            return Ok(());
+        };
+        loop {
+            check(statement)?;
+            // The outlet first: every read it registered is kept by then.
+            window.ahead.note_end(&scope.outlet);
+            window.ahead.see_reads(&window.results)?;
+            let ahead = &mut window.ahead;
+            let (page, fetched) = (ahead.delivered, ahead.fetched);
+            let step = ahead.fetches.step(page, fetched)?;
+            // What a RANGE replay holds past the route's pages, before it
+            // fetches on (`RangeFetches::charge`).
+            ahead.fetches.charge(statement)?;
+            match (step, ahead.sorted) {
+                (FetchStep::Done, _) => return Ok(()),
+                (FetchStep::Fetch, true) => {
+                    if !fetch()? {
+                        return Ok(());
+                    }
+                    ahead.fetched += 1;
+                }
+                // A window's reads are seen as they run: a page it has
+                // read but not seen is none.
+                (FetchStep::See, false) => {
+                    return Err(ExecError::internal(
+                        "TiForth window route: a read past its result chunk was not kept",
+                    ))
+                }
+                (FetchStep::See, true) | (FetchStep::Fetch, false) => {
+                    if !window.fill_next(
+                        &scope.outlet,
+                        statement,
+                        output,
+                        types,
+                        output_check,
+                        boundary,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Unsubscribe and synchronize before another Open renews this
+        // reader's coprocessor scope or reuses its SQL killer.
+        drop(self.kill_subscription.take());
+        self.stop(None);
+        self.scope.outlet.join_killed_page_release();
+        // No producer or queued read can outlive the originating statement.
+        self.scope.outlet.join_producers(&self.done);
+        // Nor a kept result chunk: a run closed early (a LIMIT, a failure)
+        // releases those TiForth never returned.
+        if let Some(window) = &self.window {
+            window.results.clear();
+        }
+    }
+}
+
+/// The native reader of a window route, as the run's read service reads it.
+struct SourceRead {
+    source: Arc<Mutex<Source>>,
+    ended: bool,
+    // The ordinary window's passthrough: its pages carry the sent columns
+    // only.
+    passthrough: Option<Arc<Passthrough>>,
+    // The window's bound input, under which its pages convert
+    // (`WindowBinding::input`).
+    input: SchemaRef,
+    memory: HostMemory,
+    statement: crate::StatementMemory,
+    outlet: Arc<Outlet>,
+}
+
+impl host_run::NativeRead for SourceRead {
+    fn read(&mut self) -> Result<Option<Page>, ExecError> {
+        if self.ended {
+            return Ok(None);
+        }
+        // The read service's step already carries the statement's labels and
+        // recovers a native panic.
+        let page = lock(&self.source)
+            .read_kept(
+                &self.input,
+                Some(&self.input),
+                &self.memory,
+                &self.statement,
+                &self.outlet,
+                self.passthrough.as_deref(),
+            )
+            .unwrap_or_else(|error| {
+                self.outlet.fail_producer(&self.statement, error);
+                None
+            });
+        self.outlet.check_producer()?;
+        self.ended = page.is_none();
+        Ok(page)
+    }
+}
+
+impl SqlWindow {
+    /// The ordinary window: one run on the adapter's runner, reading ahead
+    /// of the writer once its first Next came.
+    fn open_window(
+        &mut self,
+        statement: crate::StatementMemory,
+        memory: HostMemory,
+    ) -> Result<(), ExecError> {
+        let SqlWindowBinding::Window(binding) = &self.binding else {
+            unreachable!("an ordinary window binding");
+        };
+        let tasks = self.tasks;
+        let name = binding.name();
+        let pipe = binding.pipe(&memory, &statement, tasks)?;
+        let mut run = host_run::StatementRound::open(
+            &statement,
+            host_run::RunOptions {
+                on_demand: false,
+                step_events: false,
+                // The window does not fill across its reads: as the native
+                // window, each Next returns one read's result chunk,
+                // whatever its parent asks for (`per_read` below); its reads
+                // are at most this many rows.
+                fill: self.meta.max_chunk_size(),
+            },
+        );
+        let inputs = self.meta.ret_field_types().len() - 1;
+        let passthrough = binding
+            .sent
+            .as_ref()
+            .map(|sent| Arc::new(Passthrough::new(sent.clone(), inputs)));
+        // The window returns the native window's result chunks, one per
+        // Next: their input columns are the reads' own, TiForth's window
+        // column (its pages' last) converts into their last.
+        let results = lock(&self.source)
+            .results
+            .clone()
+            .expect("a window source keeps its result chunks");
+        results.clear();
+        let last = binding.output.fields().len() - 1;
+        let field = binding
+            .output
+            .project(&[last])
+            .map_err(|e| diagnostic(&statement, e))?;
+        run.set_window(Some(WindowDelivery {
+            results,
+            result_column: Some((Arc::new(field), inputs)),
+            ahead: LookAhead::new(&binding.fetches, false)?,
+        }));
+        run.per_read();
+        let host = run.host("tidb-tiforth-reader", 1);
+        let outlet = host.reader_scope().outlet.clone();
+        let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            check(&statement)?;
+            lock(&outlet.state).check_open()?;
+            lock(&self.source).open(&statement, self.window_id)?;
+            lock(&outlet.state).check_open()
+        });
+        if let Err(error) = opened {
+            drop(host);
+            drop(run);
+            let _ = close_source(&self.source);
+            return Err(error);
+        }
+        let input = host.input::<TiForthTypes>(
+            "host reader",
+            Arc::new(Mutex::new(SourceRead {
+                source: self.source.clone(),
+                ended: false,
+                passthrough,
+                input: binding.input.clone(),
+                memory: memory.clone(),
+                statement: statement.clone(),
+                outlet,
+            })),
+        );
+        // The native window reads nothing before its first Next (its
+        // `fetch_child` runs in Next), and its parent may take its own chunk
+        // from the pool before that Next (a LIMIT at its Open, an outer Sort
+        // before each Next): as the partition window's
+        // (`open_partition_window`), the window's reads, and the chunks they
+        // take (`ChildChunks`), are held from here (before the run starts, so
+        // no task's request starts one) until then (`SqlWindow::next`).
+        input.limit_reads(0);
+        self.reads_held_until_next = Some(input.clone());
+        let input: broken_pipeline::SharedSourceOp<TiForthTypes> = input;
+        let sink = host.outlet::<TiForthTypes>(tasks.get(), &memory, None);
+        run.spawn(async move {
+            let pipeline = broken_pipeline::Pipeline::new(
+                name,
+                vec![broken_pipeline::PipelineChannel::new(input, vec![pipe])],
+                sink,
+            );
+            let result = host
+                .run(&pipeline, tasks.get(), &host_run::context::<TiForthTypes>())
+                .await;
+            drop(pipeline);
+            host.join().await;
+            result
+                .map(drop)
+                .map_err(|error| window::diagnostic_error(&statement, error))
+        });
+        self.runner = Some(run);
+        Ok(())
+    }
+}
+
+impl SqlWindow {
+    /// The partition window: its three stages as one run on the adapter's
+    /// runner, its native reader behind the run's read service.
+    fn open_partition_window(
+        &mut self,
+        statement: crate::StatementMemory,
+        memory: HostMemory,
+    ) -> Result<(), ExecError> {
+        let SqlWindowBinding::PartitionWindow(binding) = &self.binding else {
+            unreachable!("a partition window binding");
+        };
+        let id = self.window_id;
+        let partition = binding.prepare(&memory, &statement)?;
+        let mut run = host_run::StatementRound::open(
+            &statement,
+            host_run::RunOptions {
+                on_demand: false,
+                step_events: true,
+                // The sorted rows' pages, each a native window result
+                // chunk (`per_read` below).
+                fill: self.meta.max_chunk_size(),
+            },
+        );
+        // As the native window over the Sort: one result chunk of the
+        // sorted rows per Next, its input columns the Sort's fetch's.
+        let results = lock(&self.source)
+            .results
+            .clone()
+            .expect("a window source keeps its result chunks");
+        results.clear();
+        run.set_window(Some(WindowDelivery {
+            results,
+            result_column: None,
+            ahead: LookAhead::new(&binding.window.fetches, true)?,
+        }));
+        run.per_read();
+        let host = run.host("tidb-tiforth-window-resume", partition.io_lanes());
+        let outlet = host.reader_scope().outlet.clone();
+        let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            check(&statement)?;
+            lock(&outlet.state).check_open()?;
+            lock(&self.source).open(&statement, id)?;
+            lock(&outlet.state).check_open()
+        });
+        if let Err(error) = opened {
+            drop(host);
+            drop(run);
+            let _ = close_source(&self.source);
+            return Err(error);
+        }
+        sql_proof_trace!(
+            "TiForth SQL Partition Window open window={id} reader={} replaced_sort={} operator={}",
+            self.reader_id,
+            binding.sort_id,
+            binding.window.name()
+        );
+        sql_proof_trace!(
+            "TiForth SQL Partition Window tasks window={id} dop={}",
+            partition.tasks()
+        );
+        let input = host.input::<TiForthTypes>(
+            "TiDB TableReader",
+            Arc::new(Mutex::new(SourceRead {
+                source: self.source.clone(),
+                ended: false,
+                passthrough: None,
+                input: binding.window.input.clone(),
+                memory: memory.clone(),
+                statement: statement.clone(),
+                outlet,
+            })),
+        );
+        // The native window and the Sort below it read nothing before the
+        // first Next (`SortExec::next` fetches at its first call), and its
+        // parent takes its own chunk from the pool before that Next: the
+        // reads, and the chunks they take (`ChildChunks`), are held from
+        // here (before the run starts, so no task's request starts one)
+        // until then (`SqlWindow::next`).
+        input.limit_reads(0);
+        self.reads_held_until_next = Some(input.clone());
+        let sink = host.outlet::<TiForthTypes>(partition.tasks(), &memory, None);
+        run.spawn(async move {
+            let result = partition.run(&host, input, sink).await;
+            // Every admitted step returns before the run ends, whatever
+            // the stages did.
+            host.join().await;
+            result
+        });
+        self.runner = Some(run);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl SqlWindow {
+    /// The open run, on the runner.
+    fn test_runner(&self) -> &host_run::StatementRound {
+        self.runner.as_ref().expect("a run on the runner")
+    }
+
+    /// The open run's outlet.
+    fn test_outlet(&self) -> &Arc<Outlet> {
+        self.test_runner().outlet()
+    }
+}
+
+impl Executor for SqlWindow {
+    fn agg_tree_input_empty(&self) -> bool {
+        lock(&self.source).reader.agg_tree_input_empty()
+    }
+
+    fn open(&mut self) -> Result<(), ExecError> {
+        if self.runner.is_some() {
+            self.close()?;
+        }
+        let statement = self.statement.clone();
+        check(&statement)?;
+        self.reads_held_until_next = None;
+        // A Next charges the reads of this run only.
+        self.charged_reads = self.rows_read.load(std::sync::atomic::Ordering::Relaxed);
+        let memory =
+            tidb_tiforth_statement::bind_page(&statement).map_err(|e| diagnostic(&statement, e))?;
+        match self.binding {
+            SqlWindowBinding::Window(_) => self.open_window(statement, memory),
+            SqlWindowBinding::PartitionWindow(_) => self.open_partition_window(statement, memory),
+        }
+    }
+
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        // As the native window's Next (`chk.reset()`): its result chunk's
+        // columns are then swapped in (`Run::write_next`).
+        req.reset();
+        if let Some(input) = self.reads_held_until_next.take() {
+            // The first Next: the tasks start reading, unless the statement
+            // was stopped (the Next then fails, reading nothing).
+            if check(&self.statement).is_ok() {
+                input.unlimit_reads();
+            }
+        }
+        let mut result = self
+            .runner
+            .as_mut()
+            .ok_or_else(|| ExecError::internal("TiForth window is not open"))
+            .and_then(|runner| {
+                runner.write_next(
+                    self.binding.page_output(),
+                    self.meta.ret_field_types(),
+                    req,
+                    &self.boundary,
+                )
+            });
+        // The native window made its fetches past the result chunk before
+        // its Next returned it (`Run::look_ahead`): the window over the
+        // Sort its next fetches of the sorted rows and their result chunks
+        // (`Source::fetch_after_delivery`), the window its next reads. A
+        // failure fails this Next, its chunk unreturned.
+        if result.is_ok() && req.num_rows() > 0 {
+            let source = Arc::clone(&self.source);
+            result = self
+                .runner
+                .as_mut()
+                .ok_or_else(|| ExecError::internal("TiForth window is not open"))
+                .and_then(|runner| {
+                    runner.look_ahead(
+                        self.binding.page_output(),
+                        self.meta.ret_field_types(),
+                        &self.boundary,
+                        &mut || lock(&source).fetch_after_delivery(),
+                    )
+                });
+            if result.is_err() {
+                req.reset();
+            }
+        }
+        if let Err(error) = &result {
+            // The client may delay Close after seeing an error. Free capacity
+            // and wake the active transport as soon as the writer stops.
+            if let Some(runner) = &self.runner {
+                runner.stop(Some(error.clone()));
+            }
+        } else {
+            self.charge_window_next(req);
+        }
+        result
+    }
+
+    fn close(&mut self) -> Result<(), ExecError> {
+        self.reads_held_until_next = None;
+        drop(self.runner.take());
+        close_source(&self.source)
+    }
+    fn schema(&self) -> &Schema {
+        self.meta.schema()
+    }
+    fn ret_field_types(&self) -> &[FieldType] {
+        self.meta.ret_field_types()
+    }
+    fn init_cap(&self) -> usize {
+        self.meta.init_cap()
+    }
+    fn max_chunk_size(&self) -> usize {
+        self.meta.max_chunk_size()
+    }
+    fn new_chunk(&self) -> Chunk {
+        self.meta.new_chunk()
+    }
+}
+
+impl SqlWindow {
+    /// The RU v2 charges of a Next that returned `req`, on the SQL
+    /// session thread.
+    fn charge_window_next(&mut self, req: &Chunk) {
+        let input_cols = req.num_cols() - 1;
+        match &self.binding {
+            // As the native WindowExec, whose Next charges every child chunk
+            // it fetched, delivered or not (under a LIMIT, past the rows its
+            // parent takes): the rows read since the last Next. The reads
+            // after the last Next are charged to no Next.
+            SqlWindowBinding::Window(_) => {
+                let read = self.rows_read.load(std::sync::atomic::Ordering::Relaxed);
+                let fetched = read - self.charged_reads;
+                self.charged_reads = read;
+                if let Some(acc) = ruv2::current_next_io_acc() {
+                    acc.add_input(fetched, input_cols);
+                }
+            }
+            // The partition window is 1:1 across lookahead and drain, and
+            // reads all its input before it delivers a row: each input is
+            // attributed once, when its result is delivered.
+            SqlWindowBinding::PartitionWindow(_) => {
+                let rows = req.num_rows();
+                if let Some(acc) = ruv2::current_next_io_acc() {
+                    acc.add_input(rows, input_cols);
+                }
+                // The inner SortExec it replaces: the delivered rows' cells
+                // in and out. At completion that is the native Sort's charge
+                // (its child's chunks in, its own out); before it, less
+                // (the native Sort charges all its input on its first Next).
+                if let Some(sort) = &self.sort_meter {
+                    let cells = calc_cell_count(rows, input_cols);
+                    add_ruv2_executor_metric_cached(
+                        &sort.metrics,
+                        sort.info,
+                        &sort.recorder,
+                        rows as i64,
+                        rows as i64,
+                        cells,
+                        cells,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SqlWindow {
+    fn drop(&mut self) {
+        if self.runner.is_some() {
+            let _ = self.close();
+        }
+    }
+}
+
+// The join's lines are for the HashJoin TCP replays only.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        static TRACED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("TIFORTH_HASHJOIN_TCP_TRACE").is_some());
+        if *TRACED {
+            std::eprintln!($($arg)*);
+        }
+    }};
+}
+#[path = "tiforth_sql_hashjoin.rs"]
+pub(crate) mod hashjoin;
+
+/// The window route's result chunks (`WindowResults`): each keeps its read's
+/// columns, NULLs and all, and the passthrough charge (`kept_bytes`), until
+/// a Next returns it with exactly its rows; a count that does not match
+/// fails.
+#[cfg(test)]
+mod passthrough_tests {
+    use super::*;
+    use tidb_datatype::FieldTypeCode;
+
+    fn types() -> Vec<FieldType> {
+        let mut text = FieldType::new(FieldTypeCode::VarString);
+        text.set_charset_name("utf8mb4");
+        text.set_collation_name("utf8mb4_bin");
+        vec![
+            FieldType::new(FieldTypeCode::LongLong),
+            FieldType::new(FieldTypeCode::Double),
+            text,
+            FieldType::new(FieldTypeCode::LongLong),
+        ]
+    }
+
+    /// Page `page` of `rows` rows: `g` (sent), a DOUBLE and a string
+    /// (kept) with NULLs, the result slot empty.
+    fn page(page: usize, rows: usize) -> Chunk {
+        let types = types();
+        let mut chunk = Chunk::new(&types[..3], 32, 32);
+        for row in 0..rows {
+            let i = page * 100 + row;
+            chunk.append_int64(0, i as i64);
+            if i % 5 == 2 {
+                chunk.append_null(1)
+            } else {
+                chunk.append_float64(1, i as f64 * 0.5)
+            }
+            if i % 7 == 3 {
+                chunk.append_null(2)
+            } else {
+                chunk.append_bytes(2, format!("s{i}").as_bytes())
+            }
+        }
+        chunk
+    }
+
+    #[test]
+    fn window_results_keep_the_reads_and_hold_their_charge() {
+        let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
+        let types = types();
+        // TiForth reads `g` and the string; the DOUBLE passes around it.
+        let passthrough = Passthrough::new(Arc::from([0usize, 2]), 3);
+        assert_eq!(passthrough.kept, [1]);
+        let results = WindowResults::default();
+        let sizes = [32, 32, 7];
+        let mut charges = vec![];
+        for (index, &rows) in sizes.iter().enumerate() {
+            let mut read = page(index, rows);
+            // The charge is the read's with its sent columns but column 0
+            // emptied, as before the result chunk kept them too.
+            let mut emptied = page(index, rows);
+            emptied.set_col(
+                2,
+                tidb_chunk::ColumnHandle::new(tidb_chunk::column::Column::new_empty_column(
+                    &types[2],
+                )),
+            );
+            let bytes = kept_bytes(&read, &passthrough.kept, &types[..3]);
+            assert_eq!(i64::try_from(bytes).unwrap(), emptied.memory_usage());
+            let before = statement.bytes_consumed();
+            let mut kept = WindowResult::of(Chunk::new(&types, 0, rows), &mut read, rows).unwrap();
+            kept._charge = Some(
+                tidb_tiforth_statement::retain_bytes(&statement, bytes, WINDOW_KEPT_READ).unwrap(),
+            );
+            let charged = statement.bytes_consumed() - before;
+            assert!(
+                charged > 0 && charged == emptied.memory_usage(),
+                "{charged}"
+            );
+            charges.push(charged);
+            // The read Chunk goes; its columns stay the result chunk's.
+            drop(read);
+            results.push(kept);
+        }
+        let total: i64 = charges.iter().sum();
+        assert_eq!(statement.bytes_consumed(), total);
+        assert_eq!(results.pending_rows(), 71);
+        // A Next of other rows than the oldest chunk's takes none.
+        let error = results.pop(20).err().expect("a short Next");
+        assert!(
+            format!("{error:?}").contains("20 rows for a result chunk of 32"),
+            "{error:?}"
+        );
+        let mut released = 0;
+        for (index, &rows) in sizes.iter().enumerate() {
+            let result = results.pop(rows).unwrap();
+            // Its input columns are the read's own; its window column is
+            // the writer's to fill.
+            let expected = page(index, rows);
+            for slot in 0..3 {
+                assert_eq!(
+                    *result.chunk.column(slot),
+                    *expected.column(slot),
+                    "slot {slot}"
+                );
+            }
+            assert_eq!(result.chunk.num_rows(), rows);
+            assert_eq!(result.chunk.column(3).rows(), 0);
+            // It stays charged until it is returned.
+            assert_eq!(statement.bytes_consumed(), total - released);
+            drop(result);
+            released += charges[index];
+            assert_eq!(statement.bytes_consumed(), total - released);
+        }
+        results.finish().unwrap();
+        assert_eq!(statement.bytes_consumed(), 0);
+
+        // More rows than kept: an error, nothing padded.
+        let error = results.pop(6).err().expect("rows past the input");
+        assert!(
+            format!("{error:?}").contains("6 rows past its input"),
+            "{error:?}"
+        );
+        // Kept rows left at the end: an error, nothing dropped silently.
+        results.push(WindowResult::of(Chunk::new(&types, 0, 4), &mut page(10, 4), 4).unwrap());
+        let error = results.finish().unwrap_err();
+        assert!(
+            format!("{error:?}").contains("4 of its input rows unreturned"),
+            "{error:?}"
+        );
+        // An early close releases what is kept.
+        results.clear();
+        assert_eq!(results.pending_rows(), 0);
+    }
+}
