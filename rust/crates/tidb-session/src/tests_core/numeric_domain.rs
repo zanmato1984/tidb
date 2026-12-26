@@ -404,16 +404,15 @@ fn float_to_decimal_matches_gos_values_and_warnings() {
 
 /// Whether TiForth evaluates `op` over these operands in this test build:
 /// the build links the TiForth binding, the node has TiForth on, and the
-/// TiForth catalog implements the operator for the operands' evaluation type
-/// (plus and multiply for INT, REAL and DECIMAL; divide for DECIMAL only).
-/// The route records of #refine:#237 confirm the list; the other operators
-/// are R26 catalog declines (`catalog:minusint`, ...) and run natively.
+/// TiForth catalog implements the operator for the operands' evaluation type.
+/// It lacks minus, `DIV` and `MOD` for DECIMAL: these are R26 catalog
+/// declines (`catalog:minusdecimal`, ...) and run natively.
 fn tiforth_evaluates(op: &str, eval: &str) -> bool {
     tidb_expr::plans_tiforth_calls()
         && match op {
-            "+" | "*" => true,
-            "/" => eval == "decimal",
-            _ => false,
+            "+" | "*" | "/" => true,
+            "-" | "MOD" => eval != "decimal",
+            _ => eval == "int",
         }
 }
 

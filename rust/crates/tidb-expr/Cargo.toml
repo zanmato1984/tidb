@@ -13,14 +13,13 @@ autotests = false
 workspace = true
 
 [features]
-tiforth-binding = ["dep:tiforth-expression", "dep:tiforth-functions", "dep:tiforth-types", "dep:tiforth-collation", "dep:tiforth-host-binding", "dep:tidb-config"]
+tiforth-binding = ["dep:tiforth-expression", "dep:tiforth-functions", "dep:tiforth-types", "dep:tiforth-host-binding", "dep:tidb-config"]
 # Test builds only (tidb-executor's dev-dependency): with `tiforth-binding`, the
 # TiForth route checks that each call planned while it was built plans the same
 # when it is bound.
 tiforth-plan-check = []
 
 [dependencies]
-tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
 tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
 tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }
 tiforth-host-binding = { path = "../../../../tiforth/crates/tiforth-host-binding", optional = true }

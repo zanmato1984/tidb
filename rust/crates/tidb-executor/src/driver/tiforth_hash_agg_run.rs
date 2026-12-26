@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tidb_datatype::Datum;
 use tidb_executor_aggregate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction};
 use tidb_memory::{ActionOnExceed, ArcAction, Tracker};
-use tiforth_collation::CollationError;
-use tiforth_functions::{aggregate::DistinctCountError, sql_key::SqlKeyError};
+use tiforth_functions::{
+    aggregate::DistinctCountError, diagnostic, scalar::KernelError, sql_key::SqlKeyError,
+};
 use tiforth_memory::HostMemory;
 use tiforth_operator::{
     aggregate::AggregateError,
@@ -492,15 +493,13 @@ pub(super) fn native_error(error: &ArrowError) -> Option<ExecError> {
         return Some(ExecError::SpillFailed(error.to_string()));
     }
     match error.downcast_ref::<AggregateError>() {
-        // Match the native executor's 1105/HY000 for a failed DISTINCT
-        // or group key. Neither the wrapper nor the Rust variant is
-        // client text.
+        // A DISTINCT or group key failed as a call over the same value
+        // would: the client reads that call's text, 1105 (HY000).
         Some(
-            AggregateError::Distinct(DistinctCountError::Collation(error))
-            | AggregateError::Key(SqlKeyError::Collation(error)),
-        ) => Some(ExecError::internal(match error {
-            CollationError::UnimplementedPinyinKey => "implement me",
-        })),
+            &AggregateError::Distinct(DistinctCountError::Collation(error))
+            | &AggregateError::Key(SqlKeyError::Collation(error)),
+        ) => diagnostic::failure(&KernelError::Collation { active: 0, error })
+            .map(ExecError::internal),
         Some(AggregateError::SumIntOverflow(error)) => Some(ExecError::from(
             tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()),
         )),
@@ -510,16 +509,15 @@ pub(super) fn native_error(error: &ArrowError) -> Option<ExecError> {
 
 #[test]
 fn key_collation_errors_keep_native_client_text() {
-    for (error, expected) in [(CollationError::UnimplementedPinyinKey, "implement me")] {
-        for failure in [
-            AggregateError::Distinct(DistinctCountError::Collation(error)),
-            AggregateError::Key(SqlKeyError::Collation(error)),
-        ] {
-            assert!(matches!(
-                native_error(&failure.into()),
-                Some(ExecError::Internal(text)) if text == expected
-            ));
-        }
+    let error = tiforth_collation::CollationError::UnimplementedPinyinKey;
+    for failure in [
+        AggregateError::Distinct(DistinctCountError::Collation(error)),
+        AggregateError::Key(SqlKeyError::Collation(error)),
+    ] {
+        assert!(matches!(
+            native_error(&failure.into()),
+            Some(ExecError::Internal(text)) if text == "implement me"
+        ));
     }
     let other = AggregateError::Distinct(DistinctCountError::EmptyArguments);
     assert!(native_error(&other.into()).is_none());

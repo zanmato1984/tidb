@@ -24,7 +24,6 @@ use tiforth_functions::{
         BoundCall, CallOptions, FunctionRegistry, FunctionRequirements, RegistryError, ResultType,
         Scalar, ScalarFunction, SessionCapabilities, UnsupportedCall, BIGINT,
     },
-    statement::StatementSettings,
 };
 use tiforth_host_binding::{
     cast_operands, stored, CallMetadata, CarrierSupport, Constant as WireConstant, ConstantKind,
@@ -32,10 +31,8 @@ use tiforth_host_binding::{
     WireOperand,
 };
 use tiforth_types::{
-    mysql::WireFieldType,
-    statement::{KnownSourceFlags, RawSourceFlags},
-    DecimalIntermediate, DecimalIntermediateLayout, LogicalSchema, PhysicalLayout, SqlKind,
-    SqlType,
+    mysql::WireFieldType, DecimalIntermediate, DecimalIntermediateLayout, LogicalSchema,
+    PhysicalLayout, SqlKind, SqlType,
 };
 
 /// The codes Rust TiDB's SQL readers, writers and constants convert. A call
@@ -63,7 +60,7 @@ pub fn execution_zone(zone: SessionTimeZone) -> Result<CivilTimeZone, String> {
             CivilTimeZone::fixed(offset_secs).ok_or(name)
         }
         SessionTimeZone::Named(zone) => Ok(CivilTimeZone::Named(zone)),
-        SessionTimeZone::Local => Ok(CivilTimeZone::local()),
+        SessionTimeZone::Local => Ok(CivilTimeZone::Local),
     }
 }
 
@@ -402,7 +399,7 @@ pub enum PlanRule {
     Unsupported,
     /// The call has no reader for an operand's physical layout.
     Layout,
-    /// The call needs a statement value planning does not have.
+    /// The shared binding refused a statement value.
     Statement,
 }
 
@@ -899,7 +896,7 @@ struct BindingInput {
     arguments: Vec<(ResultType, PhysicalLayout, BindingField, OperandNode)>,
     in_union: bool,
     explicit_cast_policy: Option<bool>,
-    statement: StatementSettings,
+    div_precision_increment: u8,
 }
 
 #[derive(PartialEq)]
@@ -920,7 +917,7 @@ impl BindingField {
 }
 
 impl BindingInput {
-    fn of(call: &WireCall<'_>, statement: &StatementSettings) -> Self {
+    fn of(call: &WireCall<'_>, div_precision_increment: u8) -> Self {
         Self {
             sig: call.sig.raw(),
             result: BindingField::of(&call.result),
@@ -938,7 +935,7 @@ impl BindingInput {
                 .collect(),
             in_union: matches!(call.metadata, CallMetadata::InUnion(true)),
             explicit_cast_policy: call.explicit_cast_policy,
-            statement: statement.clone(),
+            div_precision_increment,
         }
     }
 }
@@ -1479,10 +1476,10 @@ fn bind_call(
             node: operand_node(arg),
         })
         .collect::<Vec<_>>();
-    // A fitted division has a result scale below Go's scale cap. Its planned
-    // types determine the precision increment, including a session value of
-    // zero. Do not bind it against the generic planning snapshot's default.
-    let division_statement = if code == Sig::DivideDecimal {
+    // Only a DECIMAL division reads the session's precision increment. Its
+    // planned types determine it below Go's scale cap, including a session
+    // value of zero.
+    let div_precision_increment = if code == Sig::DivideDecimal {
         let [left, _] = &arguments[..] else {
             return Err(PlanRule::Arity.into());
         };
@@ -1505,15 +1502,11 @@ fn bind_call(
         if result_scale == 30 {
             return Err(PlanRule::Layout.into());
         }
-        let increment = result_scale
+        result_scale
             .checked_sub(left_scale)
-            .ok_or(PlanRule::Result)?;
-        Some(StatementSettings {
-            div_precision_increment: increment,
-            ..PLANNING.clone()
-        })
+            .ok_or(PlanRule::Result)?
     } else {
-        None
+        0
     };
     let wire_call = WireCall {
         sig,
@@ -1525,7 +1518,6 @@ fn bind_call(
         explicit_cast_policy: Some(call.cannot_convert_string_as_warning()),
         parent: None,
     };
-    let statement = division_statement.as_ref().unwrap_or(&PLANNING);
     let bind = || {
         #[cfg(test)]
         tests::BINDS.set(tests::BINDS.get() + 1);
@@ -1533,7 +1525,7 @@ fn bind_call(
             .bind_node(
                 &wire_call,
                 SessionCapabilities::default(),
-                statement,
+                div_precision_increment,
                 // Go's overflow text is rendered only when the call reports
                 // the overflow ([`OperandText`]), never while planning.
                 |_| Ok(None),
@@ -1548,7 +1540,7 @@ fn bind_call(
     };
     let bound = match bindings {
         Some(bindings) => {
-            let input = BindingInput::of(&wire_call, statement);
+            let input = BindingInput::of(&wire_call, div_precision_increment);
             match bindings.get(&input) {
                 Some(outcome) => {
                     *attempt = Attempt::Reused;
@@ -1659,26 +1651,6 @@ fn host_binding() -> HostBinding {
 }
 
 static BINDING: LazyLock<RwLock<HostBinding>> = LazyLock::new(|| RwLock::new(host_binding()));
-
-/// The planner binds a call when it builds it, before any execution
-/// snapshot exists. Binding reads the snapshot only for the statement clock,
-/// so a call that reads it stays native, as it did when TiForth took the
-/// clock as an operand.
-static PLANNING: LazyLock<StatementSettings> = LazyLock::new(|| StatementSettings {
-    flags: KnownSourceFlags::try_from_raw(RawSourceFlags {
-        sql_mode_raw: 0,
-        conversion_flags_raw: 0,
-        pushdown_flags_raw: None,
-        error_levels_raw: [0; 7],
-    })
-    .expect("empty source flags are valid"),
-    time_zone: CivilTimeZone::UTC,
-    now: None,
-    div_precision_increment: 4,
-    default_week_format: None,
-    max_allowed_packet: None,
-    block_encryption_mode: None,
-});
 
 /// Install the native overloads into the SQL planner's registry.
 pub fn install_functions(install: impl FnOnce(&mut FunctionRegistry)) {
@@ -2355,6 +2327,21 @@ mod tests {
         pub(super) static BINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    /// A statement with no flags, in UTC at the epoch.
+    fn statement() -> tiforth_functions::statement::StatementContext {
+        use tiforth_functions::statement::StatementInstant;
+        use tiforth_host_binding::{settings_from_dag, WireDagSettings};
+        let settings = settings_from_dag(&WireDagSettings {
+            flags: 0,
+            sql_mode: 0,
+            div_precision_increment: None,
+            max_allowed_packet: None,
+            time_zone: CivilTimeZone::UTC,
+            now: StatementInstant::from_unix(0, 0).unwrap(),
+        });
+        settings.unwrap().try_into().unwrap()
+    }
+
     #[test]
     fn execution_zone_keeps_named_rules_and_checks_offset_seconds() {
         let ny = chrono_tz::America::New_York;
@@ -2381,7 +2368,7 @@ mod tests {
     fn local_execution_zone_uses_the_process_rules() {
         assert_eq!(
             execution_zone(SessionTimeZone::Local),
-            Ok(CivilTimeZone::local())
+            Ok(CivilTimeZone::Local)
         );
     }
 
@@ -3464,9 +3451,7 @@ mod tests {
                 let bound = attach(std::slice::from_mut(&mut copy), input).unwrap();
                 let program = Programs::from_bound(&bound, input).unwrap();
                 let mut texts = vec![];
-                let statement =
-                    tiforth_functions::statement::StatementContext::try_from(PLANNING.clone())
-                        .unwrap();
+                let statement = statement();
                 let mut context = tiforth_functions::scalar::EvalContext {
                     statement: &statement,
                     report:
@@ -4407,10 +4392,7 @@ mod tests {
 
     #[test]
     fn resolved_multiply_real_carries_the_go_overflow_payload() {
-        use tiforth_functions::{
-            scalar::{ConditionLevel, EvalContext, KernelError},
-            statement::StatementContext,
-        };
+        use tiforth_functions::scalar::{ConditionLevel, EvalContext, KernelError};
 
         let real = |value| {
             Expression::Constant(Constant::new(
@@ -4425,7 +4407,7 @@ mod tests {
         assert_eq!(function.pb_code(), ScalarFuncSig::MultiplyReal);
         let call = planned_call(&expr);
 
-        let statement = StatementContext::try_from(PLANNING.clone()).unwrap();
+        let statement = statement();
         let mut reports = 0;
         let mut context = EvalContext {
             statement: &statement,
@@ -4434,17 +4416,7 @@ mod tests {
                 assert_eq!(level, ConditionLevel::Error);
                 assert_eq!(reported.template.mysql_code, 1690);
                 assert_eq!(&reported.template.sqlstate, b"22003");
-                assert_eq!(
-                    reported.byte_args,
-                    &[&b"DOUBLE"[..], &b"(1e+308 * 2)"[..], &b"*"[..]]
-                );
-                assert_eq!(
-                    tiforth_functions::cast::double_arithmetic_operands(reported),
-                    Some((
-                        tiforth_functions::cast::DoubleOperator::Multiply,
-                        [1e308, 2.0]
-                    ))
-                );
+                assert_eq!(reported.byte_args, &[&b"DOUBLE"[..], &b"(1e+308 * 2)"[..]]);
                 reports += 1;
                 Ok(())
             },

@@ -265,19 +265,15 @@ fn only_seed_correlation_may_restart_a_routed_producer() {
 #[test]
 fn distinct_and_limit_keep_their_host_iteration_boundaries() {
     let f = fixture();
-    // The BIGINT column removes the UNION cast. MinusInt itself is
-    // outside the catalog, so this cycle must still run natively.
-    let cycle = compare(
+    // Only 2 is new in the first round; the second gives 1 again and ends
+    // the cycle.
+    compare(
         &f,
         "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION SELECT 3-n FROM r)
         SELECT n FROM r ORDER BY n",
         &["1", "2"],
-        false,
+        true,
     );
-    assert!(cycle
-        .events
-        .iter()
-        .any(|e| e.contains("signature=minusint") && e.contains("CatalogRejected")));
     // The first round emits 2 and 3. Only 3 is new and may feed the
     // second round. The third round drains the final delta.
     let distinct = compare(
@@ -387,7 +383,7 @@ fn last_delta_must_be_filtered_before_the_addition() {
 }
 
 #[test]
-fn literal_seed_keeps_the_union_cast_native() {
+fn a_literal_seeds_union_cast_runs_in_tiforth() {
     let f = fixture();
     let sql =
         "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<5) SELECT n FROM r";
@@ -407,9 +403,14 @@ fn literal_seed_keeps_the_union_cast_native() {
     let to = cast.ret_type.as_ref().unwrap();
     assert!(cast.cast_in_union());
     assert_eq!((from.flen(), to.flen()), (20, 1));
-    let run = compare(&f, sql, &["1", "2", "3", "4", "5"], false);
-    assert!(run
-        .events
-        .iter()
-        .any(|e| e.contains("signature=castintasint") && e.contains("CatalogRejected")));
+    compare(&f, sql, &["1", "2", "3", "4", "5"], true);
+    // Under an UNSIGNED seed the UNION rule makes -5 0, as Go does
+    // (pkg/expression/builtin_cast.go:998 at 455ad14a).
+    compare(
+        &f,
+        "WITH RECURSIVE c(n,d) AS (SELECT CAST(1 AS UNSIGNED),0 UNION ALL SELECT d-5,d+1 FROM c WHERE d<1)
+        SELECT n,d FROM c ORDER BY d",
+        &["1 0", "0 1"],
+        true,
+    );
 }

@@ -6945,7 +6945,6 @@ dependencies = [
  "tidb-vardef",
  "tidb-variable",
  "tidb-vitess",
- "tiforth-collation",
  "tiforth-expression",
  "tiforth-functions",
  "tiforth-host-binding",
