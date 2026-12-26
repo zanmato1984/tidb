@@ -152,6 +152,10 @@ rounded. A value with more digits than its declaration keeps them, and its
 type is wide enough for them. A Projection output that is declared FLOAT
 stores the value as a FLOAT again.
 
+A cast to YEAR returns the BIGINT that Go evaluates: `CAST(d AS YEAR)` over a
+DATE is 20240229. A chunk stores the whole number, so an operator that reads
+it from a column reads a BIGINT too. The YEAR of a table is UNSIGNED.
+
 A binding that a cached plan keeps holds no value. Each parameter, deferred
 constant and outer column is a runtime input. Its values are read once at each
 open. An execution that gives an input another type binds the plan again. An

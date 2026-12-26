@@ -112,11 +112,23 @@ pub fn wire_field(ty: &FieldType) -> WireFieldType {
     }
 }
 
+/// The declaration of the values of type `ty`. A cast to YEAR returns a
+/// BIGINT (`CAST(d AS YEAR)` over a DATE is 20240229), and a chunk stores all
+/// of it. Only the YEAR of a table is UNSIGNED, and it fits 16 bits.
+pub fn evaluated(ty: &FieldType) -> WireField<'_> {
+    let mut field = wire(ty);
+    if ty.code() == FieldTypeCode::Year && !ty.is_unsigned() {
+        field.ty.code = i32::from(FieldTypeCode::LongLong.mysql_type());
+        field.ty.flen = 20;
+    }
+    field
+}
+
 /// The SQL type of a stored column or an evaluated value of type `ty`, by the
 /// shared wire field rules. A column that a call reads as the number of its
 /// ENUM stores the number and the name.
 pub fn field_type(ty: &FieldType) -> Option<SqlType> {
-    let mut field = wire(ty);
+    let mut field = evaluated(ty);
     field.ty.flags &= !FieldTypeFlags::ENUM_SET_AS_INT;
     TIDB_CARRIERS.check(&field).ok()?;
     field.sql_type().ok()
@@ -232,7 +244,7 @@ pub fn constant_value(
 ) -> Result<(SqlType, Scalar<'static>), String> {
     let mut encoded = Vec::new();
     wire_constant(value, &mut encoded)?
-        .value(&wire(ty))
+        .value(&evaluated(ty))
         .map_err(|error| error.to_string())
 }
 
@@ -240,7 +252,7 @@ pub fn constant_value(
 fn literal(value: &Datum, ty: &FieldType) -> Result<BoundExpression, String> {
     let mut encoded = Vec::new();
     wire_constant(value, &mut encoded)?
-        .bind(&wire(ty))
+        .bind(&evaluated(ty))
         .map_err(|error| error.to_string())
 }
 
@@ -1730,7 +1742,8 @@ fn call_nullable(function: &crate::scalar_function::ScalarFunction) -> bool {
 /// Whether a call bound with `result` returns the values its plan declares
 /// `declared`. MySQL declares a comparison as signed BIGINT. A call declared
 /// FLOAT returns the double Go evaluates, until an output narrows it
-/// ([`output`]).
+/// ([`output`]). A branch form declared YEAR returns the type of its operands,
+/// a table's YEAR or the BIGINT of a cast.
 ///
 /// Nullability is not compared. TiForth declares every input column
 /// nullable, so it can infer a nullable result where the plan declares NOT
@@ -1743,14 +1756,16 @@ fn compatible_result(result: ResultType, declared: SqlType) -> bool {
             (result.sql_type.kind, declared.kind),
             (
                 SqlKind::Boolean
+                    | SqlKind::Year { .. }
                     | SqlKind::Signed {
                         original_bits: 64,
                         ..
                     },
-                SqlKind::Signed {
-                    original_bits: 64,
-                    ..
-                }
+                SqlKind::Year { .. }
+                    | SqlKind::Signed {
+                        original_bits: 64,
+                        ..
+                    }
             ) | (SqlKind::Float64, SqlKind::Float32)
         )
 }
@@ -2484,6 +2499,11 @@ mod tests {
             // An integer its declared width does not hold.
             (Datum::Int(300), declared(Tiny), Scalar::I64(Some(300))),
             (Datum::Int(2024), declared(Year), Scalar::I64(Some(2024))),
+            (
+                Datum::Int(20_240_229),
+                declared(Year),
+                Scalar::I64(Some(20_240_229)),
+            ),
             // Go evaluates a FLOAT as a double.
             (Datum::Float32(real), declared(Float), Scalar::F64(Some(real))),
             (Datum::Real(1.1), declared(Float), Scalar::F64(Some(1.1))),
@@ -4014,6 +4034,73 @@ mod tests {
         assert_eq!(values[2], Scalar::F64(Some(9.0)));
         assert_eq!(values[3], Scalar::I64(Some(9)));
         assert!(values[4].is_null());
+    }
+
+    /// `builtinCastTimeAsIntSig` returns the number of a DATE under a YEAR
+    /// declaration too, and a chunk hands the whole number on.
+    #[test]
+    fn a_cast_to_year_returns_the_number_go_evaluates() {
+        use crate::builtin::UnfoldedBuildContext;
+        use crate::builtin_cast::build_cast_function;
+        use FieldTypeCode::{Date, LongLong, VarString, Year};
+
+        let year = FieldType::new(Year);
+        let stored = year.clone().with_added_flags(FieldTypeFlags::UNSIGNED);
+        assert_eq!(field_type(&year), Some(BIGINT));
+        assert!(matches!(
+            field_type(&stored).unwrap().kind,
+            SqlKind::Year { .. }
+        ));
+        let types = [
+            FieldType::new(Date),
+            FieldType::new(LongLong),
+            stored,
+            year.clone(),
+        ];
+        let column = |index: usize| {
+            let mut column = Column::new(index as i64 + 1, types[index].clone());
+            column.index = index as i64;
+            Expression::Column(column)
+        };
+        let cast = |argument, ty: &FieldType| {
+            build_cast_function(&UnfoldedBuildContext, argument, ty.clone()).unwrap()
+        };
+        let mut roots = [
+            cast(column(0), &year),
+            special_form("if", vec![column(1), column(2), cast(column(0), &year)]),
+            cast(column(3), &FieldType::new(VarString)),
+            column(3),
+        ];
+        let names = ["d", "b", "y", "c"];
+        let fields = [0, 1, 2, 3].map(|index| LogicalField {
+            id: index as u64 + 1,
+            name: names[index],
+            sql_type: field_type(&types[index]).unwrap(),
+            nullable: true,
+        });
+        let input = LogicalSchema::new(&fields).unwrap();
+        let bound = attach(&mut roots, input).unwrap_or_else(|refusal| panic!("{refusal}"));
+        for index in [0, 1, 3] {
+            let output = output(index, &roots[index], bound[index].clone(), &year);
+            let output = output.unwrap_or_else(|refusal| panic!("{refusal}"));
+            assert_eq!(output.result_type().sql_type, BIGINT, "output {index}");
+        }
+        let program = Programs::from_bound(&bound, input).unwrap();
+        let leap = ((2024 * 13 + 2) << 46) | (29 << 41);
+        let leap = tiforth_types::DateTimeValue::from_packed(leap, 0).unwrap();
+        for (choose, chosen) in [(0, 20_240_229), (1, 1999)] {
+            let row = [
+                Scalar::Date(leap),
+                Scalar::I64(Some(choose)),
+                Scalar::I64(Some(1999)),
+                Scalar::I64(Some(20_240_229)),
+            ];
+            let values = program.execute_row(&row).unwrap();
+            assert_eq!(values[0], Scalar::I64(Some(20_240_229)));
+            assert_eq!(values[1], Scalar::I64(Some(chosen)));
+            assert_eq!(values[2].as_bytes().unwrap(), Some(&b"20240229"[..]));
+            assert_eq!(values[3], Scalar::I64(Some(20_240_229)));
+        }
     }
 
     /// `builtinCastIntAsDecimalSig` under a DECIMAL UNSIGNED target reads a
