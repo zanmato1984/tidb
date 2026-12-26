@@ -5979,12 +5979,12 @@ pub(crate) fn build_for_explain(
 ) -> Result<(), DriverError> {
     let (target, role) = match plan {
         PhysicalPlan::Dml(root) => match root.select_plan.as_deref() {
-            Some(select) => (select, StatementRole::of_write(root)),
+            Some(select) => (select, StatementRole::WriteSource),
             None => return Ok(()),
         },
         _ => (plan, StatementRole::Query),
     };
-    let mut state = explain_build_state(ctx, role);
+    let mut state = role_build_state(ctx, role);
     build_query_tree(target, catalog, ctx, &mut state).map(drop)
 }
 
@@ -8535,12 +8535,7 @@ pub(super) fn build(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    build_root(
-        plan,
-        catalog,
-        ctx,
-        role_build_state(ctx, StatementRole::Standalone),
-    )
+    build_root(plan, catalog, ctx, query_build_state(ctx))
 }
 
 /// Query and EXPLAIN see the entire plan. Detached sub-builds and
@@ -8560,7 +8555,6 @@ fn build_root(
     ctx: &crate::StmtContext,
     mut state: BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
-    state.projection_workers_allowed = true;
     let child = build_query_tree(plan, catalog, ctx, &mut state)?;
     let output = plan_schema(plan)?;
     if output.len() != child.schema().len() {
@@ -8747,19 +8741,10 @@ pub(super) fn open_query(
         .map(|record_set| record_set.with_output_names(output_names, current_db))
 }
 
-/// The build state of a query's executor tree: the TiForth routes the
-/// statement switch gives it (#refine:#154). An EXPLAIN [ANALYZE] of the
+/// The build state of a query's executor tree. An EXPLAIN [ANALYZE] of the
 /// query builds with the same (#17 R3).
 fn query_build_state(ctx: &crate::StmtContext) -> BuildState {
     role_build_state(ctx, StatementRole::Query)
-}
-
-/// The build state of an EXPLAIN [ANALYZE] target: the TiForth routes its
-/// ordinary execution takes in `role` (#17 R3, #refine:#154).
-fn explain_build_state(ctx: &crate::StmtContext, role: StatementRole) -> BuildState {
-    let mut state = role_build_state(ctx, role);
-    state.projection_workers_allowed = true;
-    state
 }
 
 /// Go `runStmt` -> `ExecStmt.Exec` for a planned SHOW: the executor built
@@ -8794,7 +8779,7 @@ pub(crate) fn execute_for_explain(
     explain_fields: &[tidb_datatype::FieldType],
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = explain_build_state(ctx, StatementRole::Query);
+    let mut state = query_build_state(ctx);
     let mut root = build_query_tree(physical, catalog, ctx, &mut state)?;
     crate::notify_before_executor_first_run(ctx);
     let result = (|| {
@@ -8864,7 +8849,7 @@ pub(crate) fn execute_dml_source(
     visit: impl FnMut(Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = role_build_state(ctx, StatementRole::UpdateDeleteSource);
+    let mut state = role_build_state(ctx, StatementRole::WriteSource);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     let field_types = root.ret_field_types().to_vec();
@@ -8891,7 +8876,7 @@ pub(crate) fn execute_dml_source_writing(
     visit: impl FnMut(&mut SessionExtendedInfoSchema, Vec<tidb_datatype::Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = role_build_state(ctx, StatementRole::UpdateDeleteSource);
+    let mut state = role_build_state(ctx, StatementRole::WriteSource);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     let field_types = root.ret_field_types().to_vec();
@@ -8905,34 +8890,24 @@ pub(crate) fn execute_dml_source_writing(
     )
 }
 
-/// What a plan is run as: the statement role whose TiForth policy it
-/// follows (#refine:#154). The statement that plans it names it, it is cut
+/// What a plan is run as. The statement that plans it names it, it is cut
 /// for it ([`tiforth_segments`]), and every execution of the plan, cached or
-/// not, an EXPLAIN [ANALYZE] of it included, runs it in it.
+/// not, an EXPLAIN [ANALYZE] of it included, runs it in it. It decides how
+/// many tasks a Projection runs, never which engine runs an operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatementRole {
-    /// A query: every route.
+    /// A query, a SHOW, or a subquery evaluated while planning.
     Query,
-    /// `INSERT ... SELECT`'s source (Go `insertRowsFromSelect`): Projection
-    /// and Selection only (R10 `policy.dml_source`).
-    InsertSource,
-    /// A single- or multi-table UPDATE's or DELETE's read: native whatever
-    /// the switch says (R10 `policy.update_delete_source`, #refine:#195).
-    UpdateDeleteSource,
-    /// A plan its statement runs outside a query's policy (a SHOW, a scalar
-    /// subquery evaluated while planning): native (R10
-    /// `policy.standalone_build`).
-    Standalone,
+    /// The read of an INSERT, REPLACE, UPDATE or DELETE.
+    WriteSource,
 }
 
 impl StatementRole {
-    /// The role of the source a DML root's `select_plan` feeds.
-    pub(crate) fn of_write(root: &tidb_planner_core_operator_physicalop::PhysicalDmlRoot) -> Self {
-        if root.go_operator == "Insert" {
-            StatementRole::InsertSource
-        } else {
-            StatementRole::UpdateDeleteSource
-        }
+    /// Whether a Projection may run workers. Go keeps each one of a write
+    /// serial (`inInsertStmt`, `inUpdateStmt`, `inDeleteStmt`): the workers
+    /// would read the transaction's buffer while the statement writes it.
+    const fn projection_workers(self) -> bool {
+        matches!(self, Self::Query)
     }
 }
 
@@ -8941,17 +8916,10 @@ impl StatementRole {
 fn role_build_state(ctx: &crate::StmtContext, role: StatementRole) -> BuildState {
     #[cfg(not(feature = "tiforth"))]
     let _ = ctx;
-    #[cfg(feature = "tiforth")]
-    let route_policy = match role {
-        StatementRole::Query => RoutePolicy::for_statement(ctx.tiforth_enabled()),
-        StatementRole::InsertSource => RoutePolicy::for_dml_source(ctx.tiforth_enabled()),
-        StatementRole::UpdateDeleteSource | StatementRole::Standalone => RoutePolicy::default(),
-    };
-    #[cfg(not(feature = "tiforth"))]
-    let _ = role;
     BuildState {
         #[cfg(feature = "tiforth")]
-        route_policy,
+        route_policy: RoutePolicy::for_statement(ctx.tiforth_enabled()),
+        projection_workers_allowed: role.projection_workers(),
         ..BuildState::default()
     }
 }
@@ -8964,7 +8932,7 @@ pub(crate) fn build_dml_source(
     ctx: &crate::StmtContext,
 ) -> Result<Box<dyn Executor>, DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
-    let mut state = role_build_state(ctx, StatementRole::InsertSource);
+    let mut state = role_build_state(ctx, StatementRole::WriteSource);
     let root = build_with_state(physical, catalog, ctx, &mut state, RouteEdge::root())?;
     crate::notify_before_executor_first_run(ctx);
     Ok(root)

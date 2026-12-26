@@ -414,17 +414,6 @@ impl Decisions {
     }
 
     #[cfg(feature = "tiforth")]
-    fn policy_reason(&self, enabled: bool) -> Option<(&'static str, &'static str)> {
-        if self.detached_index_child {
-            Some(("R54", "policy.index_join_other_side"))
-        } else if !enabled {
-            Some(("R10", "policy.standalone_build"))
-        } else {
-            None
-        }
-    }
-
-    #[cfg(feature = "tiforth")]
     pub(super) fn eligibility(
         &mut self,
         plan: &PhysicalPlan,
@@ -453,19 +442,12 @@ impl Decisions {
                 return;
             }
         };
-        if let Some((reason, cause)) = self.policy_reason(policy.enabled) {
-            self.native(plan, reason, cause);
+        if self.detached_index_child {
+            self.native(plan, "R54", "policy.index_join_other_side");
         } else if !policy.allows(route) {
-            match policy.missing(route) {
-                Some((reason, cause)) => self.native(plan, reason, cause),
-                // A gap, under the operator's own reason (every routed
-                // operator above has one).
-                None => {
-                    if let Some(reason) = native_reason(plan) {
-                        self.native(plan, reason, "unrecorded");
-                    }
-                }
-            }
+            // Only a parallel Apply's workers narrow a statement's routes.
+            // With the switch off, that is what the row names.
+            self.native(plan, "R13", "policy.apply_worker");
         } else if !edge.admitted().contains(route) {
             let (reason, cause) = if edge.in_shuffle {
                 ("R12", "edge.shuffle")
@@ -991,14 +973,9 @@ mod tests {
     fn detached_index_children_keep_their_own_reason_in_workers() {
         let root = Decisions::default();
         let inner = root.index_other();
-        let other_side = Some(("R54", "policy.index_join_other_side"));
-        assert_eq!(inner.policy_reason(false), other_side);
-        assert_eq!(inner.worker().policy_reason(false), other_side);
-        assert_eq!(
-            root.worker().policy_reason(false),
-            Some(("R10", "policy.standalone_build"))
-        );
-        assert_eq!(root.policy_reason(true), None);
+        assert!(inner.detached_index_child);
+        assert!(inner.worker().detached_index_child);
+        assert!(!root.worker().detached_index_child);
     }
 
     #[cfg(feature = "tiforth")]

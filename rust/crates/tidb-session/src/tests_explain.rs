@@ -10978,8 +10978,7 @@ fn routes_of<T>(run: impl FnOnce() -> T) -> Vec<(String, &'static str, Option<&'
 }
 
 /// `EXPLAIN ANALYZE INSERT ... SELECT` runs the INSERT, so its source is
-/// built with the routes that INSERT takes run directly (#refine:#154): a
-/// write source's (R10), not a query's, HashAgg included.
+/// built with the routes that INSERT takes run directly (#refine:#154).
 #[test]
 fn explain_analyze_insert_select_builds_the_routes_the_insert_takes() {
     let mut session = Session::new();
