@@ -376,6 +376,73 @@ fn unsigned_decimals_are_returned_as_go_does() {
     check(&mut session, sql, "Projection", expected);
 }
 
+/// `1/3` holds nine decimals and shows four, so the product holds twelve and
+/// shows seven. A call, a condition and a group key read all twelve. The
+/// client and an aggregate's result have seven, rounded.
+#[test]
+fn a_product_keeps_the_digits_it_does_not_show() {
+    ran_natively("tests_value_types::a_product_keeps_the_digits_it_does_not_show");
+    let mut session = fixture();
+    for sql in [
+        "CREATE TABLE p (id BIGINT PRIMARY KEY, d DECIMAL(12,3))",
+        "INSERT INTO p VALUES (1, 9.989), (2, 9.989), (3, -0.005)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let sql = "SELECT 1/3, d * (1/3), IFNULL(d * (1/3), 0), d * (1/3) * 3 FROM p ORDER BY id";
+    let first: &[&str] = &["0.3333", "3.3296667", "3.3296667", "9.9890000"];
+    let last: &[&str] = &["0.3333", "-0.0016667", "-0.0016667", "-0.0050000"];
+    check(&mut session, sql, "Projection", &[first, first, last]);
+
+    // The LIMIT keeps each operator above it out of the table scan.
+    let products = "(SELECT d * (1/3) AS x, id FROM p LIMIT 5) q";
+    let sql = format!("SELECT x * 3 FROM {products} WHERE x < 3.32966667 AND id < 3");
+    for operator in ["Selection", "Projection"] {
+        check(&mut session, &sql, operator, &[&["9.9890000"], &["9.9890000"]]);
+    }
+    let sql = format!(
+        "SELECT (SELECT /*+ NO_DECORRELATE() */ q.x * 3 FROM t) FROM {products} ORDER BY id"
+    );
+    let expected: &[&[&str]] = &[&["9.9890000"], &["9.9890000"], &["-0.0050000"]];
+    check(&mut session, &sql, "Projection", expected);
+
+    let alike = "(SELECT IF(id = 2, 3.3296667, d * (1/3)) AS x FROM p WHERE id < 3 LIMIT 5) q";
+    for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
+        // The group's own x has the seven digits of a result.
+        let sql = format!(
+            "SELECT /*+ {hint} */ x, COUNT(*), SUM(x), AVG(x), MAX(x), x * 3 \
+             FROM {products} GROUP BY x ORDER BY x"
+        );
+        let expected: &[&[&str]] = &[
+            &[
+                "-0.0016667",
+                "1",
+                "-0.0016667",
+                "-0.00166666667",
+                "-0.0016667",
+                "-0.0050001",
+            ],
+            &[
+                "3.3296667",
+                "2",
+                "6.6593333",
+                "3.32966666334",
+                "3.3296667",
+                "9.9890001",
+            ],
+        ];
+        check(&mut session, &sql, operator, expected);
+        // Two values that show the same digits are two groups.
+        let sql = format!("SELECT /*+ {hint} */ x, COUNT(*) FROM {alike} GROUP BY x");
+        let expected: &[&[&str]] = &[&["3.3296667", "1"], &["3.3296667", "1"]];
+        check(&mut session, &sql, operator, expected);
+        // JSON holds the double of the digits that are shown.
+        let sql = format!("SELECT /*+ {hint} */ COUNT(DISTINCT x), JSON_ARRAYAGG(x) FROM {alike}");
+        let expected: &[&[&str]] = &[&["2", "[3.3296667, 3.3296667]"]];
+        check(&mut session, &sql, operator, expected);
+    }
+}
+
 /// A column of a UNION or of a derived table that is only NULL has the type
 /// NULL.
 #[test]
