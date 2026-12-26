@@ -10381,6 +10381,7 @@ name = "tidb-tiforth-statement"
 version = "0.0.0"
 dependencies = [
  "tidb-memory",
+ "tidb-sqlkiller",
  "tidb-vardef",
  "tidb-variable",
  "tiforth-memory",

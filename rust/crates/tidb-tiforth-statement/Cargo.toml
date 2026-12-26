@@ -22,4 +22,5 @@ tikv-jemalloc-sys = { version = "=0.7.1", optional = true }
 
 [dev-dependencies]
 tidb-memory = { path = "../tidb-memory", features = ["test-util"] }
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-vardef = { path = "../tidb-vardef" }
