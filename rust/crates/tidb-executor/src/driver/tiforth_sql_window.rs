@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::driver::physical_builder::tiforth_routes::{
-    decline_as, note_unknown_expr_type, OrDecline,
+    decline_as, OrDecline,
 };
 use broken_pipeline::{BpResult, OpOutput, PipeOperator, TaskContext, ThreadId};
 use std::cmp::Ordering;
@@ -13,7 +13,7 @@ use tiforth_functions::window::{
     RangeBoundOverflow, RangeOffset, RangeOffsetOp, RangeOffsetValue,
 };
 use tiforth_host_binding::{
-    frame_geometry, window_function, Decline, ExprTypeId, RejectedValueText, WindowFunction,
+    frame_geometry, window_function, ExprTypeId, RejectedValueText, WindowFunction,
     WireBoundKind, WireFrame, WireFrameBound, WireFrameKind,
 };
 use tiforth_operator::{
@@ -354,10 +354,6 @@ impl WindowBinding {
             },
         ) {
             Ok(function) => function,
-            Err(Decline::UnknownExprType(raw)) => {
-                note_unknown_expr_type(raw);
-                return None;
-            }
             Err(_) => return decline_as("R46", "window.function_signature"),
         };
         let (function, output) = match function {

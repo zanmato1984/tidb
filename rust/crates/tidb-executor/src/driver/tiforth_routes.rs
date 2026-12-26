@@ -99,30 +99,16 @@ pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option
     None
 }
 
-/// Preserve an unknown expression type until the executor actually opens.
-#[cfg(feature = "tiforth")]
-pub(super) fn note_unknown_expr_type(raw: i32) {
-    if noting() {
-        note_as("R57", format!("unknown_expr_type:{raw}"));
-    }
-}
-
 /// Notes the binder's `refusal` of an `operator` (`projection`, `selection`,
 /// ...) under the inventory reason of its kind: `<operator>.catalog:<signature>`
 /// for a call the TiForth catalog refused, else `<operator>.<refusal>[:<rule>]`.
 #[cfg(feature = "tiforth")]
 pub(super) fn note_refusal(operator: &str, refusal: &tidb_expr::tiforth_binding::Refusal) {
-    use tidb_expr::tiforth_binding::{PlanRule, Refusal};
+    use tidb_expr::tiforth_binding::Refusal;
     if !noting() {
         return;
     }
     let reason = match refusal {
-        Refusal::CallNotPlanned(_, PlanRule::UnknownScalar(raw)) => {
-            return note_as("R57", format!("unknown_scalar:{raw}"));
-        }
-        Refusal::CallNotPlanned(_, PlanRule::UnknownExprType(raw)) => {
-            return note_unknown_expr_type(*raw);
-        }
         Refusal::FieldType(_) => "R24",
         Refusal::CallNotPlanned(..) | Refusal::CatalogRejected(..) => "R26",
         Refusal::DeferredConstant(_)
@@ -952,26 +938,13 @@ mod tests {
 
     #[cfg(feature = "tiforth")]
     #[test]
-    fn unknown_ids_are_noted_once_without_opening_an_executor() {
+    fn a_refusal_is_noted_once_without_opening_an_executor() {
         use tidb_expr::tiforth_binding::{PlanRule, Refusal, Site};
         let ((), rows) = capture::rows(|| {
-            let refuse = |rule| {
-                note_refusal(
-                    "projection",
-                    &Refusal::CallNotPlanned(Site::UNLOCATED, rule),
-                )
-            };
-            refuse(PlanRule::UnknownScalar(i32::MIN));
-            assert_eq!(
-                declined(),
-                Some((Some("R57"), Cow::Borrowed("unknown_scalar:-2147483648")))
+            note_refusal(
+                "projection",
+                &Refusal::CallNotPlanned(Site::UNLOCATED, PlanRule::Unspecified),
             );
-            refuse(PlanRule::UnknownExprType(-1));
-            assert_eq!(
-                declined(),
-                Some((Some("R57"), Cow::Borrowed("unknown_expr_type:-1")))
-            );
-            refuse(PlanRule::Unspecified);
             assert_eq!(
                 declined(),
                 Some((

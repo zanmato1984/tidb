@@ -213,7 +213,6 @@ pub(super) fn native_projection(
 fn selection_stage(id: i32, predicate: Vec<BoundExpression>) -> FragmentStage {
     let operator = StageOperator::Selection {
         predicate,
-        batched: true,
     };
     FragmentStage::new(id, operator)
 }

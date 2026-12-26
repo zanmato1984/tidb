@@ -188,7 +188,6 @@ enum Planning {
 /// | session function capabilities (user variables, digest lookup) | snapshot | A call needing an absent service does not bind. |
 /// | page budget (the statement not registered with the memory arbitrator) | snapshot | Without it a route takes no page (R16). |
 /// | memory quota | snapshot | Below the default quota no Projection folds over a key-only COUNT. |
-/// | statement settings TiForth evaluates under | snapshot | Settings TiForth cannot take keep every node native. |
 /// | `tidb_hash_join_v2` | snapshot | It decides which HashJoin child the shared pool pulls (R12). |
 /// | chunk RPC (`tikv-client.enable-chunk-rpc`) | snapshot | Off, no route reads pages (R16). |
 /// | COUNT route test mode | snapshot | It refuses the HashAgg route (R31). |
@@ -208,7 +207,6 @@ pub(super) struct CutInputs {
     capabilities: tiforth_functions::scalar::SessionCapabilities,
     page_budget: bool,
     default_quota: bool,
-    statement_settings: bool,
     hash_join_v2: bool,
     chunk_rpc: bool,
     count_mode: tiforth_sql_count::Mode,
@@ -252,7 +250,6 @@ impl CutInputs {
             capabilities: tiforth_sql_projection::session_capabilities(ctx),
             page_budget: ctx.statement_memory().allows_tiforth_page_budget(),
             default_quota: quota <= 0 || quota >= tidb_memory::DEF_MEM_QUOTA_QUERY,
-            statement_settings: tiforth_sql_projection::statement_settings_valid(ctx),
             hash_join_v2: tidb_planner::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
                 .session
                 .use_hash_join_v2,
@@ -1005,15 +1002,6 @@ impl Cutter<'_> {
         }
         if let Err(refusal) = context.admits() {
             return refuse(refusal);
-        }
-        if !self.inputs.statement_settings {
-            return Ok((
-                Decision::Native(
-                    operator.reason(),
-                    tiforth_routes::Cause::Owned(format!("{}.statement_settings", operator.name())),
-                ),
-                None,
-            ));
         }
         let child = only_child(plan)?;
         // An index join's inner fragment reads the task's reader; the chain

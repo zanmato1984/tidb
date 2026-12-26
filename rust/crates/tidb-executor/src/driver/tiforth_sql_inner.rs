@@ -286,7 +286,7 @@ impl Expressions {
                     StageOperator::Projection { .. } => Operator::Projection(
                         binding.compile_projection(at, input, charges.memory[at].clone())?,
                     ),
-                    StageOperator::Selection { predicate, .. } => {
+                    StageOperator::Selection { predicate } => {
                         Operator::Selection(binding.over_input(at, input, |input| {
                             selection_pipe::SelectionPlan::compile(predicate, input)
                         })?)

@@ -291,7 +291,6 @@ struct StageOutput {
 enum StageOperator {
     Selection {
         predicate: Vec<BoundExpression>,
-        batched: bool,
     },
     /// OFFSET and count: the fragment runs one task and stops reading once
     /// it is satisfied.
@@ -513,7 +512,6 @@ enum PlannedOperator {
     },
     Selection {
         predicate: Vec<BoundExpression>,
-        batched: bool,
     },
 }
 
@@ -625,9 +623,8 @@ impl PlannedBinding {
         };
         Ok(match (&self.operator, plan) {
             (PlannedOperator::Projection { outputs }, None) => projection(outputs.clone()),
-            (PlannedOperator::Selection { predicate, batched }, None) => StageOperator::Selection {
+            (PlannedOperator::Selection { predicate }, None) => StageOperator::Selection {
                 predicate: predicate.clone(),
-                batched: *batched,
             },
             (
                 PlannedOperator::Projection { outputs },
@@ -646,7 +643,7 @@ impl PlannedBinding {
                 )
             }
             (
-                PlannedOperator::Selection { predicate, batched },
+                PlannedOperator::Selection { predicate },
                 Some((PhysicalPlan::Selection(selection), ctx)),
             ) => {
                 let mode = selection_mode(ctx, &selection.conditions);
@@ -655,7 +652,6 @@ impl PlannedBinding {
                         .iter()
                         .map(|bound| bound.clone().with_evaluation_mode(mode))
                         .collect(),
-                    batched: *batched,
                 }
             }
             _ => {
@@ -1071,9 +1067,9 @@ impl std::fmt::Debug for PlannedBinding {
                 "outputs",
                 &outputs.iter().map(|(name, _)| name).collect::<Vec<_>>(),
             ),
-            PlannedOperator::Selection { predicate, batched } => binding
-                .field("predicates", &predicate.len())
-                .field("batched", batched),
+            PlannedOperator::Selection { predicate } => {
+                binding.field("predicates", &predicate.len())
+            }
         };
         binding
             .field("output_schema", &self.output_schema)
@@ -1150,12 +1146,6 @@ pub(super) fn plan_projection(
         &mut slots.parameters,
         declared,
     )
-}
-
-/// Whether TiForth can take the settings `ctx`'s statement evaluates under
-/// (`statement_context`).
-pub(super) fn statement_settings_valid(ctx: &crate::StmtContext) -> bool {
-    statement_context(ctx).is_ok()
 }
 
 /// The TiForth session services this statement can bind.
@@ -1571,7 +1561,6 @@ pub(super) fn plan_selection(
     else {
         return Ok(None);
     };
-    let batched = tidb_expr::evaluator::vectorizable(filters);
     let mode = selection_mode(ctx, filters);
     let Some(predicate) = bind_predicate(
         input_schema,
@@ -1589,7 +1578,7 @@ pub(super) fn plan_selection(
     };
     Ok(Some(PlannedBinding {
         requirements: FunctionRequirements::default(),
-        operator: PlannedOperator::Selection { predicate, batched },
+        operator: PlannedOperator::Selection { predicate },
         // The Selection's output is its input columns, under the plan's
         // nullability (`bind_predicate` checks they are the child's).
         output_schema: Arc::new(with_plan_nullability(
@@ -1769,33 +1758,23 @@ impl Binding {
 
     /// Whether the Selection at stage `at` hands up its survivors in row
     /// order, one per handoff: under a Projection, where its predicate or
-    /// one of the Projections above it may report a condition; else where
-    /// its native SelectionExec is not batched.
+    /// one of the Projections above it may report a condition.
     fn row_ordered(&self, at: usize) -> bool {
         let mut projections = self.stages[at..]
             .iter()
             .filter(|stage| stage.is_projection())
             .peekable();
-        match &self.stages[at].operator {
-            StageOperator::Selection { batched, .. } if projections.peek().is_none() => !batched,
-            selection => {
-                selection.may_report() || projections.any(|stage| stage.operator.may_report())
-            }
-        }
+        projections.peek().is_some()
+            && (self.stages[at].operator.may_report()
+                || projections.any(|stage| stage.operator.may_report()))
     }
 
     /// The Selection stage whose native SelectionExec fills its parent's
     /// chunk across its child's chunks, under the ProjectionExecs above it
     /// too (whose Next hands that chunk up as it is): the writer fills its
-    /// chunk across pages as that one does. One that is not batched hands
-    /// up one row per Next instead.
+    /// chunk across pages as that one does.
     fn filling_selection(&self) -> Option<usize> {
-        let top = self.stages.iter().rposition(FragmentStage::is_selection)?;
-        matches!(
-            self.stages[top].operator,
-            StageOperator::Selection { batched: true, .. }
-        )
-        .then_some(top)
+        self.stages.iter().rposition(FragmentStage::is_selection)
     }
 
     /// The rows the members' source and then each member hand up in all, where
@@ -1863,7 +1842,7 @@ impl Binding {
         };
         match (&selection.operator, &projection.operator) {
             (
-                StageOperator::Selection { predicate, .. },
+                StageOperator::Selection { predicate },
                 StageOperator::Projection { outputs, .. },
             ) => Some((selection, predicate, outputs)),
             _ => None,

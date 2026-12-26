@@ -963,46 +963,6 @@ fn dml_source_policy_takes_only_projection_and_selection() {
     assert_eq!(RoutePolicy::for_dml_source(false).routes(), RouteSet::EMPTY);
 }
 
-/// Settings TiForth cannot evaluate under keep every node native, each with
-/// its cause: the statement runs as it does without TiForth.
-#[test]
-fn invalid_statement_settings_keep_every_node_native() {
-    const PROJECTION: (&str, &str, &str) = ("Projection", "R18", "projection.statement_settings");
-    const SELECTION: (&str, &str, &str) = ("Selection", "R19", "selection.statement_settings");
-    let fixture = Fixture::new();
-    for (sql, expected) in [
-        ("SELECT a + 1 FROM t", vec![PROJECTION]),
-        ("SELECT * FROM t WHERE a > 5", vec![SELECTION]),
-        (
-            "SELECT v + w FROM t WHERE a > 5",
-            vec![PROJECTION, SELECTION],
-        ),
-    ] {
-        let ctx = fixture
-            .ctx(Tune::default())
-            .with_week_and_division_scale(-1, 4)
-            .with_tiforth_enabled(true);
-        let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
-            panic!("not a query: {sql}")
-        };
-        let mut plan =
-            crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = query_build_state_with(&ctx, ALL_ON);
-        let (built, routes) = capture::rows(|| build_root(&plan, &fixture.catalog, &ctx, state));
-        drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
-        let mut native: Vec<_> = routes
-            .iter()
-            .filter_map(|row| {
-                let (reason, cause) = row.reason.as_ref()?;
-                Some((row.operator.as_str(), *reason, cause.as_ref()))
-            })
-            .collect();
-        native.sort();
-        assert_eq!(native, expected, "{sql}");
-    }
-}
-
 #[test]
 fn the_host_switch_is_independent_across_sessions_and_stable_within_a_statement() {
     let a = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 42);

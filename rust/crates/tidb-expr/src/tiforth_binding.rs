@@ -237,10 +237,6 @@ pub enum PlanRule {
     Unplanned,
     /// The call has no protobuf signature.
     Unspecified,
-    /// A scalar signature outside the protocol version known to the binder.
-    UnknownScalar(i32),
-    /// An expression type outside the protocol version known to the binder.
-    UnknownExprType(i32),
     /// castRealAsString of a FLOAT formats as float32; TiForth binds only DOUBLE.
     FloatAsString,
     /// A result or argument field type is missing or not carried.
@@ -1262,9 +1258,9 @@ fn deferred(
     code: ScalarFuncSig,
     operands: &[Option<Cow<'_, FieldType>>],
 ) -> PlanRefusal {
-    let Some(name) = ScalarSig::from_raw(code as i32).name() else {
-        return declined(code, Decline::UnknownScalar(code as i32));
-    };
+    let name = ScalarSig::from_raw(code as i32)
+        .name()
+        .expect("TiForth names every signature of the protocol");
     if !FunctionRegistry::new().contains(name) {
         return declined(
             code,
@@ -1521,10 +1517,13 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
         Decline::Catalog(RegistryError::Standard(error)) => {
             return PlanRefusal::Catalog(Arc::new(error));
         }
-        Decline::UnknownScalar(raw) | Decline::Catalog(RegistryError::UnknownScalar(raw)) => {
-            PlanRule::UnknownScalar(raw)
+        // Both sides are built from one protocol, which
+        // `tiforth_knows_every_protocol_number` checks.
+        Decline::UnknownScalar(_)
+        | Decline::UnknownExprType(_)
+        | Decline::Catalog(RegistryError::UnknownScalar(_)) => {
+            unreachable!("TiForth planning of {}: {decline}", code.as_str_name())
         }
-        Decline::UnknownExprType(raw) => PlanRule::UnknownExprType(raw),
         Decline::Catalog(_) => {
             return PlanRefusal::Catalog(Arc::new(UnsupportedCall::unavailable(
                 code.as_str_name(),
@@ -2473,24 +2472,21 @@ mod tests {
     use tiforth_types::LogicalField;
 
     #[test]
-    fn unknown_wire_ids_keep_their_domain_and_signed_number() {
-        let refuse = |cause| declined(ScalarFuncSig::PlusInt, cause);
-        assert!(matches!(
-            refuse(Decline::UnknownScalar(-1)),
-            PlanRefusal::Host(PlanRule::UnknownScalar(-1))
-        ));
-        assert!(matches!(
-            refuse(Decline::Catalog(RegistryError::UnknownScalar(i32::MIN))),
-            PlanRefusal::Host(PlanRule::UnknownScalar(i32::MIN))
-        ));
-        assert!(matches!(
-            refuse(Decline::UnknownExprType(-1)),
-            PlanRefusal::Host(PlanRule::UnknownExprType(-1))
-        ));
-        assert!(matches!(
-            refuse(Decline::Unspecified),
-            PlanRefusal::Host(PlanRule::Unspecified)
-        ));
+    fn tiforth_knows_every_protocol_number() {
+        use tidb_proto::tipb::ExprType;
+        use tiforth_host_binding::ExprTypeId;
+        for raw in -1..=20_000 {
+            assert_eq!(
+                ScalarSig::from_raw(raw).is_known(),
+                ScalarFuncSig::try_from(raw).is_ok(),
+                "scalar signature {raw}"
+            );
+            assert_eq!(
+                ExprTypeId::from_raw(raw).is_known(),
+                ExprType::try_from(raw).is_ok(),
+                "expression type {raw}"
+            );
+        }
     }
 
     thread_local! {

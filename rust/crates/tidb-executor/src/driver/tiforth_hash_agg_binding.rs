@@ -9,7 +9,7 @@ use tidb_expr::tiforth_binding::{field_type, nullable, result_type};
 use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_functions::aggregate::{AggregateCall, GroupConcat};
 use tiforth_host_binding::{
-    bind_aggregate, AggregateArgument, AggregateBinding, AggregateMode, Decline, ExprTypeId,
+    bind_aggregate, AggregateArgument, AggregateBinding, AggregateMode, ExprTypeId,
     WireAggregate,
 };
 use tiforth_operator::{
@@ -341,10 +341,6 @@ fn resolve_column(
         };
         let binding = match bind_aggregate(&aggregate, groups, division_increment) {
             Ok(binding) => binding,
-            Err(Decline::UnknownExprType(raw)) => {
-                tiforth_routes::note_unknown_expr_type(raw);
-                return None;
-            }
             Err(_) => {
                 tiforth_routes::note(format!(
                     "aggregate.call:{}",
