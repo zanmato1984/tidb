@@ -627,14 +627,6 @@ fn plan_unplanned_call(expr: &mut Expression) -> bool {
         Ok(planned) => planned,
         Err(error) => unreachable!("{error}"),
     };
-    // An executor's copy of a parameter plans while its statement executes.
-    #[cfg(any(test, feature = "test-util"))]
-    if let Err(refusal) = &planned {
-        if function.args.iter().any(carries_detached_parameter) {
-            let rule = refusal_rule(refusal);
-            trace_execution(&format!("copy-refused\t{rule}\t{}", function.func_name));
-        }
-    }
     let executes = matches!(&planned, Ok(_) | Err(PlanRefusal::Host(PlanRule::Operand)));
     function.tiforth_executions = bindings.filter(|_| executes);
     function.tiforth_call = Some(planned);
@@ -713,13 +705,6 @@ fn plan_execution_call(expr: &mut Expression, statement: &dyn Columns) -> Result
         if !function.tiforth_for_execution
             && !matches!(refusal, PlanRefusal::Host(PlanRule::Operand))
         {
-            #[cfg(any(test, feature = "test-util"))]
-            trace_execution(&format!(
-                "skip\t{}\t{}\t{}",
-                refusal_rule(refusal),
-                function.func_name,
-                statement.context_id()
-            ));
             return Ok(false);
         }
     }
@@ -731,21 +716,6 @@ fn plan_execution_call(expr: &mut Expression, statement: &dyn Columns) -> Result
     );
     let mut attempt = Attempt::None;
     let planned = plan_call_for(function, Some(statement), Some(&bindings), &mut attempt)?;
-    #[cfg(any(test, feature = "test-util"))]
-    trace_execution(&format!(
-        "{}\t{}>{}\t{}\t{}\t{:p}\t{}",
-        match attempt {
-            Attempt::None => "host",
-            Attempt::Bound => "bind",
-            Attempt::Reused => "reuse",
-        },
-        call_outcome(function.tiforth_call.as_ref()),
-        call_outcome(Some(&planned)),
-        function.func_name,
-        statement.context_id(),
-        Arc::as_ptr(&bindings),
-        bindings.len(),
-    ));
     function.tiforth_call = Some(planned);
     function.tiforth_for_execution = true;
     #[cfg(any(test, feature = "tiforth-plan-check"))]
@@ -799,15 +769,6 @@ impl ExecutionBindings {
             .iter()
             .find(|(bound, _)| bound == input)
             .map(|(_, outcome)| outcome.clone())
-    }
-
-    /// How many bindings it keeps.
-    #[cfg(any(test, feature = "test-util"))]
-    fn len(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
     }
 
     fn insert(&self, input: BindingInput, outcome: &BindingOutcome) {
@@ -877,62 +838,6 @@ impl BindingInput {
             explicit_cast_policy: call.explicit_cast_policy,
             statement: statement.clone(),
         }
-    }
-}
-
-/// Test builds only (`test-util`): with `TIDB_TIFORTH_EXECUTION_TRACE`
-/// naming a file, one line for each call an execution plans: `bind` when it
-/// called the shared binding, `reuse` when an earlier execution's binding
-/// served it, `host` when the host refused it first, each with the outcome
-/// it had and the one it has now, the statement's context, the call's
-/// shared bindings ([`ExecutionBindings`]) and how many they keep now;
-/// `skip` for each call it leaves with the cached plan's refusal; `unbuilt`
-/// and `internal` for each call [`unbuilt_call`] or [`internal_error`]
-/// decides; and `copy-refused` for each call over a parameter an executor's
-/// copy refuses ([`plan_unplanned`]). Each line ends with the test that ran
-/// it, so a run counts them (#refine:#172).
-#[cfg(any(test, feature = "test-util"))]
-fn call_outcome(call: Option<&PlannedCall>) -> String {
-    match call {
-        None => "Unplanned".to_owned(),
-        Some(Ok(_)) => "Ok".to_owned(),
-        Some(Err(refusal)) => refusal_rule(refusal),
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn carries_detached_parameter(expr: &Expression) -> bool {
-    match expr {
-        Expression::Constant(c) => c.detached_parameter,
-        Expression::ScalarFunction(call) => call.args.iter().any(carries_detached_parameter),
-        _ => false,
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn refusal_rule(refusal: &PlanRefusal) -> String {
-    match refusal {
-        PlanRefusal::Catalog(_) => "Catalog".to_owned(),
-        PlanRefusal::Host(rule) => format!("{rule:?}"),
-    }
-}
-
-#[cfg(any(test, feature = "test-util"))]
-fn trace_execution(line: &str) {
-    use std::io::Write;
-    let Some(path) = std::env::var_os("TIDB_TIFORTH_EXECUTION_TRACE") else {
-        return;
-    };
-    let test = std::env::args()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .unwrap_or_default();
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = file.write_all(format!("{line}\t{test}\n").as_bytes());
     }
 }
 
@@ -1139,8 +1044,6 @@ fn unbuilt_call(
     );
     match cached {
         Err(PlanRefusal::Catalog(unsupported)) if unsupported.cause().is_none() => {
-            #[cfg(any(test, feature = "test-util"))]
-            trace_execution(&format!("unbuilt\t{unbuilt:?}\t{}", call.func_name));
             Ok(Err(PlanRefusal::Catalog(unsupported)))
         }
         _ => internal_error(call, &format!("{unbuilt:?}")),
@@ -1391,8 +1294,6 @@ fn internal_error(
     call: &crate::scalar_function::ScalarFunction,
     what: &str,
 ) -> Result<PlannedCall, String> {
-    #[cfg(any(test, feature = "test-util"))]
-    trace_execution(&format!("internal\t{what}\t{}", call.func_name));
     let error = format!(
         "TiForth planning of {} for an execution: {what}",
         call.func_name

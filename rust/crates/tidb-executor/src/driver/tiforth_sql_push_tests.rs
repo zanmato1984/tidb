@@ -1890,7 +1890,7 @@ fn push_range_error_waits_for_peer_read_in_its_read_step() {
         let sibling = parent.coprocessor_request_cancellation();
         let statement = executor.statement.clone();
         statement.renew_coprocessor_worker_scope();
-        let memory = tidb_tiforth_statement::bind(&statement).unwrap();
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
         let (_, _, schema, _) = executor.fragment(&memory, Arc::default()).unwrap();
         let projection = executor.projection_id;
         for source in &executor.sources {
@@ -2704,7 +2704,7 @@ fn push_two_tasks_peer_cancellation_cannot_replace_original_bp_error() {
     let (mut executor, _, _) = scripted_reader();
     executor.dop = 2;
     let statement = executor.statement.clone();
-    let memory = tidb_tiforth_statement::bind(&statement).unwrap();
+    let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
     // The Selection's own error for an input without its column.
     let (selection, _, _, _) = executor.fragment(&memory, Arc::default()).unwrap();
     let invalid = Arc::new(RecordBatch::new_empty(Arc::new(ArrowSchema::empty())));
@@ -2833,7 +2833,7 @@ fn push_two_tasks_native_read_error_wins_over_running_peer_cancellation() {
     // cancellation and not BP's "TiDB native input failed".
     let (executor, _, _) = scripted_reader();
     let statement = executor.statement.clone();
-    let memory = tidb_tiforth_statement::bind(&statement).unwrap();
+    let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
     let expected = crate::driver::DriverError::from(native_failure()).to_mysql_error();
     for _ in 0..10 {
         let (selection, projection, schema, _) =

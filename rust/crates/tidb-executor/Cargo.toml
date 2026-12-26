@@ -14,7 +14,7 @@ autotests = false
 # It also carries the HashJoin route's host-parity switches
 # (`TIFORTH_HASHJOIN_FAIL_BUILD`, `_FORCE_SPILL`, `_SPILL_TARGET`) and the
 # statement allocator's hooks they arm (#216).
-tiforth-count-test = ["tiforth", "tidb-expr/test-util", "tidb-tiforth-statement/test-util"]
+tiforth-count-test = ["tiforth", "tidb-tiforth-statement/test-util"]
 tiforth-product-hash-agg = ["dep:arrow-data"]
 tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
 tiforth = [

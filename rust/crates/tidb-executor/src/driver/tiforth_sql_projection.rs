@@ -4682,20 +4682,6 @@ impl NativeRead for FragmentRead {
             input.input_eof = true;
             return Ok(None);
         }
-        // Only the TCP proof installs this gate. Pause a later native
-        // input outside BP, without changing when the writer flushes.
-        if self.label == "FilterProjection" && input.reads == 64 {
-            if let Some(gate) = std::env::var_os("TIFORTH_TEST_CLIENT_BATCH_GATE") {
-                std::fs::File::open(gate)
-                    .and_then(|file| file.lock_shared())
-                    .map_err(|e| ExecError::internal(format!("client batch gate: {e}")))?;
-                sql_proof_trace!(
-                    "TiForth SQL FilterProjection client_batch_gate {} before_read={}",
-                    self.ids,
-                    input.reads + 1
-                );
-            }
-        }
         if input.chunk.is_none() {
             let chunk = input
                 .child_chunks

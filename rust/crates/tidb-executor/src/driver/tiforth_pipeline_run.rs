@@ -6,12 +6,10 @@
 
 use std::future::{poll_fn, Future};
 use std::marker::PhantomData;
-use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Poll, Waker};
-use std::time::{Duration, Instant};
 
 use broken_pipeline::{
     compile, CompileError, Pipeline, PipelineExec, PipelineTypes, Pipelinexe, SharedAwaiter,
@@ -124,45 +122,9 @@ pub(super) trait DispatchHost<T: PipelineTypes>: GroupWait<T::Error> + Sync {
 #[derive(Default)]
 pub(super) struct PipelineRun {
     wake: Arc<WakeSlot>,
-    cpu_slice: Option<CpuSlice>,
-}
-
-#[derive(Clone, Copy)]
-struct CpuSlice {
-    steps: NonZeroUsize,
-    duration: Duration,
-}
-
-impl CpuSlice {
-    fn run(self, mut step: impl FnMut() -> TaskStatus) -> TaskStatus {
-        let start = Instant::now();
-        let mut status = step();
-        for _ in 1..self.steps.get() {
-            if !matches!(status, TaskStatus::Continue) || start.elapsed() >= self.duration {
-                break;
-            }
-            status = step();
-        }
-        status
-    }
 }
 
 impl PipelineRun {
-    /// Allow a CPU worker to run consecutive ready steps within this dispatch.
-    /// The host admits one job for the slice. The driver checks cancellation
-    /// before each BP callback. The worker returns after either limit. The time limit is
-    /// checked between callbacks, so the last callback may extend beyond it.
-    /// Yield and Blocked immediately return control to the normal scheduler.
-    /// The default driver submits one step at a time.
-    // Unused by TiDB, which runs the default one-step dispatch.
-    #[allow(dead_code)]
-    pub(super) fn with_cpu_time_slice(steps: NonZeroUsize, duration: Duration) -> Self {
-        Self {
-            cpu_slice: Some(CpuSlice { steps, duration }),
-            ..Self::default()
-        }
-    }
-
     pub(super) fn notifier(&self) -> GroupNotify {
         self.wake.notifier()
     }
@@ -204,7 +166,6 @@ impl PipelineRun {
             notify,
         });
         let driver = Driver {
-            cpu_slice: self.cpu_slice,
             host,
             context,
             control: Arc::clone(&control),
@@ -279,7 +240,6 @@ impl PipelineRun {
 }
 
 struct Driver<'a, T: PipelineTypes, H, C> {
-    cpu_slice: Option<CpuSlice>,
     host: &'a H,
     context: Arc<TaskContext<T>>,
     control: Arc<Control<T::Error, C>>,
@@ -416,17 +376,9 @@ where
                     let context = Arc::clone(&self.context);
                     let control = Arc::clone(&self.control);
                     let step = make_step(id);
-                    let slice = match (hint, lane) {
-                        (TaskHintType::Cpu, TaskHintType::Cpu) => self.cpu_slice,
-                        _ => None,
-                    };
                     *slot = Slot::Running(Box::pin(self.host.dispatch(lane, move || {
                         // Each callback enters the same admission, cancellation and panic boundary.
-                        let invoke = || control.invoke(|| step(&context));
-                        match slice {
-                            Some(slice) => slice.run(invoke),
-                            None => invoke(),
-                        }
+                        control.invoke(|| step(&context))
                     })));
                 }
                 let Slot::Running(run) = slot else { continue };

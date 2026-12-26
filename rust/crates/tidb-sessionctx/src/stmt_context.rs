@@ -6705,12 +6705,6 @@ impl StmtContext {
             .len()
     }
 
-    /// Detail slots available to this statement's local diagnostic handler.
-    #[must_use]
-    pub fn remaining_warning_slots(&self) -> usize {
-        MAX_WARNING_COUNT.saturating_sub(self.warning_count())
-    }
-
     /// Go `StatementContext.TruncateWarnings`: drops the warnings recorded
     /// after the first `start`, for work that is redone from that point.
     pub fn truncate_warnings(&self, start: usize) {

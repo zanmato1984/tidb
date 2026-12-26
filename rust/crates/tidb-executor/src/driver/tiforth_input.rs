@@ -3,17 +3,12 @@
 use std::sync::Arc;
 
 use super::super::tiforth_route_stats::Inlet;
-#[cfg(feature = "tiforth-product-hash-agg")]
 use super::super::tiforth_sql_projection;
-#[cfg(feature = "tiforth-product-hash-agg")]
 use super::product::Error as HashAggError;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field, Schema};
-#[cfg(not(feature = "tiforth-product-hash-agg"))]
-use grouped_count_probe::hashagg::HashAggError;
 use tidb_chunk::chunk::Chunk;
-#[cfg(feature = "tiforth-product-hash-agg")]
 use tidb_datatype::FieldType;
 use tidb_tiforth_statement::input_sites;
 use tiforth_memory::{BitmapLayout, HostMemory, ScalarLayout, SiteId};
@@ -29,7 +24,6 @@ enum Layout {
         argument: Option<usize>,
     },
     /// The native field types (`Input::typed`).
-    #[cfg(feature = "tiforth-product-hash-agg")]
     Native(Arc<[FieldType]>),
 }
 
@@ -59,8 +53,7 @@ impl Input {
         nullable: bool,
         argument: Option<usize>,
     ) -> Self {
-        let carrier = cfg!(feature = "tiforth-product-hash-agg") || nullable;
-        let mut fields = vec![Field::new("key", DataType::Int64, carrier)];
+        let mut fields = vec![Field::new("key", DataType::Int64, true)];
         if argument.is_some() {
             fields.push(Field::new("argument", DataType::Int64, true));
         }
@@ -78,7 +71,6 @@ impl Input {
     /// Native chunks converted under the aggregate's bound input `schema`,
     /// whose every field is nullable (`input_fields_from`), so each page
     /// takes its NULLs from the chunk (`input_page`).
-    #[cfg(feature = "tiforth-product-hash-agg")]
     pub(super) fn typed(memory: HostMemory, schema: Arc<Schema>, native: Arc<[FieldType]>) -> Self {
         Self {
             memory,
@@ -87,7 +79,6 @@ impl Input {
         }
     }
 
-    #[cfg(feature = "tiforth-product-hash-agg")]
     pub(super) fn schema(&self) -> Arc<Schema> {
         self.schema.clone()
     }
@@ -105,7 +96,6 @@ impl Input {
                 bitmap,
                 argument,
             } => inlet.convert_in(|| self.key_page(chunk, *slot, *bitmap, *argument)),
-            #[cfg(feature = "tiforth-product-hash-agg")]
             Layout::Native(native) => {
                 // The schema is built once at bind time; each page is
                 // converted under that `Arc<Schema>`, so the per-page cost
@@ -141,11 +131,8 @@ impl Input {
                     dest.fill(0);
                     continue;
                 }
-                // Only the probe build declares the key field NOT NULL;
-                // under TiForth a chunk with a NULL key has a bitmap.
-                #[cfg(not(feature = "tiforth-product-hash-agg"))]
-                return Err(HashAggError::InvalidInput("unexpected null COUNT key"));
-                #[cfg(feature = "tiforth-product-hash-agg")]
+                // The key field is nullable, so a chunk with a NULL key has a
+                // bitmap.
                 return Err(HashAggError::Protocol("COUNT key page without a bitmap"));
             }
             dest.copy_from_slice(&row.get_int64(key_slot).to_ne_bytes());
@@ -171,12 +158,8 @@ impl Input {
             };
             columns.push(Arc::new(Int64Array::new(keys, validity)));
         }
-        let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns).map_err(|e| {
-            #[cfg(not(feature = "tiforth-product-hash-agg"))]
-            return HashAggError::from_source(Arc::new(e));
-            #[cfg(feature = "tiforth-product-hash-agg")]
-            return HashAggError::Arrow(e);
-        })?;
+        let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)
+            .map_err(HashAggError::Arrow)?;
         Ok(Arc::new(batch))
     }
 

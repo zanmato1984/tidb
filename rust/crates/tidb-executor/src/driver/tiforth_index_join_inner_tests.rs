@@ -12,7 +12,6 @@ use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
-use tidb_sessionctx::explain_format::ExplainFormat;
 
 const OFF: &[Route] = &[];
 
@@ -862,64 +861,6 @@ fn early_close_and_kill_return_every_instance() {
                 "{name} {end:?}: {off:?}"
             );
             assert_eq!((on.finished, off.finished), (0, 0), "{name} {end:?}");
-        }
-    }
-}
-
-/// Prints each probe statement's plan, rows and route events with the
-/// routes off and on (evidence; not an assertion).
-#[test]
-#[ignore = "evidence printer: run with --nocapture"]
-fn index_join_inner_probe() {
-    let fixture = Fixture::new();
-    let sqls: Vec<String> = std::env::var("INDEX_JOIN_PROBE_SQL")
-        .map(|sql| sql.split(";;").map(str::to_owned).collect())
-        .unwrap_or_else(|_| CASES.iter().map(|case| case.1.to_owned()).collect());
-    for sql in sqls {
-        println!("==== {sql}");
-        let ctx = fixture.ctx(SMALL, crate::StatementMemory::default());
-        if let Ok(tidb_ast::Stmt::Query(query)) = ctx.parse(&sql) {
-            if let tidb_ast::QueryStmt::Select(select) = &*query {
-                match crate::explain_select_stmt(
-                    select,
-                    &fixture.catalog,
-                    "test",
-                    &ctx,
-                    ExplainFormat::Brief,
-                ) {
-                    Ok((_, plan)) => {
-                        for row in plan {
-                            println!(
-                                "plan| {}",
-                                row.iter().map(text).collect::<Vec<_>>().join(" | ")
-                            );
-                        }
-                    }
-                    Err(error) => println!("explain error: {error:?}"),
-                }
-            }
-        }
-        for (arm, grants) in [("off", OFF), ("on", ON)] {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fixture.run(&sql, grants)
-            }));
-            let Ok(run) = result else {
-                println!("[{arm}] panicked");
-                continue;
-            };
-            println!(
-                "[{arm}] rows={:?} tasks={} routed={}",
-                run.rows,
-                run.task_readers(),
-                run.routed_tasks(None)
-            );
-            for event in run
-                .events
-                .iter()
-                .filter(|event| event.starts_with("TiForth SQL index join"))
-            {
-                println!("[{arm}] event| {event}");
-            }
         }
     }
 }

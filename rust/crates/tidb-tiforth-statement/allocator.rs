@@ -538,14 +538,6 @@ pub fn host_parity_take_refusal(statement: &StatementMemory) -> Option<(SiteId, 
     sites.pop()
 }
 
-/// Bind an unarbitrated grouped COUNT without host spill actions.
-pub fn bind(statement: &StatementMemory) -> Result<tiforth_memory::HostMemory, MemoryError> {
-    if !statement.allows_tiforth_serial_budget() {
-        return Err(MemoryError::Denied);
-    }
-    bind_page(statement)
-}
-
 /// Allocate stateless selection or projection pages under the native budget policy.
 pub fn bind_page(statement: &StatementMemory) -> Result<tiforth_memory::HostMemory, MemoryError> {
     bind_with_owner(statement, Owner::Statement)
@@ -1026,7 +1018,7 @@ mod tests {
     fn native_quota_and_retired_statement() {
         let stmt =
             StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
-        let host = bind(&stmt).unwrap();
+        let host = bind_page(&stmt).unwrap();
         let request = RetainedLayout::new(1031, 64, 0).unwrap();
         let block = host.try_allocate(request, SITE).unwrap();
         // SAFETY: this is the live Jemalloc block returned above.
@@ -1057,7 +1049,7 @@ mod tests {
         let limited =
             StatementMemory::new(class as i64, OomAction::Cancel, 7).with_tmp_storage_on_oom(false);
         assert!(matches!(
-            bind(&limited).unwrap().try_allocate(request, SITE),
+            bind_page(&limited).unwrap().try_allocate(request, SITE),
             Err(MemoryError::Denied)
         ));
         assert!(limited.check().is_err());
@@ -1074,7 +1066,7 @@ mod tests {
         each: usize,
         request: RetainedLayout,
     ) -> (Vec<tiforth_memory::HostAllocation>, usize, usize) {
-        let host = bind(stmt).unwrap();
+        let host = bind_page(stmt).unwrap();
         let barrier = Barrier::new(threads);
         let refused_seen = std::sync::atomic::AtomicBool::new(false);
         let granted = std::sync::Mutex::new(Vec::new());
@@ -1130,7 +1122,7 @@ mod tests {
         let class = {
             let stmt =
                 StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
-            let block = bind(&stmt).unwrap().try_allocate(request, SITE).unwrap();
+            let block = bind_page(&stmt).unwrap().try_allocate(request, SITE).unwrap();
             let class = stmt.stmt_tracker().bytes_consumed();
             drop(block);
             class
@@ -1184,7 +1176,7 @@ mod tests {
         let request = RetainedLayout::new(2048, 64, 0).unwrap();
         for _ in 0..64 {
             let stmt = session.statement().with_tmp_storage_on_oom(false);
-            let owner = bind(&stmt).unwrap().try_allocate(request, SITE).unwrap();
+            let owner = bind_page(&stmt).unwrap().try_allocate(request, SITE).unwrap();
             let barrier = Barrier::new(2);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
@@ -1622,7 +1614,7 @@ mod tests {
         let stmt = StatementMemory::new(64, OomAction::Cancel, id).with_tmp_storage_on_oom(false);
         let request = RetainedLayout::new(1031, 64, 0).unwrap();
         assert!(matches!(
-            bind(&stmt).unwrap().try_allocate(request, SITE),
+            bind_page(&stmt).unwrap().try_allocate(request, SITE),
             Err(MemoryError::Denied)
         ));
         stmt

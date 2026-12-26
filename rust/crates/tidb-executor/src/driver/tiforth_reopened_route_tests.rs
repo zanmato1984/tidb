@@ -20,7 +20,6 @@
 use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
-use tidb_sessionctx::explain_format::ExplainFormat;
 
 #[path = "tiforth_cte_tests.rs"]
 mod tiforth_cte_tests;
@@ -511,71 +510,6 @@ fn route_roots_write_their_close_records() {
                 closed.import_ns > 0 && closed.export_ns > 0,
                 "{sql}: {closed:?}"
             );
-        }
-    }
-}
-
-/// Prints each probe statement's route table, rows and route events with
-/// the routes off and on (evidence for #35; not an assertion).
-#[test]
-#[ignore = "evidence printer: run with --nocapture"]
-fn reopened_routes_probe() {
-    let fixture = Fixture::new();
-    let parallel = std::env::var("REOPENED_PROBE_PARALLEL").as_deref() == Ok("on");
-    let sqls: Vec<String> = std::env::var("REOPENED_PROBE_SQL")
-        .map(|sql| sql.split(";;").map(str::to_owned).collect())
-        .unwrap_or_else(|_| CASES.iter().map(|case| case.1.to_owned()).collect());
-    for sql in sqls {
-        println!("==== {sql}");
-        let ctx = fixture.apply_ctx(parallel);
-        if let Ok(tidb_ast::Stmt::Query(query)) = ctx.parse(&sql) {
-            if let tidb_ast::QueryStmt::Select(select) = &*query {
-                match crate::explain_select_stmt(
-                    select,
-                    &fixture.catalog,
-                    "test",
-                    &ctx,
-                    ExplainFormat::Brief,
-                ) {
-                    Ok((_, plan)) => {
-                        for row in plan {
-                            println!(
-                                "plan| {}",
-                                row.iter().map(text).collect::<Vec<_>>().join(" | ")
-                            );
-                        }
-                    }
-                    Err(error) => println!("explain error: {error:?}"),
-                }
-            }
-        }
-        for (arm, grants) in [("off", OFF), ("wa", WINDOW_STREAM_AGG), ("all", ALL_ON)] {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                fixture.run_apply(&sql, grants, parallel)
-            }));
-            let Ok(run) = result else {
-                println!("[{arm}] panicked");
-                continue;
-            };
-            if arm == "wa" {
-                for entry in &run.table {
-                    println!(
-                        "table| {}{} allowed={:?} open={:?}",
-                        "  ".repeat(entry.depth),
-                        entry.plan,
-                        entry.allowed,
-                        entry.edge.open
-                    );
-                }
-            }
-            println!("[{arm}] rows={:?}", run.rows);
-            for event in run
-                .events
-                .iter()
-                .filter(|event| event.starts_with("TiForth") || event.starts_with("open_plan "))
-            {
-                println!("[{arm}] event| {event}");
-            }
         }
     }
 }

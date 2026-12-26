@@ -1976,7 +1976,7 @@ fn sql_cases() {
     .unwrap();
 }
 
-#[cfg(feature = "tiforth-product-hash-agg")]
+#[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "replay with the archived SQL input and dedicated native temporary storage"]
 fn native_hash_agg_spill() {
@@ -2021,7 +2021,7 @@ fn native_hash_agg_spill() {
     .unwrap();
 }
 
-#[cfg(feature = "tiforth-product-hash-agg")]
+#[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run separate switch processes with the 513-group storage fixture"]
 fn native_hash_agg_spill_pending_kill() {
