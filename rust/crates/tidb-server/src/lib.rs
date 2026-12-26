@@ -653,12 +653,3 @@ pub(crate) use tidb_logutil::zap_stack;
 
 #[cfg(test)]
 mod tiforth_external_udf_sql;
-
-#[cfg(test)]
-mod tiforth_digest_native_sql;
-
-#[cfg(test)]
-mod tiforth_digest_socket_sql;
-
-#[cfg(test)]
-mod tiforth_digest_session_sql;

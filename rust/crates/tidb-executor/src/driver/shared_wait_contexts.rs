@@ -19,10 +19,10 @@ use tidb_sessionctx::advisory_lock_state::{
 use tidb_sqlkiller::KillSignal;
 use tidb_txnkv::rpc::UnaryCancellation;
 use tiforth_expression::{CompiledExpressions, LocalHost, RowInvocation};
-use tiforth_functions::scalar::{EvalBudget, EvalProgress};
+use tiforth_functions::scalar::{EvalBudget, EvalProgress, RowResources};
 use tiforth_types::LogicalSchema;
 
-use super::{install, AdvisoryLockError, Arc, Mutex, NativeFunctionContext, RowResources, Scalar};
+use super::{install, AdvisoryLockError, Arc, Mutex, NativeFunctionContext, Scalar};
 
 const LOCK: &str = "shared-wait-context";
 const DEADLINE: Duration = Duration::from_secs(10);

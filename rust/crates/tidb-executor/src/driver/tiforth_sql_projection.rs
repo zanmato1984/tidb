@@ -883,9 +883,8 @@ pub(super) enum FragmentReopen {
 /// (#refine:#189). A Projection over a Selection, or over a Limit without
 /// OFFSET over a Selection, over a TiKV reader the fragment can read
 /// directly runs the push route when the statement's policy takes it
-/// (`push`) and nothing reopens it; `lowest_edge` is the Selection's edge,
-/// on which it builds its second reader. A fragment with a Limit runs one
-/// task. Records the segment's route receipt.
+/// (`push`) and nothing reopens it. A fragment with a Limit runs one task.
+/// Records the segment's route receipt.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lower_fragment(
     members: &[FragmentMember<'_>],
@@ -893,8 +892,6 @@ pub(super) fn lower_fragment(
     reopen: Option<FragmentReopen>,
     push: bool,
     chain_cut: Option<&'static str>,
-    lowest_edge: RouteEdge,
-    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     state: &mut BuildState,
 ) -> Result<Box<dyn Executor>, DriverError> {
@@ -939,51 +936,17 @@ pub(super) fn lower_fragment(
             && parameters.is_empty()
             && !ctx.is_prepared_execution()
             && binding.can_push();
-        if let Some(first) = push
-            .then(|| push_reader(selection, child.as_mut()))
-            .flatten()
-        {
-            let unordered_full_scan = push_limit.is_none() && first.tiforth_full_handle_scan();
+        if push && pushes_reader(selection, child.as_mut()) {
             let native_workers =
                 super::native_projection_workers(root, output.max_chunk_size(), ctx, state);
             let native = super::tiforth_tasks::tiforth_tasks(
                 super::tiforth_tasks::NativeWorkers::Projection(native_workers),
             );
-            let (dop, ordered) = if unordered_full_scan
-                && std::env::var("TIFORTH_EXPERIMENT_SQL_COMPUTE_DOP").as_deref() == Ok("2")
-            {
-                (2, false)
-            } else {
-                (native.tasks.get(), native.ordered)
-            };
-            let split_range = matches!(
-                std::env::var("TIFORTH_EXPERIMENT_SQL_SINGLE_RANGE").as_deref(),
-                Ok("off")
-            );
-            let second = if unordered_full_scan && split_range {
-                let reader_plan = only_child(selection)?;
-                let reader_edge = child_edge(
-                    selection,
-                    reader_plan,
-                    Role::RouteReader,
-                    lowest_edge,
-                    RouteSet::EMPTY,
-                );
-                let mut other = build_with_state(reader_plan, catalog, ctx, state, reader_edge)?;
-                let same_scan = other
-                    .union_scan_reader()
-                    .and_then(|r| r.downcast_ref())
-                    .is_some_and(|r| first.same_tiforth_full_scan(r));
-                same_scan.then_some(other)
-            } else {
-                None
-            };
             let mut executor = tiforth_sql_push::executor(
                 binding,
                 child,
-                second,
-                dop,
-                ordered,
+                native.tasks.get(),
+                native.ordered,
                 native_workers,
                 output,
                 ctx,
@@ -1417,17 +1380,13 @@ fn bind_projection_traced(
     }))
 }
 
-fn push_reader<'a>(
-    plan: &PhysicalPlan,
-    child: &'a mut dyn Executor,
-) -> Option<&'a mut crate::table_reader::TableReaderExecutor> {
-    if !reads_pushable_scan(plan) {
-        return None;
-    }
-    let native = child
-        .union_scan_reader()?
-        .downcast_mut::<crate::table_reader::TableReaderExecutor>()?;
-    native.supports_tiforth_input().then_some(native)
+/// Whether the push route can read `child`, the reader below `plan`.
+fn pushes_reader(plan: &PhysicalPlan, child: &mut dyn Executor) -> bool {
+    reads_pushable_scan(plan)
+        && child
+            .union_scan_reader()
+            .and_then(|reader| reader.downcast_ref::<crate::table_reader::TableReaderExecutor>())
+            .is_some_and(|reader| reader.supports_tiforth_input())
 }
 
 /// Whether the push route can read the reader below `plan` directly.

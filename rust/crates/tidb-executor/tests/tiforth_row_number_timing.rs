@@ -148,10 +148,7 @@ const CHUNK: usize = 512;
 const INSERT_BATCH: usize = 2048;
 /// Rows sharing each ORDER BY value `o` of `range_json`'s partitions.
 const RANGE_PEERS: usize = 4;
-const TRACE_CONTROLS: [&str; 2] = [
-    "TIFORTH_EXPERIMENT_SQL_UDF",
-    "TIFORTH_EXPERIMENT_SQL_SESSION_TRACE",
-];
+const TRACE_CONTROLS: [&str; 1] = ["TIFORTH_EXPERIMENT_SQL_SESSION_TRACE"];
 
 /// A fixed 64-bit mixer (SplitMix64's finalizer) over a row's `id` and its
 /// ROW_NUMBER: a checksum term that changes when a row gets another number.

@@ -2,8 +2,7 @@
 use serde_json::{json, Value};
 use std::{env, fs, path::Path};
 use tidb_datatype::Datum;
-use tidb_executor::StmtOutput;
-use tidb_expr::tiforth_scalar::counts;
+use tidb_executor::{stmt_ctx_build::StmtCtxSession, StmtOutput};
 use tidb_session::{Session, StmtResult};
 
 // The lib test's process allocator is the one host_parity_legacy_cursor.rs
@@ -35,16 +34,11 @@ fn rows_as_text(rows: Vec<Vec<Datum>>) -> Vec<Vec<Option<String>>> {
 }
 
 fn record(session: &mut Session, scenario: &str, phase: &str, id: &str, sql: &str) -> Option<u16> {
-    let before = counts();
-    eprintln!("UDF6_BEGIN {scenario}/{phase}/{id}");
+    session
+        .session_memory_ref()
+        .set_route_statement(Some(format!("{scenario}/{phase}/{id}:1").into()));
     let result = session.run_with_columns(sql);
-    let after = counts();
-    eprintln!("UDF6_END {scenario}/{phase}/{id}");
-    let delta: [usize; 4] = std::array::from_fn(|index| {
-        after[index]
-            .checked_sub(before[index])
-            .expect("monotonic counter")
-    });
+    session.session_memory_ref().set_route_statement(None);
     let warnings = if phase == "setup" {
         None
     } else {
@@ -99,7 +93,6 @@ fn record(session: &mut Session, scenario: &str, phase: &str, id: &str, sql: &st
             "sql": sql,
             "output": output,
             "warnings": warnings,
-            "counters": delta,
         })
     );
     error

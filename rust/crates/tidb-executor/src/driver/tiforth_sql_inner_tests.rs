@@ -111,7 +111,7 @@ fn fixture(statement: &crate::StatementMemory) -> (Binding, ExecutorMeta) {
         .with_client(Arc::new(cop));
     let ctx = crate::StmtContext::for_query_with_memory(statement.clone())
         .with_txn_store(Box::new(store));
-    let (binding, _, _, meta) = native_projection(&ctx, false);
+    let (binding, _, meta) = native_projection(&ctx);
     (binding, meta)
 }
 
@@ -894,7 +894,7 @@ mod child_chunk_draws {
             page_schema(LogicalSchema::new(&fields).unwrap())
         };
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
-        let outlet = Outlet::new(3, Proof::Off, Arc::default());
+        let outlet = Outlet::new(3, Arc::default());
         source.open(&statement, 2).unwrap();
         let mut rows = 0;
         while let Some(page) = source.read(&schema, &memory, &statement, &outlet).unwrap() {

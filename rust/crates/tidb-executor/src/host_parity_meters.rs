@@ -2363,7 +2363,7 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
         route.events
     );
     let group = format!(
-        "TiForth SQL Push group projection={} dop=1 ranges=1",
+        "TiForth SQL Push group projection={} dop=1",
         route.window
     );
     assert_eq!(

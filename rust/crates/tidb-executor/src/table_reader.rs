@@ -930,44 +930,8 @@ impl TableReaderExecutor {
             && self.range_rebuild.is_none()
     }
 
-    /// The catalog binding already requires a hidden row handle. Split only
-    /// its full, unordered signed range.
-    pub(crate) fn tiforth_full_handle_scan(&self) -> bool {
-        use tidb_datatype::Datum;
-        let [range] = self.ranges.as_slice() else {
-            return false;
-        };
-        self.supports_tiforth_input()
-            && !self.is_common_handle
-            && !self.desc
-            && self.by_items.is_empty()
-            && matches!(range.low_val.as_slice(), [Datum::Int(i64::MIN)])
-            && matches!(range.high_val.as_slice(), [Datum::Int(i64::MAX)])
-            && !range.low_exclude
-            && !range.high_exclude
-    }
-
-    pub(crate) fn same_tiforth_full_scan(&self, other: &Self) -> bool {
-        other.tiforth_full_handle_scan()
-            && self.physical_table_id == other.physical_table_id
-            && self.start_ts == other.start_ts
-            && self.schema_version == other.schema_version
-    }
-
-    pub(crate) fn assign_tiforth_half(&mut self, upper: bool) {
-        debug_assert!(self.tiforth_full_handle_scan());
-        // Fixed experiment boundary, before native Open encodes the KV keys.
-        let pivot = tidb_datatype::Datum::Int(256);
-        let range = &mut self.ranges[0];
-        if upper {
-            range.low_val[0] = pivot;
-        } else {
-            range.high_val[0] = pivot;
-            range.high_exclude = true;
-        }
-    }
-
-    /// Both readers share one generation of coprocessor request cancellation.
+    /// The reader's requests, a reopened one's included, share the scope of
+    /// `scoped`: one cancellation stops them.
     pub(crate) fn scope_tiforth_push_reads(
         &mut self,
         scoped: &crate::StmtContext,

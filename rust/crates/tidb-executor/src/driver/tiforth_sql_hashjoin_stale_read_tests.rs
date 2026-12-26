@@ -90,7 +90,8 @@ impl Drop for JoinResponse {
 }
 
 fn inner_join(ctx: &crate::StmtContext) -> Box<dyn Executor> {
-    let (_, left, right, meta) = native_projection(ctx, true);
+    let (_, left, meta) = native_projection(ctx);
+    let (_, right, _) = native_projection(ctx);
     let input = InputBinding {
         schema: Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -120,7 +121,7 @@ fn inner_join(ctx: &crate::StmtContext) -> Box<dyn Executor> {
     };
     let BuiltJoin::Delegated(join) = executor(
         binding,
-        [left, right.unwrap()],
+        [left, right],
         meta,
         ctx,
         3,

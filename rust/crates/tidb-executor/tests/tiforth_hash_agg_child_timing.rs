@@ -111,10 +111,7 @@ use tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage;
 const ROWS: usize = 65_536;
 const CHUNK: usize = 512;
 const INSERT_BATCH: usize = 2048;
-const TRACE_CONTROLS: [&str; 2] = [
-    "TIFORTH_EXPERIMENT_SQL_UDF",
-    "TIFORTH_EXPERIMENT_SQL_SESSION_TRACE",
-];
+const TRACE_CONTROLS: [&str; 1] = ["TIFORTH_EXPERIMENT_SQL_SESSION_TRACE"];
 
 #[inline(always)]
 fn mix(a: u64, b: u64) -> u64 {

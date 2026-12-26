@@ -77,16 +77,6 @@ enum Stage {
     Projection,
 }
 
-impl Stage {
-    #[cfg(test)]
-    fn name(self) -> &'static str {
-        match self {
-            Self::Selection => "selection",
-            Self::Projection => "projection",
-        }
-    }
-}
-
 struct MeasuredPipe {
     inner: SharedPipeOp<TiForthTypes>,
     stage: Stage,
@@ -142,12 +132,6 @@ impl PipeOperator<TiForthTypes> for MeasuredPipe {
             return Ok(OpOutput::PipeSinkNeedsMore);
         }
         let input_rows = input.as_ref().map(|batch| batch.len());
-        #[cfg(test)]
-        let _scope = tiforth_functions::scalar::host_parity_binding::pipe(
-            self.stage.name(),
-            task,
-            self.inner.as_ref(),
-        );
         let output = self.inner.pipe(ctx, task, input)?;
         self.record(task, input_rows, &output);
         Ok(output)
@@ -222,11 +206,6 @@ pub(super) fn pipes(
             counts.limit_rows = Some(0);
             counts.limit_bound = Some(bound.get());
         }
-    }
-    #[cfg(test)]
-    {
-        tiforth_functions::scalar::host_parity_binding::register("selection", selection.as_ref());
-        tiforth_functions::scalar::host_parity_binding::register("projection", projection.as_ref());
     }
     let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = vec![Arc::new(MeasuredPipe {
         inner: selection,

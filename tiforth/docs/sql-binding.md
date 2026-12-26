@@ -203,25 +203,8 @@ The host attaches its already-bound expressions. Reporting expressions keep
 their existing execution paths. The result outlet belongs to the host. It
 holds one accepted Arrow batch. A producer with another batch parks on the
 ready-task pool until the writer frees that slot. Writer calls consume accepted
-rows, including any remainder of a batch. Each open creates a cancellation scope shared by its readers. A KILL on the active statement signals this scope while the
-writer is idle. Close cancels a pending read before joining the producer.
+rows, including any remainder of a batch. Each open creates a cancellation
+scope for its reader. A KILL on the active statement signals this scope while
+the writer is idle. Close cancels a pending read before joining the producer.
 An upstream read or compute error follows any batch already accepted by the
 outlet. Closing the result or explicitly cancelling a query can discard it.
-
-### Concurrent ranges behind one source
-
-For an unordered full scan of a table with a signed hidden row handle and no
-LIMIT, the push adapter can open two native TableReaders on the same statement
-snapshot. The experiment splits the handle domain at 256: the lower reader
-excludes the pivot and the upper reader includes it. This fixed split makes
-the boundary reproducible. Restricted scans and queries with LIMIT keep their
-single reader. A plan that requires ordered storage reads stays native.
-
-The BP data task group still runs at DOP 1. The source requests one page from
-each active reader on TiDB I/O workers. It hands pages to the single compute
-task, retaining at most one additional ready page after delivery. It starts
-another refill only after those pages have been consumed. The result writer
-continues to drain the same bounded outlet. On close, query cancellation or a
-read error, admitted reads retire before the host releases their resources.
-
-The in-process test inspects all 448 physical handles. It runs an unlimited SELECT with two BP tasks over one reader and then over two disjoint physical ranges. For each layout the host trace accounts for delivered pages and both tasks reaching EOF. The next LIMIT on the same catalog and store opens a serial group.

@@ -15,8 +15,6 @@ use tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage;
 use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::{SessionMemory, StatementMemory};
 
-#[path = "host_parity_bounded_history.rs"]
-pub(crate) mod bounded_history;
 #[path = "host_parity_concurrent_locate.rs"]
 mod concurrent_locate;
 #[path = "host_parity_declared_receipt.rs"]
@@ -1483,96 +1481,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         result["result"]["count_switch"] = json!(setting);
     }
     result
-}
-
-// Keep the historical SELECT text and projection. Request two compute
-// tasks and two ranges, and record the executor the planner actually opens.
-#[test]
-#[ignore = "run by the SQL host harness with isolated process settings"]
-fn selection_with_two_tasks_requested() {
-    let requested = env::var("TIFORTH_EXPERIMENT_SQL_COMPUTE_DOP").unwrap();
-    assert_eq!(requested, "2");
-    let single_range = env::var("TIFORTH_EXPERIMENT_SQL_SINGLE_RANGE").unwrap();
-    assert_eq!(single_range, "off");
-    let enabled = env::var("TIDB_TIFORTH_ENABLED").unwrap() == "on" && cfg!(feature = "tiforth");
-    let specs = read_fixture("TIFORTH_UNIT_FIXTURES");
-    let mut results = json!({});
-    for spec in specs.as_array().unwrap() {
-        let id = spec["id"].as_str().unwrap();
-        if !matches!(id, "selection/where_00" | "selection/where_nested_local") {
-            continue;
-        }
-        let mut fixture = Fixture::new();
-        fixture.setup(spec);
-        let ctx = fixture.ctx(spec);
-        let sql = spec["sql"].as_str().unwrap();
-        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-        collect_query(
-            sql,
-            &fixture,
-            &ctx,
-            false,
-            &mut fields,
-            &mut rows,
-            &mut chunks,
-        )
-        .unwrap();
-        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        // Without ORDER BY, two tasks return their rows in either order.
-        let sorted = |mut rows: Vec<Value>| {
-            rows.sort_by_cached_key(Value::to_string);
-            rows
-        };
-        let expected = spec["go"]["rows"].as_array().unwrap();
-        assert_eq!(sorted(rows.clone()), sorted(expected.clone()), "{id}");
-        let physical_opens = || events.iter().filter_map(|e| e.strip_prefix("open_plan "));
-        assert_eq!(
-            physical_opens()
-                .filter(|e| e.contains("::selection::SelectionExec<"))
-                .count(),
-            usize::from(!enabled),
-            "{id}: native Selection opens: {events:?}"
-        );
-        let expected_shared: &[&str] = if enabled { &["Push"] } else { &[] };
-        check_shared_opens(&events, expected_shared, id);
-        let diagnostics: Vec<_> = ctx
-            .take_warnings()
-            .iter()
-            .map(|warning| json!([warning.level, warning.code(), warning.message()]))
-            .collect();
-        ctx.statement_memory().finish_statement();
-        results[id] = json!({"sql":sql, "requested_tasks":requested, "single_range":single_range,
-            "fields":fields, "rows":rows, "chunks":chunks, "events":events, "diagnostics":diagnostics});
-
-        // The statement's order comes from the read alone, which the push
-        // route's two tasks would lose.
-        let ctx = fixture.ctx(spec);
-        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-        collect_query(
-            &format!("{sql} ORDER BY _tidb_rowid"),
-            &fixture,
-            &ctx,
-            false,
-            &mut fields,
-            &mut rows,
-            &mut chunks,
-        )
-        .unwrap();
-        ctx.statement_memory().finish_statement();
-        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-        assert_eq!(rows, *expected, "{id}: ordered read");
-        let has = |suffix: &str| events.iter().any(|event| event.ends_with(suffix));
-        assert!(!has(" Sort") && !has("::SqlPush"), "{id}: {events:?}");
-        assert_eq!(has("::SqlFragment"), enabled, "{id}: {events:?}");
-    }
-    assert_eq!(results.as_object().unwrap().len(), 2);
-    fs::write(
-        env::var("TIFORTH_UNIT_RESULT").unwrap(),
-        serde_json::to_vec(&results).unwrap(),
-    )
-    .unwrap();
 }
 
 #[test]

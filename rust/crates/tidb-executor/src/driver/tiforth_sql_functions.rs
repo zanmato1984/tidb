@@ -1,8 +1,5 @@
 //! Install Rust TiDB's SQL resolvers and the state supplied at Projection open.
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock},
-};
+use std::sync::{Arc, Mutex};
 
 use tidb_expr::{
     scalar_function::ScalarFunction,
@@ -13,14 +10,13 @@ use tidb_exprctx::Columns;
 use tidb_sessionctx::{advisory_lock_state::AdvisoryLockError, AdvisoryLockAcknowledgement};
 use tiforth_functions::scalar::{
     BindingRequest, BoundCall, Determinism, FunctionRequirements, KernelError, RegisteredScalar,
-    RegistryError, ResultType, RowCallProgress, RowResources, Scalar, ScalarCallAcknowledgement,
+    RegistryError, ResultType, RowCallProgress, Scalar, ScalarCallAcknowledgement,
     ScalarCallCompletion, ScalarCallContext, ScalarCallFuture, SessionCapabilities, SessionEffect,
 };
 
 const VARIABLES: SessionCapabilities = SessionCapabilities::service(0);
 const LAST_ID: SessionCapabilities = SessionCapabilities::service(1);
 const LOCKS: SessionCapabilities = SessionCapabilities::service(2);
-const DIGEST_LOOKUP: SessionCapabilities = SessionCapabilities::service(3);
 
 pub(super) type NativeFunctionContext = tiforth_scalar::NativeFunctionContext<crate::StmtContext>;
 
@@ -56,16 +52,13 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
             .cloned()
             .ok_or_else(unsupported)
     };
-    let trace = tiforth_scalar::trace_sample_calls();
     let registered = match kind {
         Crc32 => RegisteredScalar::synchronous(
             Determinism::Deterministic,
             arguments,
             result,
             FunctionRequirements::default(),
-            move |args, _, _| {
-                tiforth_scalar::crc32(args.next().ok_or(KernelError::Arity)?, result, trace)
-            },
+            move |args, _, _| tiforth_scalar::crc32(args.next().ok_or(KernelError::Arity)?, result),
         ),
         PreviousLastId | SetLastId | AdvisoryAccess => {
             let function = function()?;
@@ -81,7 +74,7 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 requirements,
                 move |args, _, context| {
                     let host = state(context)?;
-                    tiforth_scalar::invoke_native(kind, &function, result, args, &host.ctx, trace)
+                    tiforth_scalar::invoke_native(kind, &function, result, args, &host.ctx)
                         .map_err(|error| map_error(host, error))
                 },
             )
@@ -138,24 +131,6 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 requirements,
                 move |args, active, context| {
                     start_lock(state(context)?, &function, args, active)
-                        .map(RowCallProgress::Pending)
-                },
-            )
-        }
-        DecodeDigest => {
-            let requirements = FunctionRequirements::new(DIGEST_LOOKUP, Independent, true);
-            RegisteredScalar::resumable(
-                Determinism::MayVary,
-                arguments,
-                result,
-                requirements,
-                move |args, _, context| {
-                    let resources = context.resources.ok_or(KernelError::MissingHostMemory)?;
-                    let first = args.next().ok_or(KernelError::Arity)?;
-                    let second = args.next();
-                    let len = 1 + usize::from(second.is_some());
-                    let arguments = [first, second.unwrap_or(Scalar::I64(None))];
-                    start_digest(state(context)?, &arguments[..len], result, resources)
                         .map(RowCallProgress::Pending)
                 },
             )
@@ -222,9 +197,6 @@ pub(super) fn capabilities(ctx: &crate::StmtContext) -> SessionCapabilities {
     if ctx.user_vars().is_some() {
         capabilities = capabilities.union(VARIABLES);
     }
-    if digest_address().is_some() {
-        capabilities = capabilities.union(DIGEST_LOOKUP);
-    }
     capabilities
 }
 
@@ -265,56 +237,6 @@ fn start_lock<'a>(
             Err(failure) => lock_failure(failure, &error),
         }
     }))
-}
-
-fn start_digest(
-    host: &mut NativeFunctionContext,
-    arguments: &[Scalar<'_>],
-    result: ResultType,
-    resources: &RowResources,
-) -> Result<ScalarCallFuture, KernelError> {
-    use crate::tiforth_digest_socket::DigestSocket;
-    use std::{future::poll_fn, time::Duration};
-    use tokio::runtime::{Builder, Runtime};
-
-    let address = digest_address().ok_or(KernelError::MissingStatementContext)?;
-    let socket = DigestSocket::new(address, Duration::from_secs(30))
-        .map_err(|_| KernelError::MissingStatementContext)?;
-    let mut job = crate::tiforth_digest_call::start_digest_read(
-        socket, arguments, result, &host.ctx, resources,
-    )
-    .map_err(|error| match error {
-        NativeScalarError::Kernel(error) => error,
-        NativeScalarError::Native(error) => {
-            *host.error.lock().unwrap() = Some(error.to_mysql_error());
-            KernelError::DiagnosticSink
-        }
-    })?;
-    // The synchronous SQL session may execute on a regular OS thread.
-    // A shared reactor supplies readiness while BP retains and polls the
-    // actual job. Dropping that job also drops the in-flight socket.
-    static REACTOR: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
-    let reactor = REACTOR
-        .get_or_init(|| {
-            Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_io()
-                .enable_time()
-                .build()
-        })
-        .as_ref()
-        .map_err(|_| KernelError::MissingStatementContext)?;
-    Ok(Box::pin(poll_fn(move |cx| {
-        let _scope = reactor.enter();
-        job.as_mut().poll(cx)
-    })))
-}
-
-fn digest_address() -> Option<SocketAddr> {
-    std::env::var("TIFORTH_EXPERIMENT_SQL_DIGEST_IO")
-        .ok()?
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]

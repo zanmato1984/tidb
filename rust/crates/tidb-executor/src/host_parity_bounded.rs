@@ -5,9 +5,6 @@ use std::{env, fs, sync::Arc};
 use tidb_execdetails::ruv2_metrics::RUV2Metrics;
 
 #[cfg(feature = "tiforth")]
-#[path = "host_parity_binding_report.rs"]
-mod binding_report;
-#[cfg(feature = "tiforth")]
 #[path = "host_parity_push_refusal.rs"]
 mod refusal;
 
@@ -28,7 +25,6 @@ pub(super) fn go_case(id: &str) -> &'static Value {
 #[ignore = "run from host-tests/tidb/run.sh to select the native or TiForth route"]
 fn sql_shapes() {
     let enabled = env::var("TIDB_TIFORTH_ENABLED").unwrap() == "on";
-    let parallel = env::var("TIFORTH_UNIT_BOUNDED_PARALLEL").as_deref() == Ok("on");
     let mut fixture = Fixture::new();
     let spec = json!({"blacklist": ["lt", "gt"], "concurrency": 1});
     let ctx = context(&fixture.store, &spec);
@@ -86,37 +82,19 @@ fn sql_shapes() {
     }
 
     let mut observations = Vec::new();
-    // The parallel control follows a drained two-task statement with a
-    // fresh serial LIMIT on the same catalog and store.
-    let two_ranges = env::var("TIFORTH_EXPERIMENT_SQL_SINGLE_RANGE").as_deref() == Ok("off");
-    let cases: &[&str] = if parallel && two_ranges {
-        &[
-            "all",
-            "limit",
-            "handles",
-            "ordered",
-            "restricted",
-            "unsupported",
-            "prepared",
-            "prepared_cursor",
-        ]
-    } else if parallel {
-        &["all", "limit"]
-    } else {
-        &[
-            "limit",
-            "all",
-            "handles",
-            "reordered",
-            "wrong_projection",
-            "offset",
-            "ordered",
-            "restricted",
-            "prepared",
-            "prepared_cursor",
-        ]
-    };
-    for &id in cases {
+    let cases = [
+        "limit",
+        "all",
+        "handles",
+        "reordered",
+        "wrong_projection",
+        "offset",
+        "ordered",
+        "restricted",
+        "prepared",
+        "prepared_cursor",
+    ];
+    for id in cases {
         let (projection, predicate) = match id {
             "handles" => (
                 "_tidb_rowid AS row_handle, tag < _tidb_rowid AS comparison",
@@ -126,12 +104,11 @@ fn sql_shapes() {
                 "a AS signed_input, b < a AS comparison, b AS original_b, b AS repeated_b",
                 "a < 0",
             ),
-            "wrong_projection" | "unsupported" => ("b AS kept_b, a > b AS comparison", "a < 0"),
+            "wrong_projection" => ("b AS kept_b, a > b AS comparison", "a < 0"),
             _ => ("b AS kept_b, a < b AS comparison", "a < 0"),
         };
         let suffix = match id {
-            "limit" | "reordered" | "wrong_projection" => " LIMIT 10",
-            "prepared" if !parallel => " LIMIT 10",
+            "limit" | "reordered" | "wrong_projection" | "prepared" => " LIMIT 10",
             "offset" => " LIMIT 10 OFFSET 3",
             "ordered" => " ORDER BY _tidb_rowid DESC",
             "restricted" => " AND _tidb_rowid BETWEEN 200 AND 305",
@@ -148,12 +125,6 @@ fn sql_shapes() {
         };
         let (mut fields, mut rows, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
         eprintln!("bounded statement begin {id}");
-        #[cfg(feature = "tiforth")]
-        let binding = enabled && parallel && matches!(id, "all" | "limit");
-        #[cfg(feature = "tiforth")]
-        if binding {
-            tiforth_functions::scalar::host_parity_binding::begin();
-        }
         EVENTS.with_borrow_mut(|e| *e = Some(Vec::new()));
         let error = collect_query(
             &sql,
@@ -205,21 +176,11 @@ fn sql_shapes() {
             "rows":rows, "fields":fields, "chunks":chunks, "events":events, "ruv2":ru(&metrics),
             "warnings":warnings, "prepared":prepared, "error":error,
         }));
-        #[cfg(feature = "tiforth")]
-        if binding {
-            let (identities, events) = binding_report::finish(id, source.len(), rows.len());
-            let result = observations.last_mut().unwrap();
-            result["binding_identities"] = identities;
-            result["binding_events"] = json!(events);
-        }
         if id == "all" {
             observations.last_mut().unwrap()["source"] = json!({
                 "sql":scan_sql, "fields":scan_fields, "rows":stored, "chunks":scan_chunks,
                 "warnings":scan_warnings,
             });
-            // Identify the scan split from the hidden handles actually read.
-            observations.last_mut().unwrap()["range_split"] =
-                json!(handles.partition_point(|key| *key < 256));
             observations.last_mut().unwrap()["selection_mask"] = json!(source
                 .iter()
                 .map(|(a, _)| a.is_some_and(|v| v < 0))

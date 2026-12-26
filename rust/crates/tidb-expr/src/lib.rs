@@ -40,7 +40,6 @@ mod builtin_cast;
 mod builtin_control;
 mod builtin_encryption;
 mod builtin_ext;
-pub use builtin_ext::misc::{SqlDigestArguments, prepare_sql_digests, sql_digest_read_warning};
 mod builtin_json;
 mod builtin_other;
 mod builtin_regexp;

@@ -1,5 +1,5 @@
 //! Ordinary (non-cursor) SELECT: one BP group on TiDB's ready-task pool.
-//! Each data task is polled independently. Synchronous range reads use TiDB
+//! Each data task is polled independently. Synchronous native reads use TiDB
 //! I/O workers. A full outlet parks the publishers until there is capacity.
 
 macro_rules! eprintln {
@@ -300,7 +300,6 @@ struct OutletState {
     #[cfg(test)]
     retired_in_subject: Vec<(bool, std::thread::ThreadId)>,
     parked: bool,
-    needs_pool_probe: bool,
     closed: bool,
     finished: bool,
     // A producer failure stops further reads and publications. The writer
@@ -852,17 +851,13 @@ impl Outlet {
     /// and polls its producer, so the run finishes even when the host pool
     /// has no free thread (for example under a native HashJoin probe fetcher
     /// that waits here from a pool thread).
-    fn new(projection: i32, proof: Proof, projection_output: Arc<ProjectionOutputMemory>) -> Self {
+    fn new(projection: i32, projection_output: Arc<ProjectionOutputMemory>) -> Self {
         Self {
             projection,
             projection_output,
             state: Mutex::new(OutletState {
-                needs_pool_probe: !matches!(proof, Proof::Off),
                 help: Some(RunHelp {
-                    // A proof writer holds pages back without running the
-                    // run's steps, so the producer runs on the host pool, as
-                    // the push driver's did, where it can park.
-                    assist: crate::tiforth_window_probe::helps() && matches!(proof, Proof::Off),
+                    assist: crate::tiforth_window_probe::helps(),
                     ..RunHelp::default()
                 }),
                 ..OutletState::default()
@@ -1544,25 +1539,6 @@ impl Outlet {
             !state.blocked.is_empty() || state.order.as_ref().is_some_and(OrderState::has_waiting);
         if !state.parked && waiting {
             state.parked = true;
-            if state.needs_pool_probe {
-                // The test writer stays paused until a different ready job
-                // runs on the same host pool, after the producer gave up
-                // ownership of its poll slot. This job does not consume data.
-                let outlet = self.clone();
-                worker_pool::enqueue_public(Box::new(move || {
-                    let mut state = lock(&outlet.state);
-                    state.needs_pool_probe = false;
-                    #[cfg(test)]
-                    crate::host_parity::bounded_history::producer_parked();
-                    eprintln!("TiForth SQL Push parked projection={}", outlet.projection);
-                    eprintln!(
-                        "TiForth SQL Push pool_ready projection={}",
-                        outlet.projection
-                    );
-                    outlet.changed.notify_all();
-                }));
-                return;
-            }
             if !self.quiet {
                 eprintln!("TiForth SQL Push parked projection={}", self.projection);
             }
@@ -1570,22 +1546,13 @@ impl Outlet {
         }
     }
 
-    fn finish(&self, dop: usize, counts: StageCounts) {
+    fn finish(&self, counts: StageCounts) {
         let mut state = lock(&self.state);
         let id = self.projection;
         let failed = !state.accepts_work();
-        // Only the unordered two-task COMPUTE_DOP experiment reports partial results.
-        let compute_dop = dop == 2
-            && state.order.is_none()
-            && std::env::var("TIFORTH_EXPERIMENT_SQL_COMPUTE_DOP").as_deref() == Ok("2");
-        if !self.quiet && (!failed || compute_dop) {
-            let event = if failed {
-                "TiForth Compute partial"
-            } else {
-                "TiForth SQL Push done"
-            };
+        if !self.quiet && !failed {
             eprintln!(
-                "{event} projection={id} filter_batches={} input_rows={} kept_rows={} projection_batches={} projected_rows={}",
+                "TiForth SQL Push done projection={id} filter_batches={} input_rows={} kept_rows={} projection_batches={} projected_rows={}",
                 counts.filter_batches,
                 counts.input_rows,
                 counts.kept_rows,
@@ -1849,9 +1816,8 @@ impl Outlet {
     fn take(
         &self,
         required_rows: usize,
-        proof: &mut Proof,
     ) -> Result<Option<(OutputPage, std::ops::Range<usize>)>, ExecError> {
-        let taken = self.take_rows(required_rows, proof)?;
+        let taken = self.take_rows(required_rows)?;
         Ok(taken.map(|mut pages| {
             assert_eq!(pages.len(), 1, "a one-page outlet delivers one page");
             pages.pop().expect("one page")
@@ -1866,7 +1832,6 @@ impl Outlet {
     fn take_rows(
         &self,
         required_rows: usize,
-        proof: &mut Proof,
     ) -> Result<Option<Vec<(OutputPage, std::ops::Range<usize>)>>, ExecError> {
         // A delivery withdraws the demand under the lock that takes the
         // page, so no step starts once the page is taken.
@@ -1919,19 +1884,6 @@ impl Outlet {
             }
             demand.resume(&mut state);
             let terminal = state.finished || state.closed;
-            let hold = match (*proof, state.parked && !state.needs_pool_probe, terminal) {
-                (Proof::Off, _, _) | (_, _, true) => false,
-                (_, false, _) | (Proof::CloseFirst, true, _) => true,
-                (Proof::FailFirst, true, _) => {
-                    state.wanted = 0;
-                    return Err(ExecError::internal("injected TiForth push writer failure"));
-                }
-                (Proof::PauseFirst, true, _) => {
-                    eprintln!("TiForth SQL Push release projection={}", self.projection);
-                    *proof = Proof::Off;
-                    false
-                }
-            };
             if state.fill > 0 {
                 // A native operator fills its chunk across its input and
                 // returns a short one only at its input's end; after a
@@ -1963,18 +1915,13 @@ impl Outlet {
                     drop(state);
                     return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
                 }
-                // A writer a proof holds asks for one row: its producer then
-                // parks once a page is queued, whatever the statement's size
-                // (a LIMIT below the fill would otherwise never park). It
-                // asks for its rows once released.
-                let want = if hold { 1 } else { need };
-                if want != traced_want && !self.quiet {
+                if need != traced_want && !self.quiet {
                     eprintln!(
-                        "TiForth SQL Push want projection={} rows={want}",
+                        "TiForth SQL Push want projection={} rows={need}",
                         self.projection
                     );
                 }
-                traced_want = want;
+                traced_want = need;
                 // The native window fetches the child chunk after the one
                 // whose result chunk a Next returns before that Next returns
                 // (the last group of a fetch fetches the next one:
@@ -2006,7 +1953,7 @@ impl Outlet {
                     || (!short
                         && state.queued_rows > 0
                         && (state.finished || state.error.is_some()));
-                if ready && !hold {
+                if ready {
                     state.wanted = 0;
                     let (pages, wake) = self.take_queued(&mut state, need);
                     // The oldest result chunk's rows were all queued and
@@ -2026,10 +1973,9 @@ impl Outlet {
                     delivery_probe::check(self);
                     return Ok(Some(pages));
                 }
-                // The writer now waits for `want` rows: the publishers waiting
-                // for room (registered under this lock) go on. A writer a
-                // proof holds takes nothing and does not help meanwhile.
-                state.wanted = want;
+                // The writer now waits for `need` rows: the publishers waiting
+                // for room (registered under this lock) go on.
+                state.wanted = need;
                 if !state.blocked.is_empty() {
                     let wake = std::mem::take(&mut state.blocked);
                     drop(state);
@@ -2039,14 +1985,12 @@ impl Outlet {
                     state = lock(&self.state);
                     continue;
                 }
-                if !hold {
-                    let helped;
-                    (state, helped) = self.help(state);
-                    if helped {
-                        continue;
-                    }
+                let helped;
+                (state, helped) = self.help(state);
+                if helped {
+                    continue;
                 }
-            } else if !hold {
+            } else {
                 let delivery = if let Some((page, offset)) = state.remainder.take() {
                     Some((page, offset, Vec::new()))
                 } else if let Some(page) = state.page.take() {
@@ -2096,25 +2040,6 @@ impl Outlet {
                 .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Proof {
-    Off,
-    PauseFirst,
-    FailFirst,
-    CloseFirst,
-}
-
-impl Proof {
-    fn mode() -> Self {
-        match std::env::var("TIFORTH_EXPERIMENT_SQL_PUSH_PROOF").as_deref() {
-            Ok("pause-first") => Self::PauseFirst,
-            Ok("fail-first") => Self::FailFirst,
-            Ok("close-first") => Self::CloseFirst,
-            _ => Self::Off,
         }
     }
 }
@@ -2427,7 +2352,7 @@ struct Source {
     // The partition-window fixture's per-read line, switched when the source
     // opens rather than on every read.
     read_trace: bool,
-    // The rows its reads returned, shared by the route's sources
+    // The rows its reads returned, shared with the route
     // (`SqlPush::rows_read`).
     rows_read: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -3889,14 +3814,13 @@ impl WindowDelivery {
     fn fill_next(
         &mut self,
         outlet: &Outlet,
-        proof: &mut Proof,
         statement: &crate::StatementMemory,
         output: PageOutput<'_>,
         types: &[FieldType],
         output_check: &OutputCheck,
         boundary: &Boundary,
     ) -> Result<bool, ExecError> {
-        let Some(taken) = outlet.take_rows(0, proof)? else {
+        let Some(taken) = outlet.take_rows(0)? else {
             return Ok(false);
         };
         let mut result = self.write(&taken, output, types, output_check, boundary)?;
@@ -3930,19 +3854,12 @@ impl Passthrough {
     }
 }
 
-fn close_sources(sources: &[Arc<Mutex<Source>>]) -> Result<(), ExecError> {
-    let mut first_error = Ok(());
-    for source in sources {
-        let closed = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
-            let mut source = lock(source);
-            source.input.take();
-            source.reader.close()
-        });
-        if first_error.is_ok() {
-            first_error = closed;
-        }
-    }
-    first_error
+fn close_source(source: &Mutex<Source>) -> Result<(), ExecError> {
+    tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+        let mut source = lock(source);
+        source.input.take();
+        source.reader.close()
+    })
 }
 
 pub(super) fn native_reader(
@@ -4052,7 +3969,7 @@ pub(super) struct SqlPush {
     // Whether `statement` is in the host-parity trace subject, asked when the
     // executor opens rather than on every Next.
     joins_subject: Option<bool>,
-    sources: Vec<Arc<Mutex<Source>>>,
+    source: Arc<Mutex<Source>>,
     dop: usize,
     // A projection run of several tasks releases its outputs in input
     // order, as the native ProjectionExec's workers do (`tiforth_tasks`).
@@ -4073,7 +3990,7 @@ pub(super) struct SqlPush {
     meters: StageMeters,
     // The partition window: the inner Sort's RU v2 recording (SortExec).
     sort_meter: Option<Ruv2NextCache>,
-    // The rows its sources' reads returned, and of them the rows a Next
+    // The rows its source's reads returned, and of them the rows a Next
     // has charged as its input (the plain window).
     rows_read: Arc<std::sync::atomic::AtomicUsize>,
     charged_reads: usize,
@@ -4117,8 +4034,7 @@ pub(super) fn hooked(
 
 pub(super) fn executor(
     binding: Binding,
-    reader: Box<dyn Executor>,
-    second: Option<Box<dyn Executor>>,
+    mut reader: Box<dyn Executor>,
     dop: usize,
     ordered: bool,
     native_workers: usize,
@@ -4129,7 +4045,6 @@ pub(super) fn executor(
     limit: Option<(i32, NonZeroUsize)>,
     boundary: &Arc<Boundary>,
 ) -> Box<SqlPush> {
-    let split = second.is_some();
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     let rows_read = Arc::default();
     let limited = binding.below(binding.stages.len() - 1);
@@ -4139,29 +4054,9 @@ pub(super) fn executor(
         limited.map(|limited| limited.meta.ret_field_types()),
         &meta,
     );
-    let mut sources = Vec::new();
-    for (index, mut reader) in std::iter::once(reader).chain(second).enumerate() {
-        let native = native_reader(&mut reader);
-        if split {
-            native.assign_tiforth_half(index == 1);
-        }
-        native.scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
-        // The split-range experiment's second range stands for no native
-        // operator above the Selection: its own Selection's chunk only.
-        let chunks = if index == 0 {
-            chunks.clone()
-        } else {
-            ChildChunks::at_open(ChildChunk::Pooled)
-        };
-        sources.push(Arc::new(Mutex::new(Source::new(
-            reader,
-            chunks,
-            boundary,
-            // Both halves of a split scan read the one child.
-            0,
-            Arc::clone(&rows_read),
-        ))));
-    }
+    native_reader(&mut reader)
+        .scope_tiforth_push_reads(&scoped, |client| Arc::new(ScopedClient(client)));
+    let source = Source::new(reader, chunks, boundary, 0, Arc::clone(&rows_read));
     let meter = |ty| Ruv2NextCache::new(ty, ctx.ruv2_metrics());
     let Some((selected, ..)) = binding.pushed() else {
         unreachable!("push binding requires a local Selection and Projection");
@@ -4193,7 +4088,7 @@ pub(super) fn executor(
         sort_meter: None,
         rows_read,
         charged_reads: 0,
-        sources,
+        source: Arc::new(Mutex::new(source)),
         runner: None,
         boundary: boundary.clone(),
         #[cfg(test)]
@@ -4339,10 +4234,10 @@ fn make_window_executor(
         meta,
         statement: scoped.statement_memory(),
         joins_subject: None,
-        sources: vec![Arc::new(Mutex::new(
+        source: Arc::new(Mutex::new(
             Source::new(reader, chunks, boundary, 0, Arc::clone(&rows_read))
                 .with_window_results(Arc::default()),
-        ))],
+        )),
         dop: tasks.get(),
         // The window keeps its own order (its partitions).
         ordered: false,
@@ -4440,8 +4335,6 @@ struct GroupJoin {
 struct ProducerGroup {
     outlet: Arc<Outlet>,
     statement: crate::StatementMemory,
-    // BP tasks, for the end lines.
-    tasks: usize,
     join: Mutex<GroupJoin>,
     complete: mpsc::Sender<()>,
     progress: PushProgress,
@@ -4511,7 +4404,7 @@ impl ProducerGroup {
             self.input_cols,
             self.output_cols,
         );
-        self.outlet.finish(self.tasks, counts);
+        self.outlet.finish(counts);
         let _ = self.complete.send(());
         self.outlet.signal();
     }
@@ -4522,7 +4415,6 @@ struct Run {
     scope: Arc<ReaderScope>,
     kill_subscription: Option<tidb_sqlkiller::KillSubscription>,
     done: mpsc::Receiver<()>,
-    proof: Proof,
     output_check: OutputCheck,
     // A window run's result chunks: each Next returns one, with exactly its
     // rows (`WindowDelivery`).
@@ -4571,10 +4463,7 @@ impl Run {
                 return returned;
             }
         }
-        let taken = self
-            .scope
-            .outlet
-            .take_rows(req.required_rows(), &mut self.proof)?;
+        let taken = self.scope.outlet.take_rows(req.required_rows())?;
         let written = (|| {
             // The Window TCP fixture's hold, between the take and the write:
             // a hold that fails drops the taken pages unwritten. Before the
@@ -4660,7 +4549,6 @@ impl Run {
     ) -> Result<(), ExecError> {
         let Run {
             scope,
-            proof,
             output_check,
             window,
             ..
@@ -4697,7 +4585,6 @@ impl Run {
                 (FetchStep::See, true) | (FetchStep::Fetch, false) => {
                     if !window.fill_next(
                         &scope.outlet,
-                        proof,
                         statement,
                         output,
                         types,
@@ -4766,7 +4653,7 @@ impl SqlPush {
                 "TiForth push requires Selection and Projection",
             ));
         };
-        let source = lock(&self.sources[0]);
+        let source = lock(&self.source);
         let fields = input_fields(source.reader.as_ref())
             .ok_or_else(|| ExecError::internal("TiForth SQL fragment input schema mismatch"))?;
         let input = LogicalSchema::new(&fields)
@@ -4774,9 +4661,6 @@ impl SqlPush {
             .map_err(|e| diagnostic(&self.statement, e))?;
         let schema = page_schema(input);
         let statement = binding.statement_policy.0.clone();
-        #[cfg(test)]
-        let _selection_scope =
-            tiforth_functions::scalar::host_parity_binding::planning("selection");
         let plan = selection_pipe::SelectionPlan::compile(predicate, input)
             .map_err(|e| diagnostic(&self.statement, e))?;
         // Bind each page's physical validity, as the pull route does. A NULL
@@ -4790,9 +4674,6 @@ impl SqlPush {
             .with_compacted_survivors()
             .with_config(config.clone())
             .map_err(|e| diagnostic(&self.statement, e))?;
-        #[cfg(test)]
-        let _projection_scope =
-            tiforth_functions::scalar::host_parity_binding::planning("projection");
         let projection = binding
             .compile_projection(binding.stages.len() - 1, input, memory.clone())
             .map_err(|e| diagnostic(&self.statement, e))?
@@ -4818,18 +4699,13 @@ impl SqlPush {
     }
 }
 
-/// The ranges of a push or Window route as the run's read service reads
-/// them, as the push driver read them: an empty queue is refilled with one
-/// page of each range not at its end (two ranges are read at once), and
-/// the queue is delivered in range order.
-struct RangeRead {
-    readers: Vec<Arc<Mutex<Source>>>,
-    exhausted: Vec<bool>,
-    ready: VecDeque<(usize, Page)>,
+/// The native reader of a push or Window route, as the run's read service
+/// reads it.
+struct SourceRead {
+    source: Arc<Mutex<Source>>,
+    ended: bool,
     // A window's passthrough: its pages carry the sent columns only.
     passthrough: Option<Arc<Passthrough>>,
-    // The lanes reading two ranges at once.
-    lanes: Option<LanePool>,
     schema: SchemaRef,
     // A window's bound input, under which its pages convert
     // (`WindowBinding::input`); None: `schema`.
@@ -4839,125 +4715,29 @@ struct RangeRead {
     outlet: Arc<Outlet>,
 }
 
-impl RangeRead {
-    fn refill(&mut self) -> Result<(), ExecError> {
-        let mut pages = Vec::new();
-        if let [source] = self.readers.as_slice() {
-            // The read service's step already carries the statement's labels
-            // and recovers a native panic.
-            let page = lock(source)
-                .read_kept(
-                    &self.schema,
-                    self.carrier.as_ref(),
-                    &self.memory,
-                    &self.statement,
-                    &self.outlet,
-                    self.passthrough.as_deref(),
-                )
-                .unwrap_or_else(|error| {
-                    self.outlet.fail_producer(&self.statement, error);
-                    None
-                });
-            pages.push((0, page));
-        } else {
-            let lanes = self
-                .lanes
-                .get_or_insert_with(|| LanePool::new("tidb-tiforth-reader", 2));
-            let labels = labels::goroutine_labels();
-            // This read step waits for both reads: a failing read acts for
-            // the step's I/O lane, so the pulls its failure hands to the
-            // lanes do not wait for the lane this step holds.
-            let lane = host_run::LanePull::current();
-            let mut replies = Vec::new();
-            for (index, source) in self.readers.iter().enumerate() {
-                if self.exhausted[index] {
-                    continue;
-                }
-                let source = source.clone();
-                let scope = self.statement.clone();
-                let outlet = self.outlet.clone();
-                let schema = self.schema.clone();
-                let carrier = self.carrier.clone();
-                let memory = self.memory.clone();
-                let labels = labels.clone();
-                let passthrough = self.passthrough.clone();
-                let (reply, result) = mpsc::channel();
-                let submitted = lanes.submit(move || {
-                    let _lane = host_run::LanePull::adopt(lane);
-                    let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
-                        with_worker_labels(labels.as_ref(), || {
-                            lock(&source).read_kept(
-                                &schema,
-                                carrier.as_ref(),
-                                &memory,
-                                &scope,
-                                &outlet,
-                                passthrough.as_deref(),
-                            )
-                        })
-                    });
-                    let page = read.unwrap_or_else(|error| {
-                        outlet.fail_producer(&scope, error);
-                        None
-                    });
-                    if let Some(page) = &page {
-                        eprintln!(
-                            "TiForth Source refill range={index} rows={}",
-                            page.num_rows()
-                        );
-                    }
-                    let _ = reply.send(page);
-                });
-                if submitted.is_err() {
-                    self.outlet.fail_producer(
-                        &self.statement,
-                        ExecError::internal("TiForth reader pool closed"),
-                    );
-                    break;
-                }
-                replies.push((index, result));
-            }
-            // Every admitted read returns before this one does, even after a
-            // sibling failed.
-            for (index, result) in replies {
-                let page = result.recv().unwrap_or_else(|_| {
-                    self.outlet.fail_producer(
-                        &self.statement,
-                        diagnostic(&self.statement, "reader did not return"),
-                    );
-                    None
-                });
-                pages.push((index, page));
-            }
-        }
-        self.outlet.check_producer()?;
-        for (index, page) in pages {
-            if let Some(page) = page {
-                self.ready.push_back((index, page));
-            } else {
-                self.exhausted[index] = true;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl host_run::NativeRead for RangeRead {
+impl host_run::NativeRead for SourceRead {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        if self.ready.is_empty() && self.exhausted.contains(&false) {
-            self.refill()?;
+        if self.ended {
+            return Ok(None);
         }
-        let page = self.ready.pop_front();
-        if self.readers.len() == 2 {
-            if let Some((index, page)) = &page {
-                eprintln!(
-                    "TiForth Source deliver range={index} rows={} pending={}",
-                    page.num_rows(),
-                    self.ready.len()
-                );
-            }
-        }
-        Ok(page.map(|(_, page)| page))
+        // The read service's step already carries the statement's labels and
+        // recovers a native panic.
+        let page = lock(&self.source)
+            .read_kept(
+                &self.schema,
+                self.carrier.as_ref(),
+                &self.memory,
+                &self.statement,
+                &self.outlet,
+                self.passthrough.as_deref(),
+            )
+            .unwrap_or_else(|error| {
+                self.outlet.fail_producer(&self.statement, error);
+                None
+            });
+        self.outlet.check_producer()?;
+        self.ended = page.is_none();
+        Ok(page)
     }
 }
 
@@ -4975,7 +4755,7 @@ impl SqlPush {
         // A LIMIT run of several tasks: the reading task's stage, then the
         // projection stage's tasks (`stages::LimitQueue`).
         let mut projection_stage = None;
-        let (name, pipes, schema, tasks, limit, selection_id, proof) = match &self.binding {
+        let (name, pipes, schema, tasks, limit, selection_id) = match &self.binding {
             PushBinding::Projection(binding) => {
                 let (selection, projection, schema, selection_id) =
                     self.fragment(&memory, projection_output.clone())?;
@@ -5022,7 +4802,6 @@ impl SqlPush {
                     tasks,
                     limit,
                     Some(selection_id),
-                    Proof::mode(),
                 )
             }
             PushBinding::Window(binding) => {
@@ -5035,7 +4814,6 @@ impl SqlPush {
                     self.dop,
                     None,
                     None,
-                    Proof::Off,
                 )
             }
             PushBinding::PartitionWindow(_) => {
@@ -5051,8 +4829,6 @@ impl SqlPush {
         // read's result chunk, whatever its parent asks for (`per_read`
         // below); its reads are at most this many rows.
         let fill = self.meta.max_chunk_size();
-        #[cfg(test)]
-        tiforth_functions::scalar::host_parity_binding::graph();
         let mut run = host_run::StatementRound::open_with(
             &statement,
             id,
@@ -5064,7 +4840,6 @@ impl SqlPush {
                 fill,
             },
             host_run::RunReport {
-                tasks,
                 progress: progress.clone(),
                 meters: self.meters.clone(),
                 // A window's input is its whole input, passthrough columns
@@ -5074,7 +4849,6 @@ impl SqlPush {
                     _ => schema.fields().len(),
                 },
                 output_cols: self.meta.ret_field_types().len(),
-                proof,
                 projection_output,
             },
         );
@@ -5091,7 +4865,7 @@ impl SqlPush {
         // Next: their input columns are the reads' own, TiForth's window
         // column (its pages' last) converts into their last.
         if let PushBinding::Window(binding) = &self.binding {
-            let results = lock(&self.sources[0])
+            let results = lock(&self.source)
                 .results
                 .clone()
                 .expect("a window source keeps its result chunks");
@@ -5115,31 +4889,28 @@ impl SqlPush {
         };
         let host = run.host("tidb-tiforth-reader", 1);
         let outlet = host.reader_scope().outlet.clone();
-        for (index, source) in self.sources.iter().enumerate() {
-            let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
-                check(&statement)?;
-                lock(&outlet.state).check_open()?;
-                // A push's child chunk is the native SelectionExec's, on
-                // its own tracker (#17 R4).
-                lock(source).open(&statement, selection_id.unwrap_or(id))?;
-                lock(&outlet.state).check_open()
-            });
-            if let Err(error) = opened {
-                drop(host);
-                drop(run);
-                let _ = close_sources(&self.sources[..=index]);
-                return Err(error);
-            }
+        let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            check(&statement)?;
+            lock(&outlet.state).check_open()?;
+            // A push's child chunk is the native SelectionExec's, on its own
+            // tracker (#17 R4).
+            lock(&self.source).open(&statement, selection_id.unwrap_or(id))?;
+            lock(&outlet.state).check_open()
+        });
+        if let Err(error) = opened {
+            drop(host);
+            drop(run);
+            let _ = close_source(&self.source);
+            return Err(error);
         }
         // The native ProjectionExec's charge (`NativeCharge`): its serial
-        // path charges its child chunk (the native Selection's chunk, as
-        // the first range's) at Open, its parallel path nothing before the
-        // first Next.
+        // path charges its child chunk (the native Selection's chunk) at
+        // Open, its parallel path nothing before the first Next.
         if let Some(floor) = &self.floor {
             let workers = self
                 .native_workers
                 .unwrap_or(NativeCharge::workers_of(self.dop));
-            let source = lock(&self.sources[0]);
+            let source = lock(&self.source);
             let opened = source
                 .input
                 .as_ref()
@@ -5189,10 +4960,7 @@ impl SqlPush {
             }
             PushBinding::PartitionWindow(_) => unreachable!("not on this run"),
         }
-        eprintln!(
-            "TiForth SQL Push group projection={id} dop={tasks} ranges={}",
-            self.sources.len()
-        );
+        eprintln!("TiForth SQL Push group projection={id} dop={tasks}");
         // Each page and end a task takes, as the push driver counted its
         // reads.
         // Numbered and printed under one lock: a page is told under the
@@ -5211,12 +4979,10 @@ impl SqlPush {
         });
         let input = host.input_with_pulls::<TiForthTypes>(
             "host reader",
-            Arc::new(Mutex::new(RangeRead {
-                exhausted: vec![false; self.sources.len()],
-                readers: self.sources.clone(),
-                ready: VecDeque::new(),
+            Arc::new(Mutex::new(SourceRead {
+                source: self.source.clone(),
+                ended: false,
                 passthrough,
-                lanes: None,
                 schema,
                 carrier,
                 memory: memory.clone(),
@@ -5391,7 +5157,6 @@ impl SqlPush {
                 fill: self.meta.max_chunk_size(),
             },
             host_run::RunReport {
-                tasks: partition.tasks(),
                 meters: self.meters.clone(),
                 input_cols: binding.window.input.fields().len(),
                 output_cols: self.meta.ret_field_types().len(),
@@ -5400,7 +5165,7 @@ impl SqlPush {
         );
         // As the native window over the Sort: one result chunk of the
         // sorted rows per Next, its input columns the Sort's fetch's.
-        let results = lock(&self.sources[0])
+        let results = lock(&self.source)
             .results
             .clone()
             .expect("a window source keeps its result chunks");
@@ -5413,19 +5178,17 @@ impl SqlPush {
         run.per_read();
         let host = run.host("tidb-tiforth-window-resume", partition.io_lanes());
         let outlet = host.reader_scope().outlet.clone();
-        for (index, source) in self.sources.iter().enumerate() {
-            let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
-                check(&statement)?;
-                lock(&outlet.state).check_open()?;
-                lock(source).open(&statement, id)?;
-                lock(&outlet.state).check_open()
-            });
-            if let Err(error) = opened {
-                drop(host);
-                drop(run);
-                let _ = close_sources(&self.sources[..=index]);
-                return Err(error);
-            }
+        let opened = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+            check(&statement)?;
+            lock(&outlet.state).check_open()?;
+            lock(&self.source).open(&statement, id)?;
+            lock(&outlet.state).check_open()
+        });
+        if let Err(error) = opened {
+            drop(host);
+            drop(run);
+            let _ = close_source(&self.source);
+            return Err(error);
         }
         let opened = format!(
             "TiForth SQL Partition Window open window={id} reader={} replaced_sort={} operator={}",
@@ -5434,9 +5197,8 @@ impl SqlPush {
             binding.window.name()
         );
         let group = format!(
-            "TiForth SQL Push group projection={id} dop={} ranges={}",
-            partition.tasks(),
-            self.sources.len()
+            "TiForth SQL Push group projection={id} dop={}",
+            partition.tasks()
         );
         for line in [opened, group] {
             eprintln!("{line}");
@@ -5459,12 +5221,10 @@ impl SqlPush {
         });
         let input = host.input_with_pulls::<TiForthTypes>(
             "TiDB TableReader",
-            Arc::new(Mutex::new(partition.traced(RangeRead {
-                exhausted: vec![false; self.sources.len()],
-                readers: self.sources.clone(),
-                ready: VecDeque::new(),
+            Arc::new(Mutex::new(partition.traced(SourceRead {
+                source: self.source.clone(),
+                ended: false,
                 passthrough: None,
-                lanes: None,
                 schema: binding.window.input.clone(),
                 carrier: Some(binding.window.input.clone()),
                 memory: memory.clone(),
@@ -5616,7 +5376,7 @@ impl Executor for SqlPush {
                 PushBinding::Window(_) | PushBinding::PartitionWindow(_)
             )
         {
-            let source = Arc::clone(&self.sources[0]);
+            let source = Arc::clone(&self.source);
             result = self
                 .runner
                 .as_mut()
@@ -5649,7 +5409,7 @@ impl Executor for SqlPush {
         let _subject = self.subject();
         self.reads_held_until_next = None;
         drop(self.runner.take());
-        let closed = close_sources(&self.sources);
+        let closed = close_source(&self.source);
         self.release_floor();
         if let Some(probe) = self.tcp_probe.take() {
             probe.closed();

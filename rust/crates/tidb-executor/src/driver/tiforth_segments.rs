@@ -1812,7 +1812,6 @@ pub(super) fn lower(
         };
         edges.push(child_edge(parent, child, role, above, routes));
     }
-    let lowest_edge = edges[nodes.len() - 1];
     let input_edge = edges[nodes.len()];
     let reopen = segment.reopen;
     let scoped =
@@ -1846,8 +1845,6 @@ pub(super) fn lower(
             reopen,
             push,
             segment.chain_cut,
-            lowest_edge,
-            catalog,
             ctx,
             state,
         );

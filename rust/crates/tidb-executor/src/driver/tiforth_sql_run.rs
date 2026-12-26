@@ -237,23 +237,11 @@ thread_local! {
 /// one, so a pull this thread asks for meanwhile (a read step that fails
 /// the producer and hands its queued peer read to the lanes) must not wait
 /// for a lane: the lane runs it after its current step instead.
-pub(super) struct LanePull(usize);
+struct LanePull(usize);
 
 impl LanePull {
     fn enter(outlet: &Outlet) -> Self {
         Self(IO_PULL.replace(std::ptr::from_ref(outlet) as usize))
-    }
-
-    /// The lane the calling thread runs a pull for, for a thread that works
-    /// for that pull's step and that the step waits for (`adopt`).
-    pub(super) fn current() -> usize {
-        IO_PULL.get()
-    }
-
-    /// Acts for the lane of `current()` on another thread while the lane's
-    /// step waits for it: a pull asked for here is the lane's to run.
-    pub(super) fn adopt(lane: usize) -> Self {
-        Self(IO_PULL.replace(lane))
     }
 
     fn on_lane(outlet: &Outlet) -> bool {
@@ -1511,31 +1499,15 @@ pub(crate) fn run_steps_off_writer(on: bool) {
     STEPS_OFF_WRITER.set(on);
 }
 
-/// What a run reports at its end: the push route's stage counts, meters
-/// and proof mode. Other routes report nothing of their own.
+/// What a run reports at its end: the push route's stage counts and
+/// meters. Other routes report nothing of their own.
+#[derive(Default)]
 pub(super) struct RunReport {
-    // BP tasks of the run's pipeline.
-    pub(super) tasks: usize,
     pub(super) progress: PushProgress,
     pub(super) meters: StageMeters,
     pub(super) input_cols: usize,
     pub(super) output_cols: usize,
-    pub(super) proof: Proof,
     pub(super) projection_output: Arc<ProjectionOutputMemory>,
-}
-
-impl Default for RunReport {
-    fn default() -> Self {
-        Self {
-            tasks: 1,
-            progress: PushProgress::default(),
-            meters: StageMeters::default(),
-            input_cols: 0,
-            output_cols: 0,
-            proof: Proof::Off,
-            projection_output: Arc::default(),
-        }
-    }
 }
 
 impl StatementRound {
@@ -1553,7 +1525,7 @@ impl StatementRound {
         options: RunOptions,
         report: RunReport,
     ) -> Self {
-        let mut outlet = Outlet::new(id, report.proof, report.projection_output);
+        let mut outlet = Outlet::new(id, report.projection_output);
         if options.on_demand {
             outlet = outlet.on_demand();
         }
@@ -1589,7 +1561,6 @@ impl StatementRound {
         let group = Arc::new(ProducerGroup {
             outlet,
             statement: statement.clone(),
-            tasks: report.tasks,
             join: Mutex::new(GroupJoin { remaining: 1 }),
             complete,
             progress: report.progress,
@@ -1603,7 +1574,6 @@ impl StatementRound {
                 scope,
                 kill_subscription: Some(kill_subscription),
                 done,
-                proof: report.proof,
                 output_check: OutputCheck::default(),
                 window: None,
             },
@@ -1652,11 +1622,7 @@ impl StatementRound {
         &mut self,
         required_rows: usize,
     ) -> Result<Option<(Page, std::ops::Range<usize>)>, ExecError> {
-        let taken = self
-            .run
-            .scope
-            .outlet
-            .take(required_rows, &mut self.run.proof);
+        let taken = self.run.scope.outlet.take(required_rows);
         self.step_scope.0.flush();
         let taken = taken?;
         Ok(taken.map(|(page, rows)| (page.batch.clone(), rows)))
@@ -1727,10 +1693,10 @@ impl StatementRound {
         self.run.scope.outlet.ordered_tail_rows()
     }
 
-    /// The run's BP tasks and its stage counts so far.
+    /// The run's stage counts so far.
     #[cfg(test)]
-    pub(super) fn tasks_and_counts(&self) -> (usize, StageCounts) {
-        (self.group.tasks, self.group.progress.snapshot().0)
+    pub(super) fn counts(&self) -> StageCounts {
+        self.group.progress.snapshot().0
     }
 
     /// A window run's result chunks, one returned per Next.
@@ -4689,7 +4655,7 @@ mod tests {
     fn values_until_error(run: &StatementRound) -> (Vec<i64>, ExecError) {
         let mut values = Vec::new();
         loop {
-            match run.outlet().take_rows(256, &mut Proof::Off) {
+            match run.outlet().take_rows(256) {
                 Ok(Some(pages)) => values.extend(pages.iter().map(|(page, _)| value(&page.batch))),
                 Ok(None) => panic!("the run ended without its error after {values:?}"),
                 Err(error) => return (values, error),
@@ -4991,7 +4957,7 @@ mod tests {
                 );
             });
             assert_eq!(lock(&outlet.state).accepted, 0, "old page was published");
-            let terminal = outlet.take_rows(256, &mut Proof::Off);
+            let terminal = outlet.take_rows(256);
             if peer_error {
                 let error = terminal.err().expect("missing original error");
                 let mysql = crate::driver::DriverError::from(error).to_mysql_error();
@@ -5262,7 +5228,7 @@ mod tests {
     /// Every delivered page's value, in delivery order, until the end.
     fn delivered_values(run: &StatementRound) -> Result<Vec<i64>, ExecError> {
         let mut values = Vec::new();
-        while let Some(pages) = run.outlet().take_rows(256, &mut Proof::Off)? {
+        while let Some(pages) = run.outlet().take_rows(256)? {
             values.extend(pages.iter().map(|(page, _)| value(&page.batch)));
         }
         Ok(values)
@@ -5668,7 +5634,7 @@ mod tests {
     fn quota_kill_with_a_charging_read_on_the_only_lane() {
         const QUOTA: i64 = 1 << 20;
         let statement = crate::StatementMemory::new(QUOTA, tidb_vardef::OomAction::Cancel, 1);
-        let outlet = Arc::new(Outlet::new(3, Proof::Off, Arc::default()).on_demand());
+        let outlet = Arc::new(Outlet::new(3, Arc::default()).on_demand());
         let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
         let _subscription = scope.subscribe();
         let lane = Arc::new(LanePool::new("tidb-tiforth-quota-kill-test", 1));
@@ -5739,7 +5705,7 @@ mod tests {
             .expect("the handed-off I/O step never ran");
         killer.join().unwrap();
         lane.wait();
-        let Err(error) = outlet.take(1, &mut Proof::Off) else {
+        let Err(error) = outlet.take(1) else {
             panic!("the KILL did not fail the writer");
         };
         assert_eq!(
