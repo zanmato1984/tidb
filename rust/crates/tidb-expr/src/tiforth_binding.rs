@@ -13,7 +13,9 @@ use std::{
     fmt,
     sync::{Arc, LazyLock, RwLock},
 };
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone};
+use tidb_datatype::{
+    Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone, TimeType,
+};
 use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_expression::{BoundExpression, ExpressionError, RuntimeInputKind};
 use tiforth_functions::{
@@ -196,6 +198,15 @@ pub fn decimal_words(value: &MyDecimal) -> tiforth_types::Result<DecimalIntermed
     DecimalIntermediate::from_words(bytes[3] != 0, bytes[0], bytes[1], bytes[2], words)
 }
 
+/// The type a time has itself, which can differ from its declaration.
+pub fn time_kind(kind: TimeType, fsp: u8) -> SqlKind {
+    match kind {
+        TimeType::Date => SqlKind::Date,
+        TimeType::DateTime => SqlKind::DateTime { fsp },
+        TimeType::Timestamp => SqlKind::Timestamp { fsp },
+    }
+}
+
 /// `value` as the shared rule for constants reads it ([`WireConstant`]).
 /// `encoded` takes the bytes of a JSON or a VECTOR.
 fn wire_constant<'a>(
@@ -216,9 +227,10 @@ fn wire_constant<'a>(
         Datum::Bytes(bytes) => WireConstant::Bytes(bytes),
         Datum::BinaryLiteral(bytes) => WireConstant::Bytes(bytes.as_bytes()),
         Datum::Bit(bytes) => WireConstant::Bit(bytes.as_bytes()),
-        Datum::Time(time) => {
-            WireConstant::Time(time.to_packed_uint().map_err(|error| invalid(&error))?)
-        }
+        Datum::Time(time) => WireConstant::TypedTime {
+            packed: time.to_packed_uint().map_err(|error| invalid(&error))?,
+            kind: time_kind(time.kind(), time.fsp()),
+        },
         Datum::Duration(duration) => WireConstant::Duration(duration.nanoseconds()),
         Datum::Enum(value, _) => WireConstant::Enum {
             number: value.value(),
@@ -2302,11 +2314,11 @@ mod tests {
     use super::*;
     use crate::new_function::new_function;
     use tidb_charset::Collation;
-    use tidb_datatype::{BinaryLiteral, Decimal, MySqlDuration, MysqlEnum, MysqlSet};
+    use tidb_datatype::{BinaryLiteral, Decimal, MySqlDuration, MysqlEnum, MysqlSet, Time};
     use tiforth_expression::RuntimeBindings;
     use tiforth_functions::scalar::{EnumSetValue, ScalarBytes};
     use tiforth_test_expression::Programs;
-    use tiforth_types::LogicalField;
+    use tiforth_types::{DateTimeValue, LogicalField};
 
     #[test]
     fn tiforth_knows_every_protocol_number() {
@@ -2533,6 +2545,12 @@ mod tests {
         let mut time = declared(Duration);
         time.set_decimal(0);
         let duration = MySqlDuration::new(1, 0, 0, 0, 0).unwrap();
+        // `TIDB_PARSE_TSO` declares DATETIME(0) and returns DATETIME(6).
+        let packed = ((1970 * 13 + 1) << 46) | (1 << 41) | 1_000;
+        let parsed = Time::from_packed_uint(packed, TimeType::DateTime, 6).unwrap();
+        let mut seconds = declared(Datetime);
+        seconds.set_decimal(0);
+        let micros = DateTimeValue::from_cell(packed, SqlKind::DateTime { fsp: 6 }).unwrap();
         for (value, ty, expected) in [
             (Datum::Int(-5), declared(LongLong), Scalar::I64(Some(-5))),
             (Datum::UInt(u64::MAX), unsigned, Scalar::U64(Some(u64::MAX))),
@@ -2588,6 +2606,7 @@ mod tests {
                     fsp: 0,
                 },
             ),
+            (Datum::Time(parsed), seconds, Scalar::DateTime(Some(micros))),
             (
                 Datum::Enum(MysqlEnum::new("b", 2), Collation::Binary),
                 members(Enum),

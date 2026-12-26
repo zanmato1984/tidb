@@ -8,6 +8,7 @@ use arrow_buffer::{i256, NullBuffer};
 use arrow_schema::{DataType, Field};
 use std::{ops::Range, sync::Arc};
 use tidb_datatype::{Decimal, MyDecimal, TimeType, MYDECIMAL_STRUCT_SIZE};
+use tidb_expr::tiforth_binding::time_kind;
 use tidb_tiforth_statement::input_sites;
 use tiforth_memory::HostMemory;
 use tiforth_types::{
@@ -47,14 +48,6 @@ pub(super) fn civil_kind(ty: &FieldType) -> Option<TimeType> {
 
 // A merged window column can contain values from different branches.
 // Keep the compact single-kind representation for homogeneous declarations.
-fn time_kind(kind: TimeType, fsp: u8) -> SqlKind {
-    match kind {
-        TimeType::Date => SqlKind::Date,
-        TimeType::DateTime => SqlKind::DateTime { fsp },
-        TimeType::Timestamp => SqlKind::Timestamp { fsp },
-    }
-}
-
 fn cell_status(
     value: tidb_datatype::Time,
     packed: u64,
