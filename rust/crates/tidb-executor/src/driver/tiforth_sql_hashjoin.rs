@@ -23,6 +23,7 @@ use broken_pipeline::{
     SinkOperator, SourceOperator, Task, TaskGroup, TaskStatus,
 };
 use stats::{JoinStats, JoinTimes, TaskTimes};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tidb_planner_core_operator_physicalop::PhysicalHashJoin;
 use tiforth_functions::scalar::Scalar;
@@ -1618,8 +1619,9 @@ impl Executor for SqlHashJoin {
             // the native join hands its parent chunks it filled (V1
             // coalesces its workers' outputs into the parent's chunk,
             // V2's workers send full chunks), so the writer fills the
-            // parent's chunk across the pages. One task keeps its pages.
-            fill: if probe_tasks > 1 {
+            // parent's chunk across the pages, and so does a member above.
+            // One task of a join alone keeps its pages.
+            fill: if probe_tasks > 1 || self.above.is_some() {
                 self.meta.max_chunk_size()
             } else {
                 0
@@ -1702,11 +1704,15 @@ impl Executor for SqlHashJoin {
         }
         let run = self.run.as_mut().expect("a started run");
         if let (Some(above), Some(open)) = (&self.above, &mut self.open_above) {
+            let mut pages = VecDeque::new();
             let result = above.next(
                 open,
                 req,
                 |limit, _| {
-                    Ok(run.take(limit.get())?.map(|(page, rows)| {
+                    if pages.is_empty() {
+                        pages.extend(run.take_rows(limit.get())?);
+                    }
+                    Ok(pages.pop_front().map(|(page, rows)| {
                         if rows == (0..page.num_rows()) {
                             page
                         } else {

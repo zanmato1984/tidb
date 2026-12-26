@@ -98,7 +98,7 @@ fn inner_join(ctx: &crate::StmtContext) -> SqlHashJoin {
     let scoped = ctx.clone().with_coprocessor_worker_scope();
     let boundary = Arc::default();
     let inputs = [left, right].map(SideInput::Native);
-    let join = SegmentJoin::new(3, &planned, lists, inputs, &meta, &scoped, &boundary).unwrap();
+    let join = SegmentJoin::new(3, &planned, &lists, inputs, &meta, &scoped, &boundary).unwrap();
     SqlHashJoin::new(join, None, &planned, meta, false, &boundary)
 }
 

@@ -189,7 +189,7 @@ fn key_side(
     }
     Some((
         slot,
-        field_type(&ty).or_decline_as("R24", "input.field_type")?,
+        tiforth_binding::compared_type(&ty).or_decline_as("R24", "input.field_type")?,
     ))
 }
 

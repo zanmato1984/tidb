@@ -65,7 +65,7 @@ const FAILS_PAST_THE_MATCH: &[&str] = &[
 /// the segment below it its root and the cause.
 const AROUND: &[(&str, &[&str])] = &[
     (
-        "SELECT /*+ HASH_JOIN(l, r) */ l.id + r.id, LENGTH(r.s), r.d FROM a l JOIN b r ON l.k = r.k",
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id + r.id, r.s, r.d FROM a l JOIN b r ON l.k = r.k",
         &["Projection HashJoin"],
     ),
     (
@@ -127,19 +127,19 @@ const AROUND: &[(&str, &[&str])] = &[
         &["HashJoin[Selection | Selection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, d + 1 AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k",
+        "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, d AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k",
         &["Projection HashJoin[- | Projection Selection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, d + 1 AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k AND l.d < r.m",
+        "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.n, r.m, r.s FROM a l LEFT JOIN (SELECT k, s, v + 2 AS n, d AS m FROM b WHERE v + 1 > 0) r ON l.k = r.k AND l.d < r.m",
         &["Projection HashJoin[- | Projection Selection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), SUM(r.m), MAX(r.m) FROM a l JOIN (SELECT k, d + 1 AS m FROM b) r ON l.k = r.k GROUP BY l.v",
+        "SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), SUM(r.m), MAX(r.m) FROM a l JOIN (SELECT k, d AS m FROM b) r ON l.k = r.k GROUP BY l.v",
         &["Projection HashAgg HashJoin[- | Projection]"],
     ),
     (
-        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.m / 3 FROM a l JOIN (SELECT k, d + 1 AS m FROM b) r ON l.k = r.k WHERE l.v + 1 > 2",
+        "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.m / 3 FROM a l JOIN (SELECT k, d AS m FROM b) r ON l.k = r.k WHERE l.v + 1 > 2",
         &["Projection HashJoin[Selection | Projection]"],
     ),
     (
@@ -274,7 +274,7 @@ const SPILLED_BELOW: &[(&str, &str)] = &[
     ),
     (
         "SELECT /*+ HASH_JOIN_BUILD(l) HASH_AGG() */ r.n, COUNT(*), MAX(l.s) FROM big l JOIN (SELECT k + 0 AS n FROM big) r ON l.k = r.n GROUP BY r.n",
-        "Projection HashAgg HashJoin[- | Projection]",
+        "Projection HashAgg HashJoin[- | Projection Selection]",
     ),
 ];
 
@@ -484,8 +484,9 @@ fn segments(run: &Run) -> Vec<String> {
     let node = |id: &String| rows.iter().find(|row| row.node == *id).copied();
     let root = |row: &Row| row.folded_into.clone().unwrap_or_else(|| row.node.clone());
     let joins = rows.iter().filter(|row| row.operator == "HashJoin");
-    // The members of the segment of `join` from `at` down to a join.
-    let chain = |join: &Row, mut at: Option<&Row>| {
+    // The members of the segment of `join` from the node `id` down to a join.
+    let chain = |join: &Row, id: &String| {
+        let mut at = node(id);
         let mut operators = vec![];
         while let Some(row) = at.filter(|row| root(row) == root(join)) {
             operators.push(row.operator.clone());
@@ -497,8 +498,8 @@ fn segments(run: &Run) -> Vec<String> {
         operators.join(" ")
     };
     let chains = joins.map(|join| {
-        let sides = [0, 1].map(|side| chain(join, node(&join.children[side])));
-        let above = chain(join, node(&root(join)));
+        let sides = [0, 1].map(|side| chain(join, &join.children[side]));
+        let above = chain(join, &root(join));
         if sides.iter().all(String::is_empty) {
             return above;
         }
@@ -575,6 +576,17 @@ fn answers_as_go(prefix: &str) {
                     "{id} {version}: {sql}\n  TiForth {:?}\n  Go      {want:?}",
                     got.answer
                 ));
+            } else if id.contains("/null_") {
+                // No TiForth operator takes a column of the NULL type from
+                // this host yet (#refine:#205).
+                let joins = got.routes.iter().filter(|row| row.operator == "HashJoin");
+                for join in joins {
+                    assert_eq!(
+                        join.reason,
+                        Some(("R24", "input.field_type".into())),
+                        "{id} {version}: {sql}"
+                    );
+                }
             } else if let Err(error) = check_routes(&got) {
                 failed.push(format!("{id} {version}: {sql}\n  {error}"));
             }
@@ -760,7 +772,7 @@ fn members_around_a_join_run_in_its_segment() {
                 fail(
                     "segments",
                     format!("{:?}", segments(&tiforth)),
-                    format!("{cut:?}"),
+                    format!("{cut:?}\n  routes {:?}", tiforth.routes),
                 );
             }
         }

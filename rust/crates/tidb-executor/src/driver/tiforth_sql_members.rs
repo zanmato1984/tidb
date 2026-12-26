@@ -510,7 +510,9 @@ impl JoinMember {
         route: RouteStats,
     ) -> (Self, RouteStats) {
         let stats = state.segment_stats(plan.id());
-        let meter = region.and_then(|region| ruv2::Ruv2NextCache::new(region, ctx.ruv2_metrics()));
+        let meter = region.and_then(|region| {
+            ruv2::Ruv2NextCache::new(region.trim_end_matches(".Next"), ctx.ruv2_metrics())
+        });
         let member = Self {
             meta,
             tasks,

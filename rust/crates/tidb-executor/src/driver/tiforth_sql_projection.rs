@@ -5238,7 +5238,7 @@ impl MemberMeter {
 /// statement's totals are the native ones. (One task reads only while the
 /// writer waits inside a Next, and counts there directly.)
 #[derive(Default)]
-struct NextCharge(std::sync::Mutex<NextChargeState>);
+pub(in crate::driver::physical_builder) struct NextCharge(std::sync::Mutex<NextChargeState>);
 
 #[derive(Default)]
 struct NextChargeState {
