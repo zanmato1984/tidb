@@ -53,6 +53,44 @@ pub mod input_sites {
 /// Newly owned objects in a Projection's output page.
 pub const PROJECTION_OUTPUT_OBJECTS: SiteId = SiteId::host(0x4911);
 
+// The row budget trace (`TIFORTH_ROW_BUDGET_TRACE`): each charge and refund
+// with its tracker's books, for host parity's diagnostic traces. Like the
+// hooks below, only this crate's tests and `test-util` builds have it
+// (#216); elsewhere it expands to nothing, and no charge reads the
+// environment or logs.
+#[cfg(any(test, feature = "test-util"))]
+macro_rules! row_budget_event {
+    ($phase:literal, $bytes:expr, $tracker:ident, $boundary:expr) => {{
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var_os("TIFORTH_ROW_BUDGET_TRACE").is_some()) {
+            eprintln!(
+                "TIFORTH_ROW_ALLOCATION {} {} {} {} {} {}",
+                $phase,
+                $bytes,
+                $tracker.label(),
+                $tracker.bytes_consumed(),
+                $tracker.max_consumed(),
+                $tracker.bytes_released()
+            );
+            // Other replay readers consume the original line positionally.
+            let boundary = $boundary;
+            if boundary.input != 0 || boundary.output != 0 {
+                eprintln!(
+                    "TIFORTH_ROW_BOUNDARY_ALLOCATION {} {} input {} output {}",
+                    $phase,
+                    $tracker.label(),
+                    boundary.input,
+                    boundary.output,
+                );
+            }
+        }
+    }};
+}
+#[cfg(not(any(test, feature = "test-util")))]
+macro_rules! row_budget_event {
+    ($phase:literal, $bytes:expr, $tracker:ident, $boundary:expr) => {};
+}
+
 /// A statement binding.
 struct StatementAllocator {
     statement: StatementMemory,
@@ -646,44 +684,6 @@ fn consume_limited(statement: &StatementMemory, tracker: &Arc<Tracker>, grow: i6
     if !tracker.consume_and_check_exceed(grow) {
         statement.session_tracker().run_limit_actions();
     }
-}
-
-// The row budget trace (`TIFORTH_ROW_BUDGET_TRACE`): each charge and refund
-// with its tracker's books, for host parity's diagnostic traces. Like the
-// hooks above, only this crate's tests and `test-util` builds have it
-// (#216); elsewhere it expands to nothing, and no charge reads the
-// environment or logs.
-#[cfg(any(test, feature = "test-util"))]
-macro_rules! row_budget_event {
-    ($phase:literal, $bytes:expr, $tracker:ident, $boundary:expr) => {{
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ENABLED.get_or_init(|| std::env::var_os("TIFORTH_ROW_BUDGET_TRACE").is_some()) {
-            eprintln!(
-                "TIFORTH_ROW_ALLOCATION {} {} {} {} {} {}",
-                $phase,
-                $bytes,
-                $tracker.label(),
-                $tracker.bytes_consumed(),
-                $tracker.max_consumed(),
-                $tracker.bytes_released()
-            );
-            // Other replay readers consume the original line positionally.
-            let boundary = $boundary;
-            if boundary.input != 0 || boundary.output != 0 {
-                eprintln!(
-                    "TIFORTH_ROW_BOUNDARY_ALLOCATION {} {} input {} output {}",
-                    $phase,
-                    $tracker.label(),
-                    boundary.input,
-                    boundary.output,
-                );
-            }
-        }
-    }};
-}
-#[cfg(not(any(test, feature = "test-util")))]
-macro_rules! row_budget_event {
-    ($phase:literal, $bytes:expr, $tracker:ident, $boundary:expr) => {};
 }
 
 // Each refusal: its session, and its site and bytes.
