@@ -154,8 +154,6 @@ impl PipelineRun {
     /// checked between callbacks, so the last callback may extend beyond it.
     /// Yield and Blocked immediately return control to the normal scheduler.
     /// The default driver submits one step at a time.
-    // Unused by TiDB, which runs the default one-step dispatch.
-    #[allow(dead_code)]
     pub(super) fn with_cpu_time_slice(steps: NonZeroUsize, duration: Duration) -> Self {
         Self {
             cpu_slice: Some(CpuSlice { steps, duration }),

@@ -15,7 +15,9 @@ use broken_pipeline::{
 use broken_pipeline_schedule::detail::CallbackResumer;
 use std::any::Any;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 use tiforth_operator::spill::{poll_spill, SpillFuture, SpillPoll};
 
 use super::pipeline_run::{DispatchError, DispatchHost, GroupNotify, GroupWait, PipelineRun};
@@ -225,6 +227,8 @@ pub(in crate::driver::physical_builder) struct HostDispatch {
     // I/O pulls asked for on one of this run's lanes, run by that lane
     // after its current step (`LanePull`).
     deferred_io: Arc<AtomicUsize>,
+    // `RunHost::in_slices`.
+    slices: AtomicBool,
 }
 
 thread_local! {
@@ -316,6 +320,7 @@ impl HostDispatch {
             outlet,
             tasks: AtomicUsize::new(0),
             deferred_io,
+            slices: AtomicBool::new(false),
         })
     }
 
@@ -380,14 +385,15 @@ impl HostDispatch {
     /// `queue`: the caller must not wait for a lane, not even its own: a
     /// read step handing the child's lock to the next read (`hand_off`),
     /// which then runs on a free lane or once one frees, while the caller
-    /// finishes its own read.
-    fn submit(&self, io: bool, queue: bool, work: Step) -> Result<(), ()> {
+    /// finishes its own read. `busy`: the caller has a step to finish first,
+    /// so it does not take this one itself (`Outlet::queue_step`).
+    fn submit(&self, io: bool, queue: bool, busy: bool, work: Step) -> Result<(), ()> {
         let helped = lock(&self.outlet.state).help.is_some();
         if helped {
             // A lane gets one pull per queued step that no idle waiting
             // thread takes. Whichever thread removes a step first runs it; a
             // later pull finds another step or nothing.
-            let [cpu, io_pulls] = self.outlet.queue_step(io, work);
+            let [cpu, io_pulls] = self.outlet.queue_step(io, busy, work);
             // Pair with the failure path draining this queue. A concurrent
             // enqueue either precedes that drain or observes the failure.
             if io
@@ -426,19 +432,25 @@ impl HostDispatch {
     /// Runs a host step that is not a BP callback, such as a native read,
     /// under this run's admission: the run is not joined until it returns.
     fn spawn(&self, io: bool, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        self.spawn_with(io, false, step)
+        self.spawn_with(io, false, false, step)
     }
 
     /// [`Self::spawn`] of a native read that must not wait for a lane
     /// (`submit`'s `queue`).
     fn spawn_queued(&self, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        self.spawn_with(true, true, step)
+        self.spawn_with(true, true, false, step)
+    }
+
+    /// [`Self::spawn_queued`] from inside a step that goes on after it.
+    fn spawn_beside(&self, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
+        self.spawn_with(true, true, true, step)
     }
 
     fn spawn_with(
         &self,
         io: bool,
         queue: bool,
+        busy: bool,
         step: impl FnOnce() + Send + 'static,
     ) -> Result<(), ()> {
         if self.runs_inline(io) {
@@ -451,6 +463,7 @@ impl HostDispatch {
         self.submit(
             io,
             queue,
+            busy,
             Box::new(move || {
                 scope.enter(step);
                 drop(admission);
@@ -525,7 +538,7 @@ where
                 let _ = reply.send(result);
             }
         };
-        self.submit(io, false, Box::new(worker))
+        self.submit(io, false, false, Box::new(worker))
             .map_err(|()| T::Error::host("TiDB BP I/O lanes closed"))?;
         let result = done
             .await
@@ -541,6 +554,12 @@ pub(in crate::driver::physical_builder) struct RunHost {
     scope: Arc<ReaderScope>,
 }
 
+/// How long the tasks of a run over several workers go on in one dispatched
+/// step ([`RunHost::run`]). Between two steps of a task the driver is polled
+/// and a pool thread is woken, which costs as much as aggregating a page.
+const TASK_SLICE: Duration = Duration::from_millis(5);
+const TASK_SLICE_STEPS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
 impl RunHost {
     pub(in crate::driver::physical_builder) fn statement(&self) -> &crate::StatementMemory {
         &self.scope.statement
@@ -552,7 +571,10 @@ impl RunHost {
     }
 
     /// Runs one pipeline through the driver and returns its sink's
-    /// implicit source.
+    /// implicit source. In a run that reads its input to the end whatever
+    /// the writer takes (`in_slices`), each of several tasks goes on while it
+    /// is ready, as a native worker does: every step first checks for a KILL
+    /// or a failure.
     pub(in crate::driver::physical_builder) async fn run<T>(
         &self,
         pipeline: &Pipeline<T>,
@@ -563,7 +585,11 @@ impl RunHost {
         T: PipelineTypes + 'static,
         T::Error: HostError,
     {
-        let run = PipelineRun::default();
+        let run = if self.dispatch.slices.load(Ordering::Relaxed) && dop > 1 {
+            PipelineRun::with_cpu_time_slice(TASK_SLICE_STEPS, TASK_SLICE)
+        } else {
+            PipelineRun::default()
+        };
         self.scope.register_wake(run.notifier());
         let admission = self.scope.clone();
         let result = run
@@ -580,6 +606,11 @@ impl RunHost {
             Err(DispatchError::Cancelled) => Err(T::Error::host("TiDB BP stage cancelled")),
             Err(DispatchError::Panicked) => Err(T::Error::host("TiDB BP stage panicked")),
         }
+    }
+
+    /// The run's tasks may go on in one step (`run`). Set before it runs.
+    pub(in crate::driver::physical_builder) fn in_slices(&self) {
+        self.dispatch.slices.store(true, Ordering::Relaxed);
     }
 
     /// A BP source over one native child, read by this run's read service.
@@ -799,6 +830,8 @@ struct InputState {
     // still overlaps the next read, as with one job per step.
     starts: usize,
     running: bool,
+    // A task that takes a page asks for its next one at once (`read_ahead`).
+    ahead: bool,
 }
 
 /// One native child shared by the tasks of a BP source. Each request of a
@@ -1040,12 +1073,22 @@ where
             Request::Idle => None,
         };
         if let Some(page) = taken {
+            let ahead = state.ahead && page.is_some() && !state.ended && state.budget.is_none();
+            if ahead {
+                state.requests[task] = Request::Waiting(ctx.make_resumer()?);
+                state.queue.push_back(task);
+            }
             drop(state);
             if let Some(seq) = took {
                 service.scope.outlet.order_take(task, seq);
             }
             if let (None, Some(pulled)) = (&page, &service.pulled) {
                 pulled(0);
+            }
+            if ahead {
+                service
+                    .start_read(true)
+                    .map_err(|()| T::Error::host("TiDB reader lanes closed"))?;
             }
             return Ok(match page {
                 Some(page) => OpOutput::SourcePipeHasMore(Batch::all(page)),
@@ -1073,7 +1116,7 @@ where
             return Ok(OpOutput::Blocked(resume));
         }
         service
-            .start_read()
+            .start_read(false)
             .map_err(|()| T::Error::host("TiDB reader lanes closed"))?;
         Ok(OpOutput::Blocked(resume))
     }
@@ -1114,7 +1157,8 @@ impl ReadService {
         drop(pages);
     }
 
-    fn start_read(self: &Arc<Self>) -> Result<(), ()> {
+    /// `ahead`: the calling step goes on with the page it took.
+    fn start_read(self: &Arc<Self>, ahead: bool) -> Result<(), ()> {
         {
             let mut state = lock(&self.state);
             state.starts += 1;
@@ -1123,25 +1167,23 @@ impl ReadService {
             }
             state.running = true;
         }
-        self.spawn_step(false).inspect_err(|()| {
+        let spawned = if ahead {
+            self.dispatch.spawn_beside(self.read_step())
+        } else {
+            self.dispatch.spawn(true, self.read_step())
+        };
+        spawned.inspect_err(|()| {
             let mut state = lock(&self.state);
             state.starts -= 1;
             state.running = false;
         })
     }
 
-    /// `handed`: called by a read step as it lets the child's lock go,
-    /// on its own lane, which the next read must not wait for.
-    fn spawn_step(self: &Arc<Self>, handed: bool) -> Result<(), ()> {
+    fn read_step(self: &Arc<Self>) -> impl FnOnce() + Send + 'static {
         let read = self.clone();
-        let step = move || {
+        move || {
             lock(&read.state).starts -= 1;
             read.read_one();
-        };
-        if handed {
-            self.dispatch.spawn_queued(step)
-        } else {
-            self.dispatch.spawn(true, step)
         }
     }
 
@@ -1155,7 +1197,8 @@ impl ReadService {
                 return;
             }
         }
-        if self.spawn_step(true).is_err() {
+        // On this read step's own lane, which the next read must not wait for.
+        if self.dispatch.spawn_queued(self.read_step()).is_err() {
             // The run's lanes closed under started steps: the writer learns
             // it, as when lifting the read limit (`unlimit_reads`).
             lock(&self.state).running = false;
@@ -1168,6 +1211,14 @@ impl ReadService {
 }
 
 impl<T> NativeInput<T> {
+    /// A task that takes a page asks for its next one before it works on
+    /// it, as the native HashAgg's fetcher fills a chunk for each partial
+    /// worker while they aggregate. Only for a run of several tasks that
+    /// reads the child to its end. Set before the run starts.
+    pub(in crate::driver::physical_builder) fn read_ahead(&self) {
+        lock(&self.service.state).ahead = true;
+    }
+
     /// Each page a task takes carries its read number to the run's ordered
     /// release (`RunHost::release_in_order`), and the child's error fails
     /// the run after every page read before it (#216). Set before the run
@@ -1196,7 +1247,7 @@ impl<T> NativeInput<T> {
             std::mem::take(&mut state.held)
         };
         for _ in 0..held {
-            if self.service.start_read().is_err() {
+            if self.service.start_read(false).is_err() {
                 let service = &self.service;
                 service.scope.outlet.fail_producer(
                     &service.scope.statement,
@@ -5683,6 +5734,7 @@ mod tests {
         let (queued_ran, queued) = mpsc::channel();
         let missing = outlet.queue_step(
             true,
+            false,
             Box::new(move || {
                 let _ = queued_ran.send(());
             }),
