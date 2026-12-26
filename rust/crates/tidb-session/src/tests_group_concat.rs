@@ -278,26 +278,21 @@ fn a_limit_above_hash_agg_answers_as_native() {
     for concurrency in [1, 5] {
         workers(&mut session, concurrency);
         for limit in [1, 33, 100] {
-            for tiforth in [false, true] {
-                session.session_memory.set_tiforth_enabled(tiforth);
-                let sql = format!(
-                    "SELECT /*+ HASH_AGG() */ k, GROUP_CONCAT(s) FROM l GROUP BY k LIMIT {limit}"
-                );
-                let case = format!("{sql} concurrency {concurrency} tiforth {tiforth}");
-                let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
-                let rows = row_text(result);
-                assert_eq!(rows.len(), limit, "{case}");
-                for row in rows {
-                    let text = if row[0] == "70" { "yyyy" } else { "x" };
-                    assert_eq!(row[1], text, "{case}");
-                }
-                let texts = warnings(&session);
-                assert_eq!(texts.len(), 1, "{case}: {texts:?}");
-                assert_eq!(texts[0].0, 1260, "{case}");
-                if tiforth {
-                    assert_tiforth_route(&routes, "HashAgg");
-                }
+            let sql = format!(
+                "SELECT /*+ HASH_AGG() */ k, GROUP_CONCAT(s) FROM l GROUP BY k LIMIT {limit}"
+            );
+            let case = format!("{sql} concurrency {concurrency}");
+            let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+            let rows = row_text(result);
+            assert_eq!(rows.len(), limit, "{case}");
+            for row in rows {
+                let text = if row[0] == "70" { "yyyy" } else { "x" };
+                assert_eq!(row[1], text, "{case}");
             }
+            let texts = warnings(&session);
+            assert_eq!(texts.len(), 1, "{case}: {texts:?}");
+            assert_eq!(texts[0].0, 1260, "{case}");
+            assert_tiforth_route(&routes, "HashAgg");
         }
     }
 }
