@@ -1191,7 +1191,7 @@ impl SegmentJoin {
                 open: Some(open), ..
             }) = side
             {
-                open.members.begin_next(None);
+                open.members.begin_next(InputMeter::uncounted());
             }
         }
     }
@@ -1853,23 +1853,23 @@ impl Executor for SqlHashJoin {
         let run = self.run.as_mut().expect("a started run");
         if let (Some(above), Some(open)) = (&self.above, &mut self.open_above) {
             let mut pages = VecDeque::new();
-            let result = above.next(
-                open,
-                req,
-                |limit, _| {
-                    if pages.is_empty() {
-                        pages.extend(run.take_rows(limit.get())?);
+            let result = above.next(open, req, |limit, _| {
+                if pages.is_empty() {
+                    let taken = run.take_rows(limit.get()).map_err(|error| {
+                        // Else a read or the join failed.
+                        let member_failed = self.member_failed.load(Ordering::Acquire);
+                        (error, !member_failed)
+                    })?;
+                    pages.extend(taken);
+                }
+                Ok(pages.pop_front().map(|(page, rows)| {
+                    if rows == (0..page.num_rows()) {
+                        page
+                    } else {
+                        Arc::new(page.slice(rows.start, rows.len()))
                     }
-                    Ok(pages.pop_front().map(|(page, rows)| {
-                        if rows == (0..page.num_rows()) {
-                            page
-                        } else {
-                            Arc::new(page.slice(rows.start, rows.len()))
-                        }
-                    }))
-                },
-                || !self.member_failed.load(Ordering::Acquire),
-            );
+                }))
+            });
             if let Err(error) = &result {
                 run.stop(Some(error.clone()));
             }

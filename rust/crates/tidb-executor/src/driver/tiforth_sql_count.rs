@@ -13,7 +13,7 @@ use super::tiforth_sql_projection::{
     },
     FragmentMember, MemberOutput,
 };
-use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap, HeldError};
+use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap, HeldError, InputMeter};
 use super::tiforth_tasks::SpillKind;
 use super::*;
 use crate::ExecError;
@@ -24,7 +24,7 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use tidb_executor_internal_exec::ruv2;
 use tiforth_memory::HostMemory;
-use tiforth_operator::TiForthTypes;
+use tiforth_operator::{limit::Limit, TiForthTypes};
 
 #[path = "tiforth_input.rs"]
 mod input;
@@ -87,7 +87,7 @@ pub(super) struct PlannedAggregate {
     binding: Option<typed::TypedAggregate>,
     /// Those of the native executor (`stale_tasks`).
     tasks: tiforth_tasks::TaskPlan,
-    /// A StreamAgg, whose segment has no other member.
+    /// A StreamAgg.
     stream: bool,
     /// What the member of its segment whose rows it reads hands it
     /// (#refine:#189 C1b); `None` over its segment's native input.
@@ -333,7 +333,14 @@ pub(super) fn lower(
             None => InputMembers::lower(members, child, input_tasks, ctx, state, &boundary, route)?,
         };
         route = with_members;
-        AggInput::Members(members, workers)
+        // A StreamAgg takes the one it reads into; a HashAgg's are those of
+        // `hash_agg_chunks`.
+        let held = match workers {
+            _ if agg.stream => (1, ChunkCap::Child),
+            None => (2, ChunkCap::Child),
+            Some((partial, _)) => (partial, ChunkCap::Rows(0)),
+        };
+        AggInput::Members(members, held)
     } else {
         let chunks = if agg.stream {
             // Go `StreamAggExec.Open`: `childResult` from the pool.
@@ -399,10 +406,14 @@ struct Run {
     // What the segment's members report of a failure.
     failures: Arc<[MemberFailure]>,
     spill: Option<product::Spill>,
-    // The segment's members above the aggregate (`SqlCountExec::result`).
+    // The segment's members above the aggregate (`SqlCountExec::result`),
+    // and the Limits among them.
     result: Option<OpenResult>,
+    limits: Vec<Arc<Limit>>,
+    // A StreamAgg, which hands up groups before its input has ended.
+    stream: bool,
     finished: bool,
-    // A StreamAgg's.
+    // A StreamAgg's with no member above it.
     held: HeldError,
 }
 
@@ -421,8 +432,10 @@ enum AggInput {
     /// Its own native child.
     Native(Arc<Mutex<AggRead>>),
     /// Through its segment's members below it, its input pipes
-    /// (#refine:#189 C1b); and the workers of the native HashAgg.
-    Members(InputMembers, Option<(usize, usize)>),
+    /// (#refine:#189 C1b); and the chunks of its child's rows the native
+    /// aggregate takes at Open: how many, the one it reads into included,
+    /// and their capacity.
+    Members(InputMembers, (usize, ChunkCap)),
 }
 
 impl AggInput {
@@ -461,6 +474,14 @@ impl RunInput {
         match self {
             Self::Native(reader) => lock_input(reader).read(),
             Self::Members(members) => members.read(),
+        }
+    }
+
+    /// The last read of the native input failed.
+    fn read_failed(&self) -> bool {
+        match self {
+            Self::Native(reader) => lock_input(reader).read_failed,
+            Self::Members(input) => input.members.read_failed(),
         }
     }
 
@@ -519,8 +540,8 @@ struct AggRead {
     _held: Vec<Chunk>,
     chunk: Option<Chunk>,
     chunk_tracker: Option<Arc<tidb_memory::Tracker>>,
-    // The RU input meter of the Next that is waiting for these rows.
-    next_io: Option<Arc<ruv2::NextIoAcc>>,
+    // What these rows count toward while a Next waits for them.
+    meter: Option<InputMeter>,
     /// The child's Next failed.
     read_failed: bool,
 }
@@ -541,7 +562,7 @@ impl AggRead {
             _held: Vec::new(),
             chunk: None,
             chunk_tracker: None,
-            next_io: None,
+            meter: None,
             read_failed: false,
         }))
     }
@@ -550,7 +571,7 @@ impl AggRead {
     fn release(&mut self) {
         self.input = None;
         self.chunk = None;
-        self.next_io = None;
+        self.meter = None;
         if let Some(tracker) = self.chunk_tracker.take() {
             tracker.replace_bytes_used(0);
         }
@@ -559,7 +580,7 @@ impl AggRead {
 
 impl NativeRead for AggRead {
     fn read(&mut self) -> Result<Option<Arc<RecordBatch>>, ExecError> {
-        let _next_io = ruv2::with_next_io_acc(self.next_io.clone());
+        let _next_io = ruv2::with_next_io_acc(self.meter.as_ref().and_then(InputMeter::current));
         let chunk = self.chunk.as_mut().expect("an open aggregate input");
         let tracker = self
             .chunk_tracker
@@ -617,39 +638,47 @@ fn producer_error(
 
 impl Run {
     /// The next rows of the result, at most `limit`. `serial`: the run of
-    /// one task. `next_io`: the RU input meter of the native HashAgg's Next,
-    /// which waits for its child's rows.
+    /// one task. `meter`: what the rows it reads count toward.
     fn next_page(
         &mut self,
         serial: &mut Option<SerialRun>,
         statement: &crate::StatementMemory,
         limit: NonZeroUsize,
-        next_io: Option<Arc<ruv2::NextIoAcc>>,
+        meter: InputMeter,
     ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
         if self.finished {
             return Ok(None);
         }
         match (&mut self.input, &self.join) {
-            (RunInput::Members(input), _) => input.members.begin_next(next_io),
-            (RunInput::Native(_), Some(join)) => join.begin_next(next_io),
-            (RunInput::Native(reader), None) => lock_input(reader).next_io = next_io,
+            (RunInput::Members(input), _) => input.members.begin_next(meter),
+            (RunInput::Native(_), Some(join)) => join.begin_next(meter),
+            (RunInput::Native(reader), None) => lock_input(reader).meter = Some(meter),
         }
         let rows = limit.get();
         let taken = match (&mut self.round, serial) {
             (Some(round), _) => round.take(rows)?,
             (None, Some(serial)) => serial.take(
                 rows,
-                || self.input.read(),
+                || {
+                    // As the native LimitExec stops pulling.
+                    let satisfied = |limit: &Arc<Limit>| limit.remaining_input() == 0;
+                    if self.limits.iter().any(satisfied) {
+                        return Ok(None);
+                    }
+                    self.input.read()
+                },
                 |error| producer_error(statement, error, &self.failures),
             )?,
             (None, None) => return Err(ExecError::internal("TiForth aggregate is not open")),
         };
         // A HashAgg hands up rows once its input has ended.
-        if let Some(join) = self.join.take() {
-            join.end();
-        }
-        if let RunInput::Members(input) = &mut self.input {
-            input.members.end();
+        if !self.stream || taken.is_none() {
+            if let Some(join) = self.join.take() {
+                join.end();
+            }
+            if let RunInput::Members(input) = &mut self.input {
+                input.members.end();
+            }
         }
         Ok(taken.map(|(page, rows)| {
             if rows == (0..page.num_rows()) {
@@ -890,7 +919,7 @@ impl Executor for SqlCountExec {
                 .reader
                 .open()
                 .map(|()| RunInput::Native(reader.clone())),
-            AggInput::Members(members, workers) => members.open(*workers).map(RunInput::Members),
+            AggInput::Members(members, held) => members.open(*held).map(RunInput::Members),
         });
         let mut run_input = match opened {
             Ok(input) => input,
@@ -987,7 +1016,7 @@ impl Executor for SqlCountExec {
             memory.clone(),
             spill.as_ref().map(product::Spill::binding),
             result_pipes,
-            limits,
+            limits.clone(),
             &proof,
             &self.statement,
         );
@@ -999,6 +1028,8 @@ impl Executor for SqlCountExec {
             failures: failures.into(),
             spill,
             result,
+            limits,
+            stream: self.stream.is_some(),
             finished: false,
             held: Default::default(),
         });
@@ -1051,8 +1082,14 @@ impl Executor for SqlCountExec {
             .ok_or_else(|| ExecError::internal("TiForth aggregate is not open"))?;
         let (serial, statement) = (&mut self.serial, &self.statement);
         if let (Some(result), Some(mut open)) = (&self.result, run.result.take()) {
-            let take = |limit, next_io| run.next_page(serial, statement, limit, next_io);
-            let filled = result.next(&mut open, req, take, || false);
+            let filled = result.next(&mut open, req, |limit, meter| {
+                run.next_page(serial, statement, limit, meter)
+                    .map_err(|error| {
+                        // A HashAgg's input has ended before its first row.
+                        let read_failed = run.stream && run.input.read_failed();
+                        (error, read_failed)
+                    })
+            });
             run.result = Some(open);
             return filled;
         }
@@ -1077,9 +1114,7 @@ impl Executor for SqlCountExec {
         // TiForth's result pages are 32 rows. BP can emit a shorter page
         // between groups.
         let Some(ctx) = &self.stream else {
-            let read = |demand| {
-                run.next_page(serial, statement, demand, ruv2::current_next_io_acc())
-            };
+            let read = |demand| run.next_page(serial, statement, demand, InputMeter::of_next());
             return fill_aggregate_chunk(req, limit, read, write);
         };
         run.held.release(ctx);
@@ -1087,7 +1122,7 @@ impl Executor for SqlCountExec {
         let mut failed = None;
         let read = |demand| {
             let reported = ctx.warning_count();
-            run.next_page(serial, statement, demand, ruv2::current_next_io_acc())
+            run.next_page(serial, statement, demand, InputMeter::of_next())
                 .inspect_err(|_| failed = Some(reported))
         };
         let mut result = fill_aggregate_chunk(req, limit, read, write);
@@ -1095,11 +1130,7 @@ impl Executor for SqlCountExec {
             // The groups before the failing one go out first (`HeldError`).
             result = match failed {
                 Some(reported) => {
-                    let read_failed = match &run.input {
-                        RunInput::Native(reader) => lock_input(reader).read_failed,
-                        RunInput::Members(input) => input.members.read_failed(),
-                    };
-                    let rows = req.num_rows();
+                    let (rows, read_failed) = (req.num_rows(), run.input.read_failed());
                     run.held
                         .hold(error, rows, reported, read_failed, statement, ctx)
                 }
