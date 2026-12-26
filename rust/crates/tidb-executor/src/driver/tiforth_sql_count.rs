@@ -93,12 +93,15 @@ pub(super) fn build_stream(
     // The resident scalar state and the one open ordered group both use
     // the statement page account, regardless of the host spill setting.
     tiforth_routes::forget();
+    let planned = typed::Planned {
+        calls: descriptors,
+        groups,
+    };
     let binding = if statement.allows_tiforth_page_budget() {
         let settings = AggregateSettings::for_groups(ctx, groups)?;
         typed::bind_stream(
             plan,
-            descriptors,
-            groups,
+            planned,
             child.schema(),
             child.ret_field_types(),
             ctx,
@@ -114,6 +117,8 @@ pub(super) fn build_stream(
         let boundary = Arc::<tiforth_route_stats::Boundary>::default();
         let meta = meta(ctx, plan, plan_schema(plan)?);
         let default_val = super::default_val(&meta, groups.is_empty(), descriptors);
+        typed::report_percentages(planned, 1, ctx)?;
+        let values = typed.read_values(planned, ctx)?;
         let executor = Box::new(SqlCountExec {
             meta,
             _default_val: default_val,
@@ -132,6 +137,7 @@ pub(super) fn build_stream(
             stream: Some(ctx.clone()),
             result: None,
             binding: typed,
+            values,
             spill: SpillKind::None,
             tasks: STREAM_TASKS,
             merge_tasks: STREAM_TASKS,
@@ -153,10 +159,9 @@ pub(super) fn build_stream(
 /// route's binding over its input, and the tasks and spill of the native
 /// HashAgg it replaces. It holds no statement.
 pub(super) struct PlannedAggregate {
-    /// `None` where the binder read a value each execution supplies
-    /// (`reads_execution_value`), which the binding would hold: the cut
-    /// decided the segment, and each execution's lowering binds it with its
-    /// own values (#refine:#189 D1).
+    /// `None` with a GROUP_CONCAT, whose binding holds the statement it
+    /// reports a cut result to: the cut decided the segment, and each
+    /// execution's lowering binds the aggregate for its own statement.
     binding: Option<typed::TypedAggregate>,
     /// Those of the native HashAgg (`stale_tasks`).
     tasks: tiforth_tasks::TaskPlan,
@@ -242,52 +247,21 @@ pub(super) fn plan_hash_agg(
 ) -> Result<Option<PlannedAggregate>, DriverError> {
     let agg = hash_agg(agg_plan)?;
     let planned = bind_hash_agg(agg_plan, input_schema, input_types, ctx, member)?;
-    // The binder resolves its expressions as the executor does, each
-    // value installed as a literal: a binding that read an execution's
-    // value is not kept for the next one. GROUP_CONCAT binds its statement's
-    // `group_concat_max_len` and reports a cut to it.
-    let group_concat = agg
+    let reports = agg
         .agg_funcs
         .iter()
         .any(|descriptor| descriptor.base.name == "group_concat");
-    if !group_concat && !aggregate_reads_execution_values(agg) {
-        return Ok(planned);
-    }
     Ok(planned.map(|planned| PlannedAggregate {
-        binding: None,
+        binding: planned.binding.filter(|_| !reports),
         ..planned
     }))
 }
 
-/// Whether `expression` reads a value each execution supplies: a parameter,
-/// a deferred constant, or a correlated column, whose cell is the plan's.
-fn reads_execution_value(expression: &Expression) -> bool {
-    match expression {
-        Expression::Constant(constant) => {
-            constant.param_marker.is_some() || constant.deferred_expr.is_some()
-        }
-        Expression::CorrelatedColumn(_) => true,
-        Expression::ScalarFunction(function) => function.args.iter().any(reads_execution_value),
-        _ => false,
-    }
-}
+/// How many HashAggs this thread bound.
+#[cfg(test)]
+thread_local!(pub(super) static BOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
-/// Whether a HashAgg binder reads an execution's value of `agg`: in an
-/// aggregate argument, an aggregate's ORDER BY item or a group item. A
-/// COUNT's constant argument binds by its nullness, every other one as an
-/// input column of its value (`typed::InputValues`).
-fn aggregate_reads_execution_values(agg: &PhysicalHashAgg) -> bool {
-    agg.group_by_items.iter().any(reads_execution_value)
-        || agg.agg_funcs.iter().any(|descriptor| {
-            descriptor.base.args.iter().any(reads_execution_value)
-                || descriptor
-                    .order_by_items
-                    .iter()
-                    .any(|item| reads_execution_value(&item.expr))
-        })
-}
-
-/// [`plan_hash_agg`]'s binding, over the values the plan holds now.
+/// [`plan_hash_agg`]'s binding, with GROUP_CONCAT's too.
 fn bind_hash_agg(
     agg_plan: &PhysicalPlan,
     input_schema: &Schema,
@@ -306,6 +280,8 @@ fn bind_hash_agg(
     }
     let settings = AggregateSettings::for_groups(ctx, &agg.group_by_items)?;
     let tasks = hash_agg_tasks(agg, ctx);
+    #[cfg(test)]
+    BOUND.set(BOUND.get() + 1);
     let binding = typed::bind(
         agg_plan,
         agg,
@@ -347,8 +323,6 @@ pub(super) fn lower(
     let native = native_hash_agg(&agg.agg_funcs, ctx);
     let tasks = planned.tasks;
     let input_plan = only_child(agg_plan)?;
-    // An aggregate that reads an execution's values binds with this
-    // execution's, once, as the cut bound it to decide the segment.
     let binding = match &planned.binding {
         Some(binding) => binding.clone(),
         None => {
@@ -367,11 +341,15 @@ pub(super) fn lower(
             .and_then(|planned| planned.binding)
             .ok_or_else(|| {
                 DriverError::from(ExecError::internal(
-                    "a TiForth HashAgg that reads a parameter no longer binds for this execution",
+                    "a TiForth HashAgg with a GROUP_CONCAT no longer binds for this execution",
                 ))
             })?
         }
     };
+    // A parallel native HashAgg builds a partial and a final function.
+    let builds = if native.workers.is_some() { 2 } else { 1 };
+    typed::report_percentages(typed::Planned::of(agg), builds, ctx)?;
+    let values = binding.read_values(typed::Planned::of(agg), ctx)?;
     let agg_schema = plan_schema(agg_plan)?;
     // The replaced HashAgg's, now that the route is built.
     let agg_meta = meta(ctx, agg_plan, agg_schema);
@@ -420,6 +398,7 @@ pub(super) fn lower(
         stream: None,
         result,
         binding,
+        values,
         spill: tasks.spill,
         tasks: input_tasks,
         merge_tasks: planned.result_tasks(),
@@ -757,6 +736,8 @@ struct SqlCountExec {
     /// top one is this executor's plan node.
     result: Option<ResultMembers>,
     binding: typed::TypedAggregate,
+    /// This execution's `binding.values`.
+    values: Vec<typed::InputValue>,
     /// The TiForth counterpart of the native spill action (`tiforth_tasks`).
     spill: SpillKind,
     /// The aggregate's input tasks: the native partial workers.
@@ -979,7 +960,8 @@ impl Executor for SqlCountExec {
             RunInput::Native(_) => Vec::new(),
         };
         if let Some(values) = &self.binding.values {
-            input_pipes.push(Arc::new(product::ValueColumns::new(values, memory.clone())));
+            let values = product::ValueColumns::new(values, &self.values, memory.clone());
+            input_pipes.push(Arc::new(values));
         }
         let (result_pipes, limits) = match &mut result {
             Some(result) => (pipes(&mut result.members), result.members.limits().to_vec()),

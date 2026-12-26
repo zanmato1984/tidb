@@ -45,6 +45,31 @@ pub(super) struct TypedAggregate {
     pub(super) values: Option<InputValues>,
 }
 
+/// The aggregate functions and grouping keys as the plan holds them: its
+/// parameters keep their markers, and its correlated columns the cells of the
+/// execution, or of the Apply worker, the plan is of.
+#[derive(Clone, Copy)]
+pub(super) struct Planned<'a> {
+    pub(super) calls: &'a [AggFuncDesc],
+    pub(super) groups: &'a [Expression],
+}
+
+impl<'a> Planned<'a> {
+    pub(super) fn of(agg: &'a PhysicalHashAgg) -> Self {
+        Self {
+            calls: &agg.agg_funcs,
+            groups: &agg.group_by_items,
+        }
+    }
+
+    fn at(self, place: Place) -> &'a Expression {
+        match place {
+            Place::Argument { call, index } => &self.calls[call].base.args[index],
+            Place::Group(at) => &self.groups[at],
+        }
+    }
+}
+
 /// Why an aggregate does not bind.
 enum Unbound {
     /// TiForth does not read or return one of its types yet, for the cause
@@ -67,34 +92,110 @@ fn refused(function: &str, what: impl std::fmt::Display) -> Unbound {
 
 /// Values an aggregate reads that are the same on every row of one opening:
 /// constants, parameters and correlated columns. Each is an input column of
-/// the bound aggregate, after its child's.
+/// the bound aggregate, after its child's. The plan holds the values: this
+/// holds where.
 #[derive(Clone)]
 pub(super) struct InputValues {
     /// The bound aggregate's whole input: the child's columns, then these.
     pub(super) schema: SchemaRef,
     /// The native type of each value.
     pub(super) native: Arc<[FieldType]>,
-    values: Arc<[InputValue]>,
+    /// `None` is an untyped NULL column, which has no other value.
+    places: Arc<[Option<Place>]>,
 }
 
-#[derive(Clone)]
-enum InputValue {
-    /// A constant's, or this execution's of a parameter or deferred constant.
+/// Where a plan holds a value of its aggregate.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The argument at `index` of the aggregate function `call`.
+    Argument { call: usize, index: usize },
+    Group(usize),
+}
+
+impl TypedAggregate {
+    /// The [`InputValues`] of the execution that `planned` is the plan of.
+    pub(super) fn read_values(
+        &self,
+        planned: Planned<'_>,
+        ctx: &crate::StmtContext,
+    ) -> Result<Vec<InputValue>, DriverError> {
+        let value = |place: &Option<Place>| match place.map(|place| planned.at(place)) {
+            None => Ok(InputValue::Constant(Datum::Null)),
+            Some(Expression::CorrelatedColumn(column)) => {
+                Ok(InputValue::Correlated(column.clone()))
+            }
+            Some(constant) => tidb_expr::eval_expression_once(&literal(constant), ctx)
+                .map(InputValue::Constant)
+                .map_err(|error| crate::ExecError::from(error).into()),
+        };
+        let places = self.values.iter().flat_map(|values| &*values.places);
+        places.map(value).collect()
+    }
+}
+
+/// A constant of the plan as an executor holds it: this execution's value,
+/// without the marker of a parameter or the expression of a deferred
+/// constant.
+fn literal(constant: &Expression) -> Expression {
+    let mut literal = constant.clone();
+    literal.detach_parameter_markers();
+    literal
+}
+
+/// Reads the percentages of `planned` for an execution whose native
+/// aggregate builds each function `builds` times. Go reads a percentage in
+/// each of these builds, and a text that is no integer warns each time.
+pub(super) fn report_percentages(
+    planned: Planned<'_>,
+    builds: usize,
+    ctx: &crate::StmtContext,
+) -> Result<(), DriverError> {
+    use tidb_expression_aggregation::{approx_percentile_percent, names::APPROX_PERCENTILE};
+
+    let functions = planned.calls.iter().map(|call| &call.base);
+    for function in functions.filter(|function| function.name == APPROX_PERCENTILE) {
+        let percentage = literal(&function.args[1]);
+        for _ in 0..builds {
+            approx_percentile_percent(&percentage, ctx).map_err(percentage_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn percentage_error(error: AggDescError) -> DriverError {
+    DriverError::Mysql(tidb_terror::MysqlError::unknown(error.to_string()))
+}
+
+/// One of the [`InputValues`] in an execution.
+pub(super) enum InputValue {
     Constant(Datum),
     /// Read at each Open: an Apply writes the cell between them.
     Correlated(tidb_expr::column::CorrelatedColumn),
 }
 
-impl InputValues {
-    /// The values of the opening that starts now.
-    pub(super) fn open(&self) -> Vec<Datum> {
-        self.values
-            .iter()
-            .map(|value| match value {
-                InputValue::Constant(value) => value.clone(),
-                InputValue::Correlated(column) => column.eval(),
-            })
-            .collect()
+impl InputValue {
+    /// The value in the opening that starts now.
+    pub(super) fn open(&self) -> Datum {
+        match self {
+            Self::Constant(value) => value.clone(),
+            Self::Correlated(column) => column.eval(),
+        }
+    }
+}
+
+/// Whether two expressions of a plan have one value in each of its
+/// executions. Two parameters can be equal in one of them only.
+fn always_equal(left: &Expression, right: &Expression) -> bool {
+    let fixed = |constant: &tidb_expr::constant::Constant| {
+        constant.param_marker.is_none() && constant.deferred_expr.is_none()
+    };
+    match (left, right) {
+        (Expression::Constant(left), Expression::Constant(right))
+            if !fixed(left) || !fixed(right) =>
+        {
+            left.equals(right)
+        }
+        _ => left.equal(right),
     }
 }
 
@@ -137,33 +238,29 @@ fn input_type(ty: &FieldType) -> Option<SqlType> {
 }
 
 /// The arguments and grouping keys [`lift_values`] took out of an aggregate.
-#[derive(Default)]
-struct Lifted {
-    expressions: Vec<Expression>,
-    values: Vec<InputValue>,
+struct Lifted<'a> {
+    planned: Planned<'a>,
+    /// The first position after the child's columns.
+    first: usize,
+    expressions: Vec<&'a Expression>,
+    places: Vec<Option<Place>>,
     native: Vec<FieldType>,
 }
 
-impl Lifted {
-    /// Makes `expression` the input column of its value, where it is the same
-    /// on every row, as in an untyped NULL column; `first` is the first
-    /// position after the child's columns, and `null` the type of an untyped
-    /// NULL.
+impl Lifted<'_> {
+    /// Makes `expression`, which the plan holds at `place`, the input column
+    /// of its value, where it is the same on every row, as in an untyped NULL
+    /// column. `null` is the type of an untyped NULL.
     fn lift(
         &mut self,
         expression: &mut Expression,
+        place: Place,
         null: &FieldType,
-        first: usize,
-        ctx: &crate::StmtContext,
     ) -> Result<(), Unbound> {
-        let value = match &*expression {
-            Expression::Constant(constant) => InputValue::Constant(
-                constant
-                    .eval_in(ctx)
-                    .map_err(|error| Unbound::Raised(crate::ExecError::from(error).into()))?,
-            ),
-            Expression::CorrelatedColumn(column) => InputValue::Correlated(column.clone()),
-            Expression::Column(_) if untyped(expression) => InputValue::Constant(Datum::Null),
+        let planned = self.planned.at(place);
+        let place = match &*expression {
+            Expression::Constant(_) | Expression::CorrelatedColumn(_) => Some(place),
+            Expression::Column(_) if untyped(expression) => None,
             // Only a plan that EXPLAIN shows and nothing runs holds one.
             Expression::ScalarSubQuery(_) => return Err(Unbound::Gap),
             _ => return Ok(()),
@@ -181,38 +278,44 @@ impl Lifted {
             .expressions
             .iter()
             .zip(&self.native)
-            .position(|(seen, native)| seen.equal(expression) && native.equal(&ty));
+            .position(|(seen, native)| always_equal(seen, planned) && native.equal(&ty));
         let at = match seen {
             Some(at) => at,
             None => {
-                self.expressions.push(expression.clone());
-                self.values.push(value);
+                self.expressions.push(planned);
+                self.places.push(place);
                 self.native.push(ty);
-                self.values.len() - 1
+                self.places.len() - 1
             }
         };
         let mut column = Column::new(0, self.native[at].clone());
-        column.index = (first + at) as i64;
+        column.index = (self.first + at) as i64;
         *expression = Expression::Column(column);
         Ok(())
     }
 }
 
 /// Takes the constant and correlated arguments and grouping keys out of
-/// `descriptors` and `groups`: each becomes an input column at `first` or
-/// after it. What an aggregate binds as a constant stays: a COUNT's row, the
-/// separator and texts of GROUP_CONCAT and the percentage of
-/// APPROX_PERCENTILE.
-fn lift_values(
+/// `descriptors` and `groups`, those of `planned` resolved: each becomes an
+/// input column at `first` or after it. What an aggregate binds as a constant
+/// stays: a COUNT's row, the separator and texts of GROUP_CONCAT and the
+/// percentage of APPROX_PERCENTILE.
+fn lift_values<'a>(
     descriptors: &mut [AggFuncDesc],
     groups: &mut [Expression],
+    planned: Planned<'a>,
     first: usize,
-    ctx: &crate::StmtContext,
-) -> Result<Lifted, Unbound> {
+) -> Result<Lifted<'a>, Unbound> {
     use tidb_expression_aggregation::names;
 
-    let mut lifted = Lifted::default();
-    for descriptor in descriptors {
+    let mut lifted = Lifted {
+        planned,
+        first,
+        expressions: Vec::new(),
+        places: Vec::new(),
+        native: Vec::new(),
+    };
+    for (call, descriptor) in descriptors.iter_mut().enumerate() {
         if descriptor.base.ret_type.code() == FieldTypeCode::Null {
             descriptor.base.ret_type = untyped_null();
         }
@@ -230,12 +333,12 @@ fn lift_values(
             };
             if !bound {
                 let null = null_argument(name, index, ret_type);
-                lifted.lift(argument, &null, first, ctx)?;
+                lifted.lift(argument, Place::Argument { call, index }, &null)?;
             }
         }
     }
-    for group in groups {
-        lifted.lift(group, &untyped_null(), first, ctx)?;
+    for (at, group) in groups.iter_mut().enumerate() {
+        lifted.lift(group, Place::Group(at), &untyped_null())?;
     }
     Ok(lifted)
 }
@@ -366,10 +469,10 @@ fn group_concat(
 /// DISTINCT changes nothing. The planner checks the percentage against
 /// [1, 100], but a cached plan takes each execution's: one over 100 selects
 /// the last value, as 100 does, and one that selects none fails as planned.
+/// It warns nobody: each execution does ([`report_percentages`]).
 fn approx_percentile(
     descriptor: &AggFuncDesc,
     mode: AggregateMode,
-    ctx: &crate::StmtContext,
 ) -> Result<AggregateCall, Unbound> {
     let name = &descriptor.base.name;
     let [value, percent] = descriptor.base.args.as_slice() else {
@@ -379,16 +482,14 @@ fn approx_percentile(
         return Err(refused(name, format!("mode {mode:?}")));
     }
     let value = slot(value).ok_or_else(|| refused(name, "its value is no input column"))?;
-    let percent = match tidb_expression_aggregation::approx_percentile_percent(percent, ctx) {
+    let quiet = &tidb_exprctx::NoColumns;
+    let percent = match tidb_expression_aggregation::approx_percentile_percent(percent, quiet) {
         Ok((_, true)) => Err(AggDescError::ApproxPercentileNullPercentage),
         Ok((percent @ ..=0, _)) => Err(AggDescError::ApproxPercentileOutOfRange(percent)),
         Ok((percent, _)) => Ok(percent.min(100)),
         Err(error) => Err(error),
     };
-    let percent = percent.map_err(|error| {
-        let error = tidb_terror::MysqlError::unknown(error.to_string());
-        Unbound::Raised(DriverError::Mysql(error))
-    })?;
+    let percent = percent.map_err(|error| Unbound::Raised(percentage_error(error)))?;
     let result = tidb_expr::tiforth_binding::wire(&descriptor.base.ret_type);
     bind_approx_percentile(value, percent, &result)
         .map_err(|decline| refused(name, format!("{decline:?}")))
@@ -451,7 +552,7 @@ fn resolve_column(
         group_concat(descriptor, mode, ctx)?
     } else if name == tidb_expression_aggregation::names::APPROX_PERCENTILE {
         // tipb has no number for it.
-        approx_percentile(descriptor, mode, ctx)?
+        approx_percentile(descriptor, mode)?
     } else {
         let arguments = args.iter().map(aggregate_argument).collect::<Vec<_>>();
         let aggregate = WireAggregate {
@@ -505,13 +606,9 @@ pub(super) fn bind(
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let output = plan_schema(plan)?;
-    let descriptors = calls_of_output(&agg.agg_funcs, input_schema, &output)?;
-    let group_items = resolve_expressions(&agg.group_by_items, input_schema)?;
-    bind_resolved(
-        &descriptors,
-        &group_items,
-        &output,
+    bind_planned(
+        Planned::of(agg),
+        &plan_schema(plan)?,
         input_schema,
         input_types,
         declared,
@@ -540,25 +637,20 @@ fn calls_of_output(
         })
 }
 
-/// The StreamAgg `plan` of `descriptors` grouped by `group_items` over its
-/// child output, as [`bind`] reads it, on `tasks` tasks.
+/// The StreamAgg `plan` of `planned` over its child output, as [`bind`] reads
+/// it, on `tasks` tasks.
 pub(super) fn bind_stream(
     plan: &PhysicalPlan,
-    descriptors: &[AggFuncDesc],
-    group_items: &[Expression],
+    planned: Planned<'_>,
     input_schema: &Schema,
     input_types: &[FieldType],
     ctx: &crate::StmtContext,
     settings: AggregateSettings,
     tasks: NonZeroUsize,
 ) -> Result<Option<TypedAggregate>, DriverError> {
-    let output = plan_schema(plan)?;
-    let descriptors = calls_of_output(descriptors, input_schema, &output)?;
-    let groups = resolve_expressions(group_items, input_schema)?;
-    bind_resolved(
-        &descriptors,
-        &groups,
-        &output,
+    bind_planned(
+        planned,
+        &plan_schema(plan)?,
         input_schema,
         input_types,
         None,
@@ -572,9 +664,8 @@ pub(super) fn bind_stream(
 /// [`bind_typed`]'s aggregate, `None` where it stays native for the cause a
 /// check noted.
 #[allow(clippy::too_many_arguments)]
-fn bind_resolved(
-    descriptors: &[AggFuncDesc],
-    group_items: &[Expression],
+fn bind_planned(
+    planned: Planned<'_>,
     output: &Schema,
     input_schema: &Schema,
     input_types: &[FieldType],
@@ -584,7 +675,10 @@ fn bind_resolved(
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
+    let descriptors = calls_of_output(planned.calls, input_schema, output)?;
+    let group_items = resolve_expressions(planned.groups, input_schema)?;
     let bound = bind_typed(
+        planned,
         descriptors,
         group_items,
         output,
@@ -607,7 +701,8 @@ fn bind_resolved(
     }
 }
 
-/// The aggregate over the child output's input fields, every one nullable
+/// The aggregate of `planned`, resolved as `descriptors` and `group_items`,
+/// over the child output's input fields, every one nullable
 /// (`input_fields_from`): an argument, a grouping column and a HashAgg key
 /// take their NULLs from the page, and the aggregate reads a NULL stored
 /// under a plan NOT NULL as SQL NULL, as the native operator does. The
@@ -619,8 +714,9 @@ fn bind_resolved(
 /// pages that member hands it, as `declared`.
 #[allow(clippy::too_many_arguments)]
 fn bind_typed(
-    descriptors: &[AggFuncDesc],
-    group_items: &[Expression],
+    planned: Planned<'_>,
+    mut descriptors: Vec<AggFuncDesc>,
+    mut group_items: Vec<Expression>,
     output: &Schema,
     input_schema: &Schema,
     input_types: &[FieldType],
@@ -630,9 +726,8 @@ fn bind_typed(
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<TypedAggregate, Unbound> {
-    let mut descriptors = descriptors.to_vec();
-    let mut group_items = group_items.to_vec();
-    let lifted = lift_values(&mut descriptors, &mut group_items, input_types.len(), ctx)?;
+    let first = input_types.len();
+    let lifted = lift_values(&mut descriptors, &mut group_items, planned, first)?;
     let descriptors = descriptors.as_slice();
     let groups = group_items
         .iter()
@@ -779,14 +874,14 @@ fn bind_typed(
         &product::declared_output(&bound),
         declared,
     ));
-    let (child, values) = if lifted.values.is_empty() {
+    let (child, values) = if lifted.places.is_empty() {
         (schema, None)
     } else {
         let child = schema.project(&(0..child_columns).collect::<Vec<_>>());
         let values = InputValues {
             schema,
             native: lifted.native.into(),
-            values: lifted.values.into(),
+            places: lifted.places.into(),
         };
         let child = child.map_err(|error| malformed(error.to_string()))?;
         (Arc::new(child), Some(values))
@@ -820,9 +915,8 @@ fn scalar_first_row_declares_the_plan_nullability() {
         AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![argument.clone()], false).unwrap();
     let count = AggFuncDesc::new(&NoColumns, names::COUNT, vec![argument], false).unwrap();
     let try_bind = |calls: &[AggFuncDesc], output: &Schema| {
-        bind_resolved(
-            calls,
-            &[],
+        bind_planned(
+            Planned { calls, groups: &[] },
             output,
             empty.schema(),
             empty.ret_field_types(),
@@ -956,9 +1050,12 @@ fn values_make_their_columns_once_an_opening() {
             .map(|(id, call)| Column::new(id, call.ret_type().clone()))
             .collect(),
     );
-    let binding = bind_resolved(
-        &calls,
-        &[],
+    let planned = Planned {
+        calls: &calls,
+        groups: &[],
+    };
+    let binding = bind_planned(
+        planned,
         &output,
         child.schema(),
         child.ret_field_types(),
@@ -980,7 +1077,8 @@ fn values_make_their_columns_once_an_opening() {
         binding.schema.clone(),
         binding.native.clone(),
     );
-    let columns = product::ValueColumns::new(values, memory);
+    let row = binding.read_values(planned, &crate::StmtContext::for_query());
+    let columns = product::ValueColumns::new(values, &row.unwrap(), memory);
     let mut first = None;
     for rows in [3, 8, 1] {
         let mut chunk = Chunk::new(&binding.native, 8, 8);
@@ -1049,9 +1147,12 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
         .order_by_items
         .push(ByItems::new(argument, false));
     let output = Schema::new(vec![Column::new(2, descriptor.ret_type().clone())]);
-    let binding = bind_resolved(
-        std::slice::from_ref(&descriptor),
-        &[],
+    let planned = Planned {
+        calls: std::slice::from_ref(&descriptor),
+        groups: &[],
+    };
+    let binding = bind_planned(
+        planned,
         &output,
         child.schema(),
         child.ret_field_types(),
@@ -1132,9 +1233,13 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
         Column::new(3, first.ret_type().clone()),
         Column::new(4, count.ret_type().clone()),
     ]);
-    let binding = bind_resolved(
-        &[first.clone(), count.clone()],
-        &groups,
+    let calls = [first.clone(), count.clone()];
+    let planned = Planned {
+        calls: &calls,
+        groups: &groups,
+    };
+    let binding = bind_planned(
+        planned,
         &output,
         child.schema(),
         child.ret_field_types(),

@@ -3,7 +3,7 @@
 use super::super::tiforth_route_stats::Boundary;
 use super::super::tiforth_sql_projection::input_page;
 use super::super::tiforth_sql_projection::tiforth_sql_push::window::json_aggregate_error;
-use super::typed::{GroupConcatCut, InputValues};
+use super::typed::{GroupConcatCut, InputValue, InputValues};
 use crate::ExecError;
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, SchemaRef};
@@ -541,12 +541,13 @@ pub(super) struct ValueColumns {
 }
 
 impl ValueColumns {
-    /// Reads `values` for the opening that starts now.
-    pub(super) fn new(values: &InputValues, memory: HostMemory) -> Self {
+    /// Reads `row`, this execution's `values`, for the opening that starts
+    /// now.
+    pub(super) fn new(values: &InputValues, row: &[InputValue], memory: HostMemory) -> Self {
         let fields = values.schema.fields();
         let child = fields.len() - values.native.len();
         Self {
-            row: values.open(),
+            row: row.iter().map(InputValue::open).collect(),
             memory,
             schema: Arc::new(arrow_schema::Schema::new(fields[child..].to_vec())),
             aliases: (0..fields.len())
