@@ -10079,3 +10079,5 @@ pub fn capture_routes<T>(run: impl FnOnce() -> T) -> (T, Vec<CapturedRoute>) {
         .collect();
     (result, rows)
 }
+#[cfg(any(all(test, feature = "tiforth"), feature = "tiforth-count-test"))]
+pub use tiforth_sql_projection::JoinTest;

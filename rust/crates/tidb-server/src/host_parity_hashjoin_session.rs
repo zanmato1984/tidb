@@ -120,7 +120,16 @@ fn hashjoin_session() {
         "platform"
     };
     let cancel = env::var("TIFORTH_HASHJOIN_CANCEL").as_deref() == Ok("on");
-    let fail = env::var("TIFORTH_HASHJOIN_FAIL_BUILD").as_deref() == Ok("on");
+    let on = |name: &str| env::var(name).as_deref() == Ok("on");
+    let fail = on("TIFORTH_HASHJOIN_FAIL_BUILD");
+    let _test = tidb_executor::driver::JoinTest {
+        fail_build: fail,
+        force_spill: on("TIFORTH_HASHJOIN_FORCE_SPILL"),
+        spill_target: env::var("TIFORTH_HASHJOIN_SPILL_TARGET")
+            .ok()
+            .map(|bytes| bytes.parse().expect("a positive byte count")),
+    }
+    .begin();
     for query in &fixture.queries {
         if (cancel || fail) && query.id != "signed_inner" {
             continue;
