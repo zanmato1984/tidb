@@ -5,16 +5,6 @@ commit that holds the whole TiForth host adapter as ordinary source. TiForth
 (<https://github.com/zanmato1984/tiforth>) pins this branch's commit in
 `tests/host-parity/pins.json` and runs its Rust TiDB host tests against it.
 
-Until TiForth Raft #refine:#33 S4 the same code was produced at prepare time
-by TiForth's `experiments/catalog-host/prepare.sh` (with
-`experiments/tidb-statement-count`), `experiments/host-parity/host-tests/tidb/install.py`,
-the side installs of `tidb-window`, `tidb-window/tcp`, `tidb-partition-window`,
-`tidb-hashjoin`, `tidb-hashjoin/tcp`, and `experiments/rust-external-udf/stage.py`.
-Those scripts patched separate disposable trees; this commit is their union,
-with the fixture observers kept opt-in (see [Switches](#switches)).
-The grouped COUNT probe dependency (`grouped-count-probe`) is dropped; the
-product HashAgg path is the only COUNT binding.
-
 ## Linking TiForth
 
 The adapter resolves TiForth as a sibling checkout at `../tiforth`.
@@ -76,6 +66,5 @@ The fixture observers only act when their harness enables them.
 ## Further reading
 
 - [Planned projection, selection and push binding](docs/sql-binding.md)
-- [Statement memory and grouped COUNT](docs/statement-count.md)
 - The host-test runners, fixtures and comparators stay in TiForth under
   `tests/host-parity/host-tests/tidb*`.

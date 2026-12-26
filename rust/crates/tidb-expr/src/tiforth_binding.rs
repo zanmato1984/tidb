@@ -1,4 +1,4 @@
-//! TiDB expression-side bridge for the opted-in TiForth signatures.
+//! TiDB expression-side bridge for the TiForth signatures.
 //! Planner construction fixes the function and result, not physical reader slots.
 use crate::tiforth_scalar::NativeScalar;
 use crate::{

@@ -1,4 +1,4 @@
-//! Opt-in streaming fragment over the native child's resolved SQL output.
+//! Streaming fragment over the native child's resolved SQL output.
 //! Only this adapter knows about TiDB Chunk layout, plan IDs or SQL metadata.
 
 use super::tiforth_route_stats::{Boundary, Inlet};
@@ -2751,7 +2751,7 @@ fn kernel_failures_without_a_condition_have_go_text() {
     );
 }
 
-// Transitional native Chunk -> Arrow terminal. Every data/validity buffer is
+// The native Chunk -> Arrow terminal. Every data/validity buffer is
 // admitted by this statement; the pipe receives immutable owned Arrow arrays.
 pub(crate) use tidb_tiforth_statement::input_sites::NARROWED_INTEGERS;
 
@@ -2963,7 +2963,7 @@ fn byte_column(
     )?))
 }
 
-// Convert the legacy reader's physical values only. Preserve original bytes;
+// Convert the native reader's physical values only. Preserve original bytes;
 // packed DATETIME carries no UTC conversion. Every Arrow data buffer, including
 // offsets and both DATETIME children, uses the same statement allocator.
 pub(super) fn input_page(

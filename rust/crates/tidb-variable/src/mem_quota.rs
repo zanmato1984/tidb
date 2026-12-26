@@ -724,7 +724,7 @@ impl StatementMemory {
             && tracker.get_bytes_limit() == self.query_quota
     }
 
-    /// The private serial COUNT controller leaves spill and arbitration to the host.
+    /// The serial aggregate controller leaves spill and arbitration to the host.
     pub fn allows_tiforth_serial_budget(&self) -> bool {
         self.allows_tiforth_page_budget() && !self.tmp_storage_on_oom
     }

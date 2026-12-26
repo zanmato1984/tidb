@@ -1233,7 +1233,7 @@ impl Cutter<'_> {
         }
         // A Projection that enters a session service sees each of the
         // Selection's chunks as the native Selection hands them up: a lone
-        // Selection stays native (R20, until C3), and the Projection binds
+        // Selection stays native (R20), and the Projection binds
         // alone over it.
         if !reopens && selection {
             return Ok(match open.members.as_slice() {

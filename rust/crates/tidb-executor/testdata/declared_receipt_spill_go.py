@@ -43,6 +43,12 @@ def setup():
     ]
 
 
+def one_case_a_line(record):
+    lines = [f"{json.dumps(key)}:{json.dumps(value)}," for key, value in record.items() if key != "cases"]
+    cases = ",\n".join(json.dumps(case, separators=(",", ":")) for case in record["cases"])
+    return "\n".join(["{", *lines, '"cases":[', cases, "]}"]) + "\n"
+
+
 def main():
     go, tiforth = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=go, text=True).strip()
@@ -71,7 +77,7 @@ def main():
                   for case in cases],
     }
     out = Path(__file__).with_suffix(".json")
-    out.write_text(json.dumps(record, indent=1) + "\n")
+    out.write_text(one_case_a_line(record))
     print(f"wrote {out}: " + ", ".join(str(len(case["rows"])) for case in record["cases"]))
 
 

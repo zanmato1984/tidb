@@ -46,7 +46,7 @@ pub(super) fn civil_kind(ty: &FieldType) -> Option<TimeType> {
 }
 
 // A merged window column can contain values from different branches.
-// Keep the compact legacy representation for homogeneous declarations.
+// Keep the compact single-kind representation for homogeneous declarations.
 fn time_kind(kind: TimeType, fsp: u8) -> SqlKind {
     match kind {
         TimeType::Date => SqlKind::Date,
@@ -67,7 +67,7 @@ fn cell_status(
         ));
     }
     if Some(value.kind()) == civil_kind(ty) && value.fsp() == fsp {
-        // The legacy representation stores calendar status alone. As in
+        // The single-kind representation stores calendar status alone. As in
         // the row reader, the declared kind is checked when the core
         // validates the array, after the packed fields have been read.
         tiforth_types::DateTimeValue::from_packed(packed, fsp).map(|cell| cell.status_code())
