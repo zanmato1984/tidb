@@ -125,9 +125,7 @@ impl Fixture {
 
     fn ctx(&self, on: bool) -> crate::StmtContext {
         self.ctx_with(
-            // An aggregate without GROUP BY that may spill stays native (R31).
             crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
-                .with_tmp_storage_on_oom(false)
                 .with_tiforth_enabled(on),
         )
     }

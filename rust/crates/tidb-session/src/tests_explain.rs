@@ -7822,6 +7822,8 @@ fn an_index_lookup_charges_its_tasks_like_go() {
 #[test]
 fn a_stream_aggregate_charges_its_partial_results_like_go() {
     let mut session = Session::new();
+    // Go's own partial results, which only the native aggregates lay out.
+    session.session_memory.set_tiforth_enabled(false);
     for sql in [
         "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",
         "INSERT INTO t VALUES (1,'x'),(2,'yy'),(2,'zzz'),(3,'w')",
@@ -7872,6 +7874,8 @@ fn a_stream_aggregate_charges_its_partial_results_like_go() {
 #[test]
 fn a_hash_aggregate_charges_its_workers_like_go() {
     let mut session = Session::new();
+    // Go's own partial results, which only the native aggregates lay out.
+    session.session_memory.set_tiforth_enabled(false);
     for sql in [
         "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",
         "INSERT INTO t VALUES (1,'x'),(2,'yy'),(2,'zzz'),(3,'w')",

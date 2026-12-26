@@ -115,8 +115,6 @@ mod tiforth_sql_trace;
 #[cfg(feature = "tiforth")]
 #[path = "tiforth_sql_count.rs"]
 mod tiforth_sql_count;
-#[cfg(feature = "tiforth-count-test")]
-pub use tiforth_sql_count::inject_count_write_failure;
 #[cfg(feature = "tiforth")]
 #[path = "tiforth_route_stats.rs"]
 mod tiforth_route_stats;
@@ -1790,10 +1788,10 @@ fn build_aggregation(
             parallel: native_hash_agg_workers(descriptors, ctx).is_some(),
         }
     };
-    #[cfg(feature = "tiforth-product-hash-agg")]
+    #[cfg(feature = "tiforth")]
     let scoped = (stream && here.contains(Route::StreamAgg) && state.reopen_apply_inner)
         .then(|| ctx.clone().with_coprocessor_worker_scope());
-    #[cfg(feature = "tiforth-product-hash-agg")]
+    #[cfg(feature = "tiforth")]
     let ctx = scoped.as_ref().unwrap_or(ctx);
     let child = build_with_state(
         child_plan,
@@ -1803,7 +1801,7 @@ fn build_aggregation(
         child_edge(plan, child_plan, role, edge, here),
     )?;
     let register = !state.untraced;
-    #[cfg(feature = "tiforth-product-hash-agg")]
+    #[cfg(feature = "tiforth")]
     if stream && here.contains(Route::StreamAgg) {
         return tiforth_sql_count::build_stream(
             plan,
@@ -1833,16 +1831,7 @@ fn agg_from_child_exec(
         build_stream_agg_from_child_exec(plan, descriptors, group_by, child, ctx)?
             .map(|build| Box::new(move |child| Box::new(build(child)) as Box<dyn Executor>) as Box<dyn FnOnce(_) -> _>)
     } else {
-        build_hash_agg_from_child_exec(
-            plan,
-            descriptors,
-            group_by,
-            child,
-            ctx,
-            register,
-            #[cfg(feature = "tiforth")]
-            None,
-        )?
+        build_hash_agg_from_child_exec(plan, descriptors, group_by, child, ctx, register)?
             .map(|build| Box::new(move |child| Box::new(build(child)) as Box<dyn Executor>) as Box<dyn FnOnce(_) -> _>)
     })
 }
@@ -1990,7 +1979,6 @@ fn build_hash_agg_from_child_exec(
     child: &Box<dyn Executor>,
     ctx: &crate::StmtContext,
     register_runtime_stats: bool,
-    #[cfg(feature = "tiforth")] spill_count: Option<tiforth_sql_count::CountBinding>,
 ) -> Result<
     Option<Box<dyn FnOnce(Box<dyn Executor>) -> tidb_executor_aggregate::agg_hash_executor::HashAggExec<crate::StmtContext>>>,
     DriverError,
@@ -2015,18 +2003,10 @@ fn build_hash_agg_from_child_exec(
     let Some(resolved) = resolved_descriptors(descriptors, &child_schema)? else {
         return Ok(None);
     };
-    #[cfg(feature = "tiforth")]
-    let native_descriptors = if spill_count.is_some() {
-        &[][..]
-    } else {
-        &resolved[..]
-    };
-    #[cfg(not(feature = "tiforth"))]
-    let native_descriptors = &resolved;
-    let mut partial_agg_funcs = Vec::with_capacity(native_descriptors.len());
+    let mut partial_agg_funcs = Vec::with_capacity(resolved.len());
     let mut final_agg_funcs = Vec::new();
     let mut partial_ordinal = 0;
-    for (i, descriptor) in native_descriptors.iter().enumerate() {
+    for (i, descriptor) in resolved.iter().enumerate() {
         if is_unparallel_exec {
             let Some(agg_func) = tidb_executor_aggfuncs::agg_builder::build(ctx, descriptor, i) else {
                 return Ok(None);
@@ -2081,12 +2061,6 @@ fn build_hash_agg_from_child_exec(
                 enable_parallel_hashagg_spill,
             },
         );
-        #[cfg(all(feature = "tiforth", not(feature = "tiforth-product-hash-agg")))]
-        if let Some(binding) = spill_count {
-            executor.set_serial_grouping(|owner, statement| {
-                binding.spill_aggregate(plan_id as i32, statement, owner)
-            });
-        }
         executor.set_runtime_stats(runtime_stats, plan_id);
         executor
     })))
@@ -3087,8 +3061,6 @@ impl DataReaderBuilder {
                     &child,
                     &self.ctx,
                     self.runtime_stats.is_some(),
-                    #[cfg(feature = "tiforth")]
-                    None,
                 )
                 .map_err(driver)?
                 .ok_or_else(|| crate::ExecError::internal("an index join's inner aggregate has no Go aggfuncs"))?;
@@ -10366,7 +10338,7 @@ use super::*;
 
 }
 
-#[cfg(all(test, feature = "tiforth-product-hash-agg"))]
+#[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_count::pause_next_spill_seal;
 
 #[path = "host_parity_row_executor_trace.rs"]

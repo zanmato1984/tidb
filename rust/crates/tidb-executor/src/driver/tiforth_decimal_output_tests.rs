@@ -8,6 +8,12 @@ use tiforth_types::DecimalIntermediateLayout;
 // half up at the return scale (30 when unspecified). A discarded 5
 // after a negative value distinguishes this from truncation.
 fn check_output(name: &str) {
+    for distinct in [false, true] {
+        check_distinct_output(name, distinct);
+    }
+}
+
+fn check_distinct_output(name: &str, distinct: bool) {
     use AggFunctionMode::{Complete, Final, Partial1, Partial2};
 
     let mut ty = FieldType::new(FieldTypeCode::NewDecimal);
@@ -20,6 +26,7 @@ fn check_output(name: &str) {
     let descriptors = [Partial1, Complete, Partial2, Final].map(|mode| {
         let mut call = descriptor.clone();
         call.mode = mode;
+        call.has_distinct = distinct;
         call
     });
     let scales = decimal_output_scales(&descriptors);
@@ -62,12 +69,14 @@ fn check_output(name: &str) {
     for (i, call) in descriptors.iter().enumerate() {
         let wanted = match call.mode {
             Partial1 | Partial2 => raw,
+            // func_sum.go:430 appends the distinct sum unrounded.
+            _ if distinct && name == names::SUM => raw,
             _ => expected.to_raw_bytes(),
         };
         assert_eq!(
             row.get_my_decimal(i).to_raw_bytes(),
             wanted,
-            "{name} {:?}",
+            "{name} distinct {distinct} {:?}",
             call.mode
         );
     }

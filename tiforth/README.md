@@ -76,6 +76,5 @@ The fixture observers only act when their harness enables them.
 ## Further reading
 
 - [Planned projection, selection and push binding](docs/sql-binding.md)
-- [Statement memory and grouped COUNT](docs/statement-count.md)
 - The host-test runners, fixtures and comparators stay in TiForth under
   `tests/host-parity/host-tests/tidb*`.

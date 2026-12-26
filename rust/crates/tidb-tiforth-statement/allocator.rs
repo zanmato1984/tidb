@@ -19,7 +19,6 @@ use tikv_jemalloc_sys as ffi;
 pub mod input_sites {
     use tiforth_memory::SiteId;
 
-    pub const COUNT_KEYS: u16 = 0x4903;
     pub const VALUES: u16 = 0x4904;
     pub const VALIDITY: u16 = 0x4905;
     pub const BYTE_OFFSETS: u16 = 0x4906;
@@ -34,8 +33,7 @@ pub mod input_sites {
         site.version() == SiteId::host(0).version()
             && matches!(
                 site.site(),
-                COUNT_KEYS
-                    | VALUES
+                VALUES
                     | VALIDITY
                     | BYTE_OFFSETS
                     | BYTE_VALUES

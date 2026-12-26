@@ -515,19 +515,26 @@ fn stream_aggregate_json_boundary_uses_encoded_identity() {
         .unwrap();
     let sql = "SELECT /*+ STREAM_AGG() */ MIN(id),COUNT(*) FROM boundary_json GROUP BY j ORDER BY MIN(id)";
     // Go compares JSON values within a chunk but encoded keys between chunks.
-    for size in [32, 64] {
+    // TiForth compares values everywhere, so 1 and 1.0 are one group at any
+    // chunk size.
+    for (size, tiforth) in [(32, false), (64, false), (32, true), (64, true)] {
+        session.session_memory.set_tiforth_enabled(tiforth);
         session
             .run(&format!("SET tidb_max_chunk_size={size}"))
             .unwrap();
         assert!(plan(&mut session, &format!("EXPLAIN {sql}"))
             .iter()
             .any(|row| row.contains("StreamAgg")));
-        let expected = if size == 32 {
+        let expected = if size == 32 && !tiforth {
             vec![vec!["1", "32"], vec!["33", "1"]]
         } else {
             vec![vec!["1", "33"]]
         };
-        assert_eq!(row_text(session.run(sql)), expected, "chunk size {size}");
+        assert_eq!(
+            row_text(session.run(sql)),
+            expected,
+            "chunk size {size} TiForth {tiforth}"
+        );
     }
 }
 

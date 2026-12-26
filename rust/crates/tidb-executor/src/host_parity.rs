@@ -40,7 +40,6 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 mod products;
 
 thread_local! {
-    static RETAINED: RefCell<Value> = const { RefCell::new(Value::Null) };
     static EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
@@ -250,7 +249,7 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         };
         let (owner, implementation) = match stage {
             // One executor runs the segment, at its root's node.
-            "COUNT" | "HashAgg" => {
+            "HashAgg" => {
                 id_for("aggregate", &["HashAgg"]);
                 members.extend(nodes.iter().map(|&(name, _)| name));
                 let root = id_for(
@@ -270,15 +269,6 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
                 id_for("aggregate", &["StreamAgg"]),
                 "::tiforth_sql_count::SqlCountExec",
             ),
-            "CountProjection" => {
-                let aggregate = id_for("aggregate", &["HashAgg"]);
-                let projection = id_for("projection", &["Projection", "ColumnMapping"]);
-                assert_ne!(
-                    aggregate, projection,
-                    "{label}: fused COUNT and Projection IDs"
-                );
-                (projection, "::tiforth_sql_count::SqlCountExec")
-            }
             // A chain of members is one stage, which its label names.
             "Selection" | "Projection" | "FilterProjection" | "Limit" => fragment_root(),
             _ => panic!("{label}: unknown shared stage {stage}"),
@@ -289,11 +279,7 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
                 .is_some_and(|kind| kind.ends_with(implementation)),
             "{label}: {stage} at {owner} has no matching successful executor, {events:?}"
         );
-        if stage == "CountProjection" {
-            actual.extend(["COUNT", "Projection"]);
-        } else {
-            actual.push(stage);
-        }
+        actual.push(stage);
         witnesses.push((stage, owner));
     }
     assert!(
@@ -338,19 +324,6 @@ fn values(rows: &[Vec<Datum>]) -> Vec<Value> {
     rows.iter()
         .map(|r| Value::Array(r.iter().map(cell).collect()))
         .collect()
-}
-
-#[cfg(feature = "tiforth")]
-pub(crate) fn retained(
-    origin_before: i64,
-    origin_after: i64,
-    other_before: i64,
-    other_after: i64,
-    value: i64,
-    cross_thread: bool,
-) {
-    RETAINED.with_borrow_mut(|r| *r = json!({"origin_before":origin_before, "origin_after":origin_after,
-        "other_before":other_before, "other_after":other_after, "retained_value":value, "released_on_other_thread":cross_thread}));
 }
 
 fn scan_values(rows: &[Vec<Datum>], spec: &Value) -> Vec<Value> {
@@ -1121,7 +1094,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     let mut refusals = events.iter().filter_map(|event| {
         event
             .strip_prefix("TiForth experimental SQL Projection rejected ")
-            .or_else(|| event.strip_prefix("TiForth experimental SQL COUNT rejected "))
             .or_else(|| event.strip_prefix("TiForth experimental SQL Selection rejected "))
     });
     let core_message = refusals.next();
@@ -1163,27 +1135,10 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         .iter()
         .map(|field| &field["name"])
         .collect::<Vec<_>>());
-    let injected = enabled && id == "count/fail_before_write";
     let go_comparison = if core_message.is_some() {
         assert!(
             rows.is_empty() && chunks.is_empty(),
             "{id}/{mode}: binding refusal delivered rows"
-        );
-        None
-    } else if injected {
-        assert_eq!(
-            error,
-            Some(json!({
-                "code":1105, "sqlstate":"HY000", "message":"TiForth injected failure before result write"
-            }))
-        );
-        assert!(
-            rows.is_empty() && chunks.is_empty(),
-            "{id}/{mode}: injection delivered rows"
-        );
-        assert_eq!(
-            names, go["field_names"],
-            "{id}/{mode}: header before write failure"
         );
         None
     } else if enabled && route_checks() && spec["receipt_violation"] == true {
@@ -1228,7 +1183,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
     let mut expected_stages = Vec::new();
     if core_message.is_none() && enabled {
         if joined_count {
-            expected_stages.extend(["COUNT", "COUNT"]);
+            expected_stages.extend(["HashAgg", "HashAgg"]);
         } else if let Some(stage) = spec["stage"].as_str() {
             expected_stages.push(stage);
         }
@@ -1315,23 +1270,6 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         );
         resources = json!({"stmt_before":stmt_before, "stmt_after_close":stmt_after_close,
                            "session_after_finish":session_after_finish});
-    }
-    if id == "count/retained_owner" {
-        resources = json!({"adapter_account_available":enabled});
-        if enabled && route_checks() {
-            let successor = fixture.ctx(spec);
-            driver::run_select_on(sql, &fixture.catalog, &successor)
-                .expect("same-session successor opens and releases retained result");
-            resources = RETAINED.with_borrow_mut(Value::take);
-            assert!(
-                resources["released_on_other_thread"] == true
-                    && resources["retained_value"] == rows[1][1],
-                "{id}/{mode}: {resources}, {rows:?}"
-            );
-            resources["retained_row"] = rows[1].clone();
-            resources["adapter_account_available"] = json!(true);
-            successor.statement_memory().finish_statement();
-        }
     }
     if cursor_detached {
         assert_eq!(json!(chunks), spec["fetch"], "detached cursor page sizes");
@@ -1952,12 +1890,7 @@ fn sql_cases() {
         if default_mode != (spec["id"] == "count/default_switch") {
             continue;
         }
-        let special = match spec["id"].as_str().unwrap() {
-            "count/retained_owner" => "retain",
-            "count/fail_before_write" => "injected",
-            _ => "on",
-        };
-        if !default_mode && cfg!(feature = "tiforth") && mode != "off" && mode != special {
+        if !default_mode && cfg!(feature = "tiforth") && mode != "off" && mode != "on" {
             continue;
         }
         let mut own;
@@ -1976,7 +1909,7 @@ fn sql_cases() {
     .unwrap();
 }
 
-#[cfg(feature = "tiforth-product-hash-agg")]
+#[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "replay with the archived SQL input and dedicated native temporary storage"]
 fn native_hash_agg_spill() {
@@ -2021,7 +1954,7 @@ fn native_hash_agg_spill() {
     .unwrap();
 }
 
-#[cfg(feature = "tiforth-product-hash-agg")]
+#[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run separate switch processes with the 513-group storage fixture"]
 fn native_hash_agg_spill_pending_kill() {
@@ -2155,21 +2088,12 @@ fn native_hash_agg_spill_pending_kill() {
 fn system_allocator() {
     let specs = read_fixture("TIFORTH_UNIT_FIXTURES");
     let mode = env::var("TIFORTH_UNIT_MODE").unwrap();
-    let ids: &[&str] = match mode.as_str() {
-        "off" => &[
-            "projection/nested_and",
-            "projection_control/dense",
-            "count/retained_owner",
-            "count/reordered",
-        ],
-        "on" => &[
-            "projection/nested_and",
-            "projection_control/dense",
-            "count/reordered",
-        ],
-        "retain" => &["count/retained_owner"],
-        _ => panic!("unexpected system allocator mode {mode}"),
-    };
+    assert!(matches!(mode.as_str(), "off" | "on"));
+    let ids = [
+        "projection/nested_and",
+        "projection_control/dense",
+        "count/reordered",
+    ];
     let results: Vec<_> = ids
         .iter()
         .map(|id| {

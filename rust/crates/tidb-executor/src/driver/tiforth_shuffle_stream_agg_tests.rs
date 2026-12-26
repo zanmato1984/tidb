@@ -770,16 +770,11 @@ fn a_scalar_aggregate_route_takes_the_native_default_row_chunk() {
         let draws = |grants: &[Route]| {
             let pool = std::sync::Arc::new(DrawnPool::default());
             let allocator: std::sync::Arc<dyn tidb_chunk::alloc::Allocator> = pool.clone();
-            // No spill action stands for a scalar HashAgg (R31): the route
-            // binds it. Only because the R31 refusal still stands
-            // (#203/#207 remove it): once removed, this test runs on the
-            // default settings.
             let run = fixture.run_in(
                 sql,
                 grants,
                 fixture
                     .ctx()
-                    .with_tmp_storage_on_oom(false)
                     .with_statement_chunk_alloc(true, Some(allocator)),
             );
             let draws = pool.draws.lock().unwrap().clone();
