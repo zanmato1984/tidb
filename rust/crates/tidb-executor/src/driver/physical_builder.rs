@@ -400,8 +400,7 @@ fn register_concurrency_info(ctx: &crate::StmtContext, plan: &PhysicalPlan, name
 
 impl BuildState {
     /// The TiForth routes a node built on `edge` may take: those the
-    /// statement's policy allows and `edge` admits. Below a Shuffle, only
-    /// StreamAgg at a worker's root (see [`RouteEdge::shuffle_worker`]).
+    /// statement's policy allows and `edge` admits.
     fn routes_at(&self, edge: &RouteEdge) -> RouteSet {
         #[cfg(feature = "tiforth")]
         return self.route_policy.routes_at(edge);
@@ -1678,11 +1677,6 @@ fn build_aggregation(
             parallel: native_hash_agg_workers(descriptors, ctx).is_some(),
         }
     };
-    #[cfg(feature = "tiforth")]
-    let scoped = (stream && here.contains(Route::StreamAgg) && state.reopen_apply_inner)
-        .then(|| ctx.clone().with_coprocessor_worker_scope());
-    #[cfg(feature = "tiforth")]
-    let ctx = scoped.as_ref().unwrap_or(ctx);
     let child = build_with_state(
         child_plan,
         catalog,
@@ -1691,18 +1685,6 @@ fn build_aggregation(
         child_edge(plan, child_plan, role, edge, here),
     )?;
     let register = !state.untraced;
-    #[cfg(feature = "tiforth")]
-    if stream && here.contains(Route::StreamAgg) {
-        return tiforth_sql_count::build_stream(
-            plan,
-            descriptors,
-            group_by,
-            child,
-            ctx,
-            register,
-            state,
-        );
-    }
     build_agg_from_child_exec(plan, descriptors, group_by, stream, child, ctx, register)
 }
 
@@ -2821,7 +2803,7 @@ impl DataReaderBuilder {
             // The cut's decision: the inner node's own refusal, or why it is
             // outside the inner fragment (#refine:#153).
             decisions.native(plan, *reason, cause.clone());
-        } else if matches!(plan, PhysicalPlan::StreamAgg(_) | PhysicalPlan::HashJoin(_)) {
+        } else if matches!(plan, PhysicalPlan::HashJoin(_)) {
             let cause = if self.fragment.is_some() {
                 "index_join.above_fragment"
             } else {
@@ -6437,9 +6419,8 @@ fn build_shuffle(
     edge: RouteEdge,
 ) -> Result<Box<dyn Executor>, DriverError> {
     // The sources and workers run on the Shuffle's own threads, one copy
-    // per worker. Their edges are `in_shuffle`: no route is taken below,
-    // apart from the StreamAgg route at a worker's root, one binding per
-    // copy (`RouteEdge::shuffle_worker`, #34).
+    // per worker. Their edges are `in_shuffle`: below them only the
+    // StreamAggs run in TiForth, each copy on the thread that calls it.
     let here = state.routes_at(&edge);
     use crate::shuffle::{
         FinishFlag, InboxHandle, PartitionHashSplitter, PartitionRangeSplitter, PartitionSplitter,
@@ -7076,7 +7057,7 @@ fn build_with_state(
     }
     // The routes this node may take: the statement's policy allows them
     // and `edge` admits them. Edge-granted routes reach a child only where
-    // `child_edge` grants them. Inside Shuffle only a worker root can run StreamAgg.
+    // `child_edge` grants them.
     let here = state.routes_at(&edge);
     #[cfg(test)]
     let _route_record = {
@@ -7086,8 +7067,8 @@ fn build_with_state(
         let policy = RouteSet::EMPTY;
         tiforth_route_edge::record::enter(plan, edge, policy, here)
     };
-    // The plan's cut decided its Selections, Projections, Limits and
-    // HashAggs (#refine:#189): a segment root lowers its segment, whose
+    // The plan's cut decided its Selections, Projections, Limits, HashAggs
+    // and StreamAggs (#refine:#189): a segment root lowers its segment, whose
     // members it builds none of; a native one records its cut's reason.
     #[cfg(feature = "tiforth")]
     match &plan.base().tiforth {

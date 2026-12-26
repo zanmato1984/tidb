@@ -1,4 +1,4 @@
-//! Bind native HashAgg descriptors to the common BP operator.
+//! Bind native HashAgg and StreamAgg descriptors to the common BP operators.
 
 use super::super::tiforth_sql_projection as columns;
 use super::*;
@@ -52,14 +52,26 @@ pub(super) struct TypedAggregate {
 pub(super) struct Planned<'a> {
     pub(super) calls: &'a [AggFuncDesc],
     pub(super) groups: &'a [Expression],
+    /// A StreamAgg: its child's rows come group by group.
+    pub(super) stream: bool,
 }
 
 impl<'a> Planned<'a> {
-    pub(super) fn of(agg: &'a PhysicalHashAgg) -> Self {
-        Self {
-            calls: &agg.agg_funcs,
-            groups: &agg.group_by_items,
-        }
+    /// The HashAgg or StreamAgg `plan`.
+    pub(super) fn of(plan: &'a PhysicalPlan) -> Result<Self, DriverError> {
+        let (calls, groups, stream) = match plan {
+            PhysicalPlan::HashAgg(agg) => (&agg.agg_funcs, &agg.group_by_items, false),
+            PhysicalPlan::StreamAgg(agg) => (&agg.agg_funcs, &agg.group_by_items, true),
+            _ => {
+                let text = "a TiForth aggregate segment has no aggregate";
+                return Err(crate::ExecError::internal(text).into());
+            }
+        };
+        Ok(Self {
+            calls,
+            groups,
+            stream,
+        })
     }
 
     fn at(self, place: Place) -> &'a Expression {
@@ -594,33 +606,6 @@ fn resolve_column(
     Ok(HashAggColumn::Aggregate(calls.len() - 1))
 }
 
-/// The typed HashAgg `agg` over its child output: the child's schema and
-/// result types (`input_fields_from`), or, where that child is a member of
-/// its segment, the output it `declared` (#refine:#189 C1b).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn bind(
-    plan: &PhysicalPlan,
-    agg: &PhysicalHashAgg,
-    input_schema: &Schema,
-    input_types: &[FieldType],
-    declared: Option<&columns::MemberOutput>,
-    ctx: &crate::StmtContext,
-    settings: AggregateSettings,
-    shape: HashAggShape,
-) -> Result<Option<TypedAggregate>, DriverError> {
-    bind_planned(
-        Planned::of(agg),
-        &plan_schema(plan)?,
-        input_schema,
-        input_types,
-        declared,
-        ctx,
-        false,
-        settings,
-        shape,
-    )
-}
-
 /// The plan's functions over `input_schema`, one for each column of `output`.
 fn calls_of_output(
     descriptors: &[AggFuncDesc],
@@ -639,41 +624,19 @@ fn calls_of_output(
         })
 }
 
-/// The StreamAgg `plan` of `planned` over its child output, as [`bind`] reads
-/// it, on `tasks` tasks.
-pub(super) fn bind_stream(
-    plan: &PhysicalPlan,
-    planned: Planned<'_>,
-    input_schema: &Schema,
-    input_types: &[FieldType],
-    ctx: &crate::StmtContext,
-    settings: AggregateSettings,
-    tasks: NonZeroUsize,
-) -> Result<Option<TypedAggregate>, DriverError> {
-    bind_planned(
-        planned,
-        &plan_schema(plan)?,
-        input_schema,
-        input_types,
-        None,
-        ctx,
-        true,
-        settings,
-        HashAggShape::resident(tasks),
-    )
-}
-
-/// [`bind_typed`]'s aggregate, `None` where it stays native for the cause a
-/// check noted.
+/// The aggregate `planned`, whose plan's schema is `output`, over its child's
+/// output: the child's schema and result types (`input_fields_from`), or,
+/// where that child is a member of its segment, the output it `declared`
+/// (#refine:#189 C1b). `None` where it stays native, for the cause a check
+/// noted.
 #[allow(clippy::too_many_arguments)]
-fn bind_planned(
+pub(super) fn bind(
     planned: Planned<'_>,
     output: &Schema,
     input_schema: &Schema,
     input_types: &[FieldType],
     declared: Option<&columns::MemberOutput>,
     ctx: &crate::StmtContext,
-    stream: bool,
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
@@ -688,7 +651,6 @@ fn bind_planned(
         input_types,
         declared,
         ctx,
-        stream,
         settings,
         shape,
     );
@@ -697,7 +659,11 @@ fn bind_planned(
         Err(Unbound::Gap) => Ok(None),
         Err(Unbound::Raised(error)) => Err(error),
         Err(Unbound::Malformed(text)) => {
-            let operator = if stream { "StreamAgg" } else { "HashAgg" };
+            let operator = if planned.stream {
+                "StreamAgg"
+            } else {
+                "HashAgg"
+            };
             Err(crate::ExecError::internal(format!("TiForth {operator}: {text}")).into())
         }
     }
@@ -724,7 +690,6 @@ fn bind_typed(
     input_types: &[FieldType],
     declared: Option<&columns::MemberOutput>,
     ctx: &crate::StmtContext,
-    stream: bool,
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<TypedAggregate, Unbound> {
@@ -812,7 +777,7 @@ fn bind_typed(
             .map_err(|error| malformed(error.to_string()))?
             .with_input_tasks(shape.input_tasks),
         )
-    } else if !stream {
+    } else if !planned.stream {
         // HashAgg groups a key's physical NULLs into one NULL group, and the
         // host checks the declared result.
         let plan = HashAggPlan {
@@ -917,14 +882,17 @@ fn scalar_first_row_declares_the_plan_nullability() {
         AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![argument.clone()], false).unwrap();
     let count = AggFuncDesc::new(&NoColumns, names::COUNT, vec![argument], false).unwrap();
     let try_bind = |calls: &[AggFuncDesc], output: &Schema| {
-        bind_planned(
-            Planned { calls, groups: &[] },
+        bind(
+            Planned {
+                calls,
+                groups: &[],
+                stream: false,
+            },
             output,
             empty.schema(),
             empty.ret_field_types(),
             None,
             &crate::StmtContext::for_query(),
-            false,
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
             HashAggShape::resident(NonZeroUsize::MIN),
         )
@@ -1055,15 +1023,15 @@ fn values_make_their_columns_once_an_opening() {
     let planned = Planned {
         calls: &calls,
         groups: &[],
+        stream: false,
     };
-    let binding = bind_planned(
+    let binding = bind(
         planned,
         &output,
         child.schema(),
         child.ret_field_types(),
         None,
         &crate::StmtContext::for_query(),
-        false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
         HashAggShape::resident(NonZeroUsize::MIN),
     )
@@ -1152,15 +1120,15 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     let planned = Planned {
         calls: std::slice::from_ref(&descriptor),
         groups: &[],
+        stream: false,
     };
-    let binding = bind_planned(
+    let binding = bind(
         planned,
         &output,
         child.schema(),
         child.ret_field_types(),
         None,
         &crate::StmtContext::for_query(),
-        false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
         HashAggShape::resident(NonZeroUsize::MIN),
     )
@@ -1239,15 +1207,15 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     let planned = Planned {
         calls: &calls,
         groups: &groups,
+        stream: false,
     };
-    let binding = bind_planned(
+    let binding = bind(
         planned,
         &output,
         child.schema(),
         child.ret_field_types(),
         None,
         &crate::StmtContext::for_query(),
-        false,
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &groups).unwrap(),
         HashAggShape::resident(NonZeroUsize::MIN),
     )
