@@ -699,12 +699,6 @@ impl StatementMemory {
         }))
     }
 
-    /// Selection and projection adopt the statement's native LOG or CANCEL policy.
-    /// Their reader and host parents retain any native spill actions.
-    pub fn allows_tiforth_page_budget(&self) -> bool {
-        self.private_budget
-    }
-
     /// LOG may admit optional spill buffers past the original query quota.
     /// Other trackers and actively arbitrated statements keep their prechecks.
     pub fn allows_spill_buffer_past_query_quota(&self, tracker: &Arc<Tracker>) -> bool {
@@ -712,11 +706,6 @@ impl StatementMemory {
             && self.query_oom_action == OomAction::Log
             && Arc::ptr_eq(tracker, &self.session)
             && tracker.get_bytes_limit() == self.query_quota
-    }
-
-    /// The serial aggregate controller leaves spill and arbitration to the host.
-    pub fn allows_tiforth_serial_budget(&self) -> bool {
-        self.allows_tiforth_page_budget() && !self.tmp_storage_on_oom
     }
 
     /// Go `ParallelNestedLoopApplyExec.Next`'s deferred worker context,

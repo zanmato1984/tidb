@@ -392,9 +392,6 @@ pub(in crate::driver::physical_builder) fn plan_join(
     ctx: &crate::StmtContext,
     mut slots: RuntimeSlots,
 ) -> Option<Result<PlannedJoin, DriverError>> {
-    if !page_budget(ctx) {
-        return None;
-    }
     let (mode, fixed_inner) = join_mode(join.join_type, join.outer_builds);
     let inner = join.inner;
     if inner > 1 || fixed_inner.is_some_and(|fixed| fixed != inner) {

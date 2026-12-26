@@ -2079,7 +2079,7 @@ fn build_window(
     let child = {
         use tiforth_sql_projection::tiforth_sql_push::{is_window_reader, window, window_executor};
         let mut child = child;
-        if can_build_tiforth_window(ctx, here) {
+        if here.contains(Route::Window) {
             if !window::supports_source(child_plan, &window_plan) {
                 // Under a declined partition route the child is its Sort:
                 // the partition route's cause stands.
@@ -2125,11 +2125,6 @@ fn build_window(
     .map_err(DriverError::from)
 }
 
-#[cfg(feature = "tiforth")]
-fn can_build_tiforth_window(ctx: &crate::StmtContext, here: RouteSet) -> bool {
-    here.contains(Route::Window) && ctx.statement_memory().allows_tiforth_page_budget()
-}
-
 /// The serial partition window over an inner Sort. On decline the
 /// native Sort builds its own reader.
 #[cfg(feature = "tiforth")]
@@ -2150,14 +2145,15 @@ fn partition_window_route(
         is_window_reader, partition_window, partition_window_executor,
     };
     let here = state.routes_at(&edge);
-    if !can_build_tiforth_window(ctx, here) {
+    if !here.contains(Route::Window) {
         return Ok(None);
     }
     if state.dummy_reader {
         tiforth_routes::note_as("R50", "window.partition.dummy_reader");
         return Ok(None);
     }
-    if !ctx.statement_memory().allows_tiforth_serial_budget() {
+    // It spills nothing, and the native Sort does.
+    if ctx.statement_memory().tmp_storage_on_oom() {
         tiforth_routes::note_as("R16", "budget.no_serial_budget");
         return Ok(None);
     }
@@ -7072,9 +7068,7 @@ fn build_with_state(
     edge: RouteEdge,
 ) -> Result<Box<dyn Executor>, DriverError> {
     #[cfg(feature = "tiforth")]
-    state
-        .decisions
-        .eligibility(plan, state.route_policy, edge, ctx);
+    state.decisions.eligibility(plan, state.route_policy, edge);
     if state.ruv2_metrics.is_none() {
         state.ruv2_metrics = ctx.ruv2_metrics().cloned();
     }
