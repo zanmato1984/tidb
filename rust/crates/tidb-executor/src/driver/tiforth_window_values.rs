@@ -603,12 +603,7 @@ pub(super) fn read_words(
 }
 
 fn native_words(value: &MyDecimal) -> Result<DecimalIntermediate, ArrowError> {
-    let bytes = value.to_raw_bytes();
-    let mut words = [0; 9];
-    for (dest, src) in words.iter_mut().zip(bytes[4..].as_chunks::<4>().0) {
-        *dest = u32::from_ne_bytes(*src);
-    }
-    DecimalIntermediate::from_words(bytes[3] != 0, bytes[0], bytes[1], bytes[2], words)
+    tidb_expr::tiforth_binding::decimal_words(value)
         .map_err(|e| ArrowError::ComputeError(format!("invalid DECIMAL words: {e:?}")))
 }
 

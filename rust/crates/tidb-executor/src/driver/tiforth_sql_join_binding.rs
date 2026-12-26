@@ -402,7 +402,7 @@ fn attach(
         parameters: Some(&mut slots.parameters),
         ..tiforth_binding::AttachOptions::default()
     };
-    match tiforth_binding::attach(conditions, input, &mut false, options) {
+    match tiforth_binding::attach(conditions, input, options) {
         Ok((bound, _)) => Some(Ok(bound)),
         Err(refusal) => {
             if let Err(error) = tiforth_routes::note_refusal("hashjoin", &refusal) {

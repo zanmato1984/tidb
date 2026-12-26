@@ -289,8 +289,8 @@ impl TiForthCut for CutInputs {
     }
 }
 
-/// The types the parameters and deferred constants of `plan`'s Projections,
-/// Selections and HashJoins bind with, its CTE parts' and Shuffle data
+/// How the parameters and deferred constants of `plan`'s Projections,
+/// Selections and HashJoins bind, its CTE parts' and Shuffle data
 /// sources' included.
 #[cfg(feature = "tiforth")]
 fn collect_parameter_types(

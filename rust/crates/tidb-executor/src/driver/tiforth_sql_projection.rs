@@ -7,7 +7,7 @@ use super::*;
 use crate::ExecError;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, ListArray, RecordBatch,
+    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, ListArray, NullArray, RecordBatch,
     RecordBatchOptions, StructArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
@@ -115,9 +115,9 @@ fn unsupported_input_declarations_stop_before_logical_schema() {
     };
     let mut null = FieldType::new(FieldTypeCode::Null);
     assert_eq!(tiforth_binding::wire_field(&null).code, 6);
-    assert_eq!(check(&null), None);
+    assert_eq!(check(&null), Some(true));
     null.add_flags(FieldTypeFlags::NOT_NULL);
-    assert_eq!(check(&null), None);
+    assert_eq!(check(&null), Some(true));
     let mut dt = FieldType::new(FieldTypeCode::Datetime);
     dt.set_decimal(7);
     assert_eq!(check(&dt), None);
@@ -962,23 +962,17 @@ pub(super) fn session_capabilities(
 
 /// The end of a binding whose binder refused an expression of its `stage`:
 /// the stage stays native, or the statement fails
-/// ([`tiforth_routes::note_refusal`]). Binding can move a literal's bytes out
-/// of the resolved expressions, so the node text comes from the untouched
-/// `plan` expressions.
+/// ([`tiforth_routes::note_refusal`]).
 fn refused<T>(
     stage: &'static str,
-    mut refusal: tiforth_binding::Refusal,
-    plan: Option<&[Expression]>,
+    refusal: tiforth_binding::Refusal,
 ) -> Result<Option<T>, DriverError> {
-    if let Some(plan) = plan {
-        refusal.describe_from(plan);
-    }
     tiforth_routes::note_refusal(stage, &refusal)?;
     tiforth_routes::report_fallback(stage, refusal);
     Ok(None)
 }
 
-/// The untouched expressions a Projection or Selection plan node holds.
+/// The expressions a Projection or Selection plan node holds.
 fn plan_expressions(plan: &PhysicalPlan) -> Option<&[Expression]> {
     match plan {
         PhysicalPlan::Projection(projection) => Some(projection.exprs.as_slice()),
@@ -1039,8 +1033,6 @@ fn bind_outputs(
         physical_result_columns(plan, output.schema()),
         input,
         ctx,
-        &mut false,
-        plan_expressions(plan),
         correlated,
         Some(parameters),
         declared,
@@ -1055,33 +1047,20 @@ fn bind_projection(
     outputs: Vec<(String, FieldType)>,
     input: LogicalSchema<'_>,
     ctx: &crate::StmtContext,
-    moved_bytes: &mut bool,
 ) -> Result<Option<Binding>, DriverError> {
-    let Some(planned) = bind_projection_traced(
-        expressions,
-        outputs,
-        input,
-        ctx,
-        moved_bytes,
-        None,
-        None,
-        None,
-        None,
-    )?
+    let Some(planned) =
+        bind_projection_traced(expressions, outputs, input, ctx, None, None, None)?
     else {
         return Ok(None);
     };
     Ok(Some(planned.with_statement(ctx)?))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_projection_traced(
     expressions: &mut [Expression],
     outputs: Vec<(String, FieldType)>,
     input: LogicalSchema<'_>,
     ctx: &crate::StmtContext,
-    moved_bytes: &mut bool,
-    plan: Option<&[Expression]>,
     mut correlated: Option<tiforth_binding::CorrelatedSlots>,
     mut parameters: Option<&mut tiforth_binding::ParameterSlots>,
     declared: Option<&MemberOutput>,
@@ -1109,7 +1088,6 @@ fn bind_projection_traced(
     let attached = tiforth_binding::attach(
         expressions,
         input,
-        moved_bytes,
         tiforth_binding::AttachOptions {
             capabilities: Some(tiforth_sql_functions::capabilities(ctx)),
             correlated: correlated.as_mut(),
@@ -1118,7 +1096,7 @@ fn bind_projection_traced(
     );
     let (bound, requirements) = match attached {
         Ok(attached) => attached,
-        Err(refusal) => return refused("Projection", refusal, plan),
+        Err(refusal) => return refused("Projection", refusal),
     };
     let output_nullable: Vec<_> = outputs.iter().map(|(_, field)| nullable(field)).collect();
     let outputs = outputs
@@ -1126,12 +1104,12 @@ fn bind_projection_traced(
         .zip(expressions.iter().zip(bound))
         .enumerate()
         .map(|(index, ((name, native), (expr, bound)))| {
-            tiforth_binding::compatible_output(index, expr, &bound, &native).map(|()| (name, bound))
+            tiforth_binding::output(index, expr, bound, &native).map(|bound| (name, bound))
         })
         .collect::<Result<Vec<_>, _>>();
     let outputs = match outputs {
         Ok(outputs) => outputs,
-        Err(refusal) => return refused("Projection", refusal, plan),
+        Err(refusal) => return refused("Projection", refusal),
     };
     let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
         .map_err(|error| ExecError::internal(format!("TiForth Projection output: {error}")))?;
@@ -1223,8 +1201,6 @@ pub(super) fn plan_selection(
         filters,
         output,
         input,
-        &mut false,
-        plan_expressions(plan),
         slots.correlated.as_mut(),
         Some(&mut slots.parameters),
     )?
@@ -1273,8 +1249,6 @@ fn bind_predicate(
     filters: &mut [Expression],
     output: &Schema,
     input: LogicalSchema<'_>,
-    moved_bytes: &mut bool,
-    plan: Option<&[Expression]>,
     correlated: Option<&mut tiforth_binding::CorrelatedSlots>,
     parameters: Option<&mut tiforth_binding::ParameterSlots>,
 ) -> Result<Option<Vec<BoundExpression>>, DriverError> {
@@ -1297,7 +1271,6 @@ fn bind_predicate(
     let attached = tiforth_binding::attach(
         filters,
         input,
-        moved_bytes,
         tiforth_binding::AttachOptions {
             correlated,
             parameters,
@@ -1306,7 +1279,7 @@ fn bind_predicate(
     );
     let predicates = match attached {
         Ok((predicates, _)) => predicates,
-        Err(refusal) => return refused("Selection", refusal, plan),
+        Err(refusal) => return refused("Selection", refusal),
     };
     let predicates = predicates
         .into_iter()
@@ -2705,6 +2678,11 @@ fn convert_input_page(
     let mut columns = Vec::with_capacity(native.len());
     for (index, (field, ty)) in schema.fields().iter().zip(native).enumerate() {
         let slot = at(index);
+        // A column of the type NULL holds no value and no validity bitmap.
+        if field.data_type() == &DataType::Null {
+            columns.push(Arc::new(NullArray::new(rows)) as ArrayRef);
+            continue;
+        }
         let has_null = source_has_null(slot);
         let stores_null = !field.is_nullable() && has_null;
         relaxed |= stores_null && !base.field(index).is_nullable();
@@ -3526,6 +3504,10 @@ fn write_selection_page(
                 slot,
                 req,
             )?;
+        } else if column.as_any().is::<NullArray>() {
+            for _ in rows.clone() {
+                req.append_null(slot);
+            }
         } else {
             return Err(ExecError::internal(
                 "invalid TiForth SQL fragment output type",
@@ -5387,19 +5369,9 @@ mod carried_page_tests {
         let schema = Schema::new(vec![Column::new(1, types[0].clone())]);
         let fields = input_fields_from(&schema, &types, field_type).unwrap();
         let input = LogicalSchema::new(&fields).unwrap();
-        let predicate = bind_predicate(
-            &schema,
-            &types,
-            &mut [],
-            &schema,
-            input,
-            &mut false,
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-        .unwrap();
+        let predicate = bind_predicate(&schema, &types, &mut [], &schema, input, None, None)
+            .unwrap()
+            .unwrap();
         let page = RecordBatch::try_new(
             page_schema(input),
             vec![Arc::new(Int64Array::from(vec![Some(1), None]))],
@@ -5469,7 +5441,6 @@ mod carried_page_tests {
                 vec![("x".into(), result_type.clone())],
                 logical,
                 &ctx,
-                &mut false,
             )
             .unwrap()
             .expect("the native output declaration admits this bound call");

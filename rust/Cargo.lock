@@ -6950,7 +6950,6 @@ dependencies = [
  "tiforth-functions",
  "tiforth-host-binding",
  "tiforth-test-expression",
- "tiforth-test-host",
  "tiforth-types",
  "tikv-client",
 ]

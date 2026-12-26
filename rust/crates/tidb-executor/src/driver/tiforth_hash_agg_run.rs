@@ -1,9 +1,7 @@
 //! Run the statement's aggregate pipelines on the adapter's runner.
 
-use super::super::tiforth_route_stats::Boundary;
-use super::super::tiforth_sql_projection::input_page;
 use super::super::tiforth_sql_projection::tiforth_sql_push::window::json_aggregate_error;
-use super::typed::{GroupConcatCut, InputValues};
+use super::typed::{GroupConcatCut, InputValue, InputValues};
 use crate::ExecError;
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, SchemaRef};
@@ -536,16 +534,16 @@ pub(super) struct ValueColumns {
     /// Of the values' own columns.
     schema: SchemaRef,
     aliases: Arc<[Option<usize>]>,
-    constants: OnceLock<Arc<RecordBatch>>,
+    constants: OnceLock<RecordBatch>,
 }
 
 impl ValueColumns {
     /// Reads `values` for the opening that starts now.
     pub(super) fn new(values: &InputValues, memory: HostMemory) -> Self {
         let fields = values.schema.fields();
-        let child = fields.len() - values.native.len();
+        let child = fields.len() - values.values.len();
         Self {
-            row: values.open(),
+            row: values.values.iter().map(InputValue::open).collect(),
             memory,
             schema: Arc::new(arrow_schema::Schema::new(fields[child..].to_vec())),
             aliases: (0..fields.len())
@@ -560,20 +558,11 @@ impl ValueColumns {
         if let Some(constants) = self.constants.get() {
             return Ok(constants);
         }
-        let native = &self.values.native;
-        let mut chunk = tidb_chunk::chunk::Chunk::new(native, 1, 1);
-        for (at, value) in self.row.iter().enumerate() {
-            chunk.append_datum(at, value);
-        }
-        // This is no row of the child: the route's input does not count it.
-        let boundary = Boundary::default();
-        let page = input_page(
-            &chunk,
-            &self.schema,
-            native,
-            &self.memory,
-            boundary.inlet(0),
-        )?;
+        let values = self.values.values.iter().zip(&self.row);
+        let columns = values
+            .map(|(value, read)| value.column(read, &self.memory))
+            .collect::<Result<_, _>>()?;
+        let page = RecordBatch::try_new(self.schema.clone(), columns)?;
         Ok(self.constants.get_or_init(|| page))
     }
 

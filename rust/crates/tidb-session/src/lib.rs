@@ -3855,6 +3855,8 @@ mod tests_union_scan;
 #[cfg(test)]
 mod tests_user_vars;
 #[cfg(test)]
+mod tests_value_types;
+#[cfg(test)]
 mod tests_views;
 #[cfg(test)]
 mod tests_ddl_service;
