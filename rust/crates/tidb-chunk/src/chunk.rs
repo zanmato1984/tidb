@@ -663,6 +663,36 @@ impl Chunk {
         }
     }
 
+    /// [`Column::append_fixed_cells`] on column `col_idx`: the chunk as each
+    /// row's typed append or `AppendNull` leaves it.
+    pub fn append_fixed_cells(
+        &mut self,
+        col_idx: usize,
+        rows: usize,
+        valid: Option<(&[u8], usize)>,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        self.append_sel_range(col_idx, rows);
+        self.columns[col_idx]
+            .write()
+            .append_fixed_cells(rows, valid, fill);
+    }
+
+    /// [`Column::append_var_cells`] on column `col_idx`: the chunk as each
+    /// row's `AppendBytes` or `AppendNull` leaves it.
+    pub fn append_var_cells(
+        &mut self,
+        col_idx: usize,
+        values: &[u8],
+        offsets: &[i32],
+        valid: Option<(&[u8], usize)>,
+    ) {
+        self.append_sel_range(col_idx, offsets.len().saturating_sub(1));
+        self.columns[col_idx]
+            .write()
+            .append_var_cells(values, offsets, valid);
+    }
+
     /// Go `AppendNull`.
     pub fn append_null(&mut self, col_idx: usize) {
         self.append_sel(col_idx);
