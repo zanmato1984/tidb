@@ -134,6 +134,11 @@ impl Run {
 
 impl Fixture {
     pub(in crate::driver::physical_builder) fn new() -> Self {
+        Self::of(ROWS)
+    }
+
+    /// With `rows` rows in `t`.
+    pub(in crate::driver::physical_builder) fn of(rows: usize) -> Self {
         let mut fixture = Self {
             catalog: tidb_infoschema_perfschema::mock_catalog(),
             store: Default::default(),
@@ -152,7 +157,7 @@ impl Fixture {
         ] {
             fixture.create(&sql);
         }
-        let rows: Vec<_> = (0..ROWS)
+        let rows: Vec<_> = (0..rows)
             .map(|id| {
                 let values: Vec<_> = COLUMNS.iter().map(|(name, _)| value(name, id)).collect();
                 format!("({id}, {})", values.join(", "))

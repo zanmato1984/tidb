@@ -180,17 +180,19 @@ fn a_shuffle_that_fails_holds_nothing() {
     assert_eq!((tiforth.after_close, stopped.after_close), (0, 0));
 }
 
-/// Its Sort writes the rows of every worker to files.
+/// Its Sort writes the rows of every worker to files. Its merge holds a page of
+/// each run it reads, so the rows have to be many times what those pages hold.
 #[test]
 fn a_shuffle_over_its_quota_spills() {
-    let mut fixture = Fixture::new();
+    let rows_read = 8 * ROWS;
+    let mut fixture = Fixture::of(rows_read);
     fixture.shuffle = 4;
     for workers in [1, 4] {
         fixture.workers = workers;
         let sql = "SELECT id, s, b, j, x, SUM(m) OVER (PARTITION BY y ORDER BY id) AS w FROM \
                    (SELECT id, s, b, j, y, i + 1 AS x, n * 2 AS m FROM t) z";
         let (rows, resident) = compare(&fixture, sql, 1);
-        assert_eq!(rows.len(), ROWS);
+        assert_eq!(rows.len(), rows_read);
         let dir = tempfile::tempdir().unwrap();
         let quota = spilling_quota(&resident, workers);
         let spilled = fixture.run(sql, true, spilling(quota, dir.path()));
