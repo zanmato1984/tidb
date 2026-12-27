@@ -3154,6 +3154,11 @@ fn with_exec_option_of<H, T>(
     let original_snapshot_schema = session.snapshot_schema.clone();
     let original_ruv2 = session.last_ruv2_metrics.clone();
     let original_observation = if option.use_cur_session { session.statement_observation.take() } else { None };
+    // The statement on this session is still running: the next one's boundary
+    // must not end it. Its executors go on allocating from its memory.
+    let original_authority = option
+        .use_cur_session
+        .then(|| session.statement_result_authority.get_mut().take());
     let prev_stats_ver = previous(session, TIDB_ANALYZE_VERSION);
     let prev_analyze_snapshot = previous(session, TIDB_ENABLE_ANALYZE_SNAPSHOT);
     let prev_prune_mode = previous(session, TIDB_PARTITION_PRUNE_MODE);
@@ -3193,6 +3198,12 @@ fn with_exec_option_of<H, T>(
         session.snapshot_schema = original_snapshot_schema;
         session.last_ruv2_metrics = original_ruv2;
         session.statement_observation = original_observation;
+    }
+    if let Some(original) = original_authority {
+        let nested = std::mem::replace(session.statement_result_authority.get_mut(), original);
+        if let Some(nested) = nested {
+            nested.statement_memory().finish_statement();
+        }
     }
     result
 }
