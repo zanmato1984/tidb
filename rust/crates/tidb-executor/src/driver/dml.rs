@@ -187,6 +187,10 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         .map(|plan| super::physical_builder::DmlExec::new_insert(plan, ctx));
     let (physical_source, fk_site, _, _) = dml_execution_parts(physical_plan, "Insert")?;
     let dml = dml.as_ref().expect("dml_execution_parts found the root");
+    if physical_source.is_none() {
+        // VALUES has no source executor whose Open can report the write.
+        dml.opened_without_source()?;
+    }
     dml.next(|| {
         run_insert_rows(
             insert,
@@ -886,6 +890,11 @@ fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
                     BuildVisits::Collect(&mut statement_visits)
                 } else {
                     BuildVisits::Discard
+                },
+                if operator.eq_ignore_ascii_case("Insert") {
+                    super::physical_builder::StatementRole::InsertSource
+                } else {
+                    super::physical_builder::StatementRole::UpdateDeleteSource
                 },
             )
             .map_err(super::planner_error_to_driver)?,

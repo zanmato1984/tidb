@@ -252,15 +252,25 @@ fn table_of(n: i64) -> SessionExtendedInfoSchema {
 /// CANCEL with 8175 rather than run until the OS kills the process. 48^3 is
 /// 110k output rows, far past `1 << 18` bytes, while the three inputs
 /// together are 144 rows -- so nothing but the OUTPUT accounting can stop it.
+/// It stops the native join, which counts the output it handed on. The
+/// TiForth join counts the pages it holds, and answers under this quota as
+/// Go TiDB 455ad14a does; it is cancelled where those pages do not fit.
 #[test]
 fn a_runaway_cross_join_is_cancelled_not_run_to_exhaustion() {
     let catalog = table_of(48);
-    let error = run_select_on(
-        "SELECT t1.a FROM t t1, t t2, t t3",
-        &catalog,
-        &corpus_quota(),
-    )
-    .unwrap_err();
+    let run = |ctx: &crate::StmtContext| {
+        run_select_on("SELECT t1.a FROM t t1, t t2, t t3", &catalog, ctx)
+    };
+    let quota = corpus_quota();
+    let mut result = run(&quota);
+    if quota.tiforth_enabled() {
+        assert_eq!(result.expect("Go answers too").len(), 48 * 48 * 48);
+        let tight = crate::StmtContext::for_query()
+            .with_txn_store(Box::new(crate::test_store::store()))
+            .with_mem_quota(1 << 14, OomAction::Cancel);
+        result = run(&tight);
+    }
+    let error = result.unwrap_err();
     assert!(is_memory_exceeded(&error), "expected 8175, got {error:?}");
 }
 
