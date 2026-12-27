@@ -2216,7 +2216,7 @@ macro_rules! eprintln {
     ($($arg:tt)*) => {{
         static TRACED: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("TIFORTH_HASHJOIN_TCP_TRACE").is_some());
-        if *TRACED {
+        if cfg!(feature = "tiforth-count-test") && *TRACED {
             std::eprintln!($($arg)*);
         }
     }};

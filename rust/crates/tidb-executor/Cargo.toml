@@ -10,8 +10,8 @@ description = "TiDB executor: the wired execution engine spine (Executor trait +
 autotests = false
 
 [features]
-# Only the server test harness: what a test asks of the TiForth joins
-# (`JoinTest`) and the statement allocator's hooks that arms (#216).
+# Only test servers: what a test asks of the TiForth joins (`JoinTest`), the
+# statement allocator's hooks that arms (#216), and the HashJoin TCP observer.
 tiforth-count-test = ["tiforth", "tidb-tiforth-statement/test-util"]
 tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
 tiforth = [

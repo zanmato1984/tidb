@@ -1,4 +1,5 @@
 //! Observe the HashJoin outlet and gate the first fetch in the TCP kill arm.
+//! Only a server built with `tiforth-count-test` reads the variables below.
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +19,9 @@ pub(crate) struct Probe {
 
 impl Probe {
     pub(crate) fn new(statement: &crate::StatementMemory) -> Option<Arc<Self>> {
+        if !cfg!(feature = "tiforth-count-test") {
+            return None;
+        }
         std::env::var_os("TIFORTH_HASHJOIN_TCP_TRACE")?;
         let killer = statement.sql_killer();
         let connection = killer.conn_id.load(Ordering::Acquire);
