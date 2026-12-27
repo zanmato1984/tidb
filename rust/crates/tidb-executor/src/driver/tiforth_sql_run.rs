@@ -152,10 +152,14 @@ impl<F> Drop for DispatchTicket<F> {
 }
 
 /// What a host worker takes on for one of the statement's steps: its
-/// profiler labels and, in host parity, its recorder.
+/// profiler labels, its `TRACE` span and, in host parity, its recorder.
 #[derive(Clone)]
 pub(in crate::driver::physical_builder) struct StepScope {
     labels: Option<labels::LabelSet>,
+    // The span the regions of the steps' native calls are children of
+    // ([`Self::follow`]), shared by the run's steps. None in a statement
+    // that is not traced.
+    span: Option<Arc<Mutex<tidb_tracing::Span>>>,
     #[cfg(test)]
     forward: Option<crate::host_parity::Forward>,
     // The steps' events are dropped rather than handed over.
@@ -174,6 +178,7 @@ impl StepScope {
     pub(super) fn capture(events: bool) -> Self {
         Self {
             labels: labels::goroutine_labels(),
+            span: tidb_tracing::current_span().map(|span| Arc::new(Mutex::new(span))),
             #[cfg(test)]
             forward: crate::host_parity::forward(events),
             #[cfg(test)]
@@ -183,7 +188,17 @@ impl StepScope {
         }
     }
 
+    /// The steps that run from here on make their native calls under this
+    /// thread's span, as Go passes the ctx of a Next to the reads it makes.
+    fn follow(&self) {
+        if let (Some(span), Some(current)) = (&self.span, tidb_tracing::current_span()) {
+            *lock(span) = current;
+        }
+    }
+
     pub(super) fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let span = self.span.as_ref().map(|span| lock(span).clone());
+        let _span = span.map(|span| tidb_tracing::with_thread_span(Some(span)));
         with_worker_labels(self.labels.as_ref(), || {
             #[cfg(test)]
             return crate::driver::physical_builder::with_next_rows_recording(
@@ -1474,8 +1489,22 @@ pub(in crate::driver::physical_builder) struct StatementRound {
     group: Arc<ProducerGroup>,
     // Joins the producer.
     run: Run,
+    // Whose TRACE span the steps follow (`begin_next`).
+    follows: Follows,
     // Dropped last: hands over what the producer recorded.
     step_scope: FlushOnDrop,
+}
+
+/// The Nexts of the writer whose ctx Go gives the reads a run makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follows {
+    /// The run reads while a Next waits: that Next's.
+    EachNext,
+    /// The run reads ahead: Go starts its workers in the first Next, and
+    /// they keep its ctx.
+    FirstNext,
+    /// The first Next has begun.
+    Started,
 }
 
 struct FlushOnDrop(StepScope);
@@ -1577,6 +1606,11 @@ impl StatementRound {
                 window: None,
             },
             group,
+            follows: if options.on_demand {
+                Follows::EachNext
+            } else {
+                Follows::FirstNext
+            },
             step_scope: FlushOnDrop(StepScope::capture(options.step_events)),
         }
     }
@@ -1615,11 +1649,23 @@ impl StatementRound {
         self.group.spawn(producer);
     }
 
+    /// The writer's Next begins to wait for the run on this thread.
+    fn begin_next(&mut self) {
+        if self.follows == Follows::Started {
+            return;
+        }
+        self.step_scope.0.follow();
+        if self.follows == Follows::FirstNext {
+            self.follows = Follows::Started;
+        }
+    }
+
     /// The next delivered rows, at most `required_rows` (at least one).
     pub(in crate::driver::physical_builder) fn take(
         &mut self,
         required_rows: usize,
     ) -> Result<Option<(Page, std::ops::Range<usize>)>, ExecError> {
+        self.begin_next();
         let taken = self.run.scope.outlet.take(required_rows);
         self.step_scope.0.flush();
         let taken = taken?;
@@ -1635,6 +1681,7 @@ impl StatementRound {
         req: &mut Chunk,
         boundary: &Boundary,
     ) -> Result<(), ExecError> {
+        self.begin_next();
         let statement = self.run.scope.statement.clone();
         let written = self
             .run
@@ -1715,6 +1762,55 @@ mod tests {
             outer.flush();
         });
         assert_eq!(events, ["outer-before", "visible", "outer-after"]);
+    }
+
+    /// A step's regions are children of the span of the Next it reads for,
+    /// whichever thread runs it. A run that reads ahead keeps the first one.
+    #[test]
+    fn steps_trace_under_the_next_they_read_for() {
+        let spans = Arc::new(Mutex::new(Vec::new()));
+        let sink = spans.clone();
+        let tracer = Arc::new(tidb_tracing::Tracer::new(Arc::new(
+            move |raw: tidb_tracing::RawSpan| sink.lock().unwrap().push(raw),
+        )));
+        let statement = crate::StatementMemory::default();
+        for (on_demand, parents) in [(true, ["first", "second"]), (false, ["first", "first"])] {
+            let root = tracer.start_span("trace");
+            let _entered = tidb_tracing::with_thread_span(Some(root.clone()));
+            let mut run = StatementRound::open(
+                &statement,
+                RunOptions {
+                    on_demand,
+                    step_events: false,
+                    fill: 0,
+                },
+            );
+            let mut nexts = Vec::new();
+            for name in ["first", "second"] {
+                let next = tidb_tracing::start_thread_region_ex(name);
+                run.begin_next();
+                nexts.push((name, next.span().unwrap().context().span_id));
+                let step = run.step_scope.0.clone();
+                std::thread::spawn(move || {
+                    step.enter(|| tidb_tracing::start_thread_region("read").end());
+                    // The worker's own span is untouched.
+                    assert!(tidb_tracing::current_span().is_none());
+                })
+                .join()
+                .unwrap();
+            }
+            let recorded = std::mem::take(&mut *spans.lock().unwrap());
+            let read = |raw: &tidb_tracing::RawSpan| {
+                let parent = nexts.iter().find(|(_, id)| *id == raw.parent_span_id);
+                parent.expect("a read of a Next").0
+            };
+            let reads = recorded.iter().filter(|raw| raw.operation == "read");
+            assert_eq!(reads.map(read).collect::<Vec<_>>(), parents);
+        }
+        // An untraced statement's steps run under no span.
+        let scope = StepScope::capture(false);
+        assert!(scope.span.is_none());
+        scope.enter(|| assert!(tidb_tracing::current_span().is_none()));
     }
 
     /// A native child that counts what the read service's invariants forbid.
