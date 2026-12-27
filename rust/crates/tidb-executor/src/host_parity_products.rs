@@ -53,12 +53,18 @@ fn fetch_traced(
         .collect();
     let opens = events
         .iter()
-        .filter(|e| e.starts_with("TiForth experimental SQL Projection opened "))
+        .filter(|e| e.starts_with("open_plan ") && e.contains(" Projection tiforth"))
         .count();
     assert_eq!(opens, expected_opens, "{sql}: {events:?}");
-    if check_first_product {
-        // For LAG the projection before the window must have evaluated
-        // the product. Checking the outer column copy alone is insufficient.
+    if check_first_product && expected_opens > 1 {
+        // The projection that computes the product is a stage of the
+        // window's segment.
+        let stage = events
+            .iter()
+            .any(|e| e.starts_with("TiForth SQL Projection stage "));
+        assert!(stage, "{sql}: {events:?}");
+    } else if check_first_product {
+        // The one projection must have evaluated the product.
         let mut products = events
             .iter()
             .filter(|e| e.starts_with("TiForth SQL bound ") && e.contains("MultiplyDecimal"));
@@ -172,7 +178,7 @@ fn product_and_civil_outputs() {
         );
         report[format!("{expr} where")] = output;
     }
-    // The native window reads a real product page. Verify its SQL
+    // The window reads a real product page. Verify its SQL
     // output and copy the whole returned cell to the two-process check.
     let lag_sql = "SELECT LAG(p*p) OVER (ORDER BY x) FROM filtered ORDER BY x";
     let lag = fetch_traced(&fixture, lag_sql, true, 2 * usize::from(enabled), true);

@@ -1744,7 +1744,9 @@ fn json_arrayagg_range_frames_match_native() {
                 .iter()
                 .any(|event| event.ends_with(" Window tiforth"))
         };
-        assert_eq!(routed(&events), enabled, "{name}: {events:#?}");
+        // TiForth has no DATE_ADD, which an INTERVAL offset is.
+        let expected = enabled && name != "interval";
+        assert_eq!(routed(&events), expected, "{name}: {events:#?}");
         assert!(!routed(&native_events), "{name}: {native_events:#?}");
         println!("{name}: route {route:?} warnings {route_warnings:?}");
         assert_eq!(route.is_err(), fails, "{name}: {route:?}");
