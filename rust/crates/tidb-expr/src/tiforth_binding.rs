@@ -1491,9 +1491,8 @@ fn bind_call(
         })
         .collect::<Vec<_>>();
     // Only a DECIMAL division reads the statement's precision increment. Go
-    // divides with it whatever types the plan has (`builtin_arithmetic.go:810`).
-    // The binding refuses it when the planned scales are of another one: a
-    // cached plan that runs after `SET div_precision_increment`.
+    // divides with it whatever types the plan has (`builtin_arithmetic.go:810`):
+    // a cached plan keeps its scales after `SET div_precision_increment`.
     let div_precision_increment = if code == Sig::DivideDecimal {
         u8::try_from(call.tiforth_increment).map_err(|_| PlanRule::CallOption)?
     } else {
@@ -3366,9 +3365,7 @@ mod tests {
     }
 
     /// Go keeps the types of a cached plan and divides with the increment of
-    /// the execution. One whose declared scale is not of that increment runs
-    /// natively in that execution only; at scale 30 each execution binds its
-    /// own.
+    /// the execution: one under another increment binds its own.
     #[test]
     fn a_cached_division_follows_the_increment_of_each_execution() {
         struct Increment(u32);
@@ -3391,7 +3388,7 @@ mod tests {
         assert!(plan_of(&expr).is_ok() && !planned_for_execution(&expr));
         for _ in 0..2 {
             execute(&mut expr, 10);
-            assert!(matches!(plan_of(&expr), Err(PlanRefusal::Catalog(_))));
+            assert!(plan_of(&expr).is_ok());
         }
         execute(&mut expr, 4);
         assert!(plan_of(&expr).is_ok());

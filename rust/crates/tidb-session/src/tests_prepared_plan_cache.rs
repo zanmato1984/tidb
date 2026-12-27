@@ -78,10 +78,11 @@ fn prepared_unsigned_range_subtraction_follows_each_execute_sql_mode() {
 
 /// Go divides with the session's `div_precision_increment` at each EXECUTE
 /// (`builtin_arithmetic.go:810`), where 0 means 4, and its plan cache key
-/// does not have it. The type of a cached quotient belongs to one increment,
-/// so TiForth divides in the executions that have that one. At Go's largest
-/// scale, 30, the type is the same under every increment; the digits that a
-/// later product moves to the front show which one was used.
+/// does not have it. A cached quotient keeps its type and is printed with the
+/// digits of the execution's increment, filled with zeros up to the scale of
+/// the type. At Go's largest scale, 30, the type is the same under every
+/// increment; the digits that a later product moves to the front show which
+/// one was used.
 #[test]
 fn a_cached_division_follows_the_increment_of_each_execute() {
     crate::tests_support::ran_natively(
@@ -118,10 +119,7 @@ fn a_cached_division_follows_the_increment_of_each_execute() {
             // 63 under 30.
             let last = if increment == 4 { "0" } else { "7" };
             let wide = format!("1666666.{}{last}", sixes(29));
-            for (name, expected, same_type) in [
-                ("narrow", narrow, increment == planned),
-                ("wide", wide, true),
-            ] {
+            for (name, expected) in [("narrow", narrow), ("wide", wide)] {
                 let context = format!("{name}, execution {execution} of {increments:?}");
                 let (result, routes) = tidb_executor::driver::capture_routes(|| {
                     session.run(&format!("EXECUTE {name}"))
@@ -129,14 +127,7 @@ fn a_cached_division_follows_the_increment_of_each_execute() {
                 assert_eq!(row_text(result), [[expected]], "{context}");
                 let cached = if execution == 0 { "0" } else { "1" };
                 assert_eq!(cache_flag(&mut session), cached, "{context}");
-                if same_type {
-                    crate::tests_support::assert_tiforth_route(&routes, "Projection");
-                } else {
-                    let native = |route: &tidb_executor::driver::CapturedRoute| {
-                        route.operator == "Projection" && route.engine == "native"
-                    };
-                    assert!(routes.iter().any(native), "{context}: {routes:?}");
-                }
+                crate::tests_support::assert_tiforth_route(&routes, "Projection");
             }
         }
     }
