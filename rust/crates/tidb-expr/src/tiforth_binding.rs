@@ -2285,12 +2285,38 @@ fn bind_native(
         .map_err(|_| Refusal::Registry(Site::UNLOCATED))
 }
 
+/// Whether a Chunk column declared `column` stores the values of a `value`
+/// as they are. Go writes an output in the form its expression's type has
+/// (`evalOneVec`, pkg/expression/chunk_executor.go) into the column the plan
+/// declares, and never compares the two: every integer is an 8-byte word
+/// whatever its sign, every DATE, DATETIME and TIMESTAMP one packed cell, and
+/// a width, a scale, a precision or a collation is no part of a cell. A NULL
+/// fits every column. A FLOAT and a DOUBLE have cells of different widths.
+fn stores(column: SqlKind, value: SqlKind) -> bool {
+    use SqlKind::{Boolean, Date, DateTime, Null, Signed, Timestamp, Unsigned, Year};
+    let word = |kind| {
+        matches!(
+            kind,
+            Signed { .. } | Unsigned { .. } | Boolean | Year { .. }
+        )
+    };
+    let time = |kind| matches!(kind, Date | DateTime { .. } | Timestamp { .. });
+    value == Null
+        || (word(column) && word(value))
+        || (time(column) && time(value))
+        || std::mem::discriminant(&column) == std::mem::discriminant(&value)
+}
+
 /// `bound`, the values of `expr`, as output `index` of a Projection stores
 /// them, declared `wire_type`. A call planned for this execution produces
-/// values of this execution's type ([`plan_for_execution`]), and a constant
-/// can have a value past its declaration ([`constant_value`]): the output
-/// keeps the declared type as its metadata, as Go's does, and each value its
-/// own scale and width. A refusal names the output.
+/// values of this execution's type ([`plan_for_execution`]), a constant can
+/// have a value past its declaration ([`constant_value`]), and a rule can put
+/// an expression of another width or sign where the plan already declared the
+/// column: `COUNT(*)` over a unique key is the constant 1, which Go declares
+/// TINYINT UNSIGNED. The output keeps the declared type as its metadata, as
+/// Go's does, and each value its own scale and width. Only an expression whose
+/// values the column cannot store ([`stores`]) is refused, and the refusal
+/// names the output.
 pub fn output(
     index: usize,
     expr: &Expression,
@@ -2302,7 +2328,7 @@ pub fn output(
     let (Some(produced), Some(output)) = (declared, field_type(wire_type)) else {
         return Err(refuse(Refusal::FieldType(Site::UNLOCATED)));
     };
-    if produced != output {
+    if !stores(output.kind, produced.kind) {
         return Err(refuse(Refusal::ResultIncompatible(Site::UNLOCATED)));
     }
     stored(bound, &wire(wire_type))
@@ -4525,6 +4551,113 @@ mod tests {
             [Scalar::I64(Some(0))]
         );
         assert!(program.execute_row(&row(1)).is_err());
+    }
+
+    /// Go writes an output in the form its expression's type has, whatever the
+    /// plan declares its column (`evalOneVec`). Only a column with cells of
+    /// another form cannot hold the values, and then the binding fails.
+    #[test]
+    fn an_output_column_stores_every_value_of_its_form() {
+        use FieldTypeCode::{
+            Bit, Blob, Date, Datetime, Double, Duration, Enum, Float, Json, Long, LongLong,
+            NewDecimal, Null, Set, Timestamp, Tiny, VarString, VectorFloat32, Year,
+        };
+        let sized = |code, flen, decimal| {
+            let mut ty = FieldType::new(code);
+            ty.set_flen(flen);
+            ty.set_decimal(decimal);
+            ty
+        };
+        let unsigned = |code| FieldType::new(code).with_added_flags(FieldTypeFlags::UNSIGNED);
+        let collated = |name: &str| {
+            let mut ty = FieldType::new(VarString);
+            ty.set_collation_name(name);
+            ty
+        };
+        let members = |code, names: &[&str]| FieldType::new(code).with_elems(names.to_vec());
+        let bound_output = |value: &FieldType, column: &FieldType| {
+            let mut root = [Expression::Column(Column::new(1, value.clone()))];
+            let fields = [LogicalField {
+                id: 1,
+                name: "v",
+                sql_type: field_type(value).unwrap(),
+                nullable: true,
+            }];
+            let input = LogicalSchema::new(&fields).unwrap();
+            let bound = attach(&mut root, input).unwrap().remove(0);
+            output(0, &root[0], bound, column).map(|bound| bound.result_type().sql_type)
+        };
+        for (value, column) in [
+            (unsigned(Tiny), FieldType::new(LongLong)),
+            (FieldType::new(LongLong), unsigned(LongLong)),
+            (FieldType::new(LongLong), unsigned(Tiny)),
+            (sized(LongLong, 1, 0), sized(LongLong, 20, 0)),
+            (unsigned(Year), FieldType::new(Long)),
+            (sized(NewDecimal, 10, 2), sized(NewDecimal, 12, 4)),
+            (sized(NewDecimal, 60, 10), sized(NewDecimal, 10, 0)),
+            (collated("utf8mb4_bin"), collated("utf8mb4_general_ci")),
+            (collated("utf8mb4_bin"), FieldType::new(Blob)),
+            (sized(VarString, 100, 0), sized(VarString, 1, 0)),
+            (sized(Datetime, -1, 6), sized(Datetime, -1, 0)),
+            (FieldType::new(Date), sized(Datetime, -1, 3)),
+            (sized(Timestamp, -1, 2), FieldType::new(Date)),
+            (sized(Duration, -1, 6), sized(Duration, -1, 0)),
+            (sized(Bit, 1, 0), sized(Bit, 64, 0)),
+            (members(Enum, &["a", "b"]), members(Enum, &["a"])),
+            (members(Set, &["a"]), members(Set, &["a", "b"])),
+            (sized(VectorFloat32, 2, -1), sized(VectorFloat32, -1, -1)),
+            (FieldType::new(Null), FieldType::new(LongLong)),
+            (FieldType::new(Null), FieldType::new(VarString)),
+        ] {
+            let not_null = column.clone().with_added_flags(FieldTypeFlags::NOT_NULL);
+            for column in [column, not_null] {
+                // Its values keep their own scale, width and precision.
+                assert_eq!(
+                    bound_output(&value, &column).ok(),
+                    field_type(&value),
+                    "{value:?} as {column:?}"
+                );
+            }
+        }
+        for (value, column) in [
+            (Double, Float),
+            (Float, Double),
+            (LongLong, Double),
+            (LongLong, NewDecimal),
+            (LongLong, VarString),
+            (LongLong, Null),
+            (Bit, LongLong),
+            (Enum, LongLong),
+            (Enum, VarString),
+            (VarString, Json),
+            (Date, Duration),
+            (Date, LongLong),
+        ] {
+            let ty = |code| match code {
+                NewDecimal => sized(code, 10, 2),
+                Bit => sized(code, 8, 0),
+                Enum => members(code, &["a"]),
+                _ => FieldType::new(code),
+            };
+            assert!(
+                matches!(
+                    bound_output(&ty(value), &ty(column)),
+                    Err(Refusal::ResultIncompatible(_))
+                ),
+                "{value:?} as {column:?}"
+            );
+        }
+
+        // COUNT over a unique key is Go's constant 1, an unsigned TINYINT, in
+        // the BIGINT column of the count.
+        let one = Expression::Constant(Constant::new_one());
+        let input = LogicalSchema::new(&[]).unwrap();
+        let bound = attach(&mut [one.clone()], input).unwrap().remove(0);
+        let mut count = sized(LongLong, 21, 0);
+        count.add_flags(FieldTypeFlags::NOT_NULL);
+        let bound = output(0, &one, bound, &count).unwrap();
+        let program = Programs::from_bound(&[bound], input).unwrap();
+        assert_eq!(program.execute_row(&[]).unwrap(), [Scalar::U64(Some(1))]);
     }
 
     #[test]

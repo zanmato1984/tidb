@@ -474,6 +474,61 @@ fn null_columns_pass_every_operator() {
     ran_natively("tests_value_types::null_columns_pass_every_operator");
 }
 
+/// An aggregate over groups of one row is a Projection whose columns keep the
+/// aggregate's types: a COUNT of rows, or of a NOT NULL argument, is the
+/// constant 1 there, which Go declares TINYINT UNSIGNED.
+#[test]
+fn an_aggregate_over_a_key_keeps_its_column_types() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE pk (id BIGINT PRIMARY KEY, a BIGINT, u INT UNSIGNED NOT NULL, w BIGINT)",
+        "INSERT INTO pk VALUES (1, NULL, 7, 10), (2, -5, 4294967295, 20)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let sql =
+        "SELECT w, COUNT(*), COUNT(a), COUNT(u), SUM(u), MIN(u) FROM pk GROUP BY id ORDER BY w";
+    let expected: &[&[&str]] = &[
+        &["10", "1", "0", "1", "7", "7"],
+        &["20", "1", "1", "1", "4294967295", "4294967295"],
+    ];
+    check(&mut session, sql, "Projection", expected);
+    // The planner puts the limit below the Projection.
+    for (limit, w) in [("1", "10"), ("1 OFFSET 1", "20")] {
+        let sql = format!("SELECT w, COUNT(*) FROM pk GROUP BY id LIMIT {limit}");
+        check(&mut session, &sql, "Projection", &[&[w, "1"]]);
+    }
+    // An operator above it reads the count from its column.
+    let counts = "(SELECT id, COUNT(*) AS n FROM pk GROUP BY id) c";
+    let sql = format!("SELECT /*+ HASH_AGG() */ n, COUNT(id), SUM(n) FROM {counts} GROUP BY n");
+    check(&mut session, &sql, "HashAgg", &[&["1", "2", "2"]]);
+    let sql = format!("SELECT id, n - 2 FROM {counts} WHERE n > 0 ORDER BY id");
+    check(
+        &mut session,
+        &sql,
+        "Projection",
+        &[&["1", "-1"], &["2", "-1"]],
+    );
+    // The inner limit keeps the outer one above the Projection.
+    let inner = format!("(SELECT id, n FROM {counts} LIMIT 2) l WHERE n > 0");
+    for (limit, id) in [("1", "1"), ("1 OFFSET 1", "2")] {
+        let sql = format!("SELECT id, n FROM {inner} LIMIT {limit}");
+        let plan = row_text(session.run(&format!("EXPLAIN FORMAT = 'brief' {sql}")));
+        let plan: Vec<_> = plan.iter().map(|row| row[0].trim_start()).collect();
+        assert_eq!(
+            plan[..3],
+            [
+                "Limit",
+                "\u{2514}\u{2500}Selection",
+                "\u{2514}\u{2500}Projection"
+            ],
+            "{sql}"
+        );
+        check(&mut session, &sql, "Limit", &[&[id, "1"]]);
+    }
+    ran_natively("tests_value_types::an_aggregate_over_a_key_keeps_its_column_types");
+}
+
 /// The bit functions read a YEAR, a BIT and an ENUM as their integers, which
 /// Rust TiDB's own refuse (#refine:#278), and a sum of FLOAT(M,D) is a DOUBLE.
 #[test]

@@ -15,6 +15,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use tidb_datatype::TimeType;
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 use tidb_exprctx::Columns;
 #[cfg(test)]
@@ -231,6 +232,7 @@ pub(super) struct Binding {
     // Match EvaluatorSuite: plain column references swap their original
     // cells. Every computed output goes through the native datum writer.
     computed_outputs: Vec<bool>,
+    time_outputs: TimeOutputs,
     input_layouts: Vec<PhysicalLayout>,
     statement_policy: (Arc<StatementContext>, crate::StmtContext),
     // The bound calls, for the event of a host parity test.
@@ -457,6 +459,36 @@ impl MemberOutput {
     }
 }
 
+/// The outputs of a Projection that are times of another type than the plan
+/// declares their columns, by position: the type of their values. Go prints a
+/// time by its own type, which its cell holds, and not by its column's.
+type TimeOutputs = Vec<(usize, (TimeType, i64))>;
+
+/// The [`TimeOutputs`] of `outputs`, declared as `columns`.
+fn time_outputs<'a>(
+    outputs: &[(String, BoundExpression)],
+    columns: impl IntoIterator<Item = &'a FieldType>,
+) -> TimeOutputs {
+    let own = |bound: &BoundExpression, column: &FieldType| {
+        let kind = bound.result_type().sql_type.kind;
+        let own = match kind {
+            SqlKind::Date => (TimeType::Date, 0),
+            SqlKind::DateTime { fsp } => (TimeType::DateTime, i64::from(fsp)),
+            SqlKind::Timestamp { fsp } => (TimeType::Timestamp, i64::from(fsp)),
+            _ => return None,
+        };
+        field_type(column)
+            .is_none_or(|column| column.kind != kind)
+            .then_some(own)
+    };
+    outputs
+        .iter()
+        .zip(columns)
+        .enumerate()
+        .filter_map(|(index, ((_, bound), column))| Some((index, own(bound, column)?)))
+        .collect()
+}
+
 /// What a segment its plan keeps holds of a Projection's or a Selection's
 /// [`Binding`] for every execution of the plan (#refine:#189): no statement
 /// and no execution state. The outer-row columns and the parameters its
@@ -466,6 +498,7 @@ pub(super) struct PlannedBinding {
     operator: PlannedOperator,
     output_schema: SchemaRef,
     computed_outputs: Vec<bool>,
+    time_outputs: TimeOutputs,
     input_layouts: Vec<PhysicalLayout>,
     #[cfg(test)]
     signatures: Vec<ScalarFuncSig>,
@@ -575,6 +608,7 @@ impl PlannedBinding {
             stages: vec![FragmentStage::new(0, self.stage_operator())],
             output_schema: self.output_schema.clone(),
             computed_outputs: self.computed_outputs.clone(),
+            time_outputs: self.time_outputs.clone(),
             input_layouts: self.input_layouts.clone(),
             statement_policy: (statement_context(ctx)?, ctx.clone()),
             #[cfg(test)]
@@ -730,6 +764,9 @@ pub(super) fn fragment_binding(
         stages,
         output_schema,
         computed_outputs,
+        // A Limit above a Projection reads the columns it declares, so each
+        // has its column's type then (`output_declaration`).
+        time_outputs: top.map_or_else(Vec::new, |top| top.time_outputs.clone()),
         input_layouts,
         statement_policy: (statement_context(ctx)?, ctx.clone()),
         #[cfg(test)]
@@ -884,6 +921,7 @@ impl std::fmt::Debug for PlannedBinding {
         binding
             .field("output_schema", &self.output_schema)
             .field("computed_outputs", &self.computed_outputs)
+            .field("time_outputs", &self.time_outputs)
             .field("input_layouts", &self.input_layouts.len())
             .field("reopenable", &reopenable(&self.requirements))
             .field("correlated", &self.correlated)
@@ -1097,13 +1135,14 @@ fn bind_projection_traced(
         Ok(attached) => attached,
         Err(refusal) => return refused("Projection", refusal),
     };
-    let output_nullable: Vec<_> = outputs.iter().map(|(_, field)| nullable(field)).collect();
-    let outputs = outputs
+    let (names, columns): (Vec<_>, Vec<_>) = outputs.into_iter().unzip();
+    let outputs = names
         .into_iter()
+        .zip(&columns)
         .zip(expressions.iter().zip(bound))
         .enumerate()
         .map(|(index, ((name, native), (expr, bound)))| {
-            tiforth_binding::output(index, expr, bound, &native).map(|bound| (name, bound))
+            tiforth_binding::output(index, expr, bound, native).map(|bound| (name, bound))
         })
         .collect::<Result<Vec<_>, _>>();
     let outputs = match outputs {
@@ -1112,9 +1151,10 @@ fn bind_projection_traced(
     };
     let output_schema = Projection::<TiForthTypes>::bound_output_schema(&outputs)
         .map_err(|error| ExecError::internal(format!("TiForth Projection output: {error}")))?;
-    let output_schema = with_plan_nullability(&output_schema, output_nullable);
+    let output_schema = with_plan_nullability(&output_schema, columns.iter().map(nullable));
     Ok(Some(PlannedBinding {
         requirements,
+        time_outputs: time_outputs(&outputs, &columns),
         operator: PlannedOperator::Projection { outputs },
         output_schema: Arc::new(output_schema),
         computed_outputs: expressions
@@ -1219,6 +1259,7 @@ pub(super) fn plan_selection(
             || vec![false; input_types.len()],
             |declared| declared.computed.clone(),
         ),
+        time_outputs: Vec::new(),
         input_layouts,
         #[cfg(test)]
         signatures: call_signatures(filters),
@@ -3087,6 +3128,7 @@ impl InputOrderedPipe {
 pub(super) struct PageOutput<'a> {
     schema: &'a SchemaRef,
     decimals: DecimalOutput<'a>,
+    times: &'a [(usize, (TimeType, i64))],
 }
 
 #[derive(Clone, Copy)]
@@ -3146,6 +3188,7 @@ impl<'a> PageOutput<'a> {
         Self {
             schema,
             decimals: DecimalOutput::Original,
+            times: &[],
         }
     }
 
@@ -3153,6 +3196,16 @@ impl<'a> PageOutput<'a> {
         Self {
             schema,
             decimals: DecimalOutput::Aggregate(scales),
+            times: &[],
+        }
+    }
+
+    /// The type of the times of output `index`, declared `column`.
+    fn time_type(self, index: usize, column: &FieldType) -> Option<(TimeType, i64)> {
+        match self.times.iter().find(|(at, _)| *at == index) {
+            Some((_, own)) => Some(*own),
+            None => tiforth_window_values::civil_kind(column)
+                .map(|kind| (kind, column.decimal().max(0))),
         }
     }
 
@@ -3179,6 +3232,7 @@ impl Binding {
         PageOutput {
             schema: &self.output_schema,
             decimals: DecimalOutput::Projection(&self.computed_outputs),
+            times: &self.time_outputs,
         }
     }
 }
@@ -3485,7 +3539,8 @@ fn write_selection_page(
                 }
             }
         } else if let Some(values) = column.as_any().downcast_ref::<StructArray>() {
-            let kind = tiforth_window_values::civil_kind(&native[slot])
+            let (kind, fsp) = output
+                .time_type(index, &native[slot])
                 .ok_or_else(|| ExecError::internal("invalid TiForth SQL civil field"))?;
             let packed = values
                 .column(0)
@@ -3494,15 +3549,7 @@ fn write_selection_page(
                 .ok_or_else(|| ExecError::internal("invalid packed DATETIME"))?;
             // DATE, DATETIME and TIMESTAMP cells from the packed values in
             // one batch (`write_civil`).
-            tiforth_window_values::write_civil(
-                values,
-                packed,
-                rows.clone(),
-                kind,
-                native[slot].decimal().max(0),
-                slot,
-                req,
-            )?;
+            tiforth_window_values::write_civil(values, packed, rows.clone(), kind, fsp, slot, req)?;
         } else if column.as_any().is::<NullArray>() {
             for _ in rows.clone() {
                 req.append_null(slot);
@@ -6157,7 +6204,7 @@ mod batch_page_tests {
 
     #[test]
     fn mixed_chunk_conversion_accounts_for_all_imported_buffers() {
-        use tidb_datatype::{CoreTime, Time, TimeType, VectorFloat32};
+        use tidb_datatype::{CoreTime, Time, VectorFloat32};
 
         let statement = crate::StatementMemory::new(1 << 26, tidb_vardef::OomAction::Log, 1);
         let floor = ChargeFloor::new(statement.operator_tracker(9));

@@ -192,6 +192,7 @@ pub(super) fn native_projection(
     let outputs = vec![("kept_b".into(), b), ("comparison".into(), less.clone())];
     let binding = Binding {
         computed_outputs: vec![false, true],
+        time_outputs: vec![],
         output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
         stages: vec![selection_stage(2, vec![less]), projection_stage(3, outputs)],
         statement_policy: (statement_context(ctx).unwrap(), ctx.clone()),
@@ -317,6 +318,7 @@ fn fused_decimal_product_matches_native_chunk() {
     ];
     let binding = Binding {
         computed_outputs: vec![false, true, true],
+        time_outputs: vec![],
         input_layouts,
         output_schema: Arc::new(Projection::<TiForthTypes>::bound_output_schema(&outputs).unwrap()),
         stages: vec![selection_stage(2, vec![less]), projection_stage(3, outputs)],
