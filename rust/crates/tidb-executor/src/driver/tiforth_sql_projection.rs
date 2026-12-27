@@ -664,11 +664,12 @@ enum PlannedOperator {
 }
 
 impl PlannedBinding {
-    /// Whether a fragment of it can open again for each outer row, task or
-    /// iteration: it depends on no session effect and never suspends.
-    pub(super) fn can_reopen(&self) -> bool {
+    /// Whether other operators can run in one fragment with it: it depends on
+    /// no session effect and never suspends. Either way it can open again for
+    /// each outer row, task or iteration.
+    pub(super) fn can_chain(&self) -> bool {
         match &self.operator {
-            PlannedOperator::Projection(projection) => reopenable(&projection.requirements),
+            PlannedOperator::Projection(projection) => chains(&projection.requirements),
             PlannedOperator::Selection(_) => true,
         }
     }
@@ -1060,16 +1061,16 @@ impl std::fmt::Debug for PlannedBinding {
             .field("computed_outputs", &self.computed_outputs)
             .field("time_outputs", &self.time_outputs)
             .field("input_layouts", &self.input_layouts.len())
-            .field("reopenable", &self.can_reopen())
+            .field("can_chain", &self.can_chain())
             .field("correlated", &self.correlated)
             .field("parameters", &self.parameters)
             .finish()
     }
 }
 
-/// Whether a binding with `requirements` can open again: it depends on no
-/// session effect and never suspends.
-fn reopenable(requirements: &FunctionRequirements) -> bool {
+/// Whether a binding with `requirements` depends on no session effect and
+/// never suspends.
+fn chains(requirements: &FunctionRequirements) -> bool {
     requirements.session_effect() == SessionEffect::Independent && !requirements.may_suspend()
 }
 
