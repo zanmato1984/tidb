@@ -599,6 +599,26 @@ fn aggregation_first_row_cols_refuse_constant_groups() {
         .is_empty());
 }
 
+/// Go `PruneColumns` (`logical_aggregation.go:115`): the `count(1)` that
+/// stands in for the pruned functions is a BIGINT, whatever type `1` has.
+#[test]
+fn aggregation_pruned_to_count_one_declares_a_bigint() {
+    let mut pruned = LogicalAggregation::new(
+        BaseLogicalPlan::default(),
+        vec![
+            agg(AGG_FUNC_FIRST_ROW, vec![col_expr(1)]),
+            agg("count", vec![col_expr(2)]),
+        ],
+        vec![col_expr(1)],
+    );
+    let mut output = schema(&[100, 101]);
+    pruned.prune_columns_local(&[column(100)], &mut output);
+    let count = &pruned.agg_funcs[1];
+    assert_eq!(count.name(), "count");
+    assert_eq!(count.ret_type().code(), FieldTypeCode::LongLong);
+    assert_eq!(output.columns[1].ret_type.as_ref(), Some(count.ret_type()));
+}
+
 /// Go `aggFuncResultMatchesArgForNonEmptyGroup`
 /// (`logical_aggregation.go:703`).
 #[test]
