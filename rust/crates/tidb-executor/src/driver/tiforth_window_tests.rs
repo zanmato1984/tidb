@@ -1,0 +1,251 @@
+//! A Window in TiForth against the native WindowExec, over the tables of the
+//! Sort's tests: the same rows in the same order, warnings and errors, and no
+//! statement memory left.
+use super::tiforth_sort::tests::{memory, Fixture, Run, COLUMNS, ROWS};
+
+/// The rows of `sql` in both, with `windows` opens of a TiForth Window.
+fn compare(fixture: &Fixture, sql: &str, windows: usize) -> (Vec<String>, Run) {
+    let (rows, run) = fixture.compare(sql);
+    let opened = run.opens("TiForth SQL Window opened");
+    assert_eq!(opened, windows, "{sql}: {:#?}", run.events);
+    (rows, run)
+}
+
+/// Every function over a frame that moves, one that grows and none.
+#[test]
+fn every_function_matches_native() {
+    let fixture = Fixture::new();
+    for call in [
+        "ROW_NUMBER()",
+        "RANK()",
+        "DENSE_RANK()",
+        "PERCENT_RANK()",
+        "CUME_DIST()",
+        "NTILE(7)",
+        "NTILE(NULL)",
+        "LEAD(s)",
+        "LEAD(n, 3, 1)",
+        "LEAD(n, 3, n * 2)",
+        "LAG(n * 2, 3, n)",
+        "LAG(i, 3, n)",
+        "LAG(i, 3, 1.5)",
+        "LAG(j, 2)",
+        "LAG(i, 0, 5)",
+        "LAG(dt, 1, '2020-01-01')",
+        "FIRST_VALUE(s)",
+        "LAST_VALUE(e)",
+        "NTH_VALUE(n, 4)",
+        "COUNT(*)",
+        "COUNT(s)",
+        "COUNT(NULL)",
+        "SUM(n)",
+        "SUM(d)",
+        "AVG(n)",
+        "AVG(i)",
+        "MAX(c)",
+        "MIN(dt)",
+        "MAX(n)",
+        "BIT_AND(i)",
+        "BIT_OR(i)",
+        "BIT_XOR(u)",
+        "JSON_ARRAYAGG(s)",
+        "SUM(1)",
+    ] {
+        for frame in [
+            "ORDER BY id",
+            "PARTITION BY y ORDER BY id",
+            "PARTITION BY y",
+            "PARTITION BY y ORDER BY id ROWS BETWEEN 3 PRECEDING AND 5 FOLLOWING",
+            "PARTITION BY y ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 40 FOLLOWING",
+        ] {
+            let sql = format!("SELECT id, n, {call} OVER ({frame}) AS w FROM t");
+            let native = [
+                // The value or the default needs a cast from one DECIMAL type
+                // to another, which TiForth has not.
+                "LEAD(n, 3, n * 2)",
+                "LAG(n * 2, 3, n)",
+                "LAG(i, 3, n)",
+                "LAG(i, 3, 1.5)",
+                // Go declares the text of an ENUM, and TiForth hands up its
+                // cell.
+                "LAST_VALUE(e)",
+            ];
+            let windows = usize::from(!native.contains(&call));
+            let (rows, _) = compare(&fixture, &sql, windows);
+            assert_eq!(rows.len(), ROWS, "{sql}");
+        }
+    }
+}
+
+/// Each type as a partition key, an order key and a column that only comes
+/// along.
+#[test]
+fn every_key_type_matches_native() {
+    let fixture = Fixture::new();
+    for (name, _) in COLUMNS {
+        // Go plans RANK, which has no frame, and COUNT as two Windows. COUNT's
+        // RANGE frame compares an ENUM or a SET key by its text, which TiForth
+        // does not.
+        let ordered = match *name {
+            "e" | "st" => 1,
+            _ => 2,
+        };
+        for (over, windows) in [
+            (format!("PARTITION BY {name} ORDER BY id"), 2),
+            (format!("PARTITION BY y ORDER BY {name}"), ordered),
+            (format!("PARTITION BY y ORDER BY {name} DESC"), ordered),
+        ] {
+            let sql = format!(
+                "SELECT *, RANK() OVER w AS r, COUNT({name}) OVER w AS c FROM t WINDOW w AS ({over})"
+            );
+            let (rows, _) = compare(&fixture, &sql, windows);
+            assert_eq!(rows.len(), ROWS, "{sql}");
+        }
+    }
+}
+
+#[test]
+fn a_range_frame_matches_native() {
+    let fixture = Fixture::new();
+    for (key, edge) in [
+        ("i", "5"),
+        ("d", "2.5"),
+        ("n", "7.25"),
+        ("dt", "INTERVAL 40 DAY"),
+        ("dd", "INTERVAL 1 YEAR"),
+    ] {
+        for direction in ["", " DESC"] {
+            for (start, end) in [
+                (format!("{edge} PRECEDING"), format!("{edge} FOLLOWING")),
+                ("UNBOUNDED PRECEDING".to_owned(), "CURRENT ROW".to_owned()),
+                ("CURRENT ROW".to_owned(), format!("{edge} FOLLOWING")),
+                (
+                    format!("{edge} FOLLOWING"),
+                    "UNBOUNDED FOLLOWING".to_owned(),
+                ),
+            ] {
+                let sql = format!(
+                    "SELECT id, COUNT(*) OVER w AS c, SUM(n) OVER w AS s FROM t WINDOW w AS \
+                     (PARTITION BY e ORDER BY {key}{direction} RANGE BETWEEN {start} AND {end})"
+                );
+                // TiForth has no DATE_ADD, which such an offset is.
+                let native = [&start, &end].iter().any(|edge| edge.contains("INTERVAL"));
+                compare(&fixture, &sql, usize::from(!native));
+            }
+        }
+    }
+}
+
+/// Shapes in which a Window is a stage between other members of its segment.
+#[test]
+fn a_window_chains_with_the_members_around_it() {
+    let mut fixture = Fixture::new();
+    for workers in [1, 4] {
+        fixture.workers = workers;
+        for (sql, windows) in [
+            // Over a Sort over a Projection, and below a Projection.
+            ("SELECT id, w + 1, m FROM (SELECT id, n * 2 AS m, SUM(n * 2) OVER (PARTITION BY y ORDER BY id) AS w FROM t) x", 1),
+            // Below a Sort and a TopN.
+            ("SELECT id, SUM(n) OVER (PARTITION BY y ORDER BY id) AS w FROM t ORDER BY w, id", 1),
+            ("SELECT id, AVG(n) OVER (PARTITION BY y ORDER BY id) AS w FROM t ORDER BY w, id LIMIT 9, 80", 1),
+            // Below a Selection and a Limit.
+            ("SELECT id, w FROM (SELECT id, RANK() OVER (PARTITION BY y ORDER BY e) AS w FROM t) x WHERE w < 4", 1),
+            ("SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS w FROM t LIMIT 40", 1),
+            // Over a HashAgg.
+            ("SELECT /*+ HASH_AGG() */ y, SUM(n), RANK() OVER (ORDER BY SUM(n), y) AS w FROM t GROUP BY y", 1),
+            // Below aggregates.
+            ("SELECT /*+ HASH_AGG() */ w, COUNT(*), SUM(m) FROM (SELECT n AS m, NTILE(5) OVER (ORDER BY id) AS w FROM t) x GROUP BY w ORDER BY w", 1),
+            ("SELECT /*+ STREAM_AGG() */ w, COUNT(*), SUM(m) FROM (SELECT n AS m, NTILE(5) OVER (ORDER BY id) AS w FROM t) x GROUP BY w", 1),
+            // One over another.
+            ("SELECT id, RANK() OVER (PARTITION BY y ORDER BY id) AS a, SUM(n) OVER (PARTITION BY e ORDER BY id) AS b FROM t", 2),
+            // No row.
+            ("SELECT id, SUM(n) OVER (PARTITION BY y ORDER BY id) AS w FROM t WHERE id < 0", 1),
+        ] {
+            compare(&fixture, sql, windows);
+        }
+    }
+}
+
+/// Over a HashAgg whose result comes on several tasks, of which each has some
+/// of the rows.
+#[test]
+fn a_window_reads_every_task_of_the_hash_agg_below_it() {
+    let mut fixture = Fixture::new();
+    fixture.hash_agg = 4;
+    let sql = "SELECT y, k, COUNT(*) OVER () AS c, SUM(k) OVER () AS s FROM \
+               (SELECT /*+ HASH_AGG() */ y, COUNT(*) AS k FROM t GROUP BY y) x";
+    let sorted = |on| {
+        let mut rows = fixture.run(sql, on, memory(1 << 30)).rows.unwrap();
+        rows.sort();
+        rows
+    };
+    let native = sorted(false);
+    assert!(native.len() > 4, "{native:?}");
+    assert_eq!(sorted(true), native);
+}
+
+/// Members that hand up their input's cells are segments of their own, so
+/// each reads only its keys and arguments. One with a Projection above is a
+/// stage of its segment.
+#[test]
+fn members_that_keep_rows_do_not_chain() {
+    let fixture = Fixture::new();
+    let cuts = |sql: &str| {
+        let run = || fixture.run(sql, true, memory(1 << 30));
+        let (run, routes) = super::tiforth_routes::capture::rows(run);
+        let native = fixture.run(sql, false, memory(1 << 30));
+        assert_eq!(run.rows, native.rows, "{sql}");
+        let keeps = |operator: &str| matches!(operator, "Sort" | "TopN" | "Window" | "Limit");
+        let mut cuts = Vec::new();
+        for row in routes.iter().filter(|row| keeps(&row.operator)) {
+            assert_eq!(row.engine, "tiforth", "{sql}: {routes:?}");
+            cuts.push((row.operator.clone(), row.segment_cut.clone()));
+        }
+        cuts.sort();
+        cuts
+    };
+    let cut =
+        |operator: &str, cut: Option<&'static str>| (operator.to_owned(), cut.map(Into::into));
+    let over_a_sort = "SELECT *, RANK() OVER (PARTITION BY y ORDER BY e, id) AS r FROM t";
+    let rows = Some("segment.chain_rows");
+    assert_eq!(cuts(over_a_sort), [cut("Sort", None), cut("Window", rows)],);
+    assert_eq!(
+        cuts(&format!("{over_a_sort} ORDER BY r, id LIMIT 7, 90")),
+        [cut("Sort", None), cut("TopN", rows), cut("Window", rows)],
+    );
+    assert_eq!(
+        cuts(&format!("{over_a_sort} LIMIT 7, 90")),
+        [cut("Limit", rows), cut("Sort", None), cut("Window", rows)],
+    );
+    let below = "SELECT id, r + 1 FROM (SELECT id, RANK() OVER (ORDER BY id) AS r FROM t) x";
+    assert_eq!(cuts(below), [cut("Sort", None), cut("Window", None)]);
+}
+
+/// Once for each outer row.
+#[test]
+fn a_window_opened_again_matches_native() {
+    let fixture = Fixture::new();
+    let sql = "SELECT /*+ NO_DECORRELATE() */ k, (SELECT SUM(w) FROM (SELECT ROW_NUMBER() OVER \
+               (ORDER BY i, id) AS w FROM t WHERE id % o.k = 0) x) FROM o";
+    let (rows, run) = fixture.compare(sql);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        run.opens("TiForth SQL Window opened") >= 1,
+        "{:#?}",
+        run.events
+    );
+}
+
+/// A computed bound that overflows fails the statement as native does.
+#[test]
+fn a_failing_bound_fails_as_native() {
+    let fixture = Fixture::new();
+    // Every `u` is at most 100 below the greatest BIGINT UNSIGNED.
+    let sql = "SELECT id, COUNT(*) OVER (ORDER BY u RANGE BETWEEN 5 PRECEDING AND \
+               200 FOLLOWING) AS c FROM t";
+    let native = fixture.run(sql, false, memory(1 << 30));
+    let tiforth = fixture.run(sql, true, memory(1 << 30));
+    assert!(native.rows.is_err(), "{:?}", native.rows);
+    assert_eq!(tiforth.rows, native.rows);
+    assert_eq!((native.after_close, tiforth.after_close), (0, 0));
+}
