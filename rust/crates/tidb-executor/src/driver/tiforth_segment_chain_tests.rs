@@ -1341,7 +1341,7 @@ fn a_stream_agg_and_several_tasks_record_their_cut() {
 fn a_session_effect_around_a_stream_agg_records_its_cut() {
     let fixture = Fixture::new();
     // The rows of the third chunk read what the groups of the first assigned.
-    let sql = "SELECT /*+ STREAM_AGG() */ a, COUNT(p), @chain := MAX(v) FROM (SELECT a, v, @chain AS p FROM t ORDER BY a LIMIT 10) s GROUP BY a";
+    let sql = "SELECT /*+ STREAM_AGG() */ a, COUNT(p), @chain := MAX(v) FROM (SELECT a, v, @chain AS p FROM (SELECT a, v FROM t ORDER BY a LIMIT 10) o) s GROUP BY a";
     let on = fixture.sql_parity(sql);
     let upper = one_stacked(sql, &on, "Projection", "StreamAgg");
     two_segments(sql, &on, upper, "segment.chain_session");
@@ -1594,11 +1594,9 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
                     ended += 1;
                 }
             }
-            // Several tasks may each have asked when the statement ends.
-            if workers == 1 {
-                let refusal = tidb_tiforth_statement::host_parity_take_refusal(&memory);
-                refused += usize::from(refusal.is_some());
-            }
+            // Each task may have asked when the statement ends.
+            let refusals = tidb_tiforth_statement::host_parity_take_refusals(&memory);
+            refused += usize::from(!refusals.is_empty());
             assert_eq!(memory.stmt_tracker().bytes_consumed(), 0, "{name}");
             if bits == 26 {
                 assert_eq!(run.error, None, "{name}");
@@ -1641,7 +1639,7 @@ fn a_chain_reopens_for_each_outer_row() {
             "Projection",
         ),
         (
-            "SELECT a, (SELECT /*+ NO_DECORRELATE() STREAM_AGG() */ SUM(x.y) + t.a FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x) AS r FROM t WHERE a <= 3",
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.m + t.a FROM (SELECT /*+ STREAM_AGG() */ SUM(y) AS m FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) z) x) AS r FROM t WHERE a <= 3",
             "Projection",
             "StreamAgg",
         ),

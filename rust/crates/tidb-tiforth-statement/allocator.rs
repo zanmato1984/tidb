@@ -595,6 +595,18 @@ static REFUSALS: std::sync::Mutex<Vec<(HostParitySession, (SiteId, i64))>> =
 /// The refused allocation recorded for this statement's session, if any.
 #[cfg(any(test, feature = "test-util"))]
 pub fn host_parity_take_refusal(statement: &StatementMemory) -> Option<(SiteId, i64)> {
+    let mut sites = host_parity_take_refusals(statement);
+    assert!(
+        sites.len() <= 1,
+        "multiple allocation refusals in a statement: {sites:?}"
+    );
+    sites.pop()
+}
+
+/// Every refused allocation recorded for this statement's session: more than
+/// one where the arbitrator refuses all a statement asks for once it ends it.
+#[cfg(any(test, feature = "test-util"))]
+pub fn host_parity_take_refusals(statement: &StatementMemory) -> Vec<(SiteId, i64)> {
     let mut refusals = REFUSALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -607,11 +619,7 @@ pub fn host_parity_take_refusal(statement: &StatementMemory) -> Option<(SiteId, 
         }
         !mine
     });
-    assert!(
-        sites.len() <= 1,
-        "multiple allocation refusals in a statement: {sites:?}"
-    );
-    sites.pop()
+    sites
 }
 
 /// Allocate stateless selection or projection pages under the native budget policy.

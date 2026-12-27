@@ -191,6 +191,21 @@ fn route_opens(events: &[String], id: i32) -> usize {
         .count()
 }
 
+/// The root of the segment node `id` runs in below its top, and how many
+/// times the segment opened it: its `open_plan <id> <operator> tiforth
+/// in=<root>` events.
+fn member_opens(events: &[String], id: i32) -> Option<(i32, usize)> {
+    let prefix = format!("open_plan {id} ");
+    let roots: Vec<i32> = events
+        .iter()
+        .filter_map(|event| event.strip_prefix(&prefix)?.split_once(" tiforth in="))
+        .map(|(_, root)| root.parse().unwrap())
+        .collect();
+    let root = *roots.first()?;
+    assert!(roots.iter().all(|other| *other == root), "{id}: {roots:?}");
+    Some((root, roots.len()))
+}
+
 /// `(name, sql, routed node kind, opens of that node, Go rows)`.
 type Case = (
     &'static str,
@@ -246,14 +261,24 @@ fn reopened_routes_match_go() {
         assert_eq!(route_opens(&off.events, id), 0, "{name}: {:#?}", off.events);
         let before = tiforth_sql_projection::inner::build_counts();
         let on = fixture.run(sql, true);
-        assert_eq!(reopened(&on.table, kind), id, "{name}");
-        // The route is taken at each open of the node.
+        // The route is taken at each open of the node, by itself or in the
+        // segment of a node above it.
+        let (root, taken) = match member_opens(&on.events, id) {
+            Some(member) => member,
+            None => (id, route_opens(&on.events, id)),
+        };
+        let built = on.table.iter().find(|entry| {
+            let (_, node) = entry.plan.rsplit_once('_').unwrap();
+            node == root.to_string()
+        });
+        let open = built.map(|entry| entry.edge.open);
         assert_eq!(
-            route_opens(&on.events, id),
-            opens,
+            open,
+            Some(super::tiforth_route_edge::Open::Reopened),
             "{name}: {:#?}",
             on.events
         );
+        assert_eq!(taken, opens, "{name}: {:#?}", on.events);
         assert_eq!(on.rows, go_rows, "{name}: route on");
         if name == "apply_stream_agg_sum" {
             let after = tiforth_sql_projection::inner::build_counts();
