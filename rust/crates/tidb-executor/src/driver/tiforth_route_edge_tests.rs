@@ -1097,7 +1097,8 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
 /// The rows are Go's at 455ad14a but for the default of a LEAD or LAG: there
 /// Go goes on reading the first execution's (native and MySQL do not). Go
 /// checks an argument when it plans, not when it takes a cached plan: it then
-/// reads -1 as 0, and NTILE and NTH_VALUE of 0 are NULL.
+/// reads -1 as 0, and NTILE and NTH_VALUE of 0 are NULL. Those arguments are
+/// of `NOW()`, because the planner refuses a parameter there (Go does not).
 #[test]
 fn a_cached_window_reads_each_executions_parameters() {
     let int = Datum::Int;
@@ -1105,35 +1106,36 @@ fn a_cached_window_reads_each_executions_parameters() {
     // Per execution its values and its results for the rows 1 to 5.
     type Executions = Vec<(Vec<Datum>, [Datum; 5])>;
     let cases: Vec<(&str, usize, Executions)> = vec![
+        // The minute of the hour is 26 plus the execution's number, so the
+        // argument is 2, 1, 0 and -1.
         (
-            "LEAD(a, ?)",
-            1,
+            "LEAD(a, 28 - MINUTE(NOW()))",
+            0,
             vec![
-                (vec![int(1)], [int(2), int(3), int(4), int(5), null()]),
-                (vec![int(2)], [int(3), int(4), int(5), null(), null()]),
-                (vec![int(0)], [1, 2, 3, 4, 5].map(int)),
-                (vec![int(-1)], [1, 2, 3, 4, 5].map(int)),
-                (vec![int(2)], [int(3), int(4), int(5), null(), null()]),
+                (vec![], [int(3), int(4), int(5), null(), null()]),
+                (vec![], [int(2), int(3), int(4), int(5), null()]),
+                (vec![], [1, 2, 3, 4, 5].map(int)),
+                (vec![], [1, 2, 3, 4, 5].map(int)),
             ],
         ),
         (
-            "NTILE(?)",
-            1,
+            "NTILE(28 - MINUTE(NOW()))",
+            0,
             vec![
-                (vec![int(2)], [1, 1, 1, 2, 2].map(Datum::UInt)),
-                (vec![int(3)], [1, 1, 2, 2, 3].map(Datum::UInt)),
-                (vec![int(0)], [(); 5].map(|()| null())),
-                (vec![int(-1)], [(); 5].map(|()| null())),
+                (vec![], [1, 1, 1, 2, 2].map(Datum::UInt)),
+                (vec![], [1; 5].map(Datum::UInt)),
+                (vec![], [(); 5].map(|()| null())),
+                (vec![], [(); 5].map(|()| null())),
             ],
         ),
         (
-            "NTH_VALUE(a, ?)",
-            1,
+            "NTH_VALUE(a, 28 - MINUTE(NOW()))",
+            0,
             vec![
-                (vec![int(2)], [null(), int(2), int(2), int(2), int(2)]),
-                (vec![int(3)], [null(), null(), int(3), int(3), int(3)]),
-                (vec![int(0)], [(); 5].map(|()| null())),
-                (vec![int(-1)], [(); 5].map(|()| null())),
+                (vec![], [null(), int(2), int(2), int(2), int(2)]),
+                (vec![], [1; 5].map(int)),
+                (vec![], [(); 5].map(|()| null())),
+                (vec![], [(); 5].map(|()| null())),
             ],
         ),
         (
@@ -1168,7 +1170,6 @@ fn a_cached_window_reads_each_executions_parameters() {
                 (vec![int(8)], [9, 9, 1, 2, 3].map(int)),
             ],
         ),
-        // The minute of the hour is 26 plus the execution's number.
         (
             "LEAD(a, 1, MINUTE(NOW()))",
             0,
@@ -1218,7 +1219,7 @@ fn a_cached_window_reads_each_executions_parameters() {
                     let ctx = statement(26 + round, on);
                     let execution = plan
                         .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
-                        .unwrap();
+                        .unwrap_or_else(|| panic!("{label}"));
                     assert_eq!(execution.cache_hit(), round > 0 || again, "{label}");
                     let cuts = tiforth_segments::EXECUTION_CUTS.get();
                     let ((_, rows), routes) = capture::rows(|| {
@@ -1239,8 +1240,9 @@ fn a_cached_window_reads_each_executions_parameters() {
                     let window = routes.iter().find(|row| row.operator == "Window").unwrap();
                     let engine = if on { "tiforth" } else { "native" };
                     assert_eq!(window.engine, engine, "{label}");
-                    let folded = window.folded_into.is_some();
-                    assert_eq!(folded, on && chained, "{label}");
+                    // A Projection below computes `? + a`.
+                    let shares = chained || *call == "MAX(? + a)";
+                    assert_eq!(window.folded_into.is_some(), on && shares, "{label}");
                     ctx.statement_memory().finish_statement();
                 }
             }
