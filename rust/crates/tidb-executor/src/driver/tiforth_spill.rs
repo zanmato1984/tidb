@@ -534,7 +534,7 @@ impl SpillWriter for Dispose<Writer> {
 fn sealed_run_id() -> Result<NonZeroU64, ArrowError> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let id = NEXT
-        .fetch_update(Relaxed, Relaxed, |id| id.checked_add(1))
+        .try_update(Relaxed, Relaxed, |id| id.checked_add(1))
         .map_err(|_| ArrowError::ComputeError("native spill run ID exhausted".into()))?;
     Ok(NonZeroU64::new(id).expect("the spill run ID starts at one"))
 }

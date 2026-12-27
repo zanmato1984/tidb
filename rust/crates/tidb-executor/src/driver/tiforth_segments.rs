@@ -130,7 +130,7 @@ pub(super) fn refresh(
     Ok(())
 }
 
-/// How often [`refresh`] cut a plan again on this thread.
+// How often `refresh` cut a plan again on this thread.
 #[cfg(all(test, feature = "tiforth"))]
 thread_local!(pub(super) static EXECUTION_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
@@ -1456,7 +1456,6 @@ impl Cutter<'_> {
 
     /// The context of `plan`'s child `index`, `plan` in `context`.
     fn child_context(&self, plan: &PhysicalPlan, index: usize, context: Context) -> Context {
-        let child = &plan.children()[index];
         let mut below = self.descend(context);
         match plan {
             PhysicalPlan::UnionScan(_) => below.union_scan_reader = true,
@@ -2032,7 +2031,6 @@ impl Cutter<'_> {
         let mut filters = self.expressions(&selection.conditions, input.schema())?;
         let output = executor_schema(plan)?;
         let bound = tiforth_sql_projection::plan_selection(
-            plan,
             input.schema(),
             input.ret_field_types(),
             &mut filters,

@@ -2204,6 +2204,8 @@ thread_local!(static JOIN_TEST: std::cell::Cell<JoinTest> = const {
 
 #[cfg(any(test, feature = "tiforth-count-test"))]
 impl JoinTest {
+    /// Runs the joins this thread builds as `self` says until the result is
+    /// dropped.
     #[must_use]
     pub fn begin(self) -> impl Drop {
         struct End(JoinTest);

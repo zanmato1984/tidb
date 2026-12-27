@@ -1288,6 +1288,7 @@ fn call_text(expr: &Expression) -> String {
 /// Offer the call exactly as the plan states it. The shared binding derives
 /// its options from these facts, while the shared catalog decides whether
 /// the call can execute.
+#[cfg(any(test, feature = "tiforth-plan-check"))]
 pub(crate) fn plan_call(call: &crate::scalar_function::ScalarFunction) -> PlannedCall {
     match plan_call_for(call, None, None, &mut Attempt::None) {
         Ok(planned) => planned,

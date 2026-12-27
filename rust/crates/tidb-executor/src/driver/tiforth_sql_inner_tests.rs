@@ -313,19 +313,18 @@ fn a_plan_compiles_once_and_holds_no_statement() {
         let statement = crate::StatementMemory::default();
         let tracker = Arc::downgrade(statement.stmt_tracker());
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
-        let mut executor = planned.with_statement(&ctx).unwrap().executor(
+        let mut executor = planned.with_statement(&ctx).unwrap().fragment(
             Box::new(ChildRows::new(&meta, &counts, first)),
             output.clone(),
             statement.clone(),
             1,
             3,
             1,
-            &Arc::default(),
         );
         let expected: Vec<_> = (first..first + 64).map(|n| (n + 1, n)).collect();
         for _ in 0..2 {
             executor.open().unwrap();
-            assert_eq!(read_all(&mut *executor), expected);
+            assert_eq!(read_all(&mut executor), expected);
             executor.close().unwrap();
         }
         drop((executor, ctx, statement));
@@ -359,18 +358,17 @@ fn an_input_the_plan_was_not_compiled_for_is_an_error() {
     for (meta, runs) in [(&meta, true), (&wider, false), (&meta, true)] {
         let statement = crate::StatementMemory::default();
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone());
-        let mut executor = planned.with_statement(&ctx).unwrap().executor(
+        let mut executor = planned.with_statement(&ctx).unwrap().fragment(
             Box::new(ChildRows::new(meta, &counts, 0)),
             output.clone(),
             statement.clone(),
             1,
             3,
             1,
-            &Arc::default(),
         );
         if runs {
             executor.open().unwrap();
-            assert_eq!(read_all(&mut *executor).len(), 64);
+            assert_eq!(read_all(&mut executor).len(), 64);
         } else {
             let error = format!("{:?}", executor.open().unwrap_err());
             assert!(error.contains("its plan was compiled for"), "{error}");
@@ -397,7 +395,7 @@ fn swapped_columns(meta: &ExecutorMeta, counts: &Arc<Counts>) -> (PlannedBinding
         .map(|column| (column.orig_name.clone(), column.ret_type.clone().unwrap()))
         .collect();
     let mut expressions: Vec<_> = columns.iter().cloned().map(Expression::Column).collect();
-    let planned = bind_projection_traced(
+    let planned = bind_projection(
         &mut expressions,
         outputs,
         LogicalSchema::new(&fields).unwrap(),

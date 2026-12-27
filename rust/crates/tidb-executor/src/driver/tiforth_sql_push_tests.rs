@@ -52,7 +52,6 @@ enum ReadEnd {
 struct ReadStarted {
     range: tidb_txnkv::KeyRange,
     start_ts: u64,
-    schema_version: i64,
     request: Arc<CancelHandle>,
     labels: Option<labels::LabelSet>,
     end: mpsc::Sender<ReadEnd>,
@@ -78,7 +77,6 @@ impl Client for BlockingCop {
         Box::new(BlockingResponse {
             range: ranges[0].clone(),
             start_ts: metadata.start_ts,
-            schema_version: metadata.schema_version,
             cop: self.clone(),
             // Match NativeCopResponse: do not retain the execution ancestor
             // or bound request here. Keeping either would conceal an orphan.
@@ -94,7 +92,6 @@ impl Client for BlockingCop {
 struct BlockingResponse {
     range: tidb_txnkv::KeyRange,
     start_ts: u64,
-    schema_version: i64,
     cop: BlockingCop,
     request: Arc<CancelHandle>,
 }
@@ -107,7 +104,6 @@ impl Response for BlockingResponse {
             .send(ReadStarted {
                 range: self.range.clone(),
                 start_ts: self.start_ts,
-                schema_version: self.schema_version,
                 request: self.request.clone(),
                 labels: labels::goroutine_labels(),
                 end,
@@ -292,15 +288,7 @@ fn fused_decimal_product_matches_native_chunk() {
         32,
         32,
     );
-    let mut fragment = binding.executor(
-        reader,
-        meta,
-        ctx.statement_memory(),
-        1,
-        3,
-        1,
-        &Arc::default(),
-    );
+    let mut fragment = binding.fragment(reader, meta, ctx.statement_memory(), 1, 3, 1);
     let half = Decimal::from_literal("0.500000000000000000000000000000");
     let b = Decimal::from_literal("0.750000000000000000000000000000");
     let row = |x| {
@@ -343,15 +331,7 @@ fn fused_decimal_product_matches_native_chunk() {
 /// `SqlFragment`.
 fn fragment_with_native_reader(ctx: &crate::StmtContext, tasks: usize) -> Box<dyn Executor> {
     let (binding, reader, meta) = native_projection(ctx);
-    binding.executor(
-        reader,
-        meta,
-        ctx.statement_memory(),
-        1,
-        3,
-        tasks,
-        &Arc::default(),
-    )
+    Box::new(binding.fragment(reader, meta, ctx.statement_memory(), 1, 3, tasks))
 }
 
 /// The fragment of [`ordered_pull`] at two tasks, whose native reads the test
@@ -3859,7 +3839,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         with_one_public_worker(
             "kill_wakes_the_probe_pool_thread_waiting_for_the_lane",
             || {
-                let (mut pull, threads) = recorded_pull(2, true);
+                let (pull, threads) = recorded_pull(2, true);
                 // The first page answers the probe's first chunk on the caller;
                 // the rest never comes, so the pool thread waits for the lane.
                 pull.steps.send(Ok(rows_from(0, true))).unwrap();

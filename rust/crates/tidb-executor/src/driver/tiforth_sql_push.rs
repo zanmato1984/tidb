@@ -359,6 +359,7 @@ impl OrderState {
         self.waiting.iter_mut().filter_map(Option::take).collect()
     }
 
+    #[cfg(test)]
     fn has_waiting(&self) -> bool {
         self.waiting.iter().any(Option::is_some)
     }

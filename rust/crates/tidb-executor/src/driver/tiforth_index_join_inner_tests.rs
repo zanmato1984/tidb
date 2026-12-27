@@ -159,7 +159,7 @@ impl Fixture {
     }
 
     fn build(&self, sql: &str, ctx: &crate::StmtContext) -> Box<dyn Executor> {
-        let (query, physical) = self.physical(sql, ctx);
+        let (_query, physical) = self.physical(sql, ctx);
         let state = query_build_state();
         build_root(&physical, &self.catalog, ctx, state).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
     }

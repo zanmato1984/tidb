@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tidb_datatype::TimeType;
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
-use tidb_exprctx::Columns;
 #[cfg(test)]
 use tidb_proto::tipb::ScalarFuncSig;
 #[path = "tiforth_sql_inner.rs"]
@@ -740,6 +739,7 @@ impl PlannedBinding {
     }
 
     /// This binding alone, as bound, for an execution of `ctx`'s statement.
+    #[cfg(test)]
     fn with_statement(&self, ctx: &crate::StmtContext) -> Result<Binding, DriverError> {
         Ok(Binding {
             stages: vec![FragmentStage::new(0, self.stage_operator())],
@@ -1200,7 +1200,7 @@ fn bind_outputs(
     parameters: &mut tiforth_binding::ParameterSlots,
     declared: Option<&MemberOutput>,
 ) -> Result<Option<PlannedBinding>, DriverError> {
-    bind_projection_traced(
+    bind_projection(
         expressions,
         physical_result_columns(plan, output.schema()),
         input,
@@ -1211,23 +1211,7 @@ fn bind_outputs(
     )
 }
 
-/// The Projection of `expressions` over `input` with `outputs`, bound for
-/// this statement, its expressions' parameters bound as the literals they
-/// hold.
 fn bind_projection(
-    expressions: &mut [Expression],
-    outputs: Vec<(String, FieldType)>,
-    input: LogicalSchema<'_>,
-    ctx: &crate::StmtContext,
-) -> Result<Option<Binding>, DriverError> {
-    let Some(planned) = bind_projection_traced(expressions, outputs, input, ctx, None, None, None)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(planned.with_statement(ctx)?))
-}
-
-fn bind_projection_traced(
     expressions: &mut [Expression],
     outputs: Vec<(String, FieldType)>,
     input: LogicalSchema<'_>,
@@ -1312,13 +1296,12 @@ fn bind_projection_traced(
     }))
 }
 
-/// The Selection `plan` bound for a segment its plan keeps, over its child
+/// A Selection bound for a segment its plan keeps, over its child
 /// output: the child's plan schema `input_schema` and result types
 /// `input_types` (`input_fields_from`). `output` is the Selection's own
 /// schema. As for [`plan_projection`], its filters keep their parameter
 /// markers and bind their parameters as runtime inputs in `slots`.
 pub(super) fn plan_selection(
-    plan: &PhysicalPlan,
     input_schema: &Schema,
     input_types: &[FieldType],
     filters: &mut [Expression],
@@ -1719,24 +1702,9 @@ impl Binding {
     }
 
     /// The fragment route at `tasks` BP tasks: 1 for a Selection, whose native
-    /// executor is serial. Its conversions count in `boundary`.
-    pub(super) fn executor(
-        self,
-        reader: Box<dyn Executor>,
-        meta: ExecutorMeta,
-        statement: crate::StatementMemory,
-        reader_id: i32,
-        operator_id: i32,
-        tasks: usize,
-        boundary: &Arc<Boundary>,
-    ) -> Box<dyn Executor> {
-        let mut fragment = self.fragment(reader, meta, statement, reader_id, operator_id, tasks);
-        fragment.boundary = boundary.clone();
-        Box::new(fragment)
-    }
-
-    /// As [`Self::executor`], its Projections standing for the native
-    /// ProjectionExecs they were lowered for (`FragmentStage::native_workers`).
+    /// executor is serial. Its conversions count in `boundary`, and its
+    /// Projections stand for the native ProjectionExecs they were lowered
+    /// for (`FragmentStage::native_workers`).
     /// A binding for reopening reads the outer row from this build's cells:
     /// those the plan nodes it was bound from, `plans`, hold
     /// (`CorrelatedSlots::resolve`), read as each round opens; every round
@@ -1792,6 +1760,7 @@ impl Binding {
 
     /// The fragment of `tasks` tasks, its Projections standing for native
     /// ProjectionExecs of as many workers.
+    #[cfg(test)]
     fn fragment(
         mut self,
         reader: Box<dyn Executor>,
@@ -1895,6 +1864,7 @@ pub(super) enum NativeCharge {
 impl NativeCharge {
     /// The native workers of a route of `tasks` tasks built without them:
     /// several tasks stand for as many workers, one for the serial path.
+    #[cfg(test)]
     pub(super) fn workers_of(tasks: usize) -> usize {
         if tasks > 1 {
             tasks
@@ -3021,7 +2991,6 @@ pub(super) struct PageOutput<'a> {
 
 #[derive(Clone, Copy)]
 enum DecimalOutput<'a> {
-    Original,
     Aggregate(&'a [(usize, i32)]),
     Projection(&'a [bool]),
     Each(&'a [DecimalWrite]),
@@ -3074,15 +3043,6 @@ pub(super) enum DecimalWrite {
 }
 
 impl<'a> PageOutput<'a> {
-    pub(super) fn original(schema: &'a SchemaRef) -> Self {
-        Self {
-            schema,
-            decimals: DecimalOutput::Original,
-            first: 0,
-            times: &[],
-        }
-    }
-
     /// Columns a stage hands on as its input's, `computed` or not.
     pub(super) fn passed(schema: &'a SchemaRef, computed: &'a [bool]) -> Self {
         Self {
@@ -3129,7 +3089,6 @@ impl<'a> PageOutput<'a> {
     fn decimal_write(self, index: usize) -> DecimalWrite {
         match self.decimals {
             DecimalOutput::Each(cells) => cells[index],
-            DecimalOutput::Original => DecimalWrite::Original,
             DecimalOutput::Projection(mask) if !mask[index] => DecimalWrite::Original,
             DecimalOutput::Aggregate(scales) => scales
                 .binary_search_by_key(&index, |&(slot, _)| slot)
@@ -5487,9 +5446,14 @@ mod carried_page_tests {
                 vec![("x".into(), result_type.clone())],
                 logical,
                 &ctx,
+                None,
+                None,
+                None,
             )
             .unwrap()
-            .expect("the native output declaration admits this bound call");
+            .expect("the native output declaration admits this bound call")
+            .with_statement(&ctx)
+            .unwrap();
             let StageOperator::Projection(bound) = &binding.stages[0].operator else {
                 panic!("expected Projection");
             };
@@ -6474,7 +6438,7 @@ mod batch_page_tests {
             write_page(
                 &page,
                 rows,
-                PageOutput::original(&schema),
+                PageOutput::passed(&schema, &vec![false; schema.fields().len()]),
                 &types,
                 &mut written,
                 &checked,
@@ -6513,7 +6477,7 @@ mod batch_page_tests {
             write_page(
                 &page,
                 rows,
-                PageOutput::original(&schema),
+                PageOutput::passed(&schema, &vec![false; schema.fields().len()]),
                 &[],
                 &mut written,
                 &checked,
@@ -6547,7 +6511,7 @@ mod batch_page_tests {
             write_page(
                 &page,
                 rows,
-                PageOutput::original(&schema),
+                PageOutput::passed(&schema, &vec![false; schema.fields().len()]),
                 &types,
                 &mut written,
                 &checked,

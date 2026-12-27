@@ -19,8 +19,8 @@ pub(super) type Cause = Cow<'static, str>;
 thread_local! {
     // The check that last declined on this thread (`decline`): its cause,
     // and its inventory reason when that differs from the operator's. A route
-    // attempt clears it first (`forget`) and its builder takes it when the
-    // operator goes native (`Decisions::native_declined`).
+    // attempt clears it first (`forget`), and the plan-time cut that ran the
+    // attempt takes it (`noted`).
     static DECLINED: RefCell<Option<(Option<&'static str>, Cause)>> = const { RefCell::new(None) };
     // Set while a plan-time cut binds (`noted`).
     static CUTTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -380,17 +380,6 @@ impl Decisions {
                     ..Decision::default()
                 },
             );
-        }
-    }
-
-    #[cfg(feature = "tiforth")]
-    /// `plan` runs natively for `reason` after its route attempt declined,
-    /// at the check the attempt noted (`decline`). An attempt that noted
-    /// none is `unrecorded`, a gap in this receipt.
-    pub(super) fn native_declined(&mut self, plan: &PhysicalPlan, reason: &'static str) {
-        match declined() {
-            Some((noted, cause)) => self.native(plan, noted.unwrap_or(reason), cause),
-            None => self.native(plan, reason, "unrecorded"),
         }
     }
 
@@ -903,6 +892,7 @@ pub(super) mod capture {
     /// The rows one `rows` captures. An index join's workers record the
     /// nodes of their tasks in it too.
     #[derive(Clone, Default)]
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     pub(super) struct Rows(Arc<Mutex<Vec<Row>>>);
 
     #[cfg(any(test, feature = "test-util"))]

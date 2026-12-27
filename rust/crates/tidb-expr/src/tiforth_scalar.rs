@@ -17,17 +17,27 @@ pub struct NativeFunctionContext<C> {
 }
 
 #[derive(Clone, Copy)]
+/// A SQL call that TiForth hands to the host, which registers one callback for
+/// each.
 pub enum NativeScalar {
+    /// `GET_LOCK`.
     AdvisoryAcquire,
+    /// `RELEASE_LOCK`, `IS_FREE_LOCK` or `IS_USED_LOCK`.
     AdvisoryAccess,
+    /// The value of a user variable.
     VariableRead,
+    /// An assignment to a user variable.
     VariableWrite,
+    /// `LAST_INSERT_ID()`.
     PreviousLastId,
+    /// `LAST_INSERT_ID(value)`.
     SetLastId,
+    /// `CRC32`.
     Crc32,
 }
 
 impl NativeScalar {
+    /// Every one of them.
     pub const ALL: [Self; 7] = [
         Self::AdvisoryAcquire,
         Self::AdvisoryAccess,
@@ -38,6 +48,7 @@ impl NativeScalar {
         Self::Crc32,
     ];
 
+    /// The host call that `function` is, if it is one.
     pub fn resolved(function: &ScalarFunction) -> Option<Self> {
         if let Some(call) = function.advisory_call() {
             return Some(match call {
@@ -60,6 +71,7 @@ impl NativeScalar {
         }
     }
 
+    /// The name its callback is registered under.
     pub const fn name(self) -> &'static str {
         match self {
             Self::AdvisoryAcquire => "tidb/advisory/acquire",
@@ -72,6 +84,7 @@ impl NativeScalar {
         }
     }
 
+    /// Whether its callback takes these arguments and gives this result.
     pub fn accepts(self, arguments: &[ResultType], result: ResultType) -> bool {
         let integer = |ty: &ResultType| {
             matches!(
@@ -101,11 +114,15 @@ impl NativeScalar {
     }
 }
 
+/// Why a host call failed.
 pub enum NativeScalarError {
+    /// The native function's own error.
     Native(EvalError),
+    /// Values of other types than the call was bound with.
     Kernel(KernelError),
 }
 
+/// The arguments of a host call as native values.
 pub fn native_arguments<'a>(
     args: impl Iterator<Item = Scalar<'a>>,
 ) -> Result<Vec<Datum>, NativeScalarError> {
@@ -122,6 +139,7 @@ pub fn native_arguments<'a>(
     .collect()
 }
 
+/// The lock name and timeout of an advisory lock call.
 pub fn advisory_arguments<'a>(
     function: &ScalarFunction,
     arguments: impl Iterator<Item = Scalar<'a>>,
@@ -143,6 +161,7 @@ pub fn crc32(value: Scalar<'_>, result: ResultType) -> Result<Scalar<'static>, K
     })
 }
 
+/// Runs a host call that reads or writes only the session, natively.
 pub fn invoke_native<'a>(
     kind: NativeScalar,
     function: &ScalarFunction,
@@ -174,6 +193,7 @@ fn datum_to_slot(value: Datum, result: ResultType) -> Result<Scalar<'static>, Na
     })
 }
 
+/// A user variable read as the integer type `result`.
 pub fn read_integer_user_variable(
     name: &str,
     result: tiforth_types::SqlType,
