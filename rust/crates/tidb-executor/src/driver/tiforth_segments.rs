@@ -263,6 +263,8 @@ enum Planning {
 /// | `tidb_hash_join_v2` | snapshot | It decides the tasks of a TiForth join, and whether a HashAgg below a reopened native one binds for each open (R13). |
 /// | parameter and deferred constant types, whether each value is NULL, and whether an error text can name it | snapshot | A call over one binds once per set of these (#refine:#172), and only a value its type holds binds. The text names each execution's own value (`with_parameter_values`). A COUNT of one binds by whether it is NULL. |
 /// | APPROX_PERCENTILE's percentage | snapshot | The bound aggregate holds it. |
+/// | a Window's parameters and deferred constants | snapshot | The bound Window holds their values. |
+/// | `windowing_use_high_precision`, `tidb_enable_pipelined_window_function`, `sql_mode` | snapshot, of a plan with a Window | It binds with them. |
 /// | `group_concat_max_len` | execution | An aggregate with a GROUP_CONCAT binds for each execution. |
 /// | session time zone | snapshot | TiForth binds an aggregate's TIMESTAMP keys in it (`HashAgg::bind`). |
 #[cfg(feature = "tiforth")]
@@ -286,8 +288,11 @@ pub(super) struct CutInputs {
     /// (`tiforth_binding::parameter_types`); `None` before the execution
     /// that planned the plan planned its calls over them.
     parameters: Option<Vec<tidb_expr::tiforth_binding::BoundParameter>>,
-    /// The percentage of each APPROX_PERCENTILE.
-    percentages: Vec<tidb_datatype::Datum>,
+    /// The values that bound operators hold: the percentage of each
+    /// APPROX_PERCENTILE, and a Window's parameters and deferred constants.
+    held: Vec<tidb_datatype::Datum>,
+    /// What the Windows bind with, of a plan that has one.
+    window: Option<tiforth_window::Settings>,
     /// Parameters bind as literals: the plan is not cached (Go
     /// `SetSkipPlanCache`), so its planning is this execution's.
     literal_parameters: bool,
@@ -302,8 +307,8 @@ impl CutInputs {
         planning: Planning,
     ) -> Self {
         let gates = native_hash_agg(&[], ctx).gates;
-        let (mut parameters, mut percentages) = (Vec::new(), Vec::new());
-        collect_values(plan, ctx, &mut parameters, &mut percentages);
+        let (mut parameters, mut held, mut window) = (Vec::new(), Vec::new(), None);
+        collect_values(plan, ctx, &mut parameters, &mut held, &mut window);
         let has_parameters = !parameters.is_empty();
         let mut recursive_entries = Vec::new();
         collect_recursive_entries(plan, ctx, role, &mut false, &mut recursive_entries);
@@ -323,7 +328,8 @@ impl CutInputs {
             time_zone: ctx.session_zone(),
             recursive_entries,
             parameters: (planning == Planning::Execution || !has_parameters).then_some(parameters),
-            percentages,
+            held,
+            window,
             literal_parameters: has_parameters && ctx.skip_plan_cache(),
         }
     }
@@ -337,14 +343,16 @@ impl TiForthCut for CutInputs {
 }
 
 /// How the parameters and deferred constants of `plan`'s Projections,
-/// Selections, aggregates and joins bind, and the aggregates' percentages, its
-/// CTE parts' and Shuffle data sources' included.
+/// Selections, aggregates, Windows and joins bind, the values that bound
+/// operators hold, and what the Windows bind with, its CTE parts' and Shuffle
+/// data sources' included.
 #[cfg(feature = "tiforth")]
 fn collect_values(
     plan: &PhysicalPlan,
     ctx: &crate::StmtContext,
     types: &mut Vec<tidb_expr::tiforth_binding::BoundParameter>,
-    percentages: &mut Vec<tidb_datatype::Datum>,
+    held: &mut Vec<tidb_datatype::Datum>,
+    window: &mut Option<tiforth_window::Settings>,
 ) {
     use tidb_expression_aggregation::names::APPROX_PERCENTILE;
 
@@ -373,8 +381,18 @@ fn collect_values(
                 {
                     // This execution's value: a cached plan's rebuild
                     // evaluates its deferred constants before the cut.
-                    percentages.push(percentage.value.clone());
+                    held.push(percentage.value.clone());
                 }
+            }
+        }
+        PhysicalPlan::Window(plan) => {
+            *window = Some(tiforth_window::Settings::of(ctx));
+            let arguments = (plan.window_func_descs.iter()).map(|call| &call.base.args);
+            let edges = (plan.frame.iter()).flat_map(|frame| [&frame.start, &frame.end]);
+            let bounds = edges.flatten().map(|edge| &edge.calc_funcs);
+            for expressions in arguments.chain(bounds) {
+                tidb_expr::tiforth_binding::parameter_types(expressions, types);
+                collect_runtime_constants(expressions, held);
             }
         }
         _ => {
@@ -385,7 +403,24 @@ fn collect_values(
         }
     }
     for part in parts(plan) {
-        collect_values(part, ctx, types, percentages);
+        collect_values(part, ctx, types, held, window);
+    }
+}
+
+/// This execution's value of each parameter and deferred constant of
+/// `expressions`.
+#[cfg(feature = "tiforth")]
+fn collect_runtime_constants(expressions: &[Expression], values: &mut Vec<tidb_datatype::Datum>) {
+    for expression in expressions {
+        match expression {
+            Expression::Constant(constant)
+                if constant.param_marker.is_some() || constant.deferred_expr.is_some() =>
+            {
+                values.push(constant.value.clone());
+            }
+            Expression::ScalarFunction(call) => collect_runtime_constants(&call.args, values),
+            _ => {}
+        }
     }
 }
 

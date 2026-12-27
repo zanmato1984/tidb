@@ -332,9 +332,8 @@ impl SegmentStage<'_> {
     /// Its binding for an execution of `ctx`'s statement.
     fn bind(&self, ctx: &crate::StmtContext) -> Result<typed::TypedAggregate, DriverError> {
         let mut binding = match &self.planned.binding {
-            Some(binding) if binding.bound.serves(ctx) => binding.clone(),
-            _ if self.planned.kind == StageKind::Window => self.bind_window(ctx)?,
-            _ => {
+            Some(binding) => binding.clone(),
+            None => {
                 let input_plan = only_child(self.plan)?;
                 let input = meta(
                     ctx,
@@ -363,28 +362,6 @@ impl SegmentStage<'_> {
             binding.bound = binding.bound.of_execution(self.plan, rows, ctx)?;
         }
         Ok(binding)
-    }
-
-    /// The Window's binding for an execution of `ctx`'s statement.
-    fn bind_window(&self, ctx: &crate::StmtContext) -> Result<typed::TypedAggregate, DriverError> {
-        let input_plan = only_child(self.plan)?;
-        let schema = super::tiforth_segments::executor_schema(input_plan)?;
-        let input = meta(ctx, input_plan, schema);
-        let member = self.planned.member.clone();
-        let bound = match member {
-            Some(member) => plan_window(
-                self.plan,
-                input.schema(),
-                input.ret_field_types(),
-                member,
-                ctx,
-            )?,
-            None => None,
-        };
-        let binding = bound.and_then(|planned| planned.binding);
-        Ok(binding.ok_or_else(|| {
-            ExecError::internal("a TiForth Window no longer binds for this execution")
-        })?)
     }
 }
 

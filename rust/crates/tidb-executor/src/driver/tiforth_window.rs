@@ -58,8 +58,8 @@ use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout, SqlType};
 mod tests;
 
 /// The session settings a binding takes in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Settings {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Settings {
     pipelined: bool,
     high_precision: bool,
     division_increment: u8,
@@ -67,7 +67,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn of(ctx: &crate::StmtContext) -> Self {
+    pub(super) fn of(ctx: &crate::StmtContext) -> Self {
         Self {
             pipelined: ctx.enable_pipelined_window_exec(),
             high_precision: Columns::windowing_use_high_precision(ctx),
@@ -88,9 +88,6 @@ pub(super) struct StageWindow {
     schema: SchemaRef,
     computed: Arc<[ComputedColumn]>,
     output_schema: SchemaRef,
-    /// Whether every execution under `settings` can take it.
-    keeps: bool,
-    settings: Settings,
     page_rows: NonZeroUsize,
     config: ExpressionConfig,
     handed: HandedUp,
@@ -430,27 +427,6 @@ fn is_choice(function: &str, at: usize) -> bool {
     )
 }
 
-/// Whether an execution can give `plan` another binding: one of its constants
-/// is a parameter's value or a deferred one.
-fn has_runtime_constants(plan: &WindowPlan) -> bool {
-    fn runtime(expression: &Expression) -> bool {
-        match expression {
-            Expression::Constant(constant) => {
-                constant.param_marker.is_some() || constant.deferred_expr.is_some()
-            }
-            Expression::ScalarFunction(call) => call.args.iter().any(runtime),
-            _ => false,
-        }
-    }
-    let arguments = (plan.window_func_descs.iter()).flat_map(|function| &function.base.args);
-    let edges = plan
-        .frame
-        .iter()
-        .flat_map(|frame| [&frame.start, &frame.end]);
-    let bounds = edges.flatten().flat_map(|edge| &edge.calc_funcs);
-    arguments.chain(bounds).any(runtime)
-}
-
 /// A Window's binding, and what a segment's cut has to know of it.
 pub(super) struct Bound {
     pub(super) stage: StageWindow,
@@ -537,27 +513,24 @@ pub(super) fn bind(
         let mut read = Vec::with_capacity(arguments.len());
         for (at, argument) in arguments.iter().enumerate() {
             let constant = matches!(argument, Expression::Constant(_));
-            if is_choice(function, at) || (constant && function == "count") {
-                let mut argument = argument.clone();
-                argument.detach_parameter_markers();
-                let value = tidb_expr::expr_util::get_uint64_from_constant(&argument, ctx);
-                match (value, function) {
-                    (Some((value, null)), "count") if !null => {
-                        read.push(Read::Constant(Some(value)));
-                        continue;
-                    }
-                    // COUNT of any other constant counts its column.
-                    (_, "count") => {}
-                    // As the native LEAD and LAG read an offset.
-                    (Some((value, _)), "lead" | "lag") => {
-                        read.push(Read::Constant(Some(value)));
-                        continue;
-                    }
-                    (Some((value, null)), _) => {
-                        read.push(Read::Constant((!null).then_some(value)));
-                        continue;
-                    }
-                    (None, _) => return None.or_decline_as("R46", "window.constant"),
+            let choice = is_choice(function, at);
+            if choice || (constant && function == "count") {
+                let value = tidb_expr::expr_util::get_uint64_from_constant(argument, ctx);
+                if choice {
+                    // The planner refuses one it cannot read, but a cached
+                    // plan's execution can give it. Native then reads 0.
+                    let (value, _) = value.unwrap_or_default();
+                    read.push(Read::Constant(match function {
+                        "lead" | "lag" => Some(value),
+                        // NTILE of 0 buckets and NTH_VALUE of row 0 are NULL.
+                        _ => (value > 0).then_some(value),
+                    }));
+                    continue;
+                }
+                // COUNT of any other constant counts its column.
+                if let Some((value, false)) = value {
+                    read.push(Read::Constant(Some(value)));
+                    continue;
                 }
             }
             read.push(Read::Column(computed.column(argument)?));
@@ -616,8 +589,6 @@ pub(super) fn bind(
         schema: input.page_schema()?,
         computed: columns.into(),
         output_schema: input.page_schema()?,
-        keeps: !has_runtime_constants(plan),
-        settings,
         page_rows: NonZeroUsize::MIN,
         config: ExpressionConfig::default(),
         handed,
@@ -670,11 +641,6 @@ fn wire_edge(edge: &FrameBound) -> WireFrameBound {
 }
 
 impl StageWindow {
-    /// Whether an execution of `ctx`'s statement can take it.
-    pub(super) fn serves(&self, ctx: &crate::StmtContext) -> bool {
-        self.keeps && self.settings == Settings::of(ctx)
-    }
-
     /// It for an execution of `ctx`'s statement, in result pages of at most
     /// `page_rows` rows.
     pub(super) fn of_execution(
@@ -921,25 +887,6 @@ impl Alone {
             cells: bound.cells,
         }))
     }
-
-    /// It for an execution of `ctx`'s statement, over a child of the output
-    /// `child` and in result pages of at most `page_rows` rows.
-    fn of_execution(
-        &self,
-        plan: &PhysicalPlan,
-        child: &dyn Executor,
-        page_rows: NonZeroUsize,
-        ctx: &crate::StmtContext,
-    ) -> Result<Self, DriverError> {
-        let mut alone = match self.stage.serves(ctx) {
-            true => self.clone(),
-            false => Self::bind(plan, child.schema(), child.ret_field_types(), ctx)?.ok_or_else(
-                || ExecError::internal("a TiForth Window no longer binds for this execution"),
-            )?,
-        };
-        alone.stage = alone.stage.of_execution(page_rows, ctx)?;
-        Ok(alone)
-    }
 }
 
 /// The columns of its child that `plan` reads, resolved against its output.
@@ -976,7 +923,8 @@ pub(super) fn lower(
     let schema = super::tiforth_segments::executor_schema(plan)?;
     let meta = meta(ctx, plan, schema);
     let page_rows = NonZeroUsize::new(meta.max_chunk_size()).unwrap_or(NonZeroUsize::MIN);
-    let alone = (planned.alone).of_execution(plan, child.as_ref(), page_rows, ctx)?;
+    let mut alone = planned.alone.clone();
+    alone.stage = alone.stage.of_execution(page_rows, ctx)?;
     let boundary = Arc::<Boundary>::default();
     let tracker = statement.operator_tracker(i64::from(plan.id()));
     let exec = SqlWindowExec {

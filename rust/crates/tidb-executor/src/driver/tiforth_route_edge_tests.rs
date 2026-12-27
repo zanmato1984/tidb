@@ -1089,6 +1089,165 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
     }
 }
 
+/// Prepared statements whose Window reads parameters, executed with other
+/// values each time, with the Window a segment of its own and a stage below a
+/// Projection. Each execution's rows are those of its values, which the bound
+/// Window holds, so other values cut the plan again.
+///
+/// The rows are Go's at 455ad14a but for the default of a LEAD or LAG: there
+/// Go goes on reading the first execution's (native and MySQL do not). Go
+/// checks an argument when it plans, not when it takes a cached plan: it then
+/// reads -1 as 0, and NTILE and NTH_VALUE of 0 are NULL.
+#[test]
+fn a_cached_window_reads_each_executions_parameters() {
+    let int = Datum::Int;
+    let null = || Datum::Null;
+    // Per execution its values and its results for the rows 1 to 5.
+    type Executions = Vec<(Vec<Datum>, [Datum; 5])>;
+    let cases: Vec<(&str, usize, Executions)> = vec![
+        (
+            "LEAD(a, ?)",
+            1,
+            vec![
+                (vec![int(1)], [int(2), int(3), int(4), int(5), null()]),
+                (vec![int(2)], [int(3), int(4), int(5), null(), null()]),
+                (vec![int(0)], [1, 2, 3, 4, 5].map(int)),
+                (vec![int(-1)], [1, 2, 3, 4, 5].map(int)),
+                (vec![int(2)], [int(3), int(4), int(5), null(), null()]),
+            ],
+        ),
+        (
+            "NTILE(?)",
+            1,
+            vec![
+                (vec![int(2)], [1, 1, 1, 2, 2].map(Datum::UInt)),
+                (vec![int(3)], [1, 1, 2, 2, 3].map(Datum::UInt)),
+                (vec![int(0)], [(); 5].map(|()| null())),
+                (vec![int(-1)], [(); 5].map(|()| null())),
+            ],
+        ),
+        (
+            "NTH_VALUE(a, ?)",
+            1,
+            vec![
+                (vec![int(2)], [null(), int(2), int(2), int(2), int(2)]),
+                (vec![int(3)], [null(), null(), int(3), int(3), int(3)]),
+                (vec![int(0)], [(); 5].map(|()| null())),
+                (vec![int(-1)], [(); 5].map(|()| null())),
+            ],
+        ),
+        (
+            "COUNT(?)",
+            1,
+            vec![
+                (vec![int(7)], [1, 2, 3, 4, 5].map(int)),
+                (vec![int(8)], [1, 2, 3, 4, 5].map(int)),
+            ],
+        ),
+        (
+            "MAX(? + a)",
+            1,
+            vec![
+                (vec![int(10)], [11, 12, 13, 14, 15].map(int)),
+                (vec![int(20)], [21, 22, 23, 24, 25].map(int)),
+            ],
+        ),
+        (
+            "LEAD(a, 1, ?)",
+            1,
+            vec![
+                (vec![int(100)], [2, 3, 4, 5, 100].map(int)),
+                (vec![int(200)], [2, 3, 4, 5, 200].map(int)),
+            ],
+        ),
+        (
+            "LAG(a, 2, ? + 1)",
+            1,
+            vec![
+                (vec![int(7)], [8, 8, 1, 2, 3].map(int)),
+                (vec![int(8)], [9, 9, 1, 2, 3].map(int)),
+            ],
+        ),
+        // The minute of the hour is 26 plus the execution's number.
+        (
+            "LEAD(a, 1, MINUTE(NOW()))",
+            0,
+            vec![
+                (vec![], [2, 3, 4, 5, 26].map(int)),
+                (vec![], [2, 3, 4, 5, 27].map(int)),
+            ],
+        ),
+    ];
+    let mut fixture = Fixture::new();
+    let ctx = fixture.ctx(Tune::default());
+    let rows = "INSERT INTO t (a) VALUES (1), (2), (3), (4), (5)";
+    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    ctx.statement_memory().finish_statement();
+    let environment = crate::PreparedPlanCacheEnvironment::default();
+    let statement = |minute: usize, on: bool| {
+        let clock = (1_599_998_400 + minute as i64 * 60, 0, 0);
+        fixture
+            .ctx(Tune::default())
+            .with_clock(clock, tidb_datatype::SessionTimeZone::utc())
+            .with_tiforth_enabled(on)
+    };
+    for (call, count, executions) in &cases {
+        for chained in [false, true] {
+            let window = format!("SELECT a, {call} OVER (ORDER BY a) AS w FROM t");
+            let sql = match chained {
+                true => format!("SELECT a + 100, w FROM ({window}) x"),
+                false => window,
+            };
+            let stmt = tidb_parser::parse(&sql).unwrap();
+            for on in [false, true] {
+                let ctx = statement(26, on);
+                let plan = crate::build_prepared_select_plan(
+                    &stmt,
+                    *count,
+                    &fixture.catalog,
+                    "test",
+                    &ctx,
+                );
+                let plan = Arc::new(plan.unwrap());
+                let cache = crate::SessionPlanCache::default();
+                // The second time with the values of the time before.
+                let twice =
+                    (executions.iter().enumerate()).flat_map(|run| [(run, false), (run, true)]);
+                for ((round, (values, expected)), again) in twice {
+                    let label = format!("{sql} #{round} {values:?} again: {again}, on: {on}");
+                    let ctx = statement(26 + round, on);
+                    let execution = plan
+                        .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
+                        .unwrap();
+                    assert_eq!(execution.cache_hit(), round > 0 || again, "{label}");
+                    let cuts = tiforth_segments::EXECUTION_CUTS.get();
+                    let ((_, rows), routes) = capture::rows(|| {
+                        crate::run_prepared_select_for_test(
+                            &execution,
+                            &fixture.catalog,
+                            "test",
+                            &ctx,
+                        )
+                        .unwrap()
+                    });
+                    let cuts = tiforth_segments::EXECUTION_CUTS.get() - cuts;
+                    if again {
+                        assert_eq!(cuts, 0, "{label}");
+                    }
+                    let results: Vec<_> = rows.into_iter().map(|mut row| row.remove(1)).collect();
+                    assert_eq!(results, expected, "{label}");
+                    let window = routes.iter().find(|row| row.operator == "Window").unwrap();
+                    let engine = if on { "tiforth" } else { "native" };
+                    assert_eq!(window.engine, engine, "{label}");
+                    let folded = window.folded_into.is_some();
+                    assert_eq!(folded, on && chained, "{label}");
+                    ctx.statement_memory().finish_statement();
+                }
+            }
+        }
+    }
+}
+
 /// A parameter, or a constant folded over parameters, that is NULL in one
 /// execution only (#refine:#189 D2): a call binds with its operand's
 /// nullability, so that execution binds anew, once, and the next one reuses

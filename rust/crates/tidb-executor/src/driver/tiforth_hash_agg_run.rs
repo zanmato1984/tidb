@@ -1063,14 +1063,6 @@ impl BoundStage {
         }
     }
 
-    /// Whether an execution of `ctx`'s statement can take it.
-    pub(super) fn serves(&self, ctx: &crate::StmtContext) -> bool {
-        match self {
-            Self::Window(bound) => bound.serves(ctx),
-            _ => true,
-        }
-    }
-
     /// It for an execution of its `plan`, with result pages of at most `rows`
     /// rows. A ScalarAgg has one row, and an OrderedAgg's pages stay small
     /// (`ORDERED_PAGE_ROWS`).

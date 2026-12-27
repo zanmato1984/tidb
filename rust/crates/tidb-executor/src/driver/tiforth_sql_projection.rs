@@ -3928,9 +3928,6 @@ impl PipeOperator<TiForthTypes> for TracedPipe {
     }
 }
 
-/// The statement snapshot every TiForth task of this statement evaluates
-/// under, from the statement context's values (`settings_from_session`).
-///
 fn is_json_field(field: &Field) -> bool {
     *field
         == tiforth_types::binary_json::JsonEncoding::TiDbBinaryV1
@@ -3965,6 +3962,9 @@ pub(super) fn condition_reporter(
     }
 }
 
+/// The statement snapshot every TiForth task of this statement evaluates
+/// under, from the statement context's values (`settings_from_session`).
+///
 /// This is a read of the statement's clock: like Go's first read, it fixes
 /// the instant for the whole statement. A context without one (an internal
 /// scan) takes the time now, as Go's `getStmtTimestamp` does.
