@@ -470,7 +470,7 @@ pub(super) fn lower(
             None => None,
         };
         let decimals = binding.decimals.clone();
-        let own = AggregateResult::new(plan, agg_meta, decimals, ctx, state);
+        let own = AggregateResult::new(plan, owner, agg_meta, decimals, ctx, state);
         result = Some((own, aggregate));
         // The native HashAgg's worker stats, when it would run parallel (#17).
         route = route.hash_agg_workers(state, plan.id(), workers);

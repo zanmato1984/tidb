@@ -2610,6 +2610,18 @@ pub(super) fn lower(
                 above.unwrap_or(&mut members).push((plan, None));
                 if let (Some(workers), false) = (*workers, state.untraced) {
                     register_concurrency_info(ctx, plan, "ShuffleConcurrency", workers);
+                    // Each of its workers has an executor of its own for
+                    // every node down to the receiver; the segment's members
+                    // count one.
+                    let below = nodes.iter().skip_while(|node| node.id() != plan.id());
+                    for node in below.skip(1) {
+                        for _ in 1..workers {
+                            state.covered_stats(node.id());
+                        }
+                        if matches!(node, PhysicalPlan::ShuffleReceiver(_)) {
+                            break;
+                        }
+                    }
                 }
             }
         }

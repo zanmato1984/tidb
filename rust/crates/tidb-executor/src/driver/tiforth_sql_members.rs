@@ -189,9 +189,11 @@ fn holding(mut chunks: ChildChunks, child: &ExecutorMeta, held: (usize, ChunkCap
 }
 
 impl AggregateResult {
-    /// Of the aggregate `agg`, whose native executor's meta is `meta`.
+    /// Of the aggregate `agg`, whose native executor's meta is `meta`, in the
+    /// segment `root` roots. The route's executor counts the root's.
     pub(in crate::driver::physical_builder) fn new(
         agg: &PhysicalPlan,
+        root: &PhysicalPlan,
         meta: ExecutorMeta,
         decimals: StageDecimals,
         ctx: &crate::StmtContext,
@@ -207,7 +209,9 @@ impl AggregateResult {
         Self {
             meta,
             decimals,
-            stats: state.segment_stats(agg.id()),
+            stats: (agg.id() != root.id())
+                .then(|| state.segment_stats(agg.id()))
+                .flatten(),
             meter: ruv2::Ruv2NextCache::new(native, ctx.ruv2_metrics()),
         }
     }

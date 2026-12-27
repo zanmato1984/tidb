@@ -1938,6 +1938,10 @@ fn a_correlated_projection_runs_several_tasks() {
 /// values: each execution's rows are those of the run with the switch off.
 #[test]
 fn a_chain_reads_each_executions_parameter() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     for (sql, operator, below) in [
         ("SELECT v + ? AS x FROM t ORDER BY b * 2", "Projection", "Projection"),
         (
@@ -2042,6 +2046,10 @@ fn executions<const N: usize>(
 /// failed: Go's `Constant.StringWithCtx` reads the statement's parameters.
 #[test]
 fn an_overflow_names_each_executions_parameter() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     fixture.root_only = &["plus"];
     for (sql, operator) in [
@@ -2086,6 +2094,10 @@ fn an_overflow_names_each_executions_parameter() {
 /// `tidb_max_chunk_size` of each execution, not of the one it was built for.
 #[test]
 fn a_cached_aggregate_follows_the_chunk_size() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let sql = "SELECT /*+ HASH_AGG() */ v, MAX(w + ?) FROM (SELECT v, w FROM t ORDER BY a LIMIT 10) s GROUP BY v";
     // Ten groups.
     let runs = [(1, 4), (1, 2), (1, 32)];

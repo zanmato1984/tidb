@@ -961,6 +961,10 @@ fn staircase(fixture: &Fixture, sql: &str) -> Value {
 #[cfg(feature = "tiforth")]
 #[test]
 fn pull_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     // Whole child chunks of rejected rows, then sparse kept rows.
     let rows = (0..1000).map(|i| {
@@ -1241,6 +1245,10 @@ fn route_fixture(id: &str) -> Fixture {
 #[cfg(feature = "tiforth")]
 #[test]
 fn filter_projection_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let fixture = route_fixture("meters/filter-projection-units");
     let cases = route_units(
         &fixture,
@@ -1285,6 +1293,10 @@ fn filter_projection_route_units() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn window_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
     let [mixed_table, mixed_rows] = mixed_table();
@@ -1480,6 +1492,10 @@ fn assert_window_input(name: &str, input: u64, delivered: u64, reads: u64) {
 #[cfg(feature = "tiforth")]
 #[test]
 fn window_route_reads_against_native() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
     let [mixed_table, mixed_rows] = mixed_table();
@@ -1773,6 +1789,10 @@ fn json_arrayagg_range_frames_match_native() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn window_routes_at_native_concurrency() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
     fixture.setup(&json!({"id":"meters/window-concurrency","setup":[
@@ -1820,6 +1840,10 @@ fn window_routes_at_native_concurrency() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn partition_window_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let rows = (0..1000).map(|i| {
         format!(
@@ -2163,6 +2187,10 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
 #[cfg(feature = "tiforth")]
 #[test]
 fn partition_window_route_at_one_task() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let fixture = shuffle_window_fixture("meters/partition-window-one-task");
     let route = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
     let spill = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, true);
@@ -2280,6 +2308,10 @@ fn assert_shuffle(run: &ShuffleRun, worker: &str, native: bool, at: &str) {
 #[cfg(feature = "tiforth")]
 #[test]
 fn shuffle_window_and_stream_agg_worker_roots() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let fixture = shuffle_window_fixture("meters/shuffle-window-roots");
     for (name, sql, ordered, spill) in [
         ("rank", "SELECT g, ord, RANK() OVER (PARTITION BY g ORDER BY ord) AS r FROM pw ORDER BY ord, g", true, false),
@@ -2332,6 +2364,10 @@ fn shuffle_window_and_stream_agg_worker_roots() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn shuffle_windows_match_native() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let fixture = shuffle_window_fixture("meters/shuffle-window-widths");
     for (window, cap) in [(2, None), (4, None), (5, None), (5, Some(2)), (5, Some(3))] {
         let routed = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, false);
@@ -2371,6 +2407,10 @@ fn shuffle_windows_match_native() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn hashjoin_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let lhs = (0..1000).map(|i| format!("({i},{})", (i * 7) % 211 - 100));
     let rhs = (0..700).map(|i| format!("({i},{})", (i * 11) % 197 - 90));
@@ -2864,6 +2904,10 @@ fn joined_replay_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
 #[cfg(feature = "tiforth")]
 #[test]
 fn hashjoin_route_at_native_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     use tidb_vardef::OomAction::Cancel;
     let tasks_line = "TiForth experimental SQL HashJoin tasks ";
     let mut observed = vec![];
@@ -2955,6 +2999,10 @@ fn hashjoin_route_at_native_workers() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn hashjoin_route_units_at_native_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     use tidb_vardef::OomAction::Cancel;
     let mut observed = vec![];
     for dense in [false, true] {
@@ -2994,6 +3042,10 @@ fn hashjoin_route_units_at_native_workers() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn hashjoin_route_empty_build_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     use tidb_vardef::OomAction::Cancel;
     let dir = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new();
@@ -3138,6 +3190,10 @@ fn joined_killed(
 #[cfg(feature = "tiforth")]
 #[test]
 fn hashjoin_route_v1_kill_units_bound() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let (fixture, _dir) = joined_fixture("hashjoin_tasks/kill", true);
     let build = 24000;
     let mut observed = vec![];
@@ -3167,6 +3223,10 @@ fn hashjoin_route_v1_kill_units_bound() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn hashjoin_route_v1_spill_at_native_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     use tidb_vardef::OomAction::{Cancel, Log};
     for (keys, (fixture, dir)) in [
         ("unique", joined_fixture("hashjoin_tasks/spill", true)),
@@ -3433,6 +3493,10 @@ impl tidb_sessionctx::advisory_lock_state::AdvisoryLockService for CancellableLo
 #[cfg(feature = "tiforth")]
 #[test]
 fn pull_route_at_native_concurrency() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let fixture = route_fixture("meters/pull-concurrency");
     let events =
         |site: &Value| -> Vec<String> { serde_json::from_value(site["events"].clone()).unwrap() };
@@ -3676,6 +3740,10 @@ fn route_limit_reads_at_native_concurrency() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn shuffle_workers_run_in_tiforth() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
     fixture.setup(&json!({"id":"meters/shuffle-workers","setup":[
@@ -3775,16 +3843,15 @@ fn execution_info_keys(info: &str) -> Vec<String> {
 
 /// EXPLAIN ANALYZE of `sql` (`native`: on the native executors): each
 /// operator's id, task, actRows, execution info and memory, and the
-/// statement's events. `hashagg`: the HashAgg partial and final
-/// concurrency, if not the fixture's.
+/// statement's events.
 #[cfg(feature = "tiforth")]
 fn analyzed(
     fixture: &Fixture,
     sql: &str,
     native: bool,
-    hashagg: Option<(usize, usize)>,
+    workers: Workers,
 ) -> (Vec<Value>, Vec<String>) {
-    let ctx = super::natively(route_stats_ctx(fixture, hashagg), native);
+    let ctx = super::natively(route_stats_ctx(fixture, workers), native);
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
         panic!("not a SELECT: {sql}");
     };
@@ -3825,10 +3892,10 @@ fn slow_log_plans(
     fixture: &Fixture,
     sql: &str,
     native: bool,
-    hashagg: Option<(usize, usize)>,
+    workers: Workers,
 ) -> (Vec<Value>, Vec<Value>, Vec<String>) {
     let sink = Arc::new(std::sync::Mutex::new(crate::ProcessPlanInfo::default()));
-    let ctx = super::natively(route_stats_ctx(fixture, hashagg), native)
+    let ctx = super::natively(route_stats_ctx(fixture, workers), native)
         .with_executor_runtime_stats_source(Some(Arc::new(
             tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
         )))
@@ -3885,7 +3952,8 @@ fn slow_log_plans(
 
 /// `routed`'s operators against `native`'s, as #17 compares them: id,
 /// task and actRows equal, the same execution info keys and Concurrency,
-/// and memory `N/A` for the same operators.
+/// and memory `N/A` for the same operators, but for those of a Window and its
+/// Shuffle.
 #[cfg(feature = "tiforth")]
 fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
     assert_eq!(native.len(), routed.len(), "{at}: {native:#?}\n{routed:#?}");
@@ -3925,28 +3993,62 @@ fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
             concurrency(native),
             "{at}: Concurrency"
         );
-        assert_eq!(
-            routed["memory"] == "N/A",
-            native["memory"] == "N/A",
-            "{at}: memory {} / {}",
-            routed["memory"],
-            native["memory"]
+        let name = native["id"].as_str().unwrap();
+        let kind = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let kind = kind.split('_').next().unwrap();
+        // The encoded plan has the number of a type for its name.
+        let kind = kind.parse().map_or_else(
+            |_| kind.to_owned(),
+            tidb_plancodec::physical_id_to_type_string,
         );
+        // Natively these have no memory tracker. TiForth charges one for the
+        // rows it holds there.
+        let untracked = ["Window", "Shuffle", "ShuffleReceiver"].contains(&kind.as_str());
+        if routed["memory"] == "N/A" || !untracked {
+            assert_eq!(
+                routed["memory"] == "N/A",
+                native["memory"] == "N/A",
+                "{at}: memory {} / {}",
+                routed["memory"],
+                native["memory"]
+            );
+        }
     }
 }
 
 /// The statement context of [`route_runtime_stats_match_native`]'s cases.
-/// `hashagg`: a HashAgg partial and final concurrency; COUNT is then not
-/// pushed to the coprocessor either (Go `IsPushDownEnabled` of the
-/// aggregate's name), so the root HashAgg reads the table's rows itself.
+/// With a parallel HashAgg, COUNT is not pushed to the coprocessor either
+/// (Go `IsPushDownEnabled` of the aggregate's name), so the root HashAgg
+/// reads the table's rows itself.
 #[cfg(feature = "tiforth")]
-fn route_stats_ctx(fixture: &Fixture, hashagg: Option<(usize, usize)>) -> crate::StmtContext {
-    let Some((partial, final_)) = hashagg else {
-        return fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
-    };
-    fixture
-        .ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt","count"]}))
-        .with_hashagg_concurrency_values(partial, final_)
+fn route_stats_ctx(fixture: &Fixture, workers: Workers) -> crate::StmtContext {
+    let ctx = |blacklist: Value| fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":blacklist}));
+    match workers {
+        Workers::Default => ctx(json!(["lt", "gt"])),
+        Workers::HashAgg(partial, final_) => {
+            ctx(json!(["lt", "gt", "count"])).with_hashagg_concurrency_values(partial, final_)
+        }
+        Workers::Shuffle(workers) => {
+            use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+            let ctx = ctx(json!(["lt", "gt"]));
+            let mut env = ctx.optimizer_cost_env().clone();
+            env.session.shuffle_options.window_concurrency = workers;
+            env.session.shuffle_options.stream_agg_concurrency = workers;
+            ctx.with_optimizer_cost_env(env)
+        }
+    }
+}
+
+/// The workers of a statement whose runtime stats are compared.
+#[cfg(feature = "tiforth")]
+#[derive(Clone, Copy)]
+enum Workers {
+    /// The test session's.
+    Default,
+    /// A parallel HashAgg's partial and final ones.
+    HashAgg(usize, usize),
+    /// Those of a Shuffle under a Window or a StreamAgg.
+    Shuffle(usize),
 }
 
 /// #17: with execution info collected (the default session), the TiForth
@@ -3972,25 +4074,35 @@ fn route_runtime_stats_match_native() {
     };
     let fixture = route_fixture("meters/route-runtime-stats");
     let mut cases = vec![
-        ("projection", "SELECT v + w, v FROM t", true, None),
-        ("selection", "SELECT v FROM t WHERE a > 5", true, None),
+        (
+            "projection",
+            "SELECT v + w, v FROM t",
+            true,
+            Workers::Default,
+        ),
+        (
+            "selection",
+            "SELECT v FROM t WHERE a > 5",
+            true,
+            Workers::Default,
+        ),
         (
             "filter_projection",
             "SELECT v, a < b FROM t WHERE a > 5",
             true,
-            None,
+            Workers::Default,
         ),
         (
             "selection_projection",
             "SELECT v + w FROM t WHERE a > 5",
             true,
-            None,
+            Workers::Default,
         ),
         (
             "limit",
             "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10",
             true,
-            None,
+            Workers::Default,
         ),
         // A parallel native HashAgg (4 partial and 4 final workers) over
         // the TableScan: the enabled arm routes the COUNT.
@@ -3998,7 +4110,44 @@ fn route_runtime_stats_match_native() {
             "grouped_count_parallel",
             "SELECT /*+ HASH_AGG() */ a AS a, COUNT(*) AS n FROM t GROUP BY a",
             true,
-            Some((4, 4)),
+            Workers::HashAgg(4, 4),
+        ),
+        (
+            "sort",
+            "SELECT v, a FROM t ORDER BY w, v",
+            true,
+            Workers::Default,
+        ),
+        (
+            "topn",
+            "SELECT v, a FROM t ORDER BY w, v LIMIT 10",
+            true,
+            Workers::Default,
+        ),
+        (
+            "window",
+            "SELECT v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) FROM t",
+            true,
+            Workers::Default,
+        ),
+        (
+            "window_in_a_chain",
+            "SELECT v, SUM(w) OVER (PARTITION BY a ORDER BY v) + 1 AS s FROM t ORDER BY s, v",
+            true,
+            Workers::Default,
+        ),
+        // Each worker of the Shuffle has executors of its own.
+        (
+            "window_shuffle",
+            "SELECT v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) FROM t",
+            true,
+            Workers::Shuffle(4),
+        ),
+        (
+            "stream_agg_shuffle",
+            "SELECT /*+ STREAM_AGG() */ a, COUNT(v), SUM(v) FROM t GROUP BY a",
+            true,
+            Workers::Shuffle(4),
         ),
     ];
     // Whether the planner gives these the routed aggregate shape is not
@@ -4011,7 +4160,7 @@ fn route_runtime_stats_match_native() {
             "SELECT COUNT(*), a FROM t GROUP BY a",
         ),
     ] {
-        cases.push((name, sql, false, None));
+        cases.push((name, sql, false, Workers::Default));
     }
     // A route's trace lines, or a route executor's open.
     let tiforth = |events: &[String]| {
@@ -4020,9 +4169,9 @@ fn route_runtime_stats_match_native() {
             .any(|event| event.starts_with("TiForth") || event.ends_with(" tiforth"))
     };
     let mut observed = json!({});
-    for (name, sql, routed_shape, hashagg) in cases {
-        let (native, native_events) = analyzed(&fixture, sql, true, hashagg);
-        let (routed, routed_events) = analyzed(&fixture, sql, false, hashagg);
+    for (name, sql, routed_shape, workers) in cases {
+        let (native, native_events) = analyzed(&fixture, sql, true, workers);
+        let (routed, routed_events) = analyzed(&fixture, sql, false, workers);
         assert!(
             !tiforth(&native_events),
             "{name}: the native control took a route: {native_events:#?}"
@@ -4036,6 +4185,15 @@ fn route_runtime_stats_match_native() {
             assert!(
                 tiforth(&routed_events),
                 "{name}: no route taken: {routed_events:#?}\nnative plan: {native:#?}"
+            );
+        }
+        if matches!(workers, Workers::Shuffle(_)) {
+            assert!(
+                native.iter().any(|op| op["info"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ShuffleConcurrency:4")),
+                "{name}: no Shuffle: {native:#?}"
             );
         }
         if name == "grouped_count_parallel" {
@@ -4052,8 +4210,8 @@ fn route_runtime_stats_match_native() {
         // Ordinary execution in a session collecting execution info: the
         // route EXPLAIN ANALYZE took, and the slow log's plans.
         let (native_binary, native_plan, native_plain_events) =
-            slow_log_plans(&fixture, sql, true, hashagg);
-        let (binary, plan, plain_events) = slow_log_plans(&fixture, sql, false, hashagg);
+            slow_log_plans(&fixture, sql, true, workers);
+        let (binary, plan, plain_events) = slow_log_plans(&fixture, sql, false, workers);
         assert!(
             !tiforth(&native_plain_events),
             "{name}: the native slow-log control took a route"
@@ -4135,12 +4293,16 @@ fn plan_loops(at: &str, operators: &[Value], ids: &[String]) -> Vec<(String, Str
 #[cfg(feature = "tiforth")]
 #[test]
 fn fused_filter_projection_fills_chunks_as_native() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let fixture = route_fixture("meters/fused-sparse");
     // `a > 5` keeps the rows `i % 7 == 6` of every other 32-row block: 70
     // survivors, no two adjacent.
     let sql = "SELECT v, a < b, 1 FROM t WHERE a > 5";
     let run = |native: bool, stats: bool| {
-        let ctx = super::natively(route_stats_ctx(&fixture, None), native);
+        let ctx = super::natively(route_stats_ctx(&fixture, Workers::Default), native);
         let ctx = if stats {
             ctx.with_executor_runtime_stats_source(Some(Arc::new(
                 tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
@@ -4177,8 +4339,8 @@ fn fused_filter_projection_fills_chunks_as_native() {
         assert_eq!(chunks, native_chunks, "stats={stats}: chunks");
         assert_eq!(rows, native_rows, "stats={stats}: rows");
     }
-    let (native, _) = analyzed(&fixture, sql, true, None);
-    let (routed, routed_events) = analyzed(&fixture, sql, false, None);
+    let (native, _) = analyzed(&fixture, sql, true, Workers::Default);
+    let (routed, routed_events) = analyzed(&fixture, sql, false, Workers::Default);
     assert!(
         routed_events
             .iter()
@@ -4204,8 +4366,8 @@ fn fused_filter_projection_fills_chunks_as_native() {
         );
     };
     loops("EXPLAIN ANALYZE", &native, &routed);
-    let (native_binary, native_plan, _) = slow_log_plans(&fixture, sql, true, None);
-    let (binary, plan, _) = slow_log_plans(&fixture, sql, false, None);
+    let (native_binary, native_plan, _) = slow_log_plans(&fixture, sql, true, Workers::Default);
+    let (binary, plan, _) = slow_log_plans(&fixture, sql, false, Workers::Default);
     loops("slow-log Binary_plan", &native_binary, &binary);
     loops("slow-log Plan", &native_plan, &plan);
 }

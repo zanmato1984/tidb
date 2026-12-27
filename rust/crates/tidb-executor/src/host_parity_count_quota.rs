@@ -339,6 +339,10 @@ const TASKED_DISTINCT: &str =
 #[cfg(feature = "tiforth")]
 #[test]
 fn two_aggregates_of_a_segment_both_spill() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let (fixture, dir) = tasked_fixture("count_tasks/two_spills");
     let workers = (3, 3);
     // Each of the 6000 groups of the lower one is a group of the upper one.
@@ -400,6 +404,10 @@ fn two_aggregates_of_a_segment_both_spill() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn count_route_at_native_partial_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let (fixture, dir) = tasked_fixture("count_tasks/route");
     let normal = 1 << 30;
     let native = tasked(
@@ -615,6 +623,10 @@ fn count_route_at_native_partial_workers() {
 #[cfg(feature = "tiforth")]
 #[test]
 fn count_route_parallel_distinct_over_quota() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let (fixture, _dir) = tasked_fixture("count_tasks/distinct");
     let normal = 1 << 30;
     let native = tasked(

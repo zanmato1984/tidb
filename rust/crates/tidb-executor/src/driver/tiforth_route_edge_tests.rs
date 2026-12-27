@@ -1096,6 +1096,10 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
 /// switch-off run with its values.
 #[test]
 fn a_cached_projection_binds_again_for_a_null_value() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let mut fixture = Fixture::new();
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 47);
     let ctx = fixture.ctx_with(Tune::default(), session.statement());
