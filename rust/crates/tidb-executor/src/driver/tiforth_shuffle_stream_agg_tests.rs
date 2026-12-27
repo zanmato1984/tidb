@@ -358,7 +358,7 @@ fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
 fn a_merge_join_in_a_shuffles_workers_runs_in_tiforth() {
     let fixture = Fixture::new();
     // Key `a` has `1 + a % 3` rows on each side.
-    let inner = (1..=KEYS)
+    let inner: usize = (1..=KEYS)
         .map(|a| ((1 + a % 3) * (1 + a % 3)) as usize)
         .sum();
     for (sql, count) in [

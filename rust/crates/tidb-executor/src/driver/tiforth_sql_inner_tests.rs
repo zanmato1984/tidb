@@ -452,8 +452,6 @@ fn swapped_columns(meta: &ExecutorMeta, counts: &Arc<Counts>) -> (PlannedBinding
         outputs,
         LogicalSchema::new(&fields).unwrap(),
         &crate::StmtContext::for_query(),
-        &mut false,
-        None,
         None,
         None,
         None,
