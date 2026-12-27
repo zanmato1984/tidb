@@ -184,7 +184,7 @@ pub(super) fn plan_aggregate(
     }))
 }
 
-/// How many aggregates this thread bound.
+// How many aggregates this thread bound.
 #[cfg(test)]
 thread_local!(pub(super) static BOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
