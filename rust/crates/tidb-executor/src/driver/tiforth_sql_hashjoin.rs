@@ -1547,6 +1547,7 @@ impl JoinSides {
     fn hash_spill(&self, statement: &crate::StatementMemory) -> Option<HashJoinSpill> {
         let service = self.spill.clone()?;
         let limit = statement.session_tracker().get_bytes_limit();
+        let requested = self.spill_requested(statement);
         let target = usize::try_from(limit)
             .ok()
             .filter(|&n| n > 0)
@@ -1558,7 +1559,8 @@ impl JoinSides {
             target_build_bytes: NonZeroUsize::new(target).unwrap(),
             max_page_rows: self.output_rows,
             max_restore_rounds: 4,
-            requested: self.spill_requested(statement),
+            // The statement does not say how much it needs back.
+            allowed_build_bytes: Arc::new(move |_| if requested() { 0 } else { usize::MAX }),
             check_cancel: check_cancel(statement),
         })
     }
