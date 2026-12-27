@@ -61,7 +61,7 @@
 //! `goleak` plus TiDB's global test setup for the Go test binary.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -171,6 +171,7 @@ pub struct Waiter {
     pub lock_ts: u64,
     /// Go `KeyHash`: the hash of the key being waited on.
     pub key_hash: u64,
+    cancelled: AtomicBool,
     /// Go `CommitTs`: the commit TS learned from a wake-up delay, reported
     /// again when the shortened timer then fires. Atomic because Go's field is
     /// exported and this type is shared; only [`Waiter::wait`] writes it.
@@ -178,6 +179,16 @@ pub struct Waiter {
 }
 
 impl Waiter {
+    /// Wakes an abandoned RPC's waiter even if its blocking task has started.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // A full channel already has a notification that will wake the reader.
+        let _ = self.ch_tx.try_send(WaitResult {
+            wakeup_sleep_time: WAIT_TIMEOUT,
+            ..WaitResult::default()
+        });
+    }
+
     /// Go's `CommitTs` field read.
     #[must_use]
     pub fn commit_ts(&self) -> u64 {
@@ -211,9 +222,22 @@ impl Waiter {
         let mut timer_deadline = self.deadline_time;
         let mut wakeup_delayed = false;
         loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return WaitResult {
+                    wakeup_sleep_time: WAIT_TIMEOUT,
+                    ..WaitResult::default()
+                };
+            }
             let now = Instant::now();
             let remaining = timer_deadline.saturating_duration_since(now);
-            match rx.recv_timeout(remaining) {
+            let received = rx.recv_timeout(remaining);
+            if self.cancelled.load(Ordering::Acquire) {
+                return WaitResult {
+                    wakeup_sleep_time: WAIT_TIMEOUT,
+                    ..WaitResult::default()
+                };
+            }
+            match received {
                 Err(RecvTimeoutError::Timeout) => {
                     if wakeup_delayed {
                         return WaitResult {
@@ -349,6 +373,7 @@ impl Manager {
             start_ts,
             lock_ts,
             key_hash,
+            cancelled: AtomicBool::new(false),
             commit_ts: AtomicU64::new(0),
         });
         let mut queues = lock(&self.waiting_queues);
@@ -473,6 +498,35 @@ mod tests {
 
     fn queue_of(mgr: &Manager, key_hash: u64) -> Option<Arc<Queue>> {
         lock(&mgr.waiting_queues).get(&key_hash).map(Arc::clone)
+    }
+
+    #[test]
+    fn cancelled_waiter_leaves_the_next_waiter_eligible_for_the_grant() {
+        let manager = Manager::new(&Config::default());
+        let cancelled = manager.new_waiter(1, 3, 42, Duration::from_secs(5));
+        let next = manager.new_waiter(2, 3, 42, Duration::from_secs(5));
+        let (finished, completion) = sync_channel(1);
+        let reader = Arc::clone(&cancelled);
+        let reader_thread = thread::spawn(move || finished.send(reader.wait()).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while cancelled.ch_rx.try_lock().is_ok() {
+            assert!(Instant::now() < deadline, "waiter did not start");
+            thread::yield_now();
+        }
+        cancelled.cancel();
+        let result = completion.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(result.wakeup_sleep_time, WAIT_TIMEOUT);
+        reader_thread.join().unwrap();
+        manager.clean_up(&cancelled);
+
+        manager.wake_up(3, 4, &[42]);
+        assert_eq!(next.wait().wakeup_sleep_time, WAKE_UP_THIS_WAITER);
+        assert!(queue_of(&manager, 42).is_none());
+
+        let abandoned = manager.new_waiter(5, 6, 42, Duration::from_secs(5));
+        abandoned.cancel();
+        manager.clean_up(&abandoned);
+        assert_eq!(abandoned.wait().wakeup_sleep_time, WAIT_TIMEOUT);
     }
 
     /// Go `TestLockwaiterBasic`.
