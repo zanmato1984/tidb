@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-use arrow_array::RecordBatch;
-use arrow_schema::{ArrowError, SchemaRef};
+use arrow_schema::ArrowError;
 use crossbeam_channel::{unbounded, Sender};
 use futures::channel::oneshot;
 use tidb_chunk::chunk_in_disk::DiskError;
@@ -21,7 +20,8 @@ use tidb_spill_storage::SpillStorage;
 use tidb_tiforth_statement::{retain_bytes, RetainedBytes};
 use tiforth_memory::{HostMemory, SiteId};
 use tiforth_operator::spill::{
-    SpillFuture, SpillPosition, SpillRead, SpillReader, SpillRun, SpillService, SpillWriter,
+    RunLayout, SpillFuture, SpillPage, SpillPosition, SpillRead, SpillReader, SpillRun,
+    SpillService, SpillWriter,
 };
 
 // TiForth's spill page codec (tiforth_operator::spill::page, #refine:#119).
@@ -361,13 +361,13 @@ struct Writer {
     buffer: Option<buffered::WriteBuffer>,
     charge: Charge,
     live: Live,
-    schema: SchemaRef,
+    layout: RunLayout,
 }
 
 impl Writer {
-    fn check_page(&self, page: &RecordBatch) -> Result<(), ArrowError> {
+    fn check_page(&self, page: &SpillPage) -> Result<(), ArrowError> {
         self.live.0.check()?;
-        if self.schema != *page.schema_ref() {
+        if self.layout.schema != *page.batch.schema_ref() {
             return Err(ArrowError::SchemaError(
                 "native spill page differs from its run schema".into(),
             ));
@@ -387,10 +387,14 @@ impl Writer {
         Ok(())
     }
 
-    fn write_page(&mut self, page: &RecordBatch) -> Result<(), ArrowError> {
-        write_page(&mut self.charge, &self.live.0.statement, page, |bytes| {
-            self.file.0.write(bytes).map(|_| ())
-        })
+    fn write_page(&mut self, page: &SpillPage) -> Result<(), ArrowError> {
+        write_page(
+            &mut self.charge,
+            &self.live.0.statement,
+            &self.layout,
+            page,
+            |bytes| self.file.0.write(bytes).map(|_| ()),
+        )
     }
 }
 
@@ -399,7 +403,8 @@ impl Writer {
 fn write_page(
     charge: &mut Charge,
     statement: &crate::StatementMemory,
-    batch: &RecordBatch,
+    layout: &RunLayout,
+    page: &SpillPage,
     mut write: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<(), ArrowError> {
     page::write(
@@ -407,7 +412,8 @@ fn write_page(
             charge.consume(bytes.len(), statement)?;
             write(bytes)
         },
-        batch,
+        layout,
+        page,
     )
     .map_err(map_disk_error)
 }
@@ -431,11 +437,11 @@ fn map_disk_error(error: ArrowError) -> ArrowError {
 
 impl NativeSpill {
     #[cfg_attr(debug_assertions, track_caller)]
-    fn open(&self, schema: SchemaRef, buffer: bool) -> SpillFuture<Box<dyn SpillWriter>> {
+    fn open(&self, layout: RunLayout, buffer: bool) -> SpillFuture<Box<dyn SpillWriter>> {
         let live = Live::new(self.0.clone());
         submit(move || {
             live.0.check()?;
-            page::validate(&schema)?;
+            page::validate(&layout.schema)?;
             let charge = Charge::new(&live.0);
             let writer = Writer {
                 file: UnsealedFile::default(),
@@ -447,7 +453,7 @@ impl NativeSpill {
                 },
                 charge,
                 live,
-                schema,
+                layout,
             };
             Ok(Box::new(Dispose::new(writer)) as Box<dyn SpillWriter>)
         })
@@ -455,26 +461,26 @@ impl NativeSpill {
 }
 
 impl SpillService for NativeSpill {
-    fn open_run(&self, schema: SchemaRef) -> SpillFuture<Box<dyn SpillWriter>> {
-        self.open(schema, false)
+    fn open_run(&self, layout: RunLayout) -> SpillFuture<Box<dyn SpillWriter>> {
+        self.open(layout, false)
     }
 
-    fn open_buffered_run(&self, schema: SchemaRef) -> SpillFuture<Box<dyn SpillWriter>> {
-        self.open(schema, true)
+    fn open_buffered_run(&self, layout: RunLayout) -> SpillFuture<Box<dyn SpillWriter>> {
+        self.open(layout, true)
     }
 }
 
 impl SpillWriter for Dispose<Writer> {
-    fn append(self: Box<Self>, batch: RecordBatch) -> SpillFuture<Box<dyn SpillWriter>> {
+    fn append(self: Box<Self>, page: SpillPage) -> SpillFuture<Box<dyn SpillWriter>> {
         if self.get().buffer.is_some() {
-            return buffered::append(self, batch);
+            return buffered::append(self, page);
         }
         submit(move || {
             let mut writer = self.take();
-            writer.check_page(&batch)?;
+            writer.check_page(&page)?;
             writer.open_file()?;
-            writer.write_page(&batch)?;
-            drop(batch);
+            writer.write_page(&page)?;
+            drop(page);
             writer.live.0.writes.fetch_add(1, Relaxed);
             writer.live.0.check()?;
             Ok(Box::new(Dispose::new(writer)) as Box<dyn SpillWriter>)
@@ -499,7 +505,7 @@ impl SpillWriter for Dispose<Writer> {
                 scratch,
                 charge,
                 live,
-                schema,
+                layout,
                 ..
             } = writer;
             drop(scratch);
@@ -508,7 +514,7 @@ impl SpillWriter for Dispose<Writer> {
                 file,
                 _charge: charge,
                 live,
-                schema,
+                layout,
                 len,
                 framed,
             };
@@ -538,7 +544,7 @@ struct Sealed {
     file: Option<SealedDiskFile>,
     _charge: Charge,
     live: Live,
-    schema: SchemaRef,
+    layout: RunLayout,
     len: usize,
     framed: bool,
 }
@@ -643,17 +649,14 @@ impl SpillReader for Reader {
                 len: run.len,
                 offset: self.offset,
             };
-            let batch = page::read(&mut input, run.schema.clone(), &self.memory)?;
+            let page = page::read(&mut input, &run.layout, &self.memory)?;
             run.live.0.reads.fetch_add(1, Relaxed);
             run.live.0.check()?;
             let offset = input.offset;
             let handle = input.file.into_opened_handle();
             self.offset = offset;
             self.keep_fallback_handle(handle);
-            Ok(SpillRead::Page {
-                batch,
-                reader: self,
-            })
+            Ok(SpillRead::Page { page, reader: self })
         })
     }
 }

@@ -10,8 +10,8 @@ use tidb_chunk::chunk_util::SealedDiskReader;
 use tidb_tiforth_statement::{try_spill_buffer, SpillBuffer};
 
 use super::{
-    map_disk_error, page, submit, Dispose, Origin, ReadPage, Reader, RecordBatch, Relaxed, SiteId,
-    SpillFuture, SpillRead, SpillWriter, Writer, READ_SCRATCH,
+    map_disk_error, page, submit, Dispose, Origin, ReadPage, Reader, Relaxed, SiteId, SpillFuture,
+    SpillPage, SpillRead, SpillWriter, Writer, READ_SCRATCH,
 };
 
 const WINDOW: usize = 4 * 1024;
@@ -37,21 +37,7 @@ fn try_buffer(
         .map_err(|error| ArrowError::ExternalError(Box::new(error)))
 }
 
-fn encoded_size(batch: &RecordBatch) -> Result<usize, ArrowError> {
-    let mut len = 0usize;
-    page::write(
-        &mut |bytes| {
-            len = len
-                .checked_add(bytes.len())
-                .ok_or_else(|| io::Error::other("native spill page size overflow"))?;
-            Ok(())
-        },
-        batch,
-    )?;
-    Ok(len)
-}
-
-fn stage(writer: &mut Writer, page: &RecordBatch, len: usize) -> Result<(), ArrowError> {
+fn stage(writer: &mut Writer, page: &SpillPage, len: usize) -> Result<(), ArrowError> {
     let buffer = writer
         .buffer
         .as_mut()
@@ -60,7 +46,11 @@ fn stage(writer: &mut Writer, page: &RecordBatch, len: usize) -> Result<(), Arro
     let output = &mut buffer.data.buffer[buffer.len..stop];
     let (header, mut output) = output.split_at_mut(HEADER);
     header.copy_from_slice(&(len as u64).to_le_bytes());
-    page::write(&mut |bytes| io::Write::write_all(&mut output, bytes), page)?;
+    page::write(
+        &mut |bytes| io::Write::write_all(&mut output, bytes),
+        &writer.layout,
+        page,
+    )?;
     if !output.is_empty() {
         return Err(ArrowError::ComputeError(
             "native spill page size changed".into(),
@@ -91,12 +81,12 @@ pub(super) fn flush(writer: &mut Writer) -> Result<(), ArrowError> {
 
 pub(super) fn append(
     mut owner: Box<Dispose<Writer>>,
-    batch: RecordBatch,
+    page: SpillPage,
 ) -> SpillFuture<Box<dyn SpillWriter>> {
     let writer = owner.get_mut();
     let len = match writer
-        .check_page(&batch)
-        .and_then(|()| encoded_size(&batch))
+        .check_page(&page)
+        .and_then(|()| page::encoded_len(&writer.layout, &page))
     {
         Ok(len) => len,
         Err(error) => return Box::pin(ready(Err(error))),
@@ -108,10 +98,10 @@ pub(super) fn append(
         // ordinary format throughout. Large pages avoid extra framing and
         // speculative windows on readback.
         writer.buffer = None;
-        return owner.append(batch);
+        return owner.append(page);
     }
     if fits && len + HEADER <= WINDOW - used {
-        let result = stage(writer, &batch, len);
+        let result = stage(writer, &page, len);
         return Box::pin(ready(result.map(|()| owner as Box<dyn SpillWriter>)));
     }
     submit(move || {
@@ -119,7 +109,7 @@ pub(super) fn append(
         writer.live.0.check()?;
         flush(writer)?;
         if fits {
-            stage(writer, &batch, len)?;
+            stage(writer, &page, len)?;
         } else {
             writer.open_file()?;
             writer
@@ -127,7 +117,7 @@ pub(super) fn append(
                 .consume(HEADER, &writer.live.0.statement)
                 .map_err(|error| map_disk_error(error.into()))?;
             writer.file.0.write(&(len as u64).to_le_bytes())?;
-            writer.write_page(&batch)?;
+            writer.write_page(&page)?;
             writer.live.0.writes.fetch_add(1, Relaxed);
             writer.live.0.check()?;
         }
@@ -186,7 +176,7 @@ fn advance(reader: &mut Reader, end: usize) -> Result<(), ArrowError> {
     Ok(())
 }
 
-fn from_window(reader: &mut Reader) -> Result<Option<RecordBatch>, ArrowError> {
+fn from_window(reader: &mut Reader) -> Result<Option<SpillPage>, ArrowError> {
     let Some(window) = reader.window.as_ref() else {
         return Ok(None);
     };
@@ -195,7 +185,7 @@ fn from_window(reader: &mut Reader) -> Result<Option<RecordBatch>, ArrowError> {
     };
     let len = payload.len();
     let mut input = Slice(payload);
-    let batch = page::read(&mut input, reader.run.get().schema.clone(), &reader.memory)?;
+    let page = page::read(&mut input, &reader.run.get().layout, &reader.memory)?;
     if !input.0.is_empty() {
         return Err(ArrowError::ComputeError(
             "native spill page length mismatch".into(),
@@ -203,7 +193,7 @@ fn from_window(reader: &mut Reader) -> Result<Option<RecordBatch>, ArrowError> {
     }
     let end = reader.offset + HEADER + len;
     advance(reader, end)?;
-    Ok(Some(batch))
+    Ok(Some(page))
 }
 
 fn read_exact_at(file: &SealedDiskReader<'_>, to: &mut [u8], offset: usize) -> io::Result<()> {
@@ -224,7 +214,7 @@ pub(super) fn read_next(mut reader: Box<Reader>) -> SpillFuture<SpillRead> {
         return Box::pin(ready(Ok(SpillRead::Eof)));
     }
     match from_window(&mut reader) {
-        Ok(Some(batch)) => return Box::pin(ready(Ok(SpillRead::Page { batch, reader }))),
+        Ok(Some(page)) => return Box::pin(ready(Ok(SpillRead::Page { page, reader }))),
         Ok(None) => {}
         Err(error) => return Box::pin(ready(Err(error))),
     }
@@ -267,10 +257,10 @@ pub(super) fn read_next(mut reader: Box<Reader>) -> SpillFuture<SpillRead> {
                     start: reader.offset,
                     data,
                 });
-                let batch = from_window(&mut reader)?.ok_or_else(|| {
+                let page = from_window(&mut reader)?.ok_or_else(|| {
                     ArrowError::ComputeError("native spill page changed within a sealed run".into())
                 })?;
-                return Ok(SpillRead::Page { batch, reader });
+                return Ok(SpillRead::Page { page, reader });
             }
         }
         let end = reader.offset + HEADER + len;
@@ -279,7 +269,7 @@ pub(super) fn read_next(mut reader: Box<Reader>) -> SpillFuture<SpillRead> {
             len: end,
             offset: reader.offset + HEADER,
         };
-        let batch = page::read(&mut input, run.schema.clone(), &reader.memory)?;
+        let page = page::read(&mut input, &run.layout, &reader.memory)?;
         if input.offset != end {
             return Err(ArrowError::ComputeError(
                 "native spill page length mismatch".into(),
@@ -288,6 +278,6 @@ pub(super) fn read_next(mut reader: Box<Reader>) -> SpillFuture<SpillRead> {
         let handle = input.file.into_opened_handle();
         advance(&mut reader, end)?;
         reader.keep_fallback_handle(handle);
-        Ok(SpillRead::Page { batch, reader })
+        Ok(SpillRead::Page { page, reader })
     })
 }

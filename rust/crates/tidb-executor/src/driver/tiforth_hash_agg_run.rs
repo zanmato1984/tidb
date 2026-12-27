@@ -905,6 +905,8 @@ pub(super) fn hash_agg_shape(plan: TaskPlan) -> HashAggShape {
     HashAggShape {
         input_tasks: plan.tasks,
         merge_tasks: plan.merge_tasks,
+        // One spill page at a time, as before the core let several be written.
+        spill_writers: NonZeroUsize::MIN,
         // Each merge task restores spilled partitions, as each native final
         // worker does (Go `HashAggFinalWorker.restoreDataFromDisk`).
         restore_tasks: None,

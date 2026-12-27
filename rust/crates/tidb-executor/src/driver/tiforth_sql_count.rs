@@ -810,9 +810,8 @@ impl SqlCountExec {
             let serial = self
                 .serial
                 .get_or_insert_with(|| SerialRun::new("statement aggregate", &self.statement));
-            return serial
-                .open(stages.breaker, stages.result, memory)
-                .map_err(failed);
+            serial.open(stages.breaker, stages.result, memory);
+            return Ok(());
         };
         let input = match joined {
             Some(join) => product::RunFeed::Join(join),

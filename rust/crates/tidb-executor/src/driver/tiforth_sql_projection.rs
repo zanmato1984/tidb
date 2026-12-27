@@ -5133,8 +5133,7 @@ impl SqlFragment {
             // One task reads only while the writer waits for its page.
             self.serial
                 .get_or_insert_with(|| SerialRun::new("expression fragment", &self.statement))
-                .open(None, pipes, memory)
-                .map_err(|error| run_error(&self.statement, error))?;
+                .open(None, pipes, memory);
         } else {
             // Several read ahead of it, as the native ProjectionExec's
             // workers do, and hand it their pages in read order, one page

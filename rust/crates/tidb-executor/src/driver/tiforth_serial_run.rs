@@ -19,7 +19,7 @@ mod tests;
 pub(in crate::driver::physical_builder) struct SerialRun {
     name: &'static str,
     statement: crate::StatementMemory,
-    // Kept for all openings: BP compiles a run without a breaker once.
+    // Kept for all openings, which give it new operators.
     run: Option<PushRun<TiForthTypes>>,
     // This opening's, for a result page whose rows are written out.
     memory: Option<HostMemory>,
@@ -66,15 +66,14 @@ impl SerialRun {
         breaker: Option<Breaker<TiForthTypes>>,
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
         memory: HostMemory,
-    ) -> Result<(), ArrowError> {
+    ) {
         self.close();
         let breakers = Vec::from_iter(breaker);
         match &mut self.run {
-            Some(run) => run.reopen(breakers, pipes)?,
+            Some(run) => run.reopen(breakers, pipes),
             None => self.run = Some(PushRun::new(self.name, (), 1, breakers, pipes)),
         }
         self.memory = Some(memory);
-        Ok(())
     }
 
     /// Drops this opening's operators and pages.

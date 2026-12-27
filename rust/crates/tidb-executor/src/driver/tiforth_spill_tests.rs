@@ -1,5 +1,5 @@
 use super::*;
-use arrow_array::{BooleanArray, Int64Array, LargeBinaryArray, UInt64Array};
+use arrow_array::{BooleanArray, Int64Array, LargeBinaryArray, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::executor::block_on;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorageSpec};
@@ -135,8 +135,8 @@ fn assert_clean(
 fn spill_debug_close_reports_live_runs_and_can_drain_after_release() {
     let (dir, statement, spill, storage) = setup(SpillEncryptionMethod::Plaintext, -1);
     let schema = batch(&statement).schema();
-    let writer = block_on(spill.open_run(schema.clone())).unwrap();
-    let buffered = block_on(spill.open_buffered_run(schema)).unwrap();
+    let writer = block_on(spill.open_run(schema.clone().into())).unwrap();
+    let buffered = block_on(spill.open_buffered_run(schema.into())).unwrap();
     {
         let active = spill.0.active.lock().unwrap();
         assert_eq!(active.locations.len(), 2);
@@ -173,9 +173,9 @@ fn native_spill_preserves_sliced_pages_and_native_framing() {
         assert!(input_charge > 0);
         let schema = input.schema();
         let empty = RecordBatch::new_empty(schema.clone());
-        let mut writer = block_on(spill.open_run(schema.clone())).unwrap();
-        writer = block_on(writer.append(input.clone())).unwrap();
-        writer = block_on(writer.append(empty.clone())).unwrap();
+        let mut writer = block_on(spill.open_run(schema.clone().into())).unwrap();
+        writer = block_on(writer.append(input.clone().into())).unwrap();
+        writer = block_on(writer.append(empty.clone().into())).unwrap();
         let run = block_on(writer.seal()).unwrap();
         assert_eq!(statement.stmt_tracker().bytes_consumed(), input_charge);
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
@@ -199,19 +199,19 @@ fn native_spill_preserves_sliced_pages_and_native_framing() {
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
         for _ in 0..2 {
             let reader = block_on(run.clone().open_reader(memory.clone())).unwrap();
-            let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+            let SpillRead::Page { page, reader } = block_on(reader.read_next()).unwrap() else {
                 panic!("missing sliced page");
             };
-            assert_eq!(batch, input);
-            assert_eq!(batch.schema(), schema);
+            assert_eq!(page.batch, input);
+            assert_eq!(page.batch.schema(), schema);
             assert!(statement.stmt_tracker().bytes_consumed() > input_charge);
-            drop(batch);
+            drop(page);
             assert_eq!(statement.stmt_tracker().bytes_consumed(), input_charge);
-            let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+            let SpillRead::Page { page, reader } = block_on(reader.read_next()).unwrap() else {
                 panic!("missing zero-row page");
             };
-            assert_eq!(batch, empty);
-            drop(batch);
+            assert_eq!(page.batch, empty);
+            drop(page);
             assert!(matches!(
                 block_on(reader.read_next()).unwrap(),
                 SpillRead::Eof
@@ -248,11 +248,11 @@ fn buffered_spill_preserves_page_boundaries_with_and_without_read_budget() {
         let oversized = RecordBatch::try_new(schema.clone(), columns).unwrap();
         let pages = [&input, &empty, &oversized, &empty, &input];
 
-        let mut writer = block_on(spill.open_buffered_run(schema)).unwrap();
-        writer = block_on(writer.append(input.clone())).unwrap();
+        let mut writer = block_on(spill.open_buffered_run(schema.into())).unwrap();
+        writer = block_on(writer.append(input.clone().into())).unwrap();
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
         for page in &pages[1..] {
-            writer = block_on(writer.append((**page).clone())).unwrap();
+            writer = block_on(writer.append((**page).clone().into())).unwrap();
         }
         let run = block_on(writer.seal()).unwrap();
         let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
@@ -265,14 +265,11 @@ fn buffered_spill_preserves_page_boundaries_with_and_without_read_budget() {
             });
             let mut reader = block_on(run.clone().open_reader(memory.clone())).unwrap();
             for expected in pages {
-                let SpillRead::Page {
-                    batch,
-                    reader: next,
-                } = block_on(reader.read_next()).unwrap()
+                let SpillRead::Page { page, reader: next } = block_on(reader.read_next()).unwrap()
                 else {
                     panic!("missing buffered spill page");
                 };
-                assert_eq!(&batch, expected);
+                assert_eq!(&page.batch, expected);
                 reader = next;
             }
             assert!(matches!(
@@ -316,21 +313,26 @@ fn spill_position_resumes_from_the_next_logical_page_after_a_refusal() {
             let (dir, statement, spill, storage) = setup(method, -1);
             let input = batch(&statement);
             let mut writer = if framed {
-                block_on(spill.open_buffered_run(input.schema())).unwrap()
+                block_on(spill.open_buffered_run(input.schema().into())).unwrap()
             } else {
-                block_on(spill.open_run(input.schema())).unwrap()
+                block_on(spill.open_run(input.schema().into())).unwrap()
             };
             let suffix = [
                 input.slice(0, 1),
                 RecordBatch::new_empty(input.schema()),
                 input.slice(1, 1),
             ];
-            writer = block_on(writer.append(input.clone())).unwrap();
+            writer = block_on(writer.append(input.clone().into())).unwrap();
             for page in &suffix {
-                writer = block_on(writer.append(page.clone())).unwrap();
+                writer = block_on(writer.append(page.clone().into())).unwrap();
             }
             let run = block_on(writer.seal()).unwrap();
-            let other = block_on(block_on(spill.open_run(input.schema())).unwrap().seal()).unwrap();
+            let other = block_on(
+                block_on(spill.open_run(input.schema().into()))
+                    .unwrap()
+                    .seal(),
+            )
+            .unwrap();
             let permit = single_page.then(|| {
                 statement
                     .tiforth_account()
@@ -355,11 +357,11 @@ fn spill_position_resumes_from_the_next_logical_page_after_a_refusal() {
             let reader =
                 block_on(run.clone().open_reader_at(memory.clone(), section, None)).unwrap();
             let start = reader.position().unwrap();
-            let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+            let SpillRead::Page { page, reader } = block_on(reader.read_next()).unwrap() else {
                 panic!("the first page is missing");
             };
-            assert_eq!(batch, input);
-            drop(batch);
+            assert_eq!(page.batch, input);
+            drop(page);
             // Only the buffered reader retains bytes beyond one decoded page.
             assert_eq!(
                 statement.stmt_tracker().bytes_consumed() > baseline,
@@ -412,14 +414,11 @@ fn spill_position_resumes_from_the_next_logical_page_after_a_refusal() {
             ))
             .unwrap();
             for expected in suffix {
-                let SpillRead::Page {
-                    batch,
-                    reader: next,
-                } = block_on(reader.read_next()).unwrap()
+                let SpillRead::Page { page, reader: next } = block_on(reader.read_next()).unwrap()
                 else {
                     panic!("the committed position skipped an unread page");
                 };
-                assert_eq!(batch, expected);
+                assert_eq!(page.batch, expected);
                 reader = next;
             }
             assert_eq!(spill.stats().1, 4);
@@ -461,23 +460,23 @@ fn buffered_spill_shares_its_allowance_across_bindings_and_refunds_abandoned_wri
     let bytes = statement.stmt_tracker().bytes_consumed();
     let mut writers = Vec::new();
     for _ in 0..(SPILL_BUFFER_BUDGET_BYTES / (4 * 1024)) {
-        writers.push(block_on(spill.open_buffered_run(input.schema())).unwrap());
+        writers.push(block_on(spill.open_buffered_run(input.schema().into())).unwrap());
     }
     assert_eq!(
         statement.stmt_tracker().bytes_consumed(),
         bytes + SPILL_BUFFER_BUDGET_BYTES as i64
     );
-    let fallback = block_on(sibling.open_buffered_run(input.schema())).unwrap();
+    let fallback = block_on(sibling.open_buffered_run(input.schema().into())).unwrap();
     assert_eq!(
         statement.stmt_tracker().bytes_consumed(),
         bytes + SPILL_BUFFER_BUDGET_BYTES as i64
     );
-    let fallback = block_on(fallback.append(input.clone())).unwrap();
+    let fallback = block_on(fallback.append(input.clone().into())).unwrap();
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     drop(fallback);
     sibling.drain();
 
-    drop(writers.pop().unwrap().append(input.clone()));
+    drop(writers.pop().unwrap().append(input.clone().into()));
     drop(writers);
     drop(input);
     assert_clean(&dir, &statement, &spill, &storage);
@@ -491,8 +490,8 @@ fn buffered_spill_shares_its_allowance_across_bindings_and_refunds_abandoned_wri
 fn native_spill_refuses_global_disk_quota_and_discards_partial_file() {
     let (dir, statement, spill, storage) = setup(SpillEncryptionMethod::Plaintext, 31);
     let input = batch(&statement);
-    let writer = block_on(spill.open_run(input.schema())).unwrap();
-    let Err(ArrowError::ExternalError(error)) = block_on(writer.append(input)) else {
+    let writer = block_on(spill.open_run(input.schema().into())).unwrap();
+    let Err(ArrowError::ExternalError(error)) = block_on(writer.append(input.into())) else {
         panic!("expected native temporary space quota")
     };
     assert!(matches!(
@@ -519,8 +518,8 @@ fn native_spill_drops_a_queued_append_and_discards_the_healthy_tail_after_cancel
     ] {
         let (dir, statement, spill, storage) = setup(method, -1);
         let input = batch(&statement);
-        let writer = block_on(spill.open_run(input.schema())).unwrap();
-        let writer = block_on(writer.append(input.clone())).unwrap();
+        let writer = block_on(spill.open_run(input.schema().into())).unwrap();
+        let writer = block_on(writer.append(input.clone().into())).unwrap();
         assert!(storage.global_tracker().bytes_consumed() > 0);
         let observer = observe_unsealed_file(&dir);
 
@@ -537,7 +536,7 @@ fn native_spill_drops_a_queued_append_and_discards_the_healthy_tail_after_cancel
         for _ in 0..2 {
             started_rx.recv_timeout(DEADLINE).unwrap();
         }
-        drop(writer.append(input));
+        drop(writer.append(input.into()));
         statement
             .sql_killer()
             .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
@@ -565,13 +564,13 @@ fn native_spill_failed_append_discards_the_healthy_tail_on_the_work_lane() {
     ] {
         let (dir, statement, spill, storage) = setup(method, -1);
         let input = batch(&statement);
-        let writer = block_on(spill.open_run(input.schema())).unwrap();
-        let writer = block_on(writer.append(input)).unwrap();
+        let writer = block_on(spill.open_run(input.schema().into())).unwrap();
+        let writer = block_on(writer.append(input.into())).unwrap();
         assert!(storage.global_tracker().bytes_consumed() > 0);
         let observer = observe_unsealed_file(&dir);
         let wrong_schema = RecordBatch::new_empty(Arc::new(Schema::empty()));
         assert!(matches!(
-            block_on(writer.append(wrong_schema)),
+            block_on(writer.append(wrong_schema.into())),
             Err(ArrowError::SchemaError(_))
         ));
         assert_clean(&dir, &statement, &spill, &storage);
@@ -588,8 +587,8 @@ fn buffered_spill_refuses_a_page_with_other_schema_metadata_and_refunds() {
         let (dir, statement, spill, storage) = setup(method, -1);
         let input = batch(&statement);
         let before = statement.stmt_tracker().bytes_consumed();
-        let writer = block_on(spill.open_buffered_run(input.schema())).unwrap();
-        let writer = block_on(writer.append(input.clone())).unwrap();
+        let writer = block_on(spill.open_buffered_run(input.schema().into())).unwrap();
+        let writer = block_on(writer.append(input.clone().into())).unwrap();
         assert!(statement.stmt_tracker().bytes_consumed() > before);
         let mut metadata = input.schema().metadata().clone();
         metadata.insert("tiforth", "group-run/v2");
@@ -600,7 +599,7 @@ fn buffered_spill_refuses_a_page_with_other_schema_metadata_and_refunds() {
         let wrong_schema = RecordBatch::try_new(other, input.columns().to_vec()).unwrap();
         drop(input);
         assert!(matches!(
-            block_on(writer.append(wrong_schema)),
+            block_on(writer.append(wrong_schema.into())),
             Err(ArrowError::SchemaError(_))
         ));
         assert_clean(&dir, &statement, &spill, &storage);
@@ -621,8 +620,8 @@ fn native_spill_admits_the_actual_aes_read_scratch_separately_from_write_scratch
         vec![Arc::new(Int64Array::from_iter_values([42]))],
     )
     .unwrap();
-    let writer = block_on(spill.open_run(schema)).unwrap();
-    let writer = block_on(writer.append(input)).unwrap();
+    let writer = block_on(spill.open_run(schema.into())).unwrap();
+    let writer = block_on(writer.append(input.into())).unwrap();
     let write_scratch = DiskFileReaderWriter::scratch_bytes(method) as i64;
     assert_eq!(write_scratch, 2_048);
     assert_eq!(statement.stmt_tracker().bytes_consumed(), write_scratch);
@@ -634,11 +633,11 @@ fn native_spill_admits_the_actual_aes_read_scratch_separately_from_write_scratch
     statement.session_tracker().set_bytes_limit(1_280);
     let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
     let reader = block_on(run.open_reader(memory)).unwrap();
-    let SpillRead::Page { batch, reader } = block_on(reader.read_next()).unwrap() else {
+    let SpillRead::Page { page, reader } = block_on(reader.read_next()).unwrap() else {
         panic!("expected a restored page");
     };
     assert_eq!(
-        batch
+        page.batch
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
@@ -647,7 +646,7 @@ fn native_spill_admits_the_actual_aes_read_scratch_separately_from_write_scratch
         42
     );
     assert!(statement.check().is_ok());
-    drop(batch);
+    drop(page);
     assert!(matches!(
         block_on(reader.read_next()).unwrap(),
         SpillRead::Eof
@@ -660,8 +659,8 @@ fn native_spill_refuses_a_restored_arrow_buffer_under_statement_admission() {
     let method = SpillEncryptionMethod::Plaintext;
     let (dir, statement, spill, storage) = setup(method, -1);
     let input = batch(&statement);
-    let writer = block_on(spill.open_run(input.schema())).unwrap();
-    let writer = block_on(writer.append(input)).unwrap();
+    let writer = block_on(spill.open_run(input.schema().into())).unwrap();
+    let writer = block_on(writer.append(input.into())).unwrap();
     let run = block_on(writer.seal()).unwrap();
     assert_eq!(statement.stmt_tracker().bytes_consumed(), 0);
     // The native framing buffer still fits. The first restored Arrow buffer
@@ -688,7 +687,9 @@ fn native_spill_interrupted_write_keeps_original_error_and_one_charge() {
     let input = batch(&statement);
     let mut charge = Charge::new(&spill.0);
     let mut attempts = 0;
-    let result = write_page(&mut charge, &statement, &input, |_bytes| {
+    let layout = input.schema().into();
+    let page = input.into();
+    let result = write_page(&mut charge, &statement, &layout, &page, |_bytes| {
         attempts += 1;
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -706,7 +707,7 @@ fn native_spill_interrupted_write_keeps_original_error_and_one_charge() {
         size_of::<u64>() as i64
     );
     drop(charge);
-    drop(input);
+    drop(page);
     assert_clean(&dir, &statement, &spill, &storage);
 }
 
@@ -725,13 +726,15 @@ fn native_spill_rejects_a_malformed_binary_page_before_the_next_page() {
     .unwrap();
 
     for malformed in [valid.clone(), RecordBatch::new_empty(schema.clone())] {
+        let layout = RunLayout::from(schema.clone());
         let mut bytes = Vec::new();
         page::write(
             &mut |data| {
                 bytes.extend_from_slice(data);
                 Ok(())
             },
-            &malformed,
+            &layout,
+            &malformed.into(),
         )
         .unwrap();
         // Each page starts with the row count, a validity tag and the
@@ -743,7 +746,8 @@ fn native_spill_rejects_a_malformed_binary_page_before_the_next_page() {
                 bytes.extend_from_slice(data);
                 Ok(())
             },
-            &valid,
+            &layout,
+            &valid.clone().into(),
         )
         .unwrap();
 
@@ -762,7 +766,7 @@ fn native_spill_rejects_a_malformed_binary_page_before_the_next_page() {
             buffer: None,
             charge: Charge::new(&spill.0),
             live,
-            schema: schema.clone(),
+            layout,
         };
         writer
             .file
