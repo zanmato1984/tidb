@@ -135,6 +135,7 @@ impl Fixture {
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_pushdown_blacklists((Arc::new(inner_filters_stay_at_the_root()), Arc::default()))
+            .with_user_vars(tidb_variable::user_vars::UserVars::new())
             .with_txn_store(Box::new(self.store.clone()))
     }
 
@@ -321,6 +322,15 @@ const CASES: &[Case] = &[
             "SELECT /*+ INL_JOIN(x) */ t.a, x.vw FROM ",
             outer_t!(),
             " JOIN (SELECT id, v * 2 + w AS vw FROM s WHERE v + w > 25) x ON t.a = x.id"
+        ),
+    ),
+    // A session effect, in every task.
+    (
+        "projection_that_sets_a_variable",
+        concat!(
+            "SELECT /*+ INL_JOIN(x) */ t.a, x.n FROM ",
+            outer_t!(),
+            " JOIN (SELECT id, @n := v AS n FROM s) x ON t.a = x.id"
         ),
     ),
     // IndexHashJoin, its outer order kept and not kept.

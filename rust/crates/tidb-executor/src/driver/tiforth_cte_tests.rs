@@ -31,6 +31,7 @@ fn serial(f: &Fixture) -> crate::StmtContext {
     ctx.with_optimizer_cost_env(env)
         .with_hashagg_concurrency(1, 1)
         .with_apply_cache_capacity(0)
+        .with_user_vars(tidb_variable::user_vars::UserVars::new())
 }
 
 fn id(name: &str) -> i32 {
@@ -377,6 +378,17 @@ fn last_delta_must_be_filtered_before_the_addition() {
             assert_eq!(ctx.statement_memory().bytes_consumed(), 0);
         }
     }
+}
+
+/// The Projection that sets the variable opens again for each round.
+#[test]
+fn a_recursive_part_sets_a_variable_in_tiforth() {
+    compare(
+        &fixture(),
+        "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION ALL SELECT @n := n+1 FROM r WHERE n<5) SELECT n FROM r",
+        &["1", "2", "3", "4", "5"],
+        true,
+    );
 }
 
 #[test]

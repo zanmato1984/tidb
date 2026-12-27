@@ -832,7 +832,7 @@ impl Open {
                 }
                 _ => return Some("segment.chain_shape"),
             };
-            if !binding.can_reopen() || (binding.on_one_task() && tasks.get() > 1) {
+            if !binding.can_chain() || (binding.on_one_task() && tasks.get() > 1) {
                 return Some("segment.chain_session");
             }
         }
@@ -969,7 +969,7 @@ impl Open {
         self.above(reads_all)
             .iter()
             .any(|member| match &member.bound {
-                BoundMember::Projection { binding, .. } => !binding.can_reopen(),
+                BoundMember::Projection { binding, .. } => !binding.can_chain(),
                 _ => false,
             })
     }
@@ -1797,9 +1797,9 @@ impl Cutter<'_> {
         let Some(mut member) = bound else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
-        let (reopens, one_task) = match &member {
+        let (chains, one_task) = match &member {
             BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
-                (binding.can_reopen(), binding.on_one_task())
+                (binding.can_chain(), binding.on_one_task())
             }
             _ => (true, false),
         };
@@ -1807,7 +1807,7 @@ impl Cutter<'_> {
         // Selection's chunks, or the StreamAgg's, as the native one hands
         // them up: a lone Selection stays native (R20), and the Projection
         // binds alone over it.
-        if !reopens && (selection || open.streams()) {
+        if !chains && (selection || open.streams()) {
             return Ok(if selection && open.members.len() == 1 {
                 Join::Demoted("R20", "selection.kept_under_session_projection")
             } else {
