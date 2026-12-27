@@ -33,3 +33,6 @@ tidb-set = { path = "../tidb-set" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-tracing = { path = "../tidb-tracing" }
 
+
+[dev-dependencies]
+tidb-sqlkiller = { path = "../tidb-sqlkiller" }
