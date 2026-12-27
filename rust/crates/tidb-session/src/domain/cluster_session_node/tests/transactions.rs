@@ -87,11 +87,7 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
 /// Locking reads under the switch-only statement policy (#refine:#154): the
 /// lock no longer narrows the routes, and the pessimistic lock retry re-runs
 /// the statement, which returns its rows once and locks them, as the native
-/// plan does.
-/// - A Projection above the lock takes the TiForth route.
-/// - A Window above the lock stays native for its own source rule (`R45`,
-///   `window.source`: the Window reads only a table reader or Sort), not for
-///   the lock.
+/// plan does. A Projection and a Window above the lock run in TiForth.
 #[test]
 fn a_locking_read_retries_and_returns_its_rows_once() {
     if crate::domain::isolate_process_globals() {
@@ -124,21 +120,7 @@ fn a_locking_read_retries_and_returns_its_rows_once() {
         assert_eq!(read, (1..=3).map(row).collect::<Vec<_>>(), "{sql}");
         // The first lock was told to retry; the re-run locked.
         assert_eq!(cluster.lock_waits.lock().unwrap().len(), 2, "{sql}");
-        if operator == "Projection" {
-            crate::tests_support::assert_tiforth_route(&routes, operator);
-        } else {
-            let switched_on = routes.iter().any(|route| route.reason == Some("R45"));
-            let windows: Vec<_> = routes
-                .iter()
-                .filter(|route| route.operator == operator)
-                .collect();
-            assert!(!windows.is_empty(), "{sql}: {routes:?}");
-            for window in windows {
-                assert_eq!(window.engine, "native", "{sql}: {routes:?}");
-                let expected = if switched_on { "R45" } else { "switch_off" };
-                assert_eq!(window.reason, Some(expected), "{sql}: {routes:?}");
-            }
-        }
+        crate::tests_support::assert_tiforth_route(&routes, operator);
         session.node_conn().control_transaction("COMMIT").unwrap();
     }
 }

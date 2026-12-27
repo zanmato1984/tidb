@@ -2,7 +2,7 @@
 //! (#35): a node below a serial Apply's inner side is opened once per outer
 //! row, and a recursive CTE's recursive part once per iteration, and
 //! `route_table` shows the TiForth Window and StreamAgg routes reach such
-//! nodes (`allowed=.....WA open=Reopened`). Each case here runs a statement
+//! nodes (`allowed=....A open=Reopened`). Each case here runs a statement
 //! that puts a Window or StreamAgg there with the TiForth switch off and on;
 //! asserts the route is taken at each open (the routed executor's
 //! `open_plan` events); and compares the rows with Go TiDB's.
@@ -217,7 +217,7 @@ type Case = (
 
 /// Go TiDB 455ad14a rows (`go.jsonl` of `run-go.sh`), in statement order.
 const CASES: &[Case] = &[
-    // serial Apply inner side: Window over a keep-order reader (the direct window route).
+    // serial Apply inner side: Window over a keep-order reader.
     (
         "apply_window_routed",
         "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM pk) x WHERE x.rn = t.a) AS r FROM t ORDER BY a",
@@ -438,7 +438,7 @@ fn route_roots_report_their_boundary_conversions() {
     let cases: [(&str, &[&str]); 2] = [
         // A Projection route, opened once.
         ("SELECT v + w FROM t WHERE a > 2", &["6", "8", "10"]),
-        // The Window route on a serial Apply's inner side, reopened per row.
+        // A Window on a serial Apply's inner side, reopened per row.
         (window_sql, window_rows),
     ];
     for (sql, rows) in cases {
@@ -505,14 +505,14 @@ fn route_roots_write_their_close_records() {
     // columns.
     let hash_join =
         "SELECT /*+ HASH_JOIN(l, r) */ r.id, l.k, l.id FROM lhs l JOIN rhs r ON l.k = r.k";
-    // The statement, the root's operator, its input edges and
-    // whether it is reopened.
+    // The statement, an operator of the segment, the segment's input edges
+    // and whether it is reopened.
     let cases: [(&str, &str, u64, bool); 3] = [
         (projection, "Projection", 1, false),
         (hash_join, "Projection", 2, false),
         (window_sql, "Window", 1, true),
     ];
-    for (sql, root, imports, reopened) in cases {
+    for (sql, operator, imports, reopened) in cases {
         let (native, closes) = capture::closes(|| fixture.run(sql, false));
         assert!(closes.is_empty(), "{sql}: native {closes:?}");
         let (run, closes) = capture::closes(|| fixture.run(sql, true));
@@ -520,35 +520,37 @@ fn route_roots_write_their_close_records() {
         got.sort();
         want.sort();
         assert_eq!(got, want, "{sql}");
-        let id = run
+        let id = native
             .table
             .iter()
             .find_map(|entry| {
                 let (name, id) = entry.plan.rsplit_once('_')?;
-                (name == root).then(|| id.to_owned())
+                (name == operator).then(|| id.parse::<i32>().unwrap())
             })
-            .unwrap_or_else(|| panic!("{sql}: no {root} in the plan"));
+            .unwrap_or_else(|| panic!("{sql}: no {operator} in the plan"));
+        let id = member_opens(&run.events, id).map_or(id, |(root, _)| root);
         let at_root: Vec<_> = closes
             .iter()
-            .filter(|closed| closed.plan_id == id)
+            .filter(|closed| closed.plan_id == id.to_string())
             .collect();
         assert!(
             !at_root.is_empty(),
-            "{sql}: {root}_{id} wrote no close record: {closes:?}"
+            "{sql}: node {id} wrote no close record: {closes:?}"
         );
         assert_eq!(at_root.len() > 1, reopened, "{sql}: {closes:?}");
+        // The last outer row finds none in the Window's result.
+        let empty = at_root.iter().filter(|closed| closed.exports == 0).count();
+        assert_eq!(empty, usize::from(reopened), "{sql}: {closes:?}");
         for closed in at_root {
+            assert_eq!(closed.imports, imports, "{sql}: {closed:?}");
+            assert!(
+                closed.import_pages >= imports && closed.import_ns > 0,
+                "{sql}: {closed:?}"
+            );
+            let exports = closed.exports == 1;
             assert_eq!(
-                (closed.imports, closed.exports),
-                (imports, 1),
-                "{sql}: {closed:?}"
-            );
-            assert!(
-                closed.import_pages >= imports && closed.export_pages > 0,
-                "{sql}: {closed:?}"
-            );
-            assert!(
-                closed.import_ns > 0 && closed.export_ns > 0,
+                (closed.export_pages > 0, closed.export_ns > 0),
+                (exports, exports),
                 "{sql}: {closed:?}"
             );
         }

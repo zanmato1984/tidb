@@ -1,6 +1,6 @@
 //! Lossless native Chunk carriers for JSON_ARRAYAGG's evaluated input slots.
 
-use super::{admitted, field_type, ArrowError, Chunk, ExecError, FieldType, FieldTypeCode};
+use super::{admitted, ArrowError, Chunk, ExecError, FieldType, FieldTypeCode};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
 };
@@ -11,31 +11,9 @@ use tidb_datatype::{Decimal, MyDecimal, TimeType, MYDECIMAL_STRUCT_SIZE};
 use tidb_expr::tiforth_binding::time_kind;
 use tidb_tiforth_statement::input_sites;
 use tiforth_memory::HostMemory;
-use tiforth_types::{
-    DecimalIntermediate, DecimalIntermediateLayout, SqlKind, SqlType, TiDbEnumSet,
-};
-
-/// The carrier of an evaluated JSON_ARRAYAGG input slot. The declaration
-/// first takes the shared wire field rules. The window then encodes BIT, ENUM,
-/// SET and VECTOR values from their binary bytes and YEAR as an integer, so
-/// this one step changes only the carrier of those kinds.
-pub(super) fn bind_type(ty: &FieldType) -> Option<SqlType> {
-    let shared = field_type(ty)?;
-    let kind = match shared.kind {
-        SqlKind::Year { .. } => SqlKind::Signed {
-            original_bits: 64,
-            display_width: Some(4),
-        },
-        SqlKind::Enum(field) | SqlKind::Set(field) => SqlKind::Binary(field.label),
-        SqlKind::Bit { .. } | SqlKind::VectorFloat32 { .. } => {
-            let mut bytes = FieldType::new(FieldTypeCode::VarString);
-            bytes.set_collation_name("binary");
-            return field_type(&bytes);
-        }
-        _ => return Some(shared),
-    };
-    SqlType::new(kind).ok()
-}
+#[cfg(test)]
+use tiforth_types::SqlType;
+use tiforth_types::{DecimalIntermediate, DecimalIntermediateLayout, SqlKind, TiDbEnumSet};
 
 pub(super) fn civil_kind(ty: &FieldType) -> Option<TimeType> {
     match ty.code() {

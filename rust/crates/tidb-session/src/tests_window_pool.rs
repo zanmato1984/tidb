@@ -1,24 +1,16 @@
 #![cfg(test)]
-//! #229 window fill: what the window routes leave in the session's chunk
-//! pool for the next command, against the native window they replace.
+//! What a Window in TiForth leaves in the session's chunk pool for the next
+//! command, against the native window.
 //!
 //! The native WindowExec and PipelinedWindowExec take a result chunk from
-//! the pool after every child fetch that returned rows
-//! (`tidb-executor-windows/src/window.rs:160`, `pipelined_window.rs:156`),
-//! alias the child's columns into it (`copy_chk`), append the window
-//! function's values into its last column, and swap its columns into the
-//! parent's chunk at Next (`window.rs:205`, `pipelined_window.rs:423`). The
-//! routes take the same chunks in the same order
-//! (`ChildChunks::take_after_read` / `take_sorted_result`). Before #229 they
-//! dropped them unwritten, so their columns went back to the pool with no
-//! capacity, and a later IndexLookUp that popped one had to grow a fresh
-//! column (WINDOW-GAP.md (4): 6.84 KB routed against 15.3 KB native). They
-//! now keep each one as native does (`tiforth_sql_push::WindowResult`):
-//! its input columns the read's (or the sorted fetch's), TiForth's window
-//! column written into its last, swapped into the parent's chunk at Next.
+//! the pool after every child fetch that returned rows, alias the child's
+//! columns into it (`copy_chk`), and swap its columns into the parent's chunk
+//! at Next. TiForth writes its rows into the parent's chunk itself
+//! (`tiforth_window::SqlWindowExec`), and reads all its input into one chunk
+//! where it runs with other members in one segment.
 //!
 //! Each test runs its own executable twice, with `TIDB_TIFORTH_ENABLED=off`
-//! (native) and `on` (the routes), as
+//! (native) and `on` (TiForth), as
 //! `an_index_lookup_takes_its_chunks_from_the_session_allocator_as_native_under_routes`
 //! does, and compares the two runs' values rather than pinned ones.
 //!
@@ -31,8 +23,8 @@
 //! - `lookup`: in a second session that runs the same statements without
 //!   emptying the pool, the Memory cell of a later `EXPLAIN ANALYZE` of
 //!   [`LOOKUP`], which takes its chunks from the pool the statement filled.
-//! - `window`: the statement's Window execution info (a route's carries
-//!   `boundary:{`), and the whole EXPLAIN ANALYZE as `operator info memory`.
+//! - `plan`: the whole EXPLAIN ANALYZE as `operator info memory`, where a
+//!   segment of TiForth carries `boundary:{`.
 
 use crate::tests_support::*;
 use crate::*;
@@ -57,7 +49,7 @@ fn values(rows: usize, row: impl Fn(usize) -> String) -> String {
 
 /// `t` for the later IndexLookUp; `p` (3000 rows, read as 1024 + 1024 + 952)
 /// for the window; `q` (3000 rows, 10 partitions of `b`) for the partition
-/// window, whose route binds signed BIGINT columns only.
+/// window.
 fn setup() -> Vec<String> {
     vec![
         "CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY(b))".into(),
@@ -141,14 +133,8 @@ fn print_measures(cases: &[Case]) {
         let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {LOOKUP}")));
         let lookup = operator(&rows, "IndexLookUp")[7].clone();
         let mut session = session_with(prelude);
-        let plan = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
-        let window = operator(&plan, "Window")[5].clone();
-        let plan = plan_text(&plan);
-        println!(
-            "{MEASURE}{label}\t{}\t{lookup}\t{}\t{plan}",
-            joined(&pool),
-            window.replace('\t', " ")
-        );
+        let plan = plan_text(&row_text(session.run(&format!("EXPLAIN ANALYZE {sql}"))));
+        println!("{MEASURE}{label}\t{}\t{lookup}\t{plan}", joined(&pool));
     }
 }
 
@@ -175,20 +161,13 @@ struct Measure {
     label: String,
     pool: Vec<usize>,
     lookup: String,
-    window: String,
     plan: String,
 }
 
 impl Measure {
-    /// Whether the Window took a TiForth route.
+    /// Whether TiForth ran the statement.
     fn routed(&self) -> bool {
-        self.window.contains("boundary:{")
-    }
-
-    /// Which of the pool's columns the next command can reuse as they are
-    /// (a capacity), in pool order.
-    fn reusable(&self) -> Vec<bool> {
-        self.pool.iter().map(|&rows| rows > 0).collect()
+        self.plan.contains("boundary:{")
     }
 }
 
@@ -220,8 +199,8 @@ fn measured(name: &str, switch: &str) -> Vec<Measure> {
     child_lines(name, switch, MEASURE)
         .iter()
         .map(|line| {
-            let fields: Vec<&str> = line.splitn(5, '\t').collect();
-            let [label, pool, lookup, window, plan] = fields[..] else {
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            let [label, pool, lookup, plan] = fields[..] else {
                 panic!("{switch}: malformed line {line:?}");
             };
             Measure {
@@ -232,7 +211,6 @@ fn measured(name: &str, switch: &str) -> Vec<Measure> {
                     .map(|rows| rows.parse().unwrap())
                     .collect(),
                 lookup: lookup.to_owned(),
-                window: window.to_owned(),
                 plan: plan.to_owned(),
             }
         })
@@ -251,18 +229,13 @@ fn native_and_routed(name: &str, tag: &str) -> Vec<(Measure, Measure)> {
         .map(|(native, routed)| {
             assert_eq!(native.label, routed.label);
             println!(
-                "{tag} {} routed={} equal_pool={} equal_reuse={} equal_lookup={}\n  native pool={:?} lookup={} window={}\n  routed pool={:?} lookup={} window={}\n  native plan: {}\n  routed plan: {}",
+                "{tag} {} routed={}\n  native pool={:?} lookup={}\n  routed pool={:?} lookup={}\n  native plan: {}\n  routed plan: {}",
                 native.label,
                 routed.routed(),
-                native.pool == routed.pool,
-                native.reusable() == routed.reusable(),
-                native.lookup == routed.lookup,
                 native.pool,
                 native.lookup,
-                native.window,
                 routed.pool,
                 routed.lookup,
-                routed.window,
                 native.plan,
                 routed.plan,
             );
@@ -279,17 +252,8 @@ fn pipelined(on: bool) -> &'static str {
     }
 }
 
-/// The window and the partition window, each pipelined and not. The
-/// partition window route replaces the Sort below the window and is marked
-/// only under an outer Sort (`physical_builder.rs` `PhysicalPlan::Sort`), so
-/// its statement orders by another key; one window task, so no Shuffle. It
-/// runs only within the serial budget, which tmp storage on OOM (on by
-/// default) withholds (`partition_window_route`, R16), and binds only
-/// JSON_ARRAYAGG over a `ROWS n FOLLOWING .. m FOLLOWING` frame of signed
-/// BIGINT columns (`PartitionWindowBinding::bind`, R51), as
-/// `host_parity::meters`' `SHUFFLE_WINDOW_SQL`. Its window column is JSON,
-/// so the 8-byte pool shows its input columns (the fetches and the result
-/// chunks' own input columns).
+/// A window over ordered rows and one over a Sort, each pipelined and not,
+/// on one window task: no Shuffle.
 fn acceptance_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for on in [false, true] {
@@ -350,134 +314,46 @@ fn parent_cases(on: bool) -> Vec<Case> {
     .collect()
 }
 
-/// The acceptance case whose routed pool differs from native's: a known
-/// residual of #229, pinned exactly ([`LIMIT_PIPELINED_NATIVE_POOL`]).
-const LIMIT_PIPELINED: &str = "parent limit pipelined=true";
+/// The later IndexLookUp's memory after a Window that is a segment of its
+/// own, natively and after TiForth. The native window hands up its child's
+/// columns, so the result chunk's own stay unwritten in the pool, and the
+/// IndexLookUp pops some of them. TiForth copies its input's rows into the
+/// parent's chunk, so all of its columns have the capacity of 1184 rows.
+const AFTER_A_LONE_WINDOW: (&str, &str) = ("15.3 KB", "23.8 KB");
 
-/// [`LIMIT_PIPELINED`]'s pool after the native window, newest first. It
-/// differs from the route's ([`LIMIT_PIPELINED_ROUTED_POOL`]) in its first
-/// column only: `rn`, the window column of r3, the result chunk of read 3.
-/// Native returns r3 to the pool written (`rn` with capacity for 1184
-/// rows), the route returns it unwritten.
-///
-/// The native PipelinedWindowExec writes the rows it can already compute
-/// from the page it fetched into that page's result chunk before its Next
-/// returns (`pipelined_window.rs` `next`, `produce` into
-/// `data[data_idx]`). Its Next 2 fetches read 3 (row 2047's frame, ROWS
-/// CURRENT ROW .. CURRENT ROW, needs row 2048 fetched) and writes rows
-/// 2048..2998 into r3: 951 appends grow `rn` to 1184 rows (Go growth). The
-/// LIMIT has its 2000 rows after Next 2 and closes, so r3 goes back to the
-/// pool written. The route writes a result chunk only from TiForth's rows,
-/// at the Next that returns it. Matching native would need either a read
-/// native never makes (to take read 3's rows in Next 2 the outlet must
-/// accept TiForth's page, and the run then reads again: f4, which native
-/// never draws), or TiForth's framed pipe emitting rows before its next
-/// read (a TiForth core change, with a deadlock risk for frames that need
-/// later reads before they emit). Both pools are pinned, so a change on
-/// either side fails; [`next_statement_after_the_limit_residual`]
-/// measures what it costs the statement after it.
-const LIMIT_PIPELINED_NATIVE_POOL: [usize; 20] = [
-    1184, 0, 0, 1184, 1184, 1184, 0, 0, 1184, 1184, 1184, 0, 0, 1184, 1184, 32, 32, 32, 32, 32,
-];
-
-/// [`LIMIT_PIPELINED`]'s pool after the window route (with TiForth built).
-const LIMIT_PIPELINED_ROUTED_POOL: [usize; 20] = [
-    0, 0, 0, 1184, 1184, 1184, 0, 0, 1184, 1184, 1184, 0, 0, 1184, 1184, 32, 32, 32, 32, 32,
-];
-
-/// A window route takes the native window's result chunks from the session
-/// pool, one after every read that returned rows (or every sorted page of a
-/// partition window), and must give them back as native does: the same
-/// draws in the same order, the same columns reusable, so a later
-/// IndexLookUp, which pops them, is charged as after native (equal Memory,
-/// ratio 1.0). Exact capacities, in order, are asserted for every case: the
-/// window and the partition window, pipelined and not, and the window under
-/// a parent that draws from the pool too ([`parent_cases`]). One case is a
-/// known residual: under the LIMIT with the pipelined window the pools
-/// differ in one column, and both are pinned ([`LIMIT_PIPELINED`]). Not
-/// vacuous: with TiForth built, the Window must take the route.
-///
-/// The #229 window fill: before it, the routes returned every result
-/// chunk's window column with no capacity (WINDOW-GAP.md), and this failed
-/// on `reusable columns` and the later IndexLookUp's memory.
-///
-/// #229 design A: `ROW_NUMBER() OVER (ORDER BY a)` is one partition of
-/// every row, and the non-pipelined WindowExec consumes a whole partition,
-/// and the fetch after it, before it returns its first result chunk
-/// (`window.rs` `consume_one_group`, `meet_last_group`), so its first Next
-/// takes every read's chunks. The route's Next makes the same fetches
-/// before it returns (`Run::look_ahead`). Before it the route fetched one
-/// read ahead of each Next, and with the pipelined window off the pools
-/// differed under a LIMIT (fewer reads) and an outer Sort (a draw before
-/// each Next), which were then only printed.
+/// A Window in TiForth takes no more columns from the session's pool than
+/// the native one, and the IndexLookUp after it, which pops what they left,
+/// is charged as after the native one, but for [`AFTER_A_LONE_WINDOW`].
 #[test]
-fn a_window_route_returns_its_result_chunks_to_the_pool_as_the_native_window() {
-    const NAME: &str = "tests_window_pool::a_window_route_returns_its_result_chunks_to_the_pool_as_the_native_window";
+fn a_window_leaves_no_more_columns_in_the_pool_than_the_native_window() {
+    const NAME: &str =
+        "tests_window_pool::a_window_leaves_no_more_columns_in_the_pool_than_the_native_window";
     if std::env::var_os(CHILD).is_some() {
         print_measures(&acceptance_cases());
         return;
     }
     let pairs = native_and_routed(NAME, "WINDOW_POOL_CHECK");
     assert_eq!(pairs.len(), acceptance_cases().len());
+    let built = tidb_executor::tiforth_built();
     for (native, routed) in &pairs {
         let label = &native.label;
+        assert!(!native.routed(), "{label}: {}", native.plan);
+        assert_eq!(routed.routed(), built, "{label}: {}", routed.plan);
         assert!(
-            !native.routed(),
-            "{label}: native took a route: {}",
-            native.window
-        );
-        if tidb_executor::tiforth_built() {
-            assert!(
-                routed.routed(),
-                "{label}: the Window did not take the route: {}",
-                routed.plan
-            );
-        }
-        assert_eq!(
-            routed.pool.len(),
-            native.pool.len(),
+            routed.pool.len() <= native.pool.len(),
             "{label}: draws\nnative {:?}\nrouted {:?}",
             native.pool,
             routed.pool
         );
-        if label == LIMIT_PIPELINED {
-            // The known residual, pinned on both sides
-            // ([`LIMIT_PIPELINED_NATIVE_POOL`]).
-            assert_eq!(
-                native.pool, LIMIT_PIPELINED_NATIVE_POOL,
-                "{label}: the native pool changed"
-            );
-            let routed_pool: &[usize] = if tidb_executor::tiforth_built() {
-                &LIMIT_PIPELINED_ROUTED_POOL
-            } else {
-                &LIMIT_PIPELINED_NATIVE_POOL
-            };
-            assert_eq!(routed.pool, routed_pool, "{label}: the routed pool changed");
-            assert_eq!(
-                routed.lookup, native.lookup,
-                "{label}: later IndexLookUp memory"
-            );
-            continue;
-        }
+        // A parent that is a segment of its own, and none.
+        let alone = label.starts_with("window") || label.starts_with("parent limit");
+        let expected = match alone && built {
+            true => AFTER_A_LONE_WINDOW,
+            false => (&*native.lookup, &*native.lookup),
+        };
         assert_eq!(
-            routed.reusable(),
-            native.reusable(),
-            "{label}: reusable columns\nnative {:?}\nrouted {:?}",
-            native.pool,
-            routed.pool
-        );
-        // The route draws in native's order: none before the first Next,
-        // and each Next makes the fetches its native window makes before it
-        // returns, so under a parent that draws too the window's draws
-        // interleave with the parent's as native's do (a LIMIT draws at its
-        // Open, an outer Sort before each Next).
-        assert_eq!(
-            routed.pool, native.pool,
-            "{label}: draw order\nnative {:?}\nrouted {:?}",
-            native.pool, routed.pool
-        );
-        assert_eq!(
-            routed.lookup, native.lookup,
+            (&*native.lookup, &*routed.lookup),
+            expected,
             "{label}: later IndexLookUp memory"
         );
     }

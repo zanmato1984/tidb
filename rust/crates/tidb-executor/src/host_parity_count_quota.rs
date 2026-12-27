@@ -333,6 +333,67 @@ const TASKED_COUNT: &str = "SELECT /*+ HASH_AGG() */ k AS k, COUNT(*) AS n FROM 
 const TASKED_DISTINCT: &str =
     "SELECT /*+ HASH_AGG() */ k AS k, COUNT(DISTINCT v) AS n FROM t GROUP BY k";
 
+/// #refine:#204: two HashAggs of one segment, each under its own spill
+/// action, both write their groups at a quota that holds neither, and return
+/// the native rows.
+#[cfg(feature = "tiforth")]
+#[test]
+fn two_aggregates_of_a_segment_both_spill() {
+    let (fixture, dir) = tasked_fixture("count_tasks/two_spills");
+    let workers = (3, 3);
+    // Each of the 6000 groups of the lower one is a group of the upper one.
+    let sql = "SELECT /*+ HASH_AGG() */ x.k + x.n AS g, COUNT(*) AS c, MAX(x.k) AS m FROM (SELECT /*+ HASH_AGG() */ k, COUNT(*) AS n FROM t GROUP BY k) x GROUP BY x.k + x.n";
+    let run = |sql, quota, native| tasked(&fixture, sql, workers, quota, OomAction::Cancel, native);
+    let normal = 1 << 30;
+    let native = run(sql, normal, true);
+    assert!(native.error.is_none(), "{:?}", native.message);
+    assert_eq!(native.rows.len(), 6000);
+    let writes = |run: &Tasked| -> Vec<u64> {
+        let events = run.events.iter();
+        let spills = events.filter(|event| event.starts_with("TiForth BP native spill aggregate="));
+        spills
+            .map(|event| {
+                assert!(event.contains(" kind=spilling "), "{event}");
+                assert!(event.contains(" live=0 "), "{event}");
+                let mut fields = event.split(' ');
+                let writes = fields.find_map(|field| field.strip_prefix("writes="));
+                writes.unwrap().parse().unwrap()
+            })
+            .collect()
+    };
+    let one_segment = |run: &Tasked| {
+        let opened = "TiForth experimental SQL HashAgg opened ";
+        let opened = run.events.iter().filter(|event| event.starts_with(opened));
+        assert_eq!(opened.count(), 1, "{:#?}", run.events);
+    };
+    let resident = run(sql, normal, false);
+    assert!(resident.error.is_none(), "{:?}", resident.message);
+    one_segment(&resident);
+    assert_eq!(resident.rows, native.rows);
+    assert_eq!(writes(&resident), [0, 0], "{:#?}", resident.events);
+
+    let lower = run(TASKED_COUNT, normal, false);
+    assert!(lower.error.is_none(), "{:?}", lower.message);
+    let quota = lower.peak * 3 / 5;
+    let spilled = run(sql, quota, false);
+    assert!(
+        spilled.error.is_none(),
+        "quota {quota} of peak {}: {:?}",
+        resident.peak,
+        spilled.message
+    );
+    one_segment(&spilled);
+    assert_eq!(spilled.rows, native.rows);
+    let writes = writes(&spilled);
+    println!("quota {quota} of peak {}: writes {writes:?}", resident.peak);
+    assert!(
+        writes.len() == 2 && writes.iter().all(|&writes| writes > 0),
+        "quota {quota}: {writes:?}: {:#?}",
+        spilled.events
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
 /// #refine:#49 B2 PR4: the COUNT/HashAgg route at the native HashAgg's
 /// partial workers, resident and with the native parallel spill
 /// (`spilling`), returns the native rows.

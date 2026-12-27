@@ -715,6 +715,26 @@ pub fn retain_bytes(
     bytes: usize,
     site: SiteId,
 ) -> Result<RetainedBytes, MemoryError> {
+    retain_for(statement, Owner::Statement, bytes, site)
+}
+
+/// As [`retain_bytes`], charging `owner`, an operator tracker already
+/// attached to the statement tracker.
+pub fn retain_bytes_on(
+    statement: &StatementMemory,
+    owner: Arc<Tracker>,
+    bytes: usize,
+    site: SiteId,
+) -> Result<RetainedBytes, MemoryError> {
+    retain_for(statement, Owner::Tracker(owner), bytes, site)
+}
+
+fn retain_for(
+    statement: &StatementMemory,
+    owner: Owner,
+    bytes: usize,
+    site: SiteId,
+) -> Result<RetainedBytes, MemoryError> {
     // Host parity records a refusal at `site` (`record_refusal`).
     #[cfg(not(any(test, feature = "test-util")))]
     let _ = site;
@@ -722,15 +742,16 @@ pub fn retain_bytes(
     let account = statement.tiforth_account();
     let mut origin = Origin {
         account: AssertUnwindSafe(Arc::clone(&account)),
-        owner: AssertUnwindSafe(Owner::Statement),
+        owner: AssertUnwindSafe(owner.clone()),
         bytes: 0,
     };
-    account.with_tracker(|tracker| {
+    account.with_tracker(|statement_tracker| {
+        let tracker = owner.tracker(statement_tracker);
         if statement.is_finished() {
             return Err(MemoryError::HostClosing);
         }
         statement.check().map_err(|_| MemoryError::Denied)?;
-        for tracker in [tracker, statement.session_tracker()] {
+        for tracker in [tracker, statement_tracker, statement.session_tracker()] {
             tracker
                 .bytes_consumed()
                 .checked_add(bytes)

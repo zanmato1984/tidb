@@ -893,8 +893,6 @@ impl ReadService {
                     // HashJoin reader: it must not unwind through a lane, the
                     // waiting thread's help or the driver. The step's scope
                     // already carries the statement's labels.
-                    #[cfg(test)]
-                    NATIVE_READS_HERE.set(NATIVE_READS_HERE.get() + 1);
                     let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
                         reader.read_for(task)
                     });
@@ -1227,12 +1225,6 @@ impl<T> NativeInput<T> {
         state.budget = Some(reads);
     }
 
-    /// Whether a request waits for a read that the limit holds back.
-    #[cfg(test)]
-    pub(in crate::driver::physical_builder) fn reads_held(&self) -> bool {
-        lock(&self.service.state).held > 0
-    }
-
     /// Lifts the limit and starts the reads it held back.
     pub(in crate::driver::physical_builder) fn unlimit_reads(&self) {
         let held = {
@@ -1322,14 +1314,11 @@ pub(in crate::driver::physical_builder) struct RunOptions {
     /// Steps run only while the writer waits for a page.
     pub(in crate::driver::physical_builder) on_demand: bool,
     /// The host-parity events of the run's steps reach the statement's
-    /// recorder. The ordinary window runs its steps on host workers, whose
-    /// events are not recorded.
+    /// recorder.
     pub(in crate::driver::physical_builder) step_events: bool,
     /// Above 0: the outlet queues accepted pages up to this many rows and
     /// the writer takes the rows it asks for across them (`Outlet::filled`),
-    /// as a native operator fills its chunk across its input's batches. A
-    /// window route's writer takes one result chunk's rows per Next instead
-    /// (`StatementRound::per_read`).
+    /// as a native operator fills its chunk across its input's batches.
     pub(in crate::driver::physical_builder) fill: usize,
 }
 
@@ -1529,8 +1518,6 @@ thread_local! {
     // The runs a statement on this thread opens leave every queued step to
     // their waiting writer: no lane or pool pull is submitted.
     static STEPS_ON_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    // Native child calls this thread made.
-    static NATIVE_READS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Host-parity tests: the statements this thread runs next leave every
@@ -1548,12 +1535,6 @@ pub(crate) fn writer_takes_no_steps(on: bool) {
 #[cfg(test)]
 pub(crate) fn run_steps_on_writer(on: bool) {
     STEPS_ON_WRITER.set(on);
-}
-
-/// Host-parity tests: the native child calls this thread has made.
-#[cfg(test)]
-pub(crate) fn native_reads_here() -> usize {
-    NATIVE_READS_HERE.get()
 }
 
 /// Host-parity tests: the statements this thread runs next run their steps
@@ -1607,7 +1588,6 @@ impl StatementRound {
                 kill_subscription: Some(kill_subscription),
                 done,
                 output_check: OutputCheck::default(),
-                window: None,
             },
             group,
             follows: if options.on_demand {
@@ -1706,24 +1686,6 @@ impl StatementRound {
         written
     }
 
-    /// A window run's Next returned a result chunk: the fetches its native
-    /// window makes past it before that Next returns (`Run::look_ahead`),
-    /// the partition window's through `fetch`.
-    pub(in crate::driver::physical_builder) fn look_ahead(
-        &mut self,
-        output: PageOutput<'_>,
-        types: &[FieldType],
-        boundary: &Boundary,
-        fetch: &mut dyn FnMut() -> Result<bool, ExecError>,
-    ) -> Result<(), ExecError> {
-        let statement = self.run.scope.statement.clone();
-        let fetched = self
-            .run
-            .look_ahead(&statement, output, types, boundary, fetch);
-        self.step_scope.0.flush();
-        fetched
-    }
-
     /// The writer stopped: no further steps start, and native transport
     /// is cancelled before the producer is joined.
     pub(in crate::driver::physical_builder) fn stop(&self, error: Option<ExecError>) {
@@ -1733,18 +1695,6 @@ impl StatementRound {
     #[cfg(test)]
     pub(super) fn outlet(&self) -> &Arc<Outlet> {
         &self.run.scope.outlet
-    }
-
-    /// A window run's result chunks, one returned per Next.
-    pub(super) fn set_window(&mut self, window: Option<WindowDelivery>) {
-        self.run.window = window;
-    }
-
-    /// Each Next takes the rows of one native window result chunk
-    /// (`Outlet::per_read`), whatever its parent asks for. Before the run
-    /// reads.
-    pub(super) fn per_read(&self) {
-        self.run.scope.outlet.per_read();
     }
 }
 

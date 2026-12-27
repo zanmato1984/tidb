@@ -33,9 +33,37 @@ use tiforth_types::{LogicalField, LogicalSchema, SqlKind, SqlType};
 /// (docs/requirements.md, ordered aggregation), so it stays small.
 const ORDERED_PAGE_ROWS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
+/// How the DECIMAL columns of a stage's result are written.
+#[derive(Clone)]
+pub(in crate::driver::physical_builder) enum StageDecimals {
+    /// An aggregate's: the output positions and scales rounded only when
+    /// writing the result Chunk.
+    Rounded(Box<[(usize, i32)]>),
+    /// A Sort's or a TopN's, which hands its input's cells on: whether a member below
+    /// computed each column.
+    Passed(Box<[bool]>),
+    /// A Window's, which hands its input's cells on too: how each column is
+    /// written.
+    Each(Box<[columns::DecimalWrite]>),
+}
+
+impl StageDecimals {
+    pub(in crate::driver::physical_builder) fn page_output<'a>(
+        &'a self,
+        schema: &'a SchemaRef,
+    ) -> columns::PageOutput<'a> {
+        match self {
+            Self::Rounded(scales) => columns::PageOutput::aggregate(schema, scales),
+            Self::Passed(computed) => columns::PageOutput::passed(schema, computed),
+            Self::Each(cells) => columns::PageOutput::each(schema, cells),
+        }
+    }
+}
+
+/// An aggregate, a Sort, a TopN or a Window, bound for its plan.
 #[derive(Clone)]
 pub(super) struct TypedAggregate {
-    pub(super) bound: product::BoundAggregate,
+    pub(super) bound: product::BoundStage,
     /// The input schema native chunks convert under and the aggregate
     /// binds: every field nullable (`input_fields_from`), so a page takes
     /// each column's NULLs from the chunk
@@ -45,11 +73,65 @@ pub(super) struct TypedAggregate {
     /// The result schema the host receives, with the plan's nullability of
     /// each output (docs/requirements.md#declared-not-null-at-host-receipt).
     pub(super) declared_output: SchemaRef,
-    /// Output positions and scales rounded only when writing the result Chunk.
-    pub(super) decimal_output_scales: Box<[(usize, i32)]>,
+    pub(super) decimals: StageDecimals,
     /// The arguments and grouping keys that are no input column. The
     /// aggregate binds them as the columns after `schema`'s.
     pub(super) values: Option<InputValues>,
+}
+
+/// The operator of a stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::driver::physical_builder) enum StageKind {
+    HashAgg,
+    /// Its child's rows come group by group, and it hands up groups while it
+    /// reads.
+    StreamAgg,
+    Sort,
+    TopN,
+    /// Its child's rows come partition by partition, and it hands up rows
+    /// while it reads.
+    Window,
+}
+
+impl StageKind {
+    pub(in crate::driver::physical_builder) fn name(self) -> &'static str {
+        match self {
+            Self::HashAgg => "HashAgg",
+            Self::StreamAgg => "StreamAgg",
+            Self::Sort => "Sort",
+            Self::TopN => "TopN",
+            Self::Window => "Window",
+        }
+    }
+
+    /// Whether it is a Sort or a TopN, whose rows are its input's.
+    pub(in crate::driver::physical_builder) fn is_order(self) -> bool {
+        matches!(self, Self::Sort | Self::TopN)
+    }
+
+    pub(in crate::driver::physical_builder) fn is_aggregate(self) -> bool {
+        matches!(self, Self::HashAgg | Self::StreamAgg)
+    }
+
+    /// Whether it hands up rows while it reads.
+    pub(in crate::driver::physical_builder) fn is_stream(self) -> bool {
+        matches!(self, Self::StreamAgg | Self::Window)
+    }
+
+    /// Traces an opening of the Sort, TopN or Window with plan id `id`.
+    pub(in crate::driver::physical_builder) fn trace_opened(self, id: i32) {
+        sql_proof_trace!("TiForth SQL {} opened {}={id}", self.name(), self.label());
+    }
+
+    /// What names its plan id in a trace.
+    pub(in crate::driver::physical_builder) fn label(self) -> &'static str {
+        match self {
+            Self::HashAgg | Self::StreamAgg => "aggregate",
+            Self::Sort => "sort",
+            Self::TopN => "topn",
+            Self::Window => "window",
+        }
+    }
 }
 
 /// The aggregate functions and grouping keys as the plan holds them: its
@@ -59,25 +141,32 @@ pub(super) struct TypedAggregate {
 pub(super) struct Planned<'a> {
     pub(super) calls: &'a [AggFuncDesc],
     pub(super) groups: &'a [Expression],
-    /// A StreamAgg: its child's rows come group by group.
-    pub(super) stream: bool,
+    pub(super) kind: StageKind,
 }
 
 impl<'a> Planned<'a> {
-    /// The HashAgg or StreamAgg `plan`.
+    /// The HashAgg, StreamAgg, Sort, TopN or Window `plan`; only an
+    /// aggregate has functions and grouping keys here.
     pub(super) fn of(plan: &'a PhysicalPlan) -> Result<Self, DriverError> {
-        let (calls, groups, stream) = match plan {
-            PhysicalPlan::HashAgg(agg) => (&agg.agg_funcs, &agg.group_by_items, false),
-            PhysicalPlan::StreamAgg(agg) => (&agg.agg_funcs, &agg.group_by_items, true),
+        let (calls, groups, kind) = match plan {
+            PhysicalPlan::HashAgg(agg) => {
+                (&*agg.agg_funcs, &*agg.group_by_items, StageKind::HashAgg)
+            }
+            PhysicalPlan::StreamAgg(agg) => {
+                (&*agg.agg_funcs, &*agg.group_by_items, StageKind::StreamAgg)
+            }
+            PhysicalPlan::Sort(_) => (&[][..], &[][..], StageKind::Sort),
+            PhysicalPlan::TopN(_) => (&[][..], &[][..], StageKind::TopN),
+            PhysicalPlan::Window(_) => (&[][..], &[][..], StageKind::Window),
             _ => {
-                let text = "a TiForth aggregate segment has no aggregate";
+                let text = "a TiForth segment stage is no aggregate, Sort, TopN or Window";
                 return Err(crate::ExecError::internal(text).into());
             }
         };
         Ok(Self {
             calls,
             groups,
-            stream,
+            kind,
         })
     }
 
@@ -142,6 +231,11 @@ enum Place {
 }
 
 impl TypedAggregate {
+    /// How the host receives its result.
+    pub(super) fn page_output(&self) -> columns::PageOutput<'_> {
+        self.decimals.page_output(&self.declared_output)
+    }
+
     /// The [`InputValues`] of the execution that `planned` is the plan of.
     pub(super) fn read_values(
         &self,
@@ -708,11 +802,7 @@ pub(super) fn bind(
         Err(Unbound::Gap) => Ok(None),
         Err(Unbound::Raised(error)) => Err(error),
         Err(Unbound::Malformed(text)) => {
-            let operator = if planned.stream {
-                "StreamAgg"
-            } else {
-                "HashAgg"
-            };
+            let operator = planned.kind.name();
             Err(crate::ExecError::internal(format!("TiForth {operator}: {text}")).into())
         }
     }
@@ -821,7 +911,7 @@ fn bind_typed(
         } else {
             ScalarAggEmptyInput::SkipEmpty
         };
-        product::BoundAggregate::Scalar(
+        product::BoundStage::Scalar(
             ScalarAgg::bind_plan(
                 schema.clone(),
                 logical,
@@ -831,7 +921,7 @@ fn bind_typed(
             .map_err(|error| malformed(error.to_string()))?
             .with_input_tasks(shape.input_tasks),
         )
-    } else if !planned.stream {
+    } else if planned.kind == StageKind::HashAgg {
         // HashAgg groups a key's physical NULLs into one NULL group, and the
         // host checks the declared result.
         let plan = HashAggPlan {
@@ -839,13 +929,14 @@ fn bind_typed(
             calls,
             outputs,
         };
-        product::BoundAggregate::Single(
+        product::BoundStage::Single(
             HashAgg::bind_plan(
                 schema.clone(),
                 logical,
                 plan,
                 settings.time_zone,
-                settings.result_page_rows,
+                // Each execution sets its own (`BoundStage::with_page_rows`).
+                NonZeroUsize::MIN,
             )
             .and_then(|bound| bound.with_shape(shape))
             .map_err(|error| malformed(error.to_string()))?,
@@ -866,7 +957,7 @@ fn bind_typed(
                 )));
             }
         }
-        product::BoundAggregate::Ordered(
+        product::BoundStage::Ordered(
             OrderedAgg::bind(
                 schema.clone(),
                 logical,
@@ -899,7 +990,7 @@ fn bind_typed(
         }
     }
     let declared_output = Arc::new(columns::with_plan_nullability(
-        &product::declared_output(&bound),
+        &product::declared_output(bound.output_schema(), bound.output_types()),
         declared,
     ));
     let (child, values) = if lifted.values.is_empty() {
@@ -914,7 +1005,7 @@ fn bind_typed(
         (Arc::new(child), Some(values))
     };
     Ok(TypedAggregate {
-        decimal_output_scales: columns::decimal_output_scales(descriptors),
+        decimals: StageDecimals::Rounded(columns::decimal_output_scales(descriptors)),
         declared_output,
         bound,
         schema: child,
@@ -946,7 +1037,7 @@ fn scalar_first_row_declares_the_plan_nullability() {
             Planned {
                 calls,
                 groups: &[],
-                stream: false,
+                kind: StageKind::HashAgg,
             },
             output,
             empty.schema(),
@@ -1084,7 +1175,7 @@ fn values_make_their_columns_once_an_opening() {
     let planned = Planned {
         calls: &calls,
         groups: &[],
-        stream: false,
+        kind: StageKind::HashAgg,
     };
     let binding = bind(
         planned,
@@ -1181,7 +1272,7 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     let planned = Planned {
         calls: std::slice::from_ref(&descriptor),
         groups: &[],
-        stream: false,
+        kind: StageKind::HashAgg,
     };
     let binding = bind(
         planned,
@@ -1268,7 +1359,7 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     let planned = Planned {
         calls: &calls,
         groups: &groups,
-        stream: false,
+        kind: StageKind::HashAgg,
     };
     let binding = bind(
         planned,
@@ -1327,10 +1418,7 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
         columns::write_page(
             &groups_page,
             rows,
-            columns::PageOutput::aggregate(
-                &binding.declared_output,
-                &binding.decimal_output_scales,
-            ),
+            binding.page_output(),
             &types,
             &mut req,
             &columns::OutputCheck::default(),

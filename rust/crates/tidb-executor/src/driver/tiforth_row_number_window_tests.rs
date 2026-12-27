@@ -1,12 +1,7 @@
-//! ROW_NUMBER over the ordered TiKV reader (#refine:#36): the shapes the
-//! window route now takes, each run with the TiForth switch on against the
-//! same statement with it off (the native window), and the shapes
-//! it still leaves native.
-//!
-//! Each routed statement must open the window route (its root the Window)
-//! and return the native rows in the native order. Each
-//! declined one must open the native window with the switch on and return
-//! the same rows. Every statement ends with no statement memory charged.
+//! ROW_NUMBER over the ordered TiKV reader (#refine:#36), each statement run
+//! with the TiForth switch on against the same one with it off (the native
+//! WindowExec): the Window runs in TiForth and returns the native rows in the
+//! native order. Every statement ends with no statement memory charged.
 use super::*;
 use tidb_datatype::Datum;
 
@@ -14,7 +9,7 @@ use tidb_datatype::Datum;
 /// cross partition boundaries.
 const ROWS: usize = 100;
 
-/// The kinds a routed ROW_NUMBER passes through: each column of `kinds`
+/// The kinds a ROW_NUMBER passes through: each column of `kinds`
 /// with its name, declaration and a value for row `i` (`None`: NULL).
 fn kinds() -> Vec<(&'static str, &'static str, fn(usize) -> Option<String>)> {
     fn every(step: usize, at: usize, i: usize, value: String) -> Option<String> {
@@ -240,15 +235,9 @@ struct Run {
 }
 
 impl Run {
-    /// The window route's opens at the Window.
-    fn routed(&self) -> bool {
-        let open = format!("open_plan {} Window tiforth", self.window);
-        self.events.contains(&open)
-    }
-
-    /// The native window's opens at the Window.
-    fn native(&self) -> bool {
-        let open = format!("open_plan {} Window native", self.window);
+    /// Whether the Window opened on `engine`.
+    fn opened(&self, engine: &str) -> bool {
+        let open = format!("open_plan {} Window {engine}", self.window);
         self.events.iter().any(|event| event.starts_with(&open))
     }
 }
@@ -346,22 +335,22 @@ impl Fixture {
     }
 
     /// Runs `sql` with the TiForth switch off and on: the same rows, and
-    /// the route taken exactly when `routed`. Returns the rows.
-    fn compare(&self, case: &str, sql: &str, routed: bool) -> Vec<Vec<Datum>> {
-        self.compare_rows(case, sql, routed, ROWS)
+    /// the Window in TiForth. Returns the rows.
+    fn compare(&self, case: &str, sql: &str) -> Vec<Vec<Datum>> {
+        self.compare_rows(case, sql, ROWS)
     }
 
     /// [`Self::compare`] of a statement returning `rows` rows.
-    fn compare_rows(&self, case: &str, sql: &str, routed: bool, rows: usize) -> Vec<Vec<Datum>> {
+    fn compare_rows(&self, case: &str, sql: &str, rows: usize) -> Vec<Vec<Datum>> {
         let native = self.run(sql, false);
-        assert!(
-            native.native() && !native.routed(),
-            "{case}: switch off: {:#?}",
-            native.events
-        );
         let on = self.run(sql, true);
-        assert_eq!(on.routed(), routed, "{case}: routed: {:#?}", on.events);
-        assert_eq!(on.native(), !routed, "{case}: native: {:#?}", on.events);
+        for (run, engine, other) in [(&native, "native", "tiforth"), (&on, "tiforth", "native")] {
+            assert!(
+                run.opened(engine) && !run.opened(other),
+                "{case}: {engine}: {:#?}",
+                run.events
+            );
+        }
         assert_eq!(on.rows.len(), rows, "{case}");
         assert_eq!(
             on.rows, native.rows,
@@ -381,35 +370,37 @@ fn numbers(rows: &[Vec<Datum>]) -> Vec<i64> {
         .collect()
 }
 
-/// The shapes the route took on before #refine:#36 only with an ascending
-/// ORDER BY, one partition key and integer inputs; and the `_ci` partition
-/// keys that stay native.
+/// Partition and order keys of several types, directions and collations, read
+/// from an ordered reader, from a Sort and in the reader's own order.
 #[test]
-fn row_number_relaxed_shapes_route_and_match_native() {
+fn row_number_shapes_match_native() {
     let fixture = Fixture::new();
-    for (case, sql, routed) in [
-        // The former shape, as the control.
-        ("partition_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rg ORDER BY g, id", true),
+    for (case, sql) in [
+        ("partition_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rg ORDER BY g, id"),
         // Empty ORDER BY: the reader's (g, id) order numbers each partition.
-        ("no_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g) AS rn FROM rg ORDER BY g, id", true),
+        ("no_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g) AS rn FROM rg ORDER BY g, id"),
         // DESC, one partition: a descending ordered reader.
-        ("desc", "SELECT g, id, ROW_NUMBER() OVER (ORDER BY g DESC, id DESC) AS rn FROM rg ORDER BY g DESC, id DESC", true),
+        ("desc", "SELECT g, id, ROW_NUMBER() OVER (ORDER BY g DESC, id DESC) AS rn FROM rg ORDER BY g DESC, id DESC"),
         // Two partition keys: a `_bin` string and a DECIMAL.
-        ("two_keys_bin", "SELECT s, d, id, ROW_NUMBER() OVER (PARTITION BY s, d ORDER BY id) AS rn FROM rb ORDER BY s, d, id", true),
+        ("two_keys_bin", "SELECT s, d, id, ROW_NUMBER() OVER (PARTITION BY s, d ORDER BY id) AS rn FROM rb ORDER BY s, d, id"),
         // Non-integer passthrough and ORDER BY columns under a `_bin` key.
-        ("mixed_bin", "SELECT s, d, id, v, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM rb ORDER BY s, d, id", true),
-        // A `_ci` ORDER BY key: ROW_NUMBER never compares its ORDER BY
-        // keys, so only partition keys keep to binary collations.
-        ("ci_order", "SELECT g, s, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY s, id) AS rn FROM rc ORDER BY g, s, id", true),
-        // `_ci` partition keys stay native: TiForth compares them slowly
-        // (#refine:#36 msg=1180ae03, #bootstrap:#133).
-        ("two_keys", "SELECT s, d, id, ROW_NUMBER() OVER (PARTITION BY s, d ORDER BY id) AS rn FROM rk ORDER BY s, d, id", false),
-        ("mixed", "SELECT s, d, id, v, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM rk ORDER BY s, d, id", false),
-        ("ci_two_keys", "SELECT g, s, id, ROW_NUMBER() OVER (PARTITION BY g, s ORDER BY id) AS rn FROM rc ORDER BY g, s, id", false),
+        ("mixed_bin", "SELECT s, d, id, v, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM rb ORDER BY s, d, id"),
+        // `_ci` keys.
+        ("ci_order", "SELECT g, s, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY s, id) AS rn FROM rc ORDER BY g, s, id"),
+        ("two_keys", "SELECT s, d, id, ROW_NUMBER() OVER (PARTITION BY s, d ORDER BY id) AS rn FROM rk ORDER BY s, d, id"),
+        ("mixed", "SELECT s, d, id, v, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM rk ORDER BY s, d, id"),
+        ("ci_two_keys", "SELECT g, s, id, ROW_NUMBER() OVER (PARTITION BY g, s ORDER BY id) AS rn FROM rc ORDER BY g, s, id"),
+        // An unordered reader.
+        ("over_empty", "SELECT g, id, ROW_NUMBER() OVER () AS rn FROM rg ORDER BY g, id"),
+        // Mixed directions, over a Sort.
+        ("partition_desc", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id DESC) AS rn FROM rg ORDER BY g, id"),
+        // Expression keys are projected below the window.
+        ("expression_partition", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g + 1 ORDER BY id) AS rn FROM rg ORDER BY g, id"),
+        ("expression_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id * 2) AS rn FROM rg ORDER BY g, id"),
     ] {
-        let rows = fixture.compare(case, sql, routed);
+        let rows = fixture.compare(case, sql);
         let numbers = numbers(&rows);
-        assert_eq!(numbers.first(), Some(&1), "{case}");
+        assert!(numbers.contains(&1), "{case}");
         if case == "desc" {
             assert_eq!(numbers, (1..=ROWS as i64).collect::<Vec<_>>(), "{case}");
         }
@@ -417,14 +408,13 @@ fn row_number_relaxed_shapes_route_and_match_native() {
     // The `_ci` partitions merge strings that differ only in case: `a`/`A`
     // and `b`/`B` are one partition each, `c ` another (PAD SPACE). The
     // `_bin` ones keep each spelling apart.
-    for (case, table, routed, sizes) in [
-        ("ci_partitions", "rk", false, vec![40, 40, 20]),
-        ("bin_partitions", "rb", true, vec![20; 5]),
+    for (case, table, sizes) in [
+        ("ci_partitions", "rk", vec![40, 40, 20]),
+        ("bin_partitions", "rb", vec![20; 5]),
     ] {
         let rows = fixture.compare(
             case,
             &format!("SELECT s, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM {table} ORDER BY s, d, id"),
-            routed,
         );
         let mut partitions = std::collections::BTreeMap::new();
         for row in &rows {
@@ -432,10 +422,9 @@ fn row_number_relaxed_shapes_route_and_match_native() {
                 panic!("not a string: {row:?}")
             };
             let text = String::from_utf8_lossy(s.bytes()).into_owned();
-            let key = if routed {
-                text
-            } else {
-                text.trim_end().to_lowercase()
+            let key = match table {
+                "rk" => text.trim_end().to_lowercase(),
+                _ => text,
             };
             let size = partitions.entry(key).or_insert(0i64);
             *size += 1;
@@ -459,7 +448,7 @@ fn row_number_passes_every_mapped_kind_through() {
         let sql = format!(
             "SELECT g, id, {name}, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rp ORDER BY g, id"
         );
-        let rows = fixture.compare(&format!("{name} {ty}"), &sql, true);
+        let rows = fixture.compare(&format!("{name} {ty}"), &sql);
         assert!(
             rows.iter().any(|row| row[2] == Datum::Null),
             "{name}: no NULL"
@@ -476,32 +465,12 @@ fn row_number_passes_every_mapped_kind_through() {
         names.join(", ")
     );
     // PARTITION BY g ORDER BY id DESC needs a Sort (mixed directions).
-    fixture.compare("every_kind_over_sort", &sql, false);
+    fixture.compare("every_kind_over_sort", &sql);
     let sql = format!(
         "SELECT g, id, {}, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rp ORDER BY g, id",
         names.join(", ")
     );
-    fixture.compare("every_kind", &sql, true);
-}
-
-/// The shapes that stay native with the window switch on.
-#[test]
-fn row_number_declined_shapes_stay_native() {
-    let fixture = Fixture::new();
-    for (case, sql) in [
-        // No ordered reader: `supports_source` admits an unordered reader
-        // for an unkeyed JSON_ARRAYAGG only.
-        ("over_empty", "SELECT g, id, ROW_NUMBER() OVER () AS rn FROM rg ORDER BY g, id"),
-        // Mixed directions: the reader cannot deliver (g ASC, id DESC), so a
-        // Sort feeds the window.
-        ("partition_desc", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id DESC) AS rn FROM rg ORDER BY g, id"),
-        // Expression keys are projected below the window, which then reads
-        // a Projection or a Sort, not the ordered reader.
-        ("expression_partition", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g + 1 ORDER BY id) AS rn FROM rg ORDER BY g, id"),
-        ("expression_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id * 2) AS rn FROM rg ORDER BY g, id"),
-    ] {
-        fixture.compare(case, sql, false);
-    }
+    fixture.compare("every_kind", &sql);
 }
 
 /// The default JSON, LONGBLOB and LONGTEXT width maps to the same
@@ -513,7 +482,7 @@ fn row_number_long_columns_route_and_match_native() {
         let sql = format!(
             "SELECT g, id, {name}, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rl ORDER BY g, id"
         );
-        let rows = fixture.compare(name, &sql, true);
+        let rows = fixture.compare(name, &sql);
         assert!(
             rows.iter().any(|row| row[2] == Datum::Null),
             "{name}: no NULL"
@@ -526,11 +495,10 @@ fn row_number_long_columns_route_and_match_native() {
     fixture.compare(
         "without_long_columns",
         "SELECT g, id, v, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM rl ORDER BY g, id",
-        true,
     );
 }
 
-/// The columns a routed window does not read pass around TiForth (Joe
+/// The columns a Window does not read pass around TiForth (Joe
 /// 9d19e00e) and are copied beside its result row for row: over pages of 32
 /// rows whose partitions span pages, with NULLs; for JSON_ARRAYAGG, whose
 /// output pages are cut apart from its input pages; and under a LIMIT,
@@ -569,6 +537,6 @@ fn passthrough_columns_bypass_tiforth_and_match_native() {
             50,
         ),
     ] {
-        fixture.compare_rows(case, &sql, true, rows);
+        fixture.compare_rows(case, &sql, rows);
     }
 }

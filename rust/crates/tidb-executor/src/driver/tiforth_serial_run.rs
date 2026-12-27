@@ -10,7 +10,9 @@
 use super::*;
 use std::ops::Range;
 use std::task::{Context, Wake, Waker};
+use tiforth_operator::batch_rows::host_rows;
 use tiforth_pipeline::push::{Breaker, PushRun, Turn};
+use tiforth_types::HostPage;
 
 #[cfg(test)]
 #[path = "tiforth_serial_run_tests.rs"]
@@ -25,9 +27,16 @@ pub(in crate::driver::physical_builder) struct SerialRun {
     memory: Option<HostMemory>,
     // A result page some of whose rows no Next has taken, and the first of
     // those.
-    rest: Option<(Arc<RecordBatch>, usize)>,
+    rest: Option<(ResultPage, usize)>,
     // How this opening's result ended: each Next after an error fails with it.
     end: Option<Result<(), ExecError>>,
+}
+
+/// A page of the result: its columns, and the rows of those the host kept.
+#[derive(Clone)]
+pub(in crate::driver::physical_builder) struct ResultPage {
+    pub(in crate::driver::physical_builder) columns: Arc<RecordBatch>,
+    pub(in crate::driver::physical_builder) host: HostPage,
 }
 
 /// Why a run stops before the end of its result.
@@ -58,17 +67,17 @@ impl SerialRun {
         }
     }
 
-    /// Opens the run with this opening's operators: `breaker`, which reads
-    /// the native input, and `pipes`, which read its result; without one
+    /// Opens the run with this opening's operators: `breakers`, the first of
+    /// which reads the native input and each other one the result of the one
+    /// before it, and `pipes`, which read the last one's; without a breaker
     /// they read the native input. Nothing runs before the first Next.
     pub(in crate::driver::physical_builder) fn open(
         &mut self,
-        breaker: Option<Breaker<TiForthTypes>>,
+        breakers: Vec<Breaker<TiForthTypes>>,
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
         memory: HostMemory,
     ) {
         self.close();
-        let breakers = Vec::from_iter(breaker);
         match &mut self.run {
             Some(run) => run.reopen(breakers, pipes),
             None => self.run = Some(PushRun::new(self.name, (), 1, breakers, pipes)),
@@ -97,9 +106,21 @@ impl SerialRun {
     pub(in crate::driver::physical_builder) fn take(
         &mut self,
         rows: usize,
-        read: impl FnMut() -> Result<Option<Arc<RecordBatch>>, ExecError>,
+        mut read: impl FnMut() -> Result<Option<Arc<RecordBatch>>, ExecError>,
         failed: impl FnOnce(ArrowError) -> ExecError,
     ) -> Result<Option<(Arc<RecordBatch>, Range<usize>)>, ExecError> {
+        let read = || Ok(read()?.map(Batch::all));
+        let taken = self.take_page(rows, read, failed)?;
+        Ok(taken.map(|(page, rows)| (page.columns, rows)))
+    }
+
+    /// [`Self::take`] for an input whose pages carry rows the host kept.
+    pub(in crate::driver::physical_builder) fn take_page(
+        &mut self,
+        rows: usize,
+        read: impl FnMut() -> Result<Option<Batch>, ExecError>,
+        failed: impl FnOnce(ArrowError) -> ExecError,
+    ) -> Result<Option<(ResultPage, Range<usize>)>, ExecError> {
         let (page, start) = match self.rest.take() {
             Some(rest) => rest,
             None => {
@@ -125,8 +146,9 @@ impl SerialRun {
                 }
             }
         };
-        let end = start + rows.max(1).min(page.num_rows() - start);
-        if end < page.num_rows() {
+        let total = page.columns.num_rows();
+        let end = start + rows.max(1).min(total - start);
+        if end < total {
             self.rest = Some((page.clone(), end));
         }
         Ok(Some((page, start..end)))
@@ -135,8 +157,8 @@ impl SerialRun {
     /// The next page of the result that has rows.
     fn next_page(
         &mut self,
-        mut read: impl FnMut() -> Result<Option<Arc<RecordBatch>>, ExecError>,
-    ) -> Result<Option<Arc<RecordBatch>>, Failure> {
+        mut read: impl FnMut() -> Result<Option<Batch>, ExecError>,
+    ) -> Result<Option<ResultPage>, Failure> {
         let (Some(run), Some(memory)) = (&mut self.run, &self.memory) else {
             return Err(ArrowError::ComputeError("a TiForth run is not open".into()).into());
         };
@@ -146,14 +168,18 @@ impl SerialRun {
                 Turn::NeedsInput => {
                     let page = read().map_err(Failure::Read)?;
                     let last = page.is_none();
-                    run.push(page.map(Batch::all), last)?;
+                    run.push(page, last)?;
                 }
                 // An operator raises the error behind a page's rows at the
                 // next turn. The run drops a page that only carries one
                 // (`Batch::only_carries_error`); any other without rows is no
                 // delivery either.
                 Turn::Output(batch) if batch.is_empty() => {}
-                Turn::Output(batch) => return Ok(Some(materialize(&batch, memory)?)),
+                Turn::Output(batch) => {
+                    let columns = materialize(&batch, memory)?;
+                    let host = host_rows(&batch, memory)?;
+                    return Ok(Some(ResultPage { columns, host }));
+                }
                 Turn::Finished => return Ok(None),
                 Turn::Yielded => {}
                 Turn::Waiting => wait_outside(run, statement)?,

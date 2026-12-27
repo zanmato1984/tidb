@@ -764,14 +764,14 @@ fn firstrow_fixture() -> (Fixture, Value) {
     (firstrow, spec)
 }
 
-/// The statements of one aggregate route, under `hint`: `stage` opens for
+/// The statements of one aggregate route, under `hint`: `grouped` opens for
 /// a grouped statement, with a Projection where its select list reorders
 /// the aggregate's output, and `scalar` for one without GROUP BY. Each case
 /// names its fixture.
 fn argument_cases<'a>(
     fixtures: &'a ArgumentFixtures,
     hint: &str,
-    stage: &'static str,
+    grouped: &[&'static str],
     scalar: &'static str,
 ) -> Vec<(&'a (Fixture, Value), GroupedCase)> {
     let rows = |groups: &BTreeMap<Option<i64>, Group>,
@@ -791,7 +791,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ k, ANY_VALUE(v) AS a FROM firstrow_receipt GROUP BY k"
                 ),
-                stages: vec![stage],
+                stages: grouped.to_vec(),
                 rejected: Some(Rejection::Output(1)),
                 expected: vec![json!([0, 0]), json!([1, 10]), json!([2, null])],
             },
@@ -803,7 +803,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ k, COUNT(v) AS n, MAX(v) AS m FROM argument_mixed GROUP BY k"
                 ),
-                stages: vec![stage, "Projection"],
+                stages: [grouped, &["Projection"]].concat(),
                 rejected: None,
                 expected: rows(&mixed, &|key, group| json!([key, group.values, group.max])),
             },
@@ -827,7 +827,7 @@ fn argument_cases<'a>(
                 sql: format!(
                     "SELECT /*+ {hint}() */ k, COUNT(v) AS n, MAX(v) AS m FROM count_argument GROUP BY k"
                 ),
-                stages: vec![stage, "Projection"],
+                stages: [grouped, &["Projection"]].concat(),
                 rejected: None,
                 expected: rows(&empty, &|key, group| json!([key, group.values, group.max])),
             },
@@ -851,7 +851,7 @@ fn hash_aggregates_check_declared_not_null_arguments_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let fixtures = argument_fixtures();
     check_argument_cases(
-        argument_cases(&fixtures, "HASH_AGG", "HashAgg", "HashAgg"),
+        argument_cases(&fixtures, "HASH_AGG", &["HashAgg"], "HashAgg"),
         enabled,
     );
 }
@@ -863,14 +863,15 @@ fn hash_aggregates_check_declared_not_null_arguments_at_receipt() {
 fn stream_aggregates_check_declared_not_null_at_receipt() {
     let enabled = switch("TIDB_TIFORTH_ENABLED");
     let fixtures = argument_fixtures();
-    let mut cases = argument_cases(&fixtures, "STREAM_AGG", "OrderedAgg", "ScalarAgg");
+    let grouped = &["Sort", "OrderedAgg"];
+    let mut cases = argument_cases(&fixtures, "STREAM_AGG", grouped, "ScalarAgg");
     let keyed = count_groups(COUNT_ROWS, count_k);
     cases.push((
         &fixtures.keyed,
         GroupedCase {
             sql: "SELECT /*+ STREAM_AGG() */ k, COUNT(*) AS n FROM stream_receipt GROUP BY k"
                 .to_owned(),
-            stages: vec!["OrderedAgg", "Projection"],
+            stages: [&grouped[..], &["Projection"]].concat(),
             rejected: Some(Rejection::Output(0)),
             expected: keyed
                 .iter()
@@ -883,7 +884,7 @@ fn stream_aggregates_check_declared_not_null_at_receipt() {
         GroupedCase {
             sql: "SELECT /*+ STREAM_AGG() */ COUNT(*) AS n FROM stream_receipt GROUP BY k"
                 .to_owned(),
-            stages: vec!["OrderedAgg"],
+            stages: grouped.to_vec(),
             rejected: None,
             expected: keyed.values().map(|group| json!([group.rows])).collect(),
         },
@@ -995,19 +996,18 @@ fn hash_agg_over_a_limit_checks_declared_not_null_at_receipt() {
     );
 }
 
-/// A native root TopN under the typed HashAgg route: ORDER BY k LIMIT 100
-/// keeps all 30 rows, group 2's NULL v included. TopN has no TiForth route,
-/// and the aggregate reads a TopNExec, not a stored read (TableReader,
-/// IndexReader or IndexLookUp): before every route took the plan's
-/// nullability, its outputs were declared nullable over such a child and
-/// `[2, NULL]` reached the host unchecked; now the host rejects it at
-/// receipt (docs/requirements.md#declared-not-null-at-host-receipt,
-/// #refine:#155).
+/// A root TopN under the typed HashAgg route: ORDER BY k LIMIT 100 keeps all
+/// 30 rows, group 2's NULL v included. The TopN is a stage of the
+/// aggregate's segment (#refine:#204), and its rows, NULL included, reach
+/// the aggregate unchecked; the host rejects `[2, NULL]` at receipt
+/// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
 #[test]
-fn hash_agg_over_a_native_top_n_checks_declared_not_null_at_receipt() {
+fn hash_agg_over_a_top_n_checks_declared_not_null_at_receipt() {
     let (fixture, spec) = firstrow_fixture();
-    check_any_value_above_native(
+    check_any_value_above(
         "TopN",
+        "tiforth",
+        vec!["TopN", "HashAgg"],
         "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM \
          (SELECT k, v FROM firstrow_receipt ORDER BY k LIMIT 100) x GROUP BY k",
         &fixture,
@@ -1037,21 +1037,20 @@ fn hash_agg_over_a_hash_join_checks_declared_not_null_at_receipt() {
     );
 }
 
-/// A native Window under the typed HashAgg route: RANK() passes every row
-/// and column through, group 2's NULL v included. The window stays native
-/// (TiForth's window binds only ROW_NUMBER and JSON_ARRAYAGG), and the
-/// aggregate reads a WindowExec, not a stored read (TableReader,
-/// IndexReader or IndexLookUp): before every route took the plan's
-/// nullability, its outputs were declared nullable over such a child and
-/// `[2, NULL]` reached the host unchecked; now the host rejects it at
-/// receipt (docs/requirements.md#declared-not-null-at-host-receipt,
-/// #refine:#155). The window's result is not read; column pruning keeps the
-/// window (Go `LogicalWindow.PruneColumns`).
+/// A Window under the typed HashAgg route: RANK() passes every row and
+/// column through, group 2's NULL v included. The Window is a stage of the
+/// aggregate's segment (#refine:#204), and its rows, NULL included, reach the
+/// aggregate unchecked; the host rejects `[2, NULL]` at receipt
+/// (docs/requirements.md#declared-not-null-at-host-receipt, #refine:#155).
+/// The window's result is not read; column pruning keeps the window (Go
+/// `LogicalWindow.PruneColumns`).
 #[test]
-fn hash_agg_over_a_native_window_checks_declared_not_null_at_receipt() {
+fn hash_agg_over_a_window_checks_declared_not_null_at_receipt() {
     let (fixture, spec) = firstrow_fixture();
-    check_any_value_above_native(
+    check_any_value_above(
         "Window",
+        "tiforth",
+        vec!["Sort", "Window", "HashAgg"],
         "SELECT /*+ HASH_AGG() */ k, ANY_VALUE(v) AS a FROM \
          (SELECT k, v, RANK() OVER (ORDER BY k) AS r FROM firstrow_receipt) w GROUP BY k",
         &fixture,
@@ -1066,24 +1065,14 @@ fn window_v(id: i64) -> Option<i64> {
     (id != 30).then_some(id * 3)
 }
 
-/// The window route (I4): JSON_ARRAYAGG over a RANGE frame on the ordered
-/// reader, whose argument `v`, declared NOT NULL, stores a NULL at id 30.
-/// TiForth's window admits only pages of its bound input; that input
-/// declares every field nullable (`WindowBinding::input`), so the NULL is
-/// SQL NULL inside the fragment. The host receives only the window
-/// column from TiForth and checks only its declaration
-/// (docs/requirements.md#declared-not-null-at-host-receipt,
-/// `write_page_column`); `g`, `id` and `v` are the native read's own cells,
-/// as the native window aliases them (#229), so id 30's NULL `v` comes back
-/// as Go returns it. As the native window, each Next returns one reader
-/// page, whatever the LIMIT above asks for: a LIMIT that stops before id
-/// 30, in its page, returns Go's rows too.
-///
-/// Before the window bound a nullable input, the first reader page, which holds
-/// id 30, was refused at the window's input ("input schema differs from
-/// bound schema"). Before #229 the route converted `v` out of TiForth, and
-/// the statement that delivered id 30 failed with NullabilityViolation,
-/// where Go returns it.
+/// JSON_ARRAYAGG over a RANGE frame on the ordered reader, whose argument
+/// `v`, declared NOT NULL, stores a NULL at id 30: SQL NULL inside the
+/// Window. TiForth hands the host the results alone and only they are checked
+/// (docs/requirements.md#declared-not-null-at-host-receipt); `g`, `id` and `v`
+/// are the native read's own cells, as the native window aliases them (#229),
+/// so id 30's NULL `v` comes back as Go returns it. As the native window,
+/// each Next returns one reader page, whatever the LIMIT above asks for: a
+/// LIMIT that stops before id 30, in its page, returns Go's rows too.
 #[test]
 fn window_range_frame_checks_declared_not_null_at_receipt() {
     use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
@@ -1131,7 +1120,7 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
         (sql(""), (1..=WINDOW_ROWS).map(row).collect()),
     ];
     for (sql, expected) in cases {
-        // One window task, as the window route takes it.
+        // One window task: no Shuffle.
         let ctx = fixture.ctx(&spec);
         let mut env = ctx.optimizer_cost_env().clone();
         env.session.shuffle_options.window_concurrency = 1;
@@ -1143,15 +1132,6 @@ fn window_range_frame_checks_declared_not_null_at_receipt() {
             (true, true) => &["Window", "Limit"],
         };
         check_shared_opens(&observed.events, stages, &sql);
-        assert_eq!(
-            observed
-                .events
-                .iter()
-                .any(|event| event.starts_with("window range compare ")),
-            enabled,
-            "{sql}: the RANGE frame was not bound on the window route: {:?}",
-            observed.events
-        );
         assert_eq!(observed.error, None, "{sql}: terminal");
         assert_eq!(observed.rows, expected, "{sql}: rows");
     }

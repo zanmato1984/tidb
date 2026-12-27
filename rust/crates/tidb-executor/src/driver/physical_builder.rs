@@ -86,6 +86,15 @@ mod tiforth_route_stats;
 #[path = "tiforth_sql_projection.rs"]
 mod tiforth_sql_projection;
 #[cfg(feature = "tiforth")]
+#[path = "tiforth_host_rows.rs"]
+mod tiforth_host_rows;
+#[cfg(feature = "tiforth")]
+#[path = "tiforth_sort.rs"]
+mod tiforth_sort;
+#[cfg(feature = "tiforth")]
+#[path = "tiforth_window.rs"]
+mod tiforth_window;
+#[cfg(feature = "tiforth")]
 #[path = "tiforth_tasks.rs"]
 mod tiforth_tasks;
 #[cfg(feature = "tiforth")]
@@ -119,6 +128,9 @@ mod tiforth_route_edge_tests;
 #[path = "tiforth_row_number_window_tests.rs"]
 mod tiforth_row_number_window_tests;
 #[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_shuffle_tests.rs"]
+mod tiforth_shuffle_tests;
+#[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_shuffle_stream_agg_tests.rs"]
 mod tiforth_shuffle_stream_agg_tests;
 use tiforth_route_edge::{child_edge, Open, Pull, Role, RouteEdge, RouteSet};
@@ -127,10 +139,7 @@ use tiforth_route_edge::{is_leaf_reader, Route, RoutePolicy};
 #[cfg(all(test, feature = "tiforth"))]
 pub(crate) use tiforth_sql_projection::check_first_row_product;
 #[cfg(all(test, feature = "tiforth"))]
-pub(crate) use tiforth_sql_projection::{
-    kept_read_probe, native_reads_here, run_steps_off_writer, run_steps_on_writer,
-    writer_takes_no_steps,
-};
+pub(crate) use tiforth_sql_projection::run_steps_off_writer;
 
 struct CteBuildSlot {
     result: SharedCteStorage,
@@ -149,8 +158,6 @@ struct BuildState {
     route_policy: RoutePolicy,
     #[cfg(feature = "tiforth")]
     reopen_apply_inner: bool,
-    #[cfg(feature = "tiforth")]
-    tiforth_window_outer_sort: Option<i32>,
     /// Go `handleCachedTable`'s `x.setDummy()`: the reader below a union
     /// scan over a cached table only provides its KV ranges.
     dummy_reader: bool,
@@ -2016,86 +2023,9 @@ fn build_window(
     let here = state.routes_at(&edge);
     let child_plan = only_child(plan)?;
     let meta = meta(ctx, plan, plan_schema(plan)?);
-    #[cfg(feature = "tiforth")]
-    let partition = state.tiforth_window_outer_sort.take() == Some(plan.id());
-    // The native Sort and Window are serial: the routes run one task.
-    #[cfg(feature = "tiforth")]
-    let tasks = tiforth_tasks::tiforth_tasks(tiforth_tasks::NativeWorkers::Serial).tasks;
-    #[cfg(feature = "tiforth")]
-    tiforth_routes::forget();
-    #[cfg(feature = "tiforth")]
-    if partition {
-        use tiforth_sql_projection::tiforth_sql_push::partition_window;
-        let reader_plan = partition_window::reader_plan(child_plan);
-        if reader_plan.is_none() {
-            tiforth_routes::note_as("R50", "window.partition.sort_source");
-        }
-        if let Some(reader_plan) = reader_plan {
-            // A reader built for a route that then declined is dropped:
-            // the native Sort builds its own.
-            if let Some(route) = partition_window_route(
-                plan,
-                window,
-                child_plan,
-                reader_plan,
-                &meta,
-                tasks,
-                catalog,
-                ctx,
-                state,
-                edge,
-            )? {
-                state.decisions.delegated(plan, &[child_plan]);
-                return Ok(route);
-            }
-        }
-    }
     let to_child = child_edge(plan, child_plan, Role::Child, edge, here);
-    #[cfg(feature = "tiforth")]
-    let child =
-        tiforth_routes::keep(|| build_with_state(child_plan, catalog, ctx, state, to_child))?;
-    #[cfg(not(feature = "tiforth"))]
     let child = build_with_state(child_plan, catalog, ctx, state, to_child)?;
     let window_plan = resolve_window_plan(window, child.schema())?;
-    #[cfg(feature = "tiforth")]
-    let child = {
-        use tiforth_sql_projection::tiforth_sql_push::{is_window_reader, window, window_executor};
-        let mut child = child;
-        if here.contains(Route::Window) {
-            if !window::supports_source(child_plan, &window_plan) {
-                // Under a declined partition route the child is its Sort:
-                // the partition route's cause stands.
-                if !partition {
-                    tiforth_routes::note("window.source");
-                }
-            } else if !is_window_reader(&mut child) {
-                tiforth_routes::note("window.reader");
-            } else {
-                tiforth_routes::forget();
-                if let Some(binding) =
-                    window::WindowBinding::bind(&window_plan, child.as_ref(), &meta, ctx)
-                {
-                    state.decisions.delegated(plan, &[]);
-                    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-                    let route = window_executor(
-                        binding,
-                        child,
-                        meta,
-                        ctx,
-                        child_plan.id(),
-                        plan.id(),
-                        tasks,
-                        &boundary,
-                    );
-                    return Ok(tiforth_route_stats::RouteStats::default()
-                        .boundary(state, &ctx.statement_memory(), plan.id(), &boundary)
-                        .wrap(route));
-                }
-            }
-            state.decisions.native_declined(plan, "R45");
-        }
-        child
-    };
     tidb_executor_windows::build(
         meta,
         ctx.clone(),
@@ -2105,102 +2035,6 @@ fn build_window(
         ctx.enable_pipelined_window_exec(),
     )
     .map_err(DriverError::from)
-}
-
-/// The serial partition window over an inner Sort. On decline the
-/// native Sort builds its own reader.
-#[cfg(feature = "tiforth")]
-#[allow(clippy::too_many_arguments)]
-fn partition_window_route(
-    window_plan: &PhysicalPlan,
-    window: &tidb_planner_core_operator_physicalop::PhysicalWindow,
-    sort_plan: &PhysicalPlan,
-    reader_plan: &PhysicalPlan,
-    meta: &ExecutorMeta,
-    buckets: std::num::NonZeroUsize,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
-    edge: RouteEdge,
-) -> Result<Option<Box<dyn Executor>>, DriverError> {
-    use tiforth_sql_projection::tiforth_sql_push::{
-        is_window_reader, partition_window, partition_window_executor,
-    };
-    let here = state.routes_at(&edge);
-    if !here.contains(Route::Window) {
-        return Ok(None);
-    }
-    if state.dummy_reader {
-        tiforth_routes::note_as("R50", "window.partition.dummy_reader");
-        return Ok(None);
-    }
-    // It spills nothing, and the native Sort does.
-    if ctx.statement_memory().tmp_storage_on_oom() {
-        tiforth_routes::note_as("R16", "budget.no_serial_budget");
-        return Ok(None);
-    }
-    let reader_schema = plan_schema(reader_plan)?;
-    // Bypassing the inner Sort must preserve the Window's input
-    // columns and types, including any planner-generated slot IDs.
-    let same_columns = sort_plan.schema().is_none_or(|schema| {
-        schema.len() == reader_schema.len()
-            && schema
-                .columns
-                .iter()
-                .zip(&reader_schema.columns)
-                .all(|(a, b)| a.unique_id == b.unique_id && a.ret_type == b.ret_type)
-    });
-    if !same_columns {
-        tiforth_routes::note_as("R50", "window.partition.sort_columns");
-        return Ok(None);
-    }
-    let reader_meta = ExecutorMeta::new(
-        reader_schema,
-        i64::from(reader_plan.id()),
-        meta.init_cap(),
-        meta.max_chunk_size(),
-    );
-    let native = resolve_window_plan(window, reader_meta.schema())?;
-    let binding = partition_window::PartitionWindowBinding::bind(
-        &native,
-        sort_plan,
-        &reader_meta,
-        meta,
-        ctx,
-        buckets,
-    );
-    let Some(binding) = binding else {
-        return Ok(None);
-    };
-    let reader_edge = child_edge(window_plan, reader_plan, Role::RouteReader, edge, here);
-    let mut reader =
-        tiforth_routes::keep(|| build_with_state(reader_plan, catalog, ctx, state, reader_edge))?;
-    if !is_window_reader(&mut reader) {
-        tiforth_routes::note_as("R50", "window.partition.reader");
-        return Ok(None);
-    }
-    // The inner Sort's RU v2 recording (SortExec), which the route makes
-    // for the Sort it replaces.
-    let sort_meter = state.ruv2_cache(sort_plan, go_executor_next_region(sort_plan));
-    let boundary = Arc::<tiforth_route_stats::Boundary>::default();
-    let route = partition_window_executor(
-        binding,
-        reader,
-        meta.clone(),
-        ctx,
-        reader_plan.id(),
-        window_plan.id(),
-        sort_meter,
-        &boundary,
-    );
-    // The Sort's basic stats (#17 R5): the window is 1:1, so its pages are
-    // the Sort's rows; the Sort's memory is its own tracker already.
-    Ok(Some(
-        tiforth_route_stats::RouteStats::default()
-            .mirror(state.covered_stats(sort_plan.id()))
-            .boundary(state, &ctx.statement_memory(), window_plan.id(), &boundary)
-            .wrap(route),
-    ))
 }
 
 fn resolve_window_plan(
@@ -7228,16 +7062,6 @@ fn build_with_state(
             // Go buildSort consumes the positions bound before postOptimize.
             // An eliminated identity projection can leave different column IDs.
             let child_plan = only_child(plan)?;
-            // The policy alone marks it, on any edge: the Window's route
-            // checks its own edge.
-            #[cfg(feature = "tiforth")]
-            if state.route_policy.allows(Route::Window)
-                && !sort.is_partial_sort
-                && !sort.by_items.is_empty()
-                && matches!(child_plan, PhysicalPlan::Window(_))
-            {
-                state.tiforth_window_outer_sort = Some(child_plan.id());
-            }
             let child = build_with_state(
                 child_plan,
                 catalog,

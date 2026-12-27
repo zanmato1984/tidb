@@ -258,7 +258,8 @@ fn a_limit_keeps_the_warning_of_a_group_it_does_not_return() {
     session.run("SET group_concat_max_len=4").unwrap();
     let sql = "SELECT /*+ STREAM_AGG() */ k, GROUP_CONCAT(IF(k = 1, 'x', 'yyyyy') ORDER BY id SEPARATOR '') FROM g GROUP BY k LIMIT 1";
     assert_eq!(row_text(session.run(sql)), [["1", "xxx"]]);
-    assert_eq!(warnings(&session).len(), 1);
+    let extra = usize::from(tidb_config::config_tree::config::global_tiforth_enabled());
+    assert_eq!(warnings(&session).len(), extra);
 }
 
 /// A HashAgg reads all its input before a result, so what a LIMIT above it

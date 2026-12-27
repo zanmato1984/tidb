@@ -3,13 +3,13 @@
 //! Where `physical_optimize` ends, the [`Segmenter`] of the statement that
 //! planned a plan plans its TiForth calls and cuts it: once for every
 //! execution of the plan, it decides which Selection, Projection, Limit,
-//! HashAgg, StreamAgg, HashJoin and MergeJoin nodes TiForth runs, chains them
-//! into segments, binds each segment and marks every node it decides
-//! ([`TiForthMark`]). A host node is marked [`TiForthMark::Host`]. Window is
-//! still routed while the executor is built, and stays unmarked, as every
-//! other operator with no TiForth form does. The executor builds a segment
-//! root by lowering its segment ([`lower`]): once per execution, for its
-//! memory, values and correlated cells; it builds no member.
+//! HashAgg, StreamAgg, Sort, TopN, Window, HashJoin and MergeJoin nodes
+//! TiForth runs, chains them into segments, binds each segment and marks every
+//! node it decides ([`TiForthMark`]). A host node is marked
+//! [`TiForthMark::Host`]. Every other operator has no TiForth form and stays
+//! unmarked. The executor builds a segment root by lowering its segment
+//! ([`lower`]): once per execution, for its memory, values and correlated
+//! cells; it builds no member.
 //!
 //! The cut makes two passes over the plan, its CTE parts and its Shuffle
 //! data sources included. Going down, it gives each node its [`Context`]:
@@ -25,17 +25,18 @@
 //! ([`tiforth_routes::noted`]). A bound node joins its child's segment when
 //! its child is bound, else it starts a segment that reads its child
 //! natively. A segment is one fragment: a chain of Selections, Projections,
-//! Limits and at most one HashAgg or StreamAgg, each bound over the output
-//! of the one below it. The members below the aggregate are its input pipes,
-//! those above it its result pipes. A member that cannot join the chain
-//! below it starts its own segment over that one and records why
-//! ([`CHAIN_CUTS`]). A join starts a segment over its two children's output
-//! (#refine:#202) and is decided before them: one TiForth runs reads both on
-//! its own lane, and so decides their [`Context`]. A child's segment of
-//! Selections and Projections alone then joins the join's, which binds again
-//! over what they declare: they are that side's first pipes, on its tasks.
-//! The members above it in the chain are its result pipes, on its probe
-//! tasks, up to the segment's HashAgg.
+//! Limits, HashAggs and StreamAggs, each bound over the output of the one
+//! below it. The members below an aggregate are its input pipes, those above
+//! it its result pipes. A member that cannot join the chain below it starts
+//! its own segment over that one and records why ([`CHAIN_CUTS`]). A join
+//! starts a segment over its two children's output (#refine:#202) and is
+//! decided before them: one TiForth runs reads both on its own lane, and so
+//! decides their [`Context`]. A child's segment of Selections and
+//! Projections alone then joins the join's, which binds again over what they
+//! declare: they are that side's first pipes, on its tasks. The members
+//! above it in the chain are its result pipes, on its probe tasks, up to the
+//! segment's lowest aggregate, a HashAgg.
+//! A Shuffle joins with its whole worker or runs natively ([`Lanes`]).
 //!
 //! A segment holds no statement: it keeps the bound members, the correlated
 //! columns and parameters they read as slots (D1), and the inputs the cut
@@ -52,8 +53,11 @@ use super::tiforth_sql_projection::hashjoin::binding::{
 };
 use super::*;
 #[cfg(feature = "tiforth")]
+use std::num::NonZeroUsize;
+#[cfg(feature = "tiforth")]
 use tidb_planner_core_operator_physicalop::{
-    PhysicalHashAgg, PhysicalStreamAgg, TiForthCut, TiForthMark, TiForthSegment,
+    shuffle::PartitionSplitterType, PhysicalHashAgg, PhysicalStreamAgg, TiForthCut, TiForthMark,
+    TiForthSegment,
 };
 
 /// The segmenter of one statement's plan: `role` is what the statement runs
@@ -175,6 +179,37 @@ fn parts(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
     parts
 }
 
+/// The plan whose rows the unary `plan` reads: its child, or a Shuffle
+/// receiver's data source.
+#[cfg(feature = "tiforth")]
+pub(super) fn input_of(plan: &PhysicalPlan) -> Result<&PhysicalPlan, DriverError> {
+    match plan {
+        PhysicalPlan::ShuffleReceiver(receiver) => Ok(&receiver.data_source),
+        plan => only_child(plan),
+    }
+}
+
+/// [`input_of`] the segment member `plan`.
+#[cfg(feature = "tiforth")]
+fn input_mut(plan: &mut PhysicalPlan) -> &mut PhysicalPlan {
+    match plan {
+        PhysicalPlan::ShuffleReceiver(receiver) => &mut receiver.data_source,
+        plan => &mut plan.base_mut().children_mut()[0],
+    }
+}
+
+/// The data source of the Shuffle worker `worker`, a chain down to its
+/// receiver.
+#[cfg(feature = "tiforth")]
+fn receiver_mut(mut worker: &mut PhysicalPlan) -> Option<&mut PhysicalPlan> {
+    loop {
+        worker = match worker {
+            PhysicalPlan::ShuffleReceiver(receiver) => return Some(&mut receiver.data_source),
+            worker => worker.base_mut().children_mut().first_mut()?,
+        };
+    }
+}
+
 /// Whether a segment of `plan` was bound for other tasks than this
 /// execution's native executors would run (D2: the task counts are in the
 /// snapshot, the inputs that decide them are read at lowering).
@@ -221,7 +256,7 @@ enum Planning {
 /// | `tidb_projection_concurrency`, `tidb_hashagg_*_concurrency` | snapshot | They decide the native workers, hence each pipeline's tasks. |
 /// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: the bound aggregate's shape. |
 /// | `tidb_enable_tmp_storage_on_oom` | snapshot | It decides the same spill action; the spill store itself is the lowering's. |
-/// | `tidb_max_chunk_size` | execution | Chunk sizes are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
+/// | `tidb_max_chunk_size` | execution | Chunk sizes, and the rows of a HashAgg's result pages, are the lowering's; the Projection tasks it decides, and a recursive CTE entry's serial Projection, are compared ([`Segment::stale_tasks`], `recursive_entries`). |
 /// | `tidb_enable_vectorized_expression` | execution | Only the native executors read it, per build. |
 /// | `div_precision_increment` | snapshot | An aggregate's binding computes AVG's division with it, and a DECIMAL division binds with it; bound result types stay the plan's (README v2 item 7). |
 /// | session function capabilities (user variables) | snapshot | A call needing an absent service does not bind. |
@@ -408,6 +443,7 @@ fn cut(
         deferred: inputs.parameters.is_none(),
         inputs,
         locked: std::cell::Cell::new(false),
+        source_closed: std::cell::Cell::new(false),
     };
     cutter.visit_closed(plan, Context::root())
 }
@@ -470,8 +506,10 @@ impl Context {
     /// native parent opens it again. An index join builds its inner side
     /// itself.
     fn admits(&self, operator: Operator) -> Result<(), (&'static str, &'static str)> {
-        let each_open =
-            operator == Operator::StreamAgg && self.reopen != Some(Reopen::IndexJoinInner);
+        let each_open = matches!(
+            operator,
+            Operator::StreamAgg | Operator::Sort | Operator::TopN | Operator::Window
+        ) && self.reopen != Some(Reopen::IndexJoinInner);
         if self.union_scan_reader {
             Err(("R11", "edge.union_scan_reader"))
         } else if self.entry || each_open {
@@ -502,6 +540,9 @@ enum Operator {
     HashJoin,
     MergeJoin,
     StreamAgg,
+    Sort,
+    TopN,
+    Window,
 }
 
 #[cfg(feature = "tiforth")]
@@ -514,6 +555,9 @@ impl Operator {
             PhysicalPlan::Limit(_) => Some(Self::Limit),
             PhysicalPlan::HashAgg(_) => Some(Self::HashAgg),
             PhysicalPlan::StreamAgg(_) => Some(Self::StreamAgg),
+            PhysicalPlan::Sort(_) => Some(Self::Sort),
+            PhysicalPlan::TopN(_) => Some(Self::TopN),
+            PhysicalPlan::Window(_) => Some(Self::Window),
             _ => None,
         }
     }
@@ -542,11 +586,12 @@ impl Operator {
         match self {
             Self::Selection => "R19",
             Self::Projection => "R18",
-            Self::Limit => "R44",
+            Self::Limit | Self::Sort | Self::TopN => "R44",
             Self::HashAgg => "R38",
             Self::HashJoin => "R41",
             Self::MergeJoin => "R52",
             Self::StreamAgg => "R37",
+            Self::Window => "R46",
         }
     }
 }
@@ -572,6 +617,9 @@ struct Cutter<'a> {
     /// native builder builds after its SelectLock does (Go
     /// `executorBuilder.hasLock`).
     locked: std::cell::Cell<bool>,
+    /// Whether the data source of the Shuffle whose worker it visits is
+    /// decided.
+    source_closed: std::cell::Cell<bool>,
 }
 
 /// A segment the cut is building: bound members over a native input, or
@@ -590,6 +638,23 @@ struct Open {
     /// Why its root did not join the segment below it into one chain, when
     /// it starts over one ([`CHAIN_CUTS`]).
     cut: Option<&'static str>,
+    lanes: Lanes,
+}
+
+/// Where the root of an [`Open`] stands to a Shuffle among its members.
+#[cfg(feature = "tiforth")]
+#[derive(Clone, Default)]
+enum Lanes {
+    /// It has none, or a stage above it.
+    #[default]
+    None,
+    /// Below its Sort, which splits the rows by these columns among so many
+    /// tasks.
+    Below(Vec<usize>, NonZeroUsize),
+    /// In its workers. Each is a task, and has the rows of its keys in order.
+    Within,
+    /// Above it: the rows of the tasks come in no order.
+    Above,
 }
 
 /// The causes a segment over another one records where the two could not
@@ -597,14 +662,17 @@ struct Open {
 /// (`segment_cut`):
 ///
 /// - `segment.chain_tasks`: a Limit or a StreamAgg over a Projection of
-///   several tasks, such a Projection over a Limit or a StreamAgg, or a
-///   HashAgg of several input tasks over a Limit. The tasks would pass
+///   several tasks, such a Projection over a Limit, a StreamAgg or a Sort, or
+///   a HashAgg of several input tasks over a Limit. The tasks would pass
 ///   their rows on in no order, and TiForth's Limit counts rows, and its
 ///   StreamAgg closes groups, as they come; one task would take the native
-///   workers' parallelism away. Also a Projection of more tasks than probe
-///   the join below it, or a HashAgg of other input tasks: they would run on
-///   the probe's. And a Projection of more tasks than read the side of the
-///   join it is on.
+///   workers' parallelism away. Or an aggregate over another one that hands
+///   up its result on other tasks than the upper one reads it on. Also a
+///   Projection of more tasks than probe the join below it, or a HashAgg of
+///   other input tasks: they would run on the probe's. And a Projection of
+///   more tasks than read the side of the join it is on.
+///   Or a Window over a member of several tasks, except in the workers of a
+///   Shuffle.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
 /// - `segment.chain_session`: a Projection that depends on a session effect
@@ -618,17 +686,24 @@ struct Open {
 ///   join below it, nor several tasks that read a side of one. A HashJoin
 ///   reads its sides at once: the session effects of a member on one stay in
 ///   its own segment.
-/// - `segment.chain_shape`: an aggregate over another one's result, or a
-///   StreamAgg or a Limit over a join: the join's run goes on reading while
-///   they hand up rows, and the native Limit stops reading the join once it
-///   has its rows. Also a join over a segment of other members than
-///   Selections and Projections.
+/// - `segment.chain_shape`: a StreamAgg, a Window or a Limit over a join: the
+///   join's run goes on reading while they hand up rows, and the native Limit
+///   stops reading the join once it has its rows. Also a join over a segment
+///   of other members than Selections and Projections.
+/// - `segment.chain_prefix`: a TopN over a prefix index stops its input
+///   itself.
+/// - `segment.chain_rows`: a Sort, a TopN, a Window or a Limit over such ones
+///   alone. Each hands up its input's cells out of the host's own chunks
+///   (docs/requirements.md#declared-not-null-at-host-receipt), and in one
+///   segment they would hand them up no cheaper.
 #[cfg(feature = "tiforth")]
-pub(super) const CHAIN_CUTS: [&str; 4] = [
+pub(super) const CHAIN_CUTS: [&str; 6] = [
     "segment.chain_tasks",
     "segment.chain_declaration",
     "segment.chain_session",
     "segment.chain_shape",
+    "segment.chain_prefix",
+    "segment.chain_rows",
 ];
 
 /// How a node meets the segment below it.
@@ -679,10 +754,17 @@ enum BoundMember {
         offset: u64,
         count: u64,
     },
-    Aggregate(tiforth_sql_count::PlannedAggregate),
+    /// A Shuffle and the workers it has, or its receiver.
+    Shuffle(Option<usize>),
+    /// An aggregate, or a Sort, a TopN or a Window over another member.
+    Stage(tiforth_sql_count::PlannedStage),
     /// The lowest member of its segment, over two native inputs.
     /// A HashJoin or a MergeJoin.
     Join(Box<PlannedJoin>),
+    /// A Sort or a TopN over the segment's native input.
+    Sort(tiforth_sort::PlannedSort),
+    /// A Window over the segment's native input.
+    Window(tiforth_window::PlannedWindow),
 }
 
 /// What the cut decides for one capable node.
@@ -699,6 +781,20 @@ enum Decision {
         output: Option<tiforth_sql_projection::MemberOutput>,
         cut: Option<&'static str>,
     },
+}
+
+#[cfg(feature = "tiforth")]
+impl BoundMember {
+    /// It as a stage, which other members can stand above; `None` for one
+    /// that is a pipe, and for a Sort, a TopN or a Window that stays alone.
+    fn stage(&self) -> Option<&tiforth_sql_count::PlannedStage> {
+        match self {
+            Self::Stage(stage) => Some(stage),
+            Self::Sort(sort) => sort.stage(),
+            Self::Window(window) => window.stage(),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(feature = "tiforth")]
@@ -728,62 +824,84 @@ impl Open {
         self.output.is_none().then_some("segment.chain_declaration")
     }
 
-    /// The members a member over them joins into one fragment: those above
-    /// its aggregate or, without one, its join.
-    fn fragment(&self) -> &[Member] {
-        let below = self.members.iter().rposition(|member| {
+    /// Makes `member`, which hands up `output`, its root.
+    fn push(&mut self, member: Member, output: Option<tiforth_sql_projection::MemberOutput>) {
+        self.lanes = match (std::mem::take(&mut self.lanes), member.bound.stage()) {
+            (Lanes::Below(..), _) => Lanes::Within,
+            (Lanes::Above, Some(_)) => Lanes::None,
+            (lanes, _) => lanes,
+        };
+        self.members.push(member);
+        self.output = output;
+    }
+
+    /// Its members above the last one that is `below`.
+    fn above(&self, below: impl Fn(&BoundMember) -> bool) -> &[Member] {
+        let last = self.members.iter().rposition(|member| below(&member.bound));
+        &self.members[last.map_or(0, |at| at + 1)..]
+    }
+
+    /// Whether each member hands up the cells of its input.
+    fn keeps_rows(&self) -> bool {
+        self.members.iter().all(|member| {
             matches!(
                 member.bound,
-                BoundMember::Aggregate(_) | BoundMember::Join(_)
+                BoundMember::Sort(_) | BoundMember::Window(_) | BoundMember::Limit { .. }
             )
-        });
-        &self.members[below.map_or(0, |at| at + 1)..]
+        })
     }
 
-    fn aggregate(&self) -> Option<&tiforth_sql_count::PlannedAggregate> {
-        self.members
-            .iter()
-            .rev()
-            .find_map(|member| match &member.bound {
-                BoundMember::Aggregate(aggregate) => Some(aggregate),
-                _ => None,
-            })
+    /// The members a member over them joins into one fragment: those above
+    /// its top stage or, without one, its join.
+    fn fragment(&self) -> &[Member] {
+        self.above(|member| member.stage().is_some() || matches!(member, BoundMember::Join(_)))
     }
 
-    fn has_aggregate(&self) -> bool {
-        self.aggregate().is_some()
+    /// Its top stage.
+    fn stage(&self) -> Option<&tiforth_sql_count::PlannedStage> {
+        (self.members.iter().rev()).find_map(|member| member.bound.stage())
     }
 
     /// The tasks a member over it runs on, where they are the probe tasks of
     /// its join.
-    fn probe_tasks(&self) -> Option<std::num::NonZeroUsize> {
+    fn probe_tasks(&self) -> Option<NonZeroUsize> {
         match self.members.first() {
             Some(Member {
                 bound: BoundMember::Join(join),
                 ..
-            }) if !self.has_aggregate() => Some(join.probe_tasks()),
+            }) if self.stage().is_none() => Some(join.probe_tasks()),
             _ => None,
         }
     }
 
-    /// Whether its aggregate is a StreamAgg, which hands up groups while it
-    /// reads.
-    fn has_stream_agg(&self) -> bool {
-        self.aggregate().is_some_and(|below| below.is_stream())
+    /// Whether its top stage is a StreamAgg or a Window, which hands up rows
+    /// while it reads.
+    fn streams(&self) -> bool {
+        self.stage().is_some_and(|below| below.is_stream())
+    }
+
+    /// Whether the rows of its top member are in the order a StreamAgg, a
+    /// Sort or a TopN gave them, or a Limit counted them in, that several
+    /// tasks would lose.
+    fn is_ordered(&self) -> bool {
+        match self.stage() {
+            Some(_) if !matches!(self.lanes, Lanes::None) => false,
+            Some(below) => below.is_stream() || below.is_order(),
+            None => self.has_limit(),
+        }
     }
 
     /// Whether a member evaluates session effects while the segment hands up
-    /// rows: a HashAgg has read its whole input before.
+    /// rows: a HashAgg, a Sort and a TopN have read their whole input before.
     fn has_session_effects(&self) -> bool {
-        let running = if self.has_stream_agg() {
-            &self.members[..]
-        } else {
-            self.fragment()
-        };
-        running.iter().any(|member| match &member.bound {
-            BoundMember::Projection { binding, .. } => !binding.can_reopen(),
-            _ => false,
-        })
+        let reads_all =
+            |member: &BoundMember| member.stage().is_some_and(|stage| !stage.is_stream());
+        self.above(reads_all)
+            .iter()
+            .any(|member| match &member.bound {
+                BoundMember::Projection { binding, .. } => !binding.can_reopen(),
+                _ => false,
+            })
     }
 
     /// The bindings of its top fragment's Selections and Projections, from
@@ -828,14 +946,33 @@ impl Open {
         slots
     }
 
-    /// Whether the fragment runs several tasks: a Projection's native
-    /// executor has several workers, and neither a Limit nor an aggregate,
-    /// whose result one task emits, makes it one.
+    /// Whether a segment without a stage runs several tasks: a Projection's
+    /// native executor has several workers, and no Limit makes it one.
     fn several_tasks(&self) -> bool {
-        self.members.iter().any(|member| {
-            matches!(&member.bound, BoundMember::Projection { tasks, .. } if tasks.tasks.get() > 1)
-        }) && !self.has_limit()
-            && !self.has_aggregate()
+        self.stage().is_none() && !self.has_limit() && self.projection_tasks().get() > 1
+    }
+
+    /// The most workers a native executor of its Projections has.
+    fn projection_tasks(&self) -> NonZeroUsize {
+        let tasks = self
+            .members
+            .iter()
+            .filter_map(|member| match &member.bound {
+                BoundMember::Projection { tasks, .. } => Some(tasks.tasks),
+                _ => None,
+            });
+        tasks.max().unwrap_or(NonZeroUsize::MIN)
+    }
+
+    /// The tasks its rows come on, as its driver runs it (`pull_tasks`).
+    fn tasks(&self) -> NonZeroUsize {
+        match self.stage() {
+            Some(below) => below.result_tasks(),
+            None if self.has_limit() || self.bindings().any(|binding| binding.on_one_task()) => {
+                NonZeroUsize::MIN
+            }
+            None => self.probe_tasks().unwrap_or(self.projection_tasks()),
+        }
     }
 }
 
@@ -851,6 +988,9 @@ impl Cutter<'_> {
         if matches!(plan, PhysicalPlan::Lock(_)) {
             self.locked.set(true);
         }
+        if matches!(plan, PhysicalPlan::Shuffle(_)) {
+            return self.visit_shuffle(plan, context);
+        }
         match plan {
             PhysicalPlan::CTE(cte) => {
                 let id = cte.cte.read().unwrap().id_for_storage;
@@ -865,7 +1005,7 @@ impl Cutter<'_> {
                     self.visit_closed(recursive, part)?;
                 }
             }
-            PhysicalPlan::ShuffleReceiver(receiver) => {
+            PhysicalPlan::ShuffleReceiver(receiver) if !self.source_closed.get() => {
                 self.visit_closed(receiver.data_source.as_mut(), self.descend(context))?;
             }
             _ => {}
@@ -893,6 +1033,7 @@ impl Cutter<'_> {
                         reopen: context.reopen,
                         output,
                         cut: None,
+                        lanes: Lanes::None,
                     };
                     return self.join_sides(plan, context, open, opens).map(Some);
                 }
@@ -964,11 +1105,11 @@ impl Cutter<'_> {
                             reopen: context.reopen,
                             output: None,
                             cut,
+                            lanes: Lanes::None,
                         }
                     }
                 };
-                open.members.push(member);
-                open.output = output;
+                open.push(member, output);
                 Ok(Some(open))
             }
         }
@@ -1026,6 +1167,176 @@ impl Cutter<'_> {
         }
         self.close_children(plan, opens);
         Ok(open)
+    }
+
+    /// [`Self::visit`] for the Shuffle `plan`. Where TiForth runs its whole
+    /// worker, that and the Shuffle join the segment its data source roots, or
+    /// start one: the Sort splits the rows, and a worker is a task
+    /// ([`Lanes`]). Else the Shuffle runs natively, over the segments in its
+    /// workers.
+    fn visit_shuffle(
+        &self,
+        plan: &mut PhysicalPlan,
+        context: Context,
+    ) -> Result<Option<Open>, DriverError> {
+        let below = self.descend(context);
+        let lanes = self.lanes_of(plan, context);
+        if let Some(lanes) = lanes {
+            let mut source = match receiver_mut(&mut plan.base_mut().children_mut()[0]) {
+                Some(source) => self.visit(source, below)?,
+                None => None,
+            };
+            if let Some(open) = self.join_shuffle(plan, lanes, context, &mut source)? {
+                return Ok(Some(open));
+            }
+            let closed = receiver_mut(&mut plan.base_mut().children_mut()[0]).zip(source);
+            if let Some((root, open)) = closed {
+                self.close(root, open);
+            }
+        }
+        // The data source is decided.
+        let outer = self.source_closed.replace(lanes.is_some());
+        let visited = (plan.base_mut().children_mut().iter_mut())
+            .try_for_each(|worker| self.visit_closed(worker, below));
+        self.source_closed.set(outer);
+        visited?;
+        let native = |reason, cause| TiForthMark::Native {
+            reason,
+            cause: tiforth_routes::Cause::Borrowed(cause),
+            cut: self.cut.clone(),
+        };
+        plan.base_mut().tiforth = match (self.deferred, self.inputs.switch, lanes) {
+            (true, _, _) => TiForthMark::Unplanned,
+            (_, false, _) => native(SWITCH_OFF, ""),
+            (_, _, None) => native("R44", "shuffle.no_route"),
+            _ => native("R44", "shuffle.worker"),
+        };
+        Ok(None)
+    }
+
+    /// The workers of the Shuffle `plan`, in `context`, as tasks of a segment; `None`
+    /// where TiForth has no Shuffle.
+    fn lanes_of(&self, plan: &PhysicalPlan, context: Context) -> Option<NonZeroUsize> {
+        let PhysicalPlan::Shuffle(shuffle) = plan else {
+            return None;
+        };
+        // Its run has several tasks, as a HashAgg's.
+        let runs = context.entry && matches!(context.reopen, None | Some(Reopen::ApplyInner));
+        let decides = !self.deferred && self.inputs.switch;
+        // The planner gives a MergeJoin's two Sorts to one Shuffle.
+        let splits = shuffle.splitter_type == PartitionSplitterType::Hash
+            && shuffle.by_item_arrays.len() == 1;
+        (runs && decides && splits)
+            .then(|| NonZeroUsize::new(shuffle.concurrency))
+            .flatten()
+    }
+
+    /// The Shuffle `plan` of `lanes` workers, and those, over `source`, the
+    /// segment its data source roots, if any. `None` where a member stays out,
+    /// and `source` as it was.
+    fn join_shuffle(
+        &self,
+        plan: &PhysicalPlan,
+        lanes: NonZeroUsize,
+        context: Context,
+        source: &mut Option<Open>,
+    ) -> Result<Option<Open>, DriverError> {
+        // The worker, from its root down to the receiver.
+        let mut nodes = vec![only_child(plan)?];
+        while !matches!(nodes[nodes.len() - 1], PhysicalPlan::ShuffleReceiver(_)) {
+            nodes.push(only_child(nodes[nodes.len() - 1])?);
+        }
+        let receiver = nodes[nodes.len() - 1];
+        let input = meta(self.ctx, receiver, executor_schema(receiver)?);
+        let mut open = source.take().unwrap_or_else(|| Open {
+            members: Vec::new(),
+            sides: Default::default(),
+            reopen: context.reopen,
+            output: tiforth_sql_projection::MemberOutput::of_input(
+                input.schema(),
+                input.ret_field_types(),
+            ),
+            cut: None,
+            lanes: Lanes::None,
+        });
+        let before = (open.members.len(), open.output.clone(), open.lanes.clone());
+        if self.join_workers(plan, &nodes, lanes, context, &input, &mut open)? {
+            return Ok(Some(open));
+        }
+        open.members.truncate(before.0);
+        (open.output, open.lanes) = (before.1, before.2);
+        *source = (before.0 > 0).then_some(open);
+        Ok(None)
+    }
+
+    /// Whether `nodes`, the worker of the Shuffle `plan` from its root down to
+    /// its receiver, whose output is `input`, and the Shuffle joined `open`.
+    fn join_workers(
+        &self,
+        plan: &PhysicalPlan,
+        nodes: &[&PhysicalPlan],
+        lanes: NonZeroUsize,
+        context: Context,
+        input: &ExecutorMeta,
+        open: &mut Open,
+    ) -> Result<bool, DriverError> {
+        let PhysicalPlan::Shuffle(shuffle) = plan else {
+            return Ok(false);
+        };
+        let keys = self.expressions(&shuffle.by_item_arrays[0], input.schema())?;
+        let slot = |key: &Expression| match key {
+            Expression::Column(column) => usize::try_from(column.index).ok(),
+            _ => None,
+        };
+        let Some(keys) = keys.iter().map(slot).collect() else {
+            return Ok(false);
+        };
+        let shuffle = |plan: &PhysicalPlan, workers| Member {
+            plan_id: plan.id(),
+            bound: BoundMember::Shuffle(workers),
+        };
+        let Some((receiver, workers)) = nodes.split_last() else {
+            return Ok(false);
+        };
+        open.push(shuffle(receiver, None), open.output.clone());
+        open.lanes = Lanes::Below(keys, lanes);
+        for node in workers.iter().rev() {
+            let Some(operator) = Operator::of(node) else {
+                return Ok(false);
+            };
+            // Any other would run once in each worker, not on all its rows.
+            let splits = matches!(open.lanes, Lanes::Below(..));
+            let runs = match operator {
+                Operator::Sort => splits,
+                Operator::Window
+                | Operator::StreamAgg
+                | Operator::Projection
+                | Operator::Selection => !splits,
+                _ => false,
+            };
+            if !runs {
+                return Ok(false);
+            }
+            let child = only_child(node)?;
+            let input = meta(self.ctx, child, executor_schema(child)?);
+            let (joined, _) = tiforth_routes::noted(|| {
+                let joined = self.chain(node, operator, context, open, &input);
+                // The native binding of a worker that stays out notes its own.
+                tiforth_routes::forget();
+                joined
+            });
+            let Join::Chained(bound) = joined? else {
+                return Ok(false);
+            };
+            let member = Member {
+                plan_id: node.id(),
+                bound: bound.member,
+            };
+            open.push(member, bound.output);
+        }
+        open.push(shuffle(plan, Some(lanes.get())), open.output.clone());
+        open.lanes = Lanes::Above;
+        Ok(true)
     }
 
     /// [`Self::visit`] for a plan nothing above it joins.
@@ -1096,6 +1407,9 @@ impl Cutter<'_> {
                 | PhysicalPlan::Limit(_)
                 | PhysicalPlan::HashAgg(_)
                 | PhysicalPlan::StreamAgg(_)
+                | PhysicalPlan::Sort(_)
+                | PhysicalPlan::TopN(_)
+                | PhysicalPlan::Window(_)
                 | PhysicalPlan::MaxOneRow(_) => true,
                 // The join closes both children and opens them again.
                 PhysicalPlan::HashJoin(join) => {
@@ -1318,7 +1632,12 @@ impl Cutter<'_> {
         // The output it hands a member above it: over its child's output
         // as natively read (a Selection or a Limit passes it on).
         let output = match &mut member {
-            BoundMember::Aggregate(aggregate) => self.aggregate_output(plan, aggregate)?,
+            BoundMember::Stage(aggregate) => self.aggregate_output(plan, aggregate)?,
+            BoundMember::Sort(sort) if sort.stage().is_none() => None,
+            BoundMember::Window(window) => match window.stage() {
+                Some(stage) => self.aggregate_output(plan, stage)?,
+                None => None,
+            },
             member => tiforth_sql_projection::MemberOutput::of_input(
                 input.schema(),
                 input.ret_field_types(),
@@ -1341,7 +1660,7 @@ impl Cutter<'_> {
     fn aggregate_output(
         &self,
         plan: &PhysicalPlan,
-        aggregate: &tiforth_sql_count::PlannedAggregate,
+        aggregate: &tiforth_sql_count::PlannedStage,
     ) -> Result<Option<tiforth_sql_projection::MemberOutput>, DriverError> {
         Ok(aggregate.output(&meta(self.ctx, plan, executor_schema(plan)?)))
     }
@@ -1357,10 +1676,21 @@ impl Cutter<'_> {
         open: &Open,
         input: &ExecutorMeta,
     ) -> Result<Join, DriverError> {
+        let limits = operator == Operator::Limit && open.stage().is_none();
+        let keeps_rows = matches!(
+            operator,
+            Operator::Sort | Operator::TopN | Operator::Window | Operator::Limit
+        );
+        if keeps_rows && !limits && open.keeps_rows() {
+            return Ok(Join::Cut("segment.chain_rows"));
+        }
+        if matches!(operator, Operator::Sort | Operator::TopN) {
+            return self.chain_sort(plan, open, input);
+        }
+        if operator == Operator::Window {
+            return self.chain_window(plan, open, input);
+        }
         if matches!(operator, Operator::HashAgg | Operator::StreamAgg) {
-            if open.has_aggregate() {
-                return Ok(Join::Cut("segment.chain_shape"));
-            }
             if operator == Operator::StreamAgg {
                 if open.probe_tasks().is_some() {
                     return Ok(Join::Cut("segment.chain_shape"));
@@ -1441,7 +1771,7 @@ impl Cutter<'_> {
         // Selection's chunks, or the StreamAgg's, as the native one hands
         // them up: a lone Selection stays native (R20), and the Projection
         // binds alone over it.
-        if !reopens && (selection || open.has_stream_agg()) {
+        if !reopens && (selection || open.streams()) {
             return Ok(if selection && open.members.len() == 1 {
                 Join::Demoted("R20", "selection.kept_under_session_projection")
             } else {
@@ -1450,7 +1780,7 @@ impl Cutter<'_> {
         }
         if one_task
             && open
-                .aggregate()
+                .stage()
                 .is_some_and(|below| below.result_tasks().get() > 1)
         {
             return Ok(Join::Cut("segment.chain_session"));
@@ -1466,8 +1796,7 @@ impl Cutter<'_> {
         }
         if let BoundMember::Projection { binding, tasks, .. } = &member {
             // The Limits over a HashAgg count its groups, in any order.
-            let ordered = open.has_stream_agg() || (open.has_limit() && !open.has_aggregate());
-            if tasks.tasks.get() > 1 && !binding.on_one_task() && ordered {
+            if tasks.tasks.get() > 1 && !binding.on_one_task() && open.is_ordered() {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
         }
@@ -1480,8 +1809,106 @@ impl Cutter<'_> {
         }))
     }
 
-    /// The aggregate `plan` over the members of `open`, which become its
-    /// input pipes, as [`Self::chain`].
+    /// The Window `plan` over the members of `open`, as [`Self::chain`]: it
+    /// reads their rows in order, on one task, or in the workers of a Shuffle.
+    fn chain_window(
+        &self,
+        plan: &PhysicalPlan,
+        open: &Open,
+        input: &ExecutorMeta,
+    ) -> Result<Join, DriverError> {
+        if open.probe_tasks().is_some() {
+            return Ok(Join::Cut("segment.chain_shape"));
+        }
+        let (tasks, within) = (open.tasks(), matches!(open.lanes, Lanes::Within));
+        if open.several_tasks() || (tasks.get() > 1 && !within) {
+            return Ok(Join::Cut("segment.chain_tasks"));
+        }
+        let Some(declared) = open.output.clone() else {
+            return Ok(Join::Cut("segment.chain_declaration"));
+        };
+        let Some(stage) = self.bind_window(plan, input, declared)? else {
+            return Ok(Join::Cut("segment.chain_declaration"));
+        };
+        let stage = stage.on_lanes(tasks);
+        let output = self.aggregate_output(plan, &stage)?;
+        Ok(Join::Chained(Bound {
+            member: BoundMember::Stage(stage),
+            join: true,
+            output,
+            cut: None,
+        }))
+    }
+
+    /// The Window `plan` over `declared`, the rows its child of the output
+    /// `input` hands it.
+    fn bind_window(
+        &self,
+        plan: &PhysicalPlan,
+        input: &ExecutorMeta,
+        declared: tiforth_sql_projection::MemberOutput,
+    ) -> Result<Option<tiforth_sql_count::PlannedStage>, DriverError> {
+        let (schema, native) = (input.schema(), input.ret_field_types());
+        tiforth_sql_count::plan_window(plan, schema, native, declared, self.ctx)
+    }
+
+    /// The Sort or TopN `plan` over the members of `open`, as
+    /// [`Self::chain`]: it reads its whole input on the tasks they run on.
+    fn chain_sort(
+        &self,
+        plan: &PhysicalPlan,
+        open: &Open,
+        input: &ExecutorMeta,
+    ) -> Result<Join, DriverError> {
+        // It stops its input itself (`tiforth_sort`).
+        if matches!(plan, PhysicalPlan::TopN(topn) if topn.prefix_col.is_some()) {
+            return Ok(Join::Cut("segment.chain_prefix"));
+        }
+        let Some(declared) = &open.output else {
+            return Ok(Join::Cut("segment.chain_declaration"));
+        };
+        let keys = self.sort_keys(plan, input)?;
+        let schema = executor_schema(plan)?;
+        let (tasks, lanes) = match &open.lanes {
+            Lanes::Below(columns, lanes) => (open.tasks(), Some((columns.as_slice(), *lanes))),
+            _ => (open.tasks(), None),
+        };
+        let bound = tiforth_sort::plan_over(plan, &schema, &keys, input, declared, tasks, lanes);
+        let Some((stage, output)) = bound else {
+            return Ok(Join::Cut("segment.chain_declaration"));
+        };
+        Ok(Join::Chained(Bound {
+            member: BoundMember::Stage(stage),
+            join: true,
+            output: Some(output),
+            cut: None,
+        }))
+    }
+
+    /// The keys of the Sort or TopN `plan`, resolved against its child's
+    /// output `input`, each with whether it is descending.
+    fn sort_keys(
+        &self,
+        plan: &PhysicalPlan,
+        input: &ExecutorMeta,
+    ) -> Result<Vec<(Expression, bool)>, DriverError> {
+        let items = match plan {
+            PhysicalPlan::Sort(sort) => &sort.by_items,
+            PhysicalPlan::TopN(topn) => &topn.by_items,
+            _ => {
+                let text = "a TiForth order is no Sort and no TopN";
+                return Err(crate::ExecError::internal(text).into());
+            }
+        };
+        let keys: Vec<Expression> = items.iter().map(|item| item.expr.clone()).collect();
+        let keys = self.expressions(&keys, input.schema())?;
+        let descending = items.iter().map(|item| item.desc);
+        Ok(keys.into_iter().zip(descending).collect())
+    }
+
+    /// The aggregate `plan` over the members of `open`, as [`Self::chain`]:
+    /// those above the top stage of `open`, or all of them without one,
+    /// become its input pipes.
     fn chain_aggregate(
         &self,
         plan: &PhysicalPlan,
@@ -1491,16 +1918,24 @@ impl Cutter<'_> {
         let Some(declared) = open.output.clone() else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
-        let Some(aggregate) = self.bind_aggregate(plan, input, Some(declared))? else {
+        let Some(mut aggregate) = self.bind_aggregate(plan, input, Some(declared))? else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
-        if let Some(probe_tasks) = open.probe_tasks() {
-            if aggregate.input_tasks() != probe_tasks {
-                return Ok(Join::Cut("segment.chain_tasks"));
-            }
+        if matches!(open.lanes, Lanes::Within) {
+            aggregate = aggregate.on_lanes(open.tasks());
+        }
+        // The tasks that emit the result of the one below, or that probe the
+        // join below, read it for this one.
+        let below = open.stage().map(|below| below.result_tasks());
+        if below
+            .or(open.probe_tasks())
+            .is_some_and(|tasks| tasks != aggregate.input_tasks())
+        {
+            return Ok(Join::Cut("segment.chain_tasks"));
         }
         if aggregate.input_tasks().get() > 1 {
-            if open.has_limit() {
+            // The Limits over a HashAgg count its groups, in any order.
+            if open.has_limit() && open.stage().is_none() {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
             // TiForth runs such a member on one task only, which its own
@@ -1511,7 +1946,7 @@ impl Cutter<'_> {
         }
         let output = self.aggregate_output(plan, &aggregate)?;
         Ok(Join::Chained(Bound {
-            member: BoundMember::Aggregate(aggregate),
+            member: BoundMember::Stage(aggregate),
             join: true,
             output,
             cut: None,
@@ -1525,7 +1960,7 @@ impl Cutter<'_> {
         plan: &PhysicalPlan,
         input: &ExecutorMeta,
         member: Option<tiforth_sql_projection::MemberOutput>,
-    ) -> Result<Option<tiforth_sql_count::PlannedAggregate>, DriverError> {
+    ) -> Result<Option<tiforth_sql_count::PlannedStage>, DriverError> {
         tiforth_sql_count::plan_aggregate(
             plan,
             input.schema(),
@@ -1653,7 +2088,15 @@ impl Cutter<'_> {
             }
             (Operator::HashAgg | Operator::StreamAgg, _) => self
                 .bind_aggregate(plan, input, None)?
-                .map(BoundMember::Aggregate),
+                .map(BoundMember::Stage),
+            (Operator::Window, _) => {
+                tiforth_window::plan(plan, input, self.ctx)?.map(BoundMember::Window)
+            }
+            (Operator::Sort | Operator::TopN, _) => {
+                let keys = self.sort_keys(plan, input)?;
+                let schema = executor_schema(plan)?;
+                tiforth_sort::plan(plan, &schema, &keys, input).map(BoundMember::Sort)
+            }
             _ => None,
         })
     }
@@ -1699,7 +2142,7 @@ impl Cutter<'_> {
         root.base_mut().tiforth = TiForthMark::Root(Arc::new(segment));
         let mut node = root;
         for _ in 1..count {
-            node = &mut node.base_mut().children_mut()[0];
+            node = input_mut(node);
             node.base_mut().tiforth = TiForthMark::Member { root: root_id };
         }
         for (side, count) in sides
@@ -1719,8 +2162,8 @@ impl Cutter<'_> {
 
 /// The output the bound fragment member `member`, `plan`'s, hands the member
 /// above it, over `read`, the output it reads, of its child's schema
-/// `input`: a Selection passes it on, a Limit the columns its plan names,
-/// and a Projection declares its own.
+/// `input`: a Selection passes it on, a Limit or a TopN the columns its plan
+/// names, and a Projection declares its own.
 #[cfg(feature = "tiforth")]
 fn handed_up(
     plan: &PhysicalPlan,
@@ -1728,9 +2171,9 @@ fn handed_up(
     input: &Schema,
     read: tiforth_sql_projection::MemberOutput,
 ) -> Option<tiforth_sql_projection::MemberOutput> {
-    match member {
-        BoundMember::Projection { binding, .. } => binding.declare_output(plan),
-        BoundMember::Limit { .. } => {
+    match (member, plan) {
+        (BoundMember::Projection { binding, .. }, _) => binding.declare_output(plan),
+        (_, PhysicalPlan::Limit(_) | PhysicalPlan::TopN(_)) => {
             let output = executor_schema(plan).ok()?;
             match tiforth_sql_projection::limit_columns(&output, input)? {
                 Some(columns) => read.limited(&columns),
@@ -1788,7 +2231,10 @@ fn projection_tasks(
 #[cfg(feature = "tiforth")]
 fn down(mut plan: &PhysicalPlan, count: usize) -> &PhysicalPlan {
     for _ in 0..count {
-        plan = &plan.children()[0];
+        plan = match plan {
+            PhysicalPlan::ShuffleReceiver(receiver) => &receiver.data_source,
+            plan => &plan.children()[0],
+        };
     }
     plan
 }
@@ -1798,7 +2244,7 @@ fn down(mut plan: &PhysicalPlan, count: usize) -> &PhysicalPlan {
 fn chain_nodes(root: &PhysicalPlan, count: usize) -> Result<Vec<&PhysicalPlan>, DriverError> {
     let mut nodes = vec![root];
     for _ in 1..count {
-        let below = only_child(nodes[nodes.len() - 1])?;
+        let below = input_of(nodes[nodes.len() - 1])?;
         nodes.push(below);
     }
     Ok(nodes)
@@ -1838,12 +2284,15 @@ impl Segment {
         members.reverse();
         sides.iter_mut().for_each(|side| side.reverse());
         let lowest = down(root, members.len() - 1);
-        let inputs = lowest
-            .children()
-            .iter()
-            .enumerate()
-            .map(|(side, child)| down(child, sides.get(side).map_or(0, Vec::len)).id())
-            .collect();
+        let inputs = match lowest {
+            PhysicalPlan::ShuffleReceiver(receiver) => vec![receiver.data_source.id()],
+            lowest => lowest
+                .children()
+                .iter()
+                .enumerate()
+                .map(|(side, child)| down(child, sides.get(side).map_or(0, Vec::len)).id())
+                .collect(),
+        };
         Self {
             root: root.id(),
             members,
@@ -1896,11 +2345,18 @@ impl Segment {
                     tasks,
                     ..
                 } => projection_tasks(node, ctx, *workers_allowed) != *tasks,
-                BoundMember::Aggregate(aggregate) => aggregate.stale_tasks(node, ctx)?,
+                BoundMember::Stage(stage) => stage.stale_tasks(node, ctx)?,
                 BoundMember::Join(bound) => {
                     JoinNode::of(node, ctx).is_none_or(|join| bound.stale(join))
                 }
-                BoundMember::Selection(_) | BoundMember::Limit { .. } => false,
+                BoundMember::Shuffle(workers) => matches!(
+                    node,
+                    PhysicalPlan::Shuffle(shuffle) if Some(shuffle.concurrency) != *workers
+                ),
+                BoundMember::Selection(_)
+                | BoundMember::Limit { .. }
+                | BoundMember::Sort(_)
+                | BoundMember::Window(_) => false,
             };
             if stale {
                 return Ok(true);
@@ -1910,7 +2366,7 @@ impl Segment {
     }
 
     /// The members of a fragment segment with their bindings, root first;
-    /// `None` for one with an aggregate or a join.
+    /// `None` for one with a stage or a join.
     fn fragment<'a>(
         &'a self,
         root: &'a PhysicalPlan,
@@ -1932,8 +2388,11 @@ impl Segment {
                 BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
                     Some((node, Some(binding)))
                 }
-                BoundMember::Limit { .. } => Some((node, None)),
-                BoundMember::Aggregate(_) | BoundMember::Join(_) => None,
+                BoundMember::Limit { .. } | BoundMember::Shuffle(_) => Some((node, None)),
+                BoundMember::Stage(_)
+                | BoundMember::Sort(_)
+                | BoundMember::Window(_)
+                | BoundMember::Join(_) => None,
             })
             .collect()
     }
@@ -1972,8 +2431,11 @@ impl std::fmt::Debug for Member {
             BoundMember::Limit { offset, count } => {
                 member.field("offset", offset).field("count", count)
             }
-            BoundMember::Aggregate(aggregate) => member.field("aggregate", aggregate),
+            BoundMember::Shuffle(workers) => member.field("shuffle", workers),
+            BoundMember::Stage(stage) => member.field("stage", stage),
             BoundMember::Join(join) => member.field("join", join),
+            BoundMember::Sort(sort) => member.field("sort", sort),
+            BoundMember::Window(window) => member.field("window", window),
         };
         member.finish()
     }
@@ -2035,49 +2497,40 @@ pub(super) fn lower(
     let chain = nodes.len() - usize::from(join.is_some());
     let input_plan = match join {
         Some(_) => lowest,
-        None => only_child(lowest)?,
+        None => input_of(lowest)?,
     };
-    let aggregate =
-        segment
-            .members
-            .iter()
-            .enumerate()
-            .find_map(|(at, member)| match &member.bound {
-                BoundMember::Aggregate(aggregate) => Some((at, aggregate)),
-                _ => None,
-            });
     // Each member's edge, as its parent hands it, and that of `input_plan`.
     let mut edges = vec![edge];
     for (at, parent) in nodes[..chain].iter().copied().enumerate() {
         let child = nodes.get(at + 1).copied().unwrap_or(input_plan);
         let above = edges[at];
-        let (role, routes) = match (parent, aggregate) {
+        let (role, routes) = match parent {
             // The aggregate reads its reader itself, on an edge that grants
             // it no route; any other child is built on the HashAgg's own
             // child edge.
-            (PhysicalPlan::HashAgg(_), Some(_))
-                if matches!(child, PhysicalPlan::TableReader(_)) =>
-            {
+            PhysicalPlan::HashAgg(_) if matches!(child, PhysicalPlan::TableReader(_)) => {
                 (Role::RouteReader, RouteSet::EMPTY)
             }
-            (PhysicalPlan::HashAgg(agg), _) => (
+            PhysicalPlan::HashAgg(agg) => (
                 Role::HashAggChild {
                     parallel: native_hash_agg_workers(&agg.agg_funcs, ctx).is_some(),
                 },
                 state.routes_at(&above),
             ),
+            // As in the native Shuffle.
+            PhysicalPlan::ShuffleReceiver(_) => (Role::ShuffleSource, state.routes_at(&above)),
             _ => (Role::Child, state.routes_at(&above)),
         };
         edges.push(child_edge(parent, child, role, above, routes));
     }
     let input_edge = edges[chain];
     let reopen = segment.reopen;
-    let fragment = |nodes, members| {
-        Segment::fragment_of(nodes, members)
-            .ok_or_else(|| internal("a TiForth segment holds an unsupported member chain"))
-    };
-    if let (Some(planned), None) = (join, aggregate) {
-        let above = fragment(&nodes[..chain], &segment.members[..chain])?;
+    // The members over the join: without an aggregate, a fragment.
+    let over_join = join.and_then(|planned| {
+        let above = Segment::fragment_of(&nodes[..chain], &segment.members[..chain])?;
+        Some((planned, above))
+    });
+    if let Some((planned, above)) = over_join {
         let join = lower_join(segment, lowest, planned, catalog, ctx, state, input_edge)?;
         return tiforth_sql_projection::hashjoin::lower(
             join,
@@ -2092,10 +2545,7 @@ pub(super) fn lower(
     let scoped = (reopen == Some(Reopen::ApplyInner) && join.is_none())
         .then(|| ctx.clone().with_coprocessor_worker_scope());
     let ctx = scoped.as_ref().unwrap_or(ctx);
-    let Some((at, aggregate)) = aggregate else {
-        let members = segment
-            .fragment(root)
-            .ok_or_else(|| internal("a TiForth segment holds an unsupported member"))?;
+    if let Some(members) = segment.fragment(root) {
         let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
         let reopen = match reopen {
             Some(Reopen::ApplyInner) => Some(tiforth_sql_projection::FragmentReopen::ApplyInner),
@@ -2117,9 +2567,58 @@ pub(super) fn lower(
             ctx,
             state,
         );
-    };
-    let above = fragment(&nodes[..at], &segment.members[..at])?;
-    let members = fragment(&nodes[at + 1..chain], &segment.members[at + 1..chain])?;
+    }
+    if let [Member {
+        bound: bound @ (BoundMember::Sort(_) | BoundMember::Window(_)),
+        ..
+    }] = segment.members.as_slice()
+    {
+        let child = build_with_state(input_plan, catalog, ctx, state, input_edge)?;
+        return match bound {
+            BoundMember::Window(planned) => {
+                tiforth_window::lower(root, planned, segment.chain_cut, child, ctx, state)
+            }
+            BoundMember::Sort(planned) => {
+                tiforth_sort::lower(root, planned, segment.chain_cut, child, ctx, state)
+            }
+            _ => Err(internal("a TiForth segment of another member")),
+        };
+    }
+    // From the lowest up: each aggregate, Sort or TopN, and the members above it.
+    let mut aggregates: Vec<tiforth_sql_count::SegmentStage<'_>> = Vec::new();
+    let mut members = Vec::new();
+    for (&plan, member) in nodes.iter().zip(&segment.members).rev() {
+        let above = aggregates.last_mut().map(|aggregate| &mut aggregate.above);
+        match &member.bound {
+            BoundMember::Stage(_) | BoundMember::Sort(_) | BoundMember::Window(_) => {
+                let planned = member.bound.stage();
+                aggregates.push(tiforth_sql_count::SegmentStage {
+                    plan,
+                    planned: planned.ok_or_else(|| {
+                        internal("a TiForth Sort, TopN or Window that stays alone")
+                    })?,
+                    above: Vec::new(),
+                });
+            }
+            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
+                above.unwrap_or(&mut members).push((plan, Some(binding)));
+            }
+            BoundMember::Limit { .. } => above.unwrap_or(&mut members).push((plan, None)),
+            // The segment's input.
+            BoundMember::Join(_) => {}
+            BoundMember::Shuffle(workers) => {
+                above.unwrap_or(&mut members).push((plan, None));
+                if let (Some(workers), false) = (*workers, state.untraced) {
+                    register_concurrency_info(ctx, plan, "ShuffleConcurrency", workers);
+                }
+            }
+        }
+    }
+    // A fragment's members are listed root first.
+    members.reverse();
+    for aggregate in &mut aggregates {
+        aggregate.above.reverse();
+    }
     let input = match join {
         Some(planned) => tiforth_sql_count::SegmentInput::Join(lower_join(
             segment, lowest, planned, catalog, ctx, state, input_edge,
@@ -2129,10 +2628,8 @@ pub(super) fn lower(
         )?),
     };
     tiforth_sql_count::lower(
-        nodes[at],
         root,
-        aggregate,
-        &above,
+        &aggregates,
         &members,
         segment.chain_cut,
         input,

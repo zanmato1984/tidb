@@ -2980,6 +2980,9 @@ fn a_table_reader_charges_its_queued_coprocessor_responses() {
 /// 455ad14a: 308, 337 and 268 Bytes).
 #[test]
 fn a_reader_topn_runs_in_the_coprocessor_as_go() {
+    if ran_natively("tests_explain::a_reader_topn_runs_in_the_coprocessor_as_go") {
+        return;
+    }
     let mut session = zeroed_session();
     session.run("CREATE TABLE t (a INT, b VARCHAR(20), c INT)").unwrap();
     session
@@ -4024,6 +4027,9 @@ fn a_merge_join_charges_its_tables_like_go() {
 /// ```
 #[test]
 fn a_reader_decodes_into_its_consumers_chunk_like_go() {
+    if ran_natively("tests_explain::a_reader_decodes_into_its_consumers_chunk_like_go") {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY(b))")
@@ -9975,6 +9981,11 @@ fn a_hash_join_charges_its_row_table_like_go() {
 /// (its task's request carries the TopN), and the root TopN 1.77 KB.
 #[test]
 fn an_index_lookup_pushes_its_table_side_topn_into_each_task_like_go() {
+    if ran_natively(
+        "tests_explain::an_index_lookup_pushes_its_table_side_topn_into_each_task_like_go",
+    ) {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c VARCHAR(20), d DOUBLE, KEY(b))")

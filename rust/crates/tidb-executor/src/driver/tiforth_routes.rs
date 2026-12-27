@@ -183,16 +183,6 @@ pub(super) fn forget() {
 }
 
 #[cfg(feature = "tiforth")]
-/// Runs `build` (a child's build, with route attempts of its own) and keeps
-/// the cause this operator noted before it.
-pub(super) fn keep<R>(build: impl FnOnce() -> R) -> R {
-    let noted = DECLINED.take();
-    let built = build();
-    DECLINED.set(noted);
-    built
-}
-
-#[cfg(feature = "tiforth")]
 fn declined() -> Option<(Option<&'static str>, Cause)> {
     DECLINED.take()
 }
@@ -432,7 +422,6 @@ impl Decisions {
             PhysicalPlan::StreamAgg(_) => Route::StreamAgg,
             PhysicalPlan::Selection(_) => Route::Selection,
             PhysicalPlan::Projection(_) => Route::Projection,
-            PhysicalPlan::Window(_) => Route::Window,
             PhysicalPlan::HashJoin(_) | PhysicalPlan::MergeJoin(_) => Route::HashJoin,
             // No TiForth route exists for this operator: its build arm
             // always constructs the native executor.
@@ -694,7 +683,7 @@ fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
         StreamAgg(_) => "R37",
         HashJoin(_) => "R41",
         Shuffle(_) | Sort(_) | NominalSort(_) | Limit(_) | TopN(_) => "R44",
-        Window(_) => "R45",
+        Window(_) => "R46",
         TableReader(_) | IndexReader(_) | IndexLookUpReader(_) | IndexMergeReader(_)
         | TableScan(_) | IndexScan(_) | TableSample(_) | PointGet(_) | BatchPointGet(_)
         | MemTable(_) | TableDual(_) | UnionScan(_) | Show(_) | ShowDDLJobs(_) | Lock(_)
@@ -1021,15 +1010,10 @@ mod tests {
 
     #[cfg(feature = "tiforth")]
     #[test]
-    fn a_noted_decline_survives_child_builds_and_is_taken_once() {
+    fn a_noted_decline_is_taken_once() {
         let ((), rows) = capture::rows(|| {
             assert_eq!(None::<()>.or_decline("a.first"), None);
             assert_eq!(Ok::<_, ()>(1).or_decline("a.unused"), Some(1));
-            let child = keep(|| {
-                note_as("R24", "child.own");
-                declined()
-            });
-            assert_eq!(child, Some((Some("R24"), Cow::Borrowed("child.own"))));
             assert_eq!(declined(), Some((None, Cow::Borrowed("a.first"))));
             assert_eq!(declined(), None);
             assert_eq!(Err::<(), _>(()).or_decline_as("R16", "budget.x"), None);

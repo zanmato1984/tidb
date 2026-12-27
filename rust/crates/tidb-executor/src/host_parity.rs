@@ -195,8 +195,17 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
     }
     let mut actual = Vec::new();
     let mut witnesses = Vec::new();
-    // The members an aggregate's segment runs below and above it.
+    // What the segments of several stages run.
     let mut members = Vec::new();
+    // How each aggregate runs: a StreamAgg's binding names it.
+    let strategies: HashMap<_, _> = events
+        .iter()
+        .filter_map(|event| {
+            let details = event.strip_prefix("TiForth BP aggregate_strategy=")?;
+            let (strategy, rest) = details.split_once(' ')?;
+            Some((rest.split_once(" aggregate=")?.1, strategy))
+        })
+        .collect();
     for event in events {
         let Some((stage, details)) = event
             .strip_prefix("TiForth experimental SQL ")
@@ -204,74 +213,74 @@ fn check_shared_opens(events: &[String], expected: &[&str], label: &str) -> usiz
         else {
             continue;
         };
-        let id_for = |role: &str, kinds: &[&str]| {
-            let id = details
+        let kind_of = |id: &str, kinds: &[&str]| {
+            let kind = planned.get(id).copied().filter(|kind| kinds.contains(kind));
+            kind.unwrap_or_else(|| {
+                panic!("{label}: {event} does not name a physical {kinds:?} node, {planned:?}")
+            })
+        };
+        let entries = || {
+            details
                 .split_whitespace()
                 .filter_map(|entry| entry.split_once('='))
-                .filter_map(|(key, id)| (key == role).then_some(id))
-                .last()
-                .unwrap_or_else(|| panic!("{label}: missing {role} in {event}"));
-            assert!(
-                planned.get(id).is_some_and(|kind| kinds.contains(kind)),
-                "{label}: {event} does not name a physical {kinds:?} node, {planned:?}"
-            );
-            id
         };
         // The plan nodes a segment runs, from the lowest up: a trace names
         // each by its kind.
-        let nodes: Vec<_> = details
-            .split_whitespace()
-            .filter_map(|entry| entry.split_once('='))
+        let nodes: Vec<_> = entries()
             .filter_map(|(key, id)| {
-                let (name, kinds): (_, &[_]) = match key {
-                    "selection" => ("Selection", &["Selection"]),
-                    "projection" => ("Projection", &["Projection"]),
-                    "limit" => ("Limit", &["Limit"]),
-                    "join" => ("HashJoin", &["HashJoin"]),
+                let kinds: &[_] = match key {
+                    "selection" => &["Selection"],
+                    "projection" => &["Projection"],
+                    "limit" => &["Limit"],
+                    "join" => &["HashJoin"],
+                    "sort" => &["Sort"],
+                    "topn" => &["TopN"],
+                    "window" => &["Window"],
+                    "aggregate" => &["HashAgg", "StreamAgg"],
                     _ => return None,
                 };
-                assert!(
-                    planned.get(id).is_some_and(|kind| kinds.contains(kind)),
-                    "{label}: {event} does not name a physical {kinds:?} node, {planned:?}"
-                );
-                Some((name, id))
+                let kind = match (kind_of(id, kinds), strategies.get(id)) {
+                    ("StreamAgg", Some(&strategy)) => strategy,
+                    (kind, _) => kind,
+                };
+                Some((kind, id))
             })
             .collect();
-        let fragment_root = || {
-            let &(_, root) = nodes
-                .last()
-                .unwrap_or_else(|| panic!("{label}: no member in {event}"));
-            root
-        };
+        let root = entries().rfind(|(key, _)| *key == "root");
         let owner = match stage {
-            // One executor runs the segment, at its root's node. A
-            // StreamAgg's logs its bound operator.
-            "HashAgg" | "OrderedAgg" | "ScalarAgg" => {
-                let (kind, root) = match stage {
-                    "HashAgg" => ("HashAgg", "root"),
-                    _ => ("StreamAgg", "stream"),
-                };
-                id_for("aggregate", &[kind]);
+            // One executor runs the segment, at its root's node.
+            "HashAgg" | "OrderedAgg" | "ScalarAgg" | "Sort" | "TopN" | "Window" => {
+                assert!(
+                    nodes.iter().any(|&(name, _)| name == stage),
+                    "{label}: no {stage} in {event}"
+                );
                 members.extend(nodes.iter().map(|&(name, _)| name));
-                id_for(root, &[kind, "Selection", "Projection", "Limit"])
+                let (_, root) = root.unwrap_or_else(|| panic!("{label}: no root in {event}"));
+                root
             }
             // A chain of members is one stage, which its label names.
-            "Selection" | "Projection" | "FilterProjection" | "Limit" => fragment_root(),
+            "Selection" | "Projection" | "FilterProjection" | "Limit" => {
+                actual.push(stage);
+                let &(_, root) = nodes
+                    .last()
+                    .unwrap_or_else(|| panic!("{label}: no member in {event}"));
+                root
+            }
             _ => panic!("{label}: unknown shared stage {stage}"),
         };
         assert!(
             opened.remove(owner).is_some(),
             "{label}: {stage} at {owner} has no matching successful executor, {events:?}"
         );
-        actual.push(stage);
         witnesses.push((stage, owner));
     }
     for (id, operator) in opened {
-        // Neither the window routes nor a HashJoin log a stage open. The root
-        // of a HashJoin's segment may be a member above the join.
+        // A segment of one of these alone logs no such line. The root of a
+        // HashJoin's segment may be a member above the join.
         let inside = inside.remove(id).unwrap_or_default();
         assert!(
-            ["Window", "HashJoin"].contains(&operator) || inside.contains(&"HashJoin"),
+            ["Sort", "TopN", "Window", "HashJoin"].contains(&operator)
+                || inside.contains(&"HashJoin"),
             "{label}: unaccounted shared executor open {operator} {id}"
         );
         actual.push(operator);

@@ -129,6 +129,7 @@ fn unsupported_input_declarations_stop_before_logical_schema() {
     assert_eq!(check(&dt), Some(true));
 }
 
+#[cfg(test)]
 pub(super) fn input_schema(fields: &[LogicalField<'_>]) -> ArrowSchema {
     ArrowSchema::new(
         fields
@@ -248,15 +249,30 @@ pub(super) struct Binding {
 pub(super) enum Place {
     /// The native input and the host: they are the segment.
     Whole,
-    /// The native input, or the segment's HashJoin, and the segment's
+    /// The native input, or the segment's HashJoin, and its lowest
     /// aggregate, whose input pipes they are; or the native input and the
     /// segment's HashJoin, one of whose sides they are.
     BelowAggregate,
-    /// The segment's aggregate, whose result pipes they are, and the host.
+    /// Two aggregates: pipes from the result of one to the other.
+    BetweenAggregates,
+    /// The segment's top aggregate, whose result pipes they are, and the
+    /// host.
     AboveAggregate,
     /// The segment's HashJoin, whose result pipes they are on its probe
     /// tasks, and the host.
     AboveHashJoin,
+}
+
+impl Place {
+    /// Whether they read an aggregate's result.
+    fn reads_aggregate(self) -> bool {
+        matches!(self, Self::BetweenAggregates | Self::AboveAggregate)
+    }
+
+    /// Whether an aggregate reads what they hand up.
+    fn feeds_aggregate(self) -> bool {
+        matches!(self, Self::BelowAggregate | Self::BetweenAggregates)
+    }
 }
 
 /// A member of a fragment, lowered for one execution.
@@ -296,6 +312,9 @@ enum StageOperator {
         columns: LimitColumns,
     },
     Projection(Arc<BoundProjection>),
+    /// A Shuffle or its receiver, which pass their input on: its Sort splits
+    /// the rows.
+    Shuffle,
 }
 
 /// A Selection's conditions as a plan binds them, and their program. The
@@ -385,6 +404,7 @@ impl StageOperator {
             Self::Selection { .. } => "selection",
             Self::Limit { .. } => "limit",
             Self::Projection { .. } => "projection",
+            Self::Shuffle => "shuffle",
         }
     }
 
@@ -394,6 +414,7 @@ impl StageOperator {
             Self::Selection { .. } => "*executor.SelectionExec",
             Self::Limit { .. } => "*executor.LimitExec",
             Self::Projection { .. } => "*executor.ProjectionExec",
+            Self::Shuffle => "*executor.ShuffleExec",
         }
     }
 
@@ -401,7 +422,7 @@ impl StageOperator {
     fn may_report(&self) -> bool {
         match self {
             Self::Selection(selection) => selection.may_report(),
-            Self::Limit { .. } => false,
+            Self::Limit { .. } | Self::Shuffle => false,
             Self::Projection(projection) => projection.may_report(),
         }
     }
@@ -483,16 +504,24 @@ impl MemberOutput {
             .collect()
     }
 
+    /// The schema of its pages; `None` where TiForth cannot lay them out.
+    pub(super) fn page_schema(&self) -> Option<SchemaRef> {
+        let fields = self.logical_fields();
+        let schema = LogicalSchema::new(&fields).ok()?;
+        schema.with_layouts(&self.layouts).ok().map(page_schema)
+    }
+
+    /// Of each column, whether a member computed it.
+    pub(super) fn computed(&self) -> &[bool] {
+        &self.computed
+    }
+
     /// Whether an aggregate's result pages, of `result`, become these pages
     /// (`members::ResultPages`): a column's layout is this output's, or a
     /// DECIMAL's, which becomes words.
     pub(super) fn reads(&self, result: &ArrowSchema) -> bool {
         let fields = self.logical_fields();
-        let Some(pages) = LogicalSchema::new(&fields)
-            .ok()
-            .and_then(|schema| schema.with_layouts(&self.layouts).ok())
-            .map(page_schema)
-        else {
+        let Some(pages) = self.page_schema() else {
             return false;
         };
         pages.fields().len() == result.fields().len()
@@ -502,6 +531,38 @@ impl MemberOutput {
                         || page.data_type() == result.data_type()
                 },
             )
+    }
+
+    /// The columns of `types`, each with its name, as a member over a native
+    /// executor that hands them up reads them.
+    pub(super) fn of_types(types: &[(String, FieldType)]) -> Option<Self> {
+        let column = |(name, ty): &(String, FieldType)| {
+            let sql_type = field_type(ty).or_decline_as("R24", "input.field_type")?;
+            Some((name.clone(), sql_type))
+        };
+        let mut output = Self {
+            fields: types.iter().map(column).collect::<Option<_>>()?,
+            layouts: Vec::new(),
+            computed: vec![false; types.len()],
+        };
+        let fields = output.logical_fields();
+        output.layouts = page_layouts(LogicalSchema::new(&fields).ok()?);
+        Some(output)
+    }
+
+    /// Its columns, and then those of `more`.
+    pub(super) fn with(&self, more: &Self) -> Self {
+        // No layouts at all are the default ones.
+        let layouts = |output: &Self| {
+            let columns = 0..output.fields.len();
+            let layout = |at| output.layouts.get(at).copied().unwrap_or_default();
+            columns.map(layout).collect::<Vec<_>>()
+        };
+        Self {
+            fields: [&*self.fields, &more.fields].concat(),
+            layouts: [layouts(self), layouts(more)].concat(),
+            computed: [&*self.computed, &more.computed].concat(),
+        }
     }
 
     /// What a Limit over it that hands up `columns` hands the member above.
@@ -694,7 +755,7 @@ impl PlannedBinding {
 }
 
 /// A fragment segment's member: its plan node and its binding, none for a
-/// Limit.
+/// Limit, a Shuffle and its receiver.
 pub(super) type FragmentMember<'a> = (&'a PhysicalPlan, Option<&'a PlannedBinding>);
 
 /// The binding of a fragment's `members`, root first, lowered for an
@@ -741,10 +802,13 @@ pub(super) fn fragment_binding(
                     })?,
                 }
             }
+            (PhysicalPlan::Shuffle(_) | PhysicalPlan::ShuffleReceiver(_), None) => {
+                StageOperator::Shuffle
+            }
             (_, Some(planned)) => planned.stage_operator(),
             (_, None) => return Err(internal("a TiForth fragment member has no binding")),
         };
-        let below_root = place == Place::BelowAggregate || stages.len() + 1 < members.len();
+        let below_root = place.feeds_aggregate() || stages.len() + 1 < members.len();
         let output = match (plan, planned) {
             (PhysicalPlan::Projection(_), Some(planned)) if below_root => Some(StageOutput {
                 declared: planned.declared_output.clone().ok_or_else(|| {
@@ -792,9 +856,10 @@ pub(super) fn fragment_binding(
         });
     }
     // The fragment reads the native input as its lowest member was bound over
-    // it, and hands up the output of its top bound one: a Limit, which binds
-    // nothing, passes its input's columns on. A bound member above the lowest
-    // Limit read the columns that Limit hands up, not the native input's.
+    // it, and hands up the output of its top bound one: a Limit or a Shuffle,
+    // which bind nothing, pass their input's columns on. A bound member above
+    // the lowest Limit read the columns that Limit hands up, not the native
+    // input's.
     let top = members.iter().find_map(|(_, planned)| *planned);
     let lowest = members.last().and_then(|(_, planned)| *planned);
     let declared = |error| diagnostic(&ctx.statement_memory(), format!("{error:?}"));
@@ -821,7 +886,7 @@ pub(super) fn fragment_binding(
     // Each Limit above that member hands up its own columns.
     let limits = stages
         .iter()
-        .rposition(|stage| !matches!(stage.operator, StageOperator::Limit { .. }))
+        .rposition(|stage| stage.is_selection() || stage.is_projection())
         .map_or(0, |at| at + 1);
     for stage in &stages[limits..] {
         if let StageOperator::Limit {
@@ -1381,11 +1446,9 @@ fn bind_predicate(
 impl Binding {
     /// The number of its stages below the segment's root.
     fn below_root(&self) -> usize {
-        match self.place {
-            Place::Whole | Place::AboveAggregate | Place::AboveHashJoin => {
-                self.stages.len().saturating_sub(1)
-            }
-            Place::BelowAggregate => self.stages.len(),
+        match self.place.feeds_aggregate() {
+            true => self.stages.len(),
+            false => self.stages.len().saturating_sub(1),
         }
     }
 
@@ -1464,7 +1527,7 @@ impl Binding {
         let mut demands = vec![asked];
         for stage in self.stages.iter().rev() {
             asked = match stage.operator {
-                StageOperator::Selection { .. } => None,
+                StageOperator::Selection { .. } | StageOperator::Shuffle => None,
                 StageOperator::Limit { offset, count, .. } => {
                     let [offset, count] =
                         [offset, count].map(|n| usize::try_from(n).unwrap_or(usize::MAX));
@@ -1475,7 +1538,7 @@ impl Binding {
             demands.push(asked);
         }
         demands.reverse();
-        let mut exact = self.place == Place::AboveAggregate;
+        let mut exact = self.place.reads_aggregate();
         for (demand, stage) in demands[1..].iter_mut().zip(&self.stages) {
             exact |= matches!(stage.operator, StageOperator::Selection { .. });
             *demand = demand.filter(|_| exact);
@@ -1955,10 +2018,8 @@ enum Cadence {
     /// Once, as the route opens its child, every read reusing it (Go
     /// `open`'s `childResult`, the probe fetcher's chunks).
     Open,
-    /// Anew for every read, the read that ends the input included (Go
-    /// `WindowExec.fetchChild`, `SortExec`'s fetch loop).
-    EachRead,
-    /// As `EachRead`, at the HashJoin V1 build's capacities (Go
+    /// Anew for every read, the read that ends the input included, at the
+    /// HashJoin V1 build's capacities (Go
     /// `fetchBuildSideRows`, `JoinExec::build_table`): from the join's init
     /// cap, doubled (or grown to the rows read) whenever a read fills its
     /// chunk.
@@ -1973,16 +2034,9 @@ enum Cadence {
 /// chunk, a parallel HashAgg's partial workers', a V2 build's spare
 /// chunks). A route converts each read by copy, so it reads into the one
 /// chunk and only holds the others, from its Open until the next, or until
-/// it drops, as native holds them. A native PipelinedWindowExec also takes
-/// one when it is built (`tidb-executor-windows` `builder.rs`; Go takes
-/// none): the route takes it when it is built and drops it at its first
-/// read, as native replaces it at its first fetch. Beside the chunks of
-/// the child's rows, the native operators above the reading one take
-/// chunks of their own child's types from the pool too, and the route
-/// takes them as well: a native window's result chunk after every fetch
-/// that returned rows, the native window over the Sort a partition window
-/// replaces (its fetches of the sorted rows), and a serial ProjectionExec
-/// over a HashAgg the route covers.
+/// it drops, as native holds them. Beside the chunks of the child's rows, the
+/// native serial ProjectionExec over a HashAgg the route covers takes one of
+/// the HashAgg's types, and the route takes it as well.
 #[derive(Clone)]
 pub(super) struct ChildChunks {
     read: ChildChunk,
@@ -1992,15 +2046,6 @@ pub(super) struct ChildChunks {
     // ProjectionExec's over the covered HashAgg (the HashAgg's output, at
     // its init cap).
     held_typed: Vec<(Vec<FieldType>, usize)>,
-    built: bool,
-    // The native window's output types: its result chunk (Go
-    // `AllocPool.Alloc(RetFieldTypes, 0, numRows)`) after every fetch that
-    // returned rows.
-    window_result: Option<Vec<FieldType>>,
-    // The native window reads a Sort's output rather than the child: its
-    // fetches and results are taken once the child ends, as the sorted
-    // rows' pages (`over_sort`).
-    over_sort: bool,
     // The `Rows` and growing chunks' allocator and sizes: the session's,
     // from the route's own meta, as the native operator's.
     pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
@@ -2018,21 +2063,10 @@ impl ChildChunks {
             cadence: Cadence::Open,
             held: Vec::new(),
             held_typed: Vec::new(),
-            built: false,
-            window_result: None,
-            over_sort: false,
             pool: None,
             init_cap: 0,
             max_chunk_size: 0,
             next_cap: 0,
-        }
-    }
-
-    /// From the pool anew for every read.
-    pub(super) fn per_read() -> Self {
-        Self {
-            cadence: Cadence::EachRead,
-            ..Self::at_open(ChildChunk::Pooled)
         }
     }
 
@@ -2057,13 +2091,6 @@ impl ChildChunks {
         self.sized_by(meta)
     }
 
-    /// Also one from the pool when the route is built, if `pipelined`: the
-    /// native PipelinedWindowExec's.
-    pub(super) fn built_by_pipelined_window(mut self, pipelined: bool) -> Self {
-        self.built = pipelined;
-        self
-    }
-
     /// Also a chunk of `fields` at `rows` rows held from Open, after the
     /// others, from `meta`'s pool: a serial ProjectionExec's over the
     /// covered HashAgg.
@@ -2075,18 +2102,6 @@ impl ChildChunks {
     ) -> Self {
         self.held_typed.push((fields, rows));
         self.sized_by(meta)
-    }
-
-    /// Also the native window's result chunks, `window` its output: after
-    /// every fetch that returned rows (`window.rs` / `pipelined_window.rs`
-    /// `fetch_child`, Go `fetchChild`). `over_sort`: the window reads the
-    /// Sort the route replaces, so its fetches of the sorted rows and their
-    /// results are taken from the child's end on, one fetch ahead of the
-    /// Next that returns its result ([`Self::sorted_pages`]).
-    pub(super) fn with_window_results(mut self, window: &ExecutorMeta, over_sort: bool) -> Self {
-        self.window_result = Some(window.ret_field_types().to_vec());
-        self.over_sort = over_sort;
-        self.sized_by(window)
     }
 
     fn sized_by(mut self, meta: &ExecutorMeta) -> Self {
@@ -2101,15 +2116,10 @@ impl ChildChunks {
         self.cadence != Cadence::Open
     }
 
-    /// The chunk taken when the route is built, if native takes one then.
-    pub(super) fn take_built(&self, child: &dyn Executor) -> Option<Chunk> {
-        self.built.then(|| ChildChunk::Pooled.take(child))
-    }
-
     /// The chunk a read goes into: at Open, or for every read.
     pub(super) fn take_read(&self, child: &dyn Executor) -> Chunk {
         match self.cadence {
-            Cadence::Open | Cadence::EachRead => self.read.take(child),
+            Cadence::Open => self.read.take(child),
             Cadence::EachReadGrowing => self.read.take_sized(
                 self.pool.as_ref(),
                 child.ret_field_types(),
@@ -2143,56 +2153,6 @@ impl ChildChunks {
                 )
             }))
             .collect()
-    }
-
-    /// After a read of the child that returned `rows` rows: the native
-    /// window's result chunk, when the window reads the child itself.
-    pub(super) fn take_after_read(&self, rows: usize) -> Option<Chunk> {
-        let fields = self
-            .window_result
-            .as_ref()
-            .filter(|_| rows > 0 && !self.over_sort)?;
-        Some(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, rows))
-    }
-
-    /// When the native window reads the Sort the route replaces: one of the
-    /// window's fetches of the sorted rows (Go `fetchChild`), of the
-    /// child's types and sizes, the Sort's own. The first is taken before
-    /// the first read of the child (`SortExec::next` fetches and sorts at
-    /// the first Next it is asked for), each later one at the Next that
-    /// returns the result chunk before it (`Source::fetch_after_delivery`).
-    pub(super) fn take_sorted_fetch(&self, child: &dyn Executor) -> Option<Chunk> {
-        (self.window_result.is_some() && self.over_sort).then(|| ChildChunk::Pooled.take(child))
-    }
-
-    /// Once the child ended after `rows` rows in all, when the native window
-    /// reads the Sort the route replaces: the rows of each of its fetches
-    /// that return rows, oldest first (the Sort fills each to the max chunk
-    /// size, `SortExec::next`). Each such fetch is followed by its result
-    /// chunk ([`Self::take_sorted_result`]); the fetch after the last ends
-    /// the sorted rows.
-    pub(super) fn sorted_pages(&self, rows: usize) -> Vec<usize> {
-        if self.window_result.is_none() || !self.over_sort {
-            return Vec::new();
-        }
-        let page = self.max_chunk_size.max(1);
-        let mut pages = Vec::new();
-        let mut left = rows;
-        while left > 0 {
-            let read = left.min(page);
-            pages.push(read);
-            left -= read;
-        }
-        pages
-    }
-
-    /// When the native window reads the Sort the route replaces: its result
-    /// chunk of a fetch that returned `rows` sorted rows (Go
-    /// `AllocPool.Alloc(RetFieldTypes, 0, numRows)`), taken right after
-    /// that fetch.
-    pub(super) fn take_sorted_result(&self, rows: usize) -> Option<Chunk> {
-        let fields = self.window_result.as_ref().filter(|_| self.over_sort)?;
-        Some(ChildChunk::Pooled.take_sized(self.pool.as_ref(), fields, 0, rows))
     }
 
     /// A read returned `rows` rows: Go `fetchBuildSideRows` grows the next
@@ -2581,8 +2541,7 @@ fn vector_column(
 /// host applies the declaration, to the rows it receives (`write_page`;
 /// docs/requirements.md#declared-not-null-at-host-receipt). Every input
 /// conversion takes its page's nullability from here: native Chunks
-/// ([`stamped_input_page`]) and the window RANGE comparator's operands
-/// (`tiforth_sql_window::json_frame`). A route's bound input declares every
+/// ([`stamped_input_page`]). A route's bound input declares every
 /// field nullable (`input_fields_from`), so it keeps such a base as is.
 ///
 /// `stores_null` is asked only for NOT NULL fields. Callers decide it from
@@ -2617,26 +2576,14 @@ pub(super) fn physical_validity_schema(
     ))
 }
 
-/// [`input_page`] under the bound `carrier`, a schema built once at bind
-/// time that differs from `schema` only by nullable fields. A page whose
-/// NULLs the carrier admits takes `carrier` itself, so the per-page cost
-/// is one reference count and no `Schema` or `Field` is built. A page that
-/// stores a NULL in a field the carrier keeps NOT NULL relaxes that field,
-/// as every input page does ([`physical_validity_schema`]).
-pub(super) fn input_page_under(
-    chunk: &Chunk,
-    schema: &SchemaRef,
-    native: &[FieldType],
-    memory: &HostMemory,
-    carrier: &SchemaRef,
-    inlet: Inlet<'_>,
-) -> Result<Arc<RecordBatch>, ArrowError> {
-    stamped_input_page(chunk, schema, native, memory, Some(carrier), None, inlet)
-}
-
-/// [`input_page_under`] of the Chunk columns `slots` only: field `i` of
-/// `schema` (and of `native`, `carrier`) is column `slots[i]` (the window
-/// route's sent columns, `WindowBinding::sent`).
+/// [`input_page`] of the Chunk columns `slots` only, field `i` of `schema`
+/// (and of `native`, `carrier`) from column `slots[i]`, under the bound
+/// `carrier`, a schema built once at bind time that differs from `schema` only
+/// by nullable fields. A page whose NULLs the carrier admits takes `carrier`
+/// itself, so the per-page cost is one reference count and no `Schema` or
+/// `Field` is built. A page that stores a NULL in a field the carrier keeps
+/// NOT NULL relaxes that field, as every input page does
+/// ([`physical_validity_schema`]).
 pub(super) fn input_page_of(
     chunk: &Chunk,
     schema: &SchemaRef,
@@ -2912,90 +2859,8 @@ pub(super) fn write_page(
     boundary: &Boundary,
 ) -> Result<(), ExecError> {
     boundary.convert_out(req, |req| {
-        write_selection_page(
-            page,
-            rows,
-            output,
-            native,
-            req,
-            checked,
-            None,
-            Receipt::Host,
-        )
+        write_selection_page(page, rows, output, native, req, checked)
     })
-}
-
-/// [`write_page`] of `page`'s last column alone, the window function's, of
-/// the one field of `field`, into the Chunk column `slot`, of native type
-/// `native[slot]`; the page's other columns are not converted and the other
-/// columns of `req` are not written (the window route's input columns, the
-/// read's own: `tiforth_sql_push::WindowResult`). Only this column is
-/// TiForth's delivery, so only its declared NOT NULL field is checked at
-/// receipt (docs/requirements.md#declared-not-null-at-host-receipt): the
-/// input columns are the native read's cells, which the host publishes as
-/// native and Go do, reading a stored NULL from the null bitmap.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_page_column(
-    page: &RecordBatch,
-    rows: std::ops::Range<usize>,
-    field: &SchemaRef,
-    native: &[FieldType],
-    req: &mut Chunk,
-    checked: &OutputCheck,
-    slot: usize,
-    boundary: &Boundary,
-) -> Result<(), ExecError> {
-    let column = page
-        .num_columns()
-        .checked_sub(1)
-        .and_then(|last| page.project(&[last]).ok())
-        .ok_or_else(|| ExecError::internal("TiForth SQL fragment output schema mismatch"))?;
-    boundary.convert_out(req, |req| {
-        write_selection_page(
-            &column,
-            rows,
-            PageOutput::original(field),
-            native,
-            req,
-            checked,
-            Some(&[slot]),
-            Receipt::Host,
-        )
-    })
-}
-
-/// [`write_page`] of rows a host callback reads inside the fragment, such as
-/// the window RANGE comparator's operands (`tiforth_sql_window::json_frame`),
-/// not rows the host receives. Each column keeps the page's physical
-/// validity, as the fragment's operators bind it, so no declared NOT NULL
-/// field is applied (docs/requirements.md#declared-not-null-at-host-receipt).
-/// The page's own schema describes it.
-pub(super) fn write_fragment_page(
-    page: &RecordBatch,
-    rows: std::ops::Range<usize>,
-    native: &[FieldType],
-    req: &mut Chunk,
-) -> Result<(), ExecError> {
-    write_selection_page(
-        page,
-        rows,
-        PageOutput::original(page.schema_ref()),
-        native,
-        req,
-        &OutputCheck::default(),
-        None,
-        Receipt::Fragment,
-    )
-}
-
-/// Who reads the rows a page write appends.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Receipt {
-    /// The host receives them: each must honour its declared NOT NULL
-    /// fields (`slice_as_declared`).
-    Host,
-    /// A host callback inside the fragment ([`write_fragment_page`]).
-    Fragment,
 }
 
 /// A pipe of a run of several tasks whose failure fails the run in the
@@ -3134,6 +2999,8 @@ impl InputOrderedPipe {
 pub(super) struct PageOutput<'a> {
     schema: &'a SchemaRef,
     decimals: DecimalOutput<'a>,
+    /// The Chunk column its first one goes to.
+    first: usize,
     times: &'a [(usize, (TimeType, i64))],
 }
 
@@ -3142,6 +3009,7 @@ enum DecimalOutput<'a> {
     Original,
     Aggregate(&'a [(usize, i32)]),
     Projection(&'a [bool]),
+    Each(&'a [DecimalWrite]),
 }
 
 // Indexed by output position, independent of group-key and input positions.
@@ -3182,8 +3050,9 @@ pub(super) fn decimal_output_scales(descriptors: &[AggFuncDesc]) -> Box<[(usize,
         .collect()
 }
 
+/// How a DECIMAL cell of a page becomes one of a Chunk.
 #[derive(Clone, Copy)]
-enum DecimalWrite {
+pub(super) enum DecimalWrite {
     Original,
     Computed,
     Rounded(i32),
@@ -3194,15 +3063,17 @@ impl<'a> PageOutput<'a> {
         Self {
             schema,
             decimals: DecimalOutput::Original,
+            first: 0,
             times: &[],
         }
     }
 
-    /// Of each column whether TiForth `computed` it.
-    fn projection(schema: &'a SchemaRef, computed: &'a [bool]) -> Self {
+    /// Columns a stage hands on as its input's, `computed` or not.
+    pub(super) fn passed(schema: &'a SchemaRef, computed: &'a [bool]) -> Self {
         Self {
             schema,
             decimals: DecimalOutput::Projection(computed),
+            first: 0,
             times: &[],
         }
     }
@@ -3211,6 +3082,7 @@ impl<'a> PageOutput<'a> {
         Self {
             schema,
             decimals: DecimalOutput::Aggregate(scales),
+            first: 0,
             times: &[],
         }
     }
@@ -3224,8 +3096,24 @@ impl<'a> PageOutput<'a> {
         }
     }
 
+    /// Each column as `cells` says.
+    pub(super) fn each(schema: &'a SchemaRef, cells: &'a [DecimalWrite]) -> Self {
+        Self {
+            schema,
+            decimals: DecimalOutput::Each(cells),
+            first: 0,
+            times: &[],
+        }
+    }
+
+    /// The same columns after `first` columns of the Chunk, which it leaves.
+    pub(super) fn after(self, first: usize) -> Self {
+        Self { first, ..self }
+    }
+
     fn decimal_write(self, index: usize) -> DecimalWrite {
         match self.decimals {
+            DecimalOutput::Each(cells) => cells[index],
             DecimalOutput::Original => DecimalWrite::Original,
             DecimalOutput::Projection(mask) if !mask[index] => DecimalWrite::Original,
             DecimalOutput::Aggregate(scales) => scales
@@ -3246,7 +3134,7 @@ impl Binding {
         );
         PageOutput {
             times: &self.time_outputs,
-            ..PageOutput::projection(&self.output_schema, &self.computed_outputs)
+            ..PageOutput::passed(&self.output_schema, &self.computed_outputs)
         }
     }
 }
@@ -3324,42 +3212,23 @@ pub(crate) fn check_first_row_product(raw: [u8; 40]) -> [u8; 40] {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_selection_page(
+pub(super) fn write_selection_page(
     page: &RecordBatch,
     rows: std::ops::Range<usize>,
     output: PageOutput<'_>,
     native: &[FieldType],
     req: &mut Chunk,
     checked: &OutputCheck,
-    slots: Option<&[usize]>,
-    receipt: Receipt,
 ) -> Result<(), ExecError> {
     let schema = output.schema;
-    let at = |index: usize| slots.map_or(index, |slots| slots[index]);
-    let page = match receipt {
-        // The rows this host receives must honour every declared NOT NULL
-        // field. A NULL outside `rows`, such as one a Selection filtered
-        // out, is allowed (docs/requirements.md#declared-not-null-at-host-receipt).
-        Receipt::Host => tiforth_types::slice_as_declared(schema, page, rows).map_err(|code| {
-            ExecError::internal(format!("TiForth SQL fragment output: {code:?}"))
-        })?,
-        // Rows read inside the fragment keep their physical validity.
-        Receipt::Fragment => {
-            if rows.start > rows.end || rows.end > page.num_rows() {
-                return Err(ExecError::internal("TiForth SQL fragment page range"));
-            }
-            page.slice(rows.start, rows.len())
-        }
-    };
+    // The rows this host receives must honour every declared NOT NULL
+    // field. A NULL outside `rows`, such as one a Selection filtered
+    // out, is allowed (docs/requirements.md#declared-not-null-at-host-receipt).
+    let page = tiforth_types::slice_as_declared(schema, page, rows)
+        .map_err(|code| ExecError::internal(format!("TiForth SQL fragment output: {code:?}")))?;
     let page = &page;
     let rows = 0..page.num_rows();
-    if page.num_columns() != slots.map_or(req.num_cols(), <[usize]>::len)
-        || slots.is_some_and(|slots| {
-            slots
-                .iter()
-                .any(|&slot| slot >= req.num_cols() || slot >= native.len())
-        })
-    {
+    if output.first + page.num_columns() != req.num_cols() {
         return Err(ExecError::internal(
             "TiForth SQL fragment output schema mismatch",
         ));
@@ -3367,12 +3236,11 @@ fn write_selection_page(
     if !checked.0.load(std::sync::atomic::Ordering::Relaxed) {
         // Chunk stores BinaryJSON as the same type-code byte and payload, so
         // a binary field is JSON exactly when its native type is. The page
-        // carries the declared fields (`slice_as_declared`), or its own
-        // (`write_fragment_page`).
+        // carries the declared fields (`slice_as_declared`).
         for (index, field) in schema.fields().iter().enumerate() {
             if *field.data_type() == DataType::Binary
-                && (native[at(index)].code() == FieldTypeCode::Json)
-                    != tiforth_sql_push::window::is_json_field(field)
+                && (native[output.first + index].code() == FieldTypeCode::Json)
+                    != is_json_field(field)
             {
                 return Err(ExecError::internal("TiForth SQL JSON encoding mismatch"));
             }
@@ -3385,7 +3253,7 @@ fn write_selection_page(
     // `Chunk::append_var_cells`), leaving the Chunk as the row appends do; a
     // declared-width integer or BOOLEAN widens into the cells it writes.
     for (index, column) in page.columns().iter().enumerate() {
-        let slot = at(index);
+        let slot = output.first + index;
         if let Some(ints) = column.as_any().downcast_ref::<Int64Array>() {
             if !append_cells(req, slot, ints, &rows) {
                 append_ints(req, slot, ints.iter().skip(rows.start).take(rows.len()));
@@ -3854,27 +3722,15 @@ impl NativeRead for FragmentRead {
             );
         }
         let previous_bytes = chunk.memory_usage();
-        // Several tasks: the child's rows count toward the Next running when
-        // the read returns (`NextCharge`).
-        let charged = (input.meter.is_none() && input.charge.is_some())
-            .then(|| Arc::new(ruv2::NextIoAcc::default()));
-        let fetched = {
-            // The lowest member's child input stays pending until its handoff
-            // to the member above it; the root's counts toward the waiting
-            // Next.
-            let _scope = match (&input.meter, &charged) {
-                (Some(meter), _) => meter.reader_scope(input.task),
-                (None, Some(read)) => ruv2::with_next_io_acc(Some(read.clone())),
-                (None, None) => ruv2::with_next_io_acc(input.next_io.clone()),
-            };
-            self.reader
-                .as_deref_mut()
-                .expect("an open child")
-                .next(chunk)
+        let reader = self.reader.as_deref_mut().expect("an open child");
+        let fetched = match (&input.meter, &input.charge) {
+            (Some(meter), _) => meter.read(input.task, || reader.next(chunk)),
+            (None, Some(charge)) => charge.read(|| reader.next(chunk)),
+            (None, None) => {
+                let _scope = ruv2::with_next_io_acc(input.next_io.clone());
+                reader.next(chunk)
+            }
         };
-        if let (Some(read), Some(charge)) = (&charged, &input.charge) {
-            charge.absorb(read);
-        }
         let bytes = chunk.memory_usage();
         input.chunk_charge.consume(bytes - previous_bytes);
         input.read_failed = fetched.is_err();
@@ -4075,10 +3931,46 @@ impl PipeOperator<TiForthTypes> for TracedPipe {
 /// The statement snapshot every TiForth task of this statement evaluates
 /// under, from the statement context's values (`settings_from_session`).
 ///
+fn is_json_field(field: &Field) -> bool {
+    *field
+        == tiforth_types::binary_json::JsonEncoding::TiDbBinaryV1
+            .arrow_field(field.name(), field.is_nullable())
+}
+
+/// Reports the conditions of an expression to `ctx`'s statement: its warnings
+/// there, and the error a run fails with to `failed`.
+pub(super) fn condition_reporter(
+    ctx: &crate::StmtContext,
+    failed: &Arc<Mutex<Option<tidb_terror::MysqlError>>>,
+) -> impl Fn(usize, ConditionLevel, RenderedCondition<'_>) -> Result<(), KernelError>
+       + Send
+       + Sync
+       + 'static {
+    let (ctx, failed) = (ctx.clone(), failed.clone());
+    move |_, level, condition| {
+        let error = mysql_condition(condition).ok_or(KernelError::DiagnosticSink)?;
+        match level {
+            ConditionLevel::Warning => {
+                ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &error)
+            }
+            ConditionLevel::Error => {
+                // Several tasks: kept for the reporting task's input
+                // (`InputOrderedPipe`).
+                if let Some(error) = host_run::keep_task_error(error) {
+                    *failed.lock().unwrap() = Some(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// This is a read of the statement's clock: like Go's first read, it fixes
 /// the instant for the whole statement. A context without one (an internal
 /// scan) takes the time now, as Go's `getStmtTimestamp` does.
-fn statement_context(ctx: &crate::StmtContext) -> Result<Arc<StatementContext>, ExecError> {
+pub(super) fn statement_context(
+    ctx: &crate::StmtContext,
+) -> Result<Arc<StatementContext>, ExecError> {
     use tidb_exprctx::{BlockEncryptionMode as Mode, Columns, ErrorLevel};
     use tiforth_types::statement::SourceErrorLevel as Level;
     let level = |l| match l {
@@ -4223,9 +4115,9 @@ pub(in crate::driver::physical_builder) struct MemberMeter {
     // The meter of the member above it, whose input its handoffs are; the
     // segment root's input counts toward its Next (`parent`, `charge`).
     above: Option<Arc<MemberMeter>>,
-    // Per BP task: the rows its reads returned since its last handoff. A
-    // task hands off only after its own read returned, so no read counts
-    // toward a handoff it missed (#refine:#49 B2 PR3).
+    // Per BP task: the rows its reads returned since its last handoff. Of
+    // several, one can hand a page on while its next read still runs
+    // (`NativeInput::read_to_end`): a read counts once it has returned.
     inputs: Vec<std::sync::Mutex<Arc<ruv2::NextIoAcc>>>,
     // What the handoff counts toward, set for each Next: a step may run on
     // another thread. Of a run that only a waiting Next drives.
@@ -4288,8 +4180,19 @@ impl MemberLoops {
 }
 
 impl MemberMeter {
-    fn reader_scope(&self, task: usize) -> ruv2::NextIoAccGuard {
-        ruv2::with_next_io_acc(Some(self.inputs[task].lock().unwrap().clone()))
+    /// `read`, for `task`, whose rows stay pending until the task's next
+    /// handoff to the member above.
+    fn read<T>(&self, task: usize, read: impl FnOnce() -> T) -> T {
+        if let [inputs] = &self.inputs[..] {
+            // The child's own workers may go on counting there until the
+            // handoff, as toward the native executor's Next.
+            let inputs = inputs.lock().unwrap().clone();
+            let _scope = ruv2::with_next_io_acc(Some(inputs));
+            return read();
+        }
+        let (result, rows) = counted(read);
+        self.inputs[task].lock().unwrap().absorb(&rows);
+        result
     }
 
     // BP calls the next pipe in the same task before returning to the host.
@@ -4360,6 +4263,13 @@ impl MemberMeter {
             );
         }
     }
+}
+
+/// `read`, and the rows it returned.
+fn counted<T>(read: impl FnOnce() -> T) -> (T, Arc<ruv2::NextIoAcc>) {
+    let rows = Arc::new(ruv2::NextIoAcc::default());
+    let _scope = ruv2::with_next_io_acc(Some(rows.clone()));
+    (read(), rows)
 }
 
 /// The RU input meter of the operator that reads some rows.
@@ -4434,8 +4344,11 @@ impl NextCharge {
         }
     }
 
-    fn absorb(&self, work: &ruv2::NextIoAcc) {
-        self.charge(|meter| meter.absorb(work));
+    /// `read`, whose rows count toward the Next that runs when it returns.
+    fn read<T>(&self, read: impl FnOnce() -> T) -> T {
+        let (result, rows) = counted(read);
+        self.charge(|meter| meter.absorb(&rows));
+        result
     }
 
     fn add_input(&self, rows: usize, width: usize) {
@@ -4448,6 +4361,25 @@ struct ChargedNext(Arc<NextCharge>);
 impl Drop for ChargedNext {
     fn drop(&mut self) {
         self.0 .0.lock().unwrap().current = None;
+    }
+}
+
+/// A member that hands up its input.
+struct Passed;
+
+impl PipeOperator<TiForthTypes> for Passed {
+    fn name(&self) -> &str {
+        "shuffle"
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<TiForthTypes>,
+        _: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let input = input.ok_or(ProgramError::MissingInput)?;
+        Ok(OpOutput::PipeEven(input))
     }
 }
 
@@ -4559,24 +4491,9 @@ impl SqlFragment {
         if self.inner.is_some() {
             inner::count_template();
         }
-        let warnings = self.binding.statement_policy.1.clone();
+        let stmt = self.binding.statement_policy.1.clone();
         let sql_error = self.sql_error.clone();
-        let report = move |_: usize, level, condition: RenderedCondition<'_>| {
-            let error = mysql_condition(condition).ok_or(KernelError::DiagnosticSink)?;
-            match level {
-                ConditionLevel::Warning => {
-                    warnings.append_mysql_error(tidb_context::WarningLevel::Warning, &error)
-                }
-                ConditionLevel::Error => {
-                    // Several tasks: kept for the reporting task's input
-                    // (`InputOrderedPipe`).
-                    if let Some(error) = host_run::keep_task_error(error) {
-                        *sql_error.lock().unwrap() = Some(error);
-                    }
-                }
-            }
-            Ok(())
-        };
+        let report = condition_reporter(&stmt, &sql_error);
         let template = inner::Template::compile(&self.binding, input, &self.statement, report);
         self.template = Some(template);
         Ok(())
@@ -4609,14 +4526,14 @@ impl SqlFragment {
         let fill = filling.is_some();
         // Several tasks, or a join's: the writer's Next their work counts
         // toward. An aggregate reads its input only while its Next waits.
-        let charge = ((tasks > 1 && place != Place::BelowAggregate)
-            || place == Place::AboveHashJoin)
+        let charge = ((tasks > 1 && !place.feeds_aggregate()) || place == Place::AboveHashJoin)
             .then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
         // each Next that filled it. An aggregate's result comes in smaller
-        // pages than the chunks its native executor fills.
+        // pages than the chunks its native executor fills, and no writer
+        // fills one between two aggregates.
         let filled = || MemberLoops::filled(&self.meta);
         let demands = self.binding.demands();
         let mut meters: Vec<Arc<MemberMeter>> = Vec::with_capacity(below_root);
@@ -4630,6 +4547,7 @@ impl SqlFragment {
                 stats: stage.stats.clone(),
                 loops: match (place, filling.is_none_or(|filling| at >= filling)) {
                     (Place::BelowAggregate, true) if fill => filled(),
+                    (Place::BetweenAggregates, _) => filled(),
                     (Place::Whole, true) if fill => MemberLoops::WriterNext,
                     (Place::AboveAggregate | Place::AboveHashJoin, true) => MemberLoops::WriterNext,
                     (Place::AboveAggregate | Place::AboveHashJoin, false) => filled(),
@@ -4689,6 +4607,7 @@ impl SqlFragment {
                     let pipe = hooked(pipe, self.hooks.projection.as_ref());
                     pipe
                 }
+                inner::StagePipe::Shuffle => Arc::new(Passed),
             };
             #[cfg(test)]
             let pipe: SharedPipeOp<TiForthTypes> = match &stage.operator {
@@ -4973,7 +4892,7 @@ impl SqlFragment {
             // One task reads only while the writer waits for its page.
             self.serial
                 .get_or_insert_with(|| SerialRun::new("expression fragment", &self.statement))
-                .open(None, pipes, memory);
+                .open(Vec::new(), pipes, memory);
         } else {
             // Several read ahead of it, as the native ProjectionExec's
             // workers do, and hand it their pages in read order, one page
@@ -5422,20 +5341,65 @@ mod diagnostic_tests {
     }
 }
 
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    /// A task hands its page on in the middle of its next read: the rows of
+    /// that read count toward its next handoff, or the end.
+    #[test]
+    fn a_read_counts_after_the_handoff_it_overlaps() {
+        let metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+        let meter = MemberMeter {
+            cache: ruv2::Ruv2NextCache::new("*executor.SelectionExec", Some(&metrics)),
+            above: None,
+            inputs: (0..2).map(|_| Default::default()).collect(),
+            parent: Mutex::new(InputMeter::uncounted()),
+            charge: None,
+            stats: None,
+            loops: MemberLoops::Handoff,
+            asked: None,
+            width: None,
+        };
+        // As the child's Next, which counts its rows as it returns.
+        let returns = |rows| ruv2::current_next_io_acc().unwrap().add_input(rows, 1);
+        let units = || crate::host_parity::ru(&metrics)["l2"]["SelectionExec"].clone();
+        meter.read(1, || returns(4));
+        meter.read(1, || {
+            meter.handoff(1, 2, 1);
+            assert_eq!(units(), 6);
+            returns(3);
+        });
+        assert_eq!(units(), 6);
+        meter.handoff_end();
+        assert_eq!(units(), 9);
+    }
+}
+
 #[cfg(any(test, feature = "tiforth-count-test"))]
 pub use hashjoin::JoinTest;
 #[cfg(test)]
-pub(crate) use tiforth_sql_push::host_run::{
-    native_reads_here, run_steps_off_writer, run_steps_on_writer, writer_takes_no_steps,
-};
-#[cfg(test)]
-pub(crate) use tiforth_sql_push::kept_read_probe;
+pub(crate) use tiforth_sql_push::host_run::run_steps_off_writer;
 
 pub(super) use tiforth_sql_push::hashjoin;
 
 #[cfg(test)]
 mod carried_page_tests {
     use super::*;
+
+    /// [`input_page_of`] every column of `chunk`.
+    fn input_page_under(
+        chunk: &Chunk,
+        schema: &SchemaRef,
+        native: &[FieldType],
+        memory: &HostMemory,
+        carrier: &SchemaRef,
+        inlet: Inlet<'_>,
+    ) -> Result<Arc<RecordBatch>, ArrowError> {
+        let slots: Vec<usize> = (0..native.len()).collect();
+        input_page_of(chunk, schema, native, &slots, memory, carrier, inlet)
+    }
+
     use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags};
     use tidb_expr::{constant::Constant, new_function::new_function};
 

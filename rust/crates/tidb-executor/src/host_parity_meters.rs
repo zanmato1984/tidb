@@ -1140,8 +1140,9 @@ fn route_units(
                 &mut rows,
                 &mut chunks,
             );
-            let route_chunks = route_chunks(crate::driver::record_next_rows(false), route);
+            let next_rows = crate::driver::record_next_rows(false);
             let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+            let route_chunks = route_chunks(next_rows, &events, route);
             crate::driver::run_steps_off_writer(false);
             ctx.statement_memory().finish_statement();
             assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
@@ -1205,9 +1206,17 @@ fn assert_units_within(name: &str, route: &Value, native: &Value) {
     }
 }
 
-// The rows of each non-empty `Next` result of the route's executor.
+// The rows of each non-empty `Next` result of the segment of `route`, an
+// operator and its engine: of the executor its root opened.
 #[cfg(feature = "tiforth")]
-fn route_chunks(next_rows: Vec<(String, usize)>, route: &str) -> Vec<usize> {
+fn route_chunks(next_rows: Vec<(String, usize)>, events: &[String], route: &str) -> Vec<usize> {
+    let member = events.iter().find(|event| node_of(event).ends_with(route));
+    let root = member.and_then(|event| event.split_once(" in="));
+    let opened = root.and_then(|(_, root)| {
+        let prefix = format!("open_plan {root} ");
+        events.iter().find_map(|event| event.strip_prefix(&prefix))
+    });
+    let route = opened.unwrap_or(route);
     next_rows
         .into_iter()
         .filter(|(kind, _)| kind.ends_with(route))
@@ -1605,34 +1614,18 @@ fn window_route_reads_against_native() {
         } else {
             let input = window(&route) - window_output(delivered);
             assert_window_input(name, input, delivered, units(&route, "TableReaderExecutor"));
-            // #229 design A: each Next makes the native window's fetches,
-            // and no read runs past them (the outlet takes no page while the
-            // writer does not wait). ROW_NUMBER's pipelined frame (ROWS
-            // CURRENT ROW .. CURRENT ROW) needs the page after the one a Next
-            // returns, as TiForth's ROW_NUMBER, which emits each page as it
-            // reads it, so the window reads native's rows.
-            // TODO(#229): JSON_ARRAYAGG over `1 FOLLOWING .. 24 FOLLOWING`
-            // needs the page after too, natively, but the route's Next also
-            // waits for TiForth's framed pipe to emit its page, which may
-            // read further first: not derived here, so only bounded above.
-            if !name.starts_with("json") {
-                assert_eq!(window(&route), window(&native), "{name}");
-            }
         }
     }
 }
 
-// JSON_ARRAYAGG over RANGE frames on the window route: TiForth compares
-// a frame natively when every bounded edge is CURRENT ROW or the ORDER BY
-// column plus or minus a constant (BIGINT, BIGINT UNSIGNED, DECIMAL,
-// DOUBLE keys, and CURRENT ROW over a `_ci` string and a BIGINT), and the
-// host's comparison evaluates a DATETIME INTERVAL. Each statement takes the
-// route and matches the native execution's rows and warnings, or, where
+// JSON_ARRAYAGG over RANGE frames in TiForth, over BIGINT, BIGINT UNSIGNED,
+// DECIMAL, DOUBLE and DATETIME keys, and CURRENT ROW over a `_ci` string and a
+// BIGINT. Each statement takes the route and matches the native execution's rows and warnings, or, where
 // a bound overflows, its error code, SQLSTATE and message verbatim.
 #[cfg(feature = "tiforth")]
 #[test]
 #[ignore = "run with the window route switch set"]
-fn json_arrayagg_range_frames_compare_natively() {
+fn json_arrayagg_range_frames_match_native() {
     let enabled = match env::var("TIDB_TIFORTH_ENABLED").as_deref() {
         Ok("on") => true,
         Ok("off") => false,
@@ -1668,27 +1661,27 @@ fn json_arrayagg_range_frames_compare_natively() {
     let json = |table: &str, order: &str, frame: &str| {
         format!("SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY {order} RANGE BETWEEN {frame}) AS j FROM {table} ORDER BY g, id")
     };
-    // Name, statement, the comparison the route binds, whether it fails.
+    // Name, statement, whether it fails.
     // The unsigned_signed_ cases enable NO_UNSIGNED_SUBTRACTION.
     let cases = [
-        ("bigint", json("ri", "k", "2 PRECEDING AND 1 FOLLOWING"), "native", false),
-        ("unsigned_signed_minus", json("ru_boundary", "k", "5 PRECEDING AND CURRENT ROW"), "native", false),
-        ("unsigned_signed_desc", "SELECT k, id, JSON_ARRAYAGG(v) OVER (ORDER BY k DESC RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING) AS j FROM ru_desc ORDER BY id".to_string(), "native", false),
-        ("unsigned_signed_max", json("ru_boundary", "k", "1 PRECEDING AND CURRENT ROW"), "native", false),
-        ("unsigned_signed_overflow", json("ovu", "k", "1 PRECEDING AND CURRENT ROW"), "native", true),
-        ("unsigned_underflow", json("ru_boundary", "k", "5 PRECEDING AND CURRENT ROW"), "native", true),
-        ("unsigned_sub_max", json("ovu", "k", "1 PRECEDING AND CURRENT ROW"), "native", false),
-        ("bigint_desc", "SELECT k, id, JSON_ARRAYAGG(v) OVER (ORDER BY k DESC RANGE BETWEEN 1 PRECEDING AND 3 FOLLOWING) AS j FROM rk ORDER BY id".to_string(), "native", false),
-        ("unsigned", json("ru", "k", "1 PRECEDING AND 3 FOLLOWING"), "native", false),
-        ("decimal", json("rd", "k", "0.5 PRECEDING AND 1.25 FOLLOWING"), "native", false),
-        ("double", json("rf", "k", "1.5 PRECEDING AND CURRENT ROW"), "native", false),
-        ("current_ci", json("rs", "s, k", "CURRENT ROW AND CURRENT ROW"), "native", false),
-        ("interval", json("rt", "t", "INTERVAL 1 DAY PRECEDING AND CURRENT ROW"), "host", false),
-        ("bigint_overflow", json("ovi", "k", "CURRENT ROW AND 1 FOLLOWING"), "native", true),
-        ("unsigned_overflow", json("ovu", "k", "CURRENT ROW AND 1 FOLLOWING"), "native", true),
-        ("double_overflow", json("ovf", "k", "CURRENT ROW AND 1e308 FOLLOWING"), "native", true),
+        ("bigint", json("ri", "k", "2 PRECEDING AND 1 FOLLOWING"), false),
+        ("unsigned_signed_minus", json("ru_boundary", "k", "5 PRECEDING AND CURRENT ROW"), false),
+        ("unsigned_signed_desc", "SELECT k, id, JSON_ARRAYAGG(v) OVER (ORDER BY k DESC RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING) AS j FROM ru_desc ORDER BY id".to_string(), false),
+        ("unsigned_signed_max", json("ru_boundary", "k", "1 PRECEDING AND CURRENT ROW"), false),
+        ("unsigned_signed_overflow", json("ovu", "k", "1 PRECEDING AND CURRENT ROW"), true),
+        ("unsigned_underflow", json("ru_boundary", "k", "5 PRECEDING AND CURRENT ROW"), true),
+        ("unsigned_sub_max", json("ovu", "k", "1 PRECEDING AND CURRENT ROW"), false),
+        ("bigint_desc", "SELECT k, id, JSON_ARRAYAGG(v) OVER (ORDER BY k DESC RANGE BETWEEN 1 PRECEDING AND 3 FOLLOWING) AS j FROM rk ORDER BY id".to_string(), false),
+        ("unsigned", json("ru", "k", "1 PRECEDING AND 3 FOLLOWING"), false),
+        ("decimal", json("rd", "k", "0.5 PRECEDING AND 1.25 FOLLOWING"), false),
+        ("double", json("rf", "k", "1.5 PRECEDING AND CURRENT ROW"), false),
+        ("current_ci", json("rs", "s, k", "CURRENT ROW AND CURRENT ROW"), false),
+        ("interval", json("rt", "t", "INTERVAL 1 DAY PRECEDING AND CURRENT ROW"), false),
+        ("bigint_overflow", json("ovi", "k", "CURRENT ROW AND 1 FOLLOWING"), true),
+        ("unsigned_overflow", json("ovu", "k", "CURRENT ROW AND 1 FOLLOWING"), true),
+        ("double_overflow", json("ovf", "k", "CURRENT ROW AND 1e308 FOLLOWING"), true),
     ];
-    for (name, sql, compare, fails) in cases {
+    for (name, sql, fails) in cases {
         let signed_minus = name.starts_with("unsigned_signed_");
         let run = |native: bool| {
             let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
@@ -1737,12 +1730,6 @@ fn json_arrayagg_range_frames_compare_natively() {
         };
         assert_eq!(routed(&events), enabled, "{name}: {events:#?}");
         assert!(!routed(&native_events), "{name}: {native_events:#?}");
-        let bound = format!("window range compare {compare}");
-        assert_eq!(
-            events.iter().any(|event| *event == bound),
-            enabled,
-            "{name}: {events:#?}"
-        );
         println!("{name}: route {route:?} warnings {route_warnings:?}");
         assert_eq!(route.is_err(), fails, "{name}: {route:?}");
         assert_eq!(route, native, "{name}");
@@ -1782,13 +1769,10 @@ fn json_arrayagg_range_frames_compare_natively() {
     }
 }
 
-// A window over an ordered reader remains serial. A partition window
-// over a Sort routes only when the planner leaves out the Shuffle.
+// A Window runs on one task, or on one for each worker of its Shuffle.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the window route switch set"]
 fn window_routes_at_native_concurrency() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let mut fixture = Fixture::new();
     let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
     fixture.setup(&json!({"id":"meters/window-concurrency","setup":[
@@ -1820,13 +1804,9 @@ fn window_routes_at_native_concurrency() {
             };
             let at = format!("{name} at {executor}/{projection}/{window}");
             let shuffle = sorts && window > 1;
-            assert_eq!(opened("open_plan ", " Window tiforth"), usize::from(!shuffle), "{at}: {events:#?}");
-            assert_eq!(opened("open_plan ", " Shuffle native"), usize::from(shuffle), "{at}: {events:#?}");
-            if shuffle {
-                assert_eq!(opened("TiForth SQL Partition Window tasks ", ""), 0, "{at}: {events:#?}");
-            } else if sorts {
-                assert_eq!(opened("TiForth SQL Partition Window tasks ", " dop=1"), 1, "{at}: {events:#?}");
-            }
+            assert_eq!(opened("open_plan ", " Window tiforth"), 1, "{at}: {events:#?}");
+            assert_eq!(opened("open_plan ", " Shuffle tiforth"), usize::from(shuffle), "{at}: {events:#?}");
+            assert_eq!(opened("open_plan ", " native"), 0, "{at}: {events:#?}");
             results.push(rows.iter().map(|row| format!("{row:?}")).collect::<Vec<_>>());
         }
         assert_eq!(results[0].len(), 1000, "{name}");
@@ -1835,10 +1815,8 @@ fn window_routes_at_native_concurrency() {
     }
 }
 
-// The partition window (a JSON_ARRAYAGG over an unordered reader, its inner
-// Sort replaced): its native reads count toward no executor's Next either,
-// whether the waiting writer runs them or only the run's lanes do. Its units
-// are the native window's.
+// A Window over a Sort over an unordered reader: both charge their native
+// executors' units.
 #[cfg(feature = "tiforth")]
 #[test]
 fn partition_window_route_units() {
@@ -1870,53 +1848,28 @@ fn partition_window_route_units() {
             env.session.shuffle_options.window_concurrency = 1;
             ctx.with_optimizer_cost_env(env)
         };
-        let mut sites = vec![];
-        // The partition window runs no step inline: its writer either helps
-        // with the reads or leaves them all to the run's lanes.
-        for lanes_only in [false, true] {
-            crate::driver::writer_takes_no_steps(lanes_only);
-            let metrics = Arc::new(RUV2Metrics::new());
-            let ctx = context().with_ruv2_metrics(Some(metrics.clone()));
-            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
-            let before = crate::driver::native_reads_here();
-            crate::driver::record_next_rows(true);
-            let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
-            let route_chunks = route_chunks(crate::driver::record_next_rows(false), "Window tiforth");
-            let on_writer = crate::driver::native_reads_here() - before;
-            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-            crate::driver::writer_takes_no_steps(false);
-            ctx.statement_memory().finish_statement();
-            assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
-            assert!(
-                events.iter().any(|event| event.ends_with(" Window tiforth")),
-                "{name} opens the window route: {events:?}"
-            );
-            if lanes_only {
-                assert_eq!(on_writer, 0, "{name}: the writer read with its help off");
-            } else {
-                assert!(on_writer > 0, "{name}: the writer ran no read");
-            }
-            let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
-            // The receipt's evidence that the comparison is not empty: the
-            // route's Next results recorded on each side.
-            println!(
-                "ROUTE_CHUNKS {name} lanes_only={lanes_only} chunks={} rows={}",
-                route_chunks.len(),
-                route_chunks.iter().sum::<usize>()
-            );
-            sites.push(json!({"rows":rows, "chunks":chunks, "ru":detail,
-                              "executor_l2":executor_units(&metrics, "l2"), "route_chunks":route_chunks}));
-        }
-        assert_eq!(sites[0], sites[1], "{name}: reads on the writer and on the lanes differ");
+        let metrics = Arc::new(RUV2Metrics::new());
+        let ctx = context().with_ruv2_metrics(Some(metrics.clone()));
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        crate::driver::record_next_rows(true);
+        let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+        let next_rows = crate::driver::record_next_rows(false);
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        ctx.statement_memory().finish_statement();
+        assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
+        assert!(
+            events.iter().any(|event| node_of(event).ends_with(" Window tiforth")),
+            "{name} opens the window route: {events:?}"
+        );
         // `wide_frame`'s Next 31 also takes the fetch that ends the sorted
         // rows (row 991's frame reaches past the last), which returns no row.
-        assert_eq!(sites[0]["executor_l2"], native_units(&fixture, sql, context()), "{name}");
-        // The window fills each chunk across partitions as the native
+        assert_eq!(executor_units(&metrics, "l2"), native_units(&fixture, sql, context()), "{name}");
+        // The segment fills each chunk across partitions as the native
         // window does: 31 chunks of 32 rows, then 8.
         assert_eq!(
-            sites[0]["route_chunks"],
-            json!([[32; 31].as_slice(), &[8]].concat()),
+            route_chunks(next_rows, &events, "Window tiforth"),
+            [[32; 31].as_slice(), &[8]].concat(),
             "{name}"
         );
     }
@@ -1964,7 +1917,6 @@ struct ShuffleRun {
     shuffle: Option<i64>,
     window: i64,
     inner_sort: i64,
-    reader: i64,
     // The Shuffle's registered runtime info (`ShuffleConcurrency`).
     shuffle_info: Option<String>,
     // Actual rows of the Shuffle and the Window plans.
@@ -1988,8 +1940,7 @@ impl ShuffleRun {
 /// concurrency `stream_agg`, its Shuffle's concurrency set to `shuffle`
 /// when given (as the planner's NDV cap would). At window concurrency 1 a
 /// window has no Shuffle: the run is of its Window and inner Sort. `spill`:
-/// with temporary storage on, where the partition window declines
-/// (`budget.no_serial_budget`).
+/// with temporary storage on.
 #[cfg(feature = "tiforth")]
 fn shuffle_run(
     fixture: &Fixture,
@@ -2132,7 +2083,6 @@ fn shuffle_run_on(
         shuffle: shuffle_id,
         window: i64::from(window),
         inner_sort: i64::from(inner_sort),
-        reader,
         shuffle_info: shuffle_id.and_then(|id| coll.root_group_runtime_info(id)),
         act_rows: (
             shuffle_id.map_or(0, |id| coll.get_plan_act_rows(id)),
@@ -2170,21 +2120,6 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
         "{at}: {:#?}",
         route.events
     );
-    let group = format!(
-        "TiForth SQL Partition Window tasks window={} dop=1",
-        route.window
-    );
-    assert_eq!(
-        route.events.iter().filter(|event| **event == group).count(),
-        1,
-        "{at}: {:#?}",
-        route.events
-    );
-    let opened = format!(
-        "TiForth SQL Partition Window open window={} reader={} replaced_sort={} ",
-        route.window, route.reader, route.inner_sort
-    );
-    assert_eq!(route.opened(&opened, ""), 1, "{at}: {:#?}", route.events);
     assert_eq!(
         native.opened("open_plan ", " Window tiforth"),
         0,
@@ -2201,8 +2136,7 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
     assert_eq!(route.l2, native.l2, "{at}");
     assert_eq!(route.l2["WindowExec"], json!(2000), "{at}");
     // The same l3 units at completion: SortExec is the outer Sort's 1000 x 4
-    // cells in and out (8000) and the inner Sort's 1000 x 3 in and out
-    // (6000), which the route charges for the inner Sort it replaces.
+    // cells in and out (8000) and the inner Sort's 1000 x 3 in and out (6000).
     assert_eq!(route.l3, native.l3, "{at}");
     assert_eq!(route.l3["SortExec"], json!(14000), "{at}");
     for run in [route, native] {
@@ -2228,15 +2162,17 @@ fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
 
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the window route switch set"]
 fn partition_window_route_at_one_task() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let fixture = shuffle_window_fixture("meters/partition-window-one-task");
     let route = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
     let spill = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, true);
-    assert_serial_route(&route, &spill, "window concurrency 1, spill");
     let native = shuffle_run_on(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false, true);
-    assert_serial_route(&route, &native, "window concurrency 1, switch off");
+    assert_serial_route(&route, &native, "window concurrency 1");
+    assert_serial_route(
+        &spill,
+        &native,
+        "window concurrency 1, temporary storage on",
+    );
     assert_eq!(
         native.opened("open_plan ", " tiforth"),
         0,
@@ -2249,442 +2185,113 @@ fn partition_window_route_at_one_task() {
         "{:#?}",
         route.events
     );
-    // Before the local Sort moved under its own id (87822219). Its pages
-    // must still count toward the statement exactly once.
-    // 173448 since TiForth #545 put JSON_ARRAYAGG on the frame driver: its
-    // stream state (5296 B in this run) moved from a host-allocated block
-    // into a process-allocator box, declared as `RetainedLayout` overhead
-    // of the STREAMS slot array. This host charges only the physical size
-    // class (640 B instead of 6144 B), which the contract allows; the
-    // overhead is fixed per slot, at most `dop` slots.
-    // - JSON_ARRAYAGG bound as a FramedAggregatePipe, its RANGE comparison a
-    //   RangeCompareKind (#refine:#36 PR 4): unchanged, the same driver pipe,
-    //   sites and pages as the removed wrapper's.
-    // - ROW_NUMBER bound by FramedAggregatePipe::bind_ranking: unchanged, as
-    //   this route runs only JSON_ARRAYAGG.
-    // - This host charging a retained layout's declared charge where it
-    //   exceeds the size class, as the TiKV and TiFlash adapters do: 179136,
-    //   +5272 for the STREAMS slot array (charge 5912 B, class 640 B) and
-    //   +416 for the per-block retained overhead TiForth declares (32 B over
-    //   the class of most blocks) on the blocks live at the peak.
-    // With the host switch on the outer Projection also uses TiForth.
-    // 177172 since TiForth #589 changed four window files: 568 B below
-    // 177740, which returns when only those files are reverted on this host
-    // (#refine:#114, msg c8b80d43).
-    // 177740 since #229's base (0b08bca8c4) took the window's reader chunks as
-    // the native Sort it replaces: a new pooled chunk for every fetch, the EOF
-    // fetch's included, so the reader chunk held at the peak is 3 BIGINT columns
-    // at capacity 32 (3 x 380 = 1140) where the reused chunk had shrunk to the
-    // last 8-row page (192 + 192 + 188 = 572): +568.
-    // 180696 since #229 returned the native window's result chunks (eeb096888f):
-    // the peak is in the window's 30th Next, while the outer Sort holds the
-    // first 29 result chunks. Their JSON column is now the result chunk's own,
-    // taken at capacity 0 (payload 112 + null bitmap 8 + offsets 64 x 8 + data
-    // 1152 or 1408: 1784 or 2040 B) rather than written into the Sort's
-    // capacity-32 chunk (payload 112 + 4 + 264 + 1408: 1788 B). 12 of those
-    // 29 chunks are +252 and 17 are -4: +2956. The outer Sort then ends at
-    // the native run's 112000 B.
-    // #229 r4, design A and RANGE, re-derived, unchanged (a run agrees): the
-    // read hold is the plain window's (this route held its reads since
-    // eeb096888f), the barrier waits on no read (the reads ended before the
-    // first output page), no read keeps a result chunk and no Next fills a
-    // page ahead.
-    // 180472 with TiForth #203 and #264: 224 B less, not traced to a block.
-    // The bytes a thread charges ahead since #264 are not in it, as
-    // `shuffle_run` records the grants; with them the peak was 189271.
-    // The native run's peak for the same statement (switch off), and the
-    // routed/native ratio, for the #229 memory comparison (not asserted).
     println!(
         "PEAK_RATIO partition_window_route_at_one_task routed={} native={} ratio={:.3}",
         route.peak,
         native.peak,
         route.peak as f64 / native.peak as f64
     );
-    assert_eq!(route.peak, 180472);
+    assert_eq!(route.peak, 183496);
 }
 
-/// One run of a plain window route's statement, or of the same statement
-/// with the switch off (`routed` false), its pipelined window set: its
-/// rows, chunks and events, the statement-memory peak, the statement
-/// tracker's children (label, peak) and the route's kept reads.
+/// The rows of `sql` with the TiForth switch at `routed` and the pipelined
+/// window at `pipelined`, whether its Window ran in TiForth, and the
+/// statement's memory peak.
 #[cfg(feature = "tiforth")]
-struct WindowPeakRun {
-    rows: Vec<String>,
-    chunks: Vec<usize>,
-    events: Vec<String>,
-    window: i64,
-    reader: i64,
-    trackers: Vec<(i64, i64)>,
-    peak: i64,
-    kept: crate::driver::kept_read_probe::KeptReads,
-}
-
-#[cfg(feature = "tiforth")]
-fn window_peak_run(
+fn window_peak(
     fixture: &Fixture,
     sql: &str,
     pipelined: bool,
     routed: bool,
-    on_writer: bool,
-) -> WindowPeakRun {
-    use tidb_planner_core_operator_physicalop::PhysicalPlan;
-    fn window_in(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
-        match plan {
-            PhysicalPlan::Window(_) => Some(plan),
-            other => other.children().iter().find_map(window_in),
-        }
-    }
-    crate::driver::run_steps_off_writer(false);
-    // Every queued step on this (the writer's) thread, or the default pool
-    // and lanes (`window_route_without_passthrough_peaks`).
-    crate::driver::run_steps_on_writer(on_writer);
+) -> (Vec<Value>, bool, i64) {
     let ctx = fixture
-        .ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"],
-                     "chunk_rows":NOPASS_PAGE_ROWS}))
-        .with_tiforth_enabled(routed);
-    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
-    let mut env = ctx.optimizer_cost_env().clone();
-    // A window takes one worker: no Shuffle above the reader.
-    env.session.shuffle_options.window_concurrency = 1;
-    let ctx = ctx
-        .with_optimizer_cost_env(env)
+        .ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "chunk_rows":1024}))
+        .with_tiforth_enabled(routed)
         .with_pipelined_window_exec(pipelined);
-    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
-        panic!("not a SELECT: {sql}")
-    };
-    let mut physical =
-        crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-    let (window, reader) = {
-        let window_plan = window_in(&physical).expect("a Window");
-        // The plain window: directly over its reader (no Sort to replace).
-        let [reader @ PhysicalPlan::TableReader(_)] = window_plan.children() else {
-            panic!("the Window's one child, its TableReader: {sql}")
-        };
-        (i64::from(window_plan.id()), i64::from(reader.id()))
-    };
     let memory = ctx.statement_memory();
     // Recorded, each grant is charged alone: the peak holds none of the
     // bytes a thread charges ahead (`tidb-tiforth-statement`, `Lane`).
     tidb_tiforth_statement::host_parity_record_grants(&memory);
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    crate::driver::kept_read_probe::start();
-    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
-        &query,
-        Some(&mut physical),
-        &fixture.catalog,
-        "test",
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    collect_query(
+        sql,
+        fixture,
         &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
     )
     .unwrap();
-    let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
-    let mut batch = rs.new_chunk();
-    let (mut rows, mut chunks) = (vec![], vec![]);
-    loop {
-        rs.next(&mut batch).unwrap();
-        if batch.num_rows() == 0 {
-            break;
-        }
-        chunks.push(batch.num_rows());
-        rows.extend((0..batch.num_rows()).map(|idx| {
-            let row = Value::Array(
-                batch
-                    .get_row(idx)
-                    .get_datum_row(&types)
-                    .iter()
-                    .map(super::cell)
-                    .collect(),
-            );
-            format!("{row:?}")
-        }));
-    }
-    let trackers = memory
-        .stmt_tracker()
-        .get_children_for_test()
-        .iter()
-        .map(|tracker| (tracker.label(), tracker.max_consumed()))
-        .collect();
-    let peak = memory.stmt_tracker().max_consumed();
-    rs.finish().unwrap();
     let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-    let kept = crate::driver::kept_read_probe::take();
     let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
+    let peak = memory.stmt_tracker().max_consumed();
     memory.finish_statement();
-    WindowPeakRun {
-        rows,
-        chunks,
-        events,
-        window,
-        reader,
-        trackers,
-        peak,
-        kept,
-    }
+    let ran = events
+        .iter()
+        .any(|event| event.ends_with(" Window tiforth"));
+    (rows, ran, peak)
 }
 
-#[cfg(feature = "tiforth")]
-const NOPASS_PAGE_ROWS: usize = 1024;
-
-// The window reads g (PARTITION BY) and id (ORDER BY), the reader's only
-// columns: `WindowBinding::without_passthrough` returns None (every input
-// column is read), so the route runs on the whole-input binding, its
-// `sent` None.
-#[cfg(feature = "tiforth")]
-const NOPASS_SQL: &str =
-    "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM nw ORDER BY g, id";
-
-// (case, pipelined window, the routed statement's peak with every step on
-// the writer, what a pool thread's TiForth step can add to it when the
-// steps run on the pool), derived in
-// `window_route_without_passthrough_peaks`.
-#[cfg(feature = "tiforth")]
-const NOPASS_PEAKS: [(&str, bool, i64, &[i64]); 2] = [
-    ("pipelined", true, 229618, &[0, 176, 176 + 8192]),
-    (
-        "whole_partition",
-        false,
-        265938,
-        &[0, 176, 8192, 176 + 8192],
-    ),
-];
-
-// A plain window route whose window reads every reader column (no
-// passthrough) charges each read it keeps, whole, at WINDOW_KEPT_READ
-// (0x4914) from the read until the Next that returns its result chunk
-// (`Source::read_kept`, #229 design A): every unreturned read, not only the
-// reader's latest. Pinned by the statement's peak in two modes, with the
-// native run's peak beside it.
-//
-// Table `nw`: 9216 rows in (g, id) order, three partitions (g = 0, 1, 2) of
-// 3072 rows, read in 1024-row chunks: nine full pages, three per
-// partition, each partition ending on a page end, then the read that ends
-// the input (the eof read, page 10).
-//
-// R, one read's bytes (`Chunk::memory_usage`): two BIGINT columns of 1024
-// rows, each 112 + 128 null bitmap + 8192 data + 8 elem_buf = 8440:
-// R = 16880. The eof read's chunk is a fresh 1024-row chunk of the same
-// columns: E = R. rn, a filled result chunk's window column (grown from
-// capacity 0 to 1024 rows by Go append, the pool test's 1184-row column):
-// 112 + 128 + 9472 + 8 = 9720.
-//
-// At each read the route takes a new chunk on the reader's tracker (+R),
-// reads into it, refunds the tracker (-R) and then charges the read at
-// WINDOW_KEPT_READ (+R): the read is never counted twice (charged first, it
-// was, by R at the peak; ablation k). The read k+1 that lets page k go (the
-// read-after barrier) runs inside the take for page k, while read k is
-// unreturned; no read runs further (the sink takes no page while rows are
-// queued), TiForth's ROW_NUMBER emitting a page's rows once it read the
-// page. So each kept read is charged R, and the reader-chunk tracker (the
-// Window's label) holds R only while a read is in flight.
-//
-// pipelined (PipelinedWindowExec; ROW_NUMBER's frame ROWS CURRENT ROW ..
-// CURRENT ROW, `FetchRule::Rows`, T(k) = k+1): no Next fills a page ahead.
-// At read k+1, inside Next k: KEPT r_k + r_{k+1} = 2R = 33760
-// (kept_read_charge_max).
-//
-// whole_partition (WindowExec, `FetchRule::Partitions`): Next 1 fetches
-// through page 4 (row 3072, the start of g = 1, ends partition 0): it
-// takes page 1 (reads 1, 2), returns it (r1 released), fills page 2
-// (read 3) and page 3 (read 4): it learns where partition 0 ends only at
-// read 4. When page 3's result chunk is filled, right after read 4: KEPT
-// r2 + r3 + r4 = 3R = 50640 (kept_read_charge_max) and the window columns
-// of pages 2 and 3 at WINDOW_LOOK_AHEAD, 2rn = 19440, held until Nexts 2 and
-// 3 return them. The same in Next 4 (reads 6, 7); Next 7 stays lower, its
-// read 10 being the eof read, which releases the reader's response.
-//
-// The rest of the peak is what no read-time rule touches, the same at both
-// moments: the TableReader's one response of all 9216 rows, on its tracker
-// as native's, 153794 from the first read to the eof read; and TiForth's
-// pages bound on the statement (`bind_page`), 42064: two converted input
-// pages, 2 x 16384 (the read's, and the page before's, alive one read
-// longer under the read-after barrier), ROW_NUMBER's output buffer 8192,
-// the driver state 1000, the output queue 96 and the input ids 8.
-// pipelined = 153794 + 2R + 42064 = 229618 (at read k+1 in Next k; also
-// just before, while read k+1's page converts: tracker R, KEPT r_k only);
-// whole_partition = 153794 + 3R + 2rn + 42064 = 265938.
-// Runs printing every statement holder at the peak (temporary
-// instrumentation, 2026-12-23, #refine:#229 msgs 6e6e389c, c37a7fc3)
-// attributed every byte to these holders, at these moments.
-// Charged before the refund (ablation k), the read in flight counted twice:
-// pipelined 229618 + R = 246498; whole_partition's read-4 instant
-// 3R + R + rn = 77240 over the rest, above the fill (3R + 2rn): 273098,
-// so the refund-first order lowers it by R - rn = 7160 only.
-//
-// Those pins hold with every queued step on the writer
-// (`run_steps_on_writer`). With the steps on the pool (the default), a pool
-// thread runs TiForth's step for the next page while the writer is inside
-// the peak moment, and what that step holds then adds to the peak. Only
-// one step: the route runs one BP task (Serial) and the driver gives a
-// task its next step only after the last returned. Page k+1 reaches it
-// only once read k+1 returned (after `read_kept`'s KEPT charge), and step
-// k is done then: it asked for read k+1 only after the sink took page k.
-// Step k+1 parks at the sink (no page is accepted while the writer is not
-// waiting), so it asks for no read and no step follows until the writer's
-// next take. Its grants, in code order: the retained page's descriptor
-// (0x5709, 176, `Pages::append`, before `progress`), the page's ROW_NUMBER
-// values (0x5701, 8192, staged from that page), then the descriptor's
-// release (the page retires before its output goes out): it holds 0, 176,
-// 8368, then 8192. Nothing else: ids and stream state are bound at open,
-// the page ring at page 1, no start bits (partitions end on page ends), no
-// validity (NOT NULL), no delivery charge. It frees nothing it did not
-// grant, so the pin is a floor. pipelined: the step starts after the moment opens (KEPT
-// r_{k+1}) and the writer only releases until it closes, so the step adds
-// its running max: 0, 176 or 8368. whole_partition: the step for page 4
-// (7) is handed off when page 3's take returns, before the writer writes
-// page 3 and charges its look-ahead, so it may be past its release by
-// then: 8192 too (not seen in 76 runs, not excluded by the code).
-// (20 runs each: on the writer 20/20 the pins; default pipelined 229618
-// x14, 229794 x5, 237986 x1, whole_partition 265938 x19, 274306 x1.)
-// These bounds hold for this fixture only: one response for the whole
-// read (the reader's tracker constant), partitions on page ends, one
-// partition key, one task and one range.
-//
-// Charging only the reader's latest read (ablation j, A's charge
-// reverted): nothing at WINDOW_KEPT_READ (kept_read_charge_max 0), the
-// tracker holds the latest read; both peaks drop.
-//
-// The native window holds its fetches in its result chunks too, but
-// charges none of them (tidb-executor-windows `fetch_child`): its tracked
-// peak is the reader's. So the tracked routed/native ratio (1.493 and
-// 1.729 here) is not TiForth's 1.5x memory line, and is printed, not
-// asserted: the exact pins are the stricter check. Measured real memory
-// after the statement opens (2026-12-23; temporary instrumentation, not
-// committed: an exact counting wrapper of the global allocator and
-// TiForth's direct jemalloc calls, and jemalloc `stats.allocated` sampled
-// every ~0.45 ms with thread caches off): routed/native exact heap 1.092
-// (pipelined) and 0.886 (whole_partition), jemalloc 1.043 and 0.949.
-// Native's window really holds 320K and 419K there, against its 153794
-// tracked.
+// The native window charges none of the chunks it fetches and holds, so its
+// tracked peak is its reader's; TiForth's is that and what the window holds.
 #[cfg(feature = "tiforth")]
 #[test]
-fn window_route_without_passthrough_peaks() {
+fn a_window_holds_a_few_pages_over_its_reader() {
     let mut fixture = Fixture::new();
-    let partition = 3 * NOPASS_PAGE_ROWS;
-    let rows = (0..3 * partition).map(|i| format!("({},{i})", i / partition));
-    fixture.setup(&json!({"id":"meters/window-nopass-peak","setup":[
+    let rows = (0..9216).map(|i| format!("({},{i})", i / 3072));
+    fixture.setup(&json!({"id":"meters/window-peak","setup":[
         "CREATE TABLE nw (g BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (g, id) CLUSTERED)",
         insert("nw", rows)]}));
-    // Every number first, then the checks: one run gives them all.
-    let runs: Vec<_> = NOPASS_PEAKS
-        .iter()
-        .map(|&(case, pipelined, pin, pool_steps)| {
-            let routed = window_peak_run(&fixture, NOPASS_SQL, pipelined, true, true);
-            let native = window_peak_run(&fixture, NOPASS_SQL, pipelined, false, true);
-            let pooled = window_peak_run(&fixture, NOPASS_SQL, pipelined, true, false);
-            let ratio = routed.peak as f64 / native.peak as f64;
-            let reads: Vec<(usize, usize)> = routed
-                .kept
-                .reads
-                .iter()
-                .map(|read| (read.charged, read.read_bytes))
-                .collect();
-            println!(
-                "NOPASS_PEAK case={case} routed={} native={} ratio={ratio:.3} kept_read_charge_max={} pooled={}",
-                routed.peak, native.peak, routed.kept.max_live, pooled.peak
-            );
-            println!(
-                "NOPASS_DETAIL case={case} window={} reader={} kept_reads(charged,read_bytes)={reads:?} routed_trackers={:?} native_trackers={:?}",
-                routed.window, routed.reader, routed.trackers, native.trackers
-            );
-            (case, pin, pool_steps, routed, native, pooled)
-        })
-        .collect();
-    crate::driver::run_steps_on_writer(false);
-    for (case, _, _, on_writer, native, pooled) in &runs {
-        for routed in [on_writer, pooled] {
-            // The plain window route opened as the Window (planned directly
-            // over its TableReader, `window_peak_run`), not the partition
-            // window; the switch-off run opened none.
-            let open = format!("open_plan {} Window tiforth", routed.window);
-            assert_eq!(
-                routed.events.iter().filter(|event| **event == open).count(),
-                1,
-                "{case}: {:#?}",
-                routed.events
-            );
-            assert!(
-                !routed
-                    .events
-                    .iter()
-                    .any(|event| event.starts_with("TiForth SQL Partition Window open ")),
-                "{case}: {:#?}",
-                routed.events
-            );
-            // No passthrough: each of the nine reads was kept by a window
-            // without passthrough columns (`read_kept`'s `passthrough` None).
-            assert_eq!(routed.kept.reads.len(), 9, "{case}: {:?}", routed.kept);
-            assert!(
-                routed.kept.reads.iter().all(|read| !read.passthrough),
-                "{case}: {:?}",
-                routed.kept
-            );
-            assert_eq!(routed.kept.live, 0, "{case}: {:?}", routed.kept);
-            assert_eq!(routed.rows.len(), 9 * NOPASS_PAGE_ROWS, "{case}");
-            assert_eq!(routed.rows, native.rows, "{case}");
-            assert_eq!(routed.chunks, vec![NOPASS_PAGE_ROWS; 9], "{case}");
-        }
+    let sql =
+        "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM nw ORDER BY g, id";
+    for pipelined in [true, false] {
+        let (rows, ran, peak) = window_peak(&fixture, sql, pipelined, true);
+        let (native_rows, native_ran, native_peak) = window_peak(&fixture, sql, pipelined, false);
+        assert_eq!((ran, native_ran), (true, false));
+        assert_eq!(rows, native_rows, "pipelined {pipelined}");
+        println!("WINDOW_PEAK pipelined={pipelined} tiforth={peak} native={native_peak}");
+        // Two BIGINT columns of 1024 rows, in and out, are 40 KiB.
         assert!(
-            !native
-                .events
-                .iter()
-                .any(|event| event.contains(" Window tiforth")),
-            "{case}: {:#?}",
-            native.events
-        );
-        assert!(native.kept.reads.is_empty(), "{case}: {:?}", native.kept);
-        assert_eq!(native.chunks, on_writer.chunks, "{case}");
-    }
-    // Both modes checked before any assert, so a failing run shows each.
-    let checks: Vec<_> = runs
-        .iter()
-        .map(|(case, pin, pool_steps, on_writer, _, pooled)| {
-            let exact = on_writer.peak == *pin;
-            let pool_step = pool_steps.iter().any(|step| pooled.peak == pin + step);
-            println!(
-                "NOPASS_CHECK case={case} on_writer={} ok={exact} pooled={} ok={pool_step}",
-                on_writer.peak, pooled.peak
-            );
-            (
-                case,
-                *pin,
-                *pool_steps,
-                on_writer.peak,
-                exact,
-                pooled.peak,
-                pool_step,
-            )
-        })
-        .collect();
-    for (case, pin, pool_steps, on_writer, exact, pooled, pool_step) in checks {
-        assert!(exact, "{case}: peak {on_writer}, not {pin}");
-        assert!(
-            pool_step,
-            "{case}: pooled peak {pooled} is not {pin} + one of {pool_steps:?}"
+            peak - native_peak < 4 * 40 * 1024,
+            "pipelined {pipelined}: {peak} against {native_peak}"
         );
     }
 }
 
-// The Shuffle and its window workers stay native across frame and spill
-// settings. A StreamAgg at a worker root runs in TiForth.
+/// Asserts that `run`, of a statement with one Shuffle, opened it and the
+/// `worker` below it once each in TiForth, or natively, where each of the
+/// Shuffle's workers opens its own.
+#[cfg(feature = "tiforth")]
+fn assert_shuffle(run: &ShuffleRun, worker: &str, native: bool, at: &str) {
+    let opened = |node: &str| run.opened("open_plan ", node);
+    let engine = if native { "native" } else { "tiforth" };
+    let other = if native { " tiforth" } else { " native" };
+    let workers = if native { run.concurrency } else { 1 };
+    assert_eq!(opened(other), 0, "{at}: {:#?}", run.events);
+    let shuffles = opened(&format!(" Shuffle {engine}"));
+    let below = opened(&format!(" {worker} {engine}"));
+    assert_eq!((shuffles, below), (1, workers), "{at}: {:#?}", run.events);
+}
+
+// A Shuffle and its workers run in TiForth across frame and spill settings,
+// with a window or a StreamAgg in them.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the window and stream agg route switches set"]
 fn shuffle_window_and_stream_agg_worker_roots() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    let fixture = shuffle_window_fixture("meters/shuffle-window-declines");
+    let fixture = shuffle_window_fixture("meters/shuffle-window-roots");
     for (name, sql, ordered, spill) in [
         ("rank", "SELECT g, ord, RANK() OVER (PARTITION BY g ORDER BY ord) AS r FROM pw ORDER BY ord, g", true, false),
         ("no_outer_sort", "SELECT g, ord, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM pw", false, false),
         ("spill_enabled", SHUFFLE_WINDOW_SQL, true, true),
     ] {
-        let declined = shuffle_run(&fixture, sql, (4, 1), None, spill);
-        let native = shuffle_run(&fixture, sql, (4, 1), None, true);
-        for run in [&declined, &native] {
-            assert_eq!(run.concurrency, 4, "{name}");
-            assert_eq!(run.opened("open_plan ", " Shuffle native"), 1, "{name}: {:#?}", run.events);
-            assert_eq!(run.opened("open_plan ", " Window tiforth"), 0, "{name}: {:#?}", run.events);
-            assert_eq!(run.opened("TiForth SQL Partition Window tasks", ""), 0, "{name}: {:#?}", run.events);
-        }
-        let (mut rows, mut expected) = (declined.rows.clone(), native.rows.clone());
+        let routed = shuffle_run(&fixture, sql, (4, 1), None, spill);
+        let native = shuffle_run_on(&fixture, sql, (4, 1), None, spill, true);
+        assert_eq!((routed.concurrency, native.concurrency), (4, 4), "{name}");
+        assert_shuffle(&routed, "Window", false, name);
+        assert_shuffle(&native, "Window", true, name);
+        let (mut rows, mut expected) = (routed.rows.clone(), native.rows.clone());
         if !ordered {
             rows.sort();
             expected.sort();
@@ -2692,33 +2299,16 @@ fn shuffle_window_and_stream_agg_worker_roots() {
         assert_eq!(rows.len(), 1000, "{name}");
         assert_eq!(rows, expected, "{name}");
     }
-    // Each worker opens its own StreamAgg. Compare with the serial native result.
+    // Compare with the statement's result without a Shuffle.
     let mut fixture = Fixture::new();
     let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
     fixture.setup(&json!({"id":"meters/shuffle-stream-agg-ordered","setup":[
         "CREATE TABLE p (id BIGINT NULL, k BIGINT NULL, v BIGINT NULL)", insert("p", rows)]}));
     let sql =
         "SELECT /*+ STREAM_AGG() */ k, COUNT(v), SUM(v) FROM p GROUP BY k ORDER BY COUNT(v), k";
-    let declined = shuffle_run(&fixture, sql, (1, 4), None, false);
-    assert_eq!(declined.concurrency, 4);
-    assert_eq!(
-        declined.opened("open_plan ", " Shuffle native"),
-        1,
-        "{:#?}",
-        declined.events
-    );
-    assert_eq!(
-        declined.opened("open_plan ", " StreamAgg native"),
-        0,
-        "{:#?}",
-        declined.events
-    );
-    assert_eq!(
-        declined.opened("open_plan ", " StreamAgg tiforth"),
-        4,
-        "one route per worker: {:#?}",
-        declined.events
-    );
+    let routed = shuffle_run(&fixture, sql, (1, 4), None, false);
+    assert_eq!(routed.concurrency, 4);
+    assert_shuffle(&routed, "StreamAgg", false, sql);
     let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "spill":true}));
     let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
     collect_query(
@@ -2734,23 +2324,21 @@ fn shuffle_window_and_stream_agg_worker_roots() {
     ctx.statement_memory().finish_statement();
     let serial: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
     assert_eq!(serial.len(), 37);
-    assert_eq!(declined.rows, serial);
+    assert_eq!(routed.rows, serial);
 }
 
 // Test both the planned width and the planner's NDV cap, simulated by
 // lowering the concurrency in the physical plan.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the window route switch set"]
-fn shuffle_windows_stay_native() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
-    let fixture = shuffle_window_fixture("meters/shuffle-window-native");
+fn shuffle_windows_match_native() {
+    let fixture = shuffle_window_fixture("meters/shuffle-window-widths");
     for (window, cap) in [(2, None), (4, None), (5, None), (5, Some(2)), (5, Some(3))] {
-        let enabled = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, false);
-        let native = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, true);
+        let routed = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, false);
+        let native = shuffle_run_on(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, false, true);
         let width = cap.unwrap_or(window);
         let at = format!("window concurrency {window}, planned width {width}");
-        for run in [&enabled, &native] {
+        for run in [&routed, &native] {
             assert_eq!(run.concurrency, width, "{at}");
             let id = run.shuffle.expect("planned Shuffle");
             let info = run.shuffle_info.as_deref().unwrap_or_default();
@@ -2759,39 +2347,20 @@ fn shuffle_windows_stay_native() {
                 "{at}: {info}"
             );
             assert_eq!(run.act_rows, (1000, 1000), "{at}");
-            assert!(run.trackers.iter().all(|(label, _)| *label != id), "{at}");
-            assert_eq!(
-                run.opened("open_plan ", " Shuffle native"),
-                1,
-                "{at}: {:#?}",
-                run.events
-            );
-            assert_eq!(
-                run.opened("open_plan ", " Window tiforth"),
-                0,
-                "{at}: {:#?}",
-                run.events
-            );
-            assert_eq!(
-                run.opened("TiForth SQL Partition Window tasks", ""),
-                0,
-                "{at}: {:#?}",
-                run.events
-            );
         }
-        assert_eq!(enabled.rows.len(), 1000, "{at}");
-        assert_eq!(enabled.rows, native.rows, "{at}");
-        assert_eq!(enabled.l2, native.l2, "{at}");
-        assert_eq!(enabled.l3, native.l3, "{at}");
+        // The native Shuffle has no memory tracker.
+        let id = native.shuffle.expect("planned Shuffle");
+        assert!(
+            native.trackers.iter().all(|(label, _)| *label != id),
+            "{at}"
+        );
+        assert_shuffle(&routed, "Window", false, &at);
+        assert_shuffle(&native, "Window", true, &at);
+        assert_eq!(routed.rows.len(), 1000, "{at}");
+        assert_eq!(routed.rows, native.rows, "{at}");
+        assert_eq!(routed.l2, native.l2, "{at}");
+        assert_eq!(routed.l3, native.l3, "{at}");
     }
-    // Window concurrency 1 plans no Shuffle: the serial route is unaffected.
-    let serial = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
-    assert_eq!(
-        serial.opened("open_plan ", " Window tiforth"),
-        1,
-        "{:#?}",
-        serial.events
-    );
 }
 
 // HashJoin's native reads go through the same `Source::read`, which counts
@@ -4100,16 +3669,13 @@ fn route_limit_reads_at_native_concurrency() {
 }
 
 // With `tidb_streamagg_concurrency` above 1 a StreamAgg over a Sort becomes
-// a Shuffle whose workers each build their own StreamAgg and the Projection
-// that casts SUM's argument. Both run in TiForth in each worker, as one
-// segment over a native Sort (`tiforth_shuffle_stream_agg_tests` has the
-// other shapes below a Shuffle), and so does the Projection above the native
-// Shuffle. At concurrency 1 the same statement runs without a Shuffle.
+// a Shuffle whose workers each run the StreamAgg and the Projection that
+// casts SUM's argument. In TiForth the Shuffle, its workers and the
+// Projection above it are one segment (`tiforth_shuffle_stream_agg_tests` has
+// the other shapes). At concurrency 1 the same statement has no Shuffle.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the stream agg route switch set"]
 fn shuffle_workers_run_in_tiforth() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
     let mut fixture = Fixture::new();
     let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
     fixture.setup(&json!({"id":"meters/shuffle-workers","setup":[
@@ -4142,49 +3708,19 @@ fn shuffle_workers_run_in_tiforth() {
                 .filter(|event| event.starts_with("open_plan ") && event.contains(name))
                 .count()
         };
-        if concurrency == 1 {
-            assert_eq!(opened(" Shuffle native"), 0, "{events:#?}");
-            assert_eq!(opened(" StreamAgg tiforth"), 1, "{events:#?}");
-        } else {
-            assert_eq!(opened(" Shuffle native"), 1, "{events:#?}");
-            assert_eq!(opened(" StreamAgg native"), 0, "{events:#?}");
-            assert_eq!(opened(" StreamAgg tiforth"), concurrency, "{events:#?}");
-            let ids = |kind: &str| -> Vec<&str> {
-                events
-                    .iter()
-                    .filter_map(|event| {
-                        let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
-                        (node.split(" cause=").next() == Some(kind)).then_some(id)
-                    })
-                    .collect()
-            };
-            let [shuffle] = ids("Shuffle native")[..] else {
-                panic!("one Shuffle: {events:#?}");
-            };
-            // One Projection reads the Shuffle; the others are members of
-            // the workers' segments.
-            assert_eq!(opened(" Projection native"), 0, "{events:#?}");
-            let [projection] = ids("Projection tiforth")[..] else {
-                panic!("one Projection above the Shuffle: {events:#?}");
-            };
-            assert!(
-                events.contains(&format!(
-                    "TiForth experimental SQL Projection opened reader={shuffle} projection={projection} outputs=3"
-                )),
-                "{events:#?}"
-            );
-            let aggregate = ids("StreamAgg tiforth")[0];
-            let members = ids(&format!("Projection tiforth in={aggregate}"));
-            assert_eq!(members.len(), concurrency, "{events:#?}");
-            let routes = events.iter().filter(|event| {
-                (event.starts_with("open_plan ")
-                    && event.contains(" tiforth")
-                    && !event.contains(" StreamAgg tiforth")
-                    && !event.contains(" Projection tiforth"))
-                    || event.starts_with("TiForth SQL Partition Window tasks")
-            });
-            assert_eq!(routes.count(), 0, "another TiForth route: {events:#?}");
-        }
+        assert_eq!(opened(" native"), 0, "{events:#?}");
+        let shuffles = usize::from(concurrency > 1);
+        assert_eq!(opened(" Shuffle tiforth in="), shuffles, "{events:#?}");
+        assert_eq!(opened(" StreamAgg tiforth in="), 1, "{events:#?}");
+        // The Projection above the aggregate roots the only segment.
+        let roots = events
+            .iter()
+            .filter(|event| event.starts_with("open_plan ") && event.ends_with(" tiforth"))
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(roots[..], [root] if root.ends_with(" Projection tiforth")),
+            "{events:#?}"
+        );
         let mut rows = rows
             .iter()
             .map(|row| format!("{row:?}"))

@@ -364,7 +364,9 @@ impl Side {
         };
         side.needs_close = true;
         let (rows, count) = side.chunks;
-        let open = side.open.insert(side.members.open_under(rows, count)?);
+        let open = side
+            .open
+            .insert(side.members.open((count, ChunkCap::Rows(rows)))?);
         let chunk = statement.operator_tracker(i64::from(join));
         chunk.attach_to(tracker);
         open.charge_chunk(chunk);
@@ -1069,7 +1071,7 @@ impl SegmentJoin {
             Side::Native(Arc::new(Mutex::new(Reader {
                 id: input.id,
                 pages: input.pages.clone(),
-                native: Source::new(child, chunks, boundary, side as u32, Arc::default()),
+                native: Source::new(child, chunks, boundary, side as u32),
                 chunk_tracker: None,
                 max_chunk_size: meta.max_chunk_size(),
                 needs_close: false,
@@ -1877,13 +1879,13 @@ impl Executor for SqlHashJoin {
         }
         req.grow_and_reset(self.meta.max_chunk_size());
         let result = run.write_next(
-            PageOutput::projection(&self.output_schema, &self.computed_outputs),
+            PageOutput::passed(&self.output_schema, &self.computed_outputs),
             self.meta.ret_field_types(),
             req,
             &self.boundary,
         );
-        // The join's own reads since the last Next are this Next's input, as
-        // Window's (`SqlWindow::next`); HashJoin's units count rows, not cells.
+        // The join's own reads since the last Next are this Next's input;
+        // HashJoin's units count rows, not cells.
         let read = self.join.read_charge.swap(0, Ordering::AcqRel);
         if let Some(acc) = (read > 0)
             .then(tidb_executor_internal_exec::ruv2::current_next_io_acc)

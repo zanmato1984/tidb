@@ -24,17 +24,15 @@ pub(super) enum Route {
     Projection,
     Selection,
     HashJoin,
-    Window,
     StreamAgg,
 }
 
 impl Route {
-    const ALL: [Route; 6] = [
+    const ALL: [Route; 5] = [
         Route::Count,
         Route::Projection,
         Route::Selection,
         Route::HashJoin,
-        Route::Window,
         Route::StreamAgg,
     ];
 
@@ -49,7 +47,6 @@ impl Route {
             Route::Projection => 'P',
             Route::Selection => 'S',
             Route::HashJoin => 'J',
-            Route::Window => 'W',
             Route::StreamAgg => 'A',
         }
     }
@@ -72,7 +69,7 @@ impl RouteSet {
     ]);
     /// The routes that reach every node of the statement's tree that is not
     /// below a Shuffle. They do not depend on what the parent decides.
-    pub(super) const STATEMENT_WIDE: RouteSet = RouteSet::of(&[Route::Window, Route::StreamAgg]);
+    pub(super) const STATEMENT_WIDE: RouteSet = RouteSet::of(&[Route::StreamAgg]);
     /// The routes that can bind once and reopen with the current outer row.
     const APPLY_INNER: RouteSet = RouteSet::of(&[
         Route::Count,
@@ -121,7 +118,7 @@ impl RouteSet {
 }
 
 impl std::fmt::Debug for RouteSet {
-    /// `CPSJWA`, one letter per route, `.` for a route not in the set.
+    /// `CPSJA`, one letter per route, `.` for a route not in the set.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         for route in Route::ALL {
             let code = if self.contains(route) {
@@ -250,8 +247,8 @@ pub(super) enum Role {
     /// A HashAgg's native child. `parallel`: the native HashAgg has partial
     /// workers, so its fetcher thread pulls the child.
     HashAggChild { parallel: bool },
-    /// A reader that a TiForth route builds and reads itself. Examples: the
-    /// window partition route's reader and the HashAgg route's reader.
+    /// A reader that a TiForth route builds and reads itself: the HashAgg
+    /// route's reader.
     RouteReader,
     /// Child `index` of a native HashJoin. `v2`: the V2 join.
     HashJoin { index: usize, v2: bool },

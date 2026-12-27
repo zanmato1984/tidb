@@ -272,6 +272,7 @@ enum Operator {
         columns: LimitColumns,
     },
     Projection(ProjectionPlan),
+    Shuffle,
 }
 
 /// One opening's instance of a member's operator.
@@ -279,6 +280,7 @@ pub(super) enum StagePipe {
     Selection(selection_pipe::SelectionPipe),
     Limit(Arc<tiforth_operator::limit::Limit>, LimitColumns),
     Projection(Projection<TiForthTypes>),
+    Shuffle,
 }
 
 impl Template {
@@ -315,6 +317,7 @@ impl Template {
                         count: *count,
                         columns: columns.clone(),
                     },
+                    StageOperator::Shuffle => Operator::Shuffle,
                 })
             })
             .collect::<Result<_, String>>()
@@ -351,6 +354,7 @@ impl Template {
             Operator::Projection(plan) => {
                 StagePipe::Projection(Projection::from_bound(plan, memory.clone(), 0))
             }
+            Operator::Shuffle => StagePipe::Shuffle,
         })
     }
 

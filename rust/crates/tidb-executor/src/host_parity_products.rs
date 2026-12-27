@@ -362,8 +362,15 @@ fn decimal_aggregate(
     }
     assert_eq!(json!(observed), expected, "{sql}");
     if let Some(name) = required {
-        let prefix = format!("TiForth experimental SQL {name} opened ");
-        let count = events.iter().filter(|e| e.starts_with(&prefix)).count();
+        // A StreamAgg by how it runs, a HashAgg by its plan's name.
+        let opened = |event: &&String| {
+            let binding = event.strip_prefix("TiForth BP aggregate_strategy=");
+            binding.is_some_and(|binding| {
+                let mut words = binding.split_whitespace();
+                words.any(|word| word.trim_start_matches("physical=") == name)
+            })
+        };
+        let count = events.iter().filter(opened).count();
         assert_eq!(
             count,
             usize::from(ctx.statement_memory().tiforth_enabled()),

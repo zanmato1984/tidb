@@ -1,21 +1,19 @@
-//! What TiForth runs below a Shuffle (#34 item 2, #refine:#207).
+//! What TiForth runs at and below a Shuffle (#34 item 2, #refine:#204).
 //!
-//! A StreamAgg Shuffle runs one worker copy per concurrency slot, each on its
-//! own thread. The plan binds the StreamAgg once; each copy is an executor
-//! of its own, which reads on demand. These cases run at stream-agg
-//! concurrency 4 with TiForth off and on, and assert:
-//! - the route opens once per worker copy, and the rows match;
-//! - a data source runs in TiForth as any other plan does, on the thread
-//!   that splits its rows, while a Window worker root stays native;
+//! A native StreamAgg Shuffle runs one worker copy per concurrency slot, each
+//! on its own thread. In TiForth the workers are tasks of one segment, which
+//! the Shuffle and what TiForth can run of its data source are in too. These
+//! cases run at stream-agg concurrency 4 with TiForth off and on, and assert:
+//! - the segment opens once, and the rows match;
 //! - a LIMIT above the Shuffle that closes the workers early, an error in
 //!   one worker and an error in the data source leave no memory charge;
-//! - on an Apply's inner side, serial and parallel Apply requested, each
-//!   worker copy opens in TiForth as often as natively, for each outer row.
-//!   The expected rows are computed from the fixture data;
+//! - on an Apply's inner side, serial and parallel Apply requested, the
+//!   segment opens once for each outer row. The expected rows are computed
+//!   from the fixture data;
 //! - a recursive CTE (#38 reopens its recursive part each round): a merge
 //!   join Shuffle in the recursive part keeps its workers native, while a
 //!   StreamAgg Shuffle in a non-recursive CTE read from the recursive part,
-//!   produced once into shared storage, takes the route once per worker.
+//!   produced once into shared storage, runs in TiForth.
 use super::tiforth_route_edge::record;
 use super::*;
 use tidb_datatype::Datum;
@@ -212,6 +210,27 @@ fn route_opens(events: &[String], id: i32) -> usize {
         .count()
 }
 
+/// The opens of node `id` in TiForth, as the root or a member of a segment.
+fn tiforth_opens(events: &[String], id: i32) -> usize {
+    let prefix = format!("open_plan {id} ");
+    let opened = |event: &&String| {
+        let node = event.strip_prefix(&prefix);
+        node.is_some_and(|node| node.contains(" tiforth"))
+    };
+    events.iter().filter(opened).count()
+}
+
+/// Asserts that `run` opened StreamAgg `id` and every other one, and each
+/// Shuffle, `opens` times in all and in TiForth.
+fn assert_one_segment(run: &Run, id: i32, opens: usize) {
+    for operator in ["Shuffle", "Sort", "StreamAgg"] {
+        let native = native_open_ids(&run.events, operator);
+        assert!(native.is_empty(), "{operator}: {:#?}", run.events);
+    }
+    assert_eq!(tiforth_opens(&run.events, id), opens, "{:#?}", run.events);
+    assert_eq!(run.after_close, 0);
+}
+
 /// Every TiForth route open in the run.
 fn any_route_opens(events: &[String]) -> Vec<&String> {
     events
@@ -234,7 +253,7 @@ fn sum_rows() -> Vec<String> {
 }
 
 #[test]
-fn stream_agg_route_opens_once_per_shuffle_worker() {
+fn a_shuffled_stream_agg_opens_once() {
     let fixture = Fixture::new();
     let off = fixture.run(SUM_SQL, false);
     assert_eq!(off.rows.as_ref().unwrap(), &sum_rows());
@@ -250,29 +269,11 @@ fn stream_agg_route_opens_once_per_shuffle_worker() {
     assert_eq!(route_opens(&off.events, ids[0]), 0);
     let on = fixture.run(SUM_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &sum_rows());
-    assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
-    assert_eq!(
-        route_opens(&on.events, ids[0]),
-        CONCURRENCY,
-        "{:#?}",
-        on.events
-    );
-    assert_eq!(on.after_close, 0);
-}
-
-#[test]
-fn window_roots_stay_native_below_a_shuffle() {
-    let fixture = Fixture::new();
-    let window = "SELECT a, w, ROW_NUMBER() OVER (PARTITION BY a ORDER BY w) AS rn FROM t";
-    let off = fixture.run(window, false);
-    let on = fixture.run(window, true);
-    assert_eq!(on.rows, off.rows);
-    assert_eq!(worker_roots(&on.table, "Window").len(), CONCURRENCY);
-    assert_eq!(any_route_opens(&on.events), Vec::<&String>::new());
+    assert_one_segment(&on, ids[0], 1);
 }
 
 /// A Projection over a Limit over a Selection in the Shuffle's data source:
-/// one segment, opened once, whatever the number of workers.
+/// members of its segment.
 #[test]
 fn a_shuffles_data_source_runs_in_tiforth() {
     let fixture = Fixture::new();
@@ -287,16 +288,10 @@ fn a_shuffles_data_source_runs_in_tiforth() {
     assert_eq!(off.rows.as_ref().unwrap(), &expected);
     let on = fixture.run(sql, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
-    let source = below_shuffle(&on.table, "Projection");
-    assert_eq!(source.len(), 1, "{}", plan_text(&on.table));
-    assert_eq!(
-        route_opens(&on.events, source[0]),
-        1,
-        "{}\n{:#?}",
-        plan_text(&on.table),
-        on.events
-    );
-    for operator in ["Projection", "Limit", "Selection", "StreamAgg"] {
+    let source = below_shuffle(&off.table, "Projection");
+    assert_eq!(source.len(), 1, "{}", plan_text(&off.table));
+    assert_eq!(tiforth_opens(&on.events, source[0]), 1, "{:#?}", on.events);
+    for operator in ["Projection", "Limit", "Selection"] {
         assert_eq!(
             native_open_ids(&on.events, operator),
             Vec::<i32>::new(),
@@ -304,14 +299,8 @@ fn a_shuffles_data_source_runs_in_tiforth() {
             on.events
         );
     }
-    let ids = worker_roots(&on.table, "StreamAgg");
-    assert_eq!(
-        route_opens(&on.events, ids[0]),
-        CONCURRENCY,
-        "{:#?}",
-        on.events
-    );
-    assert_eq!(on.after_close, 0);
+    let ids = worker_roots(&off.table, "StreamAgg");
+    assert_one_segment(&on, ids[0], 1);
 }
 
 /// A Projection between the StreamAgg and its Sort in each worker's copy:
@@ -333,16 +322,11 @@ fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
     let projections = below_shuffle(&off.table, "Projection");
     assert!(!projections.is_empty(), "{}", plan_text(&off.table));
-    let root = worker_roots(&on.table, "StreamAgg")[0];
     for id in projections {
-        let member = format!("open_plan {id} Projection tiforth in={root}");
-        assert_eq!(
-            on.events.iter().filter(|event| **event == member).count(),
-            plan_opens(&off.events, id),
-            "Projection_{id}: {:#?}",
-            on.events
-        );
+        assert_eq!(tiforth_opens(&on.events, id), 1, "{id}: {:#?}", on.events);
     }
+    let ids = worker_roots(&off.table, "StreamAgg");
+    assert_one_segment(&on, ids[0], 1);
     assert_eq!(
         native_open_ids(&on.events, "Projection"),
         Vec::<i32>::new(),
@@ -403,8 +387,7 @@ fn a_merge_join_in_a_shuffles_workers_runs_in_tiforth() {
     }
 }
 
-/// A StreamAgg in the Shuffle's data source, which the thread that splits
-/// its rows pulls, and one at the worker roots.
+/// A StreamAgg in the Shuffle's data source, and one in its workers.
 #[test]
 fn a_stream_agg_in_a_shuffles_data_source_runs_in_tiforth() {
     let fixture = Fixture::new();
@@ -419,20 +402,12 @@ fn a_stream_agg_in_a_shuffles_data_source_runs_in_tiforth() {
     assert_eq!(off.rows.as_ref().unwrap(), &expected);
     let on = fixture.run(nested, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
-    let source = below_shuffle(&on.table, "StreamAgg");
-    let workers = worker_roots(&on.table, "StreamAgg");
-    assert!(!source.is_empty(), "{}", plan_text(&on.table));
-    assert_eq!(workers.len(), CONCURRENCY, "{}", plan_text(&on.table));
+    let source = below_shuffle(&off.table, "StreamAgg");
+    let workers = worker_roots(&off.table, "StreamAgg");
+    assert!(!source.is_empty(), "{}", plan_text(&off.table));
     for id in [source[0], workers[0]] {
-        assert_eq!(
-            route_opens(&on.events, id),
-            plan_opens(&off.events, id),
-            "StreamAgg_{id}: {:#?}",
-            on.events
-        );
+        assert_one_segment(&on, id, 1);
     }
-    assert_eq!(native_open_ids(&on.events, "StreamAgg"), Vec::<i32>::new());
-    assert_eq!(on.after_close, 0);
 }
 
 #[test]
@@ -444,14 +419,8 @@ fn early_close_and_errors_release_everything() {
     let on = fixture.run(limited, true);
     assert_eq!(on.rows.as_ref().unwrap().len(), 5);
     assert_eq!(off.rows.as_ref().unwrap().len(), 5);
-    let ids = worker_roots(&on.table, "StreamAgg");
-    assert_eq!(
-        route_opens(&on.events, ids[0]),
-        CONCURRENCY,
-        "{:#?}",
-        on.events
-    );
-    assert_eq!(on.after_close, 0);
+    let ids = worker_roots(&off.table, "StreamAgg");
+    assert_one_segment(&on, ids[0], 1);
     // `v * 4` overflows for key 7 only, in one worker.
     let failing = "SELECT /*+ STREAM_AGG() */ a, SUM(v * 4) FROM t GROUP BY a";
     let off = fixture.run(failing, false);
@@ -462,9 +431,8 @@ fn early_close_and_errors_release_everything() {
         "{error}"
     );
     assert_eq!(on.rows.as_ref().unwrap_err(), error);
-    let ids = worker_roots(&on.table, "StreamAgg");
-    assert!(route_opens(&on.events, ids[0]) > 0, "{:#?}", on.events);
-    assert_eq!(on.after_close, 0);
+    let ids = worker_roots(&off.table, "StreamAgg");
+    assert_one_segment(&on, ids[0], 1);
     // The grouping key is computed, and overflows, in the data source.
     let failing = "SELECT /*+ STREAM_AGG() */ c, COUNT(a) FROM \
                    (SELECT a, v * 4 AS c FROM t LIMIT 100000) x GROUP BY c";
@@ -476,9 +444,9 @@ fn early_close_and_errors_release_everything() {
         "{error}"
     );
     assert_eq!(on.rows.as_ref().unwrap_err(), error);
-    let source = below_shuffle(&on.table, "Projection");
-    assert_eq!(source.len(), 1, "{}", plan_text(&on.table));
-    assert_eq!(route_opens(&on.events, source[0]), 1, "{:#?}", on.events);
+    let source = below_shuffle(&off.table, "Projection");
+    assert_eq!(source.len(), 1, "{}", plan_text(&off.table));
+    assert_eq!(tiforth_opens(&on.events, source[0]), 1, "{:#?}", on.events);
     assert_eq!(on.after_close, 0);
 }
 
@@ -644,36 +612,19 @@ fn stream_agg_shuffle_in_apply_inner_runs_for_each_outer_row() {
 
         let on = fixture.run_apply(APPLY_SQL, true, parallel);
         assert_eq!(on.rows.as_ref().unwrap(), &expected, "{name}: routes on");
-        assert_eq!(
-            reopened_in_shuffle(&on.table, "StreamAgg").len(),
-            workers.len(),
-            "{name}"
-        );
-        // Each copy opens for each outer row, on the caller's thread: the
-        // Apply is serial.
+        // It opens for each outer row: the Apply is serial.
         let native = plan_opens(&off.events, id);
         assert!(
-            native >= OUTER.len(),
+            native >= OUTER.len() * CONCURRENCY,
             "{name}: StreamAgg_{id} opened {native} times: {:#?}",
             off.events
         );
-        assert_eq!(
-            route_opens(&on.events, id),
-            native,
-            "{name}: {:#?}",
-            on.events
-        );
-        assert_eq!(
-            native_open_ids(&on.events, "StreamAgg"),
-            Vec::<i32>::new(),
-            "{name}"
-        );
-        assert_eq!(on.after_close, 0, "{name}");
+        assert_one_segment(&on, id, native / CONCURRENCY);
     }
 }
 
 #[test]
-fn stream_agg_shuffle_opened_once_routes_at_worker_roots() {
+fn stream_agg_shuffle_opened_once_is_one_segment() {
     // The control for the Apply case: the same StreamAgg under a Shuffle,
     // built and opened once.
     let fixture = Fixture::new();
@@ -687,14 +638,7 @@ fn stream_agg_shuffle_opened_once_routes_at_worker_roots() {
     assert_eq!(route_opens(&off.events, ids[0]), 0);
     let on = fixture.run(ONCE_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
-    assert_eq!(worker_roots(&on.table, "StreamAgg"), ids);
-    assert_eq!(
-        route_opens(&on.events, ids[0]),
-        CONCURRENCY,
-        "{:#?}",
-        on.events
-    );
-    assert_eq!(on.after_close, 0);
+    assert_one_segment(&on, ids[0], 1);
 }
 
 /// The rows of a recursive CTE whose recursive part runs a merge join under
@@ -783,19 +727,21 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
     let on = fixture.run(CTE_MERGE_JOIN_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
     assert_eq!(worker_roots(&on.table, "StreamAgg"), Vec::<i32>::new());
-    // Nothing built below the Shuffle opens a route.
-    let below: Vec<i32> = on
+    // Below the Shuffle only the Sorts of the MergeJoin's inputs open a
+    // route, a segment each.
+    let below: Vec<(&str, i32)> = on
         .table
         .iter()
         .filter(|entry| entry.edge.in_shuffle)
-        .filter_map(|entry| entry.plan.rsplit_once('_')?.1.parse().ok())
+        .filter_map(|entry| entry.plan.rsplit_once('_'))
+        .filter_map(|(operator, id)| Some((operator, id.parse().ok()?)))
         .collect();
     assert!(!below.is_empty(), "{}", plan_text(&on.table));
-    for id in below {
+    for (operator, id) in below {
         assert_eq!(
-            route_opens(&on.events, id),
-            0,
-            "node {id}: {:#?}",
+            route_opens(&on.events, id) > 0,
+            operator == "Sort",
+            "{operator}_{id}: {:#?}",
             on.events
         );
     }
@@ -805,8 +751,8 @@ fn shuffle_in_recursive_cte_part_keeps_workers_native() {
 #[test]
 fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
     // The other side of the case above: the only StreamAgg Shuffle a
-    // recursive part can read is in a separate CTE, produced once, so its
-    // worker roots are opened once and take the route.
+    // recursive part can read is in a separate CTE, produced once, so it
+    // opens once.
     let fixture = Fixture::new();
     let expected = cte_once_rows();
     let off = fixture.run(CTE_ONCE_STREAM_AGG_SQL, false);
@@ -824,17 +770,17 @@ fn stream_agg_shuffle_in_cte_produced_once_routes_inside_recursive_part() {
         "{:#?}",
         off.events
     );
+    // The recursive part keeps the Shuffle native; each worker is a segment.
     let on = fixture.run(CTE_ONCE_STREAM_AGG_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
+    assert_eq!(native_open_ids(&on.events, "Shuffle").len(), 1);
+    for operator in ["Sort", "StreamAgg"] {
+        let native = native_open_ids(&on.events, operator);
+        assert!(native.is_empty(), "{operator}: {:#?}", on.events);
+    }
     assert_eq!(
-        route_opens(&on.events, ids[0]),
+        tiforth_opens(&on.events, ids[0]),
         CONCURRENCY,
-        "{:#?}",
-        on.events
-    );
-    assert_eq!(
-        native_open_ids(&on.events, "StreamAgg"),
-        Vec::<i32>::new(),
         "{:#?}",
         on.events
     );

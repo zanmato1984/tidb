@@ -207,38 +207,42 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id + r.id, r.s, r.d FROM a l JOIN b r ON l.k = r.k",
-        &["Projection MergeJoin"],
+        &["Projection MergeJoin", "Projection: segment.chain_shape"],
     ),
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.v + 2, r.s, r.d, l.u FROM a l LEFT JOIN b r ON l.k = r.k AND l.v > 0",
-        &["Projection MergeJoin"],
+        &["Projection MergeJoin", "Projection: segment.chain_shape"],
     ),
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id + 0, r.id FROM a l LEFT JOIN b r ON l.k = r.k WHERE r.v IS NULL OR l.v > r.v",
-        &["Projection Selection MergeJoin"],
+        &["Projection Selection MergeJoin", "Projection: segment.chain_shape"],
     ),
     (
         5,
         "SELECT l.id + 1 FROM a l WHERE NOT EXISTS (SELECT 1 FROM b r WHERE r.k = l.k AND r.v > l.v)",
-        &["Projection MergeJoin"],
+        &["Projection MergeJoin", "Projection: segment.chain_shape"],
     ),
     // The join runs one task: a HashAgg of several keeps its own segment.
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MAX(r.s), SUM(r.d) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v",
-        &["MergeJoin", "Projection: segment.chain_tasks"],
+        &[
+            "MergeJoin",
+            "MergeJoin: segment.chain_shape",
+            "Projection: segment.chain_tasks",
+        ],
     ),
     (
         1,
         "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*), MAX(r.s), SUM(r.d) FROM a l JOIN b r ON l.k = r.k GROUP BY l.v",
-        &["Projection HashAgg MergeJoin"],
+        &["Projection HashAgg MergeJoin", "Projection: segment.chain_shape"],
     ),
     (
         1,
         "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ r.i + 1, SUM(l.v + r.v) FROM a l LEFT JOIN b r ON l.k = r.k WHERE r.v IS NULL OR l.v > r.v GROUP BY r.i HAVING COUNT(*) > 1",
-        &["Projection Selection HashAgg Projection Selection MergeJoin"],
+        &["Projection Selection HashAgg Projection Selection MergeJoin", "Projection: segment.chain_shape"],
     ),
     // Its readers keep the key's order, so members are its children.
     (
@@ -267,12 +271,21 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l LEFT JOIN second r ON l.id = r.id LIMIT 5",
-        &["MergeJoin"],
+        &[
+            "MergeJoin",
+            "MergeJoin: segment.chain_shape",
+            "Sort: segment.chain_rows",
+        ],
     ),
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l LEFT JOIN second r ON l.id = r.k LIMIT 5",
-        &["Limit: segment.chain_shape", "MergeJoin"],
+        &[
+            "Limit: segment.chain_shape",
+            "MergeJoin",
+            "MergeJoin: segment.chain_shape",
+            "Sort: segment.chain_rows",
+        ],
     ),
     // The inner side ends first: the outer one is read to its end.
     (
@@ -296,12 +309,12 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, CAST(r.s AS SIGNED) FROM a l JOIN first r ON l.k = r.k",
-        &["Projection MergeJoin"],
+        &["Projection MergeJoin", "Projection: segment.chain_shape"],
     ),
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.v + 1000 FROM a l JOIN first r ON l.k = r.k",
-        &["Projection MergeJoin"],
+        &["Projection MergeJoin", "Projection: segment.chain_shape"],
     ),
 ];
 

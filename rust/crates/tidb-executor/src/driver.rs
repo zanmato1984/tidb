@@ -1277,7 +1277,4 @@ pub use physical_builder::JoinTest;
 #[cfg(any(test, feature = "test-util"))]
 pub use physical_builder::{capture_routes, CapturedRoute};
 #[cfg(all(test, feature = "tiforth"))]
-pub(crate) use physical_builder::{
-    kept_read_probe, native_reads_here, record_next_rows, run_steps_off_writer,
-    run_steps_on_writer, writer_takes_no_steps,
-};
+pub(crate) use physical_builder::{record_next_rows, run_steps_off_writer};
