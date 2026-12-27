@@ -1,0 +1,56 @@
+# TiForth adapter for Rust TiDB
+
+This branch is Rust TiDB `9100a7caf2eda512ea67c0330ef48f5759337752` plus one
+commit that holds the whole TiForth host adapter as ordinary source. TiForth
+(<https://github.com/zanmato1984/tiforth>) pins this branch's commit in
+`tests/host-parity/pins.json` and runs its Rust TiDB host tests against it.
+
+## Linking TiForth
+
+The adapter resolves TiForth as a sibling checkout at `../tiforth`.
+The manifests in `rust/crates/{tidb-executor,tidb-expr,tidb-tiforth-statement}`
+depend on TiForth crates by path. The executor uses the Arrow page codec
+from `tiforth_operator::spill::page` for native spill storage.
+
+Run the entry script once per checkout:
+
+    tiforth/prepare.sh TIFORTH_DIR
+
+It refuses a modified checkout and links `../tiforth` to `TIFORTH_DIR`.
+Cargo resolves the link to its real path, so every TiForth crate comes from
+that one tree. `rust/Cargo.lock` covers TiForth's dependencies; a TiForth
+change to its dependency graph needs a new commit here and a pin bump.
+
+The toolchain is `rust/rust-toolchain.toml` (`nightly-2026-08-22`).
+
+## Switches
+
+The environment variable `TIDB_TIFORTH_ENABLED=on|off` switches TiForth for
+the whole process. It is on when the variable is not set. Any other value
+fails startup. Use `off` for native comparisons. Concurrency and memory
+limits remain independent.
+
+Set `TIDB_TIFORTH_ROUTES` to a fresh JSONL file for executor-open receipts.
+The replay labels each subject and statement. To observe unlabeled builds
+in a standalone test process too, set `TIDB_TIFORTH_TRACE_ALL=on`.
+Each executor instance emits its route after its first successful open.
+Reopening it adds no record. A new worker or inner instance records its
+own open under the same plan ID. Each record lists the node's plan
+children. A TiForth route root also writes a close record at every Close:
+the input and output edges it converted pages over, and its pages and
+time each way. A failed receipt write returns an error.
+The shared validator is in TiForth's `tests/host-parity/routes.py`.
+
+A test process may set these too:
+
+| Variable | Record |
+| --- | --- |
+| `TIFORTH_HASHJOIN_TCP_TRACE` | the HashJoin page events of `tidb-executor/src/tiforth_hashjoin_tcp_probe.rs`; `TIFORTH_HASHJOIN_TCP_CANCEL` selects the cancel arm |
+| `TIFORTH_ROW_BUDGET_TRACE` | each charge and refund of a statement's TiForth budget (test builds) |
+| `TIFORTH_WIRE_COP_TRACE` | the committed keys and coprocessor requests of the unit test cluster, appended to the named file |
+
+## Further reading
+
+- [Planned projection and selection binding](docs/sql-binding.md)
+- The host-test runners, fixtures and comparators stay in TiForth under
+  `tests/host-parity/host-tests/tidb*`.
