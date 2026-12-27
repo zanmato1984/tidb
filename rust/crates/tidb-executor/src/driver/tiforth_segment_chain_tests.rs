@@ -1639,7 +1639,7 @@ fn a_chain_reopens_for_each_outer_row() {
             "Projection",
         ),
         (
-            "SELECT a, (SELECT /*+ NO_DECORRELATE() */ x.m + t.a FROM (SELECT /*+ STREAM_AGG() */ SUM(y) AS m FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) z) x) AS r FROM t WHERE a <= 3",
+            "SELECT a, (SELECT /*+ NO_DECORRELATE() */ z.s + t.a FROM (SELECT /*+ STREAM_AGG() */ COUNT(x.y) AS s FROM (SELECT v AS y FROM u WHERE u.b = t.b ORDER BY w LIMIT 2) x) z) AS r FROM t WHERE a <= 3",
             "Projection",
             "StreamAgg",
         ),
