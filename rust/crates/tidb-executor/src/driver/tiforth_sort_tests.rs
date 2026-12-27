@@ -205,7 +205,15 @@ impl Fixture {
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let root = physical.id();
         (self.plan)(&mut physical);
+        if physical.id() != root {
+            // What was a member of the old root's segment has a new one.
+            use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
+            Segmenter::new(&ctx, StatementRole::Query)
+                .cut(&mut physical)
+                .unwrap();
+        }
         prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
         let (rows, events) = crate::host_parity::record_events(|| {
             let state = query_build_state();

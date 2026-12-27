@@ -114,6 +114,7 @@ fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'sta
             | PlanRule::CallOption
             | PlanRule::Arity
             | PlanRule::OperandContract
+            | PlanRule::BranchSign
             | PlanRule::Statement,
         ) => return None,
         Refusal::FieldType(_) => "R24",

@@ -189,7 +189,7 @@ impl Charges {
             .iter()
             .enumerate()
             .map(|(at, stage)| {
-                (stage.is_projection() || (stage.is_selection() && at > 0))
+                (stage.is_projection() || (stage.holds_input() && at > 0))
                     .then(|| ChargeFloor::new(statement.operator_tracker(i64::from(stage.id))))
             })
             .collect();
@@ -214,7 +214,7 @@ impl Charges {
             .collect::<Result<_, _>>()?;
         let chunk = stages
             .first()
-            .filter(|lowest| lowest.is_selection() || first_projection.is_none())
+            .filter(|lowest| lowest.holds_input() || first_projection.is_none())
             .map(|lowest| statement.operator_tracker(i64::from(lowest.id)));
         Ok(Self {
             memory,
@@ -271,6 +271,8 @@ enum Operator {
     },
     MaxOneRow(MaxOneRowPlan),
     Projection(ProjectionPlan),
+    /// Over pages of this schema.
+    Expand(Arc<expand::BoundExpand>, SchemaRef),
     Shuffle,
 }
 
@@ -280,6 +282,7 @@ pub(super) enum StagePipe {
     Limit(Arc<tiforth_operator::limit::Limit>, LimitColumns),
     MaxOneRow(MaxOneRow),
     Projection(Projection<TiForthTypes>),
+    Expand(Result<tiforth_operator::expand::Expand, String>),
     Shuffle,
 }
 
@@ -323,6 +326,11 @@ impl Template {
                         })?;
                         Operator::MaxOneRow(plan)
                     }
+                    StageOperator::Expand(bound) => {
+                        let read = binding
+                            .over_input(at, input, |input| Ok::<_, String>(page_schema(input)))?;
+                        Operator::Expand(bound.clone(), read)
+                    }
                     StageOperator::Shuffle => Operator::Shuffle,
                 })
             })
@@ -360,6 +368,7 @@ impl Template {
             Operator::Projection(plan) => {
                 StagePipe::Projection(Projection::from_bound(plan, memory.clone(), 0))
             }
+            Operator::Expand(bound, read) => StagePipe::Expand(bound.pipe(read, tasks)),
             Operator::Shuffle => StagePipe::Shuffle,
         })
     }

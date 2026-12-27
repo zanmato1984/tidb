@@ -396,6 +396,9 @@ pub enum PlanRule {
     /// render ([`renders_operand_text`]). Go renders it; listed in the
     /// refusal inventory (#refine:#177).
     Diagnostic,
+    /// An integer branch form declares a signed BIGINT over a BIGINT UNSIGNED
+    /// value ([`signed_over_unsigned`]). No plan does.
+    BranchSign,
     /// The shared binding keeps this documented case native.
     Unsupported,
     /// The call has no reader for an operand's physical layout.
@@ -1491,6 +1494,9 @@ fn bind_call(
             node: operand_node(arg),
         })
         .collect::<Vec<_>>();
+    if signed_over_unsigned(code, &native, &arguments) {
+        return Err(PlanRule::BranchSign.into());
+    }
     // Only a DECIMAL division reads the statement's precision increment. Go
     // divides with it whatever types the plan has (`builtin_arithmetic.go:810`):
     // a cached plan keeps its scales after `SET div_precision_increment`.
@@ -1587,6 +1593,37 @@ fn bind_call(
         operand_text,
         execution_type,
     }))
+}
+
+/// Whether an integer branch form declares a signed BIGINT, which does not hold
+/// every value of a BIGINT UNSIGNED it can return. Go declares DECIMAL wherever
+/// one meets a signed value (`AggFieldType`), and infers the type again when a
+/// rewrite or a parameter changes that of an argument.
+fn signed_over_unsigned(
+    code: ScalarFuncSig,
+    result: &FieldType,
+    arguments: &[WireOperand<'_>],
+) -> bool {
+    let is_value = |index: usize| match code {
+        ScalarFuncSig::IfInt => index > 0,
+        // Conditions and values in turn, then the ELSE.
+        ScalarFuncSig::CaseWhenInt => index % 2 == 1 || index + 1 == arguments.len(),
+        ScalarFuncSig::IfNullInt | ScalarFuncSig::CoalesceInt => true,
+        _ => false,
+    };
+    let is_unsigned = |argument: &WireOperand<'_>| {
+        matches!(
+            argument.bound.sql_type.kind,
+            SqlKind::Unsigned {
+                original_bits: 64,
+                ..
+            }
+        )
+    };
+    let mut arguments = arguments.iter().enumerate();
+    result.code() == FieldTypeCode::LongLong
+        && !result.is_unsigned()
+        && arguments.any(|(index, argument)| is_value(index) && is_unsigned(argument))
 }
 
 /// What an operand is in the plan, as far as the shared binding reads it.
@@ -3172,31 +3209,23 @@ mod tests {
         );
     }
 
-    fn mixed_signedness_if_int(signed: &FieldType) -> Expression {
+    /// `IF(c, -7, 11)` with the types of its result and its second value.
+    fn if_int(result: &FieldType, second: Expression) -> Expression {
         use crate::scalar_function::{PbBuiltin, ScalarFunction};
 
-        // The resolved IfInt carries the planner's BIGINT result declaration.
-        let unsigned = signed.clone().with_added_flags(FieldTypeFlags::UNSIGNED);
         let args = vec![
             special_form_column(1, 0, FieldTypeCode::LongLong, true),
-            Expression::Constant(Constant::new(Datum::Int(-7), signed.clone())),
-            Expression::Constant(Constant::new(Datum::UInt(11), unsigned)),
+            Expression::Constant(Constant::new(Datum::Int(-7), result.clone())),
+            second,
         ];
         let function = ScalarFunction::from_pb(
             PbBuiltin::new(ScalarFuncSig::IfInt).unwrap(),
-            signed.clone(),
+            result.clone(),
             args,
         )
         .unwrap();
         let mut expr = Expression::ScalarFunction(function);
         plan_unplanned(std::slice::from_mut(&mut expr), 4);
-        let Expression::ScalarFunction(function) = &expr else {
-            unreachable!()
-        };
-        assert!(matches!(
-            function.tiforth_call,
-            Some(Err(PlanRefusal::Catalog(_)))
-        ));
         expr
     }
 
@@ -3212,7 +3241,8 @@ mod tests {
             nullable: true,
         }];
         let input = LogicalSchema::new(&fields).unwrap();
-        let refused = mixed_signedness_if_int(&signed);
+        let eleven = Expression::Constant(Constant::new(Datum::Int(11), signed.clone()));
+        let refused = if_int(&FieldType::new(FieldTypeCode::Long), eleven);
         let Expression::ScalarFunction(call) = &refused else {
             unreachable!()
         };
@@ -3241,11 +3271,12 @@ mod tests {
         }
     }
 
+    /// Go declares DECIMAL there, so the host makes this refusal an error.
     #[test]
-    fn mixed_signedness_if_int_stays_native() {
-        use tidb_chunk::chunk::Chunk;
-
+    fn a_signed_result_over_a_bigint_unsigned_value_is_no_plan() {
         let signed = FieldType::new(FieldTypeCode::LongLong);
+        let unsigned = |ty: &FieldType| ty.clone().with_added_flags(FieldTypeFlags::UNSIGNED);
+        let eleven = |ty| Expression::Constant(Constant::new(Datum::UInt(11), ty));
         let fields = [LogicalField {
             id: 1,
             name: "c",
@@ -3253,35 +3284,17 @@ mod tests {
             nullable: true,
         }];
         let input = LogicalSchema::new(&fields).unwrap();
-        let mut expr = mixed_signedness_if_int(&signed);
+        let mut expr = if_int(&signed, eleven(unsigned(&signed)));
         let refusal = attach(std::slice::from_mut(&mut expr), input).unwrap_err();
         assert!(
-            matches!(refusal, Refusal::CatalogRejected(ref site, _) if site.path == ExprPath(vec![0])),
+            matches!(refusal, Refusal::CallNotPlanned(ref site, PlanRule::BranchSign)
+                if site.path == ExprPath(vec![0])),
             "{refusal}"
         );
-        // The SQL fallback log prints this Display after "fallback ": the
-        // catalog's signature and its type-mismatch cause stay in the line.
-        let logged = refusal.to_string();
-        assert!(
-            logged.starts_with("reason=CatalogRejected path=0 node=\""),
-            "{logged}"
-        );
-        assert!(
-            logged.contains(" signature=ifint cause=TypeMismatch error=\""),
-            "{logged}"
-        );
-
-        let mut rows = Chunk::new_chunk_with_capacity(&[signed], 2);
-        rows.append_int64(0, 1);
-        rows.append_int64(0, 0);
-        assert_eq!(
-            expr.eval(&Context, rows.get_row(0)).unwrap(),
-            Datum::Int(-7)
-        );
-        assert_eq!(
-            expr.eval(&Context, rows.get_row(1)).unwrap(),
-            Datum::Int(11)
-        );
+        // A BIGINT holds every value of a narrower one.
+        let narrow = unsigned(&FieldType::new(FieldTypeCode::Long));
+        let mut expr = if_int(&signed, eleven(narrow));
+        attach(std::slice::from_mut(&mut expr), input).unwrap();
     }
 
     #[test]
@@ -4421,10 +4434,9 @@ mod tests {
         assert!(plan_of(&expr).is_ok());
         for value in ["1.25", "1.5"] {
             install_parameter(&mut expr, &[1, 0], value);
-            let bound = bindings_during("", "", || {
-                plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap()
-            });
-            assert_eq!(bound, 0, "{value}: {:?}", execution_plans());
+            let bound = BINDS.get();
+            plan_for_execution(std::slice::from_mut(&mut expr), &Context).unwrap();
+            assert_eq!(BINDS.get(), bound, "{value}");
             let Expression::ScalarFunction(function) = &expr else {
                 panic!("expected mul");
             };

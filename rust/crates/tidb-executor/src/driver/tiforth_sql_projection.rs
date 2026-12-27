@@ -19,6 +19,8 @@ use tidb_datatype::TimeType;
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
 #[cfg(test)]
 use tidb_proto::tipb::ScalarFuncSig;
+#[path = "tiforth_sql_expand.rs"]
+pub(super) mod expand;
 #[path = "tiforth_sql_inner.rs"]
 pub(super) mod inner;
 #[path = "tiforth_sql_members.rs"]
@@ -282,10 +284,10 @@ struct FragmentStage {
     /// A Projection's: the workers its native ProjectionExec runs, whose
     /// charge it takes (`NativeCharge`).
     native_workers: usize,
-    /// What a Projection, or a Limit that hands up other columns than it
-    /// reads, hands the member above it. `None` for the segment's root, and
-    /// for a Selection, a MaxOneRow or another Limit, which pass their
-    /// input's columns on.
+    /// What a Projection, an Expand, or a Limit that hands up other columns
+    /// than it reads, hands the member above it. `None` for the segment's
+    /// root, and for a Selection, a MaxOneRow or another Limit, which pass
+    /// their input's columns on.
     output: Option<StageOutput>,
     /// Below the segment's root: its native executor's RU v2 recording.
     meter: Option<ruv2::Ruv2NextCache>,
@@ -312,6 +314,7 @@ enum StageOperator {
     },
     MaxOneRow,
     Projection(Arc<BoundProjection>),
+    Expand(Arc<expand::BoundExpand>),
     /// A Shuffle or its receiver, which pass their input on: its Sort splits
     /// the rows.
     Shuffle,
@@ -395,6 +398,7 @@ impl StageOperator {
             Self::Limit { .. } => "limit",
             Self::MaxOneRow => "max_one_row",
             Self::Projection { .. } => "projection",
+            Self::Expand(_) => "expand",
             Self::Shuffle => "shuffle",
         }
     }
@@ -406,6 +410,7 @@ impl StageOperator {
             Self::Limit { .. } => "*executor.LimitExec",
             Self::MaxOneRow => "*executor.MaxOneRowExec",
             Self::Projection { .. } => "*executor.ProjectionExec",
+            Self::Expand(_) => "*executor.ExpandExec",
             Self::Shuffle => "*executor.ShuffleExec",
         }
     }
@@ -429,6 +434,16 @@ impl FragmentStage {
 
     fn is_projection(&self) -> bool {
         matches!(self.operator, StageOperator::Projection { .. })
+    }
+
+    fn is_expand(&self) -> bool {
+        matches!(self.operator, StageOperator::Expand(_))
+    }
+
+    /// Whether its native executor reads into a chunk it holds and charges
+    /// from its Open.
+    fn holds_input(&self) -> bool {
+        self.is_selection() || self.is_expand()
     }
 }
 
@@ -639,9 +654,9 @@ fn time_outputs<'a>(
         .collect()
 }
 
-/// What a segment its plan keeps holds of a Projection's or a Selection's
-/// [`Binding`] for every execution of the plan (#refine:#189): no statement
-/// and no execution state. The outer-row columns and the parameters its
+/// What a segment its plan keeps holds of a Projection's, a Selection's or an
+/// Expand's [`Binding`] for every execution of the plan (#refine:#189): no
+/// statement and no execution state. The outer-row columns and the parameters its
 /// expressions read are slots each execution supplies the values of (D1).
 pub(super) struct PlannedBinding {
     operator: PlannedOperator,
@@ -654,13 +669,15 @@ pub(super) struct PlannedBinding {
     correlated: Option<tiforth_binding::CorrelatedSlots>,
     parameters: tiforth_binding::ParameterSlots,
     /// A Projection's: the output it hands the member above it, as the cut
-    /// declared it (`declare_output`); `None` where it cannot be declared.
+    /// declared it (`declare_output`); `None` where it cannot be declared. An
+    /// Expand's, as it was bound.
     declared_output: Option<MemberOutput>,
 }
 
 enum PlannedOperator {
     Projection(Arc<BoundProjection>),
     Selection(Arc<BoundSelection>),
+    Expand(Arc<expand::BoundExpand>),
 }
 
 impl PlannedBinding {
@@ -670,7 +687,7 @@ impl PlannedBinding {
     pub(super) fn can_chain(&self) -> bool {
         match &self.operator {
             PlannedOperator::Projection(projection) => chains(&projection.requirements),
-            PlannedOperator::Selection(_) => true,
+            PlannedOperator::Selection(_) | PlannedOperator::Expand(_) => true,
         }
     }
 
@@ -682,7 +699,7 @@ impl PlannedBinding {
             PlannedOperator::Projection(projection) => {
                 !projection.requirements.services().is_empty()
             }
-            PlannedOperator::Selection(_) => false,
+            PlannedOperator::Selection(_) | PlannedOperator::Expand(_) => false,
         }
     }
 
@@ -722,6 +739,11 @@ impl PlannedBinding {
         Some(declared)
     }
 
+    /// The output an Expand hands the member above it.
+    pub(super) fn declared_output(&self) -> Option<MemberOutput> {
+        self.declared_output.clone()
+    }
+
     /// The slots it reads: those a member bound over it in its segment starts
     /// from.
     pub(super) fn slots(&self) -> RuntimeSlots {
@@ -736,6 +758,7 @@ impl PlannedBinding {
         match &self.operator {
             PlannedOperator::Projection(bound) => StageOperator::Projection(bound.clone()),
             PlannedOperator::Selection(bound) => StageOperator::Selection(bound.clone()),
+            PlannedOperator::Expand(bound) => StageOperator::Expand(bound.clone()),
         }
     }
 
@@ -814,12 +837,16 @@ pub(super) fn fragment_binding(
         };
         let below_root = place.feeds_aggregate() || stages.len() + 1 < members.len();
         let output = match (plan, planned) {
-            (PhysicalPlan::Projection(_), Some(planned)) if below_root => Some(StageOutput {
-                declared: planned.declared_output.clone().ok_or_else(|| {
-                    internal("a TiForth fragment member below another declared no output")
-                })?,
-                meta: meta(ctx, plan, plan_schema(plan)?),
-            }),
+            (PhysicalPlan::Projection(_) | PhysicalPlan::Expand(_), Some(planned))
+                if below_root =>
+            {
+                Some(StageOutput {
+                    declared: planned.declared_output.clone().ok_or_else(|| {
+                        internal("a TiForth fragment member below another declared no output")
+                    })?,
+                    meta: meta(ctx, plan, plan_schema(plan)?),
+                })
+            }
             (PhysicalPlan::Limit(limit), None) if below_root => match &operator {
                 StageOperator::Limit {
                     columns: Some(columns),
@@ -891,7 +918,7 @@ pub(super) fn fragment_binding(
     // a row of NULLs for an empty input.
     let above = stages
         .iter()
-        .rposition(|stage| stage.is_selection() || stage.is_projection())
+        .rposition(|stage| stage.holds_input() || stage.is_projection())
         .map_or(0, |at| at + 1);
     for stage in &stages[above..] {
         match &stage.operator {
@@ -925,9 +952,9 @@ pub(super) fn fragment_binding(
         place,
     };
     let output = match root {
-        PhysicalPlan::Projection(_) => plan_schema(root)?,
-        // Over a Projection: its schema, not the native input's.
-        _ if binding.stages.iter().any(FragmentStage::is_projection) => {
+        PhysicalPlan::Projection(_) | PhysicalPlan::Expand(_) => plan_schema(root)?,
+        // Over a Projection or an Expand: its schema, not the native input's.
+        _ if (binding.stages.iter()).any(|stage| stage.is_projection() || stage.is_expand()) => {
             super::tiforth_segments::executor_schema(root)?
         }
         _ => unary_schema(root, input),
@@ -1055,6 +1082,7 @@ impl std::fmt::Debug for PlannedBinding {
             PlannedOperator::Selection(selection) => {
                 binding.field("predicates", &selection.predicate.len())
             }
+            PlannedOperator::Expand(expand) => binding.field("expand", expand),
         };
         binding
             .field("output_schema", &self.output_schema)
@@ -1434,9 +1462,9 @@ impl Binding {
         }
     }
 
-    /// The output stage `at` reads: that of the Projection, or the Limit
-    /// that hands up other columns than it reads, below it; `None` where it
-    /// reads the native input's columns.
+    /// The output stage `at` reads: that of the Projection, the Expand or the
+    /// Limit that hands up other columns than it reads, below it; `None` where
+    /// it reads the native input's columns.
     fn below(&self, at: usize) -> Option<&StageOutput> {
         self.stages[..at]
             .iter()
@@ -1530,8 +1558,11 @@ impl Binding {
         let mut demands = vec![asked];
         for stage in self.stages.iter().rev() {
             asked = match stage.operator {
+                // An Expand asks for as many rows as it is, and hands them up
+                // once per level.
                 StageOperator::Selection { .. }
                 | StageOperator::MaxOneRow
+                | StageOperator::Expand(_)
                 | StageOperator::Shuffle => None,
                 StageOperator::Limit { offset, count, .. } => {
                     let [offset, count] =
@@ -1801,6 +1832,7 @@ impl Binding {
             (true, true) => "FilterProjection",
             (true, false) => "Projection",
             (false, true) => "Selection",
+            (false, false) if self.stages.iter().any(FragmentStage::is_expand) => "Expand",
             (false, false) if self.max_one_row().is_some() => "MaxOneRow",
             (false, false) => "Limit",
         };
@@ -4602,6 +4634,9 @@ impl SqlFragment {
                     #[cfg(test)]
                     let pipe = hooked(pipe, self.hooks.projection.as_ref());
                     pipe
+                }
+                inner::StagePipe::Expand(expand) => {
+                    Arc::new(expand.map_err(|e| diagnostic(&self.statement, e))?)
                 }
                 inner::StagePipe::Shuffle => Arc::new(Passed),
             };

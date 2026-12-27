@@ -522,6 +522,7 @@ enum Operator {
     Projection,
     Limit,
     MaxOneRow,
+    Expand,
     HashAgg,
     HashJoin,
     MergeJoin,
@@ -540,6 +541,7 @@ impl Operator {
             PhysicalPlan::Projection(_) => Some(Self::Projection),
             PhysicalPlan::Limit(_) => Some(Self::Limit),
             PhysicalPlan::MaxOneRow(_) => Some(Self::MaxOneRow),
+            PhysicalPlan::Expand(_) => Some(Self::Expand),
             PhysicalPlan::HashAgg(_) => Some(Self::HashAgg),
             PhysicalPlan::StreamAgg(_) => Some(Self::StreamAgg),
             PhysicalPlan::Sort(_) => Some(Self::Sort),
@@ -576,7 +578,7 @@ impl Operator {
             Self::Limit | Self::Sort | Self::TopN => "R44",
             Self::HashAgg => "R38",
             Self::HashJoin => "R41",
-            Self::MaxOneRow | Self::MergeJoin => "R52",
+            Self::MaxOneRow | Self::Expand | Self::MergeJoin => "R52",
             Self::StreamAgg => "R37",
             Self::Window => "R46",
         }
@@ -754,6 +756,7 @@ enum BoundMember {
         count: u64,
     },
     MaxOneRow,
+    Expand(tiforth_sql_projection::PlannedBinding),
     /// The lowest member of its segment, over one native input for each
     /// branch.
     Union(BoundUnion),
@@ -974,17 +977,17 @@ impl Open {
             })
     }
 
-    /// The bindings of its top fragment's Selections and Projections, from
-    /// the lowest up.
+    /// The bindings of its top fragment's Selections, Projections and Expands,
+    /// from the lowest up.
     fn bindings(
         &self,
     ) -> impl DoubleEndedIterator<Item = &tiforth_sql_projection::PlannedBinding> + '_ {
         self.fragment()
             .iter()
             .filter_map(|member| match &member.bound {
-                BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
-                    Some(binding)
-                }
+                BoundMember::Selection(binding)
+                | BoundMember::Expand(binding)
+                | BoundMember::Projection { binding, .. } => Some(binding),
                 _ => None,
             })
     }
@@ -1791,6 +1794,7 @@ impl Cutter<'_> {
             (Operator::Projection, _) => {
                 self.bind_projection(plan, input, slots, Some(declared))?
             }
+            (Operator::Expand, _) => self.bind_expand(plan, input, slots, Some(declared))?,
             _ => None,
         };
         let Some(mut member) = bound else {
@@ -2072,6 +2076,32 @@ impl Cutter<'_> {
         }))
     }
 
+    /// The Expand `plan`, as [`Self::bind_selection`].
+    fn bind_expand(
+        &self,
+        plan: &PhysicalPlan,
+        input: &ExecutorMeta,
+        slots: tiforth_sql_projection::RuntimeSlots,
+        declared: Option<&tiforth_sql_projection::MemberOutput>,
+    ) -> Result<Option<BoundMember>, DriverError> {
+        let PhysicalPlan::Expand(expand) = plan else {
+            return Ok(None);
+        };
+        let levels = (expand.level_exprs.iter())
+            .map(|level| self.expressions(level, input.schema()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let bound = tiforth_sql_projection::expand::plan_expand(
+            plan,
+            input.schema(),
+            input.ret_field_types(),
+            &levels,
+            &meta(self.ctx, plan, plan_schema(plan)?),
+            slots,
+            declared,
+        )?;
+        Ok(bound.map(BoundMember::Expand))
+    }
+
     /// `plan` bound over its child's plan schema, `input`, as the first
     /// member of a segment; `None` when its binder declines, which noted why.
     fn bind_alone(
@@ -2085,6 +2115,7 @@ impl Cutter<'_> {
         Ok(match (operator, plan) {
             (Operator::Selection, _) => self.bind_selection(plan, input, slots, None)?,
             (Operator::Projection, _) => self.bind_projection(plan, input, slots, None)?,
+            (Operator::Expand, _) => self.bind_expand(plan, input, slots, None)?,
             // A Limit binds nothing; it reads pages as the fragment's other
             // members do. TiForth must declare the input it reads them from
             // (R24), as a binder over it would.
@@ -2248,7 +2279,7 @@ impl Cutter<'_> {
 /// The output the bound fragment member `member`, `plan`'s, hands the member
 /// above it, over `read`, the output it reads, of its child's schema
 /// `input`: a Selection and a MaxOneRow pass it on, a Limit or a TopN the columns its plan
-/// names, and a Projection declares its own.
+/// names, and a Projection and an Expand declare their own.
 #[cfg(feature = "tiforth")]
 fn handed_up(
     plan: &PhysicalPlan,
@@ -2258,6 +2289,7 @@ fn handed_up(
 ) -> Option<tiforth_sql_projection::MemberOutput> {
     match (member, plan) {
         (BoundMember::Projection { binding, .. }, _) => binding.declare_output(plan),
+        (BoundMember::Expand(binding), _) => binding.declared_output(),
         (_, PhysicalPlan::Limit(_) | PhysicalPlan::TopN(_)) => {
             let output = executor_schema(plan).ok()?;
             match tiforth_sql_projection::limit_columns(&output, input)? {
@@ -2425,6 +2457,7 @@ impl Segment {
                 ),
                 BoundMember::Union(union) => union.concurrency != ctx.executor_concurrency(),
                 BoundMember::Selection(_)
+                | BoundMember::Expand(_)
                 | BoundMember::Limit { .. }
                 | BoundMember::MaxOneRow
                 | BoundMember::Sort(_)
@@ -2457,9 +2490,9 @@ impl Segment {
             .copied()
             .zip(members)
             .map(|(node, member)| match &member.bound {
-                BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
-                    Some((node, Some(binding)))
-                }
+                BoundMember::Selection(binding)
+                | BoundMember::Expand(binding)
+                | BoundMember::Projection { binding, .. } => Some((node, Some(binding))),
                 BoundMember::Limit { .. } | BoundMember::MaxOneRow | BoundMember::Shuffle(_) => {
                     Some((node, None))
                 }
@@ -2507,6 +2540,7 @@ impl std::fmt::Debug for Member {
                 member.field("offset", offset).field("count", count)
             }
             BoundMember::MaxOneRow => member.field("max_one_row", &true),
+            BoundMember::Expand(binding) => member.field("expand", binding),
             BoundMember::Union(union) => member.field("union", union),
             BoundMember::Shuffle(workers) => member.field("shuffle", workers),
             BoundMember::Stage(stage) => member.field("stage", stage),
@@ -2624,7 +2658,9 @@ pub(super) fn lower(
                     above: Vec::new(),
                 });
             }
-            BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
+            BoundMember::Selection(binding)
+            | BoundMember::Expand(binding)
+            | BoundMember::Projection { binding, .. } => {
                 above.unwrap_or(&mut members).push((plan, Some(binding)));
             }
             BoundMember::Limit { .. } | BoundMember::MaxOneRow => {

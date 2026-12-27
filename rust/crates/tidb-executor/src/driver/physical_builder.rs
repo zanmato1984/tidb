@@ -125,6 +125,12 @@ mod tiforth_route_table_tests;
 #[path = "tiforth_row_number_window_tests.rs"]
 mod tiforth_row_number_window_tests;
 #[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_expand_tests.rs"]
+mod tiforth_expand_tests;
+#[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_integer_branch_tests.rs"]
+mod tiforth_integer_branch_tests;
+#[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_shuffle_tests.rs"]
 mod tiforth_shuffle_tests;
 #[cfg(all(test, feature = "tiforth"))]

@@ -754,11 +754,11 @@ Projection_5 route=tiforth
       TableReader_8 route=host
 == topn_expand
 Projection_10 route=tiforth
-  Expand_25 route=native:R52:expand.no_route
-    Projection_27 route=tiforth
-      TableReader_29 route=host
+  TableReader_29 route=host
 + TopN_13 route=folded:10
 + HashAgg_20 route=folded:10
++ Expand_25 route=folded:10
++ Projection_27 route=folded:10
 == shuffle_stream_agg
 Projection_4 route=tiforth
   TableReader_15 route=host
