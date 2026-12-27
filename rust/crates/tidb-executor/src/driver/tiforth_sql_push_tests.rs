@@ -211,12 +211,11 @@ fn native_reader_of(ctx: &crate::StmtContext, schema: Schema) -> (Box<dyn Execut
 
 // The ordinary SQL planner may split a reporting projection from its
 // selection. Drive the fused fragment itself to check that its page writer
-// gives the native parent exactly the native DECIMAL.
+// gives the native parent exactly Go's DECIMAL.
 #[test]
-fn fused_decimal_product_matches_native_chunk() {
+fn fused_decimal_product_matches_go_chunk() {
     use tidb_datatype::{Datum, Decimal};
     use tiforth_functions::scalar::{CallOptions, ScalarFunction};
-    use tiforth_types::DecimalProductStorage;
 
     let (steps, reads) = mpsc::channel();
     let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
@@ -259,10 +258,7 @@ fn fused_decimal_product_matches_native_chunk() {
         BoundExpression::call_with_options(
             ScalarFunction::MultiplyDecimal,
             args,
-            CallOptions {
-                decimal_product: DecimalProductStorage::MulMysql,
-                ..CallOptions::result(field_type(&product_type).unwrap())
-            },
+            CallOptions::result(field_type(&product_type).unwrap()),
         )
         .unwrap()
     };
@@ -304,13 +300,14 @@ fn fused_decimal_product_matches_native_chunk() {
         .send(Ok(crate::test_region::canned_rows(&[row(2), row(1)])))
         .unwrap();
     drop(steps);
-    let (native, warning) = half.mul_mysql(&b);
-    assert_eq!(warning, None);
-    let product = native.to_chunk_my_decimal_lossy().to_raw_bytes();
-    let (native, warning) = half.mul_mysql(&half);
-    assert_eq!(warning, None);
-    let bytes = native.to_chunk_my_decimal_lossy().to_raw_bytes();
-    assert_eq!(&bytes[1..3], &[60, 30]);
+    // Go 455ad14a keeps 31 fractional digits of a product, 30 of them shown.
+    // A computed cell counts the one integer digit it prints.
+    let product = |digits: u32| {
+        let mut image = [0u8; 40];
+        image[..3].copy_from_slice(&[1, 31, 30]);
+        image[8..12].copy_from_slice(&digits.to_ne_bytes());
+        image
+    };
     fragment.open().unwrap();
     let mut chunk = fragment.new_chunk();
     fragment.next(&mut chunk).unwrap();
@@ -320,8 +317,8 @@ fn fused_decimal_product_matches_native_chunk() {
         row.get_my_decimal(0).to_raw_bytes(),
         half.to_chunk_my_decimal_lossy().to_raw_bytes()
     );
-    assert_eq!(row.get_my_decimal(1).to_raw_bytes(), product);
-    assert_eq!(row.get_my_decimal(2).to_raw_bytes(), bytes);
+    assert_eq!(row.get_my_decimal(1).to_raw_bytes(), product(375_000_000));
+    assert_eq!(row.get_my_decimal(2).to_raw_bytes(), product(250_000_000));
     fragment.next(&mut chunk).unwrap();
     assert_eq!(chunk.num_rows(), 0);
     fragment.close().unwrap();

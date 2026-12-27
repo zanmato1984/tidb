@@ -831,10 +831,10 @@ fn plan_execution_call(expr: &mut Expression, statement: &dyn Columns) -> Result
     function.tiforth_for_execution = true;
     #[cfg(any(test, feature = "tiforth-plan-check"))]
     match attempt {
-        Attempt::Bound => EXECUTION_PLANS
-            .lock()
-            .unwrap()
-            .push(call_text(&execution_text_operand(expr))),
+        Attempt::Bound => EXECUTION_PLANS.lock().unwrap().push((
+            std::thread::current().id(),
+            call_text(&execution_text_operand(expr)),
+        )),
         Attempt::Reused => EXECUTION_REUSES
             .lock()
             .unwrap()
@@ -958,16 +958,19 @@ impl BindingInput {
 }
 
 /// Test builds with the built-plan check: the text of each call
-/// [`plan_for_execution`] planned, its parameters rendered by their values.
+/// [`plan_for_execution`] planned, its parameters rendered by their values,
+/// and the thread that planned it.
 #[cfg(any(test, feature = "tiforth-plan-check"))]
-static EXECUTION_PLANS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static EXECUTION_PLANS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// The calls planned for an execution so far in this process, by their
 /// text: a test counts how often one execution plans each (#refine:#172).
 #[cfg(any(test, feature = "tiforth-plan-check"))]
 #[doc(hidden)]
 pub fn execution_plans() -> Vec<String> {
-    EXECUTION_PLANS.lock().unwrap().clone()
+    let plans = EXECUTION_PLANS.lock().unwrap();
+    plans.iter().map(|(_, text)| text.clone()).collect()
 }
 
 /// Test builds with the built-plan check: the text of each call
@@ -1696,7 +1699,6 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
 /// path carries.
 fn host_binding() -> HostBinding {
     HostBinding::new(TIDB_CARRIERS)
-        .with_decimal_product_storage(tiforth_types::DecimalProductStorage::MulMysql)
 }
 
 static BINDING: LazyLock<RwLock<HostBinding>> = LazyLock::new(|| RwLock::new(host_binding()));
@@ -3437,21 +3439,24 @@ mod tests {
         }
     }
 
-    /// `coefficient` at `scale` as `output` holds a DECIMAL: a call that
-    /// keeps its working form (a product) compares as that form.
-    fn decimal_scalar(output: &Scalar<'_>, coefficient: &str, scale: u8) -> Scalar<'static> {
+    /// Check that `output` is `coefficient` at `scale`. A product keeps its
+    /// working form, whose integer words can have leading zeros.
+    #[track_caller]
+    fn assert_decimal(output: &Scalar<'_>, coefficient: &str, scale: u8) {
         let coefficient = coefficient.parse().unwrap();
-        match output {
-            Scalar::DecimalIntermediate(working) => Scalar::DecimalIntermediate(
-                tiforth_types::DecimalIntermediate::from_fitted(
-                    coefficient,
-                    scale,
-                    working.layout(),
-                )
-                .unwrap(),
-            ),
-            _ => Scalar::Decimal { coefficient, scale },
-        }
+        let Scalar::DecimalIntermediate(working) = output else {
+            assert_eq!(*output, Scalar::Decimal { coefficient, scale });
+            return;
+        };
+        let expected =
+            tiforth_types::DecimalIntermediate::from_fitted(coefficient, scale, working.layout())
+                .unwrap();
+        let number = |value| tiforth_types::DecimalNumber::from(value).key();
+        assert_eq!(number(*working), number(expected), "{working:?}");
+        assert_eq!(
+            (working.fraction_digits(), working.result_scale()),
+            (scale, scale)
+        );
     }
 
     /// The planned call of `expr`, or its refusal.
@@ -3479,13 +3484,16 @@ mod tests {
 
     /// How many times planning for an execution called the shared binding
     /// for a call whose text starts with `call` and names `value`, while
-    /// `run` ran.
+    /// `run` ran. Other tests plan the same calls on their own threads.
     fn bindings_during(call: &str, value: &str, run: impl FnOnce()) -> usize {
         let before = execution_plans().len();
         run();
-        execution_plans()[before..]
+        let this = std::thread::current().id();
+        EXECUTION_PLANS.lock().unwrap()[before..]
             .iter()
-            .filter(|text| text.starts_with(call) && text.contains(value))
+            .filter(|(thread, text)| {
+                *thread == this && text.starts_with(call) && text.contains(value)
+            })
             .count()
     }
 
@@ -3752,11 +3760,8 @@ mod tests {
                 scale: 2,
             }];
             let values = program.execute_row(&row).unwrap();
-            assert_eq!(
-                values,
-                [decimal_scalar(&values[0], product, scale as u8)],
-                "{value}"
-            );
+            assert_eq!(values.len(), 1, "{value}");
+            assert_decimal(&values[0], product, scale as u8);
         }
     }
 
@@ -3804,7 +3809,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(output, [decimal_scalar(&output[0], "18750", 4)]);
+        assert_eq!(output.len(), 1);
+        assert_decimal(&output[0], "18750", 4);
 
         // The call was bound for a value that is not NULL.
         let Expression::ScalarFunction(function) = &mut expr else {
