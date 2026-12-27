@@ -210,9 +210,17 @@ fn a_planned_subquery_and_a_show_run_in_tiforth() {
     let update = "UPDATE t SET b = 0 WHERE a > (SELECT /*+ HASH_AGG() */ COUNT(b) FROM s)";
     assert_eq!(write(&mut session, update, &["HashAgg"]), Ok(1));
 
-    let show = "SHOW COLUMNS FROM t WHERE Field IN ('b', 'v')";
-    let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(show));
-    let fields: Vec<_> = row_text(result).iter().map(|row| row[0].clone()).collect();
-    assert_eq!(fields, ["b", "v"]);
-    assert_tiforth_route(&routes, "Selection");
+    for (show, expected) in [
+        (
+            "SHOW COLUMNS FROM t WHERE Field > 'a' AND Field <> 'id'",
+            &["b", "v"][..],
+        ),
+        // Its rows are read by another statement on the same session.
+        ("SHOW TABLE STATUS WHERE Name = 't'", &["t"]),
+    ] {
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(show));
+        let names: Vec<_> = row_text(result).iter().map(|row| row[0].clone()).collect();
+        assert_eq!(names, expected, "{show}");
+        assert_tiforth_route(&routes, "Selection");
+    }
 }

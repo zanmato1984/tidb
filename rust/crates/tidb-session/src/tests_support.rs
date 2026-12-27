@@ -542,7 +542,8 @@ pub(crate) fn ran_natively(name: &str) -> bool {
 
 /// With the TiForth switch on, every `operator` node of the captured builds
 /// takes the TiForth route (#refine:#154); with it off, or without TiForth,
-/// each runs natively. At least one such node must have been built.
+/// each runs natively. At least one such node must have been built. The
+/// conditions a UnionScan tests itself are no Selection of the plan.
 pub(crate) fn assert_tiforth_route(
     routes: &[tidb_executor::driver::CapturedRoute],
     operator: &str,
@@ -552,7 +553,7 @@ pub(crate) fn assert_tiforth_route(
     });
     let nodes: Vec<_> = routes
         .iter()
-        .filter(|route| route.operator == operator)
+        .filter(|route| route.operator == operator && !route.node.ends_with("/conditions"))
         .collect();
     assert!(!nodes.is_empty(), "no {operator} in {routes:?}");
     let expected = if switched_on { "tiforth" } else { "native" };
