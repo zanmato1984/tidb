@@ -529,6 +529,55 @@ fn an_aggregate_over_a_key_keeps_its_column_types() {
     ran_natively("tests_value_types::an_aggregate_over_a_key_keeps_its_column_types");
 }
 
+/// A string cast to FLOAT keeps its double and fails past the range of a
+/// FLOAT, at every error level. No other cast has that range.
+#[test]
+fn a_string_cast_to_float_has_the_range_of_a_float() {
+    let mut session = fixture();
+    for sql in [
+        "CREATE TABLE f (id BIGINT PRIMARY KEY, s VARCHAR(40), r DOUBLE, d DECIMAL(65,0), j JSON)",
+        "INSERT INTO f VALUES (1, '1.1', 1.1, 1, '1.1'), (2, '3.4028234e38', 1, 1, '1'), \
+         (3, '3.4028235e38', 1e300, 1e64, '1e300'), (4, '-1e300x', -1e300, -1e64, '-1e300'), \
+         (5, NULL, NULL, NULL, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let casts = "CAST(s AS FLOAT) = 1.1e0, CAST(s AS DOUBLE)";
+    let sql = format!("SELECT {casts} FROM f WHERE id IN (1, 5) ORDER BY id");
+    let expected: &[&[&str]] = &[&["1", "1.1"], &["NULL", "NULL"]];
+    check(&mut session, &sql, "Projection", expected);
+    for (id, value) in [(3, "3.4028235e+38"), (4, "-1e+300")] {
+        for mode in ["", "STRICT_TRANS_TABLES"] {
+            session.run(&format!("SET sql_mode = '{mode}'")).unwrap();
+            // A LIMIT keeps the condition out of the table scan.
+            for sql in [
+                format!("SELECT CAST(s AS FLOAT) FROM f WHERE id = {id}"),
+                format!("SELECT CAST(s AS FLOAT) + 1 FROM f WHERE id = {id}"),
+                format!(
+                    "SELECT id FROM (SELECT * FROM f WHERE id = {id} LIMIT 5) l \
+                     WHERE CAST(s AS FLOAT) > 0 AND id + 1 > 0"
+                ),
+            ] {
+                let error = session.run(&sql).err();
+                let error = error.unwrap_or_else(|| panic!("{sql} was accepted"));
+                let error = error.to_mysql_error();
+                let expected = format!("constant {value} overflows float");
+                assert_eq!((error.code, error.message), (1690, expected), "{sql}");
+            }
+        }
+        // Go's other casts to FLOAT return the double as it is.
+        let sql = format!(
+            "SELECT CAST(r AS FLOAT) = r, CAST(j AS FLOAT) = r, \
+             CAST(s AS DOUBLE) = CAST(r AS DOUBLE) OR id = 3 FROM f WHERE id = {id}"
+        );
+        check(&mut session, &sql, "Projection", &[&["1"; 3]]);
+        // TiForth has no DECIMAL to DOUBLE cast yet.
+        let sql = format!("SELECT CAST(d AS FLOAT) = d FROM f WHERE id = {id}");
+        assert_eq!(row_text(session.run(&sql)), [["1"]], "{sql}");
+    }
+    ran_natively("tests_value_types::a_string_cast_to_float_has_the_range_of_a_float");
+}
+
 /// The bit functions read a YEAR, a BIT and an ENUM as their integers, which
 /// Rust TiDB's own refuse (#refine:#278), and a sum of FLOAT(M,D) is a DOUBLE.
 #[test]

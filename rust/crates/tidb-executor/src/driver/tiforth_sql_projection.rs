@@ -4208,7 +4208,9 @@ fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlEr
                 ERR_TRUNCATED_WRONG_VAL
                     .fast_gen("Incorrect time value: '%s'", &[value.as_ref().into()])
             }
-            NumericCondition::UnsignedOverflow(_) | NumericCondition::BareOverflow => {
+            NumericCondition::UnsignedOverflow(_)
+            | NumericCondition::BareOverflow
+            | NumericCondition::FloatOverflow(_) => {
                 ERR_OVERFLOW.generate(String::from_utf8(condition.message()).ok()?)
             }
             NumericCondition::DoubleArithmeticOverflow(_)
