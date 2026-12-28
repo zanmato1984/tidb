@@ -330,7 +330,7 @@ fn key_side(
     column: &Column,
     collation: Option<tidb_charset::Collation>,
 ) -> Option<(usize, SqlType)> {
-    let slot = position(input, column).or_decline_as("R42", "hashjoin.input.key_not_column")?;
+    let slot = position(input, column).or_impossible("hashjoin.input.key_not_column")?;
     let flags = column
         .ret_type
         .as_ref()
@@ -398,11 +398,11 @@ pub(in crate::driver::physical_builder) fn plan_join(
     let (mode, fixed_inner) = join_mode(join.join_type, join.outer_builds);
     let inner = join.inner;
     if inner > 1 || fixed_inner.is_some_and(|fixed| fixed != inner) {
-        return tiforth_routes::decline("hashjoin.inner_child");
+        return tiforth_routes::impossible("hashjoin.inner_child");
     }
     // Go's builders refuse conditions on the inner side alone.
     if !join.inner_conditions().is_empty() {
-        return tiforth_routes::decline("hashjoin.inner_conditions");
+        return tiforth_routes::impossible("hashjoin.inner_conditions");
     }
     let outer = 1 - inner;
     let build = if inner ^ usize::from(join.outer_builds) == 0 {
@@ -421,7 +421,7 @@ pub(in crate::driver::physical_builder) fn plan_join(
     // The keys, in Go's order: the equalities, then the null-aware ones.
     let mut keys = Vec::new();
     if join.left_keys.len() != join.right_keys.len() {
-        return tiforth_routes::decline("hashjoin.key_count");
+        return tiforth_routes::impossible("hashjoin.key_count");
     }
     for (index, columns) in join.left_keys.iter().zip(join.right_keys).enumerate() {
         let equality = if join.is_null_eq.get(index).copied().unwrap_or(false) {
@@ -439,7 +439,7 @@ pub(in crate::driver::physical_builder) fn plan_join(
     let null_aware = join.hash_join().map(|join| &join.na_equal_conditions[..]);
     for equality in null_aware.unwrap_or_default() {
         let [Expression::Column(first), Expression::Column(second)] = equality.get_args() else {
-            return tiforth_routes::decline("hashjoin.null_aware_key");
+            return tiforth_routes::impossible("hashjoin.null_aware_key");
         };
         let columns = if position(inputs[0], first).is_some() {
             [first, second]
@@ -533,7 +533,7 @@ pub(in crate::driver::physical_builder) fn plan_join(
         Ok(_) => Some(Ok(planned)),
         Err(error) => {
             sql_proof_trace!("TiForth experimental SQL join declined {error}");
-            tiforth_routes::decline("hashjoin.core_plan")
+            tiforth_routes::impossible("hashjoin.core_plan")
         }
     }
 }
@@ -552,6 +552,7 @@ fn attach(
         parameters: Some(&mut slots.parameters),
         ..tiforth_binding::AttachOptions::default()
     };
+    tiforth_sql_functions::install();
     match tiforth_binding::attach(conditions, input, options) {
         Ok((bound, _)) => Some(Ok(bound)),
         Err(refusal) => {
@@ -580,7 +581,7 @@ fn bind_outer_filter(
             .into_iter()
             .map(predicate_truth)
             .collect::<Result<_, _>>()
-            .or_decline("hashjoin.predicate_truth")
+            .or_impossible("hashjoin.predicate_truth")
             .map(Ok),
         Err(error) => Some(Err(error)),
     }
@@ -624,7 +625,7 @@ fn bind_pair(
     let width = inputs[0].schema().len();
     if used.is_empty() {
         if width + inputs[1].schema().len() == 0 {
-            return tiforth_routes::decline("hashjoin.core_plan");
+            return tiforth_routes::impossible("hashjoin.core_plan");
         }
         used.push(0);
     }
@@ -666,7 +667,7 @@ fn bind_pair(
     Some(Ok(BoundPair {
         columns,
         input,
-        root: predicate_truth(root).or_decline("hashjoin.predicate_truth")?,
+        root: predicate_truth(root).or_impossible("hashjoin.predicate_truth")?,
         null,
     }))
 }
@@ -682,10 +683,10 @@ fn bind_output(
 ) -> Option<(Box<[OutputColumn]>, SchemaRef)> {
     let [left, right] = metas.map(ExecutorMeta::schema);
     let offsets = physical_join_output_offsets(plan, join.join_type, left, right)
-        .or_decline_as("R42", "hashjoin.output.offsets")?;
-    let declared = plan_schema(plan).or_decline_as("R42", "hashjoin.output.schema")?;
+        .or_impossible("hashjoin.output.offsets")?;
+    let declared = plan_schema(plan).or_impossible("hashjoin.output.schema")?;
     if declared.columns.len() != offsets.len() {
-        return tiforth_routes::decline_as("R42", "hashjoin.output.schema");
+        return tiforth_routes::impossible("hashjoin.output.schema");
     }
     let marks = matches!(
         join.join_type,
@@ -712,7 +713,7 @@ fn bind_output(
         let field = pages
             .fields()
             .get(input.slot)
-            .or_decline_as("R42", "hashjoin.output.schema")?;
+            .or_impossible("hashjoin.output.schema")?;
         let nullable =
             extended == Some(input.side) || column.ret_type.as_ref().is_none_or(nullable);
         output.push(OutputColumn::Input(input));
@@ -852,17 +853,13 @@ impl PlannedJoin {
         self.algorithm != join.algorithm || (!self.shuffled && self.tasks != join.tasks())
     }
 
-    /// The tasks it can run on in the `workers` workers of a Shuffle: one where
-    /// no hash puts all rows that match on one task, those of equal JSON or
-    /// VECTOR keys (`SqlKey::orders_loosely`) and those of a join without keys.
+    /// The tasks it can run on in the `workers` workers of a Shuffle: one
+    /// without keys, where any two rows can match.
     pub(in crate::driver::physical_builder) fn shuffle_tasks(
         &self,
         workers: NonZeroUsize,
     ) -> NonZeroUsize {
-        let mut types = self.keys.iter().flat_map(|key| key.types.iter().flatten());
-        let loose =
-            |ty: &SqlType| matches!(ty.kind, SqlKind::Json(_) | SqlKind::VectorFloat32 { .. });
-        if self.keys.is_empty() || types.any(loose) {
+        if self.keys.is_empty() {
             NonZeroUsize::MIN
         } else {
             workers

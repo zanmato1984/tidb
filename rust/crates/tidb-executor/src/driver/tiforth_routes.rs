@@ -15,13 +15,18 @@ use std::sync::OnceLock;
 /// for a call the TiForth catalog refused.
 pub(super) type Cause = Cow<'static, str>;
 
+/// The inventory reason and the cause that a declining check noted.
+#[cfg(feature = "tiforth")]
+pub(super) type Noted = (&'static str, Cause);
+
 #[cfg(feature = "tiforth")]
 thread_local! {
-    // The check that last declined on this thread (`decline`): its cause,
-    // and its inventory reason when that differs from the operator's. A route
+    // What the check that last declined on this thread noted. A route
     // attempt clears it first (`forget`), and the plan-time cut that ran the
     // attempt takes it (`noted`).
-    static DECLINED: RefCell<Option<(Option<&'static str>, Cause)>> = const { RefCell::new(None) };
+    static DECLINED: RefCell<Option<Noted>> = const { RefCell::new(None) };
+    // The check of a plan-time cut's attempt that no plan fails.
+    static IMPOSSIBLE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
     // Set while a plan-time cut binds (`noted`).
     static CUTTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // The refusal of the plan-time cut's last binding attempt, not reported yet.
@@ -52,7 +57,14 @@ fn noting() -> bool {
 /// Runs `attempt`, a plan-time cut's binding attempt, noting every cause
 /// whether or not a receipt is recorded: the attempt's result and the cause
 /// it noted, if it declined at a check that notes one.
-pub(super) fn noted<R>(attempt: impl FnOnce() -> R) -> (R, Option<(Option<&'static str>, Cause)>) {
+///
+/// # Errors
+///
+/// The attempt's, or an internal error where it failed a check that no plan
+/// fails ([`impossible`]).
+pub(super) fn noted<R, E: From<crate::ExecError>>(
+    attempt: impl FnOnce() -> Result<R, E>,
+) -> Result<(R, Option<Noted>), E> {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -61,41 +73,39 @@ pub(super) fn noted<R>(attempt: impl FnOnce() -> R) -> (R, Option<(Option<&'stat
     }
     let _restore = Restore(CUTTING.replace(true));
     forget();
-    let result = attempt();
+    IMPOSSIBLE.set(None);
+    let result = attempt()?;
+    if let Some(check) = IMPOSSIBLE.take() {
+        let error = format!("TiForth: a plan failed the check {check}");
+        return Err(crate::ExecError::internal(error).into());
+    }
     if let Some((stage, refusal)) = FALLBACK.take() {
         super::tiforth_sql_projection::trace_fallback(stage, &refusal);
     }
-    (result, declined())
+    Ok((result, declined()))
 }
 
 #[cfg(feature = "tiforth")]
-/// Notes why a route binding declines; nothing when no receipt is recorded.
-pub(super) fn note(cause: impl Into<Cause>) {
-    if noting() {
-        DECLINED.set(Some((None, cause.into())));
-    }
-}
-
-#[cfg(feature = "tiforth")]
-/// [`note`], for a check whose inventory reason is `reason`, not the
-/// declining operator's own.
+/// Notes why a route binding declines: `cause`, under the inventory reason
+/// `reason`. Nothing when no receipt is recorded.
 pub(super) fn note_as(reason: &'static str, cause: impl Into<Cause>) {
     if noting() {
-        DECLINED.set(Some((Some(reason), cause.into())));
+        DECLINED.set(Some((reason, cause.into())));
     }
-}
-
-#[cfg(feature = "tiforth")]
-/// Notes `cause` and declines.
-pub(super) fn decline<T>(cause: &'static str) -> Option<T> {
-    note(cause);
-    None
 }
 
 #[cfg(feature = "tiforth")]
 /// Notes `cause` under `reason` ([`note_as`]) and declines.
 pub(super) fn decline_as<T>(reason: &'static str, cause: &'static str) -> Option<T> {
     note_as(reason, cause);
+    None
+}
+
+/// Declines at `check`, which no plan fails: the statement that it is part of
+/// fails with an internal error ([`noted`]).
+#[cfg(feature = "tiforth")]
+pub(super) fn impossible<T>(check: &'static str) -> Option<T> {
+    IMPOSSIBLE.set(Some(check));
     None
 }
 
@@ -183,7 +193,7 @@ pub(super) fn forget() {
 }
 
 #[cfg(feature = "tiforth")]
-fn declined() -> Option<(Option<&'static str>, Cause)> {
+fn declined() -> Option<Noted> {
     DECLINED.take()
 }
 
@@ -191,37 +201,34 @@ fn declined() -> Option<(Option<&'static str>, Cause)> {
 /// Notes `cause` where a binding step declines (`None`, or an error it
 /// turns into a decline).
 pub(super) trait OrDecline<T>: Sized {
-    fn or_decline(self, cause: &'static str) -> Option<T>;
-
-    /// [`OrDecline::or_decline`] under `reason` ([`note_as`]).
     fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T>;
+
+    /// [`impossible`] in place of a decline.
+    fn or_impossible(self, check: &'static str) -> Option<T>;
 }
 
 #[cfg(feature = "tiforth")]
 impl<T> OrDecline<T> for Option<T> {
-    fn or_decline(self, cause: &'static str) -> Option<T> {
-        if self.is_none() {
-            note(cause);
-        }
-        self
-    }
-
     fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T> {
         if self.is_none() {
             note_as(reason, cause);
         }
         self
     }
+
+    fn or_impossible(self, check: &'static str) -> Option<T> {
+        self.or_else(|| impossible(check))
+    }
 }
 
 #[cfg(feature = "tiforth")]
 impl<T, E> OrDecline<T> for Result<T, E> {
-    fn or_decline(self, cause: &'static str) -> Option<T> {
-        self.ok().or_decline(cause)
-    }
-
     fn or_decline_as(self, reason: &'static str, cause: &'static str) -> Option<T> {
         self.ok().or_decline_as(reason, cause)
+    }
+
+    fn or_impossible(self, check: &'static str) -> Option<T> {
+        self.ok().or_impossible(check)
     }
 }
 
@@ -967,7 +974,7 @@ mod tests {
             assert_eq!(
                 declined(),
                 Some((
-                    Some("R26"),
+                    "R26",
                     Cow::Borrowed("projection.call_not_planned:unspecified")
                 ))
             );
@@ -1000,17 +1007,31 @@ mod tests {
     #[test]
     fn a_noted_decline_is_taken_once() {
         let ((), rows) = capture::rows(|| {
-            assert_eq!(None::<()>.or_decline("a.first"), None);
-            assert_eq!(Ok::<_, ()>(1).or_decline("a.unused"), Some(1));
-            assert_eq!(declined(), Some((None, Cow::Borrowed("a.first"))));
+            assert_eq!(None::<()>.or_decline_as("R24", "a.first"), None);
+            assert_eq!(Ok::<_, ()>(1).or_decline_as("R24", "a.unused"), Some(1));
+            assert_eq!(declined(), Some(("R24", Cow::Borrowed("a.first"))));
             assert_eq!(declined(), None);
             assert_eq!(Err::<(), _>(()).or_decline_as("R16", "budget.x"), None);
             forget();
             assert_eq!(declined(), None);
             assert_eq!(decline_as::<()>("R24", "b.second"), None);
-            assert_eq!(declined(), Some((Some("R24"), Cow::Borrowed("b.second"))));
+            assert_eq!(declined(), Some(("R24", Cow::Borrowed("b.second"))));
         });
         assert!(rows.is_empty());
+    }
+
+    #[cfg(feature = "tiforth")]
+    #[test]
+    fn a_check_that_no_plan_fails_fails_the_statement() {
+        let failed: Result<(Option<()>, _), crate::ExecError> =
+            noted(|| Ok(None.or_impossible("a.first")));
+        let Err(crate::ExecError::Internal(message)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert_eq!(message, "TiForth: a plan failed the check a.first");
+        // The next attempt starts anew.
+        let (bound, cause) = noted(|| Ok::<_, crate::ExecError>(Some(()))).unwrap();
+        assert_eq!((bound, cause), (Some(()), None));
     }
 
     #[cfg(feature = "tiforth")]
@@ -1019,7 +1040,7 @@ mod tests {
         if recording() {
             return;
         }
-        note("x.y");
+        note_as("R24", "x.y");
         assert_eq!(declined(), None);
     }
 

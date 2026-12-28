@@ -54,7 +54,7 @@
 //! inputs is cut again, in place, for that execution.
 
 #[cfg(feature = "tiforth")]
-use super::tiforth_routes::OrDecline;
+use super::tiforth_routes::{Noted, OrDecline};
 #[cfg(feature = "tiforth")]
 use super::tiforth_sql_projection::hashjoin::binding::{
     self as join_binding, JoinNode, PlannedJoin,
@@ -66,8 +66,8 @@ use super::*;
 use std::num::NonZeroUsize;
 #[cfg(feature = "tiforth")]
 use tidb_planner_core_operator_physicalop::{
-    shuffle::PartitionSplitterType, PhysicalHashAgg, PhysicalStreamAgg, TiForthCut, TiForthMark,
-    TiForthSegment,
+    shuffle::PartitionSplitterType, PhysicalHashAgg, PhysicalHashJoin, PhysicalStreamAgg,
+    TiForthCut, TiForthMark, TiForthSegment,
 };
 
 /// The segmenter of one statement's plan: `role` is what the statement runs
@@ -497,6 +497,11 @@ struct Context {
     /// buffer into its rows and so stays the host's (R11
     /// `edge.union_scan_reader`).
     union_scan_reader: bool,
+    /// An operator above it reads or writes the session's state for a chunk
+    /// of rows before it reads the next one. Where one below does too
+    /// ([`below_uses_session`]), which rows share a chunk decides what each
+    /// sees.
+    session_above: bool,
 }
 
 #[cfg(feature = "tiforth")]
@@ -505,6 +510,7 @@ impl Context {
         Self {
             reopen: false,
             union_scan_reader: false,
+            session_above: false,
         }
     }
 
@@ -512,8 +518,8 @@ impl Context {
     /// the join's own lane, which opens them again with it.
     fn on_join_lane(context: Self) -> Self {
         Self {
-            reopen: context.reopen,
-            ..Self::root()
+            union_scan_reader: false,
+            ..context
         }
     }
 
@@ -527,10 +533,58 @@ impl Context {
     }
 }
 
-/// The reason, where it is not its operator's own, and the cause a binder
-/// noted as it declined (`tiforth_routes::noted`).
+/// Whether an expression of `plan` itself reads or writes state of the
+/// session that an operator of the same statement can write.
 #[cfg(feature = "tiforth")]
-type Noted = (Option<&'static str>, tiforth_routes::Cause);
+fn uses_session(plan: &PhysicalPlan) -> bool {
+    fn uses(expression: &Expression) -> bool {
+        let Expression::ScalarFunction(function) = expression else {
+            return false;
+        };
+        matches!(
+            function.func_name.lowercase(),
+            "getvar"
+                | "setvar"
+                | "last_insert_id"
+                | "get_lock"
+                | "release_lock"
+                | "release_all_locks"
+                | "is_free_lock"
+                | "is_used_lock"
+                | "nextval"
+                | "lastval"
+                | "setval"
+        ) || function.get_args().iter().any(uses)
+    }
+    fn any(lists: &[&[Expression]]) -> bool {
+        lists.iter().copied().flatten().any(uses)
+    }
+    let join = |join: &PhysicalHashJoin| {
+        any(&[
+            &join.left_conditions,
+            &join.right_conditions,
+            &join.other_conditions,
+        ])
+    };
+    match plan {
+        PhysicalPlan::Projection(projection) => any(&[&projection.exprs]),
+        PhysicalPlan::Selection(selection) => any(&[&selection.conditions]),
+        PhysicalPlan::HashJoin(plan) => join(plan),
+        PhysicalPlan::Apply(apply) => join(&apply.hash_join),
+        PhysicalPlan::MergeJoin(plan) => any(&[
+            &plan.left_conditions,
+            &plan.right_conditions,
+            &plan.other_conditions,
+        ]),
+        _ => false,
+    }
+}
+
+/// Whether `plan` or an operator below it does ([`uses_session`]).
+#[cfg(feature = "tiforth")]
+fn below_uses_session(plan: &PhysicalPlan) -> bool {
+    uses_session(plan) || plan.children().iter().any(below_uses_session)
+}
 
 /// The operators a segment holds. A join, over two children, only starts
 /// one ([`Operator::of`], [`Operator::of_join`]).
@@ -710,12 +764,12 @@ enum Lanes {
 ///   Shuffle.
 /// - `segment.chain_declaration`: the member does not bind over the declared
 ///   output of the one below.
-/// - `segment.chain_session`: a Projection that depends on a session effect
-///   sees each chunk of a native Selection below it whole; the native
-///   Selection, Limit or MaxOneRow above one decides how many of its rows it
-///   evaluates, through a StreamAgg too; the native StreamAgg fills a chunk
-///   of groups, reading on, before a Projection above it sees them; and
-///   TiForth runs a member that asks for a host service, a session effect
+/// - `segment.chain_session`: the native Limit or MaxOneRow above a member
+///   that depends on a session effect decides how many of its rows that one
+///   evaluates, through a StreamAgg too, where a Selection does as well,
+///   unless a Selection hands up one row at a time; the native StreamAgg
+///   fills a chunk of groups, reading on, before such a member above it sees
+///   them; and TiForth runs a member that asks for a host service, a session effect
 ///   or not, on one task, which a HashAgg of several input tasks above it,
 ///   or of several merge tasks below it, is not, nor the probe tasks of a
 ///   join below it, nor several tasks that read a side of one. A HashJoin
@@ -754,9 +808,6 @@ enum Join {
     Chained(Bound),
     /// It starts a segment over the one below, for this cause.
     Cut(&'static str),
-    /// The Selection below, the segment's one member, stays native for this
-    /// reason and cause, and the node binds alone over it.
-    Demoted(&'static str, &'static str),
 }
 
 /// A capable node the cut bound.
@@ -1010,9 +1061,16 @@ impl Open {
         self.above(reads_all)
             .iter()
             .any(|member| match &member.bound {
-                BoundMember::Projection { binding, .. } => !binding.can_chain(),
+                BoundMember::Selection(binding) | BoundMember::Projection { binding, .. } => {
+                    !binding.can_chain()
+                }
                 _ => false,
             })
+    }
+
+    /// Whether a Selection of its top fragment hands up one row at a time.
+    fn selects_row_by_row(&self) -> bool {
+        self.bindings().any(|binding| binding.selects_row_by_row())
     }
 
     /// The bindings of its top fragment's Selections, Projections and Expands,
@@ -1041,12 +1099,6 @@ impl Open {
     fn counts_rows(&self) -> bool {
         let counts = |member: &Member| matches!(member.bound, BoundMember::MaxOneRow);
         self.has_limit() || self.fragment().iter().any(counts)
-    }
-
-    fn has_selection(&self) -> bool {
-        self.fragment()
-            .iter()
-            .any(|member| matches!(member.bound, BoundMember::Selection(_)))
     }
 
     /// The runtime slots a member over it binds with: those of its top bound
@@ -1197,17 +1249,7 @@ impl Cutter<'_> {
                 self.close(&mut plan.base_mut().children_mut()[0], union);
             }
         }
-        let (decision, demoted) = self.decide(plan, operator, context, below.as_ref())?;
-        if let Some((reason, cause)) = demoted {
-            // The Selection below stays native for this parent.
-            plan.base_mut().children_mut()[0].base_mut().tiforth = TiForthMark::Native {
-                reason,
-                cause: tiforth_routes::Cause::Borrowed(cause),
-                cut: self.cut.clone(),
-            };
-        }
-        let below = below.filter(|_| demoted.is_none());
-        match decision {
+        match self.decide(plan, operator, context, below.as_ref())? {
             Decision::Deferred => {
                 if let Some(below) = below {
                     self.close(&mut plan.base_mut().children_mut()[0], below);
@@ -1293,8 +1335,8 @@ impl Cutter<'_> {
         if declared.iter().any(Option::is_some) {
             // A decline is not the join's: it stays bound over the native
             // output.
-            let (bound, _) = tiforth_routes::noted(|| self.bind_join(plan, context, declared));
-            match bound? {
+            let (bound, _) = tiforth_routes::noted(|| self.bind_join(plan, context, declared))?;
+            match bound {
                 Some(join) => {
                     open.output = join.output(&meta(self.ctx, plan, plan_schema(plan)?));
                     open.members[0].bound = BoundMember::Join(Box::new(join));
@@ -1430,8 +1472,8 @@ impl Cutter<'_> {
             Ok([Some(left), Some(right)]) => {
                 let outputs = [left.output.clone(), right.output.clone()];
                 let join = only_child(plan)?;
-                let (bound, _) = tiforth_routes::noted(|| self.bind_join(join, context, outputs));
-                bound?.map(|join| (join.shuffled(tasks), [left, right]))
+                let (bound, _) = tiforth_routes::noted(|| self.bind_join(join, context, outputs))?;
+                bound.map(|join| (join.shuffled(tasks), [left, right]))
             }
             _ => None,
         };
@@ -1517,8 +1559,11 @@ impl Cutter<'_> {
         let lanes = (tasks.get() > 1).then_some((&keys[..], tasks));
         let input_tasks = input_tasks.unwrap_or(NonZeroUsize::MIN);
         let (bound, _) = tiforth_routes::noted(|| {
-            tiforth_sort::plan_over(sort, &schema, &order, &input, &declared, input_tasks, lanes)
-        });
+            let tasks = input_tasks;
+            let bound =
+                tiforth_sort::plan_over(sort, &schema, &order, &input, &declared, tasks, lanes);
+            Ok::<_, DriverError>(bound)
+        })?;
         Ok(bound.map(|(stage, output)| SortedSide {
             members: vec![
                 Member {
@@ -1637,8 +1682,8 @@ impl Cutter<'_> {
                 // The native binding of a worker that stays out notes its own.
                 tiforth_routes::forget();
                 joined
-            });
-            let Join::Chained(bound) = joined? else {
+            })?;
+            let Join::Chained(bound) = joined else {
                 return Ok(false);
             };
             let member = Member {
@@ -1672,6 +1717,13 @@ impl Cutter<'_> {
     /// The context of `plan`'s child `index`, `plan` in `context`.
     fn child_context(&self, plan: &PhysicalPlan, index: usize, context: Context) -> Context {
         let mut below = self.descend(context);
+        match plan {
+            // They read their whole input first.
+            PhysicalPlan::HashAgg(_) | PhysicalPlan::Sort(_) | PhysicalPlan::TopN(_) => {
+                below.session_above = false;
+            }
+            _ => below.session_above |= uses_session(plan),
+        }
         match plan {
             PhysicalPlan::UnionScan(_) => below.union_scan_reader = true,
             PhysicalPlan::Apply(apply) if index == apply.hash_join.inner_child_idx => {
@@ -1721,8 +1773,8 @@ impl Cutter<'_> {
                 }
             }
             Ok::<_, DriverError>(Some(output_of_all))
-        });
-        let Some(output) = bound? else {
+        })?;
+        let Some(output) = bound else {
             return Ok(None);
         };
         let Some(pages) = output.page_schema() else {
@@ -1738,22 +1790,20 @@ impl Cutter<'_> {
     }
 
     /// The decision for `plan`, a `operator` in `context` over the segment
-    /// `below`, if its child is bound; and the reason and cause the
-    /// Selection `below` stays native for under it, if it does.
+    /// `below`, if its child is bound.
     fn decide(
         &self,
         plan: &PhysicalPlan,
         operator: Operator,
         context: Context,
         below: Option<&Open>,
-    ) -> Result<(Decision, Option<(&'static str, &'static str)>), DriverError> {
+    ) -> Result<Decision, DriverError> {
         if let Some(decision) = self.decided_unbound(context) {
-            return Ok((decision, None));
+            return Ok(decision);
         }
         // Every binder declines at the check it notes. An error left is a
         // malformed plan, and the statement fails with it.
-        let (bound, noted) = tiforth_routes::noted(|| self.bind(plan, operator, context, below));
-        let (bound, demoted) = bound?;
+        let (bound, noted) = tiforth_routes::noted(|| self.bind(plan, operator, context, below))?;
         // The member above opens over the columns of the native executor.
         #[cfg(debug_assertions)]
         if let Some(output) = bound.as_ref().and_then(|bound| bound.output.as_ref()) {
@@ -1765,26 +1815,23 @@ impl Cutter<'_> {
                 plan.id()
             );
         }
-        Ok((
-            match bound {
-                Some(Bound {
-                    member,
-                    join,
-                    output,
-                    cut,
-                }) => Decision::Bound {
-                    member: Member {
-                        plan_id: plan.id(),
-                        bound: member,
-                    },
-                    join,
-                    output,
-                    cut,
+        Ok(match bound {
+            Some(Bound {
+                member,
+                join,
+                output,
+                cut,
+            }) => Decision::Bound {
+                member: Member {
+                    plan_id: plan.id(),
+                    bound: member,
                 },
-                None => Self::declined(operator, noted),
+                join,
+                output,
+                cut,
             },
-            demoted,
-        ))
+            None => Self::declined(operator, noted),
+        })
     }
 
     /// The decision for a node in `context` that needs no binding: the cut
@@ -1806,7 +1853,7 @@ impl Cutter<'_> {
     /// A `operator` whose binder declined at the check it `noted`.
     fn declined(operator: Operator, noted: Option<Noted>) -> Decision {
         match noted {
-            Some((reason, cause)) => Decision::Native(reason.unwrap_or(operator.reason()), cause),
+            Some((reason, cause)) => Decision::Native(reason, cause),
             None => Decision::Native(
                 operator.reason(),
                 tiforth_routes::Cause::Borrowed("unrecorded"),
@@ -1830,8 +1877,8 @@ impl Cutter<'_> {
             return Ok(Decision::Native("R55", cause));
         }
         let native = [None, None];
-        let (bound, noted) = tiforth_routes::noted(|| self.bind_join(plan, context, native));
-        let Some(join) = bound? else {
+        let (bound, noted) = tiforth_routes::noted(|| self.bind_join(plan, context, native))?;
+        let Some(join) = bound else {
             return Ok(Self::declined(
                 operator,
                 noted.map(|noted| operator.named(noted)),
@@ -1858,7 +1905,7 @@ impl Cutter<'_> {
         sides: [Option<tiforth_sql_projection::MemberOutput>; 2],
     ) -> Result<Option<PlannedJoin>, DriverError> {
         let (Some(join), [left, right]) = (JoinNode::of(plan, self.ctx), plan.children()) else {
-            return Ok(tiforth_routes::decline("hashjoin.child_count"));
+            return Ok(tiforth_routes::impossible("hashjoin.child_count"));
         };
         let left = meta(self.ctx, left, executor_schema(left)?);
         let right = meta(self.ctx, right, executor_schema(right)?);
@@ -1881,35 +1928,32 @@ impl Cutter<'_> {
 
     /// `plan` bound, with whether it joins the segment `below` and the
     /// output it hands a member above it; `None` when its binder declines,
-    /// which noted why. Also the reason and cause the Selection `below`
-    /// stays native for. A node over a fragment chains onto it where it can
+    /// which noted why. A node over a fragment chains onto it where it can
     /// ([`Self::chain`]); where it cannot, it binds as it does over any
     /// child and records why ([`CHAIN_CUTS`]).
-    #[allow(clippy::type_complexity)]
     fn bind(
         &self,
         plan: &PhysicalPlan,
         operator: Operator,
         context: Context,
         below: Option<&Open>,
-    ) -> Result<(Option<Bound>, Option<(&'static str, &'static str)>), DriverError> {
+    ) -> Result<Option<Bound>, DriverError> {
         let child = only_child(plan)?;
         // The schema the built child produces, which can differ from its
         // plan's (a UnionScan's or a Lock's): what the native operator
         // resolves against, and what the fragment reads at open.
         let input = meta(self.ctx, child, executor_schema(child)?);
-        let (mut cut, mut demoted) = (None, None);
+        let mut cut = None;
         if let Some(open) = below {
             match self.chain(plan, operator, context, open, &input)? {
-                Join::Chained(bound) => return Ok((Some(bound), None)),
+                Join::Chained(bound) => return Ok(Some(bound)),
                 Join::Cut(cause) => cut = open.recorded(cause),
-                Join::Demoted(reason, cause) => demoted = Some((reason, cause)),
             }
             // The attempt's declines are not this binding's.
             tiforth_routes::forget();
         }
         let Some(mut member) = self.bind_alone(plan, operator, context, &input)? else {
-            return Ok((None, demoted));
+            return Ok(None);
         };
         // The output it hands a member above it: over its child's output
         // as natively read (a Selection or a Limit passes it on). A Sort may
@@ -1927,15 +1971,12 @@ impl Cutter<'_> {
             )
             .and_then(|declared| handed_up(plan, member, input.schema(), declared)),
         };
-        Ok((
-            Some(Bound {
-                member,
-                join: false,
-                output,
-                cut,
-            }),
-            demoted,
-        ))
+        Ok(Some(Bound {
+            member,
+            join: false,
+            output,
+            cut,
+        }))
     }
 
     /// The output the aggregate `plan`, bound as `aggregate`, hands a member
@@ -1984,10 +2025,17 @@ impl Cutter<'_> {
             }
             return self.chain_aggregate(plan, open, input);
         }
-        let selection = open.has_selection();
-        // What the native SelectionExec, LimitExec or MaxOneRowExec pulls of
-        // its child's rows decides which rows' session effects happen.
-        if open.has_session_effects() && operator != Operator::Projection {
+        // What the native LimitExec or MaxOneRowExec pulls of its child's
+        // rows decides which rows' session effects happen. A Selection that
+        // hands up one row at a time computes none past those. Over a
+        // StreamAgg, the native SelectionExec pulls as they do.
+        let joins = match operator {
+            Operator::Projection => true,
+            Operator::Selection => !open.streams(),
+            Operator::Limit | Operator::MaxOneRow => open.selects_row_by_row(),
+            _ => false,
+        };
+        if open.has_session_effects() && !joins {
             return Ok(Join::Cut("segment.chain_session"));
         }
         let probe_tasks = open.probe_tasks();
@@ -2014,7 +2062,9 @@ impl Cutter<'_> {
                 })
             }
             (Operator::MaxOneRow, _) => Some(BoundMember::MaxOneRow),
-            (Operator::Selection, _) => self.bind_selection(plan, input, slots, Some(declared))?,
+            (Operator::Selection, _) => {
+                self.bind_selection(plan, context, input, slots, Some(declared))?
+            }
             (Operator::Projection, _) => {
                 self.bind_projection(plan, input, slots, Some(declared))?
             }
@@ -2030,16 +2080,10 @@ impl Cutter<'_> {
             }
             _ => (true, false),
         };
-        // A Projection that enters a session service sees each of the
-        // Selection's chunks, or the StreamAgg's, as the native one hands
-        // them up: a lone Selection stays native (R20), and the Projection
-        // binds alone over it.
-        if !chains && (selection || open.streams()) {
-            return Ok(if selection && open.members.len() == 1 {
-                Join::Demoted("R20", "selection.kept_under_session_projection")
-            } else {
-                Join::Cut("segment.chain_session")
-            });
+        // A member that enters a session service sees each of the StreamAgg's
+        // chunks as the native one hands them up.
+        if !chains && open.streams() {
+            return Ok(Join::Cut("segment.chain_session"));
         }
         if one_task
             && open
@@ -2250,6 +2294,7 @@ impl Cutter<'_> {
     fn bind_selection(
         &self,
         plan: &PhysicalPlan,
+        context: Context,
         input: &ExecutorMeta,
         slots: tiforth_sql_projection::RuntimeSlots,
         declared: Option<&tiforth_sql_projection::MemberOutput>,
@@ -2264,8 +2309,10 @@ impl Cutter<'_> {
             input.ret_field_types(),
             &mut filters,
             &output,
+            self.ctx,
             slots,
             declared,
+            context.session_above && below_uses_session(plan),
         )?;
         Ok(bound.map(BoundMember::Selection))
     }
@@ -2338,7 +2385,7 @@ impl Cutter<'_> {
     ) -> Result<Option<BoundMember>, DriverError> {
         let slots = self.fresh_slots(context);
         Ok(match (operator, plan) {
-            (Operator::Selection, _) => self.bind_selection(plan, input, slots, None)?,
+            (Operator::Selection, _) => self.bind_selection(plan, context, input, slots, None)?,
             (Operator::Projection, _) => self.bind_projection(plan, input, slots, None)?,
             (Operator::Expand, _) => self.bind_expand(plan, input, slots, None)?,
             // A Limit binds nothing; it reads pages as the fragment's other
@@ -2347,7 +2394,7 @@ impl Cutter<'_> {
             (Operator::Limit, PhysicalPlan::Limit(limit)) => {
                 let output = executor_schema(plan)?;
                 (tiforth_sql_projection::limit_columns(&output, input.schema())
-                    .or_decline("limit.output_not_input")
+                    .or_impossible("limit.output_not_input")
                     .is_some()
                     && tiforth_sql_projection::input_declared(
                         input.schema(),

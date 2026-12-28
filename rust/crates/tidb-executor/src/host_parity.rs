@@ -1781,25 +1781,41 @@ fn native_hash_agg_spill() {
     .unwrap();
 }
 
+/// KILL reaches a HashAgg whose spill thread is still writing: the statement
+/// fails at once, leaves no file and no memory, and the next one on the same
+/// session and storage answers.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run separate switch processes with the 513-group storage fixture"]
 fn native_hash_agg_spill_pending_kill() {
     use std::sync::mpsc::sync_channel;
     use std::time::Duration;
 
     const DEADLINE: Duration = Duration::from_secs(5);
-    let specs = read_fixture("TIFORTH_UNIT_FIXTURES");
-    let [spec] = specs.as_array().unwrap().as_slice() else {
-        panic!("one pressure fixture is required");
-    };
-    let enabled = env::var("TIDB_TIFORTH_ENABLED").as_deref() == Ok("on");
-    let outcome = std::thread::scope(|scope| {
+    // One group more than half a page of them.
+    let groups = || (0..513).map(|key| (key, key % 3 + 1));
+    let rows = groups().flat_map(|(key, rows)| (0..rows).map(move |_| format!("({key})")));
+    let insert = format!(
+        "INSERT INTO t VALUES {}",
+        rows.collect::<Vec<_>>().join(",")
+    );
+    let spec = &json!({
+        "id": "hash_agg/pending_kill", "spill": true, "quota": 65_536,
+        "setup": ["CREATE TABLE t (k BIGINT)", insert],
+        "sql": "SELECT k, COUNT(*) FROM t GROUP BY k",
+    });
+    let mut expected: Vec<_> = groups().map(|(key, rows)| json!([key, rows])).collect();
+    expected.sort_by_cached_key(Value::to_string);
+    let expected = &expected;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    // An off node runs the native HashAgg, which is killed before its first page.
+    let enabled = tidb_expr::plans_tiforth_calls();
+    std::thread::scope(|scope| {
         let (opened, active) = sync_channel(1);
         let (begin, proceed) = sync_channel(1);
         let (stopped, terminal) = sync_channel(1);
         let owner = scope.spawn(move || {
-            let mut fixture = Fixture::new();
+            let mut fixture = Fixture::with_spill_path(Some(path));
             fixture.setup(spec);
             let ctx = fixture.ctx(spec);
             let memory = ctx.statement_memory();
@@ -1829,25 +1845,13 @@ fn native_hash_agg_spill_pending_kill() {
             assert_eq!(page.num_rows(), 0);
             assert_eq!(error.code, 1317);
             assert_eq!(&error.state, b"70100");
-            stopped
-                .send(json!({
-                    "code":error.code, "sqlstate":std::str::from_utf8(&error.state).unwrap(),
-                    "message":error.message, "rows":page.num_rows(),
-                }))
-                .unwrap();
+            stopped.send(()).unwrap();
             rs.finish().unwrap();
             drop(rs);
-            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
-            let close = json!({
-                "opening_memory":opening, "statement_memory":memory.stmt_tracker().bytes_consumed(),
-                "statement_disk":memory.stmt_disk_tracker().bytes_consumed(),
-                "process_disk":storage.global_tracker().bytes_consumed(),
-                "files":storage.path().read_dir().unwrap().count(), "events":events,
-            });
-            assert_eq!(close["statement_memory"], opening);
-            for key in ["statement_disk", "process_disk", "files"] {
-                assert_eq!(close[key], 0, "before statement retirement: {close}");
-            }
+            assert_eq!(memory.stmt_tracker().bytes_consumed(), opening);
+            assert_eq!(memory.stmt_disk_tracker().bytes_consumed(), 0);
+            assert_eq!(storage.global_tracker().bytes_consumed(), 0);
+            assert_eq!(storage.path().read_dir().unwrap().count(), 0);
             memory.finish_statement();
             let next = fixture.ctx(spec);
             assert!(std::sync::Arc::ptr_eq(
@@ -1856,18 +1860,15 @@ fn native_hash_agg_spill_pending_kill() {
             ));
             let successor = statement_replay::observe(&fixture, &next, sql, None);
             let mut rows = successor["rows"].as_array().unwrap().clone();
-            let mut expected = spec["go"]["rows"].as_array().unwrap().clone();
             rows.sort_by_cached_key(Value::to_string);
-            expected.sort_by_cached_key(Value::to_string);
-            assert_eq!(rows, expected);
+            assert_eq!(&rows, expected);
             assert!(successor["error"].is_null());
             assert_eq!(storage.path().read_dir().unwrap().count(), 0);
             assert_eq!(storage.global_tracker().bytes_consumed(), 0);
-            (close, successor)
         });
 
         let (killer, storage, pause) = active.recv_timeout(DEADLINE).unwrap();
-        let (error, pending) = if let Some((started, resume)) = pause {
+        if let Some((started, resume)) = pause {
             begin.send(()).unwrap();
             started
                 .recv_timeout(DEADLINE)
@@ -1883,29 +1884,19 @@ fn native_hash_agg_spill_pending_kill() {
             killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
             // The worker is still paused. The native kill subscription must
             // wake Next without receiving its storage completion.
-            let error = terminal
+            terminal
                 .recv_timeout(DEADLINE)
                 .expect("KILL woke pending spill");
             assert_eq!(storage.global_tracker().bytes_consumed(), disk_bytes);
             resume.send(()).unwrap();
-            (
-                error,
-                json!({"physical_bytes":file_bytes, "tracked_bytes":disk_bytes}),
-            )
         } else {
             // Native control for KILL before the first result can be delivered.
             killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
             begin.send(()).unwrap();
-            (terminal.recv_timeout(DEADLINE).unwrap(), Value::Null)
-        };
-        let (close, successor) = owner.join().unwrap();
-        json!({"error":error, "pending":pending, "before_retirement":close, "next_statement":successor})
+            terminal.recv_timeout(DEADLINE).unwrap();
+        }
+        owner.join().unwrap();
     });
-    fs::write(
-        env::var("TIFORTH_UNIT_RESULT").unwrap(),
-        serde_json::to_vec(&outcome).unwrap(),
-    )
-    .unwrap();
 }
 
 // Use just the original cases that exercise allocator admission and ownership.

@@ -18,14 +18,14 @@ mod json;
 mod memory;
 mod names;
 
-use tidb_charset::CharsetName;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::EvalType;
-use tidb_charset::{Charset, Collation};
-use tidb_goruntime::GoString;
-use tidb_parser_format::output_format;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use tidb_charset::CharsetName;
+use tidb_charset::{Charset, Collation};
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::GoString;
+use tidb_parser_format::output_format;
 
 pub use builder::FieldTypeBuilder;
 pub use names::{str_to_type, type_str, type_to_str};
@@ -527,6 +527,8 @@ pub struct FieldType {
     array: bool,
     // See `holds_year`. Go has no such field, so `==` does not read it.
     holds_year: bool,
+    // See `holds_unsigned`, which `==` does not read either.
+    holds_unsigned: bool,
 }
 
 impl PartialEq for FieldType {
@@ -593,6 +595,7 @@ impl FieldType {
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
             holds_year: false,
+            holds_unsigned: false,
         }
     }
 
@@ -610,6 +613,7 @@ impl FieldType {
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
             holds_year: false,
+            holds_unsigned: false,
         }
     }
 
@@ -922,6 +926,21 @@ impl FieldType {
         self.holds_year = true;
     }
 
+    /// Whether this is a signed integer with the values of an UNSIGNED one:
+    /// `lead` drops the UNSIGNED of a result that is never NULL, and a chunk
+    /// stores 4000000000 in that INT.
+    pub const fn holds_unsigned(&self) -> bool {
+        use FieldTypeCode::{Int24, Long, Short, Tiny};
+        self.holds_unsigned
+            && !self.is_unsigned()
+            && matches!(self.code, Tiny | Short | Int24 | Long)
+    }
+
+    /// See [`Self::holds_unsigned`].
+    pub const fn set_holds_unsigned(&mut self) {
+        self.holds_unsigned = true;
+    }
+
     /// Returns a cloned element type when this is ARRAY metadata.
     pub fn array_type(&self) -> Self {
         let mut clone = self.clone();
@@ -1144,7 +1163,8 @@ impl FieldType {
     /// `BINARY` into a different source collation.
     pub fn set_collation_name(&mut self, collation: impl AsRef<str>) {
         let collation = collation.as_ref();
-        self.collation = tidb_charset::charset::exact_new_collation(collation).unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
+        self.collation = tidb_charset::charset::exact_new_collation(collation)
+            .unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
         self.collation_name = collation.into();
     }
 
@@ -1463,10 +1483,10 @@ impl fmt::Display for FieldType {
 
 #[cfg(test)]
 mod tests {
-    use tidb_charset::{Charset, Collation};
-    use tidb_goruntime::GoString;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use tidb_charset::{Charset, Collation};
+    use tidb_goruntime::GoString;
 
     use super::{
         FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH,
@@ -1554,10 +1574,7 @@ mod tests {
         assert_eq!(ft.collation_name(), "BINARY");
         assert_eq!(ft.collation(), Collation::Utf8Mb4Bin);
         assert!(!ft.is_binary_string());
-        assert_eq!(
-            ft.collation(),
-            Collation::Utf8Mb4Bin
-        );
+        assert_eq!(ft.collation(), Collation::Utf8Mb4Bin);
     }
 
     /// Go `FieldType.RestoreAsCastType` emits the explicit charset clause for

@@ -82,6 +82,8 @@ pub(in crate::driver::physical_builder) struct Fixture {
     pub(in crate::driver::physical_builder) zone: tidb_datatype::SessionTimeZone,
     /// Those of a HashAgg, partial and final.
     pub(in crate::driver::physical_builder) hash_agg: usize,
+    /// `tidb_opt_derive_topn`.
+    pub(in crate::driver::physical_builder) derive_topn: bool,
     /// Changes the optimized plan.
     pub(in crate::driver::physical_builder) plan: fn(&mut PhysicalPlan),
 }
@@ -151,6 +153,7 @@ impl Fixture {
             merge_join: None,
             zone: tidb_datatype::SessionTimeZone::utc(),
             hash_agg: 1,
+            derive_topn: false,
             plan: |_| (),
         };
         let columns: Vec<_> = COLUMNS
@@ -194,9 +197,11 @@ impl Fixture {
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
             .with_enable_hash_join(self.merge_join.is_none())
-            .with_time_zone(self.zone.clone())
+            // A statement that reads the clock runs in UTC.
+            .with_clock((1_600_000_000, 0, 0), self.zone.clone())
             .with_hashagg_concurrency(self.hash_agg, self.hash_agg)
             .with_executor_chunk_sizes(32, 32)
+            .with_allow_derive_topn(self.derive_topn)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_txn_store(Box::new(self.store.clone()))

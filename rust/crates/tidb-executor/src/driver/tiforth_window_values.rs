@@ -665,15 +665,8 @@ fn written_decimal(raw: MyDecimal, write: super::DecimalWrite) -> MyDecimal {
 }
 
 fn native_word_decimal(value: DecimalIntermediate) -> Result<MyDecimal, ExecError> {
-    let (negative, digits_int, digits_frac, result_frac, words) = value
-        .words()
-        .ok_or_else(|| ExecError::internal("invalid TiForth SQL DECIMAL word layout"))?;
-    let mut bytes = [0; MYDECIMAL_STRUCT_SIZE];
-    bytes[..4].copy_from_slice(&[digits_int, digits_frac, result_frac, u8::from(negative)]);
-    for (target, word) in bytes[4..].chunks_exact_mut(4).zip(words) {
-        target.copy_from_slice(&word.to_ne_bytes());
-    }
-    MyDecimal::from_raw_bytes(bytes).map_err(ExecError::internal)
+    tidb_expr::tiforth_binding::my_decimal(value)
+        .ok_or_else(|| ExecError::internal("invalid TiForth SQL DECIMAL word layout"))
 }
 
 pub(super) fn write_decimal(

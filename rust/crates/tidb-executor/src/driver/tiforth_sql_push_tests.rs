@@ -165,7 +165,8 @@ pub(super) fn native_projection(
 
 /// The batched Selection `id` of `predicate`, as a fragment's member.
 fn selection_stage(id: i32, predicate: Vec<BoundExpression>) -> FragmentStage {
-    FragmentStage::new(id, StageOperator::Selection(BoundSelection::new(predicate)))
+    let bound = BoundSelection::new(predicate, FunctionRequirements::default(), false);
+    FragmentStage::new(id, StageOperator::Selection(bound))
 }
 
 /// The Projection `id` of `outputs`, as a fragment's member.

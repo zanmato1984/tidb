@@ -289,7 +289,8 @@ pub(super) fn plan_sort(
 
 /// The Window `plan` as a stage over `input`, the rows of the types `native`
 /// that the member below it, or its native child, whose schema is
-/// `child`, hands it. `None`, noted why, where it stays native.
+/// `child`, hands it. `None` where it is a segment of its own or, noted why,
+/// stays native.
 pub(super) fn plan_window(
     plan: &PhysicalPlan,
     child: &Schema,
@@ -298,7 +299,10 @@ pub(super) fn plan_window(
     ctx: &crate::StmtContext,
 ) -> Result<Option<PlannedStage>, DriverError> {
     let resolved = tiforth_window::resolved(plan, child)?;
-    let output = tiforth_window::results(plan, native.len())?;
+    let (passed, output) = tiforth_window::handed_up(plan)?;
+    if !tiforth_window::hands_up_all(&passed, native.len()) {
+        return Ok(None);
+    }
     let handed = tiforth_window::HandedUp::Rows;
     let Some(bound) = tiforth_window::bind(&resolved, &output, &input, native, handed, ctx) else {
         return Ok(None);

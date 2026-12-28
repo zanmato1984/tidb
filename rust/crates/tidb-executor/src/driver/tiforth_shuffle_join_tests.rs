@@ -138,10 +138,10 @@ fn a_timestamp_key_matches_a_datetime_in_the_session_zone() {
     assert!(rows.len() > 100, "{}", rows.len());
 }
 
-/// No hash puts equal ones on one task, so the join has one. `1` and `1.0`,
-/// and `[0]` and `[-0]`, are equal wherever a chunk ends, unlike natively.
+/// `1` and `1.0`, and `[0]` and `[-0]`, are equal wherever a chunk ends and on
+/// however many tasks, unlike natively.
 #[test]
-fn json_and_vector_keys_join_on_one_task() {
+fn json_and_vector_keys_join_by_value() {
     let mut fixture = utc();
     for on in ["l.j = r.j", "l.v = r.v"] {
         let sql = joined_on(on);
@@ -202,6 +202,19 @@ fn an_order_above_a_shuffled_join_holds() {
         let expected = fixture.run(&sql, false, memory(1 << 30));
         let run = shuffled(&mut fixture, &sql, 4);
         assert_eq!(run.rows, expected.rows, "{sql}");
+    }
+}
+
+/// CRC32 is the host's own, and needs no session.
+#[test]
+fn a_condition_over_both_sides_calls_a_function_of_the_host() {
+    let mut fixture = utc();
+    for on in [
+        "l.i = r.i AND l.id + r.id > CRC32(l.c) % 97",
+        "l.i = r.i AND BIT_COUNT(l.id) > BIT_COUNT(r.id)",
+    ] {
+        let (rows, _) = compare(&mut fixture, &joined_on(on));
+        assert!(rows.len() > 20, "{on}: {}", rows.len());
     }
 }
 

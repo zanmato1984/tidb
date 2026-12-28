@@ -714,8 +714,13 @@ impl BaseFuncDesc {
                     let wrapped = wrap_cast::wrap_with_cast_as_time(&build, old, ret_tp.clone())?;
                     // Go passes a.RetTp by pointer. A real cast updates its
                     // precision/width; shortcut operands leave it untouched.
+                    // The NOT NULL of a folded constant is set on a copy.
                     if !shortcut {
+                        let nullable = !ret_tp.has_flag(FieldTypeFlags::NOT_NULL);
                         ret_tp = type_of(&wrapped).clone();
+                        if nullable {
+                            ret_tp.del_flag(FieldTypeFlags::NOT_NULL);
+                        }
                         self.ret_type = ret_tp.clone();
                     }
                     wrapped

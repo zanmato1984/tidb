@@ -80,7 +80,8 @@ fn collate(name: &str) -> i32 {
 /// TiDB's field declaration as the plan states it, in the form every host
 /// passes to the shared binding.
 ///
-/// A TINYINT merged from a YEAR is a SMALLINT there, which holds the YEAR.
+/// A TINYINT merged from a YEAR is a SMALLINT there, which holds the YEAR, and a
+/// signed integer with the values of an UNSIGNED one a BIGINT.
 pub fn wire(ty: &FieldType) -> WireField<'_> {
     let mut field = WireField {
         ty: wire_field(ty),
@@ -89,6 +90,9 @@ pub fn wire(ty: &FieldType) -> WireField<'_> {
     };
     if ty.holds_year() {
         field.ty.code = i32::from(FieldTypeCode::Short.mysql_type());
+    }
+    if ty.holds_unsigned() {
+        field.ty.code = i32::from(FieldTypeCode::LongLong.mysql_type());
     }
     field
 }
@@ -100,11 +104,19 @@ pub fn wire_field(ty: &FieldType) -> WireFieldType {
     WireFieldType {
         code: i32::from(ty.code().mysql_type()),
         flags: ty.flags(),
-        // The default JSON and LONGBLOB width is u32::MAX. Go's
-        // ToPBFieldType (pkg/expression/expr_to_pb.go) sends it as -1.
-        // Other out-of-range metadata remains invalid.
+        // The default JSON and LONGBLOB width is u32::MAX, and so is that of
+        // a string merged with one. Go's ToPBFieldType
+        // (pkg/expression/expr_to_pb.go) sends it as -1. Other out-of-range
+        // metadata remains invalid.
         flen: match ty.code() {
-            FieldTypeCode::Json | FieldTypeCode::LongBlob if ty.flen() == i64::from(u32::MAX) => -1,
+            FieldTypeCode::Json
+            | FieldTypeCode::LongBlob
+            | FieldTypeCode::Varchar
+            | FieldTypeCode::VarString
+                if ty.flen() == i64::from(u32::MAX) =>
+            {
+                -1
+            }
             _ => narrow(ty.flen()),
         },
         decimal: narrow(ty.decimal()),
@@ -200,6 +212,18 @@ pub fn decimal_words(value: &MyDecimal) -> tiforth_types::Result<DecimalIntermed
         *dest = u32::from_ne_bytes(*src);
     }
     DecimalIntermediate::from_words(bytes[3] != 0, bytes[0], bytes[1], bytes[2], words)
+}
+
+/// The DECIMAL cell of `value`, the inverse of [`decimal_words`]; `None` for
+/// another layout.
+pub fn my_decimal(value: DecimalIntermediate) -> Option<MyDecimal> {
+    let (negative, digits_int, digits_frac, result_frac, words) = value.words()?;
+    let mut bytes = [0; tidb_datatype::MYDECIMAL_STRUCT_SIZE];
+    bytes[..4].copy_from_slice(&[digits_int, digits_frac, result_frac, u8::from(negative)]);
+    for (target, word) in bytes[4..].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *target = word.to_ne_bytes();
+    }
+    MyDecimal::from_raw_bytes(bytes).ok()
 }
 
 /// The type a time has itself, which can differ from its declaration.
@@ -398,10 +422,6 @@ pub enum PlanRule {
     OperandContract,
     /// The catalog's result type differs from the host's declared result.
     Result,
-    /// An operand of an arithmetic call has overflow text the host cannot
-    /// render ([`renders_operand_text`]). Go renders it; listed in the
-    /// refusal inventory (#refine:#177).
-    Diagnostic,
     /// An integer branch form declares a signed BIGINT over a BIGINT UNSIGNED
     /// value ([`signed_over_unsigned`]). No plan does.
     BranchSign,
@@ -607,7 +627,10 @@ impl OperandText {
     }
 
     fn text(&self, [left, right]: &[Expression; 2], values: &dyn Columns) -> Option<String> {
-        let text = |operand| crate::scalar_function::string_with_ctx(operand, values);
+        let style = crate::explain::ExpressionTextStyle::ErrorText;
+        let text = |operand| {
+            crate::explain::physical_expression_text_with_columns(values, operand, &[], style)
+        };
         tiforth_host_binding::arithmetic_diagnostic_text(self.sig, &text(left)?, &text(right)?)
     }
 }
@@ -639,48 +662,6 @@ impl fmt::Debug for OperandText {
             .debug_tuple("OperandText")
             .field(&self.render())
             .finish()
-    }
-}
-
-/// Whether `string_with_ctx` renders `expr`, its parameters by their values,
-/// without rendering it: `explain.rs`'s `None` cases. Go renders each of
-/// them; the call is refused until the host renders them as Go does
-/// (refusal inventory, #refine:#177).
-fn renders_operand_text(expr: &Expression) -> bool {
-    match expr {
-        Expression::Column(column) => match (column.is_hidden, column.virtual_expr.as_deref()) {
-            (true, Some(virtual_expr)) => renders_operand_text(virtual_expr),
-            _ => true,
-        },
-        Expression::CorrelatedColumn(_) => true,
-        Expression::ScalarFunction(function) => {
-            // `cast(arg, RetType.String())` needs the cast's result type.
-            !(function.args.len() == 1
-                && function.func_name.lowercase() == "cast"
-                && function.ret_type.is_none())
-                && function.args.iter().all(renders_operand_text)
-        }
-        Expression::Constant(constant) => constant_renders(constant),
-        Expression::ScalarSubQuery(subquery) => constant_renders(&subquery.embedded_constant()),
-    }
-}
-
-/// A parameter renders as its value ([`OperandText`]), so it is checked too.
-fn constant_renders(constant: &Constant) -> bool {
-    if let (None, Some(deferred)) = (constant.param_marker, &constant.deferred_expr) {
-        return renders_operand_text(deferred);
-    }
-    // Only a value carrying bytes can fail `Datum::truncated_stringify` or
-    // its UTF-8 check: bytes that are not UTF-8 in their first 64, a
-    // character cut at the 64th byte, or `Raw` that does not decode.
-    match &constant.value {
-        Datum::String(_)
-        | Datum::Bytes(_)
-        | Datum::Json(_)
-        | Datum::Enum(..)
-        | Datum::Set(..)
-        | Datum::Raw(_) => crate::explain::constant_value_text(&constant.value).is_some(),
-        _ => true,
     }
 }
 
@@ -1324,7 +1305,7 @@ fn plan_call_for(
     let Some(declared_result) = call.ret_type.as_ref() else {
         return Ok(Err(PlanRule::Declaration.into()));
     };
-    let code = call.pb_code();
+    let code = signature(call);
     // A call with no signature is refused before its operands are typed.
     if code == ScalarFuncSig::Unspecified {
         return Ok(Err(declined(code, Decline::Unspecified)));
@@ -1377,6 +1358,17 @@ fn plan_call_for(
         bindings,
         attempt,
     ))
+}
+
+/// The signature the catalog has for `call`. Go gives BIT_COUNT none, since it
+/// pushes it to no store.
+fn signature(call: &crate::scalar_function::ScalarFunction) -> ScalarFuncSig {
+    match call.pb_code() {
+        ScalarFuncSig::Unspecified if call.func_name.lowercase() == "bit_count" => {
+            ScalarFuncSig::BitCount
+        }
+        code => code,
+    }
 }
 
 /// The catalog decides first, by the call's signature alone
@@ -1456,10 +1448,9 @@ fn bind_call(
     bindings: Option<&ExecutionBindings>,
     attempt: &mut Attempt,
 ) -> PlannedCall {
-    use PlanRule::Diagnostic;
     use ScalarFuncSig as Sig;
     let args = &call.args;
-    let code = call.pb_code();
+    let code = signature(call);
     let sig = ScalarSig::from_raw(code as i32);
     let native = as_nullable(execution_type.as_ref().unwrap_or(declared_result));
     let binding = BINDING.read().unwrap();
@@ -1572,11 +1563,7 @@ fn bind_call(
     drop(binding);
     let (call, operand_text) = match &args[..] {
         [left, right] if tiforth_host_binding::has_arithmetic_diagnostic(sig) => {
-            // Go's overflow text names each operand's `StringWithCtx`; an
-            // operand the host cannot render refuses the call.
-            if !(renders_operand_text(left) && renders_operand_text(right)) {
-                return Err(Diagnostic.into());
-            }
+            // Go's overflow text names each operand's `StringWithCtx`.
             let text = Arc::new(OperandText {
                 sig,
                 operands: [execution_text_operand(left), execution_text_operand(right)],
@@ -1589,7 +1576,7 @@ fn bind_call(
             let call = bound
                 .with_arithmetic_diagnostic_renderer(Arc::new(move || {
                     let text = render.render();
-                    debug_assert!(text.is_some(), "planning checked the operand text");
+                    debug_assert!(text.is_some(), "a planned call has a text");
                     text.unwrap_or_default()
                 }))
                 .map_err(|_| declined(code, Decline::Unsupported("arithmetic diagnostic text")))?;
@@ -1645,7 +1632,7 @@ fn operand_node(arg: &Expression) -> OperandNode {
             OperandNode::Constant(ConstantKind::BinaryLiteral)
         }
         Expression::ScalarFunction(function) => {
-            OperandNode::Call(ScalarSig::from_raw(function.pb_code() as i32))
+            OperandNode::Call(ScalarSig::from_raw(signature(function) as i32))
         }
         _ => OperandNode::Constant(ConstantKind::Other),
     }
@@ -1879,7 +1866,9 @@ struct Attachments<'a> {
     nodes: HashMap<PhysicalNode, (usize, BoundExpression)>,
     /// The root index and argument indices of the node being attached.
     path: Vec<usize>,
+    /// The host's functions, and whether those that need a session bind.
     registry: Option<&'a HostBinding>,
+    session: bool,
     correlated: Option<&'a mut CorrelatedSlots>,
     parameters: Option<&'a mut ParameterSlots>,
     capabilities: SessionCapabilities,
@@ -1953,9 +1942,9 @@ impl ParameterSlots {
 }
 
 /// How a parameter or a deferred constant binds in one planning: its marker
-/// order (-1 for a deferred constant), the input it is ([`constant_type`]),
-/// and whether an overflow text can name it ([`renders_operand_text`]).
-pub type BoundParameter = (i64, Option<InputType>, bool);
+/// order (-1 for a deferred constant) and the input it is
+/// ([`constant_type`]).
+pub type BoundParameter = (i64, Option<InputType>);
 
 /// The constant at `path` in `expressions`, and its type ([`produced_type`]).
 fn constant_at<'e>(
@@ -1986,7 +1975,6 @@ pub fn parameter_types(expressions: &[Expression], types: &mut Vec<BoundParamete
             Expression::Constant(c) if is_marked(c) => types.push((
                 c.param_marker.as_ref().map_or(-1, |marker| marker.order),
                 produced_type(expr).and_then(|ty| constant_type(&c.value, &ty).ok()),
-                constant_renders(c),
             )),
             Expression::ScalarFunction(function) => parameter_types(&function.args, types),
             _ => {}
@@ -2179,7 +2167,8 @@ impl Attachments<'_> {
         input: LogicalSchema<'_>,
     ) -> Result<(usize, BoundExpression), Refusal> {
         const HERE: Site = Site::UNLOCATED;
-        let native = self.registry.and_then(|_| NativeScalar::resolved(function));
+        let native = NativeScalar::resolved(function)
+            .filter(|kind| self.registry.is_some() && (self.session || !kind.needs_session()));
         // A registered native function binds through the registry; every
         // other call uses its planned binding.
         let planned = match &function.tiforth_call {
@@ -2212,7 +2201,7 @@ impl Attachments<'_> {
                     .map(|(bound, arg)| Some((bound, produced_type(arg)?)))
                     .collect::<Option<Vec<_>>>()
                     .ok_or(Refusal::FieldType(HERE))?;
-                let sig = ScalarSig::from_raw(function.pb_code() as i32);
+                let sig = ScalarSig::from_raw(signature(function) as i32);
                 call_operands(sig, &function.args, &operands, &wire(ty))
                     .and_then(|args| BoundExpression::from_bound_call(planned.call.clone(), args))
                     .map_err(|_| Refusal::CallNotPlanned(HERE, PlanRule::OperandContract))
@@ -2267,8 +2256,9 @@ impl Attachments<'_> {
 /// What a set of expressions may bind besides the columns of its input.
 #[derive(Default)]
 pub struct AttachOptions<'a> {
-    /// The session's capabilities, for the outputs of a Projection: only
-    /// they may call the host's functions.
+    /// The session's capabilities, for the outputs of a Projection and the
+    /// conditions of a Selection: only they may call the host's functions
+    /// that need a session.
     pub capabilities: Option<SessionCapabilities>,
     /// For a fragment that reopens: each correlated column the expressions
     /// read binds to its slot here.
@@ -2288,12 +2278,10 @@ pub fn attach(
     input: LogicalSchema<'_>,
     options: AttachOptions<'_>,
 ) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    let registry = options
-        .capabilities
-        .is_some()
-        .then(|| BINDING.read().unwrap());
+    let registry = BINDING.read().unwrap();
     let mut bindings = Attachments {
-        registry: registry.as_deref(),
+        registry: Some(&registry),
+        session: options.capabilities.is_some(),
         correlated: options.correlated,
         parameters: options.parameters,
         capabilities: options.capabilities.unwrap_or_default(),
@@ -2474,7 +2462,7 @@ mod tests {
     }
 
     #[test]
-    fn json_and_long_blob_use_the_planners_wire_width() {
+    fn strings_of_the_default_width_use_the_planners_wire_width() {
         // Go ToPBFieldType converts the default uint32 maximum to -1.
         for code in [FieldTypeCode::Json, FieldTypeCode::LongBlob] {
             let mut ty = FieldType::new(code);
@@ -2489,6 +2477,11 @@ mod tests {
             ty.set_flen(width - 1);
             assert_eq!(wire_field(&ty).flen, i32::MIN);
             assert!(field_type(&ty).is_none());
+        }
+        for code in [FieldTypeCode::Varchar, FieldTypeCode::VarString] {
+            let mut ty = FieldType::new(code);
+            ty.set_flen(i64::from(u32::MAX));
+            assert_eq!(wire_field(&ty).flen, -1);
         }
         let mut vector = FieldType::new(FieldTypeCode::VectorFloat32);
         vector.set_flen(i64::from(u32::MAX));
@@ -3038,65 +3031,41 @@ mod tests {
         assert!(format!("{planned:?}").contains(r#"OperandText(Some("(Column#2 + 7)"))"#));
     }
 
-    /// The operand texts Rust TiDB cannot render as `String` while Go
-    /// renders their bytes (refusal inventory, #refine:#177): the check
-    /// finds them without rendering any other operand, and their call is
-    /// refused for [`PlanRule::Diagnostic`].
+    /// An operand whose text is not UTF-8 binds like any other: Go prints
+    /// its bytes in the overflow text, the host U+FFFD in their place.
     #[test]
-    fn an_operand_text_that_does_not_render_refuses_its_call() {
+    fn an_operand_text_that_is_not_utf8_binds_and_renders() {
         use FieldTypeCode::{LongLong, VarString};
         let constant =
             |value, code| Expression::Constant(Constant::new(value, FieldType::new(code)));
         // 22 three-byte characters: the 64-byte cut splits the 22nd.
         let cut = "一二三四五六七八九十一二三四五六七八九十一二".to_owned();
         assert_eq!(cut.len(), 66);
-        for (value, renders) in [
-            (Datum::Bytes(vec![0xff]), false),
-            (Datum::new_string_datum(cut.as_str()), false),
-            (Datum::new_string_datum(&cut[..63]), true),
-            (Datum::new_string_datum("abc"), true),
-            (Datum::Int(1), true),
+        for (value, expected) in [
+            (Datum::Bytes(vec![b'a', 0xff]), "a\u{fffd}".to_owned()),
+            (
+                Datum::new_string_datum(cut.as_str()),
+                format!("{}\u{fffd}...(len:66)", &cut[..63]),
+            ),
+            (Datum::new_string_datum(&cut[..63]), cut[..63].to_owned()),
         ] {
-            let operand = constant(value.clone(), VarString);
-            assert_eq!(renders_operand_text(&operand), renders, "{value:?}");
-            assert_eq!(
-                crate::scalar_function::string_with_ctx(&operand, &crate::NoColumns).is_some(),
-                renders,
-                "{value:?}"
-            );
-            let concat = new_function(
-                &Context,
-                "concat",
-                FieldType::new(FieldTypeCode::Unspecified),
-                vec![special_form_column(3, 2, VarString, true), operand],
-            )
-            .unwrap();
-            let length = new_function(
-                &Context,
-                "length",
-                FieldType::new(FieldTypeCode::Unspecified),
-                vec![concat],
-            )
-            .unwrap();
-            let mut plus = new_function(
-                &Context,
-                "plus",
-                FieldType::new(FieldTypeCode::Unspecified),
-                vec![special_form_column(2, 1, LongLong, true), length],
-            )
-            .unwrap();
+            let operand = constant(value, VarString);
+            let unspecified = || FieldType::new(FieldTypeCode::Unspecified);
+            let concat = vec![special_form_column(3, 2, VarString, true), operand];
+            let concat = new_function(&Context, "concat", unspecified(), concat).unwrap();
+            let length = new_function(&Context, "length", unspecified(), vec![concat]).unwrap();
+            let plus = vec![special_form_column(2, 1, LongLong, true), length];
+            let mut plus = new_function(&Context, "plus", unspecified(), plus).unwrap();
             plan_unplanned(std::slice::from_mut(&mut plus), 4);
             let Expression::ScalarFunction(function) = &plus else {
                 panic!("expected PLUS")
             };
+            let Some(Ok(planned)) = &function.tiforth_call else {
+                panic!("PLUS was not planned: {:?}", function.tiforth_call)
+            };
             assert_eq!(
-                matches!(
-                    function.tiforth_call,
-                    Some(Err(PlanRefusal::Host(PlanRule::Diagnostic)))
-                ),
-                !renders,
-                "{value:?}: {:?}",
-                function.tiforth_call
+                planned.operand_text.as_ref().unwrap().render(),
+                Some(format!("(Column#2 + length(concat(Column#3, {expected})))"))
             );
         }
     }
@@ -4128,7 +4097,7 @@ mod tests {
             let mut root = [Expression::Constant(deferred.clone())];
             let mut types = Vec::new();
             parameter_types(&root, &mut types);
-            assert_eq!(types, [(-1, expected, true)], "{value:?}");
+            assert_eq!(types, [(-1, expected)], "{value:?}");
             let schema = LogicalSchema::new(&[]).unwrap();
             let mut slots = ParameterSlots::default();
             let options = AttachOptions {
