@@ -1791,6 +1791,10 @@ fn native_hash_agg_spill_pending_kill() {
     use std::time::Duration;
 
     const DEADLINE: Duration = Duration::from_secs(5);
+    // An off node runs the native HashAgg, which is killed before its first page.
+    let enabled = tidb_expr::plans_tiforth_calls();
+    // The quota that makes TiForth spill; the native HashAgg ends with 8175 there.
+    let quota = if enabled { 65_536 } else { 1 << 30 };
     // One group more than half a page of them.
     let groups = || (0..513).map(|key| (key, key % 3 + 1));
     let rows = groups().flat_map(|(key, rows)| (0..rows).map(move |_| format!("({key})")));
@@ -1799,7 +1803,7 @@ fn native_hash_agg_spill_pending_kill() {
         rows.collect::<Vec<_>>().join(",")
     );
     let spec = &json!({
-        "id": "hash_agg/pending_kill", "spill": true, "quota": 65_536,
+        "id": "hash_agg/pending_kill", "spill": true, "quota": quota,
         "setup": ["CREATE TABLE t (k BIGINT)", insert],
         "sql": "SELECT k, COUNT(*) FROM t GROUP BY k",
     });
@@ -1808,8 +1812,6 @@ fn native_hash_agg_spill_pending_kill() {
     let expected = &expected;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
-    // An off node runs the native HashAgg, which is killed before its first page.
-    let enabled = tidb_expr::plans_tiforth_calls();
     std::thread::scope(|scope| {
         let (opened, active) = sync_channel(1);
         let (begin, proceed) = sync_channel(1);
@@ -1859,10 +1861,10 @@ fn native_hash_agg_spill_pending_kill() {
                 &next.statement_memory().configured_spill_storage().unwrap()
             ));
             let successor = statement_replay::observe(&fixture, &next, sql, None);
+            assert!(successor["error"].is_null(), "{}", successor["error"]);
             let mut rows = successor["rows"].as_array().unwrap().clone();
             rows.sort_by_cached_key(Value::to_string);
             assert_eq!(&rows, expected);
-            assert!(successor["error"].is_null());
             assert_eq!(storage.path().read_dir().unwrap().count(), 0);
             assert_eq!(storage.global_tracker().bytes_consumed(), 0);
         });
