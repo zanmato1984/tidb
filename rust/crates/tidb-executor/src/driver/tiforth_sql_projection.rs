@@ -3231,8 +3231,9 @@ pub(super) fn write_selection_page(
     // The rows this host receives must honour every declared NOT NULL
     // field. A NULL outside `rows`, such as one a Selection filtered
     // out, is allowed (docs/requirements.md#declared-not-null-at-host-receipt).
+    let had = page.schema();
     let page = tiforth_types::slice_as_declared(schema, page, rows)
-        .map_err(|code| ExecError::internal(format!("TiForth SQL fragment output: {code:?}")))?;
+        .map_err(|code| ExecError::internal(format!("TiForth SQL fragment output: {code:?} DECLARED {schema:?} PAGE {had:?}")))?;
     let page = &page;
     let rows = 0..page.num_rows();
     if output.first + page.num_columns() != req.num_cols() {
