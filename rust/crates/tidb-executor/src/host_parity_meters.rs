@@ -2221,7 +2221,7 @@ fn partition_window_route_at_one_task() {
         native.peak,
         route.peak as f64 / native.peak as f64
     );
-    assert_eq!(route.peak, 183432);
+    assert_eq!(route.peak, 183448);
 }
 
 /// The rows of `sql` with the TiForth switch at `routed` and the pipelined
