@@ -15,7 +15,7 @@
 //! Go `pkg/executor/aggfuncs/builder.go`: the `AggFunc` an aggregate
 //! descriptor runs as, chosen by its name, mode and argument eval type.
 
-use tidb_datatype::{EvalType, FieldTypeCode};
+use tidb_datatype::{EvalType, FieldType, FieldTypeCode};
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expression_aggregation::AggFunctionMode;
@@ -507,6 +507,33 @@ pub fn build_window_functions(ctx: &dyn Columns, window_func_desc: &AggFuncDesc,
     }
 }
 
+/// The default `argument` of a LEAD or LAG whose results are of the type
+/// `ret_tp`: a constant is converted to it.
+pub fn lead_lag_default(
+    ctx: &dyn Columns,
+    argument: &Expression,
+    ret_tp: &FieldType,
+) -> Expression {
+    if let Expression::Constant(et) = argument {
+        let warnings = tidb_expr::constant::ConversionWarnings(ctx);
+        let zone = ctx.time_zone();
+        let context = tidb_datatype::ConversionContext::new(
+            ctx.type_flags(),
+            tidb_datatype::ConversionLocation::from_time_zone(&zone),
+            &warnings,
+        );
+        if let Ok(converted) = et.value.convert_to_in_context(ret_tp, &context, &zone) {
+            if converted.error.is_none() {
+                return Expression::Constant(tidb_expr::constant::Constant::new(
+                    converted.value,
+                    ret_tp.clone(),
+                ));
+            }
+        }
+    }
+    argument.clone()
+}
+
 /// Go `buildLeadLag`: the offset (default 1) and the default value -- a
 /// constant converted to the result type where it converts.
 fn build_lead_lag(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: usize) -> crate::func_lead_lag::BaseLeadLag {
@@ -518,17 +545,7 @@ fn build_lead_lag(ctx: &dyn Columns, agg_func_desc: &AggFuncDesc, ordinal: usize
     let ret_tp = agg_func_desc.base.ret_type.clone();
     let mut default_expr = Expression::Constant(tidb_expr::constant::Constant::new_null());
     if args.len() == 3 {
-        default_expr = args[2].clone();
-        if let Expression::Constant(et) = &args[2] {
-            let warnings = tidb_expr::constant::ConversionWarnings(ctx);
-            let zone = ctx.time_zone();
-            let context = tidb_datatype::ConversionContext::new(ctx.type_flags(), tidb_datatype::ConversionLocation::from_time_zone(&zone), &warnings);
-            if let Ok(converted) = et.value.convert_to_in_context(&ret_tp, &context, &zone) {
-                if converted.error.is_none() {
-                    default_expr = Expression::Constant(tidb_expr::constant::Constant::new(converted.value, ret_tp.clone()));
-                }
-            }
-        }
+        default_expr = lead_lag_default(ctx, &args[2], &ret_tp);
     }
     crate::func_lead_lag::BaseLeadLag { base: base_agg_func(agg_func_desc, ordinal), ret_tp, default_expr, offset }
 }
