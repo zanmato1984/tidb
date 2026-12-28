@@ -256,6 +256,18 @@ fn try_fast_point_physical_plan_with_allocator_mode(
             ctx.append_warning_parts(1105, warning);
         }
     }
+    // A fast plan skips `physical_optimize`, so the TiForth segmenter never
+    // cuts it (#refine:#189 D7). Like Go's `TryFastPlan`, it is one point
+    // read, which no TiForth segment holds.
+    debug_assert!(
+        plan.as_ref().is_none_or(|plan| matches!(
+            plan,
+            tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(_)
+                | tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(_)
+                | tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_)
+        )),
+        "a fast plan holds a node the TiForth segmenter cuts"
+    );
     Ok(plan)
 }
 
