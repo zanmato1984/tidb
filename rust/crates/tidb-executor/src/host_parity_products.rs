@@ -686,6 +686,43 @@ fn an_expression_computed_twice_is_equal_to_itself() {
     }
 }
 
+/// The pull-up of an aggregate above an Apply infers the AVG again. It took no
+/// session then, so the AVG had 4 digits more than its argument whatever
+/// `div_precision_increment` was. The rows are those of Go and MySQL.
+#[test]
+fn a_decorrelated_avg_has_the_digits_of_the_session() {
+    let mut fixture = Fixture::new();
+    fixture.setup(&json!({"setup":[
+        "CREATE TABLE p (id INT PRIMARY KEY, g INT, i INT, v DECIMAL(10,2))",
+        "INSERT INTO p VALUES (1,1,1,1.00),(2,1,1,1.00),(3,1,2,2.00),(4,2,5,0.50)"
+    ]}));
+    for (increment, i, v, five, half) in [
+        (4, "1.3333", "1.333333", "5.0000", "0.500000"),
+        (
+            10,
+            "1.3333333333",
+            "1.333333333333",
+            "5.0000000000",
+            "0.500000000000",
+        ),
+    ] {
+        decimal_aggregate(
+            &fixture,
+            &json!({"div_precision_increment": increment}),
+            "SELECT id, (SELECT AVG(i) FROM p i WHERE i.g = o.g), (SELECT AVG(v) FROM p i WHERE i.g = o.g) FROM p o ORDER BY id",
+            json!([["1", i, v], ["2", i, v], ["3", i, v], ["4", five, half]]),
+            None,
+        );
+        decimal_aggregate(
+            &fixture,
+            &json!({"div_precision_increment": increment}),
+            "SELECT id FROM p o WHERE v > (SELECT AVG(v) FROM p i WHERE i.g = o.g)",
+            json!([["3"]]),
+            None,
+        );
+    }
+}
+
 /// Go declares AVG of a DECIMAL(40,30) with 34 fraction digits and returns
 /// them. With TiForth on every plan node returns 30, as MySQL 8.4.8 does
 /// (#refine:#310).
@@ -752,6 +789,15 @@ fn avg_has_at_most_thirty_fraction_digits() {
     check(
         "SELECT AVG(v) OVER (PARTITION BY g ORDER BY id) FROM p ORDER BY id",
         json!([[one], [half], [third], [past_one], [past_half]]),
+    );
+    // A correlated AVG that becomes a Join below an aggregate keeps the type.
+    check(
+        "SELECT id FROM p o WHERE v > (SELECT AVG(v) FROM p i WHERE i.g = o.g) ORDER BY id",
+        json!([["1"], ["5"]]),
+    );
+    check(
+        "SELECT id, (SELECT AVG(v) FROM p i WHERE i.g = o.g) FROM p o WHERE id > 3 ORDER BY id",
+        json!([["4", past_half], ["5", past_half]]),
     );
     let means = "(SELECT g, AVG(v) x FROM p GROUP BY g)";
     // An INTERVAL frame stays native. Its mean is that of the other window and

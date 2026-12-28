@@ -445,6 +445,9 @@ fn statement(
     if !spec["fetch"].is_null() || spec["prepared"] == true {
         ctx = ctx.with_prepared_params(vec![].into());
     }
+    if let Some(increment) = spec["div_precision_increment"].as_u64() {
+        ctx = ctx.with_week_and_division_scale(0, increment as u32);
+    }
     ctx
 }
 
