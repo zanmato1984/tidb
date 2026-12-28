@@ -45,6 +45,64 @@ pub(crate) fn go_grow<T>(vec: &mut Vec<T>, additional: usize) {
     }
 }
 
+/// Reserves the capacity `count` single-element Go appends
+/// (`append(s, x)`, [`GoAppend::go_push`]) leave, without appending: each
+/// append that finds the slice full is one growth step.
+pub(crate) fn go_reserve_pushes<T>(vec: &mut Vec<T>, count: usize) {
+    let (mut len, mut capacity) = (vec.len(), vec.capacity());
+    let mut left = count;
+    while left > 0 {
+        if len == capacity {
+            capacity = next_capacity::<T>(len, capacity, 1);
+        }
+        let fit = (capacity - len).min(left);
+        len += fit;
+        left -= fit;
+    }
+    if capacity > vec.capacity() {
+        vec.reserve_exact(capacity - vec.len());
+    }
+}
+
+/// Reserves the capacity the Go appends of byte runs of the given `sizes`
+/// (`append(s, src...)` each, [`GoAppend::go_extend_from_slice`]) leave,
+/// without appending. An empty run grows nothing.
+pub(crate) fn go_reserve_extends(vec: &mut Vec<u8>, sizes: impl Iterator<Item = usize>) {
+    let (mut len, mut capacity) = (vec.len(), vec.capacity());
+    for size in sizes {
+        if size == 0 {
+            continue;
+        }
+        if len + size > capacity {
+            capacity = next_capacity::<u8>(len, capacity, size);
+        }
+        len += size;
+    }
+    if capacity > vec.capacity() {
+        vec.reserve_exact(capacity - vec.len());
+    }
+}
+
+/// [`go_reserve_extends`] for `count` runs of `width` bytes each.
+pub(crate) fn go_reserve_fixed_extends(vec: &mut Vec<u8>, width: usize, count: usize) {
+    if width == 0 {
+        return;
+    }
+    let (mut len, mut capacity) = (vec.len(), vec.capacity());
+    let mut left = count;
+    while left > 0 {
+        if len + width > capacity {
+            capacity = next_capacity::<u8>(len, capacity, width);
+        }
+        let fit = ((capacity - len) / width).min(left);
+        len += fit * width;
+        left -= fit;
+    }
+    if capacity > vec.capacity() {
+        vec.reserve_exact(capacity - vec.len());
+    }
+}
+
 /// Go `slices.Grow(s, n)`: room for `n` more elements, grown -- when there
 /// is not -- as `append(s[:cap(s)], make([]T, n-(cap(s)-len(s)))...)` grows
 /// it, to a length of `len(s)+n` from the capacity.
@@ -120,6 +178,61 @@ mod tests {
         offsets.extend_from_slice(&[0; 33]);
         offsets.go_push(1);
         assert_eq!(offsets.capacity(), 72);
+    }
+
+    /// The reservations leave the capacities the appends they stand for
+    /// leave, from empty and partly filled slices, across growth steps.
+    #[test]
+    fn reservations_match_the_appends() {
+        for (len, capacity) in [(0, 0), (0, 3), (5, 8), (31, 32), (100, 100), (7, 4096)] {
+            let start = |capacity: usize| {
+                let mut vec: Vec<u8> = Vec::with_capacity(capacity);
+                vec.resize(len, 0);
+                vec
+            };
+            for count in [0, 1, 7, 8, 9, 63, 512, 5000] {
+                let (mut reserved, mut appended) = (start(capacity), start(capacity));
+                go_reserve_pushes(&mut reserved, count);
+                (0..count).for_each(|_| appended.go_push(1));
+                assert_eq!(
+                    reserved.capacity(),
+                    appended.capacity(),
+                    "pushes {len}/{capacity} {count}"
+                );
+                let offsets_from = || {
+                    let mut offsets: Vec<i64> = Vec::with_capacity(capacity);
+                    offsets.resize(len, 0);
+                    offsets
+                };
+                let (mut offsets, mut pushed) = (offsets_from(), offsets_from());
+                go_reserve_pushes(&mut offsets, count);
+                (0..count).for_each(|_| pushed.go_push(1));
+                assert_eq!(
+                    offsets.capacity(),
+                    pushed.capacity(),
+                    "i64 pushes {len}/{capacity} {count}"
+                );
+                for width in [1, 4, 8, 40] {
+                    let (mut reserved, mut appended) = (start(capacity), start(capacity));
+                    go_reserve_fixed_extends(&mut reserved, width, count);
+                    (0..count).for_each(|_| appended.go_extend_from_slice(&[7; 40][..width]));
+                    assert_eq!(
+                        reserved.capacity(),
+                        appended.capacity(),
+                        "fixed {len}/{capacity} {width}x{count}"
+                    );
+                }
+                let sizes = (0..count).map(|i| (i * 7919) % 37);
+                let (mut reserved, mut appended) = (start(capacity), start(capacity));
+                go_reserve_extends(&mut reserved, sizes.clone());
+                sizes.for_each(|size| appended.go_extend_from_slice(&vec![3; size]));
+                assert_eq!(
+                    reserved.capacity(),
+                    appended.capacity(),
+                    "runs {len}/{capacity} {count}"
+                );
+            }
+        }
     }
 
     /// Go `slices.Grow` (same program): 8 more in an 8-of-16 slice stays 16, 9

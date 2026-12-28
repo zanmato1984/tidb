@@ -280,11 +280,14 @@ fn repeated_reentrant_actions_return_to_the_same_add() {
     assert_eq!(iterate(&rc), vec![0, 0]);
 }
 
-/// A repeat on the mutating thread must return to `List::add`, but a
-/// second thread is a later action: it waits for the pending spill and
-/// then checks fallback instead of disappearing with the reentrant call.
+/// A repeat on the mutating thread must return to `List::add`. A second
+/// thread is a later action: the add already holds the spill it asks for,
+/// so it returns without waiting and without the fallback, as Go's does
+/// (its `once` has run and the status stays `notSpilled` until the spill
+/// takes the write lock). Waiting could deadlock: see
+/// [`a_later_action_does_not_wait_for_another_threads_add`].
 #[test]
-fn a_concurrent_second_action_waits_for_the_reentrant_add_spill() {
+fn a_concurrent_second_action_returns_while_the_add_holds_the_spill() {
     let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
     let statement_tracker = Tracker::new(-1, 1);
     rc.mem_tracker().attach_to(&statement_tracker);
@@ -311,21 +314,204 @@ fn a_concurrent_second_action_waits_for_the_reentrant_add_spill() {
         done_tx.send(()).expect("report later action");
     });
     later_started.wait();
-    assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-
     later_release.wait();
+    // The later action finishes while the add is still paused in its own
+    // (reentrant) action.
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the later action waited for the add");
+    later_handle.join().expect("later action thread");
+    assert_eq!(action.status(), SpillStatus::NotSpilled);
+
     reentrant_release.wait();
     add_handle
         .join()
         .expect("add thread")
         .expect("reentrant add");
-    later_handle.join().expect("later action thread");
-    done_rx.recv().expect("later action completion");
 
-    assert!(rc.already_spilled());
-    assert_eq!(fallback.calls.load(SeqCst), 1);
+    assert!(rc.already_spilled(), "the add performs the spill");
+    assert_eq!(fallback.calls.load(SeqCst), 0);
     unrelated_tracker.consume(-2);
     rc.close();
+}
+
+/// The head of the statement tracker's action chain in
+/// [`a_later_action_does_not_wait_for_another_threads_add`]: on the trigger
+/// thread it meets the adding thread while it holds the tracker's action
+/// lock, then passes the request on to the container's action, as another
+/// container's action passes it to its fallback.
+struct RelayToContainer {
+    base: BaseOomAction,
+    container: Arc<SpillDiskAction>,
+    trigger: Mutex<Option<std::thread::ThreadId>>,
+    in_action: Arc<Barrier>,
+}
+
+impl ActionOnExceed for RelayToContainer {
+    fn action(&self, tracker: &Arc<Tracker>) {
+        if *lock_unpoisoned(&self.trigger) == Some(std::thread::current().id()) {
+            self.in_action.wait();
+        }
+        self.container.action(tracker);
+    }
+
+    fn set_fallback(&self, action: Option<ArcAction>) {
+        self.base.set_fallback(action);
+    }
+
+    fn get_fallback(&self) -> Option<ArcAction> {
+        self.base.get_fallback()
+    }
+
+    fn get_priority(&self) -> i64 {
+        0
+    }
+
+    fn set_finished(&self) {
+        self.base.set_finished();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.base.is_finished()
+    }
+}
+
+/// #45: an action runs under the statement tracker's action lock. One
+/// thread adds to the container and consumes twice during the add (as a
+/// pointer reservation and the chunk do). Between the two consumes another
+/// thread's allocation crosses the quota and reaches the container's
+/// action holding that lock. Had that action waited for the add, the add's
+/// second consume would wait for the lock: both threads would hang, as a
+/// parallel Apply's inner HashAgg and HashJoin build did. Before the
+/// container spilled (`spilled` false) the add holds the pending spill; after
+/// it (`spilled` true) the add writes to disk, and its own first consume
+/// waited for itself.
+fn a_later_action_does_not_wait_for_another_threads_add_case(spilled: bool) {
+    let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+    if spilled {
+        rc.add(int64_chunk(4)).expect("first add");
+        rc.spill_to_disk();
+        assert!(rc.already_spilled());
+    }
+    let statement_tracker = Tracker::new(-1, 1);
+    rc.mem_tracker().attach_to(&statement_tracker);
+    let unrelated_tracker = Tracker::new(-2, -1);
+    unrelated_tracker.attach_to(&statement_tracker);
+    unrelated_tracker.consume(2);
+    let in_add = Arc::new(Barrier::new(2));
+    let in_action = Arc::new(Barrier::new(2));
+    let relay = Arc::new(RelayToContainer {
+        base: BaseOomAction::default(),
+        container: rc.action_spill(),
+        trigger: Mutex::new(None),
+        in_action: Arc::clone(&in_action),
+    });
+    statement_tracker.set_action_on_exceed(Some(Arc::clone(&relay) as ArcAction));
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let adding = rc.shallow_copy();
+    let (add_in, add_action, add_done) =
+        (Arc::clone(&in_add), Arc::clone(&in_action), done_tx.clone());
+    let add_handle = std::thread::spawn(move || {
+        let tracker = Arc::clone(adding.mem_tracker());
+        let result = adding.add_shared_with_prepare(int64_chunk(4), || {
+            tracker.consume(1);
+            add_in.wait();
+            // The trigger thread now holds the tracker's action lock.
+            add_action.wait();
+            tracker.consume(1);
+            Ok(())
+        });
+        add_done.send("add").expect("report the add");
+        result
+    });
+    let trigger = Arc::clone(&relay);
+    let trigger_tracker = Arc::clone(&unrelated_tracker);
+    let trigger_handle = std::thread::spawn(move || {
+        *lock_unpoisoned(&trigger.trigger) = Some(std::thread::current().id());
+        in_add.wait();
+        trigger_tracker.consume(1);
+        done_tx.send("trigger").expect("report the trigger");
+    });
+    for _ in 0..2 {
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("deadlock: a later action waited for the add under the action lock");
+    }
+    add_handle.join().expect("add thread").expect("add");
+    trigger_handle.join().expect("trigger thread");
+
+    assert!(rc.already_spilled());
+    assert_eq!(iterate(&rc).len(), if spilled { 8 } else { 4 });
+    rc.mem_tracker().consume(-2);
+    unrelated_tracker.consume(-3);
+    rc.close();
+}
+
+#[test]
+fn a_later_action_does_not_wait_for_another_threads_add() {
+    a_later_action_does_not_wait_for_another_threads_add_case(false);
+}
+
+#[test]
+fn a_later_action_does_not_wait_for_another_threads_add_to_disk() {
+    a_later_action_does_not_wait_for_another_threads_add_case(true);
+}
+
+/// #45: a later action still waits for a spill in flight, a reset of a
+/// spilled container and a close (`Spilling`, `ResettingDisk`,
+/// `Closing`). None of them may consume memory before it finishes, or the
+/// waiter, holding the tracker's action lock, deadlocks with it as with an
+/// add. The statement tracker sits above its quota with a counting action,
+/// so every positive consume during each operation would count. The disk
+/// writes charge the separate disk tracker tree, which carries no action.
+#[test]
+fn spilling_resetting_disk_and_closing_never_consume_memory() {
+    let statement_tracker = Tracker::new(-1, -1);
+    let counting = Arc::new(CountingFallback::default());
+    statement_tracker.set_action_on_exceed(Some(Arc::clone(&counting) as ArcAction));
+    let calls = || counting.calls.load(SeqCst);
+    let filled = |spilled: bool| {
+        statement_tracker.set_bytes_limit(-1);
+        let mut rc = RowContainer::new(&int64_fields(), 4, crate::test_temp_storage::storage());
+        rc.mem_tracker().attach_to(&statement_tracker);
+        for _ in 0..3 {
+            rc.add(int64_chunk(4)).expect("add");
+        }
+        if spilled {
+            rc.spill_to_disk();
+            assert!(rc.already_spilled());
+        }
+        statement_tracker.set_bytes_limit(1);
+        rc
+    };
+
+    let mut rc = filled(false);
+    rc.mem_tracker().consume(1);
+    assert_eq!(calls(), 1, "a positive consume above quota counts");
+    rc.mem_tracker().consume(-1);
+
+    // MemoryIdle -> Spilling -> DiskIdle.
+    rc.spill_to_disk();
+    assert!(rc.already_spilled());
+    assert_eq!(calls(), 1, "the spill consumed memory");
+    // DiskIdle -> ResettingDisk -> MemoryIdle.
+    rc.reset();
+    assert!(!rc.already_spilled());
+    assert_eq!(
+        calls(),
+        1,
+        "the reset of a spilled container consumed memory"
+    );
+    rc.close();
+
+    // Closing, in memory and spilled.
+    for spilled in [false, true] {
+        let mut rc = filled(spilled);
+        rc.close();
+        assert_eq!(calls(), 1, "the close (spilled: {spilled}) consumed memory");
+    }
+    assert_eq!(statement_tracker.bytes_consumed(), 0);
 }
 
 /// `List::reset` accounts its final unaccounted tail and can therefore
