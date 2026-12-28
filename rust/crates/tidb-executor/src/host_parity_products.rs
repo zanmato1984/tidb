@@ -686,6 +686,56 @@ fn an_expression_computed_twice_is_equal_to_itself() {
     }
 }
 
+/// A native Projection below a Sort appends the keys it computes to the
+/// columns the Sort hands up. A member above reads only the latter, on any
+/// number of tasks, whatever the keys' type.
+#[test]
+fn a_sort_by_a_native_expression_hands_up_its_own_columns() {
+    let mut fixture = Fixture::new();
+    fixture.setup(&json!({"setup":[
+        "CREATE TABLE p (id INT PRIMARY KEY, n DECIMAL(10,2), m DECIMAL(20,4))",
+        "INSERT INTO p VALUES (1,1.5,3.25),(2,-2.25,1),(3,NULL,2),(4,1000000.75,0),(5,0,-1)"
+    ]}));
+    let ids = |ids: &[u32]| json!(ids.iter().map(|id| [id.to_string()]).collect::<Vec<_>>());
+    for (order, rows) in [
+        ("n + m", ids(&[3, 2, 5, 1])),
+        ("n + m DESC", ids(&[1, 5, 2, 3])),
+        ("n + m, id DESC", ids(&[3, 2, 5, 1])),
+        ("n IS NULL DESC, m - n DESC", ids(&[3, 2, 1, 5])),
+        ("CONCAT(n, m) DESC", ids(&[1, 5, 2, 3])),
+        ("n + m LIMIT 3", ids(&[3, 2, 5])),
+        ("n + m LIMIT 1, 2", ids(&[2, 5])),
+    ] {
+        for filter in ["id IN (1, 2, 3, 5)", "id <> 4"] {
+            let sql = format!("SELECT id FROM p WHERE {filter} ORDER BY {order}");
+            decimal_aggregate(&fixture, &json!({}), &sql, rows.clone(), None);
+        }
+    }
+    // The columns above are DECIMALs too, and an aggregate or a Window reads
+    // them.
+    for (sql, rows) in [
+        (
+            "SELECT n, id, m FROM p WHERE id IN (1, 2, 3, 5) ORDER BY n + m DESC",
+            json!([
+                ["1.50", "1", "3.2500"],
+                ["0.00", "5", "-1.0000"],
+                ["-2.25", "2", "1.0000"],
+                ["null", "3", "2.0000"]
+            ]),
+        ),
+        (
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY n + m DESC) FROM p WHERE id IN (1, 2, 3, 5)",
+            json!([["1", "1"], ["5", "2"], ["2", "3"], ["3", "4"]]),
+        ),
+        (
+            "SELECT id * 2, m FROM (SELECT id, m FROM p WHERE id IN (1, 2, 3, 5) ORDER BY n + m LIMIT 9) t",
+            json!([["6", "2.0000"], ["4", "1.0000"], ["10", "-1.0000"], ["2", "3.2500"]]),
+        ),
+    ] {
+        decimal_aggregate(&fixture, &json!({}), sql, rows, None);
+    }
+}
+
 /// The pull-up of an aggregate above an Apply infers the AVG again. It took no
 /// session then, so the AVG had 4 digits more than its argument whatever
 /// `div_precision_increment` was. The rows are those of Go and MySQL.

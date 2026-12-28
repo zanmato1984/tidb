@@ -1754,6 +1754,12 @@ impl Cutter<'_> {
         // malformed plan, and the statement fails with it.
         let (bound, noted) = tiforth_routes::noted(|| self.bind(plan, operator, context, below));
         let (bound, demoted) = bound?;
+        // The member above opens over the columns of the native executor.
+        #[cfg(debug_assertions)]
+        if let Some(output) = bound.as_ref().and_then(|bound| bound.output.as_ref()) {
+            let columns = executor_schema(plan)?.len();
+            assert_eq!(output.computed().len(), columns, "of plan node {}", plan.id());
+        }
         Ok((
             match bound {
                 Some(Bound {
@@ -1901,14 +1907,15 @@ impl Cutter<'_> {
             return Ok((None, demoted));
         };
         // The output it hands a member above it: over its child's output
-        // as natively read (a Selection or a Limit passes it on).
+        // as natively read (a Selection or a Limit passes it on). A Sort may
+        // hand up fewer columns than it reads (`tiforth_sort::output_columns`).
+        let handed = |stage: Option<&tiforth_sql_count::PlannedStage>| {
+            stage.map_or(Ok(None), |stage| self.aggregate_output(plan, stage))
+        };
         let output = match &mut member {
             BoundMember::Stage(aggregate) => self.aggregate_output(plan, aggregate)?,
-            BoundMember::Sort(sort) if sort.stage().is_none() => None,
-            BoundMember::Window(window) => match window.stage() {
-                Some(stage) => self.aggregate_output(plan, stage)?,
-                None => None,
-            },
+            BoundMember::Sort(sort) => handed(sort.stage())?,
+            BoundMember::Window(window) => handed(window.stage())?,
             member => tiforth_sql_projection::MemberOutput::of_input(
                 input.schema(),
                 input.ret_field_types(),
@@ -2491,8 +2498,8 @@ impl Cutter<'_> {
 
 /// The output the bound fragment member `member`, `plan`'s, hands the member
 /// above it, over `read`, the output it reads, of its child's schema
-/// `input`: a Selection and a MaxOneRow pass it on, a Limit or a TopN the columns its plan
-/// names, and a Projection and an Expand declare their own.
+/// `input`: a Selection and a MaxOneRow pass it on, a Limit the columns its
+/// plan names, and a Projection and an Expand declare their own.
 #[cfg(feature = "tiforth")]
 fn handed_up(
     plan: &PhysicalPlan,
@@ -2503,7 +2510,7 @@ fn handed_up(
     match (member, plan) {
         (BoundMember::Projection { binding, .. }, _) => binding.declare_output(plan),
         (BoundMember::Expand(binding), _) => binding.declared_output(),
-        (_, PhysicalPlan::Limit(_) | PhysicalPlan::TopN(_)) => {
+        (_, PhysicalPlan::Limit(_)) => {
             let output = executor_schema(plan).ok()?;
             match tiforth_sql_projection::limit_columns(&output, input)? {
                 Some(columns) => read.limited(&columns),
