@@ -17,7 +17,7 @@ use super::tiforth_host_rows::{append_runs, ChunkColumns};
 use super::tiforth_route_stats::{Boundary, RouteStats};
 use super::tiforth_routes::OrDecline;
 use super::tiforth_sort::{read, KeyColumns};
-use super::tiforth_sql_count::{plan_window, PlannedStage, StageKind};
+use super::tiforth_sql_count::{native_error, plan_window, PlannedStage, StageKind};
 use super::tiforth_sql_projection::{
     condition_reporter, describe_enum_or_set, describe_vector, members::MemberFailure, mysql_error,
     serial::SerialRun, statement_context, with_plan_nullability, write_selection_page,
@@ -25,17 +25,21 @@ use super::tiforth_sql_projection::{
 };
 use super::*;
 use crate::ExecError;
+use arrow_buffer::i256;
 use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
+use tidb_datatype::Datum;
+use tidb_executor_aggfuncs::agg_builder::lead_lag_default;
 use tidb_executor_windows::WindowPlan;
 use tidb_expr::tiforth_binding::{self, field_type, wire, AttachOptions};
 use tidb_exprctx::Columns;
 use tidb_memory::Tracker;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, WindowFrame};
 use tiforth_expression::BoundExpression;
+use tiforth_functions::scalar::Scalar;
 use tiforth_functions::window::frame::{FrameEdge, FrameMode};
 use tiforth_functions::window::{RangeBoundOverflow, RangeOffset, RangeOffsetOp, RangeOffsetValue};
 use tiforth_host_binding::{
@@ -51,7 +55,10 @@ use tiforth_operator::window::{
     WindowPipes,
 };
 use tiforth_operator::{Batch, TiForthTypes};
-use tiforth_types::{LogicalField, LogicalSchema, PhysicalLayout, SqlType};
+use tiforth_types::{
+    DecimalIntermediate, DecimalIntermediateLayout, LogicalField, LogicalSchema, PhysicalLayout,
+    SqlKind, SqlType,
+};
 
 #[cfg(test)]
 #[path = "tiforth_window_tests.rs"]
@@ -226,17 +233,21 @@ impl Computed<'_> {
                 .or_decline_as("R46", "window.argument_slot");
         }
         let native = expression.static_type()?.clone();
-        let expression = self.bound(expression)?;
+        Some(self.computed(self.bound(expression)?, native))
+    }
+
+    /// The computed column `expression` of the type `native`.
+    fn computed(&mut self, expression: BoundExpression, native: FieldType) -> Slot {
         let sql_type = expression.result_type().sql_type;
         self.columns.push(ComputedColumn {
             name: "window value".into(),
             expression,
         });
-        Some(Slot {
+        Slot {
             slot: self.input.len() + self.columns.len() - 1,
             sql_type,
             native,
-        })
+        }
     }
 
     fn bound(&self, expression: &Expression) -> Option<BoundExpression> {
@@ -251,47 +262,115 @@ impl Computed<'_> {
     /// `expression` as the type `ty`.
     fn converted(&self, expression: &Expression, ty: &FieldType) -> Option<Expression> {
         let own = expression.static_type().and_then(field_type);
-        if own.is_some() && own == field_type(ty) {
+        let is_text =
+            |ty: Option<SqlType>| ty.is_some_and(|ty| matches!(ty.kind, SqlKind::Binary(_)));
+        if own.is_some() && (own == field_type(ty) || is_text(own) && is_text(field_type(ty))) {
             return Some(expression.clone());
         }
+        let mut ty = ty.clone();
+        if ty.code() == FieldTypeCode::String {
+            // Go leaves a BINARY(5) result without the zeros of a cast.
+            ty.set_code(FieldTypeCode::VarString);
+        }
         let build = tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx);
-        tidb_expr::wrap_cast::build_cast_to(&build, expression.clone(), ty.clone())
+        tidb_expr::wrap_cast::build_cast_to(&build, expression.clone(), ty)
             .or_decline_as("R46", "window.expression")
+    }
+
+    /// The digits of the constant DECIMAL `expression`, and how many of them are
+    /// fraction digits.
+    fn digits(&self, expression: &Expression) -> Option<(i256, u8)> {
+        let Expression::Constant(constant) = expression else {
+            return None;
+        };
+        match constant.eval_in(self.ctx).ok()? {
+            Datum::Decimal(value) => coefficient(&value.to_string()),
+            _ => None,
+        }
     }
 
     /// The arguments of a LEAD or LAG whose results are of the type `ty`: its
     /// value and its default are both that type. TiForth copies the cells of
-    /// the two, so both have one layout.
-    fn offset_arguments(&self, args: &[Expression], ty: &FieldType) -> Option<Vec<Expression>> {
+    /// the two, so both have one layout. The ones that keep digits of their own
+    /// come bound too.
+    fn offset_arguments(
+        &self,
+        args: &[Expression],
+        ty: &FieldType,
+    ) -> Option<(Vec<Expression>, [Option<BoundExpression>; 3])> {
         let mut args = args.to_vec();
+        if let Some(default) = args.get_mut(2) {
+            *default = lead_lag_default(self.ctx, default, ty);
+        }
+        let is_decimal = ty.eval_type() == tidb_datatype::EvalType::Decimal;
+        let digits = [0, 1, 2].map(|at| match (at, args.get(at)) {
+            (0 | 2, Some(argument)) if is_decimal => self.digits(argument),
+            _ => None,
+        });
+        let scale = |digits: &(i256, u8)| i64::from(digits.1);
+        if digits
+            .iter()
+            .flatten()
+            .any(|own| scale(own) != ty.decimal())
+        {
+            return self.with_own_digits(args, digits, ty);
+        }
         for at in [0, 2] {
             if let Some(argument) = args.get_mut(at) {
                 *argument = self.converted(argument, ty)?;
             }
         }
-        let [value, _, default] = &mut *args else {
-            return Some(args);
-        };
-        if ty.eval_type() != tidb_datatype::EvalType::Decimal {
-            return Some(args);
+        if let ([value, _, default], true) = (&mut *args, is_decimal) {
+            let layout = |argument: &Expression| Some(self.bound(argument)?.physical_layout());
+            let (stored, other) = (layout(value)?, layout(default)?);
+            if stored != other {
+                let (plain, with) = match stored == PhysicalLayout::Default {
+                    true => (value, default),
+                    false => (default, value),
+                };
+                // An IF has the layout of its branches that differs from the
+                // default one, and this one takes its last branch.
+                let never = Expression::Constant(tidb_expr::constant::Constant::new_zero());
+                let args = vec![never, with.clone(), plain.clone()];
+                *plain =
+                    tidb_expr::new_function::new_function_base(self.ctx, "if", ty.clone(), args)
+                        .or_decline_as("R46", "window.expression")?;
+            }
         }
-        let layouts = [&*value, &*default].map(|e| Some(self.bound(e)?.physical_layout()));
-        let [Some(stored), Some(other)] = layouts else {
-            return None;
-        };
-        if stored != other {
-            let (plain, with) = match stored == PhysicalLayout::Default {
-                true => (value, default),
-                false => (default, value),
+        Some((args, [const { None }; 3]))
+    }
+
+    /// [`Self::offset_arguments`] with the constants of `digits`, one of which
+    /// has other fraction digits than the type: Go hands up the 1 of LAG(1)
+    /// where the result is a DECIMAL(20,4).
+    fn with_own_digits(
+        &self,
+        mut args: Vec<Expression>,
+        digits: [Option<(i256, u8)>; 3],
+        ty: &FieldType,
+    ) -> Option<(Vec<Expression>, [Option<BoundExpression>; 3])> {
+        let mut layout = DecimalIntermediateLayout::Words;
+        for at in [0, 2] {
+            if let (Some(argument), None) = (args.get_mut(at), digits[at]) {
+                *argument = self.converted(argument, ty)?;
+                layout = match self.bound(argument)?.physical_layout() {
+                    PhysicalLayout::DecimalIntermediate(layout) => layout,
+                    PhysicalLayout::Default => {
+                        return None.or_decline_as("R46", "window.expression");
+                    }
+                };
+            }
+        }
+        let mut bound = [const { None }; 3];
+        for (bound, digits) in bound.iter_mut().zip(digits) {
+            let Some((coefficient, scale)) = digits else {
+                continue;
             };
-            // An IF has the layout of its branches that differs from the
-            // default one, and this one takes its last branch.
-            let never = Expression::Constant(tidb_expr::constant::Constant::new_zero());
-            let args = vec![never, with.clone(), plain.clone()];
-            *plain = tidb_expr::new_function::new_function_base(self.ctx, "if", ty.clone(), args)
-                .or_decline_as("R46", "window.expression")?;
+            let value = DecimalIntermediate::from_coefficient(coefficient, scale, layout);
+            let value = Scalar::DecimalIntermediate(value.ok()?);
+            *bound = Some(BoundExpression::literal(field_type(ty)?, value).ok()?);
         }
-        Some(args)
+        Some((args, bound))
     }
 
     /// The bounds of the RANGE frame `frame`, ordered by `order_by`: offsets
@@ -343,7 +422,7 @@ impl Computed<'_> {
     /// and the texts of the two operands. `None` for another bound, and for
     /// a constant or a key of another type.
     fn offset(&self, edge: &FrameBound) -> Option<(RangeOffset, [String; 2])> {
-        use tidb_datatype::{Datum, EvalType};
+        use tidb_datatype::EvalType;
         let ([Expression::Column(_)], [Expression::ScalarFunction(call)]) =
             (&*edge.compare_cols, &*edge.calc_funcs)
         else {
@@ -392,11 +471,8 @@ impl Computed<'_> {
                     Datum::UInt(value) => value.to_string(),
                     _ => return None,
                 };
-                let (integer, fraction) = text.split_once('.').unwrap_or((&text, ""));
-                RangeOffsetValue::Decimal {
-                    value: arrow_buffer::i256::from_string(&format!("{integer}{fraction}"))?,
-                    scale: u8::try_from(fraction.len()).ok()?,
-                }
+                let (value, scale) = coefficient(&text)?;
+                RangeOffsetValue::Decimal { value, scale }
             }
             _ => return None,
         };
@@ -413,6 +489,14 @@ impl Computed<'_> {
         let sql_mode = self.ctx.session_sql_mode().0 as u64;
         Some((offset.with_statement_sql_mode(sql_mode), operands))
     }
+}
+
+/// The digits of the decimal number `text`, and how many of them follow its
+/// point.
+fn coefficient(text: &str) -> Option<(i256, u8)> {
+    let (integer, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = i256::from_string(&format!("{integer}{fraction}"))?;
+    Some((digits, u8::try_from(fraction.len()).ok()?))
 }
 
 /// Whether the argument at `at` of `function` chooses what it does, and is no
@@ -503,9 +587,9 @@ pub(super) fn bind(
     };
     for (descriptor, (name, ty)) in plan.window_func_descs.iter().zip(output) {
         let function = descriptor.base.name.as_str();
-        let arguments = match function {
+        let (arguments, mut decimals) = match function {
             "lead" | "lag" => computed.offset_arguments(&descriptor.base.args, ty)?,
-            _ => descriptor.base.args.to_vec(),
+            _ => (descriptor.base.args.to_vec(), Default::default()),
         };
         let mut read = Vec::with_capacity(arguments.len());
         for (at, argument) in arguments.iter().enumerate() {
@@ -530,7 +614,11 @@ pub(super) fn bind(
                     continue;
                 }
             }
-            read.push(Read::Column(computed.column(argument)?));
+            let decimal = decimals.get_mut(at).and_then(Option::take);
+            read.push(Read::Column(match decimal {
+                Some(decimal) => computed.computed(decimal, ty.clone()),
+                None => computed.column(argument)?,
+            }));
         }
         let arguments: Vec<_> = read.iter().map(Read::argument).collect();
         let tp = ExprTypeId::from_raw(descriptor.base.get_tipb_expr(true) as i32);
@@ -1005,8 +1093,20 @@ impl SqlWindowExec {
     }
 
     fn failed(&self, error: ArrowError) -> ExecError {
-        MemberFailure::of(&[self.alone.stage.failure()], &self.statement, error)
+        failed(self.alone.stage.failure(), &self.statement, error)
     }
+}
+
+/// What a Window reporting in `failure` fails with: a value its function does
+/// not take, or a condition of its columns and bounds.
+fn failed(
+    failure: MemberFailure,
+    statement: &crate::StatementMemory,
+    error: ArrowError,
+) -> ExecError {
+    native_error(&error)
+        .filter(|_| statement.check().is_ok())
+        .unwrap_or_else(|| MemberFailure::of(&[failure], statement, error))
 }
 
 impl Executor for SqlWindowExec {
@@ -1046,7 +1146,7 @@ impl Executor for SqlWindowExec {
                     pages.extend(page.as_ref().map(Batch::len));
                     Ok(page)
                 },
-                |error| MemberFailure::of(&[failure], statement, error),
+                |error| failed(failure, statement, error),
             )?;
             let Some((page, range)) = taken else {
                 return Ok(());

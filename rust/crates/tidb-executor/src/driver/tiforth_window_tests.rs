@@ -31,6 +31,10 @@ fn every_function_matches_native() {
         "LAG(i, 3, 1.5)",
         "LAG(j, 2)",
         "LAG(i, 0, 5)",
+        "LAG(1, 1, n)",
+        "LEAD(1, 1, 2.50)",
+        "LAG(n, 2, 1.23456)",
+        "LAG(CAST(s AS BINARY(9)), 1, CAST('c' AS BINARY(3)))",
         "LAG(dt, 1, '2020-01-01')",
         "FIRST_VALUE(s)",
         "LAST_VALUE(e)",
@@ -49,6 +53,10 @@ fn every_function_matches_native() {
         "BIT_OR(i)",
         "BIT_XOR(u)",
         "JSON_ARRAYAGG(s)",
+        "JSON_ARRAYAGG(n)",
+        "JSON_OBJECTAGG(id, n)",
+        "APPROX_COUNT_DISTINCT(n)",
+        "APPROX_COUNT_DISTINCT(n, i)",
         "SUM(1)",
     ] {
         for frame in [
@@ -69,6 +77,10 @@ fn every_function_matches_native() {
                 // Go declares the text of an ENUM, and TiForth hands up its
                 // cell.
                 "LAST_VALUE(e)",
+                // The column would be cast to five fraction digits.
+                "LAG(n, 2, 1.23456)",
+                // It reads no DECIMAL as it is stored.
+                "JSON_ARRAYAGG(n)",
             ];
             let windows = usize::from(!native.contains(&call));
             let (rows, _) = compare(&fixture, &sql, windows);
@@ -258,13 +270,14 @@ fn aggregates_and_windows_fail_as_go() {
     let mut fixture = Fixture::new();
     fixture.create(
         "CREATE TABLE e (id BIGINT PRIMARY KEY, i BIGINT, u BIGINT UNSIGNED, f DOUBLE, \
-         k LONGTEXT, b VARBINARY(8), j JSON, m ENUM('a','b'), d DECIMAL(65,0))",
+         k LONGTEXT, b VARBINARY(8), j JSON, m ENUM('a','b'), d DECIMAL(65,0), \
+         v VECTOR(2))",
     );
     fixture.insert(&format!(
         "INSERT INTO e VALUES \
-         (1, 9223372036854775807, 18446744073709551615, 1.7976931348623157e308, 'k', 'k', '1', 'b', {}), \
-         (2, 1, 1, 1, NULL, 'k', '1', 'b', 1), \
-         (3, 0, 0, 0, '{}', 'k', '{}{}', 'b', 0)",
+         (1, 9223372036854775807, 18446744073709551615, 1.7976931348623157e308, 'k', 'k', '1', 'b', {}, '[1, 2.5]'), \
+         (2, 1, 1, 1, NULL, 'k', '1', 'b', 1, NULL), \
+         (3, 0, 0, 0, '{}', 'k', '{}{}', 'b', 0, NULL)",
         "9".repeat(45),
         "k".repeat(65536),
         "[".repeat(101),
@@ -273,6 +286,7 @@ fn aggregates_and_windows_fail_as_go() {
     let aggregate: &[&str] = &["HASH_AGG", "STREAM_AGG"];
     let either: &[&str] = &["HASH_AGG", "STREAM_AGG", "WINDOW"];
     let value = "8067: JSON_OBJECTAGG: unsupported second argument type b";
+    let vector = "8067: JSON_OBJECTAGG: unsupported second argument type [1,2.5]";
     let depth = "3157: The JSON document exceeds the maximum depth.";
     let length = "8129: TiDB does not yet support JSON objects with the key length >= 65536";
     let mut statements = Vec::new();
@@ -290,6 +304,8 @@ fn aggregates_and_windows_fail_as_go() {
             "1690: BIGINT UNSIGNED value is out of range in '(18446744073709551615, 1)'",
         ),
         (either, "JSON_ARRAYAGG(m)", "id = 1", value),
+        (either, "JSON_ARRAYAGG(v)", "id = 1", vector),
+        (either, "JSON_OBJECTAGG(id, v)", "id = 1", vector),
         (either, "JSON_ARRAYAGG(j)", "id = 3", depth),
         (either, "JSON_OBJECTAGG(id, m)", "id = 1", value),
         (either, "JSON_OBJECTAGG(id, j)", "id = 3", depth),
@@ -317,6 +333,13 @@ fn aggregates_and_windows_fail_as_go() {
             statements.push((sql, expected));
         }
     }
+    // A Window that is a segment of its own.
+    for (call, expected) in [
+        ("JSON_ARRAYAGG(m)", value),
+        ("JSON_OBJECTAGG(id, v)", vector),
+    ] {
+        statements.push((format!("SELECT id, {call} OVER () FROM e"), expected));
+    }
     let nines = "9".repeat(36);
     let cut = "1265: Data truncated for column '%s' at row %d";
     for (order, expected) in [
@@ -334,7 +357,7 @@ fn aggregates_and_windows_fail_as_go() {
         ),
         (
             format!("d * {nines} RANGE BETWEEN CURRENT ROW AND 1 FOLLOWING"),
-            "1690: DECIMAL value is out of range in '(Column#12 + 1)'",
+            "1690: DECIMAL value is out of range in '(Column#13 + 1)'",
         ),
         (
             format!("d * {nines} RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW"),
@@ -366,5 +389,67 @@ fn aggregates_and_windows_fail_as_go() {
         assert!(opened > 0, "{sql}: {:#?}", tiforth.events);
         // A native StreamAgg leaves some of the statement's memory behind.
         assert_eq!(tiforth.after_close, 0, "{sql}");
+    }
+}
+
+/// Go merges a YEAR and a TINYINT into a TINYINT, whose chunks still hold the
+/// YEAR.
+#[test]
+fn a_year_merged_with_a_tinyint_matches_native() {
+    let mut fixture = Fixture::new();
+    fixture.create("CREATE TABLE y (id BIGINT, y YEAR, t TINYINT, u TINYINT UNSIGNED)");
+    fixture.insert(
+        "INSERT INTO y VALUES (1, 2024, -1, 255), (2, 1901, 1, 0), (3, NULL, 2, 7), \
+         (4, 2155, NULL, NULL), (5, 2024, -128, 255)",
+    );
+    for other in ["t", "u"] {
+        let union = format!("(SELECT y v FROM y UNION ALL SELECT {other} FROM y) x");
+        for sql in [
+            format!("SELECT id, IFNULL(y, {other}) v FROM y ORDER BY v, id"),
+            format!("SELECT id, IFNULL({other}, y) v FROM y ORDER BY v DESC, id"),
+            format!("SELECT * FROM {union} ORDER BY v"),
+            format!("SELECT v, COUNT(*), MAX(v), SUM(v) FROM {union} GROUP BY v ORDER BY v"),
+            format!("SELECT MIN(v), MAX(v), BIT_OR(v), COUNT(DISTINCT v) FROM {union}"),
+            format!("SELECT v + 1, v > 200 FROM {union} WHERE v > 100"),
+            format!("SELECT * FROM {union} JOIN y ON x.v = y.y ORDER BY v, id"),
+            format!("SELECT v, RANK() OVER (ORDER BY v) FROM {union}"),
+            format!("SELECT v, SUM(v) OVER (PARTITION BY v) FROM {union}"),
+            format!("SELECT id, LAG(y, 1, {other}) OVER (ORDER BY id) FROM y"),
+            format!("SELECT id, LEAD({other}, 2, y) OVER (ORDER BY id) FROM y"),
+        ] {
+            fixture.compare(&sql);
+        }
+    }
+}
+
+/// Go hands up the value of a LEAD or LAG and a column that is its default in
+/// their own form, and converts a constant default to the result's type.
+#[test]
+fn the_arguments_of_a_lag_keep_their_form() {
+    let mut fixture = Fixture::new();
+    fixture.create("CREATE TABLE f (id BIGINT, i INT, c CHAR(5), b BINARY(4), n DECIMAL(20,4))");
+    fixture.insert("INSERT INTO f VALUES (1, 7, 'a', 'b', 1.5), (2, 8, 'cc', 'dd', 2), (3, NULL, NULL, NULL, NULL)");
+    for (call, windows) in [
+        ("LAG(i, 1, c)", 1),
+        ("LEAD(c, 1, i)", 1),
+        ("LAG(c, 1, 'zz')", 1),
+        ("LAG('z', 1, b)", 1),
+        ("LAG(b, 1, 'z')", 1),
+        ("LAG(b, 1, CAST('z' AS BINARY(2)))", 1),
+        ("LAG(CAST(c AS BINARY(2)), 1, b)", 1),
+        ("LAG(1, 1, n)", 1),
+        ("LAG(n, 1, 1)", 1),
+        ("LAG(n * 2, 1, 1.23)", 1),
+        ("LAG(1, 1, 1.23456)", 1),
+        ("LAG(-1.5, 1, 2)", 1),
+        ("LAG(1.5, 1, n / 3)", 1),
+        // TiForth has no cast from a DECIMAL to another one.
+        ("LAG(n, 1, 1.23456)", 0),
+        ("LAG(1.25, 1, 2.500)", 1),
+        ("LEAD(NULL, 1, n)", 1),
+        ("LEAD(1, 1, n * 2)", 1),
+    ] {
+        let sql = format!("SELECT id, {call} OVER (ORDER BY id) FROM f");
+        compare(&fixture, &sql, windows);
     }
 }

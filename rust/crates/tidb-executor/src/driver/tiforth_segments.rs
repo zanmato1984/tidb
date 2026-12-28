@@ -1758,7 +1758,12 @@ impl Cutter<'_> {
         #[cfg(debug_assertions)]
         if let Some(output) = bound.as_ref().and_then(|bound| bound.output.as_ref()) {
             let columns = executor_schema(plan)?.len();
-            assert_eq!(output.computed().len(), columns, "of plan node {}", plan.id());
+            assert_eq!(
+                output.computed().len(),
+                columns,
+                "of plan node {}",
+                plan.id()
+            );
         }
         Ok((
             match bound {

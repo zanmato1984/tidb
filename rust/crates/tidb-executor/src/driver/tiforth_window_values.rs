@@ -3,6 +3,7 @@
 use super::{admitted, ArrowError, Chunk, ExecError, FieldType, FieldTypeCode};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, Decimal128Array, Decimal256Array, FixedSizeBinaryArray,
+    Float32Array, ListArray,
 };
 use arrow_buffer::{i256, NullBuffer};
 use arrow_schema::{DataType, Field};
@@ -1413,9 +1414,14 @@ pub(in crate::driver::physical_builder) fn describe_vector(
 ) -> Result<String, ArrowError> {
     let array = array
         .as_any()
-        .downcast_ref::<BinaryArray>()
-        .ok_or_else(|| ArrowError::SchemaError("expected raw VECTOR bytes".into()))?;
-    let (vector, _) = tidb_datatype::deserialize_vector_float32(array.value(row))
+        .downcast_ref::<ListArray>()
+        .ok_or_else(|| ArrowError::SchemaError("expected a VECTOR list".into()))?;
+    let lanes = array.value(row);
+    let lanes = lanes
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .ok_or_else(|| ArrowError::SchemaError("expected the FLOATs of a VECTOR".into()))?;
+    let vector = tidb_datatype::VectorFloat32::create(lanes.values().to_vec())
         .map_err(|error| ArrowError::ExternalError(Box::new(error)))?;
     Ok(vector.to_string())
 }

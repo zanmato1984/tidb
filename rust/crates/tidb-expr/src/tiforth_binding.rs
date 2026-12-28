@@ -79,12 +79,18 @@ fn collate(name: &str) -> i32 {
 
 /// TiDB's field declaration as the plan states it, in the form every host
 /// passes to the shared binding.
+///
+/// A TINYINT merged from a YEAR is a SMALLINT there, which holds the YEAR.
 pub fn wire(ty: &FieldType) -> WireField<'_> {
-    WireField {
+    let mut field = WireField {
         ty: wire_field(ty),
         collate: collate(ty.collation_name()),
         charset: ty.charset_name(),
+    };
+    if ty.holds_year() {
+        field.ty.code = i32::from(FieldTypeCode::Short.mysql_type());
     }
+    field
 }
 
 /// TiDB's field declaration in the form every host passes to the shared

@@ -525,6 +525,8 @@ pub struct FieldType {
     elems: GoSharedSlice<GoString>,
     elems_is_binary_literal: GoSharedSlice<bool>,
     array: bool,
+    // See `holds_year`. Go has no such field, so `==` does not read it.
+    holds_year: bool,
 }
 
 impl PartialEq for FieldType {
@@ -590,6 +592,7 @@ impl FieldType {
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
+            holds_year: false,
         }
     }
 
@@ -606,6 +609,7 @@ impl FieldType {
             elems: GoSharedSlice::default(),
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
+            holds_year: false,
         }
     }
 
@@ -905,6 +909,17 @@ impl FieldType {
     /// Returns whether this metadata carries the ARRAY marker.
     pub const fn is_array(&self) -> bool {
         self.array
+    }
+
+    /// Whether this is a TINYINT with the values of a YEAR too: `AggFieldType`
+    /// merges the two into a TINYINT, and a chunk stores 2024 in it.
+    pub const fn holds_year(&self) -> bool {
+        self.holds_year && matches!(self.code, FieldTypeCode::Tiny)
+    }
+
+    /// See [`Self::holds_year`].
+    pub const fn set_holds_year(&mut self) {
+        self.holds_year = true;
     }
 
     /// Returns a cloned element type when this is ARRAY metadata.

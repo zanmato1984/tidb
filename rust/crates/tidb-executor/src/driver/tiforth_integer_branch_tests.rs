@@ -21,17 +21,9 @@ const COLUMNS: &[(&str, &str, [&str; 2])] = &[
     ("bt", "BIT(64)", ["0xFFFFFFFFFFFFFFFF", "0"]),
 ];
 
-/// Whether Go declares a type that TiForth does not give the form over two of
-/// [`COLUMNS`]: a TINYINT, which does not hold the YEAR it returns, or BIT(65).
-fn is_native(left: &str, right: &str) -> bool {
-    match (left, right) {
-        ("y", other) | (other, "y") => matches!(other, "t" | "ut"),
-        _ => (left, right) == ("bt", "bt"),
-    }
-}
-
 /// The result type holds every value of both: a wider signed one, or DECIMAL
-/// where a BIGINT UNSIGNED or a BIT meets a signed one.
+/// where a BIGINT UNSIGNED or a BIT meets a signed one. Go's TINYINT of a YEAR
+/// and a TINYINT does not hold the YEAR, but its chunks do.
 #[test]
 fn integers_of_two_types_match_native() {
     let mut fixture = Fixture::new();
@@ -56,7 +48,8 @@ fn integers_of_two_types_match_native() {
             let expected = fixture.run(&sql, false, memory(1 << 30));
             let run = fixture.run(&sql, true, memory(1 << 30));
             assert_eq!(run.rows, expected.rows, "{sql}");
-            let native = usize::from(is_native(left, right));
+            // Go declares BIT(65), which TiForth does not have.
+            let native = usize::from((*left, *right) == ("bt", "bt"));
             for (engine, opens) in [("native", native), ("tiforth", 1 - native)] {
                 let opened = |event: &&String| event.contains(&format!(" Projection {engine}"));
                 let count = run.events.iter().filter(opened).count();
