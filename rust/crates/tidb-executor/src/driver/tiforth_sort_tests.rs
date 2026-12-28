@@ -1,6 +1,7 @@
 //! A Sort and a TopN in TiForth against the native SortExec and TopNExec:
 //! rows in order, memory and temporary files.
 use super::*;
+use crate::driver::physical_builder::tiforth_shuffle_tests::sorted;
 use tidb_datatype::Datum;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_vardef::OomAction;
@@ -607,6 +608,90 @@ fn a_sort_over_its_quota_spills_as_native() {
         tiforth.rows.unwrap_err().contains("8175")
     );
     assert_eq!(tiforth.after_close, 0);
+}
+
+/// The memory above the Sorts grows past the quota after they read all of their
+/// input, whatever they still write: the statement stops.
+#[test]
+fn a_statement_stops_above_its_quota_though_its_sorts_wrote_all() {
+    let mut fixture = Fixture::new();
+    let array = "LENGTH(JSON_ARRAYAGG(CONCAT(a.id, REPEAT('x', 400))))";
+    let sorted = format!("SELECT {array} FROM (SELECT * FROM t ORDER BY s, id LIMIT 100000) a");
+    let joined = format!(
+        "SELECT /*+ MERGE_JOIN(a, b) */ {array} FROM t a JOIN t b ON a.i = b.i AND a.id = b.id"
+    );
+    for (sql, workers) in [(&sorted, None), (&joined, Some(1)), (&joined, Some(4))] {
+        fixture.merge_join = workers;
+        let resident = fixture.run(sql, true, memory(1 << 30));
+        assert_eq!(resident.rows.unwrap().len(), 1, "{sql}");
+        for fifth in 1..4 {
+            let quota = resident.peak * fifth / 5;
+            let dir = tempfile::tempdir().unwrap();
+            let run = fixture.run(sql, true, spilling(quota, dir.path()));
+            let label = format!("{sql}, {workers:?}, {quota} of {}", resident.peak);
+            assert!(run.rows.expect_err(&label).contains("8175"), "{label}");
+            assert_eq!(run.after_close, 0, "{label}");
+            // The array doubles, and an allocation is counted once it is there.
+            assert!(run.peak < quota * 5 / 2, "{label}: {}", run.peak);
+        }
+    }
+}
+
+/// From about the part of the memory where the native Sorts can finish the
+/// statement on, TiForth's do: they too write rows while they hand them up. A
+/// side of a join does in the middle of a group of equal keys. The statement
+/// holds a tenth more than its quota at the most, and the pages of the runs.
+#[test]
+fn sorts_that_read_all_write_what_is_left_at_the_quota() {
+    const ALLOWED: f64 = 1.15;
+    let mut fixture = Fixture::of(5000);
+    let joined = "SELECT /*+ MERGE_JOIN(a, b) */ a.*, b.* FROM t a JOIN t b ON a.i = b.i";
+    let one = format!("{joined} AND a.id = b.id");
+    let groups = format!("{joined} WHERE a.id % 9 = 0");
+    for (sql, workers, from) in [
+        ("SELECT * FROM t ORDER BY s, id", None, 10),
+        (&*one, Some(1), 9),
+        (&*one, Some(4), 14),
+        (&*groups, Some(1), 11),
+        (&*groups, Some(4), 14),
+    ] {
+        fixture.merge_join = workers;
+        let native = fixture.run(sql, false, memory(1 << 30));
+        let resident = fixture.run(sql, true, memory(1 << 30));
+        let rows = sorted(&native);
+        for part in (from..19).step_by(2) {
+            let quota = resident.peak * part / 20;
+            let dir = tempfile::tempdir().unwrap();
+            let run = fixture.run(sql, true, spilling(quota, dir.path()));
+            let label = format!("{sql}, {workers:?}, {quota} of {}", resident.peak);
+            assert!(run.rows.is_ok(), "{label}: {:?}", run.rows);
+            assert_eq!(sorted(&run), rows, "{label}");
+            let peak = run.peak as f64 / quota as f64;
+            assert!(peak < ALLOWED, "{label}: {peak}");
+            assert!(run.spill("writes").iter().sum::<i64>() > 0, "{label}");
+            assert_eq!(run.after_close, 0, "{label}");
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0, "{label}");
+        }
+    }
+}
+
+/// The Sort above it writes, though the one below still holds its rows.
+#[test]
+fn a_sort_above_a_finished_one_spills() {
+    let fixture = Fixture::new();
+    let sql = "SELECT id, s, i, REPEAT(s, 9) r FROM (SELECT id, s, i FROM t ORDER BY s, id \
+               LIMIT 100000) x ORDER BY r DESC, id";
+    let (rows, resident) = fixture.compare(sql);
+    let dir = tempfile::tempdir().unwrap();
+    let spilled = fixture.run(sql, true, spilling(resident.peak * 3 / 4, dir.path()));
+    assert_eq!(spilled.rows.as_ref(), Ok(&rows), "{:#?}", spilled.events);
+    let writes = spilled.spill("writes");
+    assert!(
+        writes.iter().any(|&writes| writes > 0),
+        "{:#?}",
+        spilled.events
+    );
+    assert_eq!(spilled.after_close, 0);
 }
 
 #[test]

@@ -134,7 +134,13 @@ impl SortedSide {
         if !statement.tmp_storage_on_oom() {
             return [None, None];
         }
-        let sides = sides.map(|side| (side.id, side.tasks));
+        let sides = sides.map(|side| {
+            let outputs = match &side.bound {
+                product::BoundStage::Sort(sort) => sort.tasks().1,
+                _ => NonZeroUsize::MIN,
+            };
+            (side.id, (side.tasks, outputs))
+        });
         tiforth_sort::SortSpill::of_sides(statement, sides).map(Some)
     }
 
