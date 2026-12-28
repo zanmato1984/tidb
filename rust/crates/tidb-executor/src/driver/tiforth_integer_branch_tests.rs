@@ -21,12 +21,11 @@ const COLUMNS: &[(&str, &str, [&str; 2])] = &[
     ("bt", "BIT(64)", ["0xFFFFFFFFFFFFFFFF", "0"]),
 ];
 
-/// Whether TiForth does not have the form over two of [`COLUMNS`]: with a YEAR
-/// it returns only a signed type wider than that, and Go declares BIT(65) for
-/// two of BIT(64).
+/// Whether Go declares a type that TiForth does not give the form over two of
+/// [`COLUMNS`]: a TINYINT, which does not hold the YEAR it returns, or BIT(65).
 fn is_native(left: &str, right: &str) -> bool {
     match (left, right) {
-        ("y", other) | (other, "y") => !matches!(other, "i" | "b"),
+        ("y", other) | (other, "y") => matches!(other, "t" | "ut"),
         _ => (left, right) == ("bt", "bt"),
     }
 }

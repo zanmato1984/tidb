@@ -11,7 +11,7 @@ use tidb_expr::expression::is_eq_cond_from_in;
 use tidb_planner_core_operator_physicalop::PhysicalMergeJoin;
 use tiforth_functions::scalar::BOOLEAN;
 use tiforth_operator::merge_join::{MergeJoinExecution, MergeJoinTemplate};
-use tiforth_types::ErrorCode;
+use tiforth_types::{ErrorCode, SqlKind};
 
 /// Where a parameter's slot was bound from (`ParameterSlots::bind_source`),
 /// the order [`JoinNode::condition_lists`] gives the lists in: the outer
@@ -283,6 +283,9 @@ pub(in crate::driver::physical_builder) struct PlannedJoin {
     pub(super) slots: RuntimeSlots,
     pub(super) tasks: TaskPlan,
     pub(super) algorithm: Algorithm,
+    /// A MergeJoin in the workers of a Shuffle: Sorts split its inputs among
+    /// its tasks, and it has several.
+    pub(super) shuffled: bool,
 }
 
 /// The core join's mode, and the plan's inner child where the join type
@@ -521,6 +524,7 @@ pub(in crate::driver::physical_builder) fn plan_join(
         slots,
         tasks: join.tasks(),
         algorithm: join.algorithm,
+        shuffled: false,
     };
     // The core join decides here whether it takes the key types, the mode
     // and the conditions, so that no execution finds out.
@@ -758,9 +762,8 @@ impl PlannedJoin {
         };
         let failed = |error: tiforth_operator::hash_join::HashJoinError| format!("{error:?}");
         if let Algorithm::Merge { descending } = self.algorithm {
-            // One task until the host sorts in partitions (#refine:#204).
             let execution = MergeJoinExecution {
-                tasks: NonZeroUsize::MIN,
+                tasks: self.tasks.tasks,
                 output_rows,
             };
             return MergeJoinTemplate::bind(plan, descending, execution)
@@ -845,7 +848,38 @@ impl PlannedJoin {
     /// Whether this execution's native join would be another one, or run
     /// other tasks, than the cut bound it for.
     pub(in crate::driver::physical_builder) fn stale(&self, join: JoinNode<'_>) -> bool {
-        self.algorithm != join.algorithm || self.tasks != join.tasks()
+        // The Shuffle's own member tells whether its workers are others.
+        self.algorithm != join.algorithm || (!self.shuffled && self.tasks != join.tasks())
+    }
+
+    /// The tasks it can run on in the `workers` workers of a Shuffle: one where
+    /// no hash puts all rows that match on one task, those of equal JSON or
+    /// VECTOR keys (`SqlKey::orders_loosely`) and those of a join without keys.
+    pub(in crate::driver::physical_builder) fn shuffle_tasks(
+        &self,
+        workers: NonZeroUsize,
+    ) -> NonZeroUsize {
+        let mut types = self.keys.iter().flat_map(|key| key.types.iter().flatten());
+        let loose =
+            |ty: &SqlType| matches!(ty.kind, SqlKind::Json(_) | SqlKind::VectorFloat32 { .. });
+        if self.keys.is_empty() || types.any(loose) {
+            NonZeroUsize::MIN
+        } else {
+            workers
+        }
+    }
+
+    /// It over Sorts that split its inputs among `tasks` tasks.
+    pub(in crate::driver::physical_builder) fn shuffled(self, tasks: NonZeroUsize) -> Self {
+        Self {
+            tasks: TaskPlan {
+                tasks,
+                build_tasks: tasks,
+                ..self.tasks
+            },
+            shuffled: true,
+            ..self
+        }
     }
 
     /// The native join is a V2 HashJoin.
@@ -973,6 +1007,7 @@ impl PlannedJoin {
                 v2: false,
             }),
             algorithm: Algorithm::Hash { v2: false },
+            shuffled: false,
         }
     }
 

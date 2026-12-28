@@ -33,6 +33,8 @@ use tiforth_operator::{limit::Limit, ordering::OrderingError, TiForthTypes};
 mod input;
 #[path = "tiforth_hash_agg_run.rs"]
 mod product;
+#[path = "tiforth_sorted_side.rs"]
+pub(super) mod sorted_side;
 #[path = "tiforth_spill.rs"]
 pub(in crate::driver) mod spill_io;
 #[path = "tiforth_hash_agg_binding.rs"]

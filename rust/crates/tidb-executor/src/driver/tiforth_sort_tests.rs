@@ -76,6 +76,9 @@ pub(in crate::driver::physical_builder) struct Fixture {
     pub(in crate::driver::physical_builder) workers: usize,
     /// The workers of a Shuffle over a Window or a StreamAgg.
     pub(in crate::driver::physical_builder) shuffle: usize,
+    /// The workers of a Shuffle over a MergeJoin, with hash joins off.
+    pub(in crate::driver::physical_builder) merge_join: Option<usize>,
+    pub(in crate::driver::physical_builder) zone: tidb_datatype::SessionTimeZone,
     /// Those of a HashAgg, partial and final.
     pub(in crate::driver::physical_builder) hash_agg: usize,
     /// Changes the optimized plan.
@@ -144,6 +147,8 @@ impl Fixture {
             store: Default::default(),
             workers: 1,
             shuffle: 1,
+            merge_join: None,
+            zone: tidb_datatype::SessionTimeZone::utc(),
             hash_agg: 1,
             plan: |_| (),
         };
@@ -184,8 +189,11 @@ impl Fixture {
         env.session.projection_concurrency = self.workers as f64;
         env.session.shuffle_options.window_concurrency = self.shuffle;
         env.session.shuffle_options.stream_agg_concurrency = self.shuffle;
+        env.session.shuffle_options.merge_join_concurrency = self.merge_join.unwrap_or(1);
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
+            .with_enable_hash_join(self.merge_join.is_none())
+            .with_time_zone(self.zone.clone())
             .with_hashagg_concurrency(self.hash_agg, self.hash_agg)
             .with_executor_chunk_sizes(32, 32)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")

@@ -10,10 +10,10 @@
 //! - on an Apply's inner side, serial and parallel Apply requested, the
 //!   segment opens once for each outer row. The expected rows are computed
 //!   from the fixture data;
-//! - a recursive CTE (#38 reopens its recursive part each round): a merge
-//!   join Shuffle in the recursive part keeps its workers native, while a
-//!   StreamAgg Shuffle in a non-recursive CTE read from the recursive part,
-//!   produced once into shared storage, runs in TiForth.
+//! - a recursive CTE (#38 reopens its recursive part each round): the segment
+//!   of a MergeJoin's Shuffle in the recursive part opens once for each round,
+//!   and that of a StreamAgg's in a non-recursive CTE read from the recursive
+//!   part, produced once into shared storage, once.
 use super::tiforth_routes::record;
 use super::*;
 use tidb_datatype::Datum;
@@ -259,10 +259,10 @@ fn tiforth_opens(events: &[String], id: i32) -> usize {
     events.iter().filter(opened).count()
 }
 
-/// Asserts that `run` opened StreamAgg `id` and every other one, and each
-/// Shuffle, `opens` times in all and in TiForth.
+/// Asserts that `run` opened `id`, a StreamAgg or a MergeJoin in the workers of
+/// a Shuffle, `opens` times in all and in TiForth, and nothing like it natively.
 fn assert_one_segment(run: &Run, id: i32, opens: usize) {
-    for operator in ["Shuffle", "Sort", "StreamAgg"] {
+    for operator in ["Shuffle", "Sort", "StreamAgg", "MergeJoin"] {
         let native = native_open_ids(&run.events, operator);
         assert!(native.is_empty(), "{operator}: {:#?}", run.events);
     }
@@ -375,8 +375,8 @@ fn a_projection_in_a_shuffles_workers_runs_in_tiforth() {
     assert_eq!(on.after_close, 0);
 }
 
-/// Each worker of a MergeJoin's Shuffle joins the rows of its own keys, on a
-/// thread of the shared pool.
+/// Each worker of a MergeJoin's Shuffle joins the rows of its own keys, as a
+/// task of the join's segment.
 #[test]
 fn a_merge_join_in_a_shuffles_workers_runs_in_tiforth() {
     let fixture = Fixture::new();
@@ -406,22 +406,9 @@ fn a_merge_join_in_a_shuffles_workers_runs_in_tiforth() {
         if let Some(count) = count {
             assert_eq!(rows.len(), count, "{sql}");
         }
-        let plan = plan_text(&on.table);
-        // One entry for each worker's copy.
-        let mut roots = ["MergeJoin", "Projection", "Selection"]
-            .map(|kind| worker_roots(&on, kind))
-            .concat();
-        roots.dedup();
-        let opens: Vec<usize> = roots
-            .iter()
-            .map(|&id| route_opens(&on.events, id))
-            .collect();
-        assert_eq!(opens, [CONCURRENCY], "{sql}: {plan}\n{:#?}", on.events);
-        assert_eq!(
-            native_open_ids(&on.events, "MergeJoin"),
-            Vec::<i32>::new(),
-            "{sql}: {plan}"
-        );
+        let ids = shuffled(&off, "MergeJoin");
+        assert!(!ids.is_empty(), "{sql}: {}", plan_text(&off.table));
+        assert_one_segment(&on, ids[0].0, 1);
         assert_eq!((off.after_close, on.after_close), (0, 0), "{sql}");
     }
 }
@@ -688,19 +675,9 @@ fn shuffle_in_recursive_cte_part_runs_its_workers_in_tiforth() {
 
     let on = fixture.run(CTE_MERGE_JOIN_SQL, true);
     assert_eq!(on.rows.as_ref().unwrap(), &expected);
-    // Each worker's Sorts and MergeJoin open in TiForth, once for each round.
-    for operator in ["Sort", "MergeJoin"] {
-        let native = native_open_ids(&on.events, operator);
-        assert!(native.is_empty(), "{operator}: {:#?}", on.events);
-    }
-    let id = workers[0];
-    assert_eq!(
-        tiforth_opens(&on.events, id),
-        plan_opens(&off.events, id),
-        "{:#?}",
-        on.events
-    );
-    assert_eq!(on.after_close, 0);
+    // Its segment opens once for each round, not for each worker.
+    let opens = plan_opens(&off.events, shuffle_ids[0]);
+    assert_one_segment(&on, workers[0], opens);
 }
 
 #[test]

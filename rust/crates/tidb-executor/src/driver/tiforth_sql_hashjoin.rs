@@ -16,7 +16,11 @@ use super::members::{
 use super::*;
 use crate::driver::physical_builder::tiforth_route_stats::RouteStats;
 use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
-use crate::driver::physical_builder::tiforth_sql_count::spill_io::NativeSpill;
+use crate::driver::physical_builder::tiforth_sql_count::{
+    sorted_side::{SideSort, SortedSide},
+    spill_io::NativeSpill,
+    SegmentStage,
+};
 use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use crate::tiforth_hashjoin_tcp_probe::Probe;
 use binding::{Algorithm, JoinInput, JoinNode, JoinTemplate, PlannedJoin};
@@ -337,12 +341,16 @@ enum SideInput {
     Native(Box<dyn Executor>),
     /// Its segment's members there, which read the lowest one's child.
     Members(InputMembers),
+    /// A Sort of its segment there, and the members below that.
+    Sorted(Box<SortedSide>),
 }
 
 /// A side of the join, for each of its opens.
 enum Side {
     Native(Arc<Mutex<Reader>>),
     Members(SideMembers),
+    /// Of a MergeJoin in the workers of a Shuffle.
+    Sorted(Box<SortedSide>),
 }
 
 /// The members of the join's segment on one of its sides.
@@ -368,6 +376,7 @@ impl Side {
     ) -> Result<(), ExecError> {
         let side = match self {
             Self::Native(reader) => return lock(reader).open(statement, join, tracker),
+            Self::Sorted(side) => return side.open(statement, join),
             Self::Members(side) => side,
         };
         side.needs_close = true;
@@ -386,6 +395,7 @@ impl Side {
     fn close(&mut self) -> Result<(), ExecError> {
         let side = match self {
             Self::Native(reader) => return lock(reader).close(),
+            Self::Sorted(side) => return side.close(),
             Self::Members(side) => side,
         };
         side.open = None;
@@ -481,6 +491,7 @@ impl PipeOperator<TiForthTypes> for SidePages {
 /// What a side's pipeline reads.
 enum SideReader {
     Native(Arc<Mutex<Reader>>, Arc<SideRows>),
+    /// Or the Sort's below the join.
     Members(SideRead),
 }
 
@@ -767,6 +778,8 @@ pub(in crate::driver::physical_builder) struct LoweredJoin<'a> {
     pub(in crate::driver::physical_builder) join: JoinNode<'a>,
     pub(in crate::driver::physical_builder) planned: &'a PlannedJoin,
     pub(in crate::driver::physical_builder) sides: [Vec<FragmentMember<'a>>; 2],
+    /// The Sorts over them, of a MergeJoin in the workers of a Shuffle.
+    pub(in crate::driver::physical_builder) sorts: [Option<SegmentStage<'a>>; 2],
     pub(in crate::driver::physical_builder) inputs: [Box<dyn Executor>; 2],
     pub(in crate::driver::physical_builder) warnings: Option<Arc<ProbeWarnings>>,
     /// Of the native join.
@@ -776,7 +789,12 @@ pub(in crate::driver::physical_builder) struct LoweredJoin<'a> {
 impl<'a> LoweredJoin<'a> {
     /// The members on its sides.
     pub(in crate::driver::physical_builder) fn side_plans(&self) -> Vec<&'a PhysicalPlan> {
-        self.sides.iter().flatten().map(|(plan, _)| *plan).collect()
+        let mut plans = Vec::new();
+        for (sort, members) in self.sorts.iter().zip(&self.sides) {
+            plans.extend(sort.iter().map(|sort| sort.plan));
+            plans.extend(members.iter().map(|(plan, _)| *plan));
+        }
+        plans
     }
 
     /// Go meters the join it builds: V2's region when the native join here
@@ -808,6 +826,15 @@ impl<'a> LoweredJoin<'a> {
             scope_reads(&mut child, scoped);
             let tasks = self.planned.side_tasks(side);
             let taken = std::mem::take(&mut route);
+            if let Some(sort) = &self.sorts[side] {
+                let (join, edge) = (self.plan, side as u32);
+                let pages = &self.planned.inputs[side].pages;
+                let (sorted, with_sort) = SortedSide::lower(
+                    join, sort, members, child, edge, pages, scoped, state, boundary, taken,
+                )?;
+                route = with_sort;
+                return Ok(SideInput::Sorted(Box::new(sorted)));
+            }
             let (members, with_members) =
                 InputMembers::lower(members, child, tasks, scoped, state, boundary, taken)?;
             route = with_members;
@@ -1016,7 +1043,10 @@ impl SegmentStart {
     /// Next; Go's HashJoins and its UnionExec have workers.
     fn merges(&self) -> bool {
         match self {
-            Self::Join(join) => matches!(join.template, JoinTemplate::Merge(_)),
+            // In a Shuffle's workers it is not in its caller's Next.
+            Self::Join(join) => {
+                matches!(join.template, JoinTemplate::Merge(_)) && !join.is_sorted()
+            }
             Self::Union(_) => false,
         }
     }
@@ -1030,9 +1060,10 @@ impl SegmentStart {
     }
 
     /// For the runs of a segment that opens again: a join's reads share one
-    /// lane.
+    /// lane, but for those of sides that are sorted at once.
     fn reopened(&self) -> ReopenRounds {
         match self {
+            Self::Join(join) if join.is_sorted() => ReopenRounds::with_lanes(self.read_lanes()),
             Self::Join(_) => ReopenRounds::default(),
             Self::Union(union) => ReopenRounds::with_lanes(union.read_lanes()),
         }
@@ -1243,7 +1274,7 @@ impl SegmentJoin {
         for (input, child) in planned.inputs.iter().zip(&inputs) {
             let reads = match child {
                 SideInput::Native(child) => !input.members && input.reads(child.as_ref()),
-                SideInput::Members(_) => input.members,
+                SideInput::Members(_) | SideInput::Sorted(_) => input.members,
             };
             if !reads {
                 return Err(ExecError::internal("TiForth HashJoin input schema mismatch").into());
@@ -1284,9 +1315,18 @@ impl SegmentJoin {
             let (builds, build_tasks) = (side == build, tasks.build_tasks.get());
             let mut child = match child {
                 SideInput::Native(child) => child,
+                SideInput::Sorted(sorted) => {
+                    let JoinTemplate::Merge(template) = &template else {
+                        return Err(failed("a HashJoin has a sorted side".to_owned()));
+                    };
+                    let split = template.split([BuildSide::Left, BuildSide::Right][side]);
+                    let sorted = sorted.split_for(&split);
+                    let sorted = sorted.map_err(|error| failed(error.to_string()))?;
+                    return Ok(Side::Sorted(Box::new(sorted)));
+                }
                 SideInput::Members(members) => {
                     let init_cap = members.init_cap();
-                    return Side::Members(SideMembers {
+                    return Ok(Side::Members(SideMembers {
                         id: input.id,
                         members,
                         chunks: chunks_over_members(
@@ -1297,21 +1337,21 @@ impl SegmentJoin {
                         ),
                         open: None,
                         needs_close: false,
-                    });
+                    }));
                 }
             };
             scope_reads(&mut child, scoped);
             let chunks = side_chunks(builds, planned.algorithm, build_tasks, meta);
-            Side::Native(Arc::new(Mutex::new(Reader {
+            Ok(Side::Native(Arc::new(Mutex::new(Reader {
                 id: input.id,
                 pages: input.pages.clone(),
                 native: Source::new(child, chunks, boundary, side as u32),
                 chunk_tracker: None,
                 max_chunk_size: meta.max_chunk_size(),
                 needs_close: false,
-            })))
+            }))))
         };
-        let sides = [make_side(0, left), make_side(1, right)];
+        let sides = [make_side(0, left)?, make_side(1, right)?];
         let ids = planned.inputs.each_ref().map(|input| input.id);
         eprintln!(
             "HASHJOIN binding id={id} left={} right={} build={} {}",
@@ -1403,6 +1443,13 @@ struct SegmentJoin {
 }
 
 impl SegmentJoin {
+    /// Whether Sorts split its inputs among its tasks.
+    fn is_sorted(&self) -> bool {
+        self.sides
+            .iter()
+            .all(|side| matches!(side, Side::Sorted(_)))
+    }
+
     /// Opens both children, before either is read, as Go's joins open
     /// theirs; after a reopened join's round renewed its readers' scope.
     fn open(&mut self) -> Result<(), ExecError> {
@@ -1423,11 +1470,12 @@ impl SegmentJoin {
     /// native executors take at their first Next.
     fn begin(&mut self) {
         for side in &mut self.sides {
-            if let Side::Members(SideMembers {
-                open: Some(open), ..
-            }) = side
-            {
-                open.members.begin_next(InputMeter::uncounted());
+            match side {
+                Side::Members(SideMembers {
+                    open: Some(open), ..
+                }) => open.members.begin_next(InputMeter::uncounted()),
+                Side::Sorted(side) => side.begin(),
+                Side::Native(_) | Side::Members(_) => {}
             }
         }
     }
@@ -1440,14 +1488,29 @@ impl SegmentJoin {
         rows: &Arc<SideRows>,
     ) -> Result<Option<SidePipes>, ExecError> {
         let schema = self.inputs[side].1.clone();
-        let Side::Members(members) = &mut self.sides[side] else {
-            return Ok(None);
+        let members = match &mut self.sides[side] {
+            Side::Native(_) => return Ok(None),
+            Side::Members(members) => members,
+            Side::Sorted(sorted) => {
+                let feed = sorted.feed(&self.statement)?;
+                return Ok(Some(SidePipes {
+                    sort: Some(feed.sort),
+                    pipes: feed.pipes,
+                    pages: Arc::new(SidePages {
+                        schema,
+                        rows: rows.clone(),
+                    }),
+                    failure: feed.failure,
+                    meters: Vec::new(),
+                }));
+            }
         };
         let open = members
             .open
             .as_mut()
             .ok_or_else(|| ExecError::internal("a TiForth HashJoin side is not open"))?;
         Ok(Some(SidePipes {
+            sort: None,
             pipes: open.members.take_pipes(),
             pages: Arc::new(SidePages {
                 schema,
@@ -1511,6 +1574,8 @@ impl SegmentJoin {
                         None => ChargedRows::FirstPage(AtomicBool::new(false)),
                     },
                     Side::Native(_) => ChargedRows::FirstPage(AtomicBool::new(false)),
+                    // A MergeJoin's: not V2.
+                    Side::Sorted(_) => ChargedRows::All,
                 },
             })
         });
@@ -1531,6 +1596,7 @@ impl SegmentJoin {
                 Side::Members(SideMembers {
                     open: Some(open), ..
                 }) => SideReader::Members(open.side_read()),
+                Side::Sorted(side) => SideReader::Members(side.read()?),
                 Side::Members(_) => {
                     return Err(ExecError::internal("a TiForth HashJoin side is not open"))
                 }
@@ -1540,7 +1606,9 @@ impl SegmentJoin {
                 reader,
                 memory: memory.clone(),
                 scope: host.reader_scope().clone(),
-                required: (self.limits_probe && side == probe).then(|| self.required.clone()),
+                // A Sort reads all of its input.
+                required: (self.limits_probe && side == probe && !self.is_sorted())
+                    .then(|| self.required.clone()),
             })
         };
         let build_read = Arc::new(Mutex::new(read(build)?));
@@ -1684,6 +1752,8 @@ struct HashReads {
 
 /// The members on a side of a join as its run takes them, for one open.
 struct SidePipes {
+    /// Of a sorted side: its input goes there first, and `pipes` are above it.
+    sort: Option<SideSort>,
     /// From the lowest up.
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
     /// The last pipe.
@@ -1767,7 +1837,9 @@ impl JoinFeed {
     ) -> Result<JoinProbe, ArrowError> {
         match self.reads {
             JoinReads::Hash(reads) => self.sides.hash(reads, host, context).await,
-            JoinReads::Merge(template, reads) => self.sides.merge(&template, reads, host),
+            JoinReads::Merge(template, reads) => {
+                self.sides.merge(&template, reads, host, context).await
+            }
         }
     }
 }
@@ -1825,14 +1897,48 @@ impl JoinSides {
         (sides, meters)
     }
 
+    /// The rows `reads` read of each side of a MergeJoin, sorted by `sorts`
+    /// where Sorts split them. Both sides are then read at once, as a Shuffle
+    /// reads its data sources.
+    async fn merged_sources(
+        sorts: [Option<SideSort>; 2],
+        reads: [Arc<Mutex<JoinRead>>; 2],
+        host: &RunHost,
+        context: &Arc<TaskContext<TiForthTypes>>,
+    ) -> Result<[SharedSourceOp<TiForthTypes>; 2], ArrowError> {
+        let [first, second] =
+            reads.map(|read| host.input::<TiForthTypes>("tidb-mergejoin-reader", read));
+        Ok(match sorts {
+            [Some(first_sort), Some(second_sort)] => {
+                host.read_in_parallel();
+                first.read_to_end();
+                second.read_to_end();
+                let sorted = futures::try_join!(
+                    first_sort.run(first, host, context),
+                    second_sort.run(second, host, context),
+                )?;
+                sorted.into()
+            }
+            [None, None] => [first, second],
+            _ => {
+                return Err(ArrowError::host(
+                    "one side of a TiForth MergeJoin is sorted",
+                ))
+            }
+        })
+    }
+
     /// Both channels of a MergeJoin, which reads a side when it needs its
     /// next page, as Go's reads its children in its Next.
-    fn merge(
-        self,
+    async fn merge(
+        mut self,
         template: &MergeJoinTemplate,
         reads: [Arc<Mutex<JoinRead>>; 2],
         host: &RunHost,
+        context: &Arc<TaskContext<TiForthTypes>>,
     ) -> Result<JoinProbe, ArrowError> {
+        let sorts = (self.members.each_mut()).map(|side| side.as_mut()?.sort.take());
+        let sources = Self::merged_sources(sorts, reads, host, context).await?;
         let statement = host.statement();
         let requested = self.spill_requested(statement);
         let spill = self.spill.clone().map(|service| MergeJoinSpill {
@@ -1846,11 +1952,10 @@ impl JoinSides {
         let children = [self.build, 1 - self.build];
         let channels = children
             .into_iter()
-            .zip(reads.into_iter().zip(sides))
-            .map(|(child, (read, mut pipes))| {
+            .zip(sources.into_iter().zip(sides))
+            .map(|(child, (source, mut pipes))| {
                 let side = [BuildSide::Left, BuildSide::Right][child];
                 pipes.push(join.port(side));
-                let source = host.input::<TiForthTypes>("tidb-mergejoin-reader", read);
                 RunChannel {
                     source: join.gate(side, source),
                     pipes,

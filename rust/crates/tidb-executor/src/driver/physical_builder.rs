@@ -134,6 +134,9 @@ mod tiforth_integer_branch_tests;
 #[path = "tiforth_shuffle_tests.rs"]
 mod tiforth_shuffle_tests;
 #[cfg(all(test, feature = "tiforth"))]
+#[path = "tiforth_shuffle_join_tests.rs"]
+mod tiforth_shuffle_join_tests;
+#[cfg(all(test, feature = "tiforth"))]
 #[path = "tiforth_shuffle_stream_agg_tests.rs"]
 mod tiforth_shuffle_stream_agg_tests;
 #[cfg(all(test, feature = "tiforth"))]

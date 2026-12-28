@@ -38,6 +38,7 @@ use tidb_executor_sortexec::{
 use tidb_expr::tiforth_binding::field_type;
 use tidb_memory::{ArcAction, Tracker};
 use tiforth_memory::HostMemory;
+use tiforth_operator::merge_join::MergeJoinSplit;
 use tiforth_operator::ordering::sort::Sort;
 use tiforth_operator::ordering::topn::{TopN, TopNCount};
 use tiforth_operator::ordering::{
@@ -433,6 +434,15 @@ impl StageSort {
             output,
             split,
         })
+    }
+
+    /// It for an execution, as a side of the join that `split` is of.
+    pub(super) fn split_for(self, split: &MergeJoinSplit) -> Result<Self, OrderingError> {
+        let operator = match self.operator {
+            Operator::Sort(sort) => Operator::Sort(sort.partitioned_for(split)?),
+            Operator::TopN(_) => return Err(OrderingError::Protocol("a TopN is not split")),
+        };
+        Ok(Self { operator, ..self })
     }
 
     /// Of its input's pages.

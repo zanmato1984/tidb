@@ -26,14 +26,14 @@ fn compare(fixture: &Fixture, sql: &str, shuffles: usize) -> (Vec<String>, Run) 
     )
 }
 
-fn sorted(run: &Run) -> Result<Vec<String>, String> {
+pub(super) fn sorted(run: &Run) -> Result<Vec<String>, String> {
     let mut rows = run.rows.clone()?;
     rows.sort();
     Ok(rows)
 }
 
 /// The `open_plan` events of `node`, an operator and its engine.
-fn opens(run: &Run, node: &str) -> usize {
+pub(super) fn opens(run: &Run, node: &str) -> usize {
     let opened = |event: &&String| {
         let plan = event.strip_prefix("open_plan ");
         plan.and_then(|plan| plan.split_once(' '))

@@ -143,7 +143,13 @@ pub(super) struct Kept(&'static std::thread::LocalKey<std::cell::Cell<usize>>);
 thread_local! {
     static NATIVE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static HOST_UNIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What a test puts around the native input of each side of a join.
+    pub(super) static SIDE_INPUT: std::cell::RefCell<Option<WrapSide>> =
+        const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(all(test, feature = "tiforth"))]
+pub(super) type WrapSide = Box<dyn Fn(usize, Box<dyn Executor>) -> Box<dyn Executor>>;
 
 #[cfg(all(test, feature = "tiforth"))]
 impl Kept {
@@ -220,6 +226,19 @@ fn input_mut(plan: &mut PhysicalPlan) -> &mut PhysicalPlan {
     match plan {
         PhysicalPlan::ShuffleReceiver(receiver) => &mut receiver.data_source,
         plan => &mut plan.base_mut().children_mut()[0],
+    }
+}
+
+/// Whether the Shuffle `plan` splits two data sources: the planner gives a
+/// MergeJoin's two Sorts to one.
+#[cfg(feature = "tiforth")]
+fn is_shuffled_join(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::Shuffle(shuffle) => {
+            shuffle.by_item_arrays.len() == 2
+                && matches!(plan.children(), [PhysicalPlan::MergeJoin(_)])
+        }
+        _ => false,
     }
 }
 
@@ -635,6 +654,25 @@ struct Open {
     /// it starts over one ([`CHAIN_CUTS`]).
     cut: Option<&'static str>,
     lanes: Lanes,
+}
+
+/// What the cut made of a Shuffle over a MergeJoin.
+#[cfg(feature = "tiforth")]
+enum Shuffled {
+    /// Its segment.
+    Bound(Open),
+    /// It stays native; the segments of its data sources are closed.
+    Closed,
+    /// And they are not visited yet.
+    Unvisited,
+}
+
+/// The members a side of a Shuffle's MergeJoin has over its data source, from
+/// the lowest up, and what the top one hands the join.
+#[cfg(feature = "tiforth")]
+struct SortedSide {
+    members: Vec<Member>,
+    output: Option<tiforth_sql_projection::MemberOutput>,
 }
 
 /// Where the root of an [`Open`] stands to a Shuffle among its members.
@@ -1282,8 +1320,17 @@ impl Cutter<'_> {
         context: Context,
     ) -> Result<Option<Open>, DriverError> {
         let below = self.descend(context);
+        let joins = is_shuffled_join(plan);
         let lanes = self.lanes_of(plan);
-        if let Some(lanes) = lanes {
+        let mut sources_closed = false;
+        if let (Some(lanes), true) = (lanes, joins) {
+            match self.visit_shuffled_join(plan, lanes, context)? {
+                Shuffled::Bound(open) => return Ok(Some(open)),
+                Shuffled::Closed => sources_closed = true,
+                Shuffled::Unvisited => {}
+            }
+        } else if let Some(lanes) = lanes {
+            sources_closed = true;
             let mut source = match receiver_mut(&mut plan.base_mut().children_mut()[0]) {
                 Some(source) => self.visit(source, below)?,
                 None => None,
@@ -1296,8 +1343,8 @@ impl Cutter<'_> {
                 self.close(root, open);
             }
         }
-        // The data source is decided.
-        let outer = self.source_closed.replace(lanes.is_some());
+        // Whether the data sources are decided.
+        let outer = self.source_closed.replace(sources_closed);
         let visited = (plan.base_mut().children_mut().iter_mut())
             .try_for_each(|worker| self.visit_closed(worker, below));
         self.source_closed.set(outer);
@@ -1323,12 +1370,182 @@ impl Cutter<'_> {
             return None;
         };
         let decides = !self.deferred && self.inputs.switch;
-        // The planner gives a MergeJoin's two Sorts to one Shuffle.
         let splits = shuffle.splitter_type == PartitionSplitterType::Hash
-            && shuffle.by_item_arrays.len() == 1;
+            && (shuffle.by_item_arrays.len() == 1 || is_shuffled_join(plan));
         (decides && splits)
             .then(|| NonZeroUsize::new(shuffle.concurrency))
             .flatten()
+    }
+
+    /// [`Self::visit_shuffle`] for the Shuffle `plan` of `workers` workers, each
+    /// a MergeJoin over two Sorts: the join starts a segment, whose sides are
+    /// the Sorts, the receivers and the members of the segments the data
+    /// sources root. Each Sort splits its side among the join's tasks, by one
+    /// hash of both sides' keys.
+    fn visit_shuffled_join(
+        &self,
+        plan: &mut PhysicalPlan,
+        workers: NonZeroUsize,
+        context: Context,
+    ) -> Result<Shuffled, DriverError> {
+        let join = &mut plan.base_mut().children_mut()[0];
+        let Some(operator) = Operator::of_join(join) else {
+            return Ok(Shuffled::Unvisited);
+        };
+        let tasks = match self.decide_join(join, operator, context)? {
+            Decision::Bound {
+                member:
+                    Member {
+                        bound: BoundMember::Join(native),
+                        ..
+                    },
+                ..
+            } => native.shuffle_tasks(workers),
+            _ => return Ok(Shuffled::Unvisited),
+        };
+        let below = Context::on_join_lane(context);
+        let mut cut = None;
+        let mut sides = Vec::with_capacity(2);
+        for sort in join.base_mut().children_mut() {
+            let Some(source) = receiver_mut(sort) else {
+                return Ok(Shuffled::Unvisited);
+            };
+            let mut open = self.visit(source, below)?;
+            // The Sort takes its input on the tasks it comes on.
+            let apart = |open: &mut Open| {
+                let cause = open.side_cut(open.input_tasks());
+                cut = cut.or(cause.and_then(|cause| open.recorded(cause)).or(open.cut));
+                cause.is_some()
+            };
+            if let Some(open) = open.take_if(apart) {
+                self.close(source, open);
+            }
+            sides.push(open);
+        }
+        let mut sorted = Vec::with_capacity(2);
+        for (side, source) in sides.iter_mut().enumerate() {
+            sorted.push(self.sort_side(plan, side, tasks, source)?);
+        }
+        let bound = match <[_; 2]>::try_from(sorted) {
+            Ok([Some(left), Some(right)]) => {
+                let outputs = [left.output.clone(), right.output.clone()];
+                let join = only_child(plan)?;
+                let (bound, _) = tiforth_routes::noted(|| self.bind_join(join, context, outputs));
+                bound?.map(|join| (join.shuffled(tasks), [left, right]))
+            }
+            _ => None,
+        };
+        let Some((join, sorted)) = bound else {
+            let sorts = plan.base_mut().children_mut()[0].base_mut().children_mut();
+            for (sort, open) in sorts.iter_mut().zip(sides) {
+                if let Some((source, open)) = receiver_mut(sort).zip(open) {
+                    self.close(source, open);
+                }
+            }
+            return Ok(Shuffled::Closed);
+        };
+        let below = sides.into_iter().map(|open| open.map(|open| open.members));
+        let sides = below.zip(sorted).map(|(below, sorted)| {
+            let mut members = below.unwrap_or_default();
+            members.extend(sorted.members);
+            members
+        });
+        let node = only_child(plan)?;
+        let output = join.output(&meta(self.ctx, node, plan_schema(node)?));
+        let mut open = Open {
+            members: Vec::new(),
+            sides: sides.collect(),
+            branches: Vec::new(),
+            reopen: context.reopen,
+            output: None,
+            cut,
+            lanes: Lanes::None,
+        };
+        let member = |plan: &PhysicalPlan, bound| Member {
+            plan_id: plan.id(),
+            bound,
+        };
+        open.push(
+            member(node, BoundMember::Join(Box::new(join))),
+            output.clone(),
+        );
+        open.push(
+            member(plan, BoundMember::Shuffle(Some(workers.get()))),
+            output,
+        );
+        open.lanes = Lanes::Above;
+        Ok(Shuffled::Bound(open))
+    }
+
+    /// The receiver and the Sort on the side `side` of the MergeJoin in the
+    /// workers of the Shuffle `plan`, over `source`, the segment its data
+    /// source roots, if any: the Sort splits its rows among `tasks` tasks.
+    /// `None` where one stays out.
+    fn sort_side(
+        &self,
+        plan: &PhysicalPlan,
+        side: usize,
+        tasks: NonZeroUsize,
+        source: &Option<Open>,
+    ) -> Result<Option<SortedSide>, DriverError> {
+        let (PhysicalPlan::Shuffle(shuffle), Some(sort)) =
+            (plan, only_child(plan)?.children().get(side))
+        else {
+            return Ok(None);
+        };
+        let receiver = only_child(sort)?;
+        let input = meta(self.ctx, receiver, executor_schema(receiver)?);
+        // The Sort stands over the members of `source`, which stay there.
+        let input_tasks = source.as_ref().map(Open::input_tasks);
+        let declared = match source {
+            Some(open) => open.output.clone(),
+            None => tiforth_sql_projection::MemberOutput::of_input(
+                input.schema(),
+                input.ret_field_types(),
+            ),
+        };
+        let keys = &shuffle.by_item_arrays[side];
+        let (Some(declared), Some(keys)) = (declared, self.split_columns(keys, &input)?) else {
+            return Ok(None);
+        };
+        let PhysicalPlan::Sort(_) = sort else {
+            return Ok(None);
+        };
+        let order = self.sort_keys(sort, &input)?;
+        let schema = executor_schema(sort)?;
+        // The execution takes the split of its join instead of this one.
+        let lanes = (tasks.get() > 1).then_some((&keys[..], tasks));
+        let input_tasks = input_tasks.unwrap_or(NonZeroUsize::MIN);
+        let (bound, _) = tiforth_routes::noted(|| {
+            tiforth_sort::plan_over(sort, &schema, &order, &input, &declared, input_tasks, lanes)
+        });
+        Ok(bound.map(|(stage, output)| SortedSide {
+            members: vec![
+                Member {
+                    plan_id: receiver.id(),
+                    bound: BoundMember::Shuffle(None),
+                },
+                Member {
+                    plan_id: sort.id(),
+                    bound: BoundMember::Stage(stage),
+                },
+            ],
+            output: Some(output),
+        }))
+    }
+
+    /// The columns of `input` that the keys `keys` of a Shuffle are.
+    fn split_columns(
+        &self,
+        keys: &[Expression],
+        input: &ExecutorMeta,
+    ) -> Result<Option<Vec<usize>>, DriverError> {
+        let keys = self.expressions(keys, input.schema())?;
+        let slot = |key: &Expression| match key {
+            Expression::Column(column) => usize::try_from(column.index).ok(),
+            _ => None,
+        };
+        Ok(keys.iter().map(slot).collect())
     }
 
     /// The Shuffle `plan` of `lanes` workers, and those, over `source`, the
@@ -1384,12 +1601,7 @@ impl Cutter<'_> {
         let PhysicalPlan::Shuffle(shuffle) = plan else {
             return Ok(false);
         };
-        let keys = self.expressions(&shuffle.by_item_arrays[0], input.schema())?;
-        let slot = |key: &Expression| match key {
-            Expression::Column(column) => usize::try_from(column.index).ok(),
-            _ => None,
-        };
-        let Some(keys) = keys.iter().map(slot).collect() else {
+        let Some(keys) = self.split_columns(&shuffle.by_item_arrays[0], input)? else {
             return Ok(false);
         };
         let shuffle = |plan: &PhysicalPlan, workers| Member {
@@ -2269,7 +2481,7 @@ impl Cutter<'_> {
             let mut node = &mut node.base_mut().children_mut()[side];
             node.base_mut().tiforth = TiForthMark::Member { root: root_id };
             for _ in 1..count {
-                node = &mut node.base_mut().children_mut()[0];
+                node = input_mut(node);
                 node.base_mut().tiforth = TiForthMark::Member { root: root_id };
             }
         }
@@ -2603,6 +2815,11 @@ pub(super) fn lower(
         Some((start, above))
     });
     if let Some((start, above)) = over_start {
+        for (&plan, member) in nodes.iter().zip(&segment.members) {
+            if let BoundMember::Shuffle(Some(workers)) = member.bound {
+                register_workers(plan, workers, ctx, state);
+            }
+        }
         let join = start.lower(segment, lowest, catalog, ctx, state)?;
         return tiforth_sql_projection::hashjoin::lower(
             join,
@@ -2670,20 +2887,8 @@ pub(super) fn lower(
             BoundMember::Join(_) | BoundMember::Union(_) => {}
             BoundMember::Shuffle(workers) => {
                 above.unwrap_or(&mut members).push((plan, None));
-                if let (Some(workers), false) = (*workers, state.untraced) {
-                    register_concurrency_info(ctx, plan, "ShuffleConcurrency", workers);
-                    // Each of its workers has an executor of its own for
-                    // every node down to the receiver; the segment's members
-                    // count one.
-                    let below = nodes.iter().skip_while(|node| node.id() != plan.id());
-                    for node in below.skip(1) {
-                        for _ in 1..workers {
-                            state.covered_stats(node.id());
-                        }
-                        if matches!(node, PhysicalPlan::ShuffleReceiver(_)) {
-                            break;
-                        }
-                    }
+                if let Some(workers) = *workers {
+                    register_workers(plan, workers, ctx, state);
                 }
             }
         }
@@ -2711,6 +2916,29 @@ pub(super) fn lower(
         state,
         reopen,
     )
+}
+
+/// Reports the `workers` workers of the Shuffle `plan`. Each has an executor of
+/// its own for every node down to the receivers; the segment's members count
+/// one.
+#[cfg(feature = "tiforth")]
+fn register_workers(
+    plan: &PhysicalPlan,
+    workers: usize,
+    ctx: &crate::StmtContext,
+    state: &BuildState,
+) {
+    if state.untraced {
+        return;
+    }
+    register_concurrency_info(ctx, plan, "ShuffleConcurrency", workers);
+    let mut nodes: Vec<&PhysicalPlan> = plan.children().iter().collect();
+    while let Some(node) = nodes.pop() {
+        for _ in 1..workers {
+            state.covered_stats(node.id());
+        }
+        nodes.extend(node.children());
+    }
 }
 
 /// What a segment over several native inputs starts with.
@@ -2743,11 +2971,21 @@ impl<'a> Start<'a> {
     }
 }
 
-/// The members of `segment` on the side `side` of `plan`, the join or the
-/// UnionAll it starts with, the top one first, and the native input of the
-/// lowest, or of `plan`, built for `ctx`.
+/// A side of a segment's join or UnionAll as it is lowered.
 #[cfg(feature = "tiforth")]
-#[allow(clippy::type_complexity)]
+struct LoweredSide<'a> {
+    /// The Sort over `members`, of a MergeJoin in the workers of a Shuffle.
+    sort: Option<tiforth_sql_count::SegmentStage<'a>>,
+    /// The top one first.
+    members: Vec<tiforth_sql_projection::FragmentMember<'a>>,
+    /// The native input of the lowest one.
+    input: Box<dyn Executor>,
+}
+
+/// The members of `segment` on the side `side` of `plan`, the join or the
+/// UnionAll it starts with, and the native input of the lowest, or of `plan`,
+/// built for `ctx`.
+#[cfg(feature = "tiforth")]
 fn lower_side<'a>(
     segment: &'a Segment,
     plan: &'a PhysicalPlan,
@@ -2755,27 +2993,52 @@ fn lower_side<'a>(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     state: &mut BuildState,
-) -> Result<
-    (
-        Vec<tiforth_sql_projection::FragmentMember<'a>>,
-        Box<dyn Executor>,
-    ),
-    DriverError,
-> {
+) -> Result<LoweredSide<'a>, DriverError> {
     let internal =
         |message: &str| DriverError::from(crate::ExecError::internal(message.to_owned()));
     let nodes = segment.side_nodes(plan, side)?;
     let members = segment.sides.get(side).map_or(&[][..], Vec::as_slice);
-    let members = Segment::fragment_of(&nodes, members)
+    let (sort, below) = match (nodes.split_first(), members.split_first()) {
+        (
+            Some((&plan, nodes)),
+            Some((
+                Member {
+                    bound: BoundMember::Stage(planned),
+                    ..
+                },
+                members,
+            )),
+        ) => {
+            let above = Vec::new();
+            let sort = tiforth_sql_count::SegmentStage {
+                plan,
+                planned,
+                above,
+            };
+            (Some(sort), (nodes, members))
+        }
+        _ => (None, (&nodes[..], members)),
+    };
+    let members = Segment::fragment_of(below.0, below.1)
         .ok_or_else(|| internal("a side of a TiForth segment holds an unsupported member"))?;
     let mut input = plan
         .children()
         .get(side)
         .ok_or_else(|| internal("a TiForth segment has no child on a side"))?;
-    for node in nodes {
-        input = only_child(node)?;
+    for node in &nodes {
+        input = input_of(node)?;
     }
-    Ok((members, build_with_state(input, catalog, ctx, state)?))
+    let input = build_with_state(input, catalog, ctx, state)?;
+    #[cfg(test)]
+    let input = SIDE_INPUT.with_borrow(|wrap| match wrap {
+        Some(wrap) => wrap(side, input),
+        None => input,
+    });
+    Ok(LoweredSide {
+        sort,
+        members,
+        input,
+    })
 }
 
 /// The UnionAll `plan` of `segment`, bound as `bound`, as
@@ -2791,7 +3054,8 @@ fn lower_union<'a>(
 ) -> Result<LoweredUnion<'a>, DriverError> {
     let mut branches = Vec::with_capacity(plan.children().len());
     for index in 0..plan.children().len() {
-        branches.push(lower_side(segment, plan, index, catalog, ctx, state)?);
+        let side = lower_side(segment, plan, index, catalog, ctx, state)?;
+        branches.push((side.members, side.input));
     }
     Ok(LoweredUnion {
         plan,
@@ -2832,14 +3096,14 @@ fn lower_join<'a>(
         };
         lower_side(segment, plan, index, catalog, ctx, state)
     };
-    let (left_members, left) = side(0)?;
-    let (right_members, right) = side(1)?;
+    let (left, right) = (side(0)?, side(1)?);
     Ok(LoweredJoin {
         plan,
         join,
         planned,
-        sides: [left_members, right_members],
-        inputs: [left, right],
+        sorts: [left.sort, right.sort],
+        sides: [left.members, right.members],
+        inputs: [left.input, right.input],
         warnings,
         meta: meta(ctx, plan, plan_schema(plan)?),
     })
