@@ -263,6 +263,7 @@ impl FunctionClass for SetVarFunctionClass {
             new_base_builtin_func_with_tp(ctx, "setvar", args, arg_tp, &[EvalType::String, arg_tp])?;
         let flen = type_of(&bf.args[1]).flen();
         bf.tp.set_flen_under_limit(flen);
+        bf.sig = crate::builtin::SigFields::UserVariable { write: true };
         Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::setvar)))
     }
 }
@@ -310,6 +311,7 @@ impl FunctionClass for GetVarFunctionClass {
                 }
             }
         }
+        bf.sig = crate::builtin::SigFields::UserVariable { write: false };
         Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::getvar)))
     }
 }

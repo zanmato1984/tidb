@@ -90,6 +90,13 @@ impl NextIoAcc {
         self.in_cells.fetch_add(calc_cell_count(rows, cols), Ordering::Relaxed);
     }
 
+    /// Adds what the children reported into `other` on behalf of this
+    /// `Next` (work done for it on another accumulator).
+    pub fn absorb(&self, other: &NextIoAcc) {
+        self.in_rows.fetch_add(other.in_rows(), Ordering::Relaxed);
+        self.in_cells.fetch_add(other.in_cells(), Ordering::Relaxed);
+    }
+
     /// The rows the children returned.
     #[must_use]
     pub fn in_rows(&self) -> i64 {
