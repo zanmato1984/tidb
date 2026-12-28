@@ -2126,13 +2126,14 @@ impl Cutter<'_> {
             _ => None,
         };
         let bound = tiforth_sort::plan_over(plan, &schema, &keys, input, declared, tasks, lanes);
-        let Some((stage, output)) = bound else {
+        let Some((stage, _)) = bound else {
             return Ok(Join::Cut("segment.chain_declaration"));
         };
+        let output = self.aggregate_output(plan, &stage)?;
         Ok(Join::Chained(Bound {
             member: BoundMember::Stage(stage),
             join: true,
-            output: Some(output),
+            output,
             cut: None,
         }))
     }

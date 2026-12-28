@@ -86,16 +86,45 @@ fn fetch_traced(
     json!({"rows":rows,"warnings":warnings})
 }
 
-/// The fractional digits a product cell stores: TiForth keeps Go's 31 at
-/// most, the native `mul_mysql` every one that fits.
-fn stored_digits(enabled: bool, digits: u8) -> u8 {
-    if enabled {
-        digits.min(31)
-    } else {
-        digits
+// A result scale of zero makes the otherwise hidden fractional digit
+// distinguish the exact i128 path from the rounded nine-word path.
+fn check_i128_boundary() {
+    use tiforth_types::{DecimalIntermediate, DecimalProductStorage};
+    let one = DecimalIntermediate::from_words(false, 1, 0, 0, [1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+    for sign in ["", "-"] {
+        for (tenths, retained) in [(7, 700_000_000), (8, 0)] {
+            let text = format!("{sign}17014118346046923173168730371588410572.{tenths}");
+            let (value, err) = MyDecimal::from_string(text.as_bytes());
+            assert_eq!(err, None);
+            let mut raw = value.to_raw_bytes();
+            raw[2] = 0;
+            let native = Decimal::from_my_decimal(&MyDecimal::from_raw_bytes(raw).unwrap());
+            let (oracle, warning) = native.mul_mysql(&Decimal::from_literal("1"));
+            assert_eq!(warning, None);
+            let expected = oracle.to_chunk_my_decimal_lossy().to_raw_bytes();
+            let words = raw[4..].as_chunks::<4>().0;
+            let left = DecimalIntermediate::from_words(
+                raw[3] != 0,
+                raw[0],
+                raw[1],
+                raw[2],
+                std::array::from_fn(|i| u32::from_ne_bytes(words[i])),
+            )
+            .unwrap();
+            let product = left
+                .multiply_words_with_storage(one, DecimalProductStorage::MulMysql)
+                .unwrap();
+            let (neg, integer, fraction, result, limbs) = product.words().unwrap();
+            let mut got = [0; 40];
+            got[..4].copy_from_slice(&[integer, fraction, result, u8::from(neg)]);
+            for (word, w) in got[4..].as_chunks_mut::<4>().0.iter_mut().zip(limbs) {
+                word.copy_from_slice(&w.to_ne_bytes());
+            }
+            assert_eq!(got, expected, "{text}");
+            assert_eq!(limbs[5], retained);
+        }
     }
 }
-
 #[test]
 #[ignore = "run in separate native and TiForth executor processes"]
 fn product_and_civil_outputs() {
@@ -106,8 +135,8 @@ fn product_and_civil_outputs() {
     let power = |n| format!("1{}", "0".repeat(n));
     let first = "99999999999999998999999999999999999999999999999900000000000000001";
     fixture.setup(&json!({"setup":[
-        "CREATE TABLE factors (a DECIMAL(48,0), b DECIMAL(17,0), c DECIMAL(10,0), d DECIMAL(65,0), e DECIMAL(65,0), f DECIMAL(17,0), g DECIMAL(57,1), h DECIMAL(27,1), i DECIMAL(64,18), j DECIMAL(34,0), k DECIMAL(40,30), l DECIMAL(40,30), m DECIMAL(10,1), n DECIMAL(10,1), p DECIMAL(40,30), q DECIMAL(40,15), r DECIMAL(40,16), s DECIMAL(1,0), t DECIMAL(1,0), u DECIMAL(45,0), v DECIMAL(45,30), w DECIMAL(40,20), x DECIMAL(40,0))",
-        format!("INSERT INTO factors VALUES ({},{},{},{first},{},{},{}.0,{}.0,{}.000000000000000000,{}123,0.{},123456789.{}999,0.5,0.5,0.5,0.5,0.5,1,6,123456789012345678901234567890123456789012345,1.123456789012345678901234567890,0.00000000000000001,{})", "9".repeat(48),"9".repeat(17),"9".repeat(10),power(63),power(16),power(54),power(25),power(45),power(30),"9".repeat(30),"0".repeat(27),power(20)),
+        "CREATE TABLE factors (a DECIMAL(48,0), b DECIMAL(17,0), c DECIMAL(10,0), d DECIMAL(65,0), e DECIMAL(65,0), f DECIMAL(17,0), g DECIMAL(57,1), h DECIMAL(27,1), i DECIMAL(64,18), j DECIMAL(34,0), k DECIMAL(40,30), l DECIMAL(40,30), m DECIMAL(10,1), n DECIMAL(10,1), p DECIMAL(40,30), q DECIMAL(40,15), r DECIMAL(40,16), s DECIMAL(1,0), t DECIMAL(1,0), u DECIMAL(45,0), v DECIMAL(45,30))",
+        format!("INSERT INTO factors VALUES ({},{},{},{first},{},{},{}.0,{}.0,{}.000000000000000000,{}123,0.{},123456789.{}999,0.5,0.5,0.5,0.5,0.5,1,6,123456789012345678901234567890123456789012345,1.123456789012345678901234567890)", "9".repeat(48),"9".repeat(17),"9".repeat(10),power(63),power(16),power(54),power(25),power(45),power(30),"9".repeat(30),"0".repeat(27)),
         "CREATE TABLE filtered (x BIGINT NOT NULL, y BIGINT NOT NULL, a DECIMAL(48,0), b DECIMAL(17,0), p DECIMAL(40,30))",
         format!("INSERT INTO filtered VALUES (1,2,{},{},0.5),(2,1,1,1,0.75),(3,3,NULL,NULL,NULL)", "9".repeat(48), "9".repeat(17)),
         "CREATE TABLE instants (t DATETIME(6))",
@@ -115,6 +144,7 @@ fn product_and_civil_outputs() {
     ]}));
     let mut report = json!({});
 
+    check_i128_boundary();
     // Check the actual cell including the storage scale, working digits,
     // padding and sign. Only the first row survives the selection.
     for (expr, visible, scale) in [
@@ -131,7 +161,7 @@ fn product_and_civil_outputs() {
         assert_eq!(output["rows"].as_array().unwrap().len(), 1, "{sql}");
         let row = &output["rows"][0];
         assert_eq!(row["result"], visible, "{sql}");
-        assert_eq!(row["chunk"][1], stored_digits(enabled, scale), "{sql}");
+        assert_eq!(row["chunk"][1], scale, "{sql}");
         let (left, right) = if expr == "a*b" {
             ("9".repeat(48), "9".repeat(17))
         } else {
@@ -141,13 +171,11 @@ fn product_and_civil_outputs() {
         let (native, warning) =
             Decimal::from_literal(&left).mul_mysql(&Decimal::from_literal(&right));
         assert_eq!(warning, None);
-        if !enabled || expr == "a*b" {
-            assert_eq!(
-                row["chunk"],
-                json!(native.to_chunk_my_decimal_lossy().to_raw_bytes().to_vec()),
-                "{sql}"
-            );
-        }
+        assert_eq!(
+            row["chunk"],
+            json!(native.to_chunk_my_decimal_lossy().to_raw_bytes().to_vec()),
+            "{sql}"
+        );
         report[format!("{expr} where")] = output;
     }
     // The window reads a real product page. Verify its SQL
@@ -157,17 +185,15 @@ fn product_and_civil_outputs() {
     assert_eq!(lag["warnings"], json!([]));
     assert_eq!(lag["rows"].as_array().unwrap().len(), 3);
     assert_eq!(lag["rows"][0], json!({"result": null, "chunk": null}));
-    // TiForth copies the product as Go does, with the zero integer word it
-    // computed. The native LAG materializes the numeric value again, which
-    // removes that word from a proper fraction.
+    // LAG materializes the numeric value again. Unlike Projection's
+    // writer it removes the zero integer word from a proper fraction.
     for (row, expected, limb) in [
         (1, "0.250000000000000000000000000000", 250_000_000u32),
         (2, "0.562500000000000000000000000000", 562_500_000u32),
     ] {
         let mut image = [0u8; 40];
-        let (integer, first) = if enabled { (9, 8) } else { (0, 4) };
-        image[..3].copy_from_slice(&[integer, stored_digits(enabled, 60), 30]);
-        image[first..first + 4].copy_from_slice(&limb.to_le_bytes());
+        image[1..3].copy_from_slice(&[60, 30]);
+        image[4..8].copy_from_slice(&limb.to_le_bytes());
         assert_eq!(lag["rows"][row]["result"], expected);
         assert_eq!(lag["rows"][row]["chunk"], json!(image.to_vec()));
     }
@@ -182,13 +208,6 @@ fn product_and_civil_outputs() {
         format!("{}123{}", power(30), "0".repeat(45))
     } else {
         power(78)
-    };
-    // `w*w` is 1e-34. Go and MySQL keep it for the next factor, 1e20. The
-    // native product is rounded to the 30 digits shown.
-    let tiny = if enabled {
-        "0.000000000000010000000000000000"
-    } else {
-        "0.000000000000000000000000000000"
     };
     let opens = usize::from(enabled);
     for (expr, expected, stored, visible) in [
@@ -216,7 +235,6 @@ fn product_and_civil_outputs() {
         ("p*p*s", quarter, 60, 30),
         ("k*l*s", rounded, 60, 30),
         ("p*p*p", "0.125000000000000000000000000000", 72, 30),
-        ("w*w*x", tiny, 40, 30),
         ("wrapped", product, 0, 0),
     ] {
         let sql = if expr == "wrapped" {
@@ -231,11 +249,7 @@ fn product_and_civil_outputs() {
         assert_eq!(row["result"], expected, "{sql}");
         let raw: Vec<u8> = serde_json::from_value(row["chunk"].clone()).unwrap();
         let raw: [u8; 40] = raw.try_into().unwrap();
-        assert_eq!(
-            &raw[1..3],
-            &[stored_digits(enabled, stored), visible],
-            "{sql}"
-        );
+        assert_eq!(&raw[1..3], &[stored, visible], "{sql}");
         if stored == 0 {
             let (value, warning) = MyDecimal::from_string(expected.as_bytes());
             assert_eq!(warning, None);
@@ -268,16 +282,7 @@ fn product_and_civil_outputs() {
         }
         report[expr] = output;
     }
-    // Go 455ad14a compares the digits it keeps past the 30 shown, so the first
-    // product is not the literal it prints as. The native comparison is by the
-    // shown digits.
-    for (expr, equal) in [
-        (
-            "k*l=123456788.999999999999999999999876544210",
-            i32::from(!enabled),
-        ),
-        ("p*p=q*r", 1),
-    ] {
+    for expr in ["k*l=123456788.999999999999999999999876544210", "p*p=q*r"] {
         let output = fetch(
             &fixture,
             &format!("SELECT {expr} FROM factors"),
@@ -286,7 +291,7 @@ fn product_and_civil_outputs() {
         );
         assert_eq!(
             output,
-            json!({"rows":[{"chunk":null,"result":equal}],"warnings":[]})
+            json!({"rows":[{"chunk":null,"result":1}],"warnings":[]})
         );
         report[expr] = output;
     }
@@ -559,6 +564,124 @@ fn product_keys_have_thirty_fraction_digits() {
         check(
             &format!("SELECT r FROM (SELECT id, {window} AS r FROM {products} x) y ORDER BY id"),
             json!(rows),
+        );
+    }
+}
+
+// One statement can compute an expression twice, and TiForth and the native
+// engine can each compute it once: a node with a function that TiForth does not
+// have, such as LIKE, is native, and so are the keys of an IndexHashJoin. Both
+// must give one value, in both modes.
+#[test]
+fn an_expression_computed_twice_is_equal_to_itself() {
+    let mut fixture = Fixture::new();
+    fixture.setup(&json!({"setup":[
+        "CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(38,18), qty DECIMAL(38,18))",
+        "INSERT INTO t VALUES (1,1.234567890123456789,2.000000000000000001),(2,3.141592653589793238,1.000000000000000007),(3,10.5,2.0),(4,2.718281828459045235,1.414213562373095049)"
+    ]}));
+    let enabled = (fixture.ctx(&Value::Null).statement_memory()).tiforth_enabled();
+    let check = |sql: &str, expected: Value| {
+        decimal_aggregate(&fixture, &Value::Null, sql, expected, None);
+    };
+    for expr in [
+        "price*qty",
+        "price/3",
+        "price/qty",
+        "price*1.5",
+        "price*2",
+        "price*qty*qty",
+        "price*qty/7",
+        "price/3*qty",
+        "price/3/7",
+        "qty/id",
+        "price*price/qty",
+        "CAST(price AS DOUBLE)*qty",
+        "price*id",
+        "-price*qty",
+        "IF(id>1,price*qty,price)",
+        "CAST(price*qty AS DECIMAL(65,30))",
+        "COALESCE(price*qty,0)",
+        "price*qty*100000000",
+    ] {
+        let computed = format!("SELECT id, price, qty, {expr} AS v");
+        for (rows, filter) in [
+            ("FROM t ORDER BY id LIMIT 10", ""),
+            ("FROM t ORDER BY id LIMIT 10", " AND id LIKE '%'"),
+            ("FROM t WHERE id LIKE '%' ORDER BY id LIMIT 10", ""),
+            ("FROM t ORDER BY price LIMIT 10", ""),
+            (", ROW_NUMBER() OVER (ORDER BY id) r FROM t", ""),
+            (", ROW_NUMBER() OVER (ORDER BY price) r FROM t", ""),
+        ] {
+            check(
+                &format!("SELECT COUNT(*) FROM ({computed} {rows}) x WHERE v = {expr}{filter}"),
+                json!([["4"]]),
+            );
+        }
+        // A native join refuses a key with more than 30 fraction digits, which
+        // a quotient has.
+        if !enabled && expr.contains('/') {
+            continue;
+        }
+        check(
+            &format!(
+                "SELECT COUNT(*) FROM t JOIN ({computed} FROM t) x ON t.id = x.id WHERE v = {}",
+                ["price", "qty", "id"]
+                    .iter()
+                    .fold(expr.to_owned(), |text, name| {
+                        text.replace(name, &format!("t.{name}"))
+                    })
+            ),
+            json!([["4"]]),
+        );
+    }
+    let products = "(SELECT id, price*qty v FROM t)";
+    let ids = |last: i32| json!((1..=last).map(|id| [id.to_string()]).collect::<Vec<_>>());
+    check(
+        &format!(
+            "SELECT id FROM {products} a WHERE NOT EXISTS (SELECT 1 FROM {products} b WHERE b.v < a.v)"
+        ),
+        ids(1),
+    );
+    check(
+        &format!("SELECT COUNT(*) FROM {products} a, {products} b WHERE a.v <> b.v"),
+        json!([["12"]]),
+    );
+    // The sums of the products in exact arithmetic, rounded to 30 digits.
+    check(
+        "SELECT id, SUM(price*qty) OVER (ORDER BY id) FROM t",
+        json!([
+            ["1", "2.469135780246913579234567890123"],
+            ["2", "5.610728433836706839225716465252"],
+            ["3", "26.610728433836706839225716465252"],
+            ["4", "30.454959461995823664118930611698"]
+        ]),
+    );
+    for order in ["id", "price"] {
+        let window = format!(
+            "(SELECT id, price, qty, price*qty v, ROW_NUMBER() OVER (ORDER BY {order}) r FROM t) x"
+        );
+        check(
+            &format!("SELECT id FROM {window} WHERE v = price*qty ORDER BY id"),
+            ids(4),
+        );
+        // A Selection hands up the rows of a Window by the names of its schema.
+        check(
+            &format!("SELECT id FROM {window} WHERE v > 20"),
+            json!([["3"]]),
+        );
+        check(
+            &format!("SELECT id, v = price*qty FROM {window} ORDER BY id"),
+            json!((1..=4)
+                .map(|id| [id.to_string(), "1".to_owned()])
+                .collect::<Vec<_>>()),
+        );
+    }
+    for hint in ["HASH_JOIN(a, b)", "MERGE_JOIN(a, b)", "INL_HASH_JOIN(b)"] {
+        check(
+            &format!(
+                "SELECT /*+ {hint} */ a.id FROM t a JOIN t b ON a.id = b.id AND a.price*a.qty = b.price*b.qty ORDER BY a.id"
+            ),
+            ids(4),
         );
     }
 }

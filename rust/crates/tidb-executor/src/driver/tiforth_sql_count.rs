@@ -146,7 +146,9 @@ impl PlannedStage {
     /// in another way.
     pub(super) fn output(&self, meta: &ExecutorMeta) -> Option<MemberOutput> {
         if !self.kind.is_aggregate() {
-            return self.above.clone();
+            // Its pages reach that member under the names of its schema, not
+            // of the columns a Projection below it computed.
+            return self.above.clone()?.named(meta.schema());
         }
         let output = MemberOutput::of_input(meta.schema(), meta.ret_field_types())?;
         match &self.binding {

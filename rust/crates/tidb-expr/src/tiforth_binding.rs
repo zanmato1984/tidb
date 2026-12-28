@@ -1699,6 +1699,7 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
 /// path carries.
 fn host_binding() -> HostBinding {
     HostBinding::new(TIDB_CARRIERS)
+        .with_decimal_product_storage(tiforth_types::DecimalProductStorage::MulMysql)
 }
 
 static BINDING: LazyLock<RwLock<HostBinding>> = LazyLock::new(|| RwLock::new(host_binding()));

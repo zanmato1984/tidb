@@ -590,6 +590,18 @@ impl MemberOutput {
         }
     }
 
+    /// The same columns by the names of `schema`, as [`Self::of_input`] names
+    /// them; `None` where that has another number of them.
+    pub(super) fn named(mut self, schema: &Schema) -> Option<Self> {
+        if self.fields.len() != schema.columns.len() {
+            return None;
+        }
+        for ((name, _), column) in self.fields.iter_mut().zip(&schema.columns) {
+            name.clone_from(&column.orig_name);
+        }
+        Some(self)
+    }
+
     /// What a Limit over it that hands up `columns` hands the member above.
     pub(super) fn limited(&self, columns: &[usize]) -> Option<Self> {
         let fields = columns
