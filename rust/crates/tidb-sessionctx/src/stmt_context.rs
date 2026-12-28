@@ -7667,6 +7667,10 @@ impl Columns for StmtContext {
         self.div_precision_increment
     }
 
+    fn limits_avg_scale(&self) -> bool {
+        self.tiforth_enabled()
+    }
+
     fn windowing_use_high_precision(&self) -> bool {
         self.windowing_use_high_precision
     }

@@ -403,6 +403,9 @@ impl BaseFuncDesc {
             FieldTypeCode::Year | FieldTypeCode::NewDecimal => {
                 let mut ret = FieldType::new(FieldTypeCode::NewDecimal);
                 ret.update_flen_and_decimal_under_limit(&arg, div_prec_incre, div_prec_incre);
+                if ctx.limits_avg_scale() {
+                    ret.set_decimal_under_limit(ret.decimal());
+                }
                 ret
             }
             FieldTypeCode::Double | FieldTypeCode::Float => {

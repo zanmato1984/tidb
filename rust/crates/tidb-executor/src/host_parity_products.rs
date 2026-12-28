@@ -366,7 +366,7 @@ fn decimal_aggregate(
     if required == Some("HashAgg") {
         observed.sort();
     }
-    assert_eq!(json!(observed), expected, "{sql}");
+    assert_eq!(json!(observed), expected, "{sql}: {events:?}");
     if let Some(name) = required {
         // A StreamAgg by how it runs, a HashAgg by its plan's name.
         let opened = |event: &&String| {
@@ -682,6 +682,104 @@ fn an_expression_computed_twice_is_equal_to_itself() {
                 "SELECT /*+ {hint} */ a.id FROM t a JOIN t b ON a.id = b.id AND a.price*a.qty = b.price*b.qty ORDER BY a.id"
             ),
             ids(4),
+        );
+    }
+}
+
+/// Go declares AVG of a DECIMAL(40,30) with 34 fraction digits and returns
+/// them. With TiForth on every plan node returns 30, as MySQL 8.4.8 does
+/// (#refine:#310).
+#[test]
+fn avg_has_at_most_thirty_fraction_digits() {
+    let mut fixture = Fixture::new();
+    fixture.setup(&json!({"setup":[
+        "CREATE TABLE p (id INT PRIMARY KEY, g INT, v DECIMAL(40,30), a DECIMAL(38,18), b DECIMAL(38,18), d DATE DEFAULT '2020-01-01')",
+        "INSERT INTO p (id, g, v, a, b) VALUES (1,1,1,1.234567890123456789,2.000000000000000001),(2,1,0,2.5,3.141592653589793238),(3,1,0,1.1,1.000000000000000007),(4,2,1.000000000000000000000000000001,0.1,0.000000000000000003),(5,2,2,NULL,1)"
+    ]}));
+    let ctx = fixture.ctx(&Value::Null);
+    if !ctx.statement_memory().tiforth_enabled() {
+        // Go's 34 digits.
+        return;
+    }
+    let check = |sql: &str, expected: Value| {
+        decimal_aggregate(&fixture, &Value::Null, sql, expected, None);
+    };
+    let third = format!("0.{}", "3".repeat(30));
+    let half = format!("0.5{}", "0".repeat(29));
+    let one = format!("1.{}", "0".repeat(30));
+    let past_one = format!("1.{}1", "0".repeat(29));
+    let past_half = format!("1.5{}1", "0".repeat(28));
+    for hint in ["HASH_AGG()", "STREAM_AGG()"] {
+        for rows in ["p", "(SELECT * FROM p ORDER BY g, id LIMIT 9) p"] {
+            check(
+                &format!("SELECT /*+ {hint} */ AVG(v) FROM {rows}"),
+                json!([[format!("0.8{}", "0".repeat(29))]]),
+            );
+            check(
+                &format!("SELECT /*+ {hint} */ AVG(DISTINCT v) FROM {rows} WHERE id < 4"),
+                json!([[half]]),
+            );
+            check(
+                &format!(
+                    "SELECT /*+ {hint} */ g, AVG(v), AVG(a*b) FROM {rows} GROUP BY g ORDER BY g"
+                ),
+                json!([
+                    ["1", third, "3.807705804740465560644855963374"],
+                    ["2", past_half, "0.000000000000000000300000000000"]
+                ]),
+            );
+        }
+    }
+    // The AVG of a group of one row is a cast, which stays native.
+    let zero = format!("0.{}", "0".repeat(30));
+    let two = format!("2.{}", "0".repeat(30));
+    check(
+        "SELECT id, AVG(a*b), AVG(v) FROM p GROUP BY id ORDER BY id",
+        json!([
+            ["1", "2.469135780246913579234567890123", one],
+            ["2", "7.853981633974483095000000000000", zero],
+            ["3", "1.100000000000000007700000000000", zero],
+            ["4", "0.000000000000000000300000000000", past_one],
+            ["5", "null", two]
+        ]),
+    );
+    // What reads the mean reads those 30 digits.
+    let doubled = format!("0.{}", "6".repeat(30));
+    check(
+        "SELECT IFNULL(AVG(v), 0), AVG(v) + 1, AVG(v) * 2 FROM p WHERE id < 4",
+        json!([[third, format!("1.{}", "3".repeat(30)), doubled]]),
+    );
+    check(
+        "SELECT AVG(v) OVER (PARTITION BY g ORDER BY id) FROM p ORDER BY id",
+        json!([[one], [half], [third], [past_one], [past_half]]),
+    );
+    let means = "(SELECT g, AVG(v) x FROM p GROUP BY g)";
+    // An INTERVAL frame stays native. Its mean is that of the other window and
+    // that of the aggregate.
+    let native = "AVG(v) OVER (PARTITION BY g ORDER BY d RANGE BETWEEN INTERVAL 9 DAY PRECEDING AND INTERVAL 9 DAY FOLLOWING)";
+    check(
+        &format!("SELECT SUM(m = n), SUM(n = x), COUNT(*) FROM (SELECT g, AVG(v) OVER (PARTITION BY g) m, {native} n FROM p) w JOIN {means} y ON w.g = y.g"),
+        json!([["5", "5", "5"]]),
+    );
+    check(
+        &format!("SELECT MAX(x), MIN(x), SUM(x), AVG(x) FROM {means} y"),
+        json!([[
+            past_half,
+            third,
+            format!("1.8{}4", "3".repeat(28)),
+            format!("0.91{}7", "6".repeat(27))
+        ]]),
+    );
+    check(
+        &format!("SELECT x, COUNT(*) FROM {means} y GROUP BY x ORDER BY x DESC"),
+        json!([[past_half, "1"], [third, "1"]]),
+    );
+    for hint in ["HASH_JOIN(y, z)", "MERGE_JOIN(y, z)"] {
+        check(
+            &format!(
+                "SELECT /*+ {hint} */ y.g FROM {means} y JOIN {means} z ON y.x = z.x ORDER BY y.g"
+            ),
+            json!([["1"], ["2"]]),
         );
     }
 }
