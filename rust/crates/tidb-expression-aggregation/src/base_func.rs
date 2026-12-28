@@ -130,7 +130,7 @@ impl BaseFuncDesc {
     /// Go `newBaseFuncDesc` (`base_func.go:44`): lower-case the name, then
     /// infer.
     pub fn new(
-        ctx: &impl Columns,
+        ctx: &dyn Columns,
         name: &str,
         args: Vec<Expression>,
     ) -> Result<Self, AggDescError> {
@@ -189,7 +189,7 @@ impl BaseFuncDesc {
 
     /// Go `baseFuncDesc.TypeInfer` (`base_func.go:122`): infer the return
     /// type, and for some aggregates rewrite the arguments.
-    pub fn type_infer(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    pub fn type_infer(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         match self.name.as_str() {
             names::COUNT => self.type_infer_4_count(),
             names::MAX_COUNT | names::MIN_COUNT => self.type_infer_4_count(),
@@ -246,7 +246,7 @@ impl BaseFuncDesc {
     ///
     /// Go's Constant.EvalInt converts strings but reads the stored integer
     /// field for numeric literals, including the bit representation of REAL.
-    fn type_infer_4_approx_percentile(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_approx_percentile(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         if self.args.len() != 2 {
             return Err(AggDescError::ApproxPercentileArgCount);
         }
@@ -384,7 +384,7 @@ impl BaseFuncDesc {
     }
 
     /// Go `typeInfer4Avg` (`base_func.go:283`).
-    fn type_infer_4_avg(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_avg(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         let div_prec_incre = i64::from(ctx.div_precision_increment());
         let arg = self.arg0_type(names::AVG)?;
         let mut ret = match arg.code() {
@@ -403,6 +403,9 @@ impl BaseFuncDesc {
             FieldTypeCode::Year | FieldTypeCode::NewDecimal => {
                 let mut ret = FieldType::new(FieldTypeCode::NewDecimal);
                 ret.update_flen_and_decimal_under_limit(&arg, div_prec_incre, div_prec_incre);
+                if ctx.limits_avg_scale() {
+                    ret.set_decimal_under_limit(ret.decimal());
+                }
                 ret
             }
             FieldTypeCode::Double | FieldTypeCode::Float => {
@@ -437,7 +440,7 @@ impl BaseFuncDesc {
     /// The connection fallback is Go's own: an empty derived charset or
     /// collation is filled from the session, and an empty session value is
     /// filled from `charset.GetDefaultCharsetAndCollate()`.
-    fn type_infer_4_group_concat(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_group_concat(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         let mut ret = FieldType::new(FieldTypeCode::VarString);
         let mut ec = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
             names::GROUP_CONCAT,
@@ -484,7 +487,7 @@ impl BaseFuncDesc {
     /// Go `typeInfer4MaxMin` (`base_func.go:345`), shared by `MAX`/`MIN`/
     /// `FIRST_ROW`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE` and reached again
     /// from `typeInfer4LeadLag`.
-    fn type_infer_4_max_min(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_max_min(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         let arg = self.arg0_type("max/min")?;
         // A scalar function's FLOAT result is stored in the Datum's float64
         // field, so extracting the argument into a Projection would break
@@ -527,7 +530,7 @@ impl BaseFuncDesc {
     }
 
     /// Go `typeInfer4BitFuncs` (`base_func.go:369`).
-    fn type_infer_4_bit_funcs(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_bit_funcs(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         let mut ret = FieldType::new(FieldTypeCode::LongLong);
         ret.set_flen(21);
         set_bin_chs_cln_flag(&mut ret);
@@ -552,7 +555,7 @@ impl BaseFuncDesc {
     }
 
     /// Go `typeInfer4JsonObjectAgg` (`base_func.go:381`).
-    fn type_infer_4_json_object_agg(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_json_object_agg(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         let mut ret = FieldType::new(FieldTypeCode::Json);
         set_bin_chs_cln_flag(&mut ret);
         self.ret_type = ret;
@@ -613,7 +616,7 @@ impl BaseFuncDesc {
     }
 
     /// Go `typeInfer4LeadLag` (`base_func.go:413`).
-    fn type_infer_4_lead_lag(&mut self, ctx: &impl Columns) -> Result<(), AggDescError> {
+    fn type_infer_4_lead_lag(&mut self, ctx: &dyn Columns) -> Result<(), AggDescError> {
         if self.args.len() < 3 {
             return self.type_infer_4_max_min(ctx);
         }

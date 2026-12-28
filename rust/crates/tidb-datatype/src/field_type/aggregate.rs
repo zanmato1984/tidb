@@ -207,6 +207,12 @@ pub fn agg_field_type(types: &[FieldType]) -> FieldType {
     if current.is_unsigned() && !mixed_sign {
         current = current.with_added_flags(FieldTypeFlags::UNSIGNED);
     }
+    if types
+        .iter()
+        .any(|ty| ty.code() == FieldTypeCode::Year || ty.holds_year())
+    {
+        current.set_holds_year();
+    }
     current
 }
 
