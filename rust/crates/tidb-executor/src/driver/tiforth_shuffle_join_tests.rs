@@ -261,34 +261,69 @@ fn a_shuffled_join_that_is_killed_holds_nothing() {
     assert_eq!(run.after_close, 0);
 }
 
-/// Both Sorts write the rows of every task to files.
+/// Both Sorts write the rows of every task to files, also when neither side is
+/// ahead of the other: then each Sort holds less than a tenth of the quota when
+/// the statement reaches it.
+///
+/// The peak that the quota is taken from is that of sides read in step. It is
+/// within 4 % in every run, and 20 % less in some where one side is ahead. In
+/// step, Sorts that each ask for their own rows only need 0.54 of it, and Sorts
+/// that ask together 0.48.
 #[test]
 fn a_shuffled_join_over_its_quota_spills() {
     let mut fixture = fixture(12 * JOINED, tidb_datatype::SessionTimeZone::utc());
     let sql = "SELECT /*+ MERGE_JOIN(l, r) */ l.id, l.c, l.j, r.id, r.c, r.j \
                FROM l JOIN r ON l.i = r.i AND l.id = r.id";
-    let (rows, resident) = compare(&mut fixture, sql);
+    let (rows, _) = compare(&mut fixture, sql);
     assert!(rows.len() > 20, "{}", rows.len());
+    read_in_step();
+    let resident = shuffled(&mut fixture, sql, 4);
+    SIDE_INPUT.set(None);
+    let quota = resident.peak * 13 / 25;
     fixture.merge_join = Some(4);
-    let dir = tempfile::tempdir().unwrap();
-    let spilled = fixture.run(sql, true, spilling(resident.peak * 3 / 5, dir.path()));
-    assert_eq!(sorted(&spilled), Ok(rows));
-    let writes = spilled.spill("writes");
-    assert_eq!(writes.len(), 2, "{:#?}", spilled.events);
-    assert!(writes.iter().sum::<i64>() > 0, "{:#?}", spilled.events);
-    assert_eq!(
-        (spilled.spill("live"), spilled.after_close),
-        (vec![0; 2], 0)
-    );
-    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    for in_step in [false, true] {
+        if in_step {
+            read_in_step();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spilled = fixture.run(sql, true, spilling(quota, dir.path()));
+        SIDE_INPUT.set(None);
+        assert_eq!(sorted(&spilled).as_ref(), Ok(&rows), "in step: {in_step}");
+        let writes = spilled.spill("writes");
+        assert_eq!(writes.len(), 2, "{:#?}", spilled.events);
+        assert!(writes.iter().sum::<i64>() > 0, "{:#?}", spilled.events);
+        assert_eq!(
+            (spilled.spill("live"), spilled.after_close),
+            (vec![0; 2], 0)
+        );
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+/// Has each side of the next join return a chunk only once the other is asked
+/// for as many.
+fn read_in_step() {
+    let ((to_right, from_left), (to_left, from_right)) = (mpsc::channel(), mpsc::channel());
+    let sides = [(to_right, from_right), (to_left, from_left)].map(Some);
+    let sides = std::cell::RefCell::new(sides);
+    SIDE_INPUT.set(Some(Box::new(move |side, child| {
+        Box::new(Side {
+            child,
+            held: None,
+            ends: None,
+            step: sides.borrow_mut()[side].take(),
+        })
+    })));
 }
 
 /// The native input of a side, which returns no row before `held` ends, and
-/// ends `ends` once it has returned all.
+/// ends `ends` once it has returned all. With `step`, each read tells the other
+/// side and waits for its read, until that side has returned all.
 struct Side {
     child: Box<dyn Executor>,
     held: Option<mpsc::Receiver<()>>,
     ends: Option<mpsc::Sender<()>>,
+    step: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 impl Executor for Side {
@@ -302,8 +337,18 @@ impl Executor for Side {
                 return Err(ExecError::internal("the other side was not read"));
             }
         }
+        if let Some((read, other)) = &self.step {
+            // The other side can have ended.
+            let _ = read.send(());
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                other.recv_timeout(Duration::from_secs(30))
+            {
+                return Err(ExecError::internal("the other side was not read"));
+            }
+        }
         self.child.next(req)?;
         if req.num_rows() == 0 {
+            self.step = None;
             if let Some(ends) = self.ends.take() {
                 ends.send(()).unwrap();
             }
@@ -351,6 +396,7 @@ fn a_side_is_read_while_the_other_waits() {
                 child,
                 held: (side == waiting).then(|| held.take()).flatten(),
                 ends: (side != waiting).then(|| ends.take()).flatten(),
+                step: None,
             })
         })));
         let run = shuffled(&mut fixture, &sql, 4);

@@ -640,10 +640,25 @@ impl RankEnd {
 /// rows it holds after the page it is reading.
 pub(super) struct SortSpill {
     service: Arc<NativeSpill>,
+    asks: Arc<Asks>,
+    /// Its first task in [`Requests::seen`].
+    first: usize,
+    kind: StageKind,
+}
+
+/// The native action of one Sort or TopN, or of both Sorts of a join.
+struct Asks {
     action: ArcAction,
     requests: Arc<Requests>,
     statement: crate::StatementMemory,
-    kind: StageKind,
+}
+
+impl Drop for Asks {
+    fn drop(&mut self) {
+        self.statement
+            .session_tracker()
+            .unbind_action_from_hard_limit(&self.action);
+    }
 }
 
 /// [`SortSpill`] as a stage's operators take it.
@@ -710,6 +725,11 @@ impl HeldPages {
         };
     }
 
+    /// What `task` holds and does not write yet.
+    fn held(&self, task: usize) -> i64 {
+        self.tasks[task].lock().unwrap().held
+    }
+
     /// The write of `task` ended. Returns what it held of those rows.
     fn written(&self, task: usize) -> i64 {
         std::mem::take(&mut self.tasks[task].lock().unwrap().writing)
@@ -730,9 +750,16 @@ impl Requests {
         {
             return false;
         }
-        // The write takes memory of its own while the rows are still there. The
-        // action has to find them then, or it stops the statement.
         if let Some(pages) = &self.pages {
+            // Others can hold the most, also after their input ended. A run of
+            // each page would be no use then.
+            let share = self.limit / i64::try_from(self.seen.len()).unwrap_or(i64::MAX);
+            if pages.held(task) < share {
+                return false;
+            }
+            // The write takes memory of its own while the rows are still
+            // there. The action has to find them then, or it stops the
+            // statement.
             pages.write(task);
         }
         true
@@ -755,8 +782,9 @@ impl Requests {
     }
 }
 
-/// Counts the pages that go into a stage ([`Requests::pages`]).
-struct HeldRows(Arc<Requests>);
+/// Counts the pages that go into a stage ([`Requests::pages`]), whose first
+/// task is the second field.
+struct HeldRows(Arc<Requests>, usize);
 
 impl PipeOperator<TiForthTypes> for HeldRows {
     fn name(&self) -> &str {
@@ -771,13 +799,14 @@ impl PipeOperator<TiForthTypes> for HeldRows {
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let input =
             input.ok_or_else(|| ArrowError::ComputeError("a Sort or TopN has no input".into()))?;
-        self.0.settle(task);
-        if let (Some(pages), false) = (&self.0.pages, input.is_empty()) {
+        let (requests, task) = (&self.0, self.1 + task);
+        requests.settle(task);
+        if let (Some(pages), false) = (&requests.pages, input.is_empty()) {
             let page = input.page().columns();
             let bytes = page.map(|column| column.into_array().get_array_memory_size());
             let bytes = i64::try_from(bytes.sum::<usize>()).unwrap_or(i64::MAX);
             let more = pages.read(task, input.len(), bytes);
-            self.0.held.consume(more);
+            requests.held.consume(more);
         }
         Ok(OpOutput::PipeEven(input))
     }
@@ -791,7 +820,7 @@ impl PipeOperator<TiForthTypes> for HeldRows {
         _: &TaskContext<TiForthTypes>,
         task: ThreadId,
     ) -> Result<OpOutput<Batch>, ArrowError> {
-        self.0.end(task);
+        self.0.end(self.1 + task);
         Ok(OpOutput::Finished(None))
     }
 }
@@ -804,7 +833,8 @@ impl SortSpill {
         kind: StageKind,
         tracker: &Arc<Tracker>,
     ) -> Self {
-        Self::with(statement, id, kind, tracker, NonZeroUsize::MIN, None)
+        let asks = Asks::new(statement, kind, tracker, 1, None);
+        Self::with(&asks, 0, id, kind)
     }
 
     /// Of a stage of `tasks` input tasks that hands up `rows`.
@@ -814,71 +844,50 @@ impl SortSpill {
         rows: Rows,
         tasks: NonZeroUsize,
     ) -> Self {
-        // A count of its own: the statement has the pages already.
-        let held = Tracker::new(i64::from(id), -1);
-        let pages = HeldPages {
-            tasks: (0..tasks.get()).map(|_| Mutex::default()).collect(),
-            kept: rows.kept(),
-        };
-        Self::with(statement, id, rows.kind(), &held, tasks, Some(pages))
+        let asks = Asks::of_pages(statement, id, rows, tasks.get());
+        Self::with(&asks, 0, id, rows.kind())
     }
 
-    fn with(
+    /// Of the two Sorts of a join, each with its plan id and its input tasks.
+    /// They read at the same time, so what both hold decides when they write:
+    /// neither alone has to reach the tenth of the quota.
+    pub(super) fn of_sides(
         statement: &crate::StatementMemory,
-        id: i32,
-        kind: StageKind,
-        held: &Arc<Tracker>,
-        tasks: NonZeroUsize,
-        pages: Option<HeldPages>,
-    ) -> Self {
-        // Go: a tenth of the statement's quota is enough to spill.
-        let limit = statement.quota() / 10;
-        let (action, raised): (ArcAction, _) = match kind {
-            StageKind::TopN => {
-                let (action, raised) = TopNSpillAction::new(held);
-                (action, raised)
-            }
-            _ => {
-                let (action, raised) = spill_action_of(held, limit);
-                (action, raised)
-            }
-        };
-        statement
-            .session_tracker()
-            .fallback_old_and_set_new_action(action.clone());
+        sides: [(i32, NonZeroUsize); 2],
+    ) -> [Self; 2] {
+        let [(left, first), (right, second)] = sides;
+        let tasks = first.get() + second.get();
+        let asks = Asks::of_pages(statement, left, Rows::All, tasks);
+        [(0, left), (first.get(), right)]
+            .map(|(first, id)| Self::with(&asks, first, id, StageKind::Sort))
+    }
+
+    fn with(asks: &Arc<Asks>, first: usize, id: i32, kind: StageKind) -> Self {
         Self {
-            service: Arc::new(NativeSpill::new(statement, i64::from(id))),
-            action,
-            requests: Arc::new(Requests {
-                raised,
-                rounds: AtomicU64::new(0),
-                seen: (0..tasks.get()).map(|_| AtomicU64::new(0)).collect(),
-                held: held.clone(),
-                limit,
-                pages,
-            }),
-            statement: statement.clone(),
+            service: Arc::new(NativeSpill::new(&asks.statement, i64::from(id))),
+            asks: asks.clone(),
+            first,
             kind,
         }
     }
 
     fn binding(&self) -> OrderingSpill {
-        let requests = self.requests.clone();
+        let (requests, first) = (self.asks.requests.clone(), self.first);
         OrderingSpill {
             service: self.service.clone(),
-            seal: SealRun::OnRequest(Arc::new(move |task| requests.requested(task))),
+            seal: SealRun::OnRequest(Arc::new(move |task| requests.requested(first + task))),
         }
     }
 
     /// One alone read all of its input.
     fn input_ended(&self) {
-        self.requests.end(0);
+        self.asks.requests.end(self.first);
     }
 
     pub(super) fn of_stage(&self) -> StageSpill {
         StageSpill {
             binding: self.binding(),
-            held_rows: Arc::new(HeldRows(self.requests.clone())),
+            held_rows: Arc::new(HeldRows(self.asks.requests.clone(), self.first)),
         }
     }
 
@@ -898,10 +907,61 @@ impl SortSpill {
 
 impl Drop for SortSpill {
     fn drop(&mut self) {
-        self.statement
-            .session_tracker()
-            .unbind_action_from_hard_limit(&self.action);
         self.service.drain();
+    }
+}
+
+impl Asks {
+    /// Of `tasks` tasks, whose pages it counts.
+    fn of_pages(
+        statement: &crate::StatementMemory,
+        id: i32,
+        rows: Rows,
+        tasks: usize,
+    ) -> Arc<Self> {
+        // A count of its own: the statement has the pages already.
+        let held = Tracker::new(i64::from(id), -1);
+        let pages = HeldPages {
+            tasks: (0..tasks).map(|_| Mutex::default()).collect(),
+            kept: rows.kept(),
+        };
+        Self::new(statement, rows.kind(), &held, tasks, Some(pages))
+    }
+
+    fn new(
+        statement: &crate::StatementMemory,
+        kind: StageKind,
+        held: &Arc<Tracker>,
+        tasks: usize,
+        pages: Option<HeldPages>,
+    ) -> Arc<Self> {
+        // Go: a tenth of the statement's quota is enough to spill.
+        let limit = statement.quota() / 10;
+        let (action, raised): (ArcAction, _) = match kind {
+            StageKind::TopN => {
+                let (action, raised) = TopNSpillAction::new(held);
+                (action, raised)
+            }
+            _ => {
+                let (action, raised) = spill_action_of(held, limit);
+                (action, raised)
+            }
+        };
+        statement
+            .session_tracker()
+            .fallback_old_and_set_new_action(action.clone());
+        Arc::new(Self {
+            action,
+            requests: Arc::new(Requests {
+                raised,
+                rounds: AtomicU64::new(0),
+                seen: (0..tasks).map(|_| AtomicU64::new(0)).collect(),
+                held: held.clone(),
+                limit,
+                pages,
+            }),
+            statement: statement.clone(),
+        })
     }
 }
 

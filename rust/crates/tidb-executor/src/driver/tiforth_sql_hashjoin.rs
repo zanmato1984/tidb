@@ -16,6 +16,7 @@ use super::members::{
 use super::*;
 use crate::driver::physical_builder::tiforth_route_stats::RouteStats;
 use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
+use crate::driver::physical_builder::tiforth_sort::SortSpill;
 use crate::driver::physical_builder::tiforth_sql_count::{
     sorted_side::{SideSort, SortedSide},
     spill_io::NativeSpill,
@@ -367,16 +368,17 @@ struct SideMembers {
 }
 
 impl Side {
-    /// For the join `join`, whose memory is `tracker`'s.
+    /// For the join `join`, whose memory is `tracker`'s; `spill`: a Sort's.
     fn open(
         &mut self,
         statement: &crate::StatementMemory,
         join: i32,
         tracker: &Arc<tidb_memory::Tracker>,
+        spill: Option<SortSpill>,
     ) -> Result<(), ExecError> {
         let side = match self {
             Self::Native(reader) => return lock(reader).open(statement, join, tracker),
-            Self::Sorted(side) => return side.open(statement, join),
+            Self::Sorted(side) => return side.open(statement, join, spill),
             Self::Members(side) => side,
         };
         side.needs_close = true;
@@ -1460,8 +1462,14 @@ impl SegmentJoin {
         let tracker = self
             .tracker
             .get_or_insert_with(|| self.statement.operator_tracker(i64::from(self.id)));
-        for side in &mut self.sides {
-            side.open(&self.statement, self.id, tracker)?;
+        let spills = match &self.sides {
+            [Side::Sorted(left), Side::Sorted(right)] => {
+                SortedSide::spills([left, right], &self.statement)
+            }
+            _ => [None, None],
+        };
+        for (side, spill) in self.sides.iter_mut().zip(spills) {
+            side.open(&self.statement, self.id, tracker, spill)?;
         }
         Ok(())
     }

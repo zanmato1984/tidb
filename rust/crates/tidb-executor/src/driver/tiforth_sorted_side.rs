@@ -125,22 +125,29 @@ impl SortedSide {
         Ok(Self { bound, ..self })
     }
 
+    /// The spill of an opening of both sides of a join. As the native Sorts',
+    /// it starts before their children open.
+    pub(in crate::driver::physical_builder) fn spills(
+        sides: [&Self; 2],
+        statement: &crate::StatementMemory,
+    ) -> [Option<tiforth_sort::SortSpill>; 2] {
+        if !statement.tmp_storage_on_oom() {
+            return [None, None];
+        }
+        let sides = sides.map(|side| (side.id, side.tasks));
+        tiforth_sort::SortSpill::of_sides(statement, sides).map(Some)
+    }
+
     /// Opens its native input.
     pub(in crate::driver::physical_builder) fn open(
         &mut self,
         statement: &crate::StatementMemory,
         join: i32,
+        spill: Option<tiforth_sort::SortSpill>,
     ) -> Result<(), ExecError> {
-        let product::BoundStage::Sort(sort) = &self.bound else {
-            return Err(ExecError::internal("a side of a join is not sorted"));
-        };
         let [own, reads, joined] = self.trackers.get_or_insert_with(|| {
             [self.id, self.id, join].map(|id| statement.operator_tracker(i64::from(id)))
         });
-        // As the native Sort, before its child opens.
-        let spill = statement
-            .tmp_storage_on_oom()
-            .then(|| sort.spill(statement, self.id));
         let memory = tidb_tiforth_statement::bind_page_on(statement, own.clone())
             .map_err(|error| diagnostic(statement, error))?;
         self.needs_close = true;
