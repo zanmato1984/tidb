@@ -241,6 +241,7 @@ impl AggregateResult {
             loops,
             asked: asked.map(AtomicUsize::new),
             width: None,
+            ended: AtomicBool::new(false),
         });
         members.meters.insert(0, meter.clone());
         let pages = Arc::new(ResultPages {
@@ -665,6 +666,19 @@ impl ResultMembers {
             for meter in &open.members.meters {
                 meter.delivered_next();
             }
+            // As a fragment's: the MaxOneRow's input, from the aggregate or
+            // the join up, has ended.
+            if let Some(top) = fragment.binding.max_one_row() {
+                let below = match &open.below {
+                    OpenBelow::Aggregate(_) => top + 1,
+                    OpenBelow::Join(join) => {
+                        join.end();
+                        top
+                    }
+                };
+                let meters = &open.members.meters[..below];
+                meters.iter().for_each(|meter| meter.handoff_end());
+            }
         } else {
             open.ended = true;
             if let OpenBelow::Join(join) = &open.below {
@@ -737,6 +751,7 @@ impl JoinMember {
                 loops: MemberLoops::filled(&self.meta),
                 asked: None,
                 width: None,
+                ended: AtomicBool::new(false),
             },
         })
     }
