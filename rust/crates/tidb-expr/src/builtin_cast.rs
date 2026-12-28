@@ -472,9 +472,6 @@ pub fn build_cast_function_with_check(
     if !type_of(&expr).has_flag(FieldTypeFlags::NOT_NULL) {
         tp.del_flag(FieldTypeFlags::NOT_NULL);
     }
-    if type_of(&expr).holds_null() {
-        tp.set_holds_null();
-    }
     let expr =
         try_push_cast_into_control_function_for_hybrid_type(ctx, expr, &tp);
     let f = match tp.eval_type() {

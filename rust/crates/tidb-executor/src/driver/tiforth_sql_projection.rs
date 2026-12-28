@@ -3560,8 +3560,8 @@ struct Run {
     held: HeldError,
     // The writer fills its chunk across pages (a batched native Selection).
     fill: bool,
-    // The child is read in full chunks whatever the writer's demand: into
-    // a native SelectionExec's own child chunk.
+    // With a Selection, the child is read in full chunks whatever the
+    // writer's demand: a native SelectionExec reads into a chunk of its own.
     full_reads: bool,
     // The rows the writer's Next asks for, where a Selection's pages are
     // the chunks it hands up (`Binding::asked_selection`).
@@ -3672,9 +3672,6 @@ struct FragmentInput {
     boundary: Arc<Boundary>,
     // The lowest member's, when the fragment has another above it.
     meter: Option<Arc<MemberMeter>>,
-    // The lowest member is a native SelectionExec with no Projection above:
-    // its own child chunk takes no demand.
-    standalone_selection: bool,
     max_chunk_size: usize,
     // Set by the writer for each Next: the child's row demand, and the RU
     // input meter of the Next waiting for these rows.
@@ -3822,21 +3819,19 @@ impl NativeRead for FragmentRead {
             input.chunk_charge.consume(usage);
         }
         let chunk = input.chunk.as_mut().expect("the fragment's child chunk");
-        if !input.standalone_selection {
-            let limit = match input.one_row && input.reads > 0 {
-                true => input.max_chunk_size,
-                false => input.read_limit,
-            };
-            let demand = input
-                .bounding
-                .iter()
-                .map(|limit| usize::try_from(limit.remaining_input()).unwrap_or(usize::MAX))
-                .fold(limit, usize::min);
-            chunk.set_required_rows(
-                isize::try_from(demand).unwrap_or(isize::MAX),
-                input.max_chunk_size,
-            );
-        }
+        let limit = match input.one_row && input.reads > 0 {
+            true => input.max_chunk_size,
+            false => input.read_limit,
+        };
+        let demand = input
+            .bounding
+            .iter()
+            .map(|limit| usize::try_from(limit.remaining_input()).unwrap_or(usize::MAX))
+            .fold(limit, usize::min);
+        chunk.set_required_rows(
+            isize::try_from(demand).unwrap_or(isize::MAX),
+            input.max_chunk_size,
+        );
         let previous_bytes = chunk.memory_usage();
         let reader = &mut self.reader;
         let fetched = match (&input.meter, &input.charge) {
@@ -4778,7 +4773,7 @@ impl SqlFragment {
                         .with_compacted_survivors()
                         .with_config(config)
                         .map_err(|e| diagnostic(&self.statement, e))?;
-                    full_reads |= at > 0;
+                    full_reads = true;
                     let pipe: SharedPipeOp<TiForthTypes> = match bound.full_pages {
                         true => {
                             let full = self.meta.max_chunk_size();
@@ -5011,7 +5006,6 @@ impl SqlFragment {
             memory: opening.memory.clone(),
             boundary: self.boundary.clone(),
             meter: opening.meters.first().cloned(),
-            standalone_selection: first_projection.is_none() && stages[0].is_selection(),
             max_chunk_size,
             read_limit: max_chunk_size,
             next_io: None,

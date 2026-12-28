@@ -706,9 +706,6 @@ fn adjust_null_flag_for_return_type(func_name: &str, args: &[Expression], tp: &m
             } else {
                 tp.del_flag(FieldTypeFlags::NOT_NULL);
             }
-            if args.iter().any(|arg| type_of(arg).holds_null()) {
-                tp.set_holds_null();
-            }
         }
         _ => {}
     }

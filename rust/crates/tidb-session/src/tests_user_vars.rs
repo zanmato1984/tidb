@@ -613,6 +613,30 @@ fn a_limit_bounds_the_rows_a_selection_reads() {
     }
 }
 
+/// So does a Selection at the bottom of its segment: it evaluates all the
+/// rows of a full chunk of its source, however few the LIMIT asks for.
+#[test]
+fn a_selection_reads_full_chunks_of_its_source() {
+    let mut session = session_of_small_chunks();
+    let sorted = "ORDER BY y, x LIMIT 120";
+    let ranked = "SELECT x, ROW_NUMBER() OVER (ORDER BY y, x) r FROM t";
+    for source in [format!("SELECT x, y FROM t {sorted}"), ranked.to_owned()] {
+        for limit in ["LIMIT 1", "LIMIT 3", "LIMIT 5, 4"] {
+            session.run("SELECT LAST_INSERT_ID(77)").unwrap();
+            let sql = format!(
+                "SELECT @v := x, @c FROM ({source}) s WHERE LAST_INSERT_ID(x) % 2 = 1 {limit}"
+            );
+            session.run(&sql).unwrap();
+            // The 32nd row: 28 have `y` 0, and 1, 8, 15 and 22 follow.
+            assert_eq!(
+                one_row(&mut session, "SELECT LAST_INSERT_ID()"),
+                ["22"],
+                "{sql}"
+            );
+        }
+    }
+}
+
 /// The plan gives `@c` the type of the value it assigns to it, NOT NULL
 /// included. The variable is NULL until a row assigns it.
 #[test]
@@ -624,6 +648,9 @@ fn a_variable_no_row_assigned_is_null() {
         ("SELECT @c, y FROM t WHERE x = 1", "NULL,1"),
         ("SELECT @c + 1, CAST(@c AS DECIMAL(5, 1)), -@c FROM t WHERE x = 1", "NULL,NULL,NULL"),
         ("SELECT IFNULL(@c, @c), IF(x > 0, @c, x), COALESCE(@c, x) FROM t WHERE x = 1", "NULL,NULL,1"),
+        ("SELECT x, GREATEST(@c, 1), GREATEST(@c, @c) + 1 FROM t WHERE x < 2", "1,NULL,NULL"),
+        ("SELECT x, LEAST(@c, 1), LEAST(@c, @c) FROM t WHERE x < 2", "1,NULL,NULL"),
+        ("SELECT @c IS NULL, @c <=> x, @c <=> NULL FROM t WHERE x < 2", "1,0,1"),
         (&format!("SELECT x, (SELECT @c) FROM {assigned} LIMIT 1"), "1,NULL"),
         ("SELECT MAX(c), COUNT(*) FROM (SELECT @c AS c FROM t WHERE x < 3) d", "NULL,2"),
         (

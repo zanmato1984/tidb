@@ -685,12 +685,18 @@ impl ScalarFunction {
     /// Go `&ScalarFunction{FuncName, RetType, Function}`.
     fn of_function(
         func_name: CiString,
-        ret_type: FieldType,
+        mut ret_type: FieldType,
         args: Vec<Expression>,
         pb_builtin: PbBuiltin,
         collation: CollationInfo,
         sig: crate::builtin::SigFields,
     ) -> Self {
+        // The NOT NULL a class derives from its arguments' is no more to be
+        // relied on than theirs. The results of these two are never NULL.
+        let of_null = |arg: &Expression| arg.static_type().is_some_and(FieldType::holds_null);
+        if !matches!(func_name.lowercase(), "isnull" | "nulleq") && args.iter().any(of_null) {
+            ret_type.set_holds_null();
+        }
         let mut function = Self {
             #[cfg(feature = "tiforth-binding")]
             tiforth_call: None,
