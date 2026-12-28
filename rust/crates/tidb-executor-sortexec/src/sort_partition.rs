@@ -549,11 +549,19 @@ pub fn spill_action(
     partition: &SortPartition,
     spill_limit: i64,
 ) -> (Arc<SpillDiskAction>, Arc<AtomicBool>) {
+    spill_action_of(partition.mem_tracker(), spill_limit)
+}
+
+/// [`spill_action`] for rows charged to `tracker`, whoever holds them.
+pub fn spill_action_of(
+    tracker: &Arc<Tracker>,
+    spill_limit: i64,
+) -> (Arc<SpillDiskAction>, Arc<AtomicBool>) {
     let need_spill = Arc::new(AtomicBool::new(false));
     let action = Arc::new(SpillDiskAction {
         base: BaseOomAction::default(),
         need_spill: Arc::clone(&need_spill),
-        partition_tracker: Arc::clone(partition.mem_tracker()),
+        partition_tracker: Arc::clone(tracker),
         spill_limit,
     });
     (action, need_spill)
