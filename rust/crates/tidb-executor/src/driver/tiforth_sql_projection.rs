@@ -13,7 +13,7 @@ use arrow_array::{
 use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tidb_datatype::TimeType;
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
@@ -1015,7 +1015,14 @@ pub(super) fn fragment_binding(
         _ if (binding.stages.iter()).any(|stage| stage.is_projection() || stage.is_expand()) => {
             super::tiforth_segments::executor_schema(root)?
         }
-        _ => unary_schema(root, input),
+        // Of the top member with a schema of its own, as a Limit that hands up
+        // fewer columns than it reads, or of the native input
+        // (`unary_schema` at each).
+        _ => members
+            .iter()
+            .find_map(|(plan, _)| plan.base().base.schema())
+            .unwrap_or_else(|| input.schema())
+            .clone(),
     };
     let output = match root {
         PhysicalPlan::MaxOneRow(_) => max_one_row_meta(ctx, root, output),
@@ -4244,6 +4251,8 @@ pub(in crate::driver::physical_builder) struct MemberMeter {
     asked: Option<AtomicUsize>,
     // Its output columns, where its pages carry row numbers (`OwnRows`).
     width: Option<usize>,
+    // Whether its end is counted.
+    ended: AtomicBool,
 }
 
 /// What counts as one Next of a member's native executor.
@@ -4329,8 +4338,11 @@ impl MemberMeter {
     }
 
     /// The handoff of the fragment's end, once every task has finished:
-    /// the reads no handoff took yet, with no row.
+    /// the reads no handoff took yet, with no row. It counts once.
     fn handoff_end(&self) {
+        if self.ended.swap(true, Ordering::Relaxed) {
+            return;
+        }
         if self.inputs.len() == 1 {
             let inputs = std::mem::take(&mut *self.inputs[0].lock().unwrap());
             return self.record(0, &inputs, 0, 0, self.loops.end());
@@ -4719,6 +4731,7 @@ impl SqlFragment {
                 },
                 asked: demands[at + 1].map(AtomicUsize::new),
                 width: own_columns.as_ref().map(|stages| stages[at].len()),
+                ended: AtomicBool::new(false),
             }));
         }
         meters.reverse();
@@ -5400,6 +5413,12 @@ impl SqlFragment {
             for meter in &run.meters {
                 meter.delivered_next();
             }
+            // Its row leaves after the end of what is below it.
+            if let Some(top) = self.binding.max_one_row() {
+                run.meters[..top]
+                    .iter()
+                    .for_each(|meter| meter.handoff_end());
+            }
             sql_proof_trace!(
                 "TiForth SQL {} output {} page={} rows={} reads={} input_eof={}",
                 self.label,
@@ -5572,6 +5591,7 @@ mod meter_tests {
             loops: MemberLoops::Handoff,
             asked: None,
             width: None,
+            ended: AtomicBool::new(false),
         };
         // As the child's Next, which counts its rows as it returns.
         let returns = |rows| ruv2::current_next_io_acc().unwrap().add_input(rows, 1);

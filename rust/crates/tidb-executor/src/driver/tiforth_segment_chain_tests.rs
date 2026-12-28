@@ -33,8 +33,10 @@ const SETUP: &[&str] = &[
     // Each layer's expressions are planned over it: its columns stand for
     // the outputs of the layer below, by position.
     "CREATE TABLE d (x BIGINT, y BIGINT)",
+    "CREATE TABLE k (a BIGINT PRIMARY KEY, b BIGINT NOT NULL)",
     "INSERT INTO t VALUES (1,10,1,1),(2,20,2,NULL),(3,30,3,3),(4,40,4,4),(5,50,NULL,5),(6,60,6,0),(7,70,7,7),(8,80,8,8),(9,90,9,9),(10,100,10,0),(11,110,11,NULL),(12,120,12,12)",
     "INSERT INTO u VALUES (1,10,5,3),(2,20,6,2),(3,20,7,1)",
+    "INSERT INTO k VALUES (1,10),(2,20)",
 ];
 
 /// `t`'s `v` and `w`, in three child chunks: the mock store answers each
@@ -873,6 +875,10 @@ fn a_max_one_row_hands_up_one_row() {
             (vec![Limit(20, 1), One], &["<nil> <nil>"]),
             (vec![S("x = 4"), One, Limit(0, 5)], &["4 4"]),
             (vec![S("x = 4"), One, Limit(1, 5)], &[]),
+            // Of a Limit that hands up fewer columns than it reads.
+            (vec![Pick(3, 1, &[1]), One], &["4"]),
+            (vec![S("x > 100"), Pick(0, 1, &[1]), One], &["<nil>"]),
+            (vec![Pick(3, 1, &[1]), One, S("x > 3")], &["4"]),
         ] {
             let on = fixture.parity("one row", &layers, estimate);
             assert_eq!(on.error, None, "{layers:?}");
@@ -880,6 +886,91 @@ fn a_max_one_row_hands_up_one_row() {
             one_segment("one row", &on, layers.len() - 1);
             assert_eq!(on.tasks(layer(&on, layers.len() - 1)), 1, "{layers:?}");
         }
+    }
+}
+
+/// A scalar subquery the planner evaluates, for its first row alone: NULL
+/// where it has none, whatever its column declares. EXPLAIN ANALYZE shows the
+/// rows of the native operators below its MaxOneRow, and the loops of a lone
+/// aggregate there: its row and its end.
+#[test]
+fn a_scalar_subquery_is_its_one_row_or_null() {
+    const LONE_AGG: &str = "SELECT (SELECT MAX(v) FROM t)";
+    let fixture = Fixture::new();
+    for (sql, rows) in [
+        ("SELECT (SELECT a FROM k WHERE b > 100)", &["<nil>"][..]),
+        (
+            "SELECT (SELECT a FROM k WHERE b > 100) + 1, a FROM k",
+            &["<nil> 1", "<nil> 2"],
+        ),
+        (
+            "SELECT (SELECT 1 FROM k WHERE b > 100 LIMIT 1), a FROM k",
+            &["<nil> 1", "<nil> 2"],
+        ),
+        (
+            "SELECT a FROM k WHERE (SELECT a FROM k WHERE b > 100) IS NULL",
+            &["1", "2"],
+        ),
+        (
+            "SELECT MAX((SELECT a FROM k WHERE b > 100)), COUNT(*) FROM k",
+            &["<nil> 2"],
+        ),
+        ("SELECT (SELECT a FROM k WHERE a + b > 20 LIMIT 1)", &["2"]),
+        (
+            "SELECT (SELECT v FROM t GROUP BY v HAVING MAX(w) = 12 LIMIT 1)",
+            &["12"],
+        ),
+        (
+            "SELECT (SELECT v FROM t GROUP BY v HAVING MAX(w) = 13 LIMIT 1)",
+            &["<nil>"],
+        ),
+        (LONE_AGG, &["12"]),
+        (
+            "SELECT (SELECT v + 1 FROM (SELECT v FROM t ORDER BY a LIMIT 3) s WHERE v > 2)",
+            &["4"],
+        ),
+    ] {
+        let on = fixture.sql_parity(sql);
+        assert_eq!(on.error, None, "{sql}");
+        assert_eq!(on.rows, rows, "{sql}");
+        let explained = |on: bool| {
+            let ctx = fixture.ctx(on);
+            let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+                panic!("not a query: {sql}")
+            };
+            let tidb_ast::QueryStmt::Select(select) = &*query else {
+                panic!("not a SELECT: {sql}")
+            };
+            let format = ExplainFormat::Brief;
+            let (_, lines) =
+                crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format)
+                    .unwrap();
+            ctx.statement_memory().finish_statement();
+            let lines = lines
+                .iter()
+                .skip_while(|line| !text(&line[0]).contains("ScalarSubQuery"));
+            let root = lines.filter(|line| text(&line[3]) == "root");
+            root.map(|line| {
+                let info = text(&line[5]);
+                let loops = info.split(", ").find(|part| part.starts_with("loops:"));
+                let loops = loops.filter(|_| sql == LONE_AGG);
+                (text(&line[0]), text(&line[2]), loops.map(str::to_owned))
+            })
+            .collect::<Vec<_>>()
+        };
+        let native = explained(false);
+        assert!(native.len() > 2, "{sql}: {native:?}");
+        assert_eq!(explained(true), native, "{sql}");
+    }
+    // One the planner does not evaluate, for each row of `t`: its Limit drops
+    // the column its HAVING reads.
+    for order in ["", "ORDER BY i.v"] {
+        let sql = format!(
+            "SELECT o.a FROM t o WHERE o.a > (SELECT i.v FROM t i WHERE i.w = o.w GROUP BY i.v HAVING MAX(i.b) = 60 {order} LIMIT 1)"
+        );
+        let on = fixture.sql_parity(&sql);
+        assert_eq!(on.error, None, "{sql}");
+        assert_eq!(on.rows, ["10"], "{sql}");
     }
 }
 

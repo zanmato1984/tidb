@@ -109,6 +109,21 @@ impl SegmentStats {
             self.stats.record_next(Duration::ZERO, 0);
         }
     }
+
+    /// The route closed. Rows handed up since the last loop are of a chunk
+    /// the segment had not filled when its parent stopped reading: one loop.
+    fn close(&self) {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.rows > 0 {
+                pending.loops = pending.loops.max(1);
+            }
+        }
+        self.route_next(Duration::ZERO);
+    }
 }
 
 /// A route's boundary: its conversions of a native Chunk into an Arrow page
@@ -457,7 +472,7 @@ impl RouteStats {
         // Pages handed up after the route's last Next (its run joined at
         // Close): recorded with no time of their own.
         for segment in &self.segments {
-            segment.route_next(Duration::ZERO);
+            segment.close();
             segment.stats.record_close(elapsed);
         }
         for (source, plan_id, workers) in &self.concurrency {
@@ -647,6 +662,28 @@ mod tests {
             .parse()
             .unwrap();
         (loops, coll.get_plan_act_rows(plan_id))
+    }
+
+    /// Rows of a chunk the segment had not filled when its route closed are
+    /// recorded there, as one loop.
+    #[test]
+    fn a_close_records_an_unfilled_chunk() {
+        let coll = Arc::new(RuntimeStatsColl::new(None));
+        let source: Arc<dyn ExecutorRuntimeStatsSource> = coll.clone();
+        let state = BuildState {
+            executor_runtime_stats_source: Some(source),
+            ..BuildState::default()
+        };
+        let segment = state.segment_stats(5).unwrap();
+        segment.handed_up(1, 32);
+        segment.route_next(Duration::ZERO);
+        segment.handed_up(0, 3);
+        segment.route_next(Duration::ZERO);
+        assert_eq!(loops_and_rows(&coll, 5), (1, 32));
+        for _ in 0..2 {
+            segment.close();
+            assert_eq!(loops_and_rows(&coll, 5), (2, 35));
+        }
     }
 
     /// A segment records the pages it hands up as its loops and rows, its
