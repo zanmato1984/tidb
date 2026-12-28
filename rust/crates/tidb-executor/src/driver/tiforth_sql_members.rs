@@ -165,6 +165,7 @@ fn open_members(
         sql_error: fragment.sql_error.clone(),
         pipes: std::mem::take(&mut opening.pipes),
         limits,
+        asked: opening.asked.take(),
         meters: std::mem::take(&mut opening.meters),
         floors: std::mem::take(&mut opening.floors),
         first_next_floors: std::mem::take(&mut opening.first_next_floors),
@@ -471,6 +472,7 @@ impl MiddleMembers {
                     sql_error: Default::default(),
                     pipes: Vec::new(),
                     limits: Vec::new(),
+                    asked: None,
                     meters: Vec::new(),
                     floors: Vec::new(),
                     first_next_floors: Vec::new(),
@@ -621,6 +623,9 @@ impl ResultMembers {
         let ctx = &fragment.binding.statement_policy.1;
         open.held.release(ctx);
         let limit = req.required_rows().max(1);
+        if let Some(asked) = &open.members.asked {
+            asked.store(limit, Ordering::Relaxed);
+        }
         let next_io = ruv2::current_next_io_acc();
         // A join's tasks, or several of an aggregate's, go on between two
         // Nexts: their work counts toward this one until it returns.
@@ -660,6 +665,11 @@ impl ResultMembers {
                 &fragment.output_check,
                 &fragment.boundary,
             )?;
+            // A Selection on full pages over an aggregate has filled its
+            // chunk. A join's run may have taken several of its pages.
+            if open.members.asked.is_some() && matches!(open.below, OpenBelow::Aggregate(_)) {
+                break;
+            }
         }
         if req.num_rows() != 0 {
             for meter in &open.members.meters {
@@ -750,6 +760,8 @@ pub(in crate::driver::physical_builder) struct OpenMembers {
     sql_error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
     limits: Vec<Arc<Limit>>,
+    /// As in the fragment's `Run`.
+    asked: Option<Arc<AtomicUsize>>,
     /// Of each member, from the lowest up, the aggregate's own first above
     /// it; empty once they ended.
     meters: Vec<Arc<MemberMeter>>,

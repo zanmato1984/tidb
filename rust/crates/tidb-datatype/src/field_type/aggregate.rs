@@ -213,6 +213,12 @@ pub fn agg_field_type(types: &[FieldType]) -> FieldType {
     {
         current.set_holds_year();
     }
+    if types.iter().any(FieldType::holds_unsigned) {
+        current.set_holds_unsigned();
+    }
+    if types.iter().any(FieldType::holds_null) {
+        current.set_holds_null();
+    }
     current
 }
 

@@ -2123,17 +2123,12 @@ impl Executor for SqlHashJoin {
         let options = RunOptions {
             on_demand: merges,
             step_events: true,
-            // Several probe tasks each flush a page per probe input;
-            // the native join hands its parent chunks it filled (V1
-            // coalesces its workers' outputs into the parent's chunk,
-            // V2's workers send full chunks), so the writer fills the
+            // The probe tasks each flush a page per probe input; the native
+            // join hands its parent chunks it filled (V1's workers fill a
+            // chunk each and V2's send full ones), so the writer fills the
             // parent's chunk across the pages, and so do a MergeJoin and a
-            // member above. One task of a HashJoin alone keeps its pages.
-            fill: if probe_tasks > 1 || merges || self.above.is_some() {
-                self.meta.max_chunk_size()
-            } else {
-                0
-            },
+            // member above.
+            fill: self.meta.max_chunk_size(),
         };
         let (run, host) = if let Some(reopened) = &mut self.reopened {
             reopened.begin_scoped(&statement, options)?

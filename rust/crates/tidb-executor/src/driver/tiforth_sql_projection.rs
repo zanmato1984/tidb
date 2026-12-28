@@ -326,15 +326,37 @@ enum StageOperator {
 /// statement.
 struct BoundSelection {
     predicate: Vec<BoundExpression>,
+    requirements: FunctionRequirements,
+    /// Whether it hands on full pages ([`selection_pipe::FullPages`]).
+    full_pages: bool,
     program: ProgramOnce<Arc<selection_pipe::SelectionPlan>>,
 }
 
 impl BoundSelection {
-    fn new(predicate: Vec<BoundExpression>) -> Arc<Self> {
+    fn new(
+        predicate: Vec<BoundExpression>,
+        requirements: FunctionRequirements,
+        full_pages: bool,
+    ) -> Arc<Self> {
+        // A native one that hands up one row for each Next fills none.
+        let full_pages = full_pages && requirements.session_effect() != SessionEffect::RowMajor;
         Arc::new(Self {
             predicate,
+            requirements,
+            full_pages,
             program: OnceLock::new(),
         })
+    }
+
+    /// Whether a condition reads or writes a user variable: the functions of
+    /// [`SessionEffect::RowMajor`] are those that make Go's `Vectorizable`
+    /// false.
+    fn row_by_row(&self) -> bool {
+        self.requirements.session_effect() == SessionEffect::RowMajor
+    }
+
+    fn on_one_task(&self) -> bool {
+        self.full_pages || !self.requirements.services().is_empty()
     }
 }
 
@@ -430,6 +452,17 @@ impl FragmentStage {
 
     fn is_selection(&self) -> bool {
         matches!(self.operator, StageOperator::Selection { .. })
+    }
+
+    /// Whether it is a Selection that hands on full pages.
+    fn hands_on_full_pages(&self) -> bool {
+        matches!(&self.operator, StageOperator::Selection(selection) if selection.full_pages)
+    }
+
+    /// Whether it is a Selection whose native executor hands up one row for
+    /// each Next.
+    fn selects_row_by_row(&self) -> bool {
+        matches!(&self.operator, StageOperator::Selection(selection) if selection.row_by_row())
     }
 
     fn is_projection(&self) -> bool {
@@ -699,19 +732,32 @@ impl PlannedBinding {
     pub(super) fn can_chain(&self) -> bool {
         match &self.operator {
             PlannedOperator::Projection(projection) => chains(&projection.requirements),
-            PlannedOperator::Selection(_) | PlannedOperator::Expand(_) => true,
+            PlannedOperator::Selection(selection) => chains(&selection.requirements),
+            PlannedOperator::Expand(_) => true,
         }
+    }
+
+    pub(super) fn is_selection(&self) -> bool {
+        matches!(self.operator, PlannedOperator::Selection(_))
+    }
+
+    /// Whether it is a Selection whose native executor hands up one row for
+    /// each Next (Go `SelectionExec.unBatchedNext`).
+    pub(super) fn selects_row_by_row(&self) -> bool {
+        matches!(&self.operator, PlannedOperator::Selection(selection) if selection.row_by_row())
     }
 
     /// Whether TiForth runs it on its first task only: a call of it asks for
     /// a host service (`Projection::requires_ordered_lane`,
-    /// `Binding::projection_config`), be it a session effect or not.
+    /// `Binding::session_config`), be it a session effect or not, or it hands
+    /// on full pages.
     pub(super) fn on_one_task(&self) -> bool {
         match &self.operator {
             PlannedOperator::Projection(projection) => {
                 !projection.requirements.services().is_empty()
             }
-            PlannedOperator::Selection(_) | PlannedOperator::Expand(_) => false,
+            PlannedOperator::Selection(selection) => selection.on_one_task(),
+            PlannedOperator::Expand(_) => false,
         }
     }
 
@@ -1264,12 +1310,10 @@ fn bind_projection(
     // The host planner also represents column reordering and duplication as
     // a physical Projection. Bind those expressions against the same input.
     if expressions.is_empty() {
-        tiforth_routes::note("projection.no_expressions");
-        return Ok(None);
+        return Ok(tiforth_routes::impossible("projection.no_expressions"));
     }
     if expressions.len() != outputs.len() {
-        tiforth_routes::note("projection.output_count");
-        return Ok(None);
+        return Ok(tiforth_routes::impossible("projection.output_count"));
     }
     let input_layouts =
         declared.map_or_else(|| page_layouts(input), |declared| declared.layouts.clone());
@@ -1342,13 +1386,17 @@ fn bind_projection(
 /// `input_types` (`input_fields_from`). `output` is the Selection's own
 /// schema. As for [`plan_projection`], its filters keep their parameter
 /// markers and bind their parameters as runtime inputs in `slots`.
+/// `full_pages`: whether it hands on pages as full as the native one's.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_selection(
     input_schema: &Schema,
     input_types: &[FieldType],
     filters: &mut [Expression],
     output: &Schema,
+    ctx: &crate::StmtContext,
     mut slots: RuntimeSlots,
     declared: Option<&MemberOutput>,
+    full_pages: bool,
 ) -> Result<Option<PlannedBinding>, DriverError> {
     // Over the member below it in its fragment: that member's declared
     // output (C1b), as for `plan_projection`.
@@ -1371,12 +1419,13 @@ pub(super) fn plan_selection(
     else {
         return Ok(None);
     };
-    let Some(predicate) = bind_predicate(
+    let Some((predicate, requirements)) = bind_predicate(
         input_schema,
         input_types,
         filters,
         output,
         input,
+        ctx,
         slots.correlated.as_mut(),
         Some(&mut slots.parameters),
     )?
@@ -1384,7 +1433,11 @@ pub(super) fn plan_selection(
         return Ok(None);
     };
     Ok(Some(PlannedBinding {
-        operator: PlannedOperator::Selection(BoundSelection::new(predicate)),
+        operator: PlannedOperator::Selection(BoundSelection::new(
+            predicate,
+            requirements,
+            full_pages,
+        )),
         // The Selection's output is its input columns, under the plan's
         // nullability (`bind_predicate` checks they are the child's).
         output_schema: Arc::new(with_plan_nullability(
@@ -1417,17 +1470,19 @@ fn every_row() -> BoundExpression {
 }
 
 /// The Selection's `filters` over `input`, the TiForth fields of its child
-/// output `input_schema` and `input_types`. Its `output` is that child output
-/// unchanged.
+/// output `input_schema` and `input_types`, and what they ask of the session.
+/// Its `output` is that child output unchanged.
+#[allow(clippy::too_many_arguments)]
 fn bind_predicate(
     input_schema: &Schema,
     input_types: &[FieldType],
     filters: &mut [Expression],
     output: &Schema,
     input: LogicalSchema<'_>,
+    ctx: &crate::StmtContext,
     correlated: Option<&mut tiforth_binding::CorrelatedSlots>,
     parameters: Option<&mut tiforth_binding::ParameterSlots>,
-) -> Result<Option<Vec<BoundExpression>>, DriverError> {
+) -> Result<Option<(Vec<BoundExpression>, FunctionRequirements)>, DriverError> {
     if output
         .columns
         .iter()
@@ -1442,19 +1497,20 @@ fn bind_predicate(
         return Err(ExecError::internal("TiForth Selection: its output is not its input").into());
     }
     if filters.is_empty() {
-        return Ok(Some(vec![every_row()]));
+        return Ok(Some((vec![every_row()], FunctionRequirements::default())));
     }
+    tiforth_sql_functions::install();
     let attached = tiforth_binding::attach(
         filters,
         input,
         tiforth_binding::AttachOptions {
+            capabilities: Some(tiforth_sql_functions::capabilities(ctx)),
             correlated,
             parameters,
-            ..tiforth_binding::AttachOptions::default()
         },
     );
-    let predicates = match attached {
-        Ok((predicates, _)) => predicates,
+    let (predicates, requirements) = match attached {
+        Ok(attached) => attached,
         Err(refusal) => return refused("Selection", refusal),
     };
     let predicates = predicates
@@ -1462,7 +1518,7 @@ fn bind_predicate(
         .map(predicate_truth)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| ExecError::internal(format!("TiForth Selection condition: {error:?}")))?;
-    Ok(Some(predicates))
+    Ok(Some((predicates, requirements)))
 }
 
 impl Binding {
@@ -1534,10 +1590,22 @@ impl Binding {
     /// chunk across its child's chunks, under the ProjectionExecs above it
     /// too (whose Next hands that chunk up as it is): the writer fills its
     /// chunk across pages as that one does.
-    /// None below a MaxOneRow, which hands up one row.
+    /// None below a MaxOneRow, which hands up one row, and where that one
+    /// does too (`PlannedBinding::selects_row_by_row`).
     fn filling_selection(&self) -> Option<usize> {
         let filling = self.stages.iter().rposition(FragmentStage::is_selection);
-        filling.filter(|&at| self.max_one_row().is_none_or(|top| at > top))
+        filling.filter(|&at| {
+            !self.stages[at].selects_row_by_row() && self.max_one_row().is_none_or(|top| at > top)
+        })
+    }
+
+    /// The Selection on full pages the host's Next reaches, if any: the
+    /// members above it, but for a Limit, ask it for the rows the host asks
+    /// for with each Next, and hand its chunk up as it is. One below another
+    /// is asked for full chunks.
+    fn asked_selection(&self) -> Option<usize> {
+        self.filling_selection()
+            .filter(|&at| !self.place.feeds_aggregate() && self.stages[at].hands_on_full_pages())
     }
 
     /// The top MaxOneRow stage, if any.
@@ -1690,9 +1758,9 @@ impl Binding {
         })
     }
 
-    /// `config` with the session services a Projection of `requirements`
-    /// enters.
-    fn projection_config(
+    /// `config` with the session services a Selection or a Projection of
+    /// `requirements` enters.
+    fn session_config(
         &self,
         requirements: &FunctionRequirements,
         config: ExpressionConfig,
@@ -1709,9 +1777,10 @@ impl Binding {
         )))
     }
 
-    /// Whether TiForth runs one of this binding's Projections on its first
-    /// task only (`Projection::requires_ordered_lane`), asked of the
-    /// Projections a run over `child` builds. One TiForth refuses to compile
+    /// Whether TiForth runs one of this binding's members on its first task
+    /// only: a Selection (`BoundSelection::on_one_task`), or a Projection
+    /// (`Projection::requires_ordered_lane`), asked of the Projections a run
+    /// over `child` builds. One TiForth refuses to compile
     /// is not refused here: its run's open reports that refusal, as at one
     /// task.
     fn requires_ordered_lane(
@@ -1719,6 +1788,10 @@ impl Binding {
         child: &dyn Executor,
         ctx: &crate::StmtContext,
     ) -> Result<bool, ExecError> {
+        let one_task = |stage: &FragmentStage| matches!(&stage.operator, StageOperator::Selection(selection) if selection.on_one_task());
+        if self.stages.iter().any(one_task) {
+            return Ok(true);
+        }
         let Some(fields) = input_fields(child) else {
             return Ok(false);
         };
@@ -1732,7 +1805,7 @@ impl Binding {
             let StageOperator::Projection(projection) = &stage.operator else {
                 return false;
             };
-            let config = self.projection_config(
+            let config = self.session_config(
                 &projection.requirements,
                 ExpressionConfig::default(),
                 Default::default(),
@@ -3483,6 +3556,9 @@ struct Run {
     // The child is read in full chunks whatever the writer's demand: into
     // a native SelectionExec's own child chunk.
     full_reads: bool,
+    // The rows the writer's Next asks for, where a Selection's pages are
+    // the chunks it hands up (`Binding::asked_selection`).
+    asked: Option<Arc<AtomicUsize>>,
     // Several tasks: the writer's Next their work counts toward.
     charge: Option<Arc<NextCharge>>,
     // Several tasks: their reads are held until the first Next.
@@ -4419,6 +4495,57 @@ impl PipeOperator<TiForthTypes> for Passed {
     }
 }
 
+/// A member below `limits`. Once one of them has its rows it does no more: a
+/// native Limit calls its child's Next no further, where a Selection hands up
+/// one row at a time.
+struct Until {
+    pipe: SharedPipeOp<TiForthTypes>,
+    limits: Vec<Arc<tiforth_operator::limit::Limit>>,
+}
+
+impl Until {
+    fn ended(&self) -> bool {
+        self.limits.iter().any(|limit| limit.remaining_input() == 0)
+    }
+}
+
+impl PipeOperator<TiForthTypes> for Until {
+    fn name(&self) -> &str {
+        self.pipe.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        if self.ended() {
+            return Ok(OpOutput::PipeSinkNeedsMore);
+        }
+        self.pipe.pipe(ctx, thread, input)
+    }
+
+    fn has_drain(&self) -> bool {
+        self.pipe.has_drain()
+    }
+
+    fn drain(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        if self.ended() {
+            return Ok(OpOutput::Finished(None));
+        }
+        self.pipe.drain(ctx, thread)
+    }
+
+    fn implicit_source(&self) -> Option<broken_pipeline::SharedSourceOp<TiForthTypes>> {
+        self.pipe.implicit_source()
+    }
+}
+
 // Observe the real callbacks, including Selection's re-entry with None.
 /// `pipe`, a member's below the root, counting in `meter` what it hands on.
 fn metered(
@@ -4489,6 +4616,7 @@ struct Opening {
     // As in `Run`.
     fill: bool,
     full_reads: bool,
+    asked: Option<Arc<AtomicUsize>>,
     charge: Option<Arc<NextCharge>>,
     meters: Vec<Arc<MemberMeter>>,
     // Set as the input is taken (`SqlFragment::take_input`).
@@ -4600,15 +4728,65 @@ impl SqlFragment {
         let mut limits = Vec::new();
         let mut bounding = Vec::new();
         let (mut full_reads, mut one_row) = (false, false);
-        for (at, (stage, operator)) in stages.iter().zip(template.pipes(tasks)).enumerate() {
+        let mut asked = None;
+        // The Limits, each with the number of pipes below it.
+        let mut bounded = Vec::new();
+        let operators: Vec<_> = template.pipes(tasks).collect();
+        // Of each stage, the Limits between it and the next Selection up,
+        // from the lowest one.
+        let limits_above: Vec<Vec<_>> = (1..=stages.len())
+            .map(|above| {
+                let above = operators[above..].iter();
+                let above = above.take_while(|operator| {
+                    use inner::StagePipe::{MaxOneRow, Selection};
+                    !matches!(operator, Selection(_) | MaxOneRow(_))
+                });
+                let limits = above.filter_map(|operator| match operator {
+                    inner::StagePipe::Limit(limit, _) => Some(limit.clone()),
+                    _ => None,
+                });
+                limits.collect()
+            })
+            .collect();
+        for (at, (stage, operator)) in stages.iter().zip(operators).enumerate() {
             let pipe: SharedPipeOp<TiForthTypes> = match operator {
                 inner::StagePipe::Selection(pipe) => {
+                    let StageOperator::Selection(bound) = &stage.operator else {
+                        return Err(ExecError::internal(
+                            "a TiForth fragment stage is no Selection",
+                        ));
+                    };
+                    let config = self.binding.session_config(
+                        &bound.requirements,
+                        config.clone(),
+                        self.sql_error.clone(),
+                    );
                     let pipe = pipe
                         .with_compacted_survivors()
-                        .with_config(config.clone())
+                        .with_config(config)
                         .map_err(|e| diagnostic(&self.statement, e))?;
                     full_reads |= at > 0;
-                    let pipe: SharedPipeOp<TiForthTypes> = Arc::new(pipe);
+                    let pipe: SharedPipeOp<TiForthTypes> = match bound.full_pages {
+                        true => {
+                            let full = self.meta.max_chunk_size();
+                            let host = Arc::new(AtomicUsize::new(full));
+                            if self.binding.asked_selection() == Some(at) {
+                                asked = Some(host.clone());
+                            }
+                            let limits = limits_above[at].clone();
+                            // Go `LimitExec.adjustRequiredRows`, from the top
+                            // Limit down.
+                            let rows = move || {
+                                let host = host.load(Ordering::Relaxed).min(full) as u64;
+                                let asked = limits.iter().rev().fold(host, |rows, limit| {
+                                    limit.input_for(rows).min(full as u64)
+                                });
+                                NonZeroUsize::new(asked as usize).unwrap_or(NonZeroUsize::MIN)
+                            };
+                            Arc::new(pipe.with_full_pages(rows))
+                        }
+                        false => Arc::new(pipe),
+                    };
                     #[cfg(test)]
                     let pipe = hooked(pipe, self.hooks.selection.as_ref());
                     pipe
@@ -4616,6 +4794,7 @@ impl SqlFragment {
                 // One instance for this round: its tasks share its counts.
                 inner::StagePipe::Limit(limit, columns) => {
                     limits.push(limit.clone());
+                    bounded.push((pipes.len(), limit.clone()));
                     if !one_row && !stages[..at].iter().any(FragmentStage::is_selection) {
                         bounding.push(limit.clone());
                     }
@@ -4634,7 +4813,7 @@ impl SqlFragment {
                             "a TiForth fragment stage is no Projection",
                         ));
                     };
-                    let config = self.binding.projection_config(
+                    let config = self.binding.session_config(
                         &bound.requirements,
                         config.clone(),
                         self.sql_error.clone(),
@@ -4675,6 +4854,20 @@ impl SqlFragment {
                 _ => pipe,
             });
         }
+        if stages.iter().any(FragmentStage::selects_row_by_row) {
+            let below = |at| {
+                let above = bounded.iter().filter(move |(pipes, _)| at < *pipes);
+                above.map(|(_, limit)| limit.clone()).collect::<Vec<_>>()
+            };
+            let ending = pipes.into_iter().enumerate().map(|(at, pipe)| {
+                let limits = below(at);
+                match limits.is_empty() {
+                    true => pipe,
+                    false => Arc::new(Until { pipe, limits }) as SharedPipeOp<TiForthTypes>,
+                }
+            });
+            pipes = ending.collect();
+        }
         Ok(Opening {
             pipes,
             schema: template.schema.clone(),
@@ -4688,6 +4881,7 @@ impl SqlFragment {
                 .and_then(|stages| stages.last().cloned()),
             fill,
             full_reads,
+            asked,
             charge,
             meters,
             floors: Vec::new(),
@@ -4909,6 +5103,7 @@ impl SqlFragment {
             memory,
             fill,
             full_reads,
+            asked,
             charge,
             meters,
             floors,
@@ -4924,6 +5119,7 @@ impl SqlFragment {
             held: HeldError::default(),
             fill,
             full_reads,
+            asked,
             charge,
             reads_held_until_next: tasks > 1,
             floors,
@@ -5042,6 +5238,9 @@ impl SqlFragment {
         // it fetches (`parallel_next`).
         for (floor, first) in run.first_next_floors.drain(..) {
             floor.charge_floor(&self.statement, first);
+        }
+        if let Some(asked) = &run.asked {
+            asked.store(limit.get(), Ordering::Relaxed);
         }
         let statement = &self.statement;
         statement
@@ -5167,7 +5366,8 @@ impl SqlFragment {
             // The rows are in the parent's chunk: release the page before
             // reading on, as native holds no other copy of them.
             drop(page);
-            if !run.fill {
+            // A Selection on full pages has filled its chunk.
+            if !run.fill || run.asked.is_some() {
                 break;
             }
             let Some(demand) = NonZeroUsize::new(limit.get().saturating_sub(req.num_rows())) else {
@@ -5417,14 +5617,16 @@ mod carried_page_tests {
 
     #[test]
     fn a_selection_without_a_condition_keeps_every_row() {
+        let ctx = crate::StmtContext::for_query();
         let memory = tidb_tiforth_statement::bind_page(&crate::StatementMemory::default()).unwrap();
         let types = [FieldType::new(FieldTypeCode::LongLong)];
         let schema = Schema::new(vec![Column::new(1, types[0].clone())]);
         let fields = input_fields_from(&schema, &types, field_type).unwrap();
         let input = LogicalSchema::new(&fields).unwrap();
-        let predicate = bind_predicate(&schema, &types, &mut [], &schema, input, None, None)
-            .unwrap()
-            .unwrap();
+        let (predicate, _) =
+            bind_predicate(&schema, &types, &mut [], &schema, input, &ctx, None, None)
+                .unwrap()
+                .unwrap();
         let page = RecordBatch::try_new(
             page_schema(input),
             vec![Arc::new(Int64Array::from(vec![Some(1), None]))],

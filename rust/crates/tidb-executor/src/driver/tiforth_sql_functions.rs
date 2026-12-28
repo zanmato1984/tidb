@@ -79,47 +79,58 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
                 },
             )
         }
-        VariableRead | VariableWrite => {
+        VariableRead => {
             let requirements = FunctionRequirements::new(VARIABLES, RowMajor, false);
-            let scalar = RegisteredScalar::synchronous(
+            RegisteredScalar::synchronous(
                 Determinism::MayVary,
                 arguments,
                 result,
                 requirements,
                 move |args, _, context| {
                     let name = args.next().ok_or(KernelError::Arity)?;
-                    let Some(name) = name.as_bytes().ok_or(KernelError::TypeMismatch)? else {
-                        return Scalar::null_for_type(result.sql_type);
-                    };
-                    let name = std::str::from_utf8(name).map_err(|_| KernelError::TypeMismatch)?;
-                    let host = state(context)?;
-                    if matches!(kind, VariableRead) {
-                        return tiforth_scalar::read_integer_user_variable(
-                            name,
-                            result.sql_type,
-                            &host.ctx,
-                        )
-                        .map_err(|error| map_error(host, error));
-                    }
-                    let value = args.next().ok_or(KernelError::Arity)?;
-                    match &value {
-                        Scalar::I64(Some(value)) => host
-                            .ctx
-                            .set_uservar(name, tidb_datatype::Datum::Int(*value)),
-                        Scalar::U64(Some(value)) => host
-                            .ctx
-                            .set_uservar(name, tidb_datatype::Datum::UInt(*value)),
-                        value if value.is_null() => {}
-                        _ => return Err(KernelError::TypeMismatch),
-                    }
-                    Ok(value)
+                    let (resources, host) = (context.resources, state(context)?);
+                    tiforth_scalar::read_user_variable(
+                        variable_name(&name)?,
+                        result,
+                        resources,
+                        &host.ctx,
+                    )
+                    .map_err(|error| map_error(host, error))
                 },
-            );
-            if matches!(kind, VariableWrite) {
-                scalar.and_then(RegisteredScalar::null_propagating)
-            } else {
-                scalar
-            }
+            )
+            .map(RegisteredScalar::with_every_digit)
+        }
+        VariableWrite => {
+            let requirements = FunctionRequirements::new(VARIABLES, RowMajor, false);
+            // Go `Datum.Collation`: the collation of the assigned expression.
+            let collation = function()?
+                .get_args()
+                .get(1)
+                .and_then(|value| value.static_type())
+                .and_then(|ty| tidb_charset::Collation::from_name(ty.collation_name()))
+                .unwrap_or(tidb_charset::Collation::DEFAULT);
+            let ty = arguments[1].sql_type;
+            RegisteredScalar::synchronous(
+                Determinism::MayVary,
+                arguments,
+                result,
+                requirements,
+                move |args, _, context| {
+                    let name = args.next().ok_or(KernelError::Arity)?;
+                    let value = args.next().ok_or(KernelError::Arity)?;
+                    tiforth_scalar::write_user_variable(
+                        variable_name(&name)?,
+                        value,
+                        ty,
+                        result.sql_type,
+                        collation,
+                        &state(context)?.ctx,
+                    )
+                },
+            )
+            // A NULL is returned and not assigned.
+            .and_then(RegisteredScalar::null_propagating)
+            .map(RegisteredScalar::with_every_digit)
         }
         AdvisoryAcquire => {
             let function = function()?;
@@ -137,6 +148,12 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
     }
     .map_err(|_| unsupported())?;
     Ok(registered.into())
+}
+
+/// The name of a user variable, a constant of its call.
+fn variable_name<'a>(name: &'a Scalar<'_>) -> Result<&'a str, KernelError> {
+    let name = name.as_bytes().flatten().ok_or(KernelError::TypeMismatch)?;
+    std::str::from_utf8(name).map_err(|_| KernelError::TypeMismatch)
 }
 
 fn state<'call>(

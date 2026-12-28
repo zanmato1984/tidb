@@ -217,16 +217,20 @@ fn key_columns(keys: &[(Expression, bool)], columns: usize) -> Option<Vec<(usize
             Expression::Column(column) => column,
             // As natively: every row has the same key.
             Expression::Constant(_) => continue,
-            _ => return None.or_decline("sort.key_expression"),
+            // An EXPLAIN that leaves its subqueries unevaluated.
+            Expression::ScalarSubQuery(_) => {
+                return None.or_decline_as("R28", "sort.expression_variant");
+            }
+            _ => return None.or_impossible("sort.key_expression"),
         };
         let column = usize::try_from(column.index)
             .ok()
             .filter(|&column| column < columns)
-            .or_decline("sort.key_column")?;
+            .or_impossible("sort.key_column")?;
         order.push((column, *descending));
     }
     if order.is_empty() {
-        return None.or_decline("sort.constant_keys");
+        return None.or_impossible("sort.constant_keys");
     }
     Some(order)
 }
@@ -254,12 +258,12 @@ fn sort_key(slot: usize, value_type: SortKeyType, descending: bool) -> SortKey {
 /// goes by position too: a plan can declare the columns under other ids.
 fn output_columns(plan: &PhysicalPlan, schema: &Schema, input: &Schema) -> Option<LimitColumns> {
     match plan {
-        PhysicalPlan::TopN(_) => limit_columns(schema, input).or_decline("topn.output_column"),
+        PhysicalPlan::TopN(_) => limit_columns(schema, input).or_impossible("topn.output_column"),
         _ => {
             let first = 0..schema.len();
             (first.end <= input.len())
                 .then(|| (first.end < input.len()).then(|| first.collect()))
-                .or_decline("sort.output_column")
+                .or_impossible("sort.output_column")
         }
     }
 }
@@ -324,7 +328,7 @@ fn rank_prefix(plan: &PhysicalPlan, input: &ExecutorMeta) -> Option<Option<RankP
     let column = columns
         .iter()
         .position(|column| column.unique_id == prefix)
-        .or_decline("topn.prefix_column")?;
+        .or_impossible("topn.prefix_column")?;
     let ty = input.ret_field_types()[column].clone();
     Some(Some(RankPrefix::new(column, topn.prefix_len as i64, ty)))
 }
@@ -380,7 +384,7 @@ pub(super) fn plan(
     };
     Sort::plan_schema(&page, &key_order)
         .ok()
-        .or_decline("sort.key_type")?;
+        .or_impossible("sort.key_type")?;
     let stage = match rank {
         Some(_) => None,
         None => MemberOutput::of_input(input.schema(), input.ret_field_types())

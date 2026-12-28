@@ -16,8 +16,8 @@
 //! `StringWithCtx` text, which physical-plan EXPLAIN and the plan cache's
 //! skip reasons print.
 
-use tidb_datatype::Datum;
 use crate::expression::Expression;
+use tidb_datatype::Datum;
 
 /// Which of Go's two expression renderers a caller needs.
 ///
@@ -35,6 +35,21 @@ pub enum ExpressionTextStyle {
     Explain,
     /// Go `Expression.StringWithCtx`: string constants print bare.
     StringWithCtx,
+    /// [`Self::StringWithCtx`] for the message of an error, with U+FFFD for
+    /// bytes that are not UTF-8 (a character cut at the 64th byte, say): Go
+    /// prints the bytes, which a `String` does not hold.
+    ErrorText,
+}
+
+impl ExpressionTextStyle {
+    /// The style of an expression that prints through its `StringWithCtx`
+    /// in either renderer.
+    fn bare(self) -> Self {
+        match self {
+            Self::Explain => Self::StringWithCtx,
+            bare => bare,
+        }
+    }
 }
 
 /// Renders the physical-expression subset used by physical-plan EXPLAIN.
@@ -54,7 +69,7 @@ pub fn physical_expression_text_with_columns(
                         ctx,
                         virtual_expr,
                         column_names,
-                        ExpressionTextStyle::StringWithCtx,
+                        style.bare(),
                     );
                 }
             }
@@ -90,16 +105,18 @@ pub fn physical_expression_text_with_columns(
                 // Go renders a cast as `cast(arg, RetType.String())`.
                 "cast" if arguments.len() == 1 => {
                     let result_type = function.ret_type.as_ref()?;
-                    Some(format!("cast({}, {})", arguments[0], result_type.source_string()))
+                    Some(format!(
+                        "cast({}, {})",
+                        arguments[0],
+                        result_type.source_string()
+                    ))
                 }
                 name => Some(format!("{name}({})", arguments.join(", "))),
             }
         }
         Expression::Constant(constant) => match style {
             ExpressionTextStyle::Explain => explain_constant(constant, ctx),
-            ExpressionTextStyle::StringWithCtx => {
-                string_with_ctx_constant(constant, ctx, column_names)
-            }
+            bare => string_with_ctx_constant(constant, ctx, column_names, bare),
         },
         Expression::CorrelatedColumn(correlated) => {
             // Go `CorrelatedColumn.StringWithCtx` renders through the embedded
@@ -112,8 +129,8 @@ pub fn physical_expression_text_with_columns(
         // `Constant` -- NULL until the subquery is evaluated.
         Expression::ScalarSubQuery(subquery) => match style {
             ExpressionTextStyle::Explain => Some(subquery.explain_info()),
-            ExpressionTextStyle::StringWithCtx => {
-                string_with_ctx_constant(&subquery.embedded_constant(), ctx, column_names)
+            bare => {
+                string_with_ctx_constant(&subquery.embedded_constant(), ctx, column_names, bare)
             }
         },
     }
@@ -137,6 +154,7 @@ fn string_with_ctx_constant(
     constant: &crate::constant::Constant,
     ctx: &dyn crate::Columns,
     column_names: &[Option<String>],
+    style: ExpressionTextStyle,
 ) -> Option<String> {
     let parameter;
     let value = if let Some(marker) = constant.param_marker {
@@ -150,12 +168,7 @@ fn string_with_ctx_constant(
         &parameter
     } else if let Some(deferred) = &constant.deferred_expr {
         // Go returns the expression's text before applying SubqueryRefID.
-        return physical_expression_text_with_columns(
-            ctx,
-            deferred,
-            column_names,
-            ExpressionTextStyle::StringWithCtx,
-        );
+        return physical_expression_text_with_columns(ctx, deferred, column_names, style);
     } else {
         &constant.value
     };
@@ -163,7 +176,12 @@ fn string_with_ctx_constant(
     // which prints a NULL value as `<nil>` (q43's case-else:
     // `case(eq(...), val, <nil>)`). The quoted "NULL" spelling belongs to
     // `Constant.Format`/`ExplainInfo` (Selection conditions), not here.
-    let value = constant_value_text(value)?;
+    let value = match style {
+        ExpressionTextStyle::ErrorText => {
+            String::from_utf8_lossy(&value.truncated_stringify().ok()?).into_owned()
+        }
+        _ => constant_value_text(value)?,
+    };
     // The reference wraps a NULL result too: `ScalarQueryCol#14(<nil>)`.
     if constant.subquery_ref_id > 0 {
         Some(format!(
@@ -176,7 +194,7 @@ fn string_with_ctx_constant(
 }
 
 /// Go `Datum.TruncatedStringify` as text.
-pub(crate) fn constant_value_text(value: &Datum) -> Option<String> {
+fn constant_value_text(value: &Datum) -> Option<String> {
     value
         .truncated_stringify()
         .ok()

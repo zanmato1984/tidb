@@ -3260,13 +3260,15 @@ fn hashjoin_route_v1_spill_at_native_workers() {
 /// #refine:#49 B2 PR4: a build that keeps 4096 bytes, as in the
 /// tidb-hashjoin replay's partial arm, spills with no quota and no forced
 /// spill: on the replay's input, V1 at the replay's five probe tasks answers
-/// native V1's rows. Run with `TIDB_TIFORTH_ENABLED=on`, one test thread.
+/// native V1's rows.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_v1_spill_target_partial() {
     use tidb_vardef::OomAction::Cancel;
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let _test = crate::driver::JoinTest {
         spill_target: std::num::NonZeroUsize::new(4096),
         ..Default::default()
@@ -3292,13 +3294,14 @@ fn hashjoin_route_v1_spill_target_partial() {
 /// #refine:#49 B2 PR4: the build-failure hook arms on TiForth's join build
 /// at every task count: V1 over several probe tasks, V2 over three tasks,
 /// and V2 over two tasks without temporary storage, the single BIGINT key
-/// shape that took the Fast path before TiForth #39 left one build. Run with
-/// `TIDB_TIFORTH_ENABLED=on`.
+/// shape that took the Fast path before TiForth #39 left one build.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_build_failure_on_both_paths() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let _test = crate::driver::JoinTest {
         fail_build: true,
         ..Default::default()
@@ -3354,12 +3357,13 @@ fn hashjoin_route_build_failure_on_both_paths() {
 /// row, then its index's first grant is refused, which fails the first
 /// Next (8175): the readers' units count the rows they returned, the
 /// join's are 0, V1 and V2.
-/// Run with `TIDB_TIFORTH_ENABLED=on`.
 #[cfg(feature = "tiforth")]
 #[test]
-#[ignore = "run with the hash join route switch set"]
 fn hashjoin_route_failed_next_charges_no_join_units() {
-    assert_eq!(env::var("TIDB_TIFORTH_ENABLED").as_deref(), Ok("on"));
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
     let _test = crate::driver::JoinTest {
         fail_build: true,
         ..Default::default()

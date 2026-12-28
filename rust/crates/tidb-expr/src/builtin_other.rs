@@ -311,6 +311,7 @@ impl FunctionClass for GetVarFunctionClass {
                 }
             }
         }
+        bf.tp.set_holds_null();
         bf.sig = crate::builtin::SigFields::UserVariable { write: false };
         Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::getvar)))
     }

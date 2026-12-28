@@ -87,6 +87,8 @@ struct Run {
     events: Vec<String>,
     /// The RU v2 of each executor type.
     ru: serde_json::Value,
+    /// `@chain` after the statement.
+    chain: Option<String>,
 }
 
 impl Run {
@@ -349,6 +351,10 @@ impl Fixture {
         warnings.sort();
         ctx.statement_memory().finish_statement();
         let ru = crate::host_parity::ru(ctx.ruv2_metrics().unwrap());
+        use tidb_variable::user_vars::UserVarsReader as _;
+        let chain = ctx
+            .user_vars()
+            .and_then(|vars| vars.get_user_var_val("chain"));
         Run {
             rows,
             warnings,
@@ -356,6 +362,7 @@ impl Fixture {
             routes,
             events,
             ru,
+            chain: chain.as_ref().map(text),
         }
     }
 
@@ -411,6 +418,7 @@ fn agree(name: &str, off: &Run, on: &Run) {
         );
     } else {
         assert_eq!(on.rows, off.rows, "{name}");
+        assert_eq!(on.chain, off.chain, "{name}: @chain");
     }
 }
 
@@ -946,6 +954,7 @@ fn explain_analyze_shows_each_members_memory() {
             routes,
             events: vec![],
             ru: serde_json::Value::Null,
+            chain: None,
         };
         let uppers = stacked(&run, operator, below);
         assert!(!uppers.is_empty(), "no {operator} over a {below}: {:?}", run.routes);
@@ -1080,21 +1089,19 @@ fn a_hash_agg_of_several_tasks_over_a_host_service_records_its_cut() {
     two_segments(sql, &on, aggregate(sql, &on), "segment.chain_session");
 }
 
-/// So does a member above an aggregate of several merge tasks.
+/// A member above an aggregate that enters a session service sees each chunk
+/// of groups as the native aggregate hands it up, from any number of tasks.
+/// The order of the groups is free, so each assigns the same value.
 #[test]
-fn a_host_service_over_several_merge_tasks_records_its_cut() {
-    let sql = "SELECT /*+ HASH_AGG() */ w, @chain := MAX(v) FROM t GROUP BY w ORDER BY 1";
+fn a_host_service_over_a_hash_agg_records_its_cut() {
+    let sql = "SELECT /*+ HASH_AGG() */ w, @chain := COUNT(*) * 0 FROM t GROUP BY w ORDER BY 1";
     let mut fixture = Fixture::new();
-    for (workers, cut) in [((1, 1), false), ((3, 1), false), ((3, 2), true)] {
+    for workers in [(1, 1), (3, 1), (3, 2)] {
         fixture.hashagg_concurrency = workers;
         let on = fixture.sql_parity(sql);
         let aggregate = aggregate(sql, &on);
-        assert_eq!(
-            aggregate_uppers(sql, &on).is_empty(),
-            cut,
-            "{sql} {workers:?}: {:?}",
-            on.routes
-        );
+        let upper = one_stacked(sql, &on, "Projection", "HashAgg");
+        two_segments(sql, &on, upper, "segment.chain_session");
         assert_eq!(on.merge_tasks(aggregate), workers.1, "{:?}", on.events);
     }
 }
@@ -1782,14 +1789,12 @@ fn a_limit_and_several_tasks_record_their_cut() {
     );
 }
 
-/// The upper member assigns a user variable for each row a Selection below
-/// it passes, or a Selection or a Limit reads a member that does.
+/// A Limit or a MaxOneRow reads a member that assigns a user variable for
+/// each row it evaluates.
 #[test]
 fn a_session_effect_records_its_cut() {
     let fixture = Fixture::new();
     for layers in [
-        vec![P("x + 1, y"), S("x > 3"), P("@chain := x, y")],
-        vec![P("@chain := x, y"), S("x > 3")],
         vec![P("@chain := x, y"), Limit(1, 5)],
         vec![S("x = 4"), P("@chain := x, y"), One],
     ] {
@@ -1797,10 +1802,177 @@ fn a_session_effect_records_its_cut() {
         let top = layers.len() - 1;
         two_segments("session", &on, layer(&on, top), "segment.chain_session");
     }
-    // Nothing between them decides which rows either evaluates.
-    let layers = [P("x + 1, y"), P("@chain := x, y")];
+}
+
+/// A Selection and the members around it that read or write the session run
+/// as one segment, and each member sees what the others assigned for the rows
+/// Go gives it at once: `SelectionExec` hands up full chunks, of four rows
+/// here, reading on over the source's three.
+#[test]
+fn a_selection_between_session_effects_hands_up_full_chunks() {
+    let fixture = Fixture::new();
+    for (layers, rows) in [
+        // Nothing below the Selection sees the session.
+        (
+            vec![P("x + 1, y"), S("x > 9"), P("@chain := x, @chain")],
+            &["10 10", "11 11", "12 12", "13 13"][..],
+        ),
+        // Nothing above it does.
+        (
+            vec![P("@chain := x, y"), S("x > 10")],
+            &["11 <nil>", "12 12"],
+        ),
+        // 2 and 4, 6 and 8 fill the first chunk. The Selection reads the
+        // third child chunk before it looks for another row.
+        (
+            vec![P("@chain := x, y"), S("x % 2 = 0"), P("x, @chain")],
+            &["2 12", "4 12", "6 12", "8 12", "10 12", "12 12"],
+        ),
+        // 3, 4, 6 and 7 fill it, and 8 is in the same child chunk.
+        (
+            vec![P("@chain := x, y"), S("x > 2"), P("x, @chain")],
+            &[
+                "3 8", "4 8", "6 8", "7 8", "8 12", "9 12", "10 12", "11 12", "12 12",
+            ],
+        ),
+        // The upper one also writes, after the whole chunk below is read.
+        (
+            vec![P("@chain := x, y"), S("x > 9"), P("@chain, @chain := y")],
+            &["12 0", "0 <nil>", "0 12"],
+        ),
+        (
+            // The lower one read the second child chunk before the upper wrote.
+            vec![
+                P("x, CAST(@chain AS SIGNED)"),
+                S("x > 2"),
+                P("@chain := x, y"),
+            ],
+            &[
+                "3 <nil>", "4 <nil>", "6 <nil>", "7 <nil>", "8 <nil>", "9 7", "10 7", "11 7",
+                "12 7",
+            ],
+        ),
+    ] {
+        let on = fixture.parity("session", &layers, None);
+        assert_eq!(on.rows, rows, "{layers:?}");
+        one_segment("session", &on, layers.len() - 1);
+    }
+}
+
+/// A Limit asks a Selection that hands up full chunks for the rows it still
+/// needs. That one stops within the child chunk where it has them; when the
+/// last row of a child chunk is the last it needs, it has read the next one.
+#[test]
+fn a_limit_asks_a_selection_for_the_rows_it_needs() {
+    let fixture = Fixture::new();
+    let member = |list| vec![P("@chain := x, y"), S(list), P("x, @chain")];
+    for (filter, limit, rows) in [
+        ("x % 2 = 0", 1, &["2 4"][..]),
+        ("x % 2 = 0", 2, &["2 8", "4 8"]),
+        ("x % 2 = 0", 3, &["2 8", "4 8", "6 8"]),
+        // Four rows, a full chunk, and then one.
+        ("x > 2", 5, &["3 8", "4 8", "6 8", "7 8", "8 12"]),
+    ] {
+        let mut layers = member(filter);
+        layers.push(Limit(0, limit));
+        let on = fixture.parity("session", &layers, None);
+        assert_eq!(on.rows, rows, "{layers:?}");
+        two_segments("session", &on, layer(&on, 3), "segment.chain_session");
+    }
+}
+
+/// Conditions that read or write a user variable: the native SelectionExec
+/// then hands up one row for each Next, so what is above it alternates with
+/// it row by row, and a Limit or a MaxOneRow stops it at its last row.
+#[test]
+fn a_selection_reads_and_writes_user_variables() {
+    let fixture = Fixture::new();
+    for (layers, rows, last) in [
+        (
+            vec![S("(@chain := x) > 8"), P("x, @chain")],
+            &["9 9", "10 10", "11 11", "12 12"][..],
+            "12",
+        ),
+        (
+            vec![P("@chain := x, y"), S("x = @chain")],
+            &["4 4", "8 8", "12 12"],
+            "12",
+        ),
+        (
+            vec![S("(@chain := x) > 1"), P("x, @chain"), Limit(1, 2)],
+            &["3 3", "4 4"],
+            "4",
+        ),
+        // The Limit has its rows within a child chunk.
+        (
+            vec![S("(@chain := x) > 0"), Limit(0, 2)],
+            &["1 1", "2 <nil>"],
+            "2",
+        ),
+        (vec![S("(@chain := x) = 12"), One], &["12 12"], "12"),
+        // The upper Selection fills its chunk from single rows.
+        (
+            vec![S("(@chain := x) > 2"), S("y >= 0"), P("x, @chain")],
+            &["3 8", "4 8", "6 8", "7 8", "8 12", "9 12", "10 12", "12 12"],
+            "12",
+        ),
+    ] {
+        let on = fixture.parity("session", &layers, None);
+        assert_eq!(on.rows, rows, "{layers:?}");
+        assert_eq!(on.chain.as_deref(), Some(last), "{layers:?}");
+        one_segment("session", &on, layers.len() - 1);
+    }
+    // The upper Selection has its rows with one of the lower one's, and reads
+    // the next: the Limit over it is not a member.
+    let layers = [S("(@chain := x) > 1"), S("y > 2"), Limit(0, 3)];
     let on = fixture.parity("session", &layers, None);
-    one_segment("session", &on, 1);
+    assert_eq!(on.rows, ["3 3", "4 4", "7 7"]);
+    assert_eq!(on.chain.as_deref(), Some("8"));
+    two_segments("session", &on, layer(&on, 2), "segment.chain_session");
+}
+
+/// Conditions whose session effects Go's `Vectorizable` allows run one after
+/// another over each child chunk.
+#[test]
+fn a_selection_keeps_the_last_insert_id() {
+    let fixture = Fixture::new();
+    for (layers, rows) in [
+        (
+            vec![S("LAST_INSERT_ID(x) > 10")],
+            &["11 <nil>", "12 12"][..],
+        ),
+        (
+            vec![S("LAST_INSERT_ID(x) > 2"), P("LAST_INSERT_ID(x + 1), y")],
+            &[
+                "4 3", "5 4", "7 0", "8 7", "9 8", "10 9", "11 0", "12 <nil>", "13 12",
+            ],
+        ),
+    ] {
+        let on = fixture.parity("session", &layers, None);
+        assert_eq!(on.rows, rows, "{layers:?}");
+        one_segment("session", &on, layers.len() - 1);
+    }
+}
+
+/// A user variable of each type an assignment keeps.
+#[test]
+fn user_variables_keep_every_type() {
+    let fixture = Fixture::new();
+    for list in [
+        "@chain := CONCAT(x, 'é'), CONCAT(@chain, y)",
+        "@chain := x / 7, @chain",
+        "@chain := x + 0.5e0, @chain",
+        "@chain := CAST(x AS UNSIGNED), @chain",
+        "@chain := CAST(x - 9 AS UNSIGNED), @chain",
+        "@chain := x > 3, @chain",
+        "@chain := NULL, @chain",
+        "@chain := CAST('2020-01-31 01:02:03.5' AS DATETIME(1)), @chain",
+        "@other := @chain, @chain := x * 1.50",
+    ] {
+        let on = fixture.parity("session", &[P(list)], None);
+        assert_eq!(on.error, None, "{list}");
+        one_segment(list, &on, 0);
+    }
 }
 
 struct NoSavedState;
@@ -2229,6 +2401,7 @@ fn each_executions_parameter(
             routes,
             events: vec![],
             ru: serde_json::Value::Null,
+            chain: None,
         };
         let uppers = stacked(&on, operator, below);
         assert!(

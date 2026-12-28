@@ -13,7 +13,7 @@
 //! it does not read has any type, and a NULL stored under a NOT NULL column
 //! comes back (docs/requirements.md#declared-not-null-at-host-receipt).
 
-use super::tiforth_host_rows::{append_runs, ChunkColumns};
+use super::tiforth_host_rows::{append_rows, append_runs, ChunkColumns};
 use super::tiforth_route_stats::{Boundary, RouteStats};
 use super::tiforth_routes::OrDecline;
 use super::tiforth_sort::{read, KeyColumns};
@@ -43,8 +43,8 @@ use tiforth_functions::scalar::Scalar;
 use tiforth_functions::window::frame::{FrameEdge, FrameMode};
 use tiforth_functions::window::{RangeBoundOverflow, RangeOffset, RangeOffsetOp, RangeOffsetValue};
 use tiforth_host_binding::{
-    frame_geometry, window_call, ExprTypeId, RejectedValueText, WindowArgument, WindowContext,
-    WireBoundKind, WireFrame, WireFrameBound, WireFrameKind,
+    frame_geometry, stored, window_call, ExprTypeId, RejectedValueText, WindowArgument,
+    WindowContext, WireBoundKind, WireFrame, WireFrameBound, WireFrameKind,
 };
 use tiforth_memory::HostMemory;
 use tiforth_operator::expression_program::ExpressionConfig;
@@ -228,12 +228,23 @@ impl Computed<'_> {
     /// computed.
     fn column(&mut self, expression: &Expression) -> Option<Slot> {
         if let Expression::Column(column) = expression {
-            return self
-                .input(column)
-                .or_decline_as("R46", "window.argument_slot");
+            return self.input(column).or_impossible("window.argument_slot");
         }
         let native = expression.static_type()?.clone();
         Some(self.computed(self.bound(expression)?, native))
+    }
+
+    /// The column of the argument `expression` of a function whose results are
+    /// of the type `result`. A FLOAT constant is a double until a FLOAT column
+    /// stores it.
+    fn argument(&mut self, expression: &Expression, result: &FieldType) -> Option<Slot> {
+        if matches!(expression, Expression::Column(_)) || result.code() != FieldTypeCode::Float {
+            return self.column(expression);
+        }
+        let value = stored(self.bound(expression)?, &wire(result))
+            .ok()
+            .or_decline_as("R46", "window.expression")?;
+        Some(self.computed(value, expression.static_type()?.clone()))
     }
 
     /// The computed column `expression` of the type `native`.
@@ -262,10 +273,26 @@ impl Computed<'_> {
     /// `expression` as the type `ty`.
     fn converted(&self, expression: &Expression, ty: &FieldType) -> Option<Expression> {
         let own = expression.static_type().and_then(field_type);
-        let is_text =
-            |ty: Option<SqlType>| ty.is_some_and(|ty| matches!(ty.kind, SqlKind::Binary(_)));
-        if own.is_some() && (own == field_type(ty) || is_text(own) && is_text(field_type(ty))) {
-            return Some(expression.clone());
+        if let (Some(own), Some(result)) = (own, field_type(ty)) {
+            if stored_alike(own.kind, result.kind) {
+                return Some(expression.clone());
+            }
+        }
+        let is_time = |ty: SqlType| {
+            matches!(
+                ty.kind,
+                SqlKind::DateTime { .. } | SqlKind::Timestamp { .. }
+            )
+        };
+        if let (Expression::Constant(constant), true) =
+            (expression, field_type(ty).is_some_and(is_time))
+        {
+            // Go hands up a constant time as it is: a DATE has no time of day
+            // where the result is a DATETIME.
+            if let time @ Datum::Time(_) = constant.eval_in(self.ctx).ok()? {
+                let constant = tidb_expr::constant::Constant::new(time, ty.clone());
+                return Some(Expression::Constant(constant));
+            }
         }
         let mut ty = ty.clone();
         if ty.code() == FieldTypeCode::String {
@@ -387,7 +414,7 @@ impl Computed<'_> {
             let mut edge = edge.as_ref().filter(offset).cloned();
             if let Some(edge) = &mut edge {
                 edge.update_compare_cols(self.ctx, order_by)
-                    .or_decline_as("R46", "window.range_bound")?;
+                    .or_impossible("window.range_bound")?;
             }
             edges.push(edge);
         }
@@ -407,10 +434,19 @@ impl Computed<'_> {
         for (bound, edge) in bounds.iter_mut().zip(&edges) {
             let Some(edge) = edge else { continue };
             let ([key], [value]) = (&*edge.compare_cols, &*edge.calc_funcs) else {
-                return None.or_decline_as("R46", "window.range_bound");
+                return None.or_impossible("window.range_bound");
+            };
+            // A BIT cell is bytes. Its bound is an integer.
+            let key = match key.static_type().map(FieldType::code) {
+                Some(FieldTypeCode::Bit) => {
+                    let mut integer = FieldType::new(FieldTypeCode::LongLong);
+                    integer.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+                    self.converted(key, &integer)?
+                }
+                _ => key.clone(),
             };
             *bound = Some(RangeBoundColumns {
-                key: self.column(key)?.key(),
+                key: self.column(&key)?.key(),
                 bound: self.column(value)?.key(),
             });
         }
@@ -437,6 +473,9 @@ impl Computed<'_> {
             return None;
         };
         let key = self.input(key)?.native;
+        if key.code() == FieldTypeCode::Bit {
+            return None;
+        }
         let result = call.ret_type.as_ref()?;
         // A parameter's or a deferred constant's is this execution's value.
         let value = constant.eval_in(self.ctx).ok()?;
@@ -542,13 +581,7 @@ pub(super) fn bind(
         columns: Vec::new(),
     };
     let key = |computed: &Computed<'_>, column: &Column| {
-        let slot = computed
-            .input(column)
-            .or_decline_as("R46", "window.key_slot")?;
-        // TiForth compares its bits, Go its values.
-        if slot.native.code() == FieldTypeCode::VectorFloat32 {
-            return None.or_decline_as("R46", "window.key_vector");
-        }
+        let slot = computed.input(column).or_impossible("window.key_slot")?;
         Some(slot.key())
     };
     let partition_keys = plan
@@ -556,7 +589,7 @@ pub(super) fn bind(
         .iter()
         .map(|item| match item {
             Expression::Column(column) => key(&computed, column),
-            _ => None.or_decline_as("R46", "window.partition_not_column"),
+            _ => None.or_impossible("window.partition_not_column"),
         })
         .collect::<Option<Vec<_>>>()?;
     let order_keys = plan
@@ -574,7 +607,7 @@ pub(super) fn bind(
         },
     };
     if plan.window_func_descs.len() != output.len() {
-        return None.or_decline_as("R46", "window.output_fields");
+        return None.or_impossible("window.output_fields");
     }
     let mut functions = Vec::with_capacity(output.len());
     let passed = input.computed().iter().map(|&computed| match computed {
@@ -615,9 +648,17 @@ pub(super) fn bind(
                 }
             }
             let decimal = decimals.get_mut(at).and_then(Option::take);
+            let is_float = |ty: &FieldType| ty.code() == FieldTypeCode::Float;
             read.push(Read::Column(match decimal {
                 Some(decimal) => computed.computed(decimal, ty.clone()),
-                None => computed.column(argument)?,
+                // Go reads a FLOAT as a double.
+                None if ty.code() == FieldTypeCode::Double
+                    && argument.static_type().is_some_and(is_float) =>
+                {
+                    let argument = computed.converted(argument, ty)?;
+                    computed.column(&argument)?
+                }
+                None => computed.argument(argument, ty)?,
             }));
         }
         let arguments: Vec<_> = read.iter().map(Read::argument).collect();
@@ -680,7 +721,7 @@ pub(super) fn bind(
         error: Default::default(),
     };
     let memory = tidb_tiforth_statement::bind_page(&ctx.statement_memory())
-        .or_decline_as("R46", "window.memory")?;
+        .or_impossible("window.memory")?;
     let (_, output_schema) = stage
         .bind_pipes(memory, NonZeroUsize::MIN)
         .or_decline_as("R46", "window.binding")?;
@@ -693,12 +734,30 @@ pub(super) fn bind(
     above
         .reads(&stage.output_schema)
         .then_some(())
-        .or_decline_as("R46", "window.result_type")?;
+        .or_impossible("window.result_type")?;
     Some(Bound {
         stage,
         above,
         cells: cells.into(),
     })
+}
+
+/// Whether a LEAD or LAG hands up the cells of an argument of the type
+/// `argument` as its results of the type `result`. The merged type of two equal
+/// integers is one wider to display.
+fn stored_alike(argument: SqlKind, result: SqlKind) -> bool {
+    use SqlKind::{Binary, Signed, Unsigned, Year};
+    let bits = |kind| match kind {
+        Signed { original_bits, .. } | Unsigned { original_bits, .. } => original_bits,
+        _ => 0,
+    };
+    let same_kind = std::mem::discriminant(&argument) == std::mem::discriminant(&result);
+    argument == result
+        || matches!(
+            argument,
+            Binary(_) | Year { .. } | Signed { .. } | Unsigned { .. }
+        ) && same_kind
+            && bits(argument) == bits(result)
 }
 
 /// How the native `function` writes a result of the type `ty`: SUM, AVG, MAX
@@ -782,11 +841,13 @@ impl StageWindow {
         layouts.resize(fields.len(), Default::default());
         let inputs = fields.len();
         for ComputedColumn { name, expression } in &*self.computed {
+            let ty = expression.result_type();
             fields.push(LogicalField {
                 id: fields.len() as u64,
                 name,
-                sql_type: expression.result_type().sql_type,
-                nullable: true,
+                sql_type: ty.sql_type,
+                // As `ComputedColumns` declares it.
+                nullable: ty.nullable || expression.may_report(),
             });
             layouts.push(expression.physical_layout());
         }
@@ -863,18 +924,30 @@ pub(super) fn resolved(plan: &PhysicalPlan, child: &Schema) -> Result<WindowPlan
     }
 }
 
-/// The names and types of the results of the Window `plan`, whose child has
-/// `width` columns.
-pub(super) fn results(
+/// The columns of its child that the Window `plan` hands up, and the names and
+/// types of its results, which follow them.
+pub(super) fn handed_up(
     plan: &PhysicalPlan,
-    width: usize,
-) -> Result<Vec<(String, FieldType)>, DriverError> {
-    let schema = plan_schema(plan)?;
-    let results = schema.columns.get(width..).unwrap_or_default().iter();
-    results
+) -> Result<(Vec<usize>, Vec<(String, FieldType)>), DriverError> {
+    let PhysicalPlan::Window(window) = plan else {
+        return Err(ExecError::internal("a TiForth Window's plan is another operator").into());
+    };
+    let columns = &plan_schema(plan)?.columns;
+    let width = columns.len().checked_sub(window.window_func_descs.len());
+    let (passed, results) = columns.split_at(
+        width.ok_or_else(|| ExecError::internal("a Window without a column for each result"))?,
+    );
+    let passed = passed
+        .iter()
+        .map(|column| usize::try_from(column.index))
+        .collect::<Result<_, _>>()
+        .map_err(|_| ExecError::internal("a Window's column has no child index"))?;
+    let results = results
+        .iter()
         .map(|column| Some((column.orig_name.clone(), column.ret_type.clone()?)))
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| ExecError::internal("a Window's result has no type").into())
+        .ok_or_else(|| ExecError::internal("a Window's result has no type"))?;
+    Ok((passed, results))
 }
 
 /// A Window bound over its native child's rows, for every execution of its
@@ -892,9 +965,17 @@ struct Alone {
     /// The child columns it reads.
     columns: KeyColumns,
     stage: StageWindow,
+    /// The child columns it hands up, before its results. Not all of them
+    /// where a rule left it a schema without one that only it reads.
+    passed: Box<[usize]>,
     /// Of its results, as the host receives them.
     declared: SchemaRef,
     cells: Box<[DecimalWrite]>,
+}
+
+/// Whether `passed` are all `width` columns of a Window's child, in order.
+pub(super) fn hands_up_all(passed: &[usize], width: usize) -> bool {
+    passed.iter().copied().eq(0..width)
 }
 
 impl PlannedWindow {
@@ -937,7 +1018,7 @@ impl Alone {
         native: &[FieldType],
         ctx: &crate::StmtContext,
     ) -> Result<Option<Self>, DriverError> {
-        let output = results(plan, native.len())?;
+        let (passed, output) = handed_up(plan)?;
         let mut slots = columns_read(&resolved(plan, child)?);
         if slots.is_empty() {
             // A page counts its rows by a column.
@@ -968,6 +1049,7 @@ impl Alone {
                 schema: bound.stage.schema().clone(),
             },
             stage: bound.stage,
+            passed: passed.into(),
             declared: Arc::new(declared),
             cells: bound.cells,
         }))
@@ -1157,9 +1239,12 @@ impl Executor for SqlWindowExec {
             let rows = range.len();
             let input = input.slice(range.start, rows);
             let results = PageOutput::each(&self.alone.declared, &self.alone.cells)
-                .after(self.child.ret_field_types().len());
+                .after(self.alone.passed.len());
             boundary.convert_out(req, |req| {
-                append_runs(&input, req);
+                match hands_up_all(&self.alone.passed, self.child.ret_field_types().len()) {
+                    true => append_runs(&input, req),
+                    false => append_rows(&input, Some(&self.alone.passed), req),
+                }
                 let native = self.meta.ret_field_types();
                 write_selection_page(&page.columns, range, results, native, req, &self.checked)
             })?;

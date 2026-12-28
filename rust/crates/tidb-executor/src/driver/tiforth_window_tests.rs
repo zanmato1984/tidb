@@ -49,6 +49,8 @@ fn every_function_matches_native() {
         "MAX(c)",
         "MIN(dt)",
         "MAX(n)",
+        "MAX(j)",
+        "MIN(j)",
         "BIT_AND(i)",
         "BIT_OR(i)",
         "BIT_XOR(u)",
@@ -116,6 +118,57 @@ fn every_key_type_matches_native() {
     }
 }
 
+/// `[0]` and `[-0]`, and `1` and `1.0`, are equal keys wherever a chunk ends
+/// and on however many tasks. Natively they are only inside a chunk, which the
+/// rows here do not fill.
+#[test]
+fn json_and_vector_keys_compare_by_value() {
+    let mut fixture = Fixture::new();
+    fixture.create("CREATE TABLE k (id BIGINT, v VECTOR, j JSON)");
+    let rows = |ids: std::ops::Range<usize>| -> Vec<String> {
+        ids.map(|id| {
+            let vector = ["NULL", "'[0]'", "'[-0]'", "'[1]'", "'[-0,1]'", "'[0,1]'"][id % 6];
+            let json = ["NULL", "'1'", "'1.0'", "'2'", "'[1]'", "'[1.0]'"][id % 6];
+            format!("({id}, {vector}, {json})")
+        })
+        .collect()
+    };
+    let calls = "COUNT(*) OVER w AS c, ROW_NUMBER() OVER w AS n, RANK() OVER w AS r";
+    let sql = |over: &str| format!("SELECT id, {calls} FROM k WINDOW w AS ({over})");
+    fixture.insert(&format!("INSERT INTO k VALUES {}", rows(0..30).join(", ")));
+    for key in ["v", "j"] {
+        for over in [
+            format!("PARTITION BY {key} ORDER BY id"),
+            format!("PARTITION BY id % 2 ORDER BY {key}"),
+            format!("ORDER BY {key} DESC"),
+        ] {
+            let (rows, run) = fixture.compare(&sql(&over));
+            assert!(run.opens("TiForth SQL Window opened") > 0, "{over}");
+            assert_eq!(rows.len(), 30, "{over}");
+        }
+    }
+    fixture.insert(&format!(
+        "INSERT INTO k VALUES {}",
+        rows(30..600).join(", ")
+    ));
+    for key in ["v", "j"] {
+        let sql = format!("SELECT id, COUNT(*) OVER (PARTITION BY {key}) AS c FROM k");
+        for shuffle in [1, 4] {
+            fixture.shuffle = shuffle;
+            let run = fixture.run(&sql, true, memory(1 << 30));
+            let mut rows = run.rows.unwrap();
+            rows.sort();
+            let expected = (0..600).map(|id| {
+                let count = if matches!(id % 6, 0 | 3) { 100 } else { 200 };
+                format!("Int({id}) Int({count})")
+            });
+            let mut expected: Vec<_> = expected.collect();
+            expected.sort();
+            assert_eq!(rows, expected, "{key} {shuffle}");
+        }
+    }
+}
+
 #[test]
 fn a_range_frame_matches_native() {
     let fixture = Fixture::new();
@@ -145,6 +198,63 @@ fn a_range_frame_matches_native() {
                 compare(&fixture, &sql, usize::from(!native));
             }
         }
+    }
+}
+
+/// The bound of a BIT key is an integer, and never below zero.
+#[test]
+fn a_range_frame_over_bits_matches_native() {
+    let fixture = Fixture::new();
+    for over in [
+        "ORDER BY bt RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING",
+        "PARTITION BY e ORDER BY bt RANGE BETWEEN 5 FOLLOWING AND UNBOUNDED FOLLOWING",
+        "ORDER BY bt DESC RANGE BETWEEN 300 PRECEDING AND CURRENT ROW",
+    ] {
+        let sql = format!("SELECT id, bt, COUNT(*) OVER ({over}) AS c FROM t");
+        compare(&fixture, &sql, 1);
+    }
+    let sql = "SELECT COUNT(*) OVER (ORDER BY bt RANGE BETWEEN 5000 PRECEDING AND CURRENT ROW) \
+               FROM t";
+    let [native, tiforth] = [false, true].map(|on| fixture.run(sql, on, memory(1 << 30)));
+    assert!(native.rows.is_err());
+    assert_eq!(tiforth.rows, native.rows);
+    assert_eq!(tiforth.opens("TiForth SQL Window opened"), 1);
+}
+
+/// JSON merged with a string is a string 4294967295 bytes wide. The Window
+/// needs JSON as text, which TiForth does not have; what is above it runs.
+#[test]
+fn a_string_of_any_width_is_an_input() {
+    let fixture = Fixture::new();
+    let sql = "SELECT id + 1, x FROM (SELECT id, LEAD(j, 1, s) OVER (ORDER BY id) AS x FROM t) w";
+    let (rows, run) = fixture.compare(sql);
+    assert_eq!(rows.len(), ROWS);
+    let projections = run.opens("TiForth experimental SQL Projection opened");
+    assert_eq!(projections, 1, "{:#?}", run.events);
+}
+
+/// A TopN derived below the Window reads a column that the Window's own schema
+/// leaves out. The embedded store's Limit knows no partitions, so all rows are
+/// in one.
+#[test]
+fn a_window_hands_up_the_columns_of_its_schema() {
+    let mut fixture = Fixture::new();
+    fixture.derive_topn = true;
+    fixture.create("CREATE TABLE c (a INT, b INT, d INT, PRIMARY KEY (b, a))");
+    let rows: Vec<_> = (0..200).map(|n| format!("({n}, 1, {})", n % 5)).collect();
+    fixture.insert(&format!("INSERT INTO c VALUES {}", rows.join(", ")));
+    for (columns, over) in [
+        ("n", "PARTITION BY b"),
+        ("n", "PARTITION BY b ORDER BY a"),
+        ("n, a", "PARTITION BY b"),
+        ("d, n + 1, a", "PARTITION BY b"),
+    ] {
+        let sql = format!(
+            "SELECT {columns} FROM (SELECT ROW_NUMBER() OVER ({over}) AS n, a, d FROM c \
+             WHERE a >= 2) w WHERE n <= 3 ORDER BY n"
+        );
+        let (rows, _) = compare(&fixture, &sql, 1);
+        assert_eq!(rows.len(), 3);
     }
 }
 
@@ -425,10 +535,18 @@ fn a_year_merged_with_a_tinyint_matches_native() {
 /// Go hands up the value of a LEAD or LAG and a column that is its default in
 /// their own form, and converts a constant default to the result's type.
 #[test]
-fn the_arguments_of_a_lag_keep_their_form() {
+fn the_arguments_of_a_window_keep_their_form() {
     let mut fixture = Fixture::new();
-    fixture.create("CREATE TABLE f (id BIGINT, i INT, c CHAR(5), b BINARY(4), n DECIMAL(20,4))");
-    fixture.insert("INSERT INTO f VALUES (1, 7, 'a', 'b', 1.5), (2, 8, 'cc', 'dd', 2), (3, NULL, NULL, NULL, NULL)");
+    fixture.create(
+        "CREATE TABLE f (id BIGINT, i INT, c CHAR(5), b BINARY(4), n DECIMAL(20,4),
+         dt DATETIME(2), dd DATE, y YEAR, u BIGINT UNSIGNED, r FLOAT)",
+    );
+    fixture.insert(
+        "INSERT INTO f VALUES (1, 7, 'a', 'b', 1.5, '2020-01-02 03:04:05.67', '2021-02-03',
+          2001, 18446744073709551615, 1.1),
+         (2, 8, 'cc', 'dd', 2, '1999-12-31 23:59:59', '2000-01-01', 2002, 2, 2.5),
+         (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    );
     for (call, windows) in [
         ("LAG(i, 1, c)", 1),
         ("LEAD(c, 1, i)", 1),
@@ -448,8 +566,55 @@ fn the_arguments_of_a_lag_keep_their_form() {
         ("LAG(1.25, 1, 2.500)", 1),
         ("LEAD(NULL, 1, n)", 1),
         ("LEAD(1, 1, n * 2)", 1),
+        ("LEAD(DATE '2020-02-02', 1, dt)", 1),
+        (
+            "LAG(DATE '2020-02-02', 1, TIMESTAMP '2020-02-02 01:02:03.4567')",
+            1,
+        ),
+        ("LAG(TIMESTAMP '2020-02-02 01:02:03', 1, dt)", 1),
+        ("LAG(dt, 1, DATE '2020-02-02')", 1),
+        // The result is not NOT NULL as the default is. TiForth has no cast from
+        // a TIME to a DATETIME, which reads the clock.
+        ("LEAD(dt, 1, TIME '01:02:03')", 0),
+        ("LAG(dd, 1, TIME '01:02:03.45')", 0),
+        // Two of one integer type make one that is wider to display.
+        ("LAG(y, 1, y)", 1),
+        ("LAG(u, 1, u)", 1),
+        // Neither argument is NULL, and the result is UNSIGNED all the same.
+        ("LEAD(18446744073709551615, 1, 18446744073709551615)", 1),
+        ("LAG(CAST(1 AS UNSIGNED), 1, CAST(1 AS UNSIGNED))", 1),
+        // A FLOAT constant is a double, which its result column narrows.
+        ("LAG(CAST(1.1 AS FLOAT), 1, r)", 1),
+        ("LEAD(r, 1, CAST(1.1 AS FLOAT))", 1),
+        ("FIRST_VALUE(CAST(1.1 AS FLOAT))", 1),
+        ("MIN(CAST(1.1 AS FLOAT))", 1),
+        ("SUM(CAST(1.1 AS FLOAT))", 1),
+        ("SUM(r)", 1),
+        ("AVG(r)", 1),
+        ("STDDEV_POP(r)", 1),
+        // An argument that is never NULL.
+        ("JSON_OBJECTAGG(id, 1)", 1),
+        ("JSON_OBJECTAGG('k', id)", 1),
+        ("APPROX_COUNT_DISTINCT(1)", 1),
     ] {
         let sql = format!("SELECT id, {call} OVER (ORDER BY id) FROM f");
+        compare(&fixture, &sql, windows);
+    }
+    // Go drops the UNSIGNED of the result of two arguments that are never NULL
+    // where the name is in lowercase. An INT result still hands up 4000000000,
+    // which no INT holds, and so does what reads it.
+    fixture
+        .create("CREATE TABLE g (id BIGINT, i INT UNSIGNED NOT NULL, u BIGINT UNSIGNED NOT NULL)");
+    fixture.insert("INSERT INTO g VALUES (1, 4000000000, 18446744073709551615), (2, 3, 4)");
+    for (call, windows) in [
+        ("lag(i, 1, i)", 1),
+        ("LAG(i, 1, i)", 1),
+        ("lag(u, 1, u)", 1),
+        ("LAG(u, 1, u)", 1),
+    ] {
+        let sql = format!("SELECT id, {call} OVER (ORDER BY id) x FROM g");
+        compare(&fixture, &sql, windows);
+        let sql = format!("SELECT MAX(x), SUM(x / 2), COUNT(IF(id = 1, x, id)) FROM ({sql}) d");
         compare(&fixture, &sql, windows);
     }
 }

@@ -139,7 +139,7 @@ fn null_columns_return_go_rows() {
 
 /// EXPLAIN can leave a subquery without a value and runs no plan.
 #[test]
-fn explain_shows_an_aggregate_of_an_unevaluated_subquery() {
+fn explain_shows_a_plan_of_an_unevaluated_subquery() {
     let mut session = fixture();
     session
         .run("SET tidb_opt_enable_non_eval_scalar_subquery = ON")
@@ -148,6 +148,7 @@ fn explain_shows_an_aggregate_of_an_unevaluated_subquery() {
         "SELECT MAX((SELECT s FROM v WHERE id = 1)) FROM v",
         "SELECT GROUP_CONCAT(s ORDER BY (SELECT k FROM v WHERE id = 1)) FROM v",
         "SELECT COUNT(*) FROM v GROUP BY (SELECT k FROM v WHERE id = 1)",
+        "SELECT id FROM (SELECT id, (SELECT MAX(id) FROM v) k FROM v) d ORDER BY k LIMIT 3",
     ] {
         session.run(&format!("EXPLAIN {sql}")).unwrap();
     }
