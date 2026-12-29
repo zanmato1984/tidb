@@ -161,7 +161,10 @@ use crate::hash_join::{
 };
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesMap;
 use tidb_variable::mem_quota::StatementMemory;
+mod index_join_workers;
 mod index_lookup_hash_join;
+#[cfg(feature = "test-util")]
+pub mod join_chunk_waits;
 mod index_lookup_join;
 pub use index_lookup_hash_join::IndexNestedLoopHashJoin;
 pub use index_lookup_join::{IndexLookUpJoin, IndexLookUpJoinBuild};
@@ -862,6 +865,122 @@ struct IndexProbePlan {
     /// the same classes and offsets on every task.
     probe_encoding: Vec<EquiKey>,
     bound_encoding: Vec<EquiKey>,
+    /// Whether the batch keeps its rows' encoded hash keys, by which
+    /// [`IndexLookUpJoin`] finds a row's matches.
+    keeps_keys: bool,
+}
+
+/// Go `constructLookupContent` and `sortAndDedupLookUpContents` for a join
+/// that matches its rows itself, over the outer columns it hands over.
+pub struct LookupContents {
+    /// Over those columns.
+    keys: Vec<EquiKey>,
+    plan: IndexProbePlan,
+    outer_types: Vec<FieldType>,
+    inner_types: Vec<FieldType>,
+    outer_is_left: bool,
+}
+
+/// What a lookup's contents charge its inner worker, until the lookup ends.
+pub struct LookupCharge {
+    _inner_worker: Option<InnerWorkerTracker>,
+}
+
+impl LookupContents {
+    /// For the join by `equalities` over the rows of its two children, of
+    /// which `left_width` columns are the left one's. It is handed the
+    /// columns `columns` of its outer child, whose types are `outer_types`:
+    /// those of its keys or, where `lookup` has probe bounds, all in order.
+    pub fn new(
+        lookup: &IndexLookupPlan,
+        equalities: &[Expression],
+        left_width: usize,
+        outer_types: &[FieldType],
+        columns: &[usize],
+    ) -> Result<Self, ExecError> {
+        let outer_is_left = !lookup.lookup_is_left;
+        let mut keys = crate::hash_join::split_equi(equalities, left_width).keys;
+        if keys.len() != equalities.len() {
+            return Err(ExecError::unsupported(
+                "an index lookup join key has no comparable encoding",
+            ));
+        }
+        for key in &mut keys {
+            let offset = if outer_is_left {
+                &mut key.left
+            } else {
+                &mut key.right
+            };
+            *offset = columns
+                .iter()
+                .position(|column| column == offset)
+                .ok_or_else(|| {
+                    ExecError::internal("an index lookup join is not handed one of its keys")
+                })?;
+        }
+        if !lookup.probe_bounds.is_empty() && !columns.iter().copied().eq(0..outer_types.len()) {
+            return Err(ExecError::internal(
+                "an index lookup join with probe bounds is not handed its whole outer row",
+            ));
+        }
+        let mut plan = IndexProbePlan::new(
+            &keys,
+            lookup.probe_keys.clone(),
+            lookup.probe_key_domains.clone(),
+            lookup.probe_bounds.clone(),
+        )?;
+        plan.keeps_keys = false;
+        Ok(Self {
+            keys,
+            plan,
+            outer_types: columns
+                .iter()
+                .map(|column| outer_types[*column].clone())
+                .collect(),
+            inner_types: lookup.source.ret_field_types().to_vec(),
+            outer_is_left,
+        })
+    }
+
+    /// What the rows of `chunks`, which all look something up, ask for,
+    /// charged to `tracker` as [`IndexLookUpJoin`] charges it.
+    pub fn probes<C: Columns>(
+        &self,
+        ctx: &C,
+        chunks: Vec<Chunk>,
+        tracker: &Arc<Tracker>,
+    ) -> Result<(crate::index_lookup::IndexJoinProbes, LookupCharge), ExecError> {
+        let mut outer = OuterBatch::new(&self.outer_types, 1, 1);
+        for chunk in chunks {
+            outer.add_chunk(chunk, &[])?;
+        }
+        let probes = index_task_probes(
+            ctx,
+            &self.keys,
+            &self.plan,
+            &mut outer,
+            &self.outer_types,
+            &self.inner_types,
+            self.outer_is_left,
+            Some(tracker),
+        )?;
+        let mem_tracker = outer.take_kv_range_tracker(false);
+        let (keys, bound_values) = probes
+            .into_iter()
+            .map(|probe| (probe.key, probe.bounds))
+            .unzip();
+        let probes = crate::index_lookup::IndexJoinProbes {
+            keys,
+            bound_values,
+            mem_tracker,
+        };
+        Ok((
+            probes,
+            LookupCharge {
+                _inner_worker: outer.inner_worker_tracker.take(),
+            },
+        ))
+    }
 }
 
 impl IndexProbePlan {
@@ -915,6 +1034,7 @@ impl IndexProbePlan {
             probe_bounds,
             probe_encoding,
             bound_encoding,
+            keeps_keys: true,
         })
     }
 }
@@ -1037,12 +1157,14 @@ fn index_task_probes<C: Columns>(
                     inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows));
                 }
             }
-            let key = tidb_codec::encode_key(&hash_key).map_err(|_| {
-                ExecError::unsupported("a join key column has no comparable encoding")
-            })?;
-            // Store the encoded lookup key, so the matched inners are looked
-            // up by it directly.
-            encoded.append_bytes(0, &key);
+            if plan.keeps_keys {
+                let key = tidb_codec::encode_key(&hash_key).map_err(|_| {
+                    ExecError::unsupported("a join key column has no comparable encoding")
+                })?;
+                // Store the encoded lookup key, so the matched inners are looked
+                // up by it directly.
+                encoded.append_bytes(0, &key);
+            }
             for (value, domain) in probe.iter_mut().zip(&plan.probe_key_domains) {
                 if !value.is_null() {
                     tidb_tablecodec::cut_datum_by_prefix_len(value, domain.prefix_length, &domain.field_type);
@@ -1740,6 +1862,18 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
     #[must_use]
     pub fn condition_evals(&self) -> u64 {
         self.condition_evals.get()
+    }
+
+    /// The build table's memory and disk charge (Go
+    /// `hashRowContainer.GetMemTracker` / `GetDiskTracker` bytes).
+    #[cfg(test)]
+    fn build_charge(&self) -> Option<(i64, i64)> {
+        self.hash.as_ref().map(|hash| {
+            (
+                hash.table.mem_tracker().bytes_consumed(),
+                hash.table.disk_tracker().bytes_consumed(),
+            )
+        })
     }
 
     /// How many bounded exact-integer probe windows used multiple workers.
@@ -3051,10 +3185,14 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let shared = Arc::clone(&pipeline.shared);
         let result_tx = pipeline.result_tx.clone();
         tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-            // A dropped receiver means the join is already closed or failed.
             let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
                 Self::probe_batch(&shared, inputs, output)
             });
+            // The run's hold on the build table ends before its result is
+            // sent: once Close has every run's result (or its sender), it
+            // holds the table alone and can close it (#tiforth-general:#51).
+            drop(shared);
+            // A dropped receiver means the join is already closed or failed.
             let _ = result_tx.send((seq, result));
         }));
         Ok(true)
@@ -5176,6 +5314,25 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for JoinExec<C> {
     /// spill file), then take the spill action back off the session tracker
     /// so the next statement is not left with a dangling one.
     fn close(&mut self) -> Result<(), ExecError> {
+        // Go `HashJoinV1Exec.Close` closes `closeCh` and waits for the join
+        // workers before it closes the row container. Here: drop the
+        // pipeline's own handles, then take every run still in flight until
+        // the last sender is gone. Each run drops its handle on the build
+        // table before it sends, so after this Close holds the table alone;
+        // it waits only for the runs already dispatched (at most
+        // `PARALLEL_PROBE_MAX_BATCH` probe chunks each), not for the rest of
+        // the probe side (#tiforth-general:#51).
+        if let Some(pipeline) = self.parallel_probe.take() {
+            let ParallelProbePipeline {
+                shared,
+                result_tx,
+                result_rx,
+                ..
+            } = pipeline;
+            drop(shared);
+            drop(result_tx);
+            while result_rx.recv().is_ok() {}
+        }
         // Go closes the hash row container here (deletes any spill file and
         // releases its tracker charge). The state itself stays in place: the
         // execution-path receipts it carries (probe-window counts) remain
