@@ -1,0 +1,804 @@
+//! An IndexJoin of a segment (#refine:#320), as the core's lookup join
+//! ([`tiforth_operator::lookup_join`]): each task of its pipeline collects a
+//! batch of outer rows, asks for the inner rows they look up, and matches the
+//! two. The outer side is read as a join's probe side is. The inner side is
+//! the join's subplan ([`tiforth_operator::subplan`]): the native readers that
+//! [`IndexJoinReaderBuilder`] builds for each batch, read on an I/O lane.
+//!
+//! The rows, errors and warnings come in the order of the outer rows, as Go
+//! matches its batches in order.
+
+use super::*;
+use broken_pipeline::SharedResumer;
+use broken_pipeline_schedule::detail::CallbackResumer;
+use std::sync::atomic::AtomicU64;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
+use tidb_executor_internal_exec::ruv2::{with_next_io_acc, NextIoAcc};
+use tidb_executor_join::index_lookup::{IndexJoinInnerWorker, IndexJoinReaderBuilder};
+use tidb_executor_join::join::{IndexLookupPlan, IndexLookupSource, LookupContents};
+use tidb_executor_join::join_stats::IndexLookUpJoinRuntimeStats;
+use tiforth_operator::lookup_join::{
+    BatchRows, LookupJoin, LookupJoinExecution, LookupJoinTemplate,
+};
+use tiforth_operator::subplan::{BoundSubplan, Subplan, SubplanLayout, SubplanRun};
+
+/// The error of a lookup, on its way through the join's pipe.
+#[derive(Debug)]
+struct LookupFailed(ExecError);
+
+impl std::fmt::Display for LookupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl std::error::Error for LookupFailed {}
+
+/// The native error that `error` carries, if a lookup failed with it.
+pub(in crate::driver::physical_builder) fn native_error(error: &ArrowError) -> Option<ExecError> {
+    let ArrowError::ExternalError(cause) = error else {
+        return None;
+    };
+    let failed = cause.downcast_ref::<LookupFailed>()?;
+    Some(failed.0.clone())
+}
+
+/// An IndexJoin of a segment as it is lowered: its node, its binding, the
+/// segment's members on its outer side, the top one first, the built native
+/// input there, and what looks up its inner side.
+pub(in crate::driver::physical_builder) struct LoweredLookup<'a> {
+    pub(in crate::driver::physical_builder) plan: &'a PhysicalPlan,
+    pub(in crate::driver::physical_builder) join: JoinNode<'a>,
+    pub(in crate::driver::physical_builder) planned: &'a PlannedJoin,
+    pub(in crate::driver::physical_builder) members: Vec<FragmentMember<'a>>,
+    pub(in crate::driver::physical_builder) outer: Box<dyn Executor>,
+    pub(in crate::driver::physical_builder) lookup: IndexLookupPlan,
+    /// Its keys as native equalities over the rows of both children.
+    pub(in crate::driver::physical_builder) equalities: Vec<Expression>,
+    /// The bytes of the ranges that each native inner worker has a copy of.
+    pub(in crate::driver::physical_builder) ranges_bytes: i64,
+    /// Of the native executors of its left and right child.
+    pub(in crate::driver::physical_builder) children: [ExecutorMeta; 2],
+    /// The native executor is an IndexNestedLoopHashJoin.
+    pub(in crate::driver::physical_builder) hashes_outer: bool,
+    /// Of the native join.
+    pub(in crate::driver::physical_builder) meta: ExecutorMeta,
+    /// Whether a stage takes its rows ([`Self::tasks`]).
+    pub(in crate::driver::physical_builder) below_stage: bool,
+}
+
+impl LoweredLookup<'_> {
+    /// The most tasks its pipeline has. The rows of one batch at a time leave,
+    /// and a batch that waits for its turn keeps its task: with one task more
+    /// than the native join has inner workers, as many lookups go on
+    /// meanwhile. A stage has as many tasks as its native executor, and lets
+    /// no batch wait for the writer.
+    pub(super) fn tasks(&self) -> NonZeroUsize {
+        let workers = self.planned.tasks.tasks;
+        if self.below_stage {
+            workers
+        } else {
+            workers.saturating_add(1)
+        }
+    }
+
+    /// As [`LoweredJoin::build`].
+    pub(super) fn build(
+        self,
+        scoped: &crate::StmtContext,
+        state: &BuildState,
+        boundary: &Arc<Boundary>,
+        route: RouteStats,
+    ) -> Result<(SegmentLookup, RouteStats), DriverError> {
+        let (id, tasks, meta) = (self.plan.id(), self.tasks(), self.meta);
+        let statement = scoped.statement_memory();
+        let failed = |error: String| DriverError::from(diagnostic(&statement, error));
+        let planned = self.planned;
+        let (inner, outer) = (planned.build_index(), 1 - planned.build_index());
+        let (input, edge) = (&planned.inputs[outer], outer as u32);
+        let mut child = self.outer;
+        let reads = input.members || input.reads(child.as_ref());
+        if input.members == self.members.is_empty() || !reads {
+            return Err(ExecError::internal("TiForth IndexJoin input schema mismatch").into());
+        }
+        scope_reads(&mut child, scoped);
+        let (side, route) = if self.members.is_empty() {
+            let chunks = side_chunks(false, planned.algorithm, 1, &meta);
+            let side = Side::native(input, child, chunks, &meta, boundary, edge);
+            (side, route)
+        } else {
+            let (members, route) =
+                InputMembers::lower(&self.members, child, tasks, scoped, state, boundary, route)?;
+            let chunks = chunks_over_members(false, planned.algorithm, 1, members.init_cap());
+            (Side::over(input, members.on_edge(edge), chunks), route)
+        };
+        let output_rows = NonZeroUsize::new(meta.max_chunk_size()).expect("nonempty host chunks");
+        let JoinTemplate::Lookup(template) =
+            planned.template(output_rows, false).map_err(failed)?
+        else {
+            return Err(failed("an IndexJoin is bound as another join".to_owned()));
+        };
+        let lists = self.join.condition_lists();
+        let conditions = ConditionInputs::of(planned, &lists, scoped)?;
+        let types = self.children[outer].ret_field_types();
+        let left_width = self.children[0].schema().len();
+        let contents = LookupContents::new(
+            &self.lookup,
+            &self.equalities,
+            left_width,
+            types,
+            &planned.parameters,
+        )?;
+        let IndexLookupSource::Builder(builder) = self.lookup.source;
+        let tracker = statement.operator_tracker(i64::from(id));
+        let inner = Inner {
+            types: builder.ret_field_types().to_vec(),
+            builder,
+            idle: Mutex::default(),
+            contents,
+            layout: template.subplan().clone(),
+            parameter_types: (planned.parameters.iter())
+                .map(|&column| types[column].clone())
+                .collect(),
+            parameters_computed: (planned.parameters.iter())
+                .map(|&column| input.computed(column))
+                .collect(),
+            parameter_check: OutputCheck::default(),
+            stmt: scoped.clone(),
+            tracker: tracker.clone(),
+            chunk_rows: (meta.init_cap(), meta.max_chunk_size()),
+            boundary: boundary.clone(),
+            edge: inner as u32,
+        };
+        sql_proof_trace!(
+            "TiForth SQL LookupJoin id={id} tasks={tasks} {}",
+            planned.describe()
+        );
+        let stats = state.executor_runtime_stats_source.clone();
+        let lookup = SegmentLookup {
+            id,
+            side,
+            pages: input.pages.clone(),
+            input: (input.id, input.key),
+            filter: SideFilter::of(input).map_err(failed)?,
+            conditions,
+            template,
+            inner: Arc::new(inner),
+            tasks,
+            workers: planned.tasks.tasks,
+            most: scoped.index_join_batch_size().max(1),
+            reads_as_asked: planned.limits_probe() && !self.hashes_outer,
+            ranges_bytes: self.ranges_bytes,
+            outer_width: self.children[outer].schema().len(),
+            statement: statement.clone(),
+            tracker,
+            required: Arc::default(),
+            read_charge: Arc::default(),
+            stats: stats.filter(|_| !state.untraced),
+            hashes_outer: self.hashes_outer,
+            times: None,
+            opened: false,
+        };
+        Ok((lookup, route))
+    }
+}
+
+/// What a lookup join's opens report to EXPLAIN ANALYZE, as Go's
+/// `indexLookUpJoinRuntimeStats`.
+struct LookupTimes {
+    stats: IndexLookUpJoinRuntimeStats,
+    /// Its native executor's workers match the rows, and not its Next.
+    workers_match: bool,
+    /// The nanoseconds spent in the join's pipe, and those of them in which
+    /// it grouped inner rows.
+    piped: AtomicU64,
+    built: AtomicU64,
+}
+
+fn add_elapsed(total: &AtomicU64, start: Instant) {
+    let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    total.fetch_add(nanos, Ordering::Relaxed);
+}
+
+impl LookupTimes {
+    fn new(workers: NonZeroUsize, workers_match: bool) -> Self {
+        Self {
+            stats: IndexLookUpJoinRuntimeStats::new(workers.get()),
+            workers_match,
+            piped: AtomicU64::new(0),
+            built: AtomicU64::new(0),
+        }
+    }
+
+    fn register(&self, source: &Arc<dyn ExecutorRuntimeStatsSource>, plan_id: i32) {
+        let built = self.built.load(Ordering::Relaxed);
+        let piped = self.piped.load(Ordering::Relaxed);
+        self.stats.record_build(Duration::from_nanos(built));
+        let matched = Duration::from_nanos(piped.saturating_sub(built));
+        match self.workers_match {
+            true => self.stats.record_join(matched),
+            false => self.stats.record_probe(matched),
+        }
+        source.register_stats(i64::from(plan_id), Box::new(self.stats.snapshot()));
+    }
+}
+
+/// The join's pipe, timed.
+struct TimedPipe {
+    join: LookupJoin,
+    times: Arc<LookupTimes>,
+}
+
+impl PipeOperator<TiForthTypes> for TimedPipe {
+    fn name(&self) -> &str {
+        PipeOperator::<TiForthTypes>::name(&self.join)
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+        page: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let start = Instant::now();
+        let output = self.join.pipe(ctx, task, page);
+        add_elapsed(&self.times.piped, start);
+        output
+    }
+
+    fn has_drain(&self) -> bool {
+        PipeOperator::<TiForthTypes>::has_drain(&self.join)
+    }
+
+    fn drain(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let start = Instant::now();
+        let output = self.join.drain(ctx, task);
+        add_elapsed(&self.times.piped, start);
+        output
+    }
+}
+
+/// The inner side, for every task and every open.
+struct Inner {
+    builder: Arc<dyn IndexJoinReaderBuilder>,
+    /// The inner workers that no lookup uses now, until the join closes: at
+    /// most one for each task.
+    idle: Mutex<Vec<Box<dyn IndexJoinInnerWorker>>>,
+    contents: LookupContents,
+    layout: SubplanLayout,
+    parameter_types: Vec<FieldType>,
+    /// Of each parameter, whether a member below the join computed it.
+    parameters_computed: Vec<bool>,
+    parameter_check: OutputCheck,
+    types: Vec<FieldType>,
+    stmt: crate::StmtContext,
+    tracker: Arc<tidb_memory::Tracker>,
+    /// The capacity of the chunk its rows are read into, at first and at most.
+    chunk_rows: (usize, usize),
+    boundary: Arc<Boundary>,
+    edge: u32,
+}
+
+/// The bytes of the chunk a lookup reads into, on the join's tracker.
+struct ChunkBytes<'a>(&'a Arc<tidb_memory::Tracker>, i64);
+
+impl ChunkBytes<'_> {
+    fn set(&mut self, bytes: i64) {
+        // Counted before the charge, whose quota action may unwind.
+        let grown = bytes - std::mem::replace(&mut self.1, bytes);
+        self.0.consume(grown);
+    }
+}
+
+impl Drop for ChunkBytes<'_> {
+    fn drop(&mut self) {
+        self.0.consume(-self.1);
+    }
+}
+
+/// The inner side in one open of the join.
+struct Lookups {
+    inner: Arc<Inner>,
+    lane: host_run::IoLane,
+    memory: HostMemory,
+    scope: Arc<ReaderScope>,
+    reads: Arc<ReadCharge>,
+    times: Option<Arc<LookupTimes>>,
+}
+
+impl Lookups {
+    /// Runs one lookup to its end, on a thread that can wait.
+    fn run(&self, parameters: Vec<Batch>) -> Result<Vec<Page>, ExecError> {
+        let (inner, statement) = (&*self.inner, &self.scope.statement);
+        let failed = |error: ArrowError| diagnostic(statement, error);
+        let going = || check(statement).and_then(|()| self.scope.outlet.check_producer());
+        going()?;
+        let start = Instant::now();
+        let mut chunks = Vec::with_capacity(parameters.len());
+        for page in parameters {
+            let page = materialize(&page, &self.memory).map_err(failed)?;
+            let rows = page.num_rows();
+            let mut chunk = Chunk::new(&inner.parameter_types, rows, rows);
+            write_page(
+                &page,
+                0..rows,
+                PageOutput::passed(&inner.layout.parameters, &inner.parameters_computed),
+                &inner.parameter_types,
+                &mut chunk,
+                &inner.parameter_check,
+                &inner.boundary,
+            )?;
+            chunks.push(chunk);
+        }
+        let (probes, _charge) = inner.contents.probes(&inner.stmt, chunks, &inner.tracker)?;
+        if let Some(times) = &self.times {
+            times.stats.record_construct(start.elapsed());
+        }
+        let start = Instant::now();
+        // Its workers, too, count here what they read.
+        let next_io = Arc::<NextIoAcc>::default();
+        let _next_io = with_next_io_acc(Some(next_io.clone()));
+        let idle = lock(&inner.idle).pop();
+        let mut worker = idle.unwrap_or_else(|| inner.builder.clone().worker());
+        let mut executor = worker.build_executor_for_index_join(probes)?;
+        let read = (|| {
+            let mut pages = Vec::new();
+            let mut chunk = Chunk::new(&inner.types, inner.chunk_rows.0, inner.chunk_rows.1);
+            let mut charge = ChunkBytes(&inner.tracker, 0);
+            loop {
+                going()?;
+                executor.next(&mut chunk)?;
+                charge.set(chunk.memory_usage());
+                if chunk.num_rows() == 0 {
+                    return Ok(pages);
+                }
+                let inlet = inner.boundary.inlet(inner.edge);
+                let page = input_page(
+                    &chunk,
+                    &inner.layout.rows,
+                    &inner.types,
+                    &self.memory,
+                    inlet,
+                );
+                pages.push(page.map_err(failed)?);
+            }
+        })();
+        // Go logs an error of this Close.
+        let _ = executor.close();
+        drop(executor);
+        self.reads.add_worker(&next_io);
+        if let Some(times) = &self.times {
+            times.stats.record_fetch(start.elapsed());
+        }
+        lock(&inner.idle).push(worker);
+        read
+    }
+}
+
+/// [`Lookups`] as the join asks them.
+struct Asked(Arc<Lookups>);
+
+impl Subplan for Asked {
+    fn start(&self, parameters: Vec<Batch>) -> Box<dyn SubplanRun> {
+        let answer = Arc::new(Mutex::new(Answer::default()));
+        let run = {
+            let (lookups, answer) = (self.0.clone(), answer.clone());
+            move || {
+                let pages = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                    lookups.run(parameters)
+                });
+                let mut answer = lock(&answer);
+                answer.ended = Some(pages.map(|pages| answer.pages = pages.into_iter()));
+                let waker = answer.waker.take();
+                drop(answer);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }
+        };
+        if self.0.lane.spawn(run).is_err() {
+            lock(&answer).ended = Some(Err(ExecError::internal("TiDB reader lanes closed")));
+        }
+        Box::new(Lookup {
+            answer,
+            times: self.0.times.clone(),
+            handed: None,
+        })
+    }
+}
+
+/// The rows of a lookup, once it has ended.
+#[derive(Default)]
+struct Answer {
+    pages: std::vec::IntoIter<Page>,
+    ended: Option<Result<(), ExecError>>,
+    waker: Option<Waker>,
+}
+
+struct Lookup {
+    answer: Arc<Mutex<Answer>>,
+    times: Option<Arc<LookupTimes>>,
+    /// When the join got the page that it groups now.
+    handed: Option<Instant>,
+}
+
+impl SubplanRun for Lookup {
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Batch, ArrowError>>> {
+        if let (Some(times), Some(handed)) = (&self.times, self.handed.take()) {
+            add_elapsed(&times.built, handed);
+        }
+        let mut answer = lock(&self.answer);
+        if let Some(page) = answer.pages.next() {
+            self.handed = self.times.as_ref().map(|_| Instant::now());
+            return Poll::Ready(Some(Ok(Batch::all(page))));
+        }
+        match &answer.ended {
+            Some(Ok(())) => Poll::Ready(None),
+            Some(Err(error)) => {
+                let error = LookupFailed(error.clone());
+                Poll::Ready(Some(Err(ArrowError::ExternalError(Box::new(error)))))
+            }
+            None => {
+                answer.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// The outer side as the run reads it: in the sizes of the join's batches, as
+/// Go's outer worker does, so that it reads no row that no batch needs yet.
+struct OuterRead {
+    read: JoinRead,
+    /// What `read` asks its child for.
+    asks: Arc<AtomicUsize>,
+    /// What its native reads count in.
+    next_io: Arc<NextIoAcc>,
+    reads: Arc<ReadCharge>,
+    batch: BatchRows,
+    /// Of the batch at hand, and the rows it still takes.
+    size: usize,
+    left: usize,
+    /// What the join's parent asks for now.
+    required: Arc<AtomicUsize>,
+}
+
+impl NativeRead for OuterRead {
+    fn read(&mut self) -> Result<Option<Page>, ExecError> {
+        self.read_for(0)
+    }
+
+    fn read_for(&mut self, task: usize) -> Result<Option<Page>, ExecError> {
+        if self.left == 0 {
+            self.size = match self.batch {
+                BatchRows::Wanted(most) => self.required.load(Ordering::Acquire).clamp(1, most),
+                BatchRows::Doubling { first, .. } if self.size == 0 => first,
+                BatchRows::Doubling { most, .. } => self.size.saturating_mul(2).min(most),
+            };
+            self.left = self.size;
+        }
+        self.asks.store(self.left, Ordering::Release);
+        let page = self.read.read_for(task);
+        self.reads.add_worker(&self.next_io);
+        let page = page?;
+        let rows = page.as_ref().map_or(0, |page| page.num_rows());
+        self.left = self.left.saturating_sub(rows);
+        Ok(page)
+    }
+}
+
+/// An IndexJoin of a segment, lowered for one execution over its built outer
+/// child: what each open of it runs.
+pub(super) struct SegmentLookup {
+    pub(super) id: i32,
+    side: Side,
+    /// The pages the outer side hands the join, its plan id and the first
+    /// key's column there.
+    pages: SchemaRef,
+    input: (i32, Option<usize>),
+    filter: Option<SideFilter>,
+    conditions: ConditionInputs,
+    template: Arc<LookupJoinTemplate>,
+    inner: Arc<Inner>,
+    /// [`LoweredLookup::tasks`].
+    pub(super) tasks: NonZeroUsize,
+    /// The inner workers of the native join.
+    workers: NonZeroUsize,
+    /// `tidb_index_join_batch_size`.
+    most: usize,
+    /// It outputs every outer row (`PlannedJoin::limits_probe`), and reads as
+    /// many as its parent asks for. Go's IndexNestedLoopHashJoin does not.
+    reads_as_asked: bool,
+    ranges_bytes: i64,
+    /// The columns of its native outer child.
+    outer_width: usize,
+    pub(super) statement: crate::StatementMemory,
+    tracker: Arc<tidb_memory::Tracker>,
+    /// As `SegmentJoin::required` and `SegmentJoin::read_charge`.
+    pub(super) required: Arc<AtomicUsize>,
+    pub(super) read_charge: Arc<ReadCharge>,
+    stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
+    /// [`LoweredLookup::hashes_outer`].
+    hashes_outer: bool,
+    /// This open's.
+    times: Option<Arc<LookupTimes>>,
+    opened: bool,
+}
+
+impl SegmentLookup {
+    /// Opens the outer child; a lookup opens the inner side.
+    pub(super) fn open(&mut self) -> Result<(), ExecError> {
+        self.opened = true;
+        self.side
+            .open(&self.statement, self.id, &self.tracker, None)
+    }
+
+    /// As `SegmentJoin::begin`. Go's workers start here, each with a copy of
+    /// the ranges, which stay charged as long as the statement runs.
+    pub(super) fn begin(&mut self) {
+        let workers = i64::try_from(self.workers.get()).unwrap_or(i64::MAX);
+        let ranges = self.ranges_bytes.saturating_mul(workers);
+        self.statement.stmt_tracker().consume(ranges);
+        self.side.begin();
+    }
+
+    /// What `host`'s run takes of this open.
+    pub(super) fn feed(&mut self, host: &RunHost) -> Result<LookupFeed, ExecError> {
+        let memory = tidb_tiforth_statement::bind_page_on(&self.statement, self.tracker.clone())
+            .map_err(|error| diagnostic(&self.statement, error))?;
+        self.times = self
+            .stats
+            .as_ref()
+            .map(|_| Arc::new(LookupTimes::new(self.workers, self.hashes_outer)));
+        self.read_charge = Arc::default();
+        let failed = SqlErrorSlot::default();
+        let config = self.conditions.config(&failed)?;
+        let filter = self
+            .filter
+            .as_ref()
+            .map(|filter| filter.pipe(&memory, self.tasks.get(), &config))
+            .transpose()
+            .map_err(|error| diagnostic(&self.statement, error))?;
+        let (id, key) = self.input;
+        let next_io = Arc::<NextIoAcc>::default();
+        let charged = match &self.side {
+            Side::Native(reader) => {
+                lock(reader).native.next_io = Some(next_io.clone());
+                ChargedRows::ByRead
+            }
+            _ => ChargedRows::FirstNext(self.read_charge.clone()),
+        };
+        let rows = Arc::new(SideRows {
+            id,
+            key,
+            charge: self.read_charge.clone(),
+            charged,
+            width: self.outer_width,
+        });
+        let members = self.side.pipes(&self.pages, &self.statement, &rows)?;
+        // As in `SegmentJoin::feed`.
+        let mut failures: Vec<_> = (members.iter())
+            .map(|members| members.failure.clone())
+            .collect();
+        failures.push(MemberFailure::new(failed.clone()));
+        let asks = Arc::<AtomicUsize>::default();
+        let read = JoinRead {
+            id,
+            reader: self.side.reader(&rows)?,
+            memory: memory.clone(),
+            scope: host.reader_scope().clone(),
+            required: Some(asks.clone()),
+        };
+        Ok(LookupFeed {
+            read,
+            asks,
+            next_io,
+            members,
+            filter,
+            memory,
+            config,
+            failures,
+            failed,
+            template: self.template.clone(),
+            inner: self.inner.clone(),
+            tasks: self.tasks,
+            workers: self.workers,
+            most: self.most,
+            reads_as_asked: self.reads_as_asked,
+            required: self.required.clone(),
+            reads: self.read_charge.clone(),
+            times: self.times.clone(),
+            stmt: self.conditions.stmt.clone(),
+        })
+    }
+
+    /// Closes the outer child, once the run has joined: every lookup has
+    /// closed its own executor by then.
+    pub(super) fn close(&mut self) -> Result<(), ExecError> {
+        if !std::mem::take(&mut self.opened) {
+            return Ok(());
+        }
+        lock(&self.inner.idle).clear();
+        if let (Some(source), Some(times)) = (&self.stats, self.times.take()) {
+            times.register(source, self.id);
+        }
+        tidb_driver_error::panic_recovery::recover_executor_panic(|| self.side.close())
+    }
+}
+
+/// One open of an IndexJoin as its run takes it.
+pub(super) struct LookupFeed {
+    read: JoinRead,
+    asks: Arc<AtomicUsize>,
+    /// [`OuterRead::next_io`].
+    next_io: Arc<NextIoAcc>,
+    /// Below the filter.
+    members: Option<SidePipes>,
+    filter: Option<Arc<selection_pipe::SelectionPipe>>,
+    pub(super) memory: HostMemory,
+    config: ExpressionConfig,
+    /// As `JoinSides::failures`; the last is `failed`.
+    pub(super) failures: Vec<MemberFailure>,
+    failed: SqlErrorSlot,
+    template: Arc<LookupJoinTemplate>,
+    inner: Arc<Inner>,
+    tasks: NonZeroUsize,
+    workers: NonZeroUsize,
+    most: usize,
+    reads_as_asked: bool,
+    required: Arc<AtomicUsize>,
+    reads: Arc<ReadCharge>,
+    times: Option<Arc<LookupTimes>>,
+    stmt: crate::StmtContext,
+}
+
+/// The gated source of an ordered run. A task that asks for its next input is
+/// done with its current one before it waits at the gate: the task that reads
+/// may itself wait for all the earlier inputs, to fail in their order, and the
+/// rows of the later ones that wait for their turn need not wait for its read.
+struct AheadOfGate {
+    source: SharedSourceOp<TiForthTypes>,
+    failure: host_run::InputOrderedFailure,
+}
+
+impl SourceOperator<TiForthTypes> for AheadOfGate {
+    fn name(&self) -> &str {
+        self.source.name()
+    }
+
+    fn source(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        self.failure.next_input(task);
+        self.source.source(ctx, task)
+    }
+
+    fn frontend(&self) -> Vec<TaskGroup<TiForthTypes>> {
+        self.source.frontend()
+    }
+
+    fn backend(&self) -> Option<TaskGroup<TiForthTypes>> {
+        self.source.backend()
+    }
+}
+
+impl LookupFeed {
+    /// The start of the pipeline that takes the join's rows. The join reads
+    /// its first batch here: an outer side that ends in it keeps one task
+    /// busy, and more would only start and end.
+    pub(super) async fn build(self, host: &RunHost) -> Result<JoinProbe, ArrowError> {
+        let wanted = self.required.load(Ordering::Acquire).max(1);
+        // Go doubles the size before its first batch.
+        let first = wanted.saturating_mul(2).min(self.most);
+        let (batch, first) = match self.reads_as_asked {
+            true => (BatchRows::Wanted(usize::MAX), wanted),
+            false => {
+                let most = self.most;
+                (BatchRows::Doubling { first, most }, first)
+            }
+        };
+        let outer = OuterRead {
+            read: self.read,
+            asks: self.asks,
+            next_io: self.next_io,
+            reads: self.reads.clone(),
+            batch,
+            size: 0,
+            left: 0,
+            required: self.required.clone(),
+        };
+        let outer = Arc::new(Mutex::new(outer));
+        let (outer, ended) = host.read_first(outer, first, usize::MAX).await?;
+        let tasks = if ended { NonZeroUsize::MIN } else { self.tasks };
+        // Beside each other the lookups have lanes of their own, and the read
+        // of the outer side has one, so that the run's waiting thread stays
+        // free for the rows of the other tasks.
+        let (lane, reads_on) = match tasks.get() {
+            1 => (host.io_lane(), None),
+            _ => (
+                host.own_lanes("IndexJoinInnerWorker", self.workers.get()),
+                Some(host.own_lanes("IndexJoinOuterWorker", 1)),
+            ),
+        };
+        let subplan = BoundSubplan {
+            layout: self.template.subplan().clone(),
+            host: Arc::new(Asked(Arc::new(Lookups {
+                inner: self.inner,
+                lane,
+                memory: self.memory.clone(),
+                scope: host.reader_scope().clone(),
+                reads: self.reads,
+                times: self.times.clone(),
+            }))),
+        };
+        let required = self.required;
+        let execution = LookupJoinExecution {
+            tasks,
+            wanted: Arc::new(move || required.load(Ordering::Acquire).max(1)),
+            batch,
+        };
+        let join = self
+            .template
+            .instance(self.memory, self.config, subplan, execution)?;
+        let input = host.input_on::<TiForthTypes>("tidb-indexjoin-reader", outer, reads_on);
+        let ordered = (tasks.get() > 1).then(|| {
+            host.release_in_order(tasks.get());
+            input.in_order();
+            host.input_ordered_failure()
+        });
+        let ([_, mut pipes], meters) = JoinSides::pipes([None, self.members], [None, self.filter]);
+        // The tasks behind the first one start when they can read.
+        let parked: Vec<SharedResumer> = (1..tasks.get())
+            .map(|_| Arc::new(CallbackResumer::default()) as SharedResumer)
+            .collect();
+        let mut source = join.gate(input, parked.iter().cloned());
+        if let Some(failure) = &ordered {
+            source = Arc::new(AheadOfGate {
+                source,
+                failure: failure.clone(),
+            });
+        }
+        let pipe: SharedPipeOp<TiForthTypes> = match self.times {
+            Some(times) => Arc::new(TimedPipe { join, times }),
+            None => Arc::new(join),
+        };
+        match &ordered {
+            Some(failure) => {
+                let statement = host.statement();
+                pipes =
+                    InputOrderedPipe::wrap(pipes, tasks.get(), failure, statement, &self.failed);
+                // Go matches the batches in order, in its caller's Next.
+                pipes.push(InputOrderedPipe::over(
+                    pipe,
+                    tasks.get(),
+                    failure,
+                    statement,
+                    &self.failed,
+                    Some(self.stmt.clone()),
+                ));
+            }
+            None => pipes.push(pipe),
+        }
+        Ok(JoinProbe {
+            channels: vec![RunChannel { source, pipes }],
+            pipes: Vec::new(),
+            tasks: tasks.get(),
+            parked,
+            ordered: ordered.clone().map(|failure| (failure, self.stmt)),
+            end: ProbeEnd {
+                times: None,
+                meters,
+                _waiting: None,
+                ordered,
+            },
+        })
+    }
+}
