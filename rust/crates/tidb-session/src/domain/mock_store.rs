@@ -128,6 +128,13 @@ impl MockStoreDomain {
         &self.stack.factory
     }
 
+    /// The client every session of this domain reaches the store with. A
+    /// test installs its request and response hooks there.
+    #[must_use]
+    pub fn rpc(&self) -> &tidb_unistore::rpc::RpcClient {
+        &self.stack.rpc
+    }
+
     fn boot(
         config: NodeConfig,
         users: Arc<ConfiguredUserStore>,
@@ -366,6 +373,16 @@ impl NodeConn {
     #[cfg(test)]
     pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
         self.mock_store().stack.rpc.set_send_hook(hook);
+    }
+
+    /// Rewrites each coprocessor response this store sends before the
+    /// client receives it (`None` removes the hook).
+    #[cfg(test)]
+    pub(crate) fn set_store_cop_response_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreCopResponseHook>,
+    ) {
+        self.mock_store().stack.rpc.set_cop_response_hook(hook);
     }
 
     /// The committed value of one raw key, read at a fresh timestamp.

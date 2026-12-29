@@ -383,7 +383,7 @@ pub fn build_cast_function_4_union(
 /// The connection charset/collation pair a `BuildContext` supplies, defaulted
 /// through `charset.GetDefaultCharsetAndCollate()` exactly as
 /// `typeInfer4GroupConcat` does when the session reports empty strings.
-pub fn connection_charset(ctx: &impl Columns) -> (String, String) {
+pub fn connection_charset(ctx: &dyn Columns) -> (String, String) {
     let (chs, coll) = ctx.connection_charset_info();
     if chs.is_empty() || coll.is_empty() {
         return ("utf8mb4".to_owned(), "utf8mb4_bin".to_owned());

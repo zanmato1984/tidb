@@ -187,6 +187,10 @@ pub(crate) fn run_insert_stmt_with_physical_and_visits(
         .map(|plan| super::physical_builder::DmlExec::new_insert(plan, ctx));
     let (physical_source, fk_site, _, _) = dml_execution_parts(physical_plan, "Insert")?;
     let dml = dml.as_ref().expect("dml_execution_parts found the root");
+    if physical_source.is_none() {
+        // VALUES has no source executor whose Open can report the write.
+        dml.opened_without_source()?;
+    }
     dml.next(|| {
         run_insert_rows(
             insert,
