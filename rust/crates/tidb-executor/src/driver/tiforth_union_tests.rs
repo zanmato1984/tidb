@@ -2,6 +2,7 @@
 //! the segment above it (#refine:#207 step 10). The module above keeps the
 //! UnionAll of its source the host's, to read several chunks; here it joins.
 use super::*;
+use tidb_store_driver_txn::cluster_storage_test_util::UnistoreCoprocessor;
 
 /// [`Fixture`] whose UnionAlls join segments, of `workers` native workers.
 fn folding(workers: usize) -> Fixture {
@@ -297,13 +298,18 @@ fn a_killed_or_closed_union_stops_its_branches() {
 }
 
 /// An INSERT that reads its own table in each branch: it writes the rows the
-/// table had before the statement.
+/// table had before the statement. The coprocessor answers from those rows, as
+/// a statement's snapshot does: the mock store shows a write at once, and a
+/// branch may start after the first one.
 #[test]
 fn an_insert_reads_its_own_table_in_each_branch() {
     let insert = "INSERT INTO u SELECT x.a + 10, x.b, x.v * 2, x.w FROM (SELECT * FROM u UNION ALL SELECT a + 100, b, w, v FROM u) x";
     let [off, on] = [false, true].map(|on| {
         let mut fixture = folding(2);
-        let ctx = fixture.ctx(on);
+        let before = fixture.store.pairs();
+        let snapshot = UnistoreCoprocessor::new(move |_| before.clone());
+        let store = fixture.store.clone().with_client(Arc::new(snapshot));
+        let ctx = fixture.ctx(on).with_txn_store(Box::new(store));
         let (written, routes) =
             capture::rows(|| crate::run_insert_on(insert, &mut fixture.catalog, &ctx));
         assert_eq!(written.unwrap(), 6);
