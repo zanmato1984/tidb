@@ -125,6 +125,11 @@ fn default_temp_storage_dir_name() -> &'static std::path::Path {
 #[serde(default)]
 #[allow(missing_docs)] // field docs live on the Go source; tags are the contract
 pub struct Config {
+    /// Whether SQL operators run on TiForth: `TIDB_TIFORTH_ENABLED`, not a
+    /// configuration key. `Err` holds a malformed value until validation or
+    /// the embedded statement entry point reports it.
+    #[serde(skip)]
+    pub tiforth_enabled: Result<bool, String>,
     #[serde(rename = "host")]
     pub host: String,
     #[serde(rename = "advertise-address")]
@@ -320,6 +325,22 @@ pub struct Config {
     pub cse: Cse,
 }
 
+fn tiforth_switch(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    match value {
+        None => Ok(true),
+        Some(value) if value == "on" => Ok(true),
+        Some(value) if value == "off" => Ok(false),
+        Some(value) => Err(format!(
+            "TIDB_TIFORTH_ENABLED must be on or off, got {value:?}"
+        )),
+    }
+}
+
+/// The node's TiForth switch, `TIDB_TIFORTH_ENABLED`; on by default.
+pub fn tiforth_process_switch() -> Result<bool, String> {
+    tiforth_switch(std::env::var_os("TIDB_TIFORTH_ENABLED").as_deref())
+}
+
 impl Default for Config {
     // Go `DefaultConfig` / `defaultConf`.
     fn default() -> Self {
@@ -328,6 +349,7 @@ impl Default for Config {
             .to_string_lossy()
             .into_owned();
         Config {
+            tiforth_enabled: tiforth_process_switch(),
             host: DEF_HOST.into(),
             advertise_address: String::new(),
             port: DEF_PORT,
@@ -455,6 +477,18 @@ fn initial_global_config() -> Config {
 /// its contents. Readers release the publication lock before using the snapshot.
 pub fn get_global_config() -> Arc<Config> {
     Arc::clone(&global_config().read().expect("global config lock poisoned"))
+}
+
+/// Whether the node runs TiForth (`tiforth_enabled` is `Ok(true)`), read
+/// under the lock without taking a handle to the configuration.
+pub fn global_tiforth_enabled() -> bool {
+    matches!(
+        global_config()
+            .read()
+            .expect("global config lock poisoned")
+            .tiforth_enabled,
+        Ok(true)
+    )
 }
 
 /// Go `GetErrorMessageExtensions`.
@@ -714,6 +748,7 @@ impl Config {
 
     /// Go `Config.Valid`.
     pub fn valid(&mut self) -> Result<(), String> {
+        self.tiforth_enabled.as_ref().map_err(Clone::clone)?;
         tidb_naming::check_keyspace_name(&self.keyspace_name)
             .map_err(|error| format!("invalid keyspace name: {error}"))?;
         if self.log.enable_error_stack == self.log.disable_error_stack
@@ -934,6 +969,26 @@ mod tests {
     use super::*;
 
     static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn tiforth_switch_is_on_or_off() {
+        assert_eq!(tiforth_switch(None), Ok(true));
+        assert_eq!(tiforth_switch(Some("on".as_ref())), Ok(true));
+        assert_eq!(tiforth_switch(Some("off".as_ref())), Ok(false));
+        for invalid in ["", "0", "1", "false", "true", "OFF", "ON", "off "] {
+            assert_eq!(
+                tiforth_switch(Some(invalid.as_ref())).unwrap_err(),
+                format!("TIDB_TIFORTH_ENABLED must be on or off, got {invalid:?}")
+            );
+        }
+        let config = Config::default();
+        assert_eq!(config.tiforth_enabled, tiforth_process_switch());
+        assert_eq!(
+            toml::from_str::<Config>("").unwrap().tiforth_enabled,
+            config.tiforth_enabled
+        );
+        assert!(!toml::to_string(&config).unwrap().contains("tiforth"));
+    }
 
     #[test]
     fn skip_grant_table_validation_has_both_effective_uid_outcomes() {
