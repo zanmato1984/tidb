@@ -773,9 +773,9 @@ fn in_the_segment_of_its_join(fixture: &Fixture, sql: &str, members: &[&str]) {
     assert_eq!(within, members, "{sql}: {:?}", declined.collect::<Vec<_>>());
 }
 
-/// A HashAgg, a Sort, a Selection and a Projection over the join run in its
-/// segment, and so do a Selection and a Projection below it. An aggregate
-/// below it and a LIMIT above have their own.
+/// A HashAgg, a Sort, a Selection, a Projection and a LIMIT over the join run
+/// in its segment, and so do a Selection and a Projection below it. An aggregate
+/// below it has its own.
 #[test]
 fn an_index_join_shares_the_segment_of_the_operators_around_it() {
     let fixture = Fixture::new();
@@ -798,7 +798,7 @@ fn an_index_join_shares_the_segment_of_the_operators_around_it() {
         ),
         (
             "SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM t JOIN s ON t.b = s.k LIMIT 3",
-            &[],
+            &["Limit"],
         ),
     ] {
         in_the_segment_of_its_join(&fixture, sql, members);
@@ -950,3 +950,6 @@ fn an_index_join_warns_of_the_pairs_the_native_one_tries() {
 
 #[path = "tiforth_unordered_lookup_tests.rs"]
 mod unordered;
+
+#[path = "tiforth_joined_limit_tests.rs"]
+mod joined_limit;

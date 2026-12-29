@@ -347,8 +347,9 @@ fn a_serial_apply_runs_its_inner_side_on_the_statements_thread() {
         (lateral.to_owned(), 12),
         (nested.to_owned(), 12 * (1 + 3)),
     ] {
-        for off_writer in [false, true] {
+        for (off_writer, chunk) in [(false, 1), (false, 32), (true, 1), (true, 32)] {
             let ctx = fixture.ctx().with_apply_cache_capacity(0);
+            let ctx = ctx.with_executor_chunk_sizes(chunk, chunk);
             let count = std::rc::Rc::new(std::cell::Cell::new(0));
             let counts = count.clone();
             inner_run::set(Some(Box::new(move || counts.set(counts.get() + 1))));
@@ -357,7 +358,11 @@ fn a_serial_apply_runs_its_inner_side_on_the_statements_thread() {
             crate::driver::run_steps_off_writer(false);
             inner_run::set(None);
             assert_eq!(seen.error, None, "{sql}");
-            assert_eq!(count.get(), runs, "off the writer {off_writer}: {sql}");
+            assert_eq!(
+                count.get(),
+                runs,
+                "off the writer {off_writer}, {chunk}: {sql}"
+            );
         }
     }
 }

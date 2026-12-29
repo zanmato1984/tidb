@@ -792,7 +792,8 @@ enum Lanes {
 /// (`segment_cut`):
 ///
 /// - `segment.chain_tasks`: a Limit or a StreamAgg over a Projection of
-///   several tasks, such a Projection over a Limit, a StreamAgg or a Sort, or
+///   several tasks, such a Projection over a Limit, a StreamAgg or a Sort,
+///   unless the Limit is over a join, whose tasks they all run on; or
 ///   a HashAgg of several input tasks over a Limit or a MaxOneRow, which
 ///   run on one task. The tasks would pass
 ///   their rows on in no order, and TiForth's Limit counts rows, and its
@@ -816,13 +817,14 @@ enum Lanes {
 ///   below it, is not, nor the probe tasks of a join below it, nor several
 ///   tasks that read a side of one. A HashJoin reads its sides at once: the
 ///   session effects of a member on one stay in its own segment.
-/// - `segment.chain_shape`: a StreamAgg, a Window, a Limit or a MaxOneRow over
-///   a join: the join's run goes on reading while they hand up rows, and the
-///   native Limit stops reading the join once it has its rows, the native
-///   MaxOneRow at the second one. So is a Limit or a MaxOneRow over a member
-///   of a segment that starts with a UnionAll, whose other branches would go
-///   on. Also a join or a UnionAll over a segment of other members than
-///   Selections and Projections.
+/// - `segment.chain_shape`: a StreamAgg or a Window over a join: the join's run
+///   goes on reading while they hand up rows. An aggregate, a Sort, a TopN or a
+///   Window over a Limit or a MaxOneRow over a join: only a join's own run ends
+///   once its Limit has its rows (`tiforth_enough`). A Limit of no rows over a
+///   join, whose native executor does not read the join. A Limit or a MaxOneRow
+///   over a member of a segment that starts with a UnionAll, whose other
+///   branches would go on. Also a join or a UnionAll over a segment of other
+///   members than Selections and Projections.
 /// - `segment.chain_prefix`: a TopN over a prefix index stops its input
 ///   itself.
 /// - `segment.chain_rows`: a Sort, a TopN, a Window or a Limit over such ones
@@ -2059,6 +2061,18 @@ impl Cutter<'_> {
         if keeps_rows && !limits && open.keeps_rows() {
             return Ok(Join::Cut("segment.chain_rows"));
         }
+        // The run of a stage has no end below it (`Enough`).
+        let stage = matches!(
+            operator,
+            Operator::HashAgg
+                | Operator::StreamAgg
+                | Operator::Sort
+                | Operator::TopN
+                | Operator::Window
+        );
+        if stage && open.probe_tasks().is_some() && open.counts_rows() {
+            return Ok(Join::Cut("segment.chain_shape"));
+        }
         if matches!(operator, Operator::Sort | Operator::TopN) {
             return self.chain_sort(plan, open, input);
         }
@@ -2091,8 +2105,9 @@ impl Cutter<'_> {
         }
         let probe_tasks = open.probe_tasks();
         let streams = open.stage().is_none_or(|stage| stage.is_stream());
+        let no_rows = matches!(plan, PhysicalPlan::Limit(limit) if limit.count == 0);
         if matches!(operator, Operator::Limit | Operator::MaxOneRow)
-            && (probe_tasks.is_some() || (open.over_union() && streams))
+            && ((probe_tasks.is_some() && no_rows) || (open.over_union() && streams))
         {
             return Ok(Join::Cut("segment.chain_shape"));
         }
@@ -2102,7 +2117,8 @@ impl Cutter<'_> {
         let slots = open.slots(self.fresh_slots(context));
         let bound = match (operator, plan) {
             (Operator::Limit, PhysicalPlan::Limit(limit)) => {
-                if open.several_tasks() {
+                // Over a join they are its probe's, and count together.
+                if open.several_tasks() && probe_tasks.is_none() {
                     return Ok(Join::Cut("segment.chain_tasks"));
                 }
                 let output = executor_schema(plan)?;
@@ -2154,8 +2170,10 @@ impl Cutter<'_> {
             }
         }
         if let BoundMember::Projection { binding, tasks, .. } = &member {
-            // The Limits over a HashAgg count its groups, in any order.
-            if tasks.tasks.get() > 1 && !binding.on_one_task() && open.is_ordered() {
+            // The Limits over a HashAgg count its groups, in any order. The
+            // probe tasks of a join hand its rows up in their order.
+            let ordered = open.is_ordered() && probe_tasks.is_none();
+            if tasks.tasks.get() > 1 && !binding.on_one_task() && ordered {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }
         }

@@ -8,6 +8,7 @@
 //! A segment can start with a UnionAll in the same place ([`union`]), or with
 //! an IndexJoin, whose inner side the host looks up ([`lookup`]).
 
+use super::enough::Above;
 use super::host_run::{context, HostError, NativeRead, RunHost, RunOptions, StatementRound};
 use super::inner::ReopenRounds;
 use super::members::{
@@ -645,7 +646,7 @@ impl NativeRead for JoinRead {
             .as_ref()
             .map(|rows| rows.load(Ordering::Acquire));
         check(&self.scope.statement)?;
-        self.scope.outlet.check_producer()?;
+        self.scope.outlet.check_reads()?;
         let page = match &self.reader {
             SideReader::Native(reader, rows) => {
                 let page = lock(reader).read(required, &self.memory, &self.scope)?;
@@ -1151,7 +1152,10 @@ pub(in crate::driver::physical_builder) fn lower(
     let mut join = join;
     if let LoweredStart::Lookup(join) = &mut join {
         let mut above = above.iter().map(|(plan, _)| *plan);
-        join.taken_as_asked = above.all(|plan| matches!(plan, PhysicalPlan::Projection(_)));
+        join.taken_as_asked = above.all(|plan| {
+            use PhysicalPlan::{Limit, MaxOneRow, Projection};
+            matches!(plan, Projection(_) | Limit(_) | MaxOneRow(_))
+        });
     }
     let (plan, region, output) = (join.plan(), join.region(), join.host_output());
     let below = join.plans();
@@ -1447,7 +1451,7 @@ impl JoinBelow {
         let feed = self.join.feed(host)?;
         self.join.begin();
         let reads = self.join.read_charge().clone();
-        let pages = self.member.open(pages, above, None, reads);
+        let pages = self.member.open(pages, above, None, reads, None);
         Ok(OpenJoin {
             feed,
             pages,
@@ -2150,7 +2154,12 @@ impl JoinSides {
         }
         let build_source = host.input::<TiForthTypes>("tidb-hashjoin-reader", reads.build);
         build_source.read_to_end();
-        let source = host.input::<TiForthTypes>("tidb-hashjoin-reader", reads.probe.clone());
+        // Beside other tasks, whose rows can be all that a LIMIT needs, the
+        // run's waiting thread does not read.
+        let beside = self.tasks.tasks.get() > 1 && host.has_limit();
+        let lanes = beside.then(|| host.own_lanes("HashJoinProbeReader", 1));
+        let probe = reads.probe.clone();
+        let source = host.input_on::<TiForthTypes>("tidb-hashjoin-reader", probe, lanes);
         let probe_read = reads.probe;
         host.read_ahead(move || lock(&probe_read).read_first())?;
         let spill = self.hash_spill(host.statement());
@@ -2286,11 +2295,17 @@ impl SerialJoin {
         };
         // Between two turns: the one or the other.
         let native = RefCell::new(&mut self.native);
-        let read = || native.borrow_mut().read();
+        // As if the outer side had ended, once a LIMIT has its rows.
+        let read = || match self.scope.outlet.has_enough() {
+            true => Ok(None),
+            false => native.borrow_mut().read(),
+        };
         let work = || native.borrow().work();
         let taken = self.run.take_page_beside(rows, read, work, failed)?;
         if taken.is_none() {
-            if let Some(end) = self.end.take() {
+            let end = self.end.take();
+            // The join has not ended where a LIMIT has.
+            if let Some(end) = end.filter(|_| !self.scope.outlet.has_enough()) {
                 end.reached();
             }
         }
@@ -2417,25 +2432,31 @@ impl SqlHashJoin {
         Ok(())
     }
 
-    /// Opens the members above the join: their pipes behind it, and where they
-    /// report an error.
-    fn open_members(
-        &mut self,
-    ) -> Result<(Vec<SharedPipeOp<TiForthTypes>>, Vec<MemberFailure>), ExecError> {
-        let mut members = Vec::new();
-        let mut failures = Vec::new();
+    /// Opens the members above the join: their pipes behind it.
+    fn open_members(&mut self) -> Result<Above, ExecError> {
         self.member_failed = Arc::default();
-        if let Some(above) = &mut self.above {
-            let mut open = above.open(self.join.read_charge().clone())?;
-            members.extend(
-                open.join_pages()
-                    .map(|pages| pages as SharedPipeOp<TiForthTypes>),
-            );
-            members.extend(open.members.take_pipes());
-            failures.push(open.members.failure());
-            self.open_above = Some(open);
+        let Some(members) = &mut self.above else {
+            return Ok(Above::default());
+        };
+        let mut open = members.open(self.join.read_charge().clone())?;
+        let pages = open.join_pages();
+        let mut pipes: Vec<_> = pages
+            .map(|pages| pages as SharedPipeOp<TiForthTypes>)
+            .into_iter()
+            .collect();
+        let mut counting = open.members.take_counting();
+        for pipe in &mut counting {
+            pipe.at += pipes.len();
         }
-        Ok((members, failures))
+        pipes.extend(open.members.take_pipes());
+        let above = Above {
+            pipes,
+            counting,
+            bounding: open.members.bounding().to_vec(),
+            failure: Some(open.members.failure()),
+        };
+        self.open_above = Some(open);
+        Ok(above)
     }
 
     /// Opens a run on the thread in Next, if the join has one
@@ -2451,7 +2472,8 @@ impl SqlHashJoin {
         let killed = scope.subscribe();
         join.open()?;
         let feed = join.feed(&scope)?;
-        let (above_pipes, above) = self.open_members()?;
+        let above = self.open_members()?;
+        let enough = above.enough(&scope);
         let (memory, below) = (feed.outer.memory.clone(), feed.outer.failures.clone());
         let started = feed.build_serial();
         let started = started.map_err(|error| diagnostic(statement, error))?;
@@ -2460,7 +2482,15 @@ impl SqlHashJoin {
             mut pipes,
             end,
         } = started;
-        pipes.extend(above_pipes);
+        if let Some(enough) = &enough {
+            enough.below(&mut pipes, 1);
+        }
+        let failures = RunFailures {
+            below,
+            above: above.failure.iter().cloned().collect(),
+            member_failed: self.member_failed.clone(),
+        };
+        pipes.extend(above.on(1, None, enough.as_ref()));
         let mut run = SerialRun::new("statement lookup join", statement);
         run.open(Vec::new(), pipes, memory);
         self.run = Some(SegmentRun::Serial(Box::new(SerialJoin {
@@ -2468,11 +2498,7 @@ impl SqlHashJoin {
             native,
             end: Some(end),
             begun: false,
-            failures: RunFailures {
-                below,
-                above,
-                member_failed: self.member_failed.clone(),
-            },
+            failures,
             output_check: OutputCheck::default(),
             _killed: killed,
             scope,
@@ -2512,39 +2538,49 @@ impl Executor for SqlHashJoin {
         self.run = Some(SegmentRun::Round(run));
         self.join.open()?;
         let feed = self.join.feed(&host)?;
-        let (mut members, above) = self.open_members()?;
+        let above = self.open_members()?;
         let accepted = self.tcp_probe.clone().map(|tcp_probe| {
             Arc::new(move |rows| tcp_probe.accepted(rows)) as Arc<dyn Fn(usize) + Send + Sync>
         });
         let result = host.outlet::<TiForthTypes>(probe_tasks, feed.memory(), accepted);
         let failures = RunFailures {
             below: feed.failures().to_vec(),
-            above,
+            above: above.failure.iter().cloned().collect(),
             member_failed: self.member_failed.clone(),
         };
+        let enough = above.enough(host.reader_scope());
         let producer = async move {
             let produced = async {
                 let context = context::<TiForthTypes>();
                 let probe = feed.build(&host, &context).await?;
                 let JoinProbe {
-                    channels,
+                    mut channels,
                     mut pipes,
                     tasks,
                     parked,
                     ordered,
                     end,
                 } = probe;
-                if let (Some(ordered), Some(failure)) = (&ordered, failures.above.first()) {
-                    members = failure.in_order(members, tasks, ordered);
+                if let Some(enough) = &enough {
+                    for channel in &mut channels {
+                        channel.source = enough.source(channel.source.clone(), 0);
+                        enough.below(&mut channel.pipes, tasks);
+                    }
+                    enough.below(&mut pipes, tasks);
+                    enough.parked(&parked);
                 }
-                pipes.extend(members);
+                pipes.extend(above.on(tasks, ordered.as_ref(), enough.as_ref()));
                 if tasks > 1 {
                     host.run_ahead();
                 }
                 let pipeline = RunChannel::pipeline("join-probe", channels, &pipes, result, tasks);
                 // The restore stage after probing runs at this DOP too.
                 host.run_parked(&pipeline, tasks, &context, &parked).await?;
-                end.reached();
+                match &enough {
+                    // The join has not ended.
+                    Some(enough) if enough.reached() => host.settle(),
+                    _ => end.reached(),
+                }
                 Ok::<(), ArrowError>(())
             }
             .await;
@@ -2556,9 +2592,9 @@ impl Executor for SqlHashJoin {
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        let asked = match &self.above {
-            Some(above) => above.asks_below(req),
-            None => req.required_rows(),
+        let asked = match (&self.above, &self.open_above) {
+            (Some(above), Some(open)) => above.asks_below(open, req),
+            _ => req.required_rows(),
         };
         self.join.required().store(asked, Ordering::Release);
         self.start()?;
@@ -2586,7 +2622,7 @@ impl Executor for SqlHashJoin {
                 }))
             });
             self.join.read_charge().end_first();
-            self.join.taken(req.num_rows());
+            self.join.taken(above.taken_below(open, req.num_rows()));
             if let Err(error) = &result {
                 run.stop(error.clone());
             }

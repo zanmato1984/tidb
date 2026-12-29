@@ -584,11 +584,11 @@ Projection_12 route=tiforth
 HashJoin_22 route=tiforth
   TableReader_25 route=host
   Selection_26 route=tiforth
-    HashJoin_31 route=tiforth
-      TableReader_40 route=host
-      TableReader_43 route=host
-+ Selection_41 route=folded:31
+    TableReader_40 route=host
+    TableReader_43 route=host
 + Limit_29 route=folded:26
++ HashJoin_31 route=folded:26
++ Selection_41 route=folded:26
 == hashjoin_v2_probe_topn
 Projection_16 route=tiforth
   Selection_18 route=tiforth

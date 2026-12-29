@@ -121,7 +121,7 @@ const AROUND: &[(&str, &[&str])] = &[
     // The rows are all of the join's.
     (
         "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM a l JOIN b r ON l.k = r.k LIMIT 1000",
-        &["HashJoin", "Limit: segment.chain_shape"],
+        &["Limit HashJoin"],
     ),
     (
         "SELECT /*+ HASH_JOIN(l, r, x) */ l.id + x.id FROM (SELECT l.id, r.v + 1 AS v FROM a l JOIN b r ON l.k = r.k) l JOIN a x ON l.v = x.v",
@@ -158,7 +158,7 @@ const AROUND: &[(&str, &[&str])] = &[
     ),
     (
         "SELECT /*+ HASH_JOIN(l, r) */ l.id, r.id FROM a l JOIN b r ON l.k = r.k WHERE l.v + 1 > 2 LIMIT 1000",
-        &["HashJoin[Selection | -]", "Limit: segment.chain_shape"],
+        &["Limit HashJoin[Selection | -]"],
     ),
     (
         COUNT_APPLIED,
@@ -259,12 +259,12 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l JOIN second r ON l.id = r.id LIMIT 3",
-        &["Limit: segment.chain_shape", "MergeJoin"],
+        &["Limit MergeJoin"],
     ),
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l JOIN second r ON l.id = r.id LIMIT 40",
-        &["Limit: segment.chain_shape", "MergeJoin"],
+        &["Limit MergeJoin"],
     ),
     // Go limits the outer side too; it drops the upper LIMIT where an outer
     // row can match one row only.
@@ -281,9 +281,8 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l LEFT JOIN second r ON l.id = r.k LIMIT 5",
         &[
+            "Limit MergeJoin",
             "Limit: segment.chain_shape",
-            "MergeJoin",
-            "MergeJoin: segment.chain_shape",
             "Sort: segment.chain_rows",
         ],
     ),
@@ -1151,6 +1150,50 @@ fn joins_that_spill_below_their_members_answer_as_resident() {
                     spilled.answer == resident.answer,
                     "{sql} {version}: other rows at 1/{part}"
                 );
+            }
+        }
+    }
+}
+
+/// A LIMIT ends a HashJoin that spills wherever it has its rows: while the join
+/// probes, among the partitions it restores and the build rows without a match,
+/// or nowhere.
+#[test]
+fn a_limit_ends_a_join_that_spills_in_each_of_its_stages() {
+    let mut fixture = Fixture::new(&record().0);
+    fixture.add_big();
+    // Its condition keeps the LIMIT above the join.
+    let join = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id + 1, r.s FROM big l LEFT JOIN big r ON l.k = r.v AND l.id > 9 WHERE r.s IS NULL OR l.id + r.id > 0";
+    for (version, v2) in VERSIONS {
+        let all = fixture.run(join, v2, 1 << 30);
+        let Answer::Rows { rows: whole, .. } = &all.answer else {
+            panic!("{version}: {:?}", all.answer)
+        };
+        let rows = whole.len();
+        for limit in [1, 5, 1500, rows / 2, rows - 1, rows, rows + 1] {
+            let sql = format!("{join} LIMIT {limit}");
+            for part in [2, 4] {
+                let ran = fixture.run(&sql, v2, all.peak.0 / part);
+                let case = format!("{version} {sql} at 1/{part}");
+                let one = segments(&ran);
+                assert!(
+                    one.len() == 1 && one[0].contains("Limit") && one[0].contains("HashJoin"),
+                    "{case}: {one:?}"
+                );
+                assert!(ran.peak.1 > 0, "{case}: no spill");
+                let Answer::Rows { rows: taken, .. } = &ran.answer else {
+                    panic!("{case}: {:?}", ran.answer)
+                };
+                assert_eq!(taken.len(), limit.min(rows), "{case}");
+                // Each is one of the join's rows, no more often than there.
+                let mut left = std::collections::HashMap::<_, usize>::new();
+                for row in whole {
+                    *left.entry(row).or_default() += 1;
+                }
+                for row in taken {
+                    let count = left.get_mut(row).filter(|count| **count > 0);
+                    *count.unwrap_or_else(|| panic!("{case}: {row}")) -= 1;
+                }
             }
         }
     }

@@ -10,11 +10,13 @@ use futures::task::{waker_ref, ArcWake};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{mpsc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use tidb_cpuprofile::labels;
 use tidb_goruntime::worker_pool::{self, LanePool};
 use tiforth_pipeline::wake::GroupNotify;
+#[path = "tiforth_enough.rs"]
+pub(in crate::driver::physical_builder) mod enough;
 #[path = "tiforth_sql_run.rs"]
 pub(in crate::driver::physical_builder) mod host_run;
 #[path = "tiforth_pipeline_run.rs"]
@@ -201,6 +203,9 @@ struct OutletState {
     parked: bool,
     closed: bool,
     finished: bool,
+    // The last row is accepted, though reads or lookups of the run go on
+    // (`Outlet::settle`).
+    settled: bool,
     // A producer failure stops further reads and publications. The writer
     // can drain accepted pages while the group joins all tasks and reads.
     error: Option<Arc<ExecError>>,
@@ -466,7 +471,7 @@ fn outlet_error(error: Option<Arc<ExecError>>) -> ExecError {
 
 impl OutletState {
     fn accepts_work(&self) -> bool {
-        !self.closed && self.error.is_none()
+        !self.closed && !self.settled && self.error.is_none()
     }
 
     /// Whether accepted rows wait for the writer.
@@ -736,6 +741,8 @@ impl Drop for WriterDemand<'_> {
 struct Outlet {
     state: Mutex<OutletState>,
     changed: Condvar,
+    // Of a run with a LIMIT over its join.
+    enough: OnceLock<Arc<enough::Enough>>,
     #[cfg(test)]
     jobs: test_jobs::Jobs,
 }
@@ -755,6 +762,7 @@ impl Outlet {
                 ..OutletState::default()
             }),
             changed: Condvar::new(),
+            enough: OnceLock::new(),
             #[cfg(test)]
             jobs: test_jobs::Jobs::default(),
         }
@@ -1058,7 +1066,13 @@ impl Outlet {
     /// The ordered pipeline has ended, and what the run hands on after it
     /// comes in no order.
     fn end_ordered_release(&self) {
-        lock(&self.state).order = None;
+        let order = lock(&self.state).order.take();
+        for publisher in order
+            .map(|mut order| order.take_waiting())
+            .unwrap_or_default()
+        {
+            publisher.wake();
+        }
     }
 
     /// A publisher to this one-page outlet returns once the writer took
@@ -1123,16 +1137,17 @@ impl Outlet {
     /// the task whose read of the ordered input failed with the child's
     /// error (`NativeInput`, #216): that read issued no number, and every
     /// number issued before it goes first. Without an order the run fails
-    /// now.
+    /// now. It does not once a LIMIT over the place of the task's pipe has its
+    /// rows (`Outlet::ended`).
     async fn fail_in_order(
         &self,
         statement: &crate::StatementMemory,
-        task: usize,
+        (task, place): (usize, usize),
         error: ExecError,
     ) {
         let turn = poll_fn(|cx| {
             let mut state = lock(&self.state);
-            if !state.accepts_work() {
+            if !state.accepts_work() || self.ended(place) {
                 return Poll::Ready(false);
             }
             if let Some(order) = state.order.as_mut() {
@@ -1158,13 +1173,14 @@ impl Outlet {
     }
 
     /// Waits until sink task `task` of an ordered run may show what its
-    /// current input did: every earlier input is done and the writer waits for
-    /// rows, as a native operator comes to an input only then. False if the
-    /// run was stopped or failed.
-    async fn input_turn(&self, task: usize) -> bool {
+    /// current input did: every earlier input is done and, where `asked`, the
+    /// writer waits for rows, as a native operator comes to an input only then.
+    /// False if the run was stopped or failed, or a LIMIT over the task's pipe
+    /// at `place` has its rows.
+    async fn input_turn(&self, (task, place): (usize, usize), asked: bool) -> bool {
         poll_fn(|cx| {
             let mut state = lock(&self.state);
-            if !state.accepts_work() {
+            if !state.accepts_work() || self.ended(place) {
                 return Poll::Ready(false);
             }
             if let Some(order) = state.order.as_mut() {
@@ -1180,7 +1196,8 @@ impl Outlet {
                     return Poll::Pending;
                 }
             }
-            if state.fill > 0 && !(state.wanted > 0 && state.queued_rows < state.wanted) {
+            let idle = state.wanted == 0 || state.queued_rows >= state.wanted;
+            if asked && state.fill > 0 && idle {
                 // Woken as a publisher that waits for room.
                 if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
                     state.blocked.push(cx.waker().clone());
@@ -1357,6 +1374,16 @@ impl Outlet {
 
     fn finish(&self) {
         lock(&self.state).finished = true;
+        self.changed.notify_all();
+    }
+
+    /// The run's pipeline has ended because a LIMIT has its rows, and all of
+    /// them are accepted: the writer takes them, and then the end, whatever
+    /// read or lookup still goes on. From now on the run is as a closed one,
+    /// but for these rows: it starts nothing, and a failure of it is not the
+    /// statement's. The gate of an on-demand run stays as it is.
+    fn settle(&self) {
+        lock(&self.state).settled = true;
         self.changed.notify_all();
     }
 
@@ -1564,7 +1591,7 @@ impl Outlet {
                     .saw_end
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            if (delivered || state.finished || state.closed)
+            if (delivered || state.finished || state.settled || state.closed)
                 && state
                     .help
                     .as_ref()
@@ -1587,7 +1614,8 @@ impl Outlet {
                 continue;
             }
             demand.resume(&mut state);
-            let terminal = state.finished || state.closed;
+            let ended = state.finished || state.settled;
+            let terminal = ended || state.closed;
             if state.fill > 0 {
                 // A native operator fills its chunk across its input and
                 // returns a short one only at its input's end; after a
@@ -1602,7 +1630,7 @@ impl Outlet {
                     return error.map_or(Ok(None), |error| Err(Arc::unwrap_or_clone(error)));
                 }
                 let ready = state.queued_rows >= need
-                    || (state.queued_rows > 0 && (state.finished || state.error.is_some()));
+                    || (state.queued_rows > 0 && (ended || state.error.is_some()));
                 if ready {
                     state.wanted = 0;
                     let (pages, wake) = self.take_queued(&mut state, need);

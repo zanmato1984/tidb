@@ -323,11 +323,70 @@ enum Operator {
     Shuffle,
 }
 
+/// A MaxOneRow whose run can have fewer tasks than its pipes were made for
+/// ([`Self::on_tasks`]): it hands up its row once all of them have ended.
+pub(super) struct OneRow {
+    plan: MaxOneRowPlan,
+    planned: usize,
+    tasks: Arc<OnceLock<usize>>,
+    row: OnceLock<MaxOneRow>,
+}
+
+impl OneRow {
+    fn new(plan: &MaxOneRowPlan, tasks: usize) -> Self {
+        Self {
+            plan: plan.clone(),
+            planned: tasks,
+            tasks: Arc::default(),
+            row: OnceLock::new(),
+        }
+    }
+
+    /// Where its run says how many tasks it has, before it starts.
+    pub(super) fn on_tasks(&self) -> Arc<OnceLock<usize>> {
+        self.tasks.clone()
+    }
+
+    fn row(&self) -> &MaxOneRow {
+        self.row.get_or_init(|| {
+            let tasks = self.tasks.get().copied().unwrap_or(self.planned);
+            MaxOneRow::from_bound(&self.plan, tasks)
+        })
+    }
+}
+
+impl PipeOperator<TiForthTypes> for OneRow {
+    fn name(&self) -> &str {
+        PipeOperator::<TiForthTypes>::name(self.row())
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        self.row().pipe(ctx, task, input)
+    }
+
+    fn has_drain(&self) -> bool {
+        true
+    }
+
+    fn drain(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        self.row().drain(ctx, task)
+    }
+}
+
 /// One opening's instance of a member's operator.
 pub(super) enum StagePipe {
     Selection(selection_pipe::SelectionPipe),
     Limit(Arc<tiforth_operator::limit::Limit>, LimitColumns),
-    MaxOneRow(MaxOneRow),
+    MaxOneRow(OneRow),
     Projection(Projection<TiForthTypes>),
     Expand(Result<tiforth_operator::expand::Expand, String>),
     Shuffle,
@@ -442,7 +501,7 @@ impl Template {
                 let limit = limit.clone().expect("the Limit of a Limit member");
                 StagePipe::Limit(limit, columns.clone())
             }
-            Operator::MaxOneRow(plan) => StagePipe::MaxOneRow(MaxOneRow::from_bound(plan, tasks)),
+            Operator::MaxOneRow(plan) => StagePipe::MaxOneRow(OneRow::new(plan, tasks)),
             Operator::Projection(plan) => {
                 StagePipe::Projection(Projection::from_bound(plan, memory.clone(), 0))
             }

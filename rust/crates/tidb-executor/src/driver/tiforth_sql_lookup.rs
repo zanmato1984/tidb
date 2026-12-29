@@ -443,7 +443,7 @@ struct Reading {
 impl Lookups {
     /// Fails once the statement is killed or no row is wanted.
     fn going(&self) -> Result<(), ExecError> {
-        check(&self.scope.statement).and_then(|()| self.scope.outlet.check_producer())
+        check(&self.scope.statement).and_then(|()| self.scope.outlet.check_reads())
     }
 
     /// Starts one lookup, on a thread that can wait.
@@ -1051,10 +1051,14 @@ impl IndexFeed {
                 },
             }))),
         };
-        let required = feed.required;
+        let (required, scope) = (feed.required, host.reader_scope().clone());
         let execution = LookupJoinExecution {
             tasks,
-            wanted: Arc::new(move || required.load(Ordering::Acquire).max(1)),
+            // Zero ends the join.
+            wanted: Arc::new(move || match scope.outlet.has_enough() {
+                true => 0,
+                false => required.load(Ordering::Acquire).max(1),
+            }),
             batch,
             runs: NonZeroUsize::MIN,
             in_order: true,

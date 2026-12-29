@@ -147,6 +147,8 @@ pub(in crate::driver::physical_builder) struct MemberPipes {
     made: Vec<SharedPipeOp<TiForthTypes>>,
     /// Those above them.
     later: Option<PipePlan>,
+    /// Of those made, the ones that count the rows of all tasks.
+    counting: Vec<CountingPipe>,
 }
 
 impl SqlFragment {
@@ -184,10 +186,14 @@ fn open_members(
             later: Some(opening.plan.clone()),
             ..Default::default()
         },
-        false => MemberPipes {
-            made: fragment.pipes(&opening.plan, fragment.tasks)?,
-            later: None,
-        },
+        false => {
+            let (made, counting) = fragment.pipes_counting(&opening.plan, fragment.tasks)?;
+            MemberPipes {
+                made,
+                later: None,
+                counting,
+            }
+        }
     };
     let limits = opening.limits.clone();
     let mut child = lock_read(&fragment.reader);
@@ -203,6 +209,7 @@ fn open_members(
         sql_error: fragment.sql_error.clone(),
         pipes,
         limits,
+        bounding: std::mem::take(&mut opening.bounding),
         asked: opening.plan.asked.take(),
         meters: std::mem::take(&mut opening.plan.meters),
         floors: std::mem::take(&mut opening.floors),
@@ -556,6 +563,7 @@ impl MiddleMembers {
                     sql_error: Default::default(),
                     pipes: MemberPipes::default(),
                     limits: Vec::new(),
+                    bounding: Vec::new(),
                     asked: None,
                     meters: Vec::new(),
                     floors: Vec::new(),
@@ -681,7 +689,8 @@ impl ResultMembers {
             Below::Join(join) => {
                 let above = members.meters.first().cloned();
                 let charge = opening.charge.clone();
-                OpenBelow::Join(join.open(opening.schema, above, charge, reads))
+                let asked = fragment.template()?.demands[0];
+                OpenBelow::Join(join.open(opening.schema, above, charge, reads, asked))
             }
         };
         Ok(OpenResult {
@@ -689,20 +698,79 @@ impl ResultMembers {
             below,
             charge: opening.charge,
             ended: false,
+            taken: false,
             held: HeldError::default(),
         })
     }
 
     /// The rows the native operator below them is asked for by the root's
     /// Next that fills `req`: a SelectionExec asks for full chunks, a
-    /// ProjectionExec for the rows it is asked for.
-    pub(in crate::driver::physical_builder) fn asks_below(&self, req: &Chunk) -> usize {
-        let stages = &self.fragment.binding.stages;
-        if stages.iter().any(FragmentStage::is_selection) {
-            self.fragment.meta.max_chunk_size()
-        } else {
-            req.required_rows()
+    /// ProjectionExec for the rows it is asked for, and a LimitExec for those
+    /// it skips too, and no more than it still needs.
+    pub(in crate::driver::physical_builder) fn asks_below(
+        &self,
+        open: &OpenResult,
+        req: &Chunk,
+    ) -> usize {
+        // `SqlFragment::pipes` does so for a Selection between them.
+        let full = self.fragment.meta.max_chunk_size();
+        let mut limits = open.members.limits.iter().rev();
+        let stages = self.fragment.binding.stages.iter().rev();
+        stages.fold(req.required_rows(), |rows, stage| match &stage.operator {
+            StageOperator::Selection(_) => full,
+            StageOperator::Limit { .. } => limits.next().map_or(rows, |limit| {
+                let rows = limit.input_for(rows as u64);
+                usize::try_from(rows).unwrap_or(usize::MAX).min(full)
+            }),
+            _ => rows,
+        })
+    }
+
+    /// The rows of the operator below them that the root's Next used which
+    /// filled `rows`, where no Selection is among them.
+    pub(in crate::driver::physical_builder) fn taken_below(
+        &self,
+        open: &mut OpenResult,
+        rows: usize,
+    ) -> usize {
+        if rows == 0 || std::mem::replace(&mut open.taken, true) {
+            return rows;
         }
+        let stages = self.fragment.binding.stages.iter();
+        stages.fold(rows, |rows, stage| match &stage.operator {
+            StageOperator::Limit { offset, .. } => {
+                rows.saturating_add(usize::try_from(*offset).unwrap_or(usize::MAX))
+            }
+            _ => rows,
+        })
+    }
+
+    /// The rows of the root's Next that asks for `rows`. A LimitExec hands up
+    /// what its first chunk has behind the rows it skips.
+    fn asked(&self, open: &OpenResult, rows: usize) -> usize {
+        let full = self.fragment.meta.max_chunk_size().max(1);
+        let mut stages = self.fragment.binding.stages.iter();
+        let skipped = stages.try_fold(0, |skipped, stage| match &stage.operator {
+            StageOperator::Selection(_) => None,
+            StageOperator::Limit { offset, .. } => Some(skipped + offset % full as u64),
+            _ => Some(skipped),
+        });
+        match (&open.below, skipped) {
+            (OpenBelow::Join(_), Some(skipped)) if !open.taken => {
+                rows.min(full - skipped as usize % full)
+            }
+            _ => rows,
+        }
+    }
+
+    /// The members below the highest Limit that has its rows.
+    fn below_satisfied(&self, open: &OpenResult) -> Option<usize> {
+        let stages = self.fragment.binding.stages.iter().enumerate();
+        let limits =
+            stages.filter(|(_, stage)| matches!(stage.operator, StageOperator::Limit { .. }));
+        let limits = limits.zip(&open.members.limits);
+        let satisfied = limits.filter(|(_, limit)| limit.remaining_input() == 0);
+        satisfied.map(|((at, _), _)| at).last()
     }
 
     /// The root's Next: fills `req` with the rows of the pages `take` takes
@@ -725,7 +793,7 @@ impl ResultMembers {
         }
         let ctx = &fragment.binding.statement_policy.1;
         open.held.release(ctx);
-        let limit = req.required_rows().max(1);
+        let limit = self.asked(open, req.required_rows().max(1));
         if let Some(asked) = &open.members.asked {
             asked.store(limit, Ordering::Relaxed);
         }
@@ -773,6 +841,12 @@ impl ResultMembers {
             if open.members.asked.is_some() && matches!(open.below, OpenBelow::Aggregate(_)) {
                 break;
             }
+        }
+        if let (OpenBelow::Join(join), Some(members)) = (&open.below, self.below_satisfied(open)) {
+            // Their native executors' Nexts end here.
+            join.end_with_last();
+            let meters = open.members.meters.iter().take(members);
+            meters.for_each(|meter| meter.handoff_last());
         }
         if req.num_rows() != 0 {
             for meter in &open.members.meters {
@@ -842,13 +916,15 @@ impl JoinMember {
     /// The last pipe of this opening of the join, which hands its rows on as
     /// `pages`: to the member whose meter `above` is, or to the operator
     /// whose Next [`JoinPages::begin_next`] names or `charge` counts for.
-    /// `reads`: what the join read since its last handoff.
+    /// `reads`: what the join read since its last handoff. `asked`: the rows
+    /// the LIMITs above it need in all, where they take it as it comes.
     pub(in crate::driver::physical_builder) fn open(
         &self,
         pages: SchemaRef,
         above: Option<Arc<MemberMeter>>,
         charge: Option<Arc<NextCharge>>,
         reads: Arc<ReadCharge>,
+        asked: Option<usize>,
     ) -> Arc<JoinPages> {
         Arc::new(JoinPages {
             schema: pages,
@@ -862,7 +938,7 @@ impl JoinMember {
                 stats: self.stats.clone(),
                 // The native join fills the chunks it hands up.
                 loops: MemberLoops::filled(&self.meta),
-                asked: None,
+                asked: asked.map(AtomicUsize::new),
                 width: None,
                 ended: AtomicBool::new(false),
             },
@@ -878,6 +954,8 @@ pub(in crate::driver::physical_builder) struct OpenMembers {
     sql_error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
     pipes: MemberPipes,
     limits: Vec<Arc<Limit>>,
+    /// Those of them that take the rows of the members' input as they are.
+    bounding: Vec<Arc<Limit>>,
     /// As in the fragment's `Run`.
     asked: Option<Arc<AtomicUsize>>,
     /// Of each member, from the lowest up, the aggregate's own first above
@@ -950,6 +1028,8 @@ pub(in crate::driver::physical_builder) struct OpenResult {
     // Several tasks, or a join's: the writer's Next their work counts toward.
     charge: Option<Arc<NextCharge>>,
     ended: bool,
+    // A Next had rows.
+    taken: bool,
     held: HeldError,
 }
 
@@ -1033,6 +1113,16 @@ impl OpenMembers {
     /// The members' pipes, which `InputMembers::pipes` and its like make.
     pub(in crate::driver::physical_builder) fn take_member_pipes(&mut self) -> MemberPipes {
         std::mem::take(&mut self.pipes)
+    }
+
+    /// Those of [`Self::take_pipes`] that count the rows of all their tasks.
+    pub(in crate::driver::physical_builder) fn take_counting(&mut self) -> Vec<CountingPipe> {
+        std::mem::take(&mut self.pipes.counting)
+    }
+
+    /// The Limits among them that take the rows of their input as they are.
+    pub(in crate::driver::physical_builder) fn bounding(&self) -> &[Arc<Limit>] {
+        &self.bounding
     }
 
     /// The Limits among them: once one has its rows, they need no more.
@@ -1120,20 +1210,25 @@ impl MemberFailure {
         (failure, stmt): &(host_run::InputOrderedFailure, crate::StmtContext),
     ) -> Vec<SharedPipeOp<TiForthTypes>> {
         let statement = stmt.statement_memory();
-        let over = |pipe| {
-            let warnings = Some(stmt.clone());
-            InputOrderedPipe::over(pipe, tasks, failure, &statement, &self.0, warnings)
+        let over = |(place, pipe)| {
+            let (failure, warnings) = (failure.at(place), Some(stmt.clone()));
+            InputOrderedPipe::over(pipe, tasks, &failure, &statement, &self.0, warnings)
         };
-        pipes.into_iter().map(over).collect()
+        pipes.into_iter().enumerate().map(over).collect()
     }
 
     /// `error`, which one of the members `sides` stand for failed with: the
-    /// condition it reported, if any. Of several tasks' failures, any row's.
+    /// condition it reported, if any. Of several tasks' failures, any row's. A
+    /// MaxOneRow reads no row behind its second one, whose condition does not
+    /// count.
     pub(in crate::driver::physical_builder) fn of(
         sides: &[Self],
         statement: &crate::StatementMemory,
         error: ArrowError,
     ) -> ExecError {
+        if let Some(error) = second_row_error(&error) {
+            return error;
+        }
         sides
             .iter()
             .find_map(|side| side.0.lock().unwrap().take())
@@ -1200,6 +1295,12 @@ impl JoinPages {
     /// What the join read since its last handoff, as `task`'s input.
     fn charge_reads(&self, task: usize) {
         self.reads.charge(&self.meter.inputs[task].lock().unwrap());
+    }
+
+    /// As [`Self::end`], where the LIMIT above has its rows.
+    fn end_with_last(&self) {
+        self.charge_reads(0);
+        self.meter.handoff_last();
     }
 
     /// The join handed on its last row.

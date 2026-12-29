@@ -737,8 +737,8 @@ fn a_task_of_an_ordered_run_waits_for_the_turn_of_its_input() {
     outlet.order_take(0, 0);
     outlet.order_take(1, 1);
     let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-    let mut first = Box::pin(outlet.input_turn(0));
-    let mut second = Box::pin(outlet.input_turn(1));
+    let mut first = Box::pin(outlet.input_turn((0, 0), true));
+    let mut second = Box::pin(outlet.input_turn((1, 0), true));
     // Its input is the next one, but no writer waits.
     assert!(first.as_mut().poll(&mut cx).is_pending());
     let (writer, taken) = filled_writer(&outlet, 8);
@@ -749,7 +749,7 @@ fn a_task_of_an_ordered_run_waits_for_the_turn_of_its_input() {
     assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(true));
 
     outlet.order_take(0, 2);
-    let mut stopped = Box::pin(outlet.input_turn(0));
+    let mut stopped = Box::pin(outlet.input_turn((0, 0), true));
     assert!(stopped.as_mut().poll(&mut cx).is_pending());
     let _ = outlet.close(None);
     assert_eq!(stopped.as_mut().poll(&mut cx), Poll::Ready(false));

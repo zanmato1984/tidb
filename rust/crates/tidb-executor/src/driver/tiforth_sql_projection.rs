@@ -1667,7 +1667,8 @@ impl Binding {
             demands.push(asked);
         }
         demands.reverse();
-        let mut exact = self.place.reads_aggregate();
+        // A join hands up pages of its own size, too.
+        let mut exact = self.place.reads_aggregate() || self.place == Place::AboveHashJoin;
         for (demand, stage) in demands[1..].iter_mut().zip(&self.stages) {
             exact |= matches!(stage.operator, StageOperator::Selection { .. });
             *demand = demand.filter(|_| exact);
@@ -3155,10 +3156,12 @@ impl InputOrderedPipe {
                     }
                     Ok(output)
                 }
-                Err(error) => Err(reported
-                    .or_else(|| self.sql_error.lock().unwrap().take())
-                    .map(ExecError::Mysql)
-                    .unwrap_or_else(|| run_error(&self.statement, error))),
+                Err(error) => Err(second_row_error(&error).unwrap_or_else(|| {
+                    reported
+                        .or_else(|| self.sql_error.lock().unwrap().take())
+                        .map(ExecError::Mysql)
+                        .unwrap_or_else(|| run_error(&self.statement, error))
+                })),
             };
             match piped {
                 Err(error) if warnings.is_empty() => {
@@ -4425,11 +4428,14 @@ impl MemberLoops {
 
     /// The loops of the member's end: the last rows' and the empty one.
     fn end(&self) -> usize {
+        1 + self.last()
+    }
+
+    /// Those of its last rows alone.
+    fn last(&self) -> usize {
         match self {
-            Self::Handoff | Self::WriterNext => 1,
-            Self::Filled { chunk, rows } => {
-                1 + usize::from(rows.load(Ordering::Relaxed) % chunk != 0)
-            }
+            Self::Handoff | Self::WriterNext => 0,
+            Self::Filled { chunk, rows } => usize::from(rows.load(Ordering::Relaxed) % chunk != 0),
         }
     }
 }
@@ -4474,19 +4480,29 @@ impl MemberMeter {
     /// The handoff of the fragment's end, once every task has finished:
     /// the reads no handoff took yet, with no row. It counts once.
     fn handoff_end(&self) {
+        self.end_after(self.loops.end());
+    }
+
+    /// [`Self::handoff_end`] below a LIMIT that has its rows, and calls no Next
+    /// of the member that has none.
+    fn handoff_last(&self) {
+        self.end_after(self.loops.last());
+    }
+
+    fn end_after(&self, loops: usize) {
         if self.ended.swap(true, Ordering::Relaxed) {
             return;
         }
         if self.inputs.len() == 1 {
             let inputs = std::mem::take(&mut *self.inputs[0].lock().unwrap());
-            return self.record(0, &inputs, 0, 0, self.loops.end());
+            return self.record(0, &inputs, 0, 0, loops);
         }
         let inputs = ruv2::NextIoAcc::default();
         for task in &self.inputs {
             let read: Arc<ruv2::NextIoAcc> = std::mem::take(&mut *task.lock().unwrap());
             inputs.absorb(&read);
         }
-        self.record(0, &inputs, 0, 0, self.loops.end());
+        self.record(0, &inputs, 0, 0, loops);
     }
 
     fn record(
@@ -4758,6 +4774,19 @@ struct PipePlan {
     asked: Option<Arc<AtomicUsize>>,
 }
 
+/// A member's pipe that counts the rows of all its tasks.
+pub(in crate::driver::physical_builder) struct CountingPipe {
+    /// The number of pipes below it.
+    pub(in crate::driver::physical_builder) at: usize,
+    pub(in crate::driver::physical_builder) counts: Counts,
+}
+
+pub(in crate::driver::physical_builder) enum Counts {
+    Limit(Arc<tiforth_operator::limit::Limit>),
+    /// A MaxOneRow, with where its run says how many tasks it has.
+    OneRow(Arc<std::sync::OnceLock<usize>>),
+}
+
 /// One opening of a fragment's members (`SqlFragment::configure`): what their
 /// pipes are made of, and what drives, charges and records them.
 struct Opening {
@@ -4940,6 +4969,16 @@ impl SqlFragment {
         plan: &PipePlan,
         tasks: usize,
     ) -> Result<Vec<SharedPipeOp<TiForthTypes>>, ExecError> {
+        Ok(self.pipes_counting(plan, tasks)?.0)
+    }
+
+    /// [`Self::pipes`], and those of them that count the rows of all tasks.
+    fn pipes_counting(
+        &self,
+        plan: &PipePlan,
+        tasks: usize,
+    ) -> Result<(Vec<SharedPipeOp<TiForthTypes>>, Vec<CountingPipe>), ExecError> {
+        let mut counting = Vec::new();
         let template = self.template()?;
         let stages = &self.binding.stages;
         let below_root = self.binding.below_root();
@@ -5017,9 +5056,19 @@ impl SqlFragment {
                     if template.own_columns.is_none() {
                         pipes.extend(limit_columns_pipe(columns));
                     }
+                    counting.push(CountingPipe {
+                        at: pipes.len(),
+                        counts: Counts::Limit(limit.clone()),
+                    });
                     limit
                 }
-                inner::StagePipe::MaxOneRow(pipe) => Arc::new(pipe),
+                inner::StagePipe::MaxOneRow(pipe) => {
+                    counting.push(CountingPipe {
+                        at: pipes.len(),
+                        counts: Counts::OneRow(pipe.on_tasks()),
+                    });
+                    Arc::new(pipe)
+                }
                 inner::StagePipe::Projection(projection) => {
                     let StageOperator::Projection(bound) = &stage.operator else {
                         return Err(ExecError::internal(
@@ -5081,7 +5130,7 @@ impl SqlFragment {
             });
             pipes = ending.collect();
         }
-        Ok(pipes)
+        Ok((pipes, counting))
     }
 
     /// Takes the opened `child` as the members' input: its chunks, as the

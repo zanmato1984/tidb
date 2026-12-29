@@ -571,14 +571,14 @@ impl Runs {
         while Instant::now() < end {
             std::thread::sleep(Duration::from_millis(1));
             check(&self.scope.statement)?;
-            self.scope.outlet.check_producer()?;
+            self.scope.outlet.check_reads()?;
         }
         Ok(())
     }
 
     fn answer(&self, inner: &mut Inner, request: Request) -> Result<Pages, ExecError> {
         check(&self.scope.statement)?;
-        self.scope.outlet.check_producer()?;
+        self.scope.outlet.check_reads()?;
         if self.keep_order {
             self.failpoint(
                 "github.com/pingcap/tidb/pkg/executor/parallelApplyInnerWorkerOrderedPanic",
@@ -929,6 +929,7 @@ impl ApplyFeed {
     ) -> Result<StartedApply, ArrowError> {
         let skips = Arc::<AtomicBool>::default();
         let scope = feed.read.scope.clone();
+        let outlet = scope.outlet.clone();
         let outer = Outer {
             read: feed.read,
             begun: false,
@@ -958,8 +959,8 @@ impl ApplyFeed {
         let demand = self.demand.clone();
         let execution = LookupJoinExecution {
             tasks: NonZeroUsize::MIN,
-            // Zero would end the join.
-            wanted: Arc::new(move || demand.left().max(1)),
+            // Zero ends the join.
+            wanted: Arc::new(move || outlet.wants(demand.left().max(1))),
             batch: BatchRows::Wanted(1),
             runs: self.workers,
             in_order,

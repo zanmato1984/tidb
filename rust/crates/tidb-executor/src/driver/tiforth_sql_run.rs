@@ -798,7 +798,19 @@ impl RunHost {
     /// Fails this run with a task's error in the order of the inputs
     /// (`Outlet::fail_in_order`).
     pub(in crate::driver::physical_builder) fn input_ordered_failure(&self) -> InputOrderedFailure {
-        InputOrderedFailure(self.scope.clone())
+        InputOrderedFailure(self.scope.clone(), 0)
+    }
+
+    /// Whether the run ends once a LIMIT over its join has its rows
+    /// (`Enough`).
+    pub(super) fn has_limit(&self) -> bool {
+        self.scope.outlet.enough.get().is_some()
+    }
+
+    /// The pipeline has ended for a LIMIT that has its rows
+    /// (`Outlet::settle`).
+    pub(in crate::driver::physical_builder) fn settle(&self) {
+        self.scope.outlet.settle();
     }
 
     /// Waits for every admitted step of this run.
@@ -924,9 +936,16 @@ impl IoLane {
 /// Fails an ordered run in input order: the error of the earliest input
 /// that failed, as the native ProjectionExec returns it.
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) struct InputOrderedFailure(Arc<ReaderScope>);
+pub(in crate::driver::physical_builder) struct InputOrderedFailure(Arc<ReaderScope>, usize);
 
 impl InputOrderedFailure {
+    /// The same for the pipe at `place` above the join of the run, whose
+    /// failures count until a LIMIT from there up has its rows; the join and
+    /// what it reads are at 0.
+    pub(in crate::driver::physical_builder) fn at(&self, place: usize) -> Self {
+        Self(self.0.clone(), place)
+    }
+
     /// Task `task` failed on its current input with `error`. Ready once
     /// the run has failed: with `error` if no earlier input failed.
     pub(in crate::driver::physical_builder) fn fail(
@@ -934,11 +953,11 @@ impl InputOrderedFailure {
         task: TaskId,
         error: ExecError,
     ) -> SpillFuture<()> {
-        let scope = self.0.clone();
+        let Self(scope, place) = self.clone();
         Box::pin(async move {
             scope
                 .outlet
-                .fail_in_order(&scope.statement, task, error)
+                .fail_in_order(&scope.statement, (task, place), error)
                 .await;
             Err(ArrowError::ComputeError("TiDB SQL input failed".into()))
         })
@@ -955,10 +974,20 @@ impl InputOrderedFailure {
         self.0.outlet.end_ordered_release();
     }
 
-    /// Waits for the turn of `task`'s current input (`Outlet::input_turn`).
+    /// Waits for the turn of `task`'s current input, and until the writer waits
+    /// for rows (`Outlet::input_turn`).
     pub(in crate::driver::physical_builder) fn turn(&self, task: TaskId) -> SpillFuture<bool> {
-        let scope = self.0.clone();
-        Box::pin(async move { Ok(scope.outlet.input_turn(task).await) })
+        self.turn_with(task, true)
+    }
+
+    /// The same whether or not the writer waits.
+    pub(super) fn next_in_order(&self, task: TaskId) -> SpillFuture<bool> {
+        self.turn_with(task, false)
+    }
+
+    fn turn_with(&self, task: TaskId, asked: bool) -> SpillFuture<bool> {
+        let Self(scope, place) = self.clone();
+        Box::pin(async move { Ok(scope.outlet.input_turn((task, place), asked).await) })
     }
 }
 
@@ -1169,7 +1198,7 @@ impl ReadService {
             // signal: an atomic read, no lock, stored before any KILL
             // subscription runs), Close or a failure.
             self.check_stopped()
-                .and_then(|()| self.scope.outlet.check_producer())
+                .and_then(|()| self.scope.outlet.check_reads())
                 .and_then(|()| {
                     // A panic in the native child is its error, as on the old
                     // HashJoin reader: it must not unwind through a lane, the
@@ -1181,6 +1210,14 @@ impl ReadService {
                     read_failed = read.is_err();
                     read
                 })
+        };
+        // Its error comes after the rows a LIMIT needs.
+        let result = match result {
+            Err(_) if self.scope.outlet.has_enough() => {
+                read_failed = false;
+                Ok(None)
+            }
+            result => result,
         };
         if !matches!(result, Ok(Some(_))) {
             eof = !ended && matches!(result, Ok(None));
@@ -1222,7 +1259,7 @@ impl ReadService {
         }
         let result = result.map_err(|error| {
             if in_order {
-                return Some(InputOrderedFailure(self.scope.clone()).fail(task, error));
+                return Some(InputOrderedFailure(self.scope.clone(), 0).fail(task, error));
             }
             // The writer receives the native error itself.
             self.scope
