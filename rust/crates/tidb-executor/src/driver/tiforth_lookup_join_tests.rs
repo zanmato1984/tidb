@@ -331,6 +331,13 @@ const PLAIN: &str = concat!(
     " JOIN s ON t.a = s.id"
 );
 
+/// More rows than the join has.
+const LIMITED: &str = concat!(
+    "SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ",
+    outer_t!(),
+    " JOIN s ON t.a = s.id LIMIT 100"
+);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stop {
     /// It is read to its end.
@@ -403,6 +410,8 @@ fn stopped(fixture: &Fixture, case: &str, sql: &str, concurrency: f64, stop: Sto
         std::thread::spawn(move || {
             if stop == Stop::Kill {
                 wait_for(&inside, "no second lookup");
+                // The other tasks wait for it by then.
+                std::thread::sleep(Duration::from_millis(20));
                 memory
                     .sql_killer()
                     .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
@@ -472,6 +481,8 @@ fn an_index_join_that_ends_early_ends_its_lookups_first() {
         ("index join", PLAIN, 1.0),
         ("index join", PLAIN, 5.0),
         ("index join in apply", in_apply, 5.0),
+        // The other tasks wait to count theirs.
+        ("index join under a LIMIT", LIMITED, 5.0),
     ] {
         let run = |stop| {
             let case = format!("{name} concurrency={concurrency} {stop:?}");

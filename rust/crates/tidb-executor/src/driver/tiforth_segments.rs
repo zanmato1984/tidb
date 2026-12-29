@@ -792,8 +792,7 @@ enum Lanes {
 /// (`segment_cut`):
 ///
 /// - `segment.chain_tasks`: a Limit or a StreamAgg over a Projection of
-///   several tasks, such a Projection over a Limit, a StreamAgg or a Sort,
-///   unless the Limit is over a join, whose tasks they all run on; or
+///   several tasks, such a Projection over a Limit, a StreamAgg or a Sort, or
 ///   a HashAgg of several input tasks over a Limit or a MaxOneRow, which
 ///   run on one task. The tasks would pass
 ///   their rows on in no order, and TiForth's Limit counts rows, and its
@@ -801,7 +800,9 @@ enum Lanes {
 ///   workers' parallelism away. Or an aggregate over another one that hands
 ///   up its result on other tasks than the upper one reads it on. Also a
 ///   Projection that computes a value on more tasks than probe the join below
-///   it, or a HashAgg of other input tasks: they would run on the probe's. And a
+///   it, or a HashAgg of other input tasks: they would run on the probe's. A
+///   Projection over a Limit over a join does run on the probe tasks, unless it
+///   computes and these take turns to count (`PlannedJoin::takes_turns`). And a
 ///   Projection of more tasks than read the side of the join it is on. Or a
 ///   Window over a member of several tasks, except in the workers of a Shuffle.
 /// - `segment.chain_declaration`: the member does not bind over the declared
@@ -1076,16 +1077,21 @@ impl Open {
         (self.members.iter().rev()).find_map(|member| member.bound.stage())
     }
 
-    /// The tasks a member over it runs on, where they are the probe tasks of
-    /// its join.
-    fn probe_tasks(&self) -> Option<NonZeroUsize> {
+    /// Its join, where the probe tasks of that run a member over it.
+    fn join(&self) -> Option<&PlannedJoin> {
         match self.members.first() {
             Some(Member {
                 bound: BoundMember::Join(join),
                 ..
-            }) if self.stage().is_none() => Some(join.probe_tasks()),
+            }) if self.stage().is_none() => Some(join),
             _ => None,
         }
+    }
+
+    /// The tasks a member over it runs on, where they are the probe tasks of
+    /// its join.
+    fn probe_tasks(&self) -> Option<NonZeroUsize> {
+        self.join().map(|join| join.probe_tasks())
     }
 
     /// Whether its top stage is a StreamAgg or a Window, which hands up rows
@@ -2170,9 +2176,12 @@ impl Cutter<'_> {
             }
         }
         if let BoundMember::Projection { binding, tasks, .. } = &member {
-            // The Limits over a HashAgg count its groups, in any order. The
-            // probe tasks of a join hand its rows up in their order.
-            let ordered = open.is_ordered() && probe_tasks.is_none();
+            // The Limits over a HashAgg count its groups, in any order, and so
+            // do those over a join. Where its tasks take turns, one waits until
+            // the others are done with the rows they counted, and that is above
+            // the Limit: they would compute one after the other.
+            let ordered = open.is_ordered()
+                && (open.join()).is_none_or(|join| join.takes_turns() && binding.computes());
             if tasks.tasks.get() > 1 && !binding.on_one_task() && ordered {
                 return Ok(Join::Cut("segment.chain_tasks"));
             }

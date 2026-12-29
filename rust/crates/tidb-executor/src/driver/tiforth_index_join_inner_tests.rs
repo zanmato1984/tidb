@@ -171,7 +171,17 @@ impl Fixture {
     }
 
     fn run_in(&self, sql: &str, ctx: &crate::StmtContext) -> Run {
-        let (rows, routes) = tiforth_routes::capture::rows(|| {
+        let (rows, routes) = self.rows_and_routes(sql, ctx);
+        Run::new(rows, routes, &self.physical(sql, ctx).1)
+    }
+
+    /// Its rows, and where each node of its plan ran.
+    fn rows_and_routes(
+        &self,
+        sql: &str,
+        ctx: &crate::StmtContext,
+    ) -> (Vec<String>, Vec<tiforth_routes::Row>) {
+        tiforth_routes::capture::rows(|| {
             let mut executor = self.build(sql, ctx);
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
@@ -193,8 +203,7 @@ impl Fixture {
             drop(executor);
             ctx.statement_memory().finish_statement();
             rows
-        });
-        Run::new(rows, routes, &self.physical(sql, ctx).1)
+        })
     }
 }
 

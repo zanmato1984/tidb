@@ -1079,6 +1079,12 @@ impl PlannedJoin {
         self.algorithm == Algorithm::Lookup
     }
 
+    /// Whether several tasks hand its rows up in the order of its outer side:
+    /// what counts them does it one input after the other.
+    pub(in crate::driver::physical_builder) fn takes_turns(&self) -> bool {
+        self.looks_up() && !self.hashes_batch() && self.probe_tasks().get() > 1
+    }
+
     /// Whether it is an IndexHashJoin that hashes the outer rows of a batch.
     pub(super) fn hashes_batch(&self) -> bool {
         self.batches && self.build_index() != self.inner

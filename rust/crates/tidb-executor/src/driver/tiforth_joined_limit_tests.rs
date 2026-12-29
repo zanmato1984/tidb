@@ -4,17 +4,17 @@ use super::*;
 
 /// Whether every `counting` node of `sql` runs in the segment of its join.
 fn in_one_segment(fixture: &Fixture, sql: &str, ctx: &crate::StmtContext, counting: &str) -> bool {
-    let run = fixture.run_in(sql, ctx);
+    let (_, routes) = fixture.rows_and_routes(sql, ctx);
     let segment = |row: &tiforth_routes::Row| {
         assert_eq!(row.engine, "tiforth", "{sql}: {row:?}");
         row.folded_into.clone().unwrap_or(row.node.clone())
     };
     let of = |operator: fn(&str, &str) -> bool| {
-        let rows = run.routes.iter();
+        let rows = routes.iter();
         let rows = rows.filter(move |row| operator(&row.operator, counting));
         rows.map(segment).collect::<std::collections::BTreeSet<_>>()
     };
-    let joins = of(|operator, _| matches!(operator, "IndexJoin" | "IndexHashJoin"));
+    let joins = of(|operator, _| matches!(operator, "IndexJoin" | "IndexHashJoin" | "HashJoin"));
     let counts = of(|operator, counting| operator == counting);
     assert!(!joins.is_empty() && !counts.is_empty(), "{sql}");
     counts.is_subset(&joins)
@@ -212,6 +212,131 @@ fn a_limit_meets_the_errors_before_its_last_row_only() {
             let error = run(&fixture, &sql, SINGLE, true).error;
             assert!(error.is_some_and(|error| error.contains("1690")), "{sql}");
         }
+    }
+}
+
+/// In the outer order, the lookups behind the one with the LIMIT's last row
+/// warn of nothing, though the tasks have tried their pairs. Each limit ends
+/// with a lookup's last pair, as a page of pairs is tried at a time.
+#[test]
+fn a_limit_drops_the_warnings_behind_its_last_row() {
+    let fixture = Fixture::new();
+    let warns = concat!(
+        "SELECT /*+ INL_JOIN(s) */ t.a, s.v FROM ",
+        outer_t!(),
+        " JOIN s ON t.a = s.id AND t.w < CONCAT(s.v, 'x')"
+    );
+    let all = run(&fixture, warns, SINGLE, false).warnings.len();
+    // A later lookup's pairs have warned by the time the first row comes.
+    let tried = Arc::new(AtomicBool::new(false));
+    let seen = tried.clone();
+    let _lookups = Lookups::watch(Arc::new(move |first| {
+        match first {
+            "1" => {
+                wait_for(&seen, "no other lookup");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => seen.store(true, SeqCst),
+        }
+        Ok(())
+    }));
+    for (limit, chunk) in ["3", "2, 4", "1000"]
+        .into_iter()
+        .flat_map(|limit| [1, 4, 1024].map(|chunk| (limit, chunk)))
+    {
+        let sql = format!("{warns} LIMIT {limit}");
+        let case = format!("{sql} chunk={chunk}");
+        let ctx = |on| tuned(&fixture, on, 5.0, chunk);
+        assert!(
+            in_one_segment(&fixture, &sql, &ctx(true), "Limit"),
+            "{case}"
+        );
+        tried.store(false, SeqCst);
+        let ours = run_in(&fixture, &sql, ctx(true));
+        let native = run_in(&fixture, &sql, ctx(false));
+        assert_eq!((ours.error, &ours.rows), (None, &native.rows), "{case}");
+        assert!(!native.warnings.is_empty(), "{case}");
+        assert_eq!(native.warnings.len() < all, limit != "1000", "{case}");
+        assert_eq!(ours.warnings, native.warnings, "{case}");
+    }
+}
+
+/// On the inner side of an Apply the join and its LIMIT open again for each
+/// outer row. Some of these runs have rows behind the LIMIT, others too few.
+#[test]
+fn a_limit_over_a_join_counts_anew_in_each_run_of_an_apply() {
+    let fixture = Fixture::new();
+    for (hint, ordered) in [
+        ("INL_JOIN(s)", true),
+        ("INL_HASH_JOIN(s)", false),
+        ("HASH_JOIN_BUILD(s)", false),
+    ] {
+        for (limit, concurrency) in ["1", "2, 1", "8, 1"]
+            .into_iter()
+            .flat_map(|limit| [1.0, 5.0].map(|concurrency| (limit, concurrency)))
+        {
+            let sql = format!("SELECT t.a, (SELECT /*+ NO_DECORRELATE(), {hint} */ s.v FROM t t2 JOIN s ON t2.b = s.k WHERE s.v > t.a * 10 LIMIT {limit}) AS x FROM t ORDER BY t.a");
+            let case = format!("{sql} concurrency={concurrency}");
+            let ours = tuned(&fixture, true, concurrency, 4);
+            assert!(in_one_segment(&fixture, &sql, &ours, "Limit"), "{case}");
+            let ctx = tuned(&fixture, true, concurrency, 4);
+            let memory = ctx.statement_memory().clone();
+            let ours = run_in(&fixture, &sql, ctx);
+            assert_eq!(memory.session_tracker().bytes_consumed(), 0, "{case}");
+            let native = run_in(&fixture, &sql, tuned(&fixture, false, concurrency, 4));
+            assert_eq!((ours.error, native.error), (None, None), "{case}");
+            // Without an order the LIMIT may return any of the join's rows.
+            let empty = |rows: &[String]| -> Vec<_> {
+                rows.iter().map(|row| row.ends_with("<nil>")).collect()
+            };
+            assert_eq!(empty(&ours.rows), empty(&native.rows), "{case}");
+            assert!(!ordered || ours.rows == native.rows, "{case}");
+            for some in [true, false] {
+                assert!(empty(&ours.rows).contains(&some), "{case}: {some}");
+            }
+        }
+    }
+}
+
+/// A Projection of several tasks that computes stays above a LIMIT whose tasks
+/// count in turns: there one would compute after the other.
+#[test]
+fn a_projection_of_several_tasks_over_an_ordered_limit_has_its_own_segment() {
+    let fixture = Fixture::new();
+    for (hint, limit, cut) in [
+        ("INL_JOIN(s)", 100_000, true),
+        // It has one task for less than a chunk of rows.
+        ("INL_JOIN(s)", 900, false),
+        ("INL_HASH_JOIN(s)", 100_000, false),
+        ("HASH_JOIN_BUILD(s)", 100_000, false),
+    ] {
+        let sql = format!("SELECT CONCAT(x.a, 'x', x.v) FROM (SELECT /*+ {hint} */ t.a, s.v FROM t JOIN s ON t.b = s.k LIMIT {limit}) x");
+        let ctx = |on| {
+            let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
+            env.session.projection_concurrency = 5.0;
+            env.session.index_join_batch_size = 1.0;
+            env.session.index_lookup_join_concurrency = 5.0;
+            let ctx = fixture.ctx(SINGLE, Fixture::memory(on));
+            ctx.with_optimizer_cost_env(env)
+                .with_executor_chunk_sizes(32, 1024)
+        };
+        let (rows, routes) = fixture.rows_and_routes(&sql, &ctx(true));
+        let of = |operator: &str| {
+            let mut rows = routes.iter().filter(|row| row.operator == operator);
+            rows.next()
+                .unwrap_or_else(|| panic!("{sql}: no {operator}"))
+        };
+        assert!(in_one_segment(&fixture, &sql, &ctx(true), "Limit"), "{sql}");
+        let expected = cut.then_some("segment.chain_tasks");
+        let [projection, limit] = ["Projection", "Limit"].map(of);
+        assert_eq!(projection.segment_cut.as_deref(), expected, "{sql}");
+        let [above, below] = [projection, limit].map(|row| {
+            let folded = row.folded_into.as_ref();
+            folded.unwrap_or(&row.node)
+        });
+        assert_eq!(above != below, cut, "{sql}");
+        let native = run_in(&fixture, &sql, ctx(false));
+        assert_eq!(sorted(rows), sorted(native.rows), "{sql}");
     }
 }
 
