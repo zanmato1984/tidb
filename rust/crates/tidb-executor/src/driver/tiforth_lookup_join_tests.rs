@@ -18,45 +18,73 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// What a test does in each lookup, which it knows by its first key.
 type Hook = Arc<dyn Fn(&str) -> Result<(), ExecError> + Send + Sync>;
 
+/// What a test does before each read of a lookup, which hands up one row then:
+/// the first key of the lookup, and its reads counted from 1.
+type ReadHook = Arc<dyn Fn(&str, usize) -> Result<(), ExecError> + Send + Sync>;
+
 /// The lookups of the TiForth joins that this thread builds while it lives.
-struct Lookups {
-    /// Those whose reader is not closed.
-    open: Arc<AtomicUsize>,
+struct Lookups(Arc<Seen>);
+
+#[derive(Default)]
+struct Seen {
+    /// The lookups whose reader lives.
+    open: AtomicUsize,
+    /// Those that were read and are gone without a Close.
+    unclosed: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct Watch {
+    hook: Hook,
+    reads: Option<ReadHook>,
+    seen: Arc<Seen>,
 }
 
 struct Readers {
     inner: Arc<dyn IndexJoinReaderBuilder>,
-    hook: Hook,
-    open: Arc<AtomicUsize>,
+    watch: Watch,
 }
 
 struct Worker {
     inner: Box<dyn IndexJoinInnerWorker>,
-    hook: Hook,
-    open: Arc<AtomicUsize>,
+    watch: Watch,
 }
 
 struct Reader {
     inner: Box<dyn Executor>,
-    open: Arc<AtomicUsize>,
+    seen: Arc<Seen>,
+    to_close: bool,
 }
 
 impl Lookups {
     fn watch(hook: Hook) -> Self {
-        let open = Arc::<AtomicUsize>::default();
-        let of_readers = open.clone();
+        Self::watch_with(hook, None)
+    }
+
+    fn watch_reads(reads: ReadHook) -> Self {
+        Self::watch_with(Arc::new(|_| Ok(())), Some(reads))
+    }
+
+    fn watch_with(hook: Hook, reads: Option<ReadHook>) -> Self {
+        let seen = Arc::<Seen>::default();
+        let watch = Watch {
+            hook,
+            reads,
+            seen: seen.clone(),
+        };
         INNER_READERS.set(Some(Box::new(move |inner| {
-            Arc::new(Readers {
-                inner,
-                hook: hook.clone(),
-                open: of_readers.clone(),
-            })
+            let watch = watch.clone();
+            Arc::new(Readers { inner, watch })
         })));
-        Self { open }
+        Self(seen)
     }
 
     fn open(&self) -> usize {
-        self.open.load(SeqCst)
+        self.0.open.load(SeqCst)
+    }
+
+    fn unclosed(&self) -> usize {
+        self.0.unclosed.load(SeqCst)
     }
 }
 
@@ -74,8 +102,7 @@ impl IndexJoinReaderBuilder for Readers {
     fn worker(self: Arc<Self>) -> Box<dyn IndexJoinInnerWorker> {
         Box::new(Worker {
             inner: self.inner.clone().worker(),
-            hook: self.hook.clone(),
-            open: self.open.clone(),
+            watch: self.watch.clone(),
         })
     }
 }
@@ -85,20 +112,35 @@ impl IndexJoinInnerWorker for Worker {
         &mut self,
         probes: IndexJoinProbes,
     ) -> Result<Box<dyn Executor>, ExecError> {
-        let first = probes.keys.first().map(|key| text(&key[0]));
+        let first = probes.keys.first().and_then(|key| key.first()).map(text);
+        let first = first.unwrap_or_default();
+        let mut inner = self.inner.build_executor_for_index_join(probes)?;
+        if let Some(reads) = self.watch.reads.clone() {
+            let first = first.clone();
+            inner = Box::new(ByRow {
+                inner,
+                hook: Arc::new(move |read| reads(&first, read)),
+                reads: 0,
+                held: None,
+            });
+        }
         let reader = Reader {
-            inner: self.inner.build_executor_for_index_join(probes)?,
-            open: self.open.clone(),
+            inner,
+            seen: self.watch.seen.clone(),
+            to_close: false,
         };
-        reader.open.fetch_add(1, SeqCst);
-        (self.hook)(&first.unwrap_or_default())?;
+        reader.seen.open.fetch_add(1, SeqCst);
+        (self.watch.hook)(&first)?;
         Ok(Box::new(reader))
     }
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.open.fetch_sub(1, SeqCst);
+        self.seen.open.fetch_sub(1, SeqCst);
+        self.seen
+            .unclosed
+            .fetch_add(usize::from(self.to_close), SeqCst);
     }
 }
 
@@ -108,10 +150,12 @@ impl Executor for Reader {
     }
 
     fn next(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
+        self.to_close = true;
         self.inner.next(chunk)
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        self.to_close = false;
         self.inner.close()
     }
 
@@ -493,19 +537,19 @@ fn an_index_join_keeps_the_outer_order_of_rows_and_errors() {
     );
 }
 
-/// What a test does in each read of the outer side, which it counts from 1.
-type OuterHook = Arc<dyn Fn(usize) -> Result<(), ExecError> + Send + Sync>;
+/// What a test does before each read of a [`ByRow`], which it counts from 1.
+type RowHook = Arc<dyn Fn(usize) -> Result<(), ExecError> + Send + Sync>;
 
-/// The outer side, which hands up one row in each read.
-struct Outer {
+/// A reader that hands up one row in each read.
+struct ByRow {
     inner: Box<dyn Executor>,
-    hook: OuterHook,
+    hook: RowHook,
     reads: usize,
     /// The rows of its last chunk, and how many it handed up.
     held: Option<(Chunk, usize)>,
 }
 
-impl Executor for Outer {
+impl Executor for ByRow {
     fn open(&mut self) -> Result<(), ExecError> {
         self.inner.open()
     }
@@ -557,7 +601,7 @@ impl Executor for Outer {
 fn with_outer(
     sql: &str,
     on: bool,
-    hook: OuterHook,
+    hook: RowHook,
     mut taken: impl FnMut(usize),
 ) -> (Vec<String>, String) {
     struct Unwrap;
@@ -568,7 +612,7 @@ fn with_outer(
     }
     let _unwrap = Unwrap;
     SIDE_INPUT.set(Some(Box::new(move |_, inner| {
-        Box::new(Outer {
+        Box::new(ByRow {
             inner,
             hook: hook.clone(),
             reads: 0,
@@ -618,11 +662,11 @@ fn with_outer(
 /// tasks that matched those wait to read on.
 #[test]
 fn an_index_join_reports_a_later_error_of_its_outer_side() {
-    let reader: OuterHook = Arc::new(|read| match read {
+    let reader: RowHook = Arc::new(|read| match read {
         6 => Err(ExecError::internal("this outer read fails")),
         _ => Ok(()),
     });
-    let passes: OuterHook = Arc::new(|_| Ok(()));
+    let passes: RowHook = Arc::new(|_| Ok(()));
     let computed = "(SELECT a, v, 9223372036854775801 + a AS y FROM t) x";
     for (case, outer, value, hook, before, expected) in [
         ("reader", "t x", "x.v", &reader, 5, "this outer read fails"),
@@ -653,7 +697,7 @@ fn an_index_join_reports_a_later_error_of_its_outer_side() {
 fn an_index_join_hands_up_its_rows_while_it_reads_on() {
     let taken = Arc::new(AtomicUsize::new(0));
     let of_hook = taken.clone();
-    let hook: OuterHook = Arc::new(move |read| {
+    let hook: RowHook = Arc::new(move |read| {
         let started = Instant::now();
         while read == 6 && of_hook.load(SeqCst) < 5 {
             if started.elapsed() > TIMEOUT / 4 {
@@ -903,3 +947,6 @@ fn an_index_join_warns_of_the_pairs_the_native_one_tries() {
         }
     }
 }
+
+#[path = "tiforth_unordered_lookup_tests.rs"]
+mod unordered;

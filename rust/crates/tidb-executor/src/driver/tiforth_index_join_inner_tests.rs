@@ -660,9 +660,8 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
                 }
             },
             // A native IndexHashJoin closes while an inner worker waits for its
-            // join chunk back (IndexLookUpJoin workers never wait so). TiForth
-            // runs one that keeps the outer order.
-            End::Early if sql.contains("INL_HASH_JOIN") && !(on && sql == ORDERED) => {
+            // join chunk back (IndexLookUpJoin workers never wait so).
+            End::Early if sql.contains("INL_HASH_JOIN") && !on => {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
                 while waits.count() == 0 {
                     assert!(
@@ -775,7 +774,7 @@ fn full_runs_leave_the_native_memory() {
 /// Closed early or killed while inner workers hold tasks and wait for their
 /// join chunks back (ordered and unordered IndexHashJoin, routed and
 /// native): Close returns, and besides the inner readers' trackers the
-/// routed statement leaves what the native one leaves. An IndexHashJoin
+/// routed statement leaves what the native one leaves. A native IndexHashJoin
 /// closes only once an inner worker waits for its join chunk back. How many
 /// tasks ran before Close depends on timing (two native runs of one
 /// statement built 4 and 6 readers), so each run's attached reader trackers

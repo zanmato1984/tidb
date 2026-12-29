@@ -125,11 +125,11 @@ impl<'a> JoinNode<'a> {
                 pair_conditions: Cow::Borrowed(&join.other_conditions),
             }),
             PhysicalPlan::IndexJoin(join) => Some(Self::of_index_join(join, ctx)),
-            // One that does not keep the order hands up its workers' rows as
-            // they come.
-            PhysicalPlan::IndexHashJoin(join) if join.keep_outer_order => {
-                Some(Self::of_index_join(&join.physical_index_join, ctx))
-            }
+            // One that does not keep the order hashes the outer rows of a batch.
+            PhysicalPlan::IndexHashJoin(join) => Some(Self {
+                outer_builds: !join.keep_outer_order,
+                ..Self::of_index_join(&join.physical_index_join, ctx)
+            }),
             PhysicalPlan::Apply(apply) => Some(Self::of_apply(apply)),
             _ => None,
         }
@@ -267,7 +267,9 @@ impl<'a> JoinNode<'a> {
                 })
             }
             (JoinSource::Index(_, concurrency), _) => {
-                tiforth_tasks(NativeWorkers::IndexJoin { concurrency })
+                let mut tasks = tiforth_tasks(NativeWorkers::IndexJoin { concurrency });
+                tasks.ordered &= !self.outer_builds;
+                tasks
             }
             _ => tiforth_tasks(NativeWorkers::Serial),
         }
@@ -376,6 +378,11 @@ impl BoundPair {
 pub(in crate::driver::physical_builder) struct PlannedJoin {
     mode: JoinMode,
     build: BuildSide,
+    /// The inner child of the plan's join: the one that is looked up, if this
+    /// is a lookup join.
+    pub(super) inner: usize,
+    /// It looks up for a batch of outer rows at a time: an IndexJoin.
+    batches: bool,
     pub(super) inputs: [JoinInput; 2],
     keys: Box<[JoinKey]>,
     /// In the plan's order.
@@ -518,11 +525,6 @@ pub(in crate::driver::physical_builder) fn plan_join(
     } else {
         BuildSide::Right
     };
-    // One that looks up by a compare filter alone: the core finds the inner
-    // rows of an outer one by their key.
-    if join.index_join().is_some() && join.left_keys.is_empty() {
-        return None.or_decline_as("R14", "index_join.no_keys");
-    }
     if let Some(apply) = join.apply() {
         // Its conditions are bound once for all outer rows, and those of its
         // inner side keep their cells in every worker. Whatever the planner
@@ -646,6 +648,8 @@ pub(in crate::driver::physical_builder) fn plan_join(
     let mut planned = PlannedJoin {
         mode,
         build,
+        inner,
+        batches: join.index_join().is_some(),
         inputs: inputs_bound,
         keys: keys.into(),
         pairs,
@@ -926,6 +930,11 @@ impl PlannedJoin {
         if self.algorithm == Algorithm::Lookup {
             let subplan = self.subplan().map_err(|error| error.to_string())?;
             return LookupJoinTemplate::bind(LookupJoinPlan {
+                batches: self.batches,
+                looked_up: match self.inner {
+                    0 => BuildSide::Left,
+                    _ => BuildSide::Right,
+                },
                 join: plan,
                 parameters: self.parameters.clone(),
                 subplan,
@@ -947,7 +956,7 @@ impl PlannedJoin {
 
     /// What an IndexJoin or an Apply asks its inner side for.
     fn subplan(&self) -> Result<SubplanLayout, ArrowError> {
-        let inner = self.build_index();
+        let inner = self.inner;
         Ok(SubplanLayout {
             parameters: Arc::new(self.inputs[1 - inner].pages.project(&self.parameters)?),
             rows: self.inputs[inner].joined.clone(),
@@ -1070,9 +1079,14 @@ impl PlannedJoin {
         self.algorithm == Algorithm::Lookup
     }
 
+    /// Whether it is an IndexHashJoin that hashes the outer rows of a batch.
+    pub(super) fn hashes_batch(&self) -> bool {
+        self.batches && self.build_index() != self.inner
+    }
+
     /// Whether it reads its child `side` as an input, and not by lookups.
     pub(in crate::driver::physical_builder) fn reads(&self, side: usize) -> bool {
-        !self.looks_up() || side != self.build_index()
+        !self.looks_up() || side != self.inner
     }
 
     /// The tasks that read its child `side`, and run the members of its
@@ -1177,6 +1191,8 @@ impl PlannedJoin {
         Self {
             mode: JoinMode::Inner,
             build: BuildSide::Left,
+            inner: 0,
+            batches: false,
             inputs,
             keys: Box::new([JoinKey::equal(key, key)]),
             pairs: Vec::new(),

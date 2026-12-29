@@ -155,7 +155,7 @@ impl ApplySide {
             .map(|column| column.column.ret_type.clone())
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed("Apply correlation has no type"))?;
-        let outer = &planned.inputs[1 - planned.build_index()];
+        let outer = &planned.inputs[1 - planned.inner];
         let workers = NonZeroUsize::new(inners.len())
             .ok_or_else(|| failed("a TiForth Apply has no inner side"))?;
         let column = |column: CorrelatedColumn| {
@@ -164,7 +164,7 @@ impl ApplySide {
             Some((at?, column))
         };
         let inner = |(executor, columns): ApplyInner| {
-            if !planned.inputs[planned.build_index()].reads(executor.as_ref()) {
+            if !planned.inputs[planned.inner].reads(executor.as_ref()) {
                 return Err(failed("TiForth Apply input schema mismatch"));
             }
             Ok(Inner {

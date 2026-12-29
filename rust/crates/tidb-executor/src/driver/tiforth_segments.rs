@@ -4,9 +4,9 @@
 //! planned a plan plans its TiForth calls and cuts it: once for every
 //! execution of the plan, it decides which Selection, Projection, Limit,
 //! MaxOneRow, HashAgg, StreamAgg, Sort, TopN, Window, HashJoin, MergeJoin,
-//! IndexJoin and Apply nodes, and those IndexHashJoin nodes that keep the
-//! outer order, TiForth runs, chains them into segments, binds each segment and
-//! marks every node it decides ([`TiForthMark`]). A host node is marked
+//! IndexJoin, IndexHashJoin and Apply nodes TiForth runs, chains them into
+//! segments, binds each segment and marks every node it decides
+//! ([`TiForthMark`]). A host node is marked
 //! [`TiForthMark::Host`]. Every other operator has no TiForth form and stays
 //! unmarked. The executor builds a segment root by lowering its segment
 //! ([`lower`]): once per execution, for its memory, values and correlated
@@ -662,8 +662,7 @@ impl Operator {
         match plan {
             PhysicalPlan::HashJoin(_) => Some(Self::HashJoin),
             PhysicalPlan::MergeJoin(_) => Some(Self::MergeJoin),
-            PhysicalPlan::IndexJoin(_) => Some(Self::IndexJoin),
-            PhysicalPlan::IndexHashJoin(join) if join.keep_outer_order => Some(Self::IndexJoin),
+            PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => Some(Self::IndexJoin),
             PhysicalPlan::Apply(_) => Some(Self::Apply),
             _ => None,
         }

@@ -5621,6 +5621,11 @@ mod tests {
         assert!(token.unary_cancellation().wait_timeout(TIMEOUT));
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(lock(&host.dispatch.drain.state).active, 0);
+        // What a refused step owns is dropped before the call returns, such as a
+        // lookup that is closed then (`tiforth_sql_lookup::Open`).
+        let (owned, dropped) = mpsc::channel::<()>();
+        assert!(host.io_lane().spawn(move || drop(owned)).is_err());
+        assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         let error = round.take(1).unwrap_err();
         assert!(format!("{error:?}").contains("inner I/O lane failed"));
         drop(host);

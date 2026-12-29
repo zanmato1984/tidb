@@ -9,7 +9,8 @@
 //! lane. An Apply's is in [`apply`].
 //!
 //! The rows, errors and warnings come in the order of the outer rows, as Go
-//! matches its batches in order.
+//! matches its batches in order. An IndexHashJoin that does not keep that order
+//! hashes the outer rows of a batch, and takes the inner ones as they are read.
 
 use super::*;
 use broken_pipeline::SharedResumer;
@@ -17,6 +18,7 @@ use broken_pipeline_schedule::detail::CallbackResumer;
 use std::sync::atomic::AtomicU64;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+use tidb_driver_error::panic_recovery::recover_worker_panic;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_executor_internal_exec::ruv2::{with_next_io_acc, NextIoAcc};
 use tidb_executor_join::index_lookup::{IndexJoinInnerWorker, IndexJoinReaderBuilder};
@@ -107,7 +109,8 @@ impl LoweredLookup<'_> {
     /// no batch wait for the writer. An Apply has one.
     pub(super) fn tasks(&self) -> NonZeroUsize {
         let workers = self.planned.tasks.tasks;
-        if self.below_stage || matches!(self.inner, LoweredInner::Apply(..)) {
+        let index = matches!(self.inner, LoweredInner::Index(_));
+        if self.below_stage || self.planned.hashes_batch() || !index {
             workers
         } else {
             workers.saturating_add(1)
@@ -134,7 +137,7 @@ impl LoweredLookup<'_> {
         let statement = scoped.statement_memory();
         let failed = |error: String| DriverError::from(diagnostic(&statement, error));
         let planned = self.planned;
-        let (inner, outer) = (planned.build_index(), 1 - planned.build_index());
+        let (inner, outer) = (planned.inner, 1 - planned.inner);
         let (input, edge) = (&planned.inputs[outer], outer as u32);
         let mut child = self.outer;
         let reads = input.members || input.reads(child.as_ref());
@@ -216,7 +219,7 @@ impl IndexLookups {
         boundary: &Arc<Boundary>,
         edge: u32,
     ) -> Result<IndexSide, DriverError> {
-        let outer = 1 - planned.build_index();
+        let outer = 1 - planned.inner;
         let input = &planned.inputs[outer];
         let types = self.children[outer].ret_field_types();
         let left_width = self.children[0].schema().len();
@@ -256,6 +259,7 @@ impl IndexLookups {
             outer_width: self.children[outer].schema().len(),
             stats,
             hashes_outer: self.hashes_outer,
+            hashes_batch: planned.hashes_batch(),
             times: None,
         })
     }
@@ -362,9 +366,9 @@ struct Inner {
 }
 
 /// The bytes of the chunk a lookup reads into, on the join's tracker.
-struct ChunkBytes<'a>(&'a Arc<tidb_memory::Tracker>, i64);
+struct ChunkBytes(Arc<tidb_memory::Tracker>, i64);
 
-impl ChunkBytes<'_> {
+impl ChunkBytes {
     fn set(&mut self, bytes: i64) {
         // Counted before the charge, whose quota action may unwind.
         let grown = bytes - std::mem::replace(&mut self.1, bytes);
@@ -372,11 +376,17 @@ impl ChunkBytes<'_> {
     }
 }
 
-impl Drop for ChunkBytes<'_> {
+impl Drop for ChunkBytes {
     fn drop(&mut self) {
         self.0.consume(-self.1);
     }
 }
+
+/// The full chunks of inner rows that a lookup reads at a time where the join
+/// takes them as they come (`IndexSide::hashes_batch`). It reads on once the join
+/// has taken them, so it holds no more than these, and stops soon if the join
+/// ends.
+const WINDOW_CHUNKS: usize = 4;
 
 /// The inner side in one open of the join.
 struct Lookups {
@@ -386,15 +396,61 @@ struct Lookups {
     scope: Arc<ReaderScope>,
     reads: Arc<ReadCharge>,
     times: Option<Arc<LookupTimes>>,
+    /// How many rows a lookup reads before the join takes them.
+    window: usize,
+}
+
+/// A lookup that has begun and not ended: dropping it closes it, wherever that
+/// is. It is dropped where its thread can wait, as Close can. Only the drop takes
+/// what it has.
+struct Open(Arc<Lookups>, Option<Box<Reading>>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let Some(reading) = self.1.take() else { return };
+        let Reading {
+            mut executor,
+            worker,
+            next_io,
+            fetched,
+            ..
+        } = *reading;
+        let counts = with_next_io_acc(Some(next_io.clone()));
+        // Go logs an error of this Close.
+        let _ = recover_worker_panic(|| executor.close());
+        drop(executor);
+        drop(counts);
+        self.0.reads.add_worker(&next_io);
+        if let Some(times) = &self.0.times {
+            times.stats.record_fetch(fetched);
+        }
+        lock(&self.0.inner.idle).extend(worker);
+    }
+}
+
+/// What an [`Open`] lookup has.
+struct Reading {
+    executor: Box<dyn Executor>,
+    /// None once a read has panicked: no other lookup takes it then.
+    worker: Option<Box<dyn IndexJoinInnerWorker>>,
+    chunk: Chunk,
+    charge: ChunkBytes,
+    _probes: tidb_executor_join::join::LookupCharge,
+    next_io: Arc<NextIoAcc>,
+    fetched: Duration,
 }
 
 impl Lookups {
-    /// Runs one lookup to its end, on a thread that can wait.
-    fn run(&self, parameters: Vec<Batch>) -> Result<Vec<Page>, ExecError> {
+    /// Fails once the statement is killed or no row is wanted.
+    fn going(&self) -> Result<(), ExecError> {
+        check(&self.scope.statement).and_then(|()| self.scope.outlet.check_producer())
+    }
+
+    /// Starts one lookup, on a thread that can wait.
+    fn begin(&self, parameters: Vec<Batch>) -> Result<Reading, ExecError> {
         let (inner, statement) = (&*self.inner, &self.scope.statement);
         let failed = |error: ArrowError| diagnostic(statement, error);
-        let going = || check(statement).and_then(|()| self.scope.outlet.check_producer());
-        going()?;
+        self.going()?;
         let start = Instant::now();
         let mut chunks = Vec::with_capacity(parameters.len());
         for page in parameters {
@@ -412,7 +468,7 @@ impl Lookups {
             )?;
             chunks.push(chunk);
         }
-        let (probes, _charge) = inner.contents.probes(&inner.stmt, chunks, &inner.tracker)?;
+        let (probes, charge) = inner.contents.probes(&inner.stmt, chunks, &inner.tracker)?;
         if let Some(times) = &self.times {
             times.stats.record_construct(start.elapsed());
         }
@@ -422,39 +478,107 @@ impl Lookups {
         let _next_io = with_next_io_acc(Some(next_io.clone()));
         let idle = lock(&inner.idle).pop();
         let mut worker = idle.unwrap_or_else(|| inner.builder.clone().worker());
-        let mut executor = worker.build_executor_for_index_join(probes)?;
-        let read = (|| {
-            let mut pages = Vec::new();
-            let mut chunk = Chunk::new(&inner.types, inner.chunk_rows.0, inner.chunk_rows.1);
-            let mut charge = ChunkBytes(&inner.tracker, 0);
-            loop {
-                going()?;
-                executor.next(&mut chunk)?;
-                charge.set(chunk.memory_usage());
-                if chunk.num_rows() == 0 {
-                    return Ok(pages);
-                }
+        let executor = worker.build_executor_for_index_join(probes)?;
+        Ok(Reading {
+            executor,
+            worker: Some(worker),
+            chunk: Chunk::new(&inner.types, inner.chunk_rows.0, inner.chunk_rows.1),
+            charge: ChunkBytes(inner.tracker.clone(), 0),
+            _probes: charge,
+            next_io,
+            fetched: start.elapsed(),
+        })
+    }
+
+    /// Reads the next window. Returns whether the lookup has ended.
+    fn window(&self, reading: &mut Reading, pages: &mut Vec<Page>) -> Result<bool, ExecError> {
+        let inner = &*self.inner;
+        let start = Instant::now();
+        let _next_io = with_next_io_acc(Some(reading.next_io.clone()));
+        let (mut rows, mut ended) = (0, false);
+        while rows < self.window && !ended {
+            self.going()?;
+            reading.executor.next(&mut reading.chunk)?;
+            reading.charge.set(reading.chunk.memory_usage());
+            rows += reading.chunk.num_rows();
+            ended = reading.chunk.num_rows() == 0;
+            if !ended {
                 let inlet = inner.boundary.inlet(inner.edge);
                 let page = input_page(
-                    &chunk,
+                    &reading.chunk,
                     &inner.layout.rows,
                     &inner.types,
                     &self.memory,
                     inlet,
                 );
-                pages.push(page.map_err(failed)?);
+                pages.push(page.map_err(|error| diagnostic(&self.scope.statement, error))?);
             }
-        })();
-        // Go logs an error of this Close.
-        let _ = executor.close();
-        drop(executor);
-        self.reads.add_worker(&next_io);
-        if let Some(times) = &self.times {
-            times.stats.record_fetch(start.elapsed());
         }
-        lock(&inner.idle).push(worker);
-        read
+        reading.fetched += start.elapsed();
+        Ok(ended)
     }
+
+    /// Reads one window, and closes the lookup if that was the last one.
+    fn step(
+        self: &Arc<Self>,
+        next: Next,
+        pages: &mut Vec<Page>,
+    ) -> Result<Option<Open>, ExecError> {
+        let mut open = match next {
+            Next::Begin(parameters) => {
+                let begun = recover_worker_panic(|| self.begin(parameters))?;
+                Open(self.clone(), Some(Box::new(begun)))
+            }
+            Next::Window(open) => open,
+        };
+        let reading = open.1.as_mut().expect("an open lookup");
+        // The outer result is that of a panic.
+        let read = recover_worker_panic(|| Ok(self.window(reading, pages)));
+        if read.is_err() {
+            reading.worker = None;
+        }
+        let ended = read??;
+        Ok((!ended).then_some(open))
+    }
+
+    /// Reads the next window on a lane, into `answer`.
+    fn go_on(self: &Arc<Self>, answer: &Arc<Mutex<Answer>>, next: Next) {
+        let (lookups, shared) = (self.clone(), answer.clone());
+        let run = move || {
+            let mut pages = Vec::new();
+            let read = lookups.step(next, &mut pages);
+            let mut answer = lock(&shared);
+            let mut abandoned = None;
+            match read {
+                Ok(open) => {
+                    answer.pages.extend(pages);
+                    match open {
+                        // The join went away meanwhile.
+                        Some(open) if answer.dropped => abandoned = Some(open),
+                        Some(open) => answer.open = Some(open),
+                        None => answer.ended = Some(Ok(())),
+                    }
+                }
+                Err(error) => answer.ended = Some(Err(error)),
+            }
+            let waker = answer.waker.take();
+            drop(answer);
+            drop(abandoned);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        };
+        // Refused, `run` is dropped here, and closes the lookup it has.
+        if self.lane.spawn(run).is_err() {
+            lock(answer).ended = Some(Err(ExecError::internal("TiDB reader lanes closed")));
+        }
+    }
+}
+
+/// What a lane is to do for a lookup.
+enum Next {
+    Begin(Vec<Batch>),
+    Window(Open),
 }
 
 /// [`Lookups`] as the join asks them.
@@ -463,64 +587,77 @@ struct Asked(Arc<Lookups>);
 impl Subplan for Asked {
     fn start(&self, parameters: Vec<Batch>) -> Box<dyn SubplanRun> {
         let answer = Arc::new(Mutex::new(Answer::default()));
-        let run = {
-            let (lookups, answer) = (self.0.clone(), answer.clone());
-            move || {
-                let pages = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
-                    lookups.run(parameters)
-                });
-                let mut answer = lock(&answer);
-                answer.ended = Some(pages.map(|pages| answer.pages = pages.into_iter()));
-                let waker = answer.waker.take();
-                drop(answer);
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }
-        };
-        if self.0.lane.spawn(run).is_err() {
-            lock(&answer).ended = Some(Err(ExecError::internal("TiDB reader lanes closed")));
-        }
+        self.0.go_on(&answer, Next::Begin(parameters));
         Box::new(Lookup {
             answer,
-            times: self.0.times.clone(),
+            lookups: self.0.clone(),
             handed: None,
         })
     }
 }
 
-/// The rows of a lookup, once it has ended.
+/// The rows of a lookup that the join has not taken.
 #[derive(Default)]
 struct Answer {
-    pages: std::vec::IntoIter<Page>,
+    pages: std::collections::VecDeque<Page>,
+    /// Between two windows.
+    open: Option<Open>,
     ended: Option<Result<(), ExecError>>,
+    /// The join takes no more.
+    dropped: bool,
     waker: Option<Waker>,
 }
 
 struct Lookup {
     answer: Arc<Mutex<Answer>>,
-    times: Option<Arc<LookupTimes>>,
+    lookups: Arc<Lookups>,
     /// When the join got the page that it groups now.
     handed: Option<Instant>,
 }
 
 impl SubplanRun for Lookup {
     fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Batch, ArrowError>>> {
-        if let (Some(times), Some(handed)) = (&self.times, self.handed.take()) {
+        if let (Some(times), Some(handed)) = (&self.lookups.times, self.handed.take()) {
             add_elapsed(&times.built, handed);
         }
         let mut answer = lock(&self.answer);
-        if let Some(page) = answer.pages.next() {
-            self.handed = self.times.as_ref().map(|_| Instant::now());
-            return Poll::Ready(Some(Ok(Batch::all(page))));
-        }
-        match &answer.ended {
-            Some(Ok(())) => Poll::Ready(None),
-            Some(Err(error)) => Poll::Ready(Some(Err(LookupFailed::arrow(error.clone())))),
-            None => {
+        let page = answer.pages.pop_front();
+        // The next window is read once the join has taken this one.
+        let next = if page.is_none() {
+            answer.open.take()
+        } else {
+            None
+        };
+        let polled = match (page, &answer.ended) {
+            (Some(page), _) => {
+                self.handed = self.lookups.times.as_ref().map(|_| Instant::now());
+                Poll::Ready(Some(Ok(Batch::all(page))))
+            }
+            (None, Some(Ok(()))) => Poll::Ready(None),
+            (None, Some(Err(error))) => Poll::Ready(Some(Err(LookupFailed::arrow(error.clone())))),
+            (None, None) => {
                 answer.waker = Some(cx.waker().clone());
                 Poll::Pending
             }
+        };
+        drop(answer);
+        if let Some(next) = next {
+            self.lookups.go_on(&self.answer, Next::Window(next));
+        }
+        polled
+    }
+}
+
+impl Drop for Lookup {
+    fn drop(&mut self) {
+        let mut answer = lock(&self.answer);
+        answer.dropped = true;
+        let open = answer.open.take();
+        drop(answer);
+        if let Some(open) = open {
+            // On a lane, as Close can wait, and there before the run has joined.
+            // A run whose lanes have failed refuses it, which drops it here.
+            let _ = self.lookups.lane.spawn(move || drop(open));
         }
     }
 }
@@ -610,6 +747,9 @@ struct IndexSide {
     stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
     /// [`IndexLookups::hashes_outer`].
     hashes_outer: bool,
+    /// The outer rows of a batch are the join's build side, and the results have
+    /// no order.
+    hashes_batch: bool,
     /// This open's.
     times: Option<Arc<LookupTimes>>,
 }
@@ -753,6 +893,7 @@ impl IndexSide {
             workers: self.workers,
             most: self.most,
             reads_as_asked: self.reads_as_asked,
+            hashes_batch: self.hashes_batch,
             times: self.times.clone(),
         }
     }
@@ -802,6 +943,7 @@ struct IndexFeed {
     workers: NonZeroUsize,
     most: usize,
     reads_as_asked: bool,
+    hashes_batch: bool,
     times: Option<Arc<LookupTimes>>,
 }
 
@@ -893,6 +1035,7 @@ impl IndexFeed {
                 Some(host.own_lanes("IndexJoinOuterWorker", 1)),
             ),
         };
+        let window = self.inner.chunk_rows.1.saturating_mul(WINDOW_CHUNKS);
         let subplan = BoundSubplan {
             layout: feed.template.subplan().clone(),
             host: Arc::new(Asked(Arc::new(Lookups {
@@ -902,6 +1045,10 @@ impl IndexFeed {
                 scope: host.reader_scope().clone(),
                 reads: feed.reads,
                 times: self.times.clone(),
+                window: match self.hashes_batch {
+                    true => window,
+                    false => usize::MAX,
+                },
             }))),
         };
         let required = feed.required;
@@ -916,7 +1063,7 @@ impl IndexFeed {
             .template
             .instance(feed.memory, feed.config, subplan, execution)?;
         let input = host.input_on::<TiForthTypes>("tidb-indexjoin-reader", outer, reads_on);
-        let ordered = (tasks.get() > 1).then(|| {
+        let ordered = (tasks.get() > 1 && !self.hashes_batch).then(|| {
             host.release_in_order(tasks.get());
             input.in_order();
             host.input_ordered_failure()

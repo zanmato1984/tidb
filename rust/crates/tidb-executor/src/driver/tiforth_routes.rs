@@ -623,14 +623,14 @@ fn native_reason(plan: &PhysicalPlan) -> Option<&'static str> {
         HashJoin(_) => "R41",
         Shuffle(_) | Sort(_) | NominalSort(_) | Limit(_) | TopN(_) => "R44",
         Window(_) => "R46",
-        IndexJoin(_) => "R14",
-        IndexHashJoin(join) if join.keep_outer_order => "R14",
+        IndexJoin(_) | IndexHashJoin(_) => "R14",
         Apply(_) => "R13",
         TableReader(_) | IndexReader(_) | IndexLookUpReader(_) | IndexMergeReader(_)
         | TableScan(_) | IndexScan(_) | TableSample(_) | PointGet(_) | BatchPointGet(_)
         | MemTable(_) | TableDual(_) | UnionScan(_) | Show(_) | ShowDDLJobs(_) | Lock(_)
-        | ShuffleReceiver(_) | Sequence(_) | IndexHashJoin(_) | CTE(_) | CTETable(_)
-        | UnionAll(_) | Dml(_) => return None,
+        | ShuffleReceiver(_) | Sequence(_) | CTE(_) | CTETable(_) | UnionAll(_) | Dml(_) => {
+            return None
+        }
         _ => "R52",
     })
 }
@@ -745,43 +745,6 @@ impl Decision {
             );
         } else {
             emit(id.clone(), children(plan), name(plan), "host", None, false);
-            // The host driver and its matching computation are distinct work.
-            let join = match plan {
-                PhysicalPlan::IndexHashJoin(p) => {
-                    let j = &p.physical_index_join;
-                    Some((
-                        "R14",
-                        "index_join",
-                        &j.left_conditions,
-                        &j.right_conditions,
-                        &j.other_conditions,
-                    ))
-                }
-                _ => None,
-            };
-            if let Some((reason, driver, left, right, other)) = join {
-                let cause = |part: &str| Cow::Owned(format!("{driver}.{part}"));
-                emit(
-                    format!("{id}/match"),
-                    Vec::new(),
-                    name(plan),
-                    "native",
-                    Some((reason, cause("match"))),
-                    false,
-                );
-                for (side, filters) in [("left", left), ("right", right), ("other", other)] {
-                    if !filters.is_empty() {
-                        emit(
-                            format!("{id}/{side}"),
-                            Vec::new(),
-                            "Selection",
-                            "native",
-                            Some((reason, cause(&format!("{side}_conditions")))),
-                            false,
-                        );
-                    }
-                }
-            }
             if matches!(plan, PhysicalPlan::UnionScan(p) if !p.conditions.is_empty()) {
                 emit(
                     format!("{id}/conditions"),

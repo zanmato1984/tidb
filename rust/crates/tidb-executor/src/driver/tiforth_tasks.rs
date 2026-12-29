@@ -30,8 +30,7 @@ pub(super) enum NativeWorkers {
     /// HashJoin's workers: the plan's concurrency, fixed when it was
     /// planned, and whether it runs as V2 ([`super::native_hash_join_uses_v2`]).
     HashJoin { concurrency: usize, v2: bool },
-    /// IndexLookUpJoin's inner workers, or those of an
-    /// IndexNestedLoopHashJoin that keeps the outer order.
+    /// The inner workers of an IndexLookUpJoin or an IndexNestedLoopHashJoin.
     IndexJoin { concurrency: usize },
 }
 
