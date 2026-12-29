@@ -20,10 +20,10 @@
 
 use super::names;
 use super::{AggDescError, BaseFuncDesc};
-use tidb_exprctx::context::Columns;
+use tidb_datatype::FieldTypeFlags;
 use tidb_expr::expr_util::get_uint64_from_constant;
 use tidb_expr::expression::Expression;
-use tidb_datatype::FieldTypeFlags;
+use tidb_exprctx::context::Columns;
 
 /// Go `WindowFuncDesc` (`window_func.go:27`).
 #[derive(Clone, Debug)]
@@ -114,6 +114,9 @@ impl WindowFuncDesc {
                     && arg_flags[0] & FieldTypeFlags::NOT_NULL != 0
                     && arg_flags[2] & FieldTypeFlags::NOT_NULL != 0
                 {
+                    if base.ret_type.is_unsigned() {
+                        base.ret_type.set_holds_unsigned();
+                    }
                     base.ret_type.set_flag(FieldTypeFlags::NOT_NULL);
                 } else {
                     base.ret_type.del_flag(FieldTypeFlags::NOT_NULL);
