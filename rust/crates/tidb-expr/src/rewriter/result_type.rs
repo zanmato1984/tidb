@@ -117,18 +117,14 @@ pub(super) fn validate_name_const_args(args: &[tidb_ast::Expr]) -> Result<(), cr
 pub(super) fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
     use tidb_ast::CastType;
     let ft = match cast_type {
-        // parser.y `"SIGNED" OptInteger`: TypeLonglong + CharsetBin/
-        // CollationBin/BinaryFlag.
-        CastType::Signed => {
+        CastType::Signed | CastType::Unsigned => {
             let mut ft = FieldType::new(FieldTypeCode::LongLong);
-            set_binary_charset(&mut ft);
-            ft
-        }
-        // parser.y `"UNSIGNED" OptInteger`: TypeLonglong +
-        // UnsignedFlag|BinaryFlag + the binary charset.
-        CastType::Unsigned => {
-            let mut ft = FieldType::new(FieldTypeCode::LongLong);
-            ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            let (flen, decimal) = ft.default_length_and_decimal_for_cast();
+            ft.set_flen(flen);
+            ft.set_decimal(decimal);
+            if matches!(cast_type, CastType::Unsigned) {
+                ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
+            }
             set_binary_charset(&mut ft);
             ft
         }
