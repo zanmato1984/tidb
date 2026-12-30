@@ -1,0 +1,4379 @@
+//! RUv2 accounting at native and TiForth Selection/Projection handoffs.
+use super::{collect_query, Fixture, EVENTS};
+use serde_json::{json, Value};
+use std::{env, fs, sync::Arc};
+use tidb_driver_error::DriverError;
+use tidb_execdetails::ruv2_metrics::{format_ruv_2_metrics, RUV2Metrics};
+
+#[cfg(feature = "tiforth")]
+use {
+    super::site_key,
+    tiforth_functions::scalar::{BOOLEAN_VALIDITY_SITE, BOOLEAN_VALUES_SITE},
+    tiforth_memory::SiteId,
+    tiforth_operator::selection::{GATHER_VALUES_SITE, SURVIVOR_INDICES_SITE},
+};
+
+const NORMAL_QUOTA: i64 = 1 << 30;
+#[cfg(feature = "tiforth")]
+const SOURCE_VALUES: [u16; 2] = site_key(SiteId::host(0x4904));
+#[cfg(feature = "tiforth")]
+const SOURCE_VALIDITY: [u16; 2] = site_key(SiteId::host(0x4905));
+#[cfg(feature = "tiforth")]
+const BOOLEAN_VALUES: [u16; 2] = site_key(BOOLEAN_VALUES_SITE);
+#[cfg(feature = "tiforth")]
+const BOOLEAN_VALIDITY: [u16; 2] = site_key(BOOLEAN_VALIDITY_SITE);
+#[cfg(feature = "tiforth")]
+const GATHER_VALUES: [u16; 2] = site_key(GATHER_VALUES_SITE);
+#[cfg(feature = "tiforth")]
+const SURVIVOR_INDICES: [u16; 2] = site_key(SURVIVOR_INDICES_SITE);
+
+struct Attempt {
+    quota: i64,
+    error: Option<Value>,
+    rows: Vec<Value>,
+    chunks: Vec<usize>,
+    events: Vec<String>,
+    refusal: Option<([u16; 2], i64)>,
+    ru: Value,
+}
+
+// Read the same statement-local RUv2 detail emitted by the native slow log.
+pub(super) fn executor_units(metrics: &RUV2Metrics, level: &str) -> Value {
+    let detail = format_ruv_2_metrics(Some(metrics), Default::default(), 0.0, 0.0);
+    let mut ru = json!({});
+    if let Some((_, labels)) = detail.split_once(&format!("executor_{level}:{{")) {
+        let (labels, _) = labels.split_once('}').expect("RU label map terminator");
+        for entry in labels.split(',') {
+            let (label, value) = entry.split_once(':').expect("RU counter label");
+            ru[label] = json!(value.parse::<i64>().expect("RU counter value"));
+        }
+    }
+    ru
+}
+
+impl Attempt {
+    fn run(fixture: &Fixture, sql: &str, quota: i64) -> Self {
+        Self::run_on(fixture, sql, quota, false)
+    }
+
+    /// As [`run`](Self::run); `native`: on the native executors.
+    fn run_on(fixture: &Fixture, sql: &str, quota: i64, native: bool) -> Self {
+        Self::measure(fixture, sql, quota, native, true)
+    }
+
+    // The grant and handoff probes run their SQL as a prepared statement with
+    // no parameters; with `prepared` unset it runs as text.
+    fn measure(fixture: &Fixture, sql: &str, quota: i64, native: bool, prepared: bool) -> Self {
+        let metrics = Arc::new(RUV2Metrics::new());
+        let spec = json!({"quota":quota, "prepared":prepared, "blacklist":["lt","gt"]});
+        let ctx =
+            super::natively(fixture.ctx(&spec), native).with_ruv2_metrics(Some(metrics.clone()));
+        assert_eq!(ctx.statement_memory().quota(), quota);
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        let outcome = collect_query(
+            sql,
+            fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        );
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        let error = outcome.err().map(|err| {
+            let e = err.to_mysql_error();
+            json!({"code":e.code, "message":e.message, "sqlstate":std::str::from_utf8(&e.state).unwrap()})
+        });
+        #[cfg(feature = "tiforth")]
+        let refusal = tidb_tiforth_statement::host_parity_take_refusal(&ctx.statement_memory())
+            .map(|(site, bytes)| (site_key(site), bytes));
+        #[cfg(not(feature = "tiforth"))]
+        let refusal = None;
+        let ru = executor_units(&metrics, "l2");
+        ctx.statement_memory().finish_statement();
+        Self {
+            quota,
+            error,
+            rows,
+            chunks,
+            events,
+            refusal,
+            ru,
+        }
+    }
+
+    fn count_event(&self, needle: &str) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.contains(needle))
+            .count()
+    }
+
+    fn assert_error(&self, expected: Option<u64>) {
+        assert_eq!(
+            self.error.as_ref().and_then(|e| e["code"].as_u64()),
+            expected,
+            "quota {}: {:?} {:?}",
+            self.quota,
+            self.error,
+            self.events
+        );
+    }
+
+    fn report(&self) -> Value {
+        json!({"quota":self.quota,"error":self.error,"rows":self.rows,"chunks":self.chunks,
+               "ru":self.ru,"events":self.events,"refused_site":self.refusal.map(|v| v.0),
+               "bytes":self.refusal.map(|v| v.1)})
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Earlier,
+    Source,
+    FirstSelection,
+    AfterFirstSelection,
+    SelectionAfterReject,
+    GatherAfterReject,
+    BeforeProjection,
+    Projection,
+    AfterPrefix,
+}
+
+impl Stage {
+    fn case(self) -> (&'static str, Value) {
+        match self {
+            Self::Source => ("source_adapter", json!({"TableReaderExecutor":32})),
+            Self::FirstSelection => ("failed_selection", json!({"TableReaderExecutor":32})),
+            Self::SelectionAfterReject => (
+                "failed_selection_after_reject",
+                json!({"TableReaderExecutor":64}),
+            ),
+            Self::Projection => (
+                "failed_projection",
+                json!({"TableReaderExecutor":64,"SelectionExec":96}),
+            ),
+            Self::AfterPrefix => (
+                "failed_after_prefix",
+                json!({"TableReaderExecutor":64,"SelectionExec":128,"ProjectionExec":1152}),
+            ),
+            Self::Earlier
+            | Self::AfterFirstSelection
+            | Self::GatherAfterReject
+            | Self::BeforeProjection => unreachable!(),
+        }
+    }
+}
+
+fn refused_stage(probe: &Attempt, condition: &str, after_prefix: bool) -> Stage {
+    let selection: Vec<_> = probe
+        .events
+        .iter()
+        .filter_map(|event| {
+            event
+                .split_once("pipe=selection input_rows=32 result=")
+                .map(|(_, result)| result)
+        })
+        .collect();
+    let Some((site, bytes)) = probe.refusal else {
+        // A host-side quota failure can come after a successful shared handoff.
+        // Use that progress to guide the search without accepting an untagged denial.
+        return match selection.len() {
+            0 => Stage::Earlier,
+            1 => Stage::AfterFirstSelection,
+            _ => Stage::BeforeProjection,
+        };
+    };
+    #[cfg(not(feature = "tiforth"))]
+    {
+        let _ = (site, bytes, condition, after_prefix);
+        unreachable!("a native-only build has no TiForth allocation refusals")
+    }
+    #[cfg(feature = "tiforth")]
+    {
+        assert!(bytes > 0);
+        assert_eq!(probe.count_event("FilterProjection opened "), 1);
+        let even = "PIPE_EVEN output_rows=32";
+        let rejected = "PIPE_SINK_NEEDS_MORE output_rows=0";
+        let projection = matches!(site, BOOLEAN_VALUES | BOOLEAN_VALIDITY);
+        if after_prefix {
+            // The first Next returns the first chunk; the second one's reaches
+            // the Projection.
+            let reached = projection
+                && selection == [even, even]
+                && probe
+                    .count_event("pipe=projection input_rows=32 result=PIPE_EVEN output_rows=32")
+                    == 1
+                && probe.count_event(" page=1 rows=32 reads=1 input_eof=false") == 1;
+            return if reached {
+                Stage::AfterPrefix
+            } else {
+                Stage::Earlier
+            };
+        }
+        assert_eq!(probe.count_event("pipe=projection"), 0);
+        let emitted = if condition == "v < w" {
+            // nullable_64 has eleven isolated matches followed by a rejected row.
+            "SOURCE_PIPE_HAS_MORE output_rows=11"
+        } else {
+            even
+        };
+        match (site, selection.as_slice()) {
+            (SOURCE_VALUES | SOURCE_VALIDITY, []) => Stage::Source,
+            (BOOLEAN_VALUES, []) => Stage::FirstSelection,
+            (BOOLEAN_VALIDITY, [first]) if *first == rejected => Stage::SelectionAfterReject,
+            (GATHER_VALUES, [first]) if condition == "v < w" && *first == rejected => {
+                Stage::GatherAfterReject
+            }
+            (_, [first, next]) if projection && *first == rejected && *next == emitted => {
+                Stage::Projection
+            }
+            _ => panic!("unclassified denial at {site:?}: {:?}", probe.events),
+        }
+    }
+}
+
+/// 32 comparisons of `operands` over the rows of `table` that pass
+/// `condition`.
+fn compared(table: &str, condition: &str, (left, right): (&str, &str)) -> String {
+    let terms: Vec<_> = (0..32)
+        .map(|i| {
+            let (a, b) = if i % 2 == 0 {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            format!("{a} < {b} AS c{i}")
+        })
+        .collect();
+    format!("SELECT {} FROM {table} WHERE {condition}", terms.join(", "))
+}
+
+fn check_denials(
+    fixture: &Fixture,
+    table: &str,
+    condition: &str,
+    operands: (&str, &str),
+    reference_id: &str,
+    targets: &[Stage],
+    cases: &mut Value,
+    search: &mut Value,
+) -> Vec<&'static str> {
+    let sql = compared(table, condition, operands);
+    let control = Attempt::run(fixture, &sql, NORMAL_QUOTA);
+    control.assert_error(None);
+    assert!(control.refusal.is_none());
+    assert_eq!(control.count_event("FilterProjection opened "), 1);
+    let go = super::bounded::go_case(reference_id);
+    assert_eq!(sql, go["sql"].as_str().unwrap());
+    assert_eq!(&control.rows, go["rows"].as_array().unwrap());
+    let expected_count = go["rows"].as_array().unwrap().len();
+    assert_eq!(
+        control.ru,
+        json!({"TableReaderExecutor":64,"SelectionExec":64+expected_count,
+                                 "ProjectionExec":expected_count*(4+32)})
+    );
+    // Search every target, then judge: a target without a window does not
+    // hide the others' results.
+    let mut missing = vec![];
+    for &target in targets {
+        let (name, expected_ru) = target.case();
+        let after_prefix = target == Stage::AfterPrefix;
+        // Search native statement quotas separately for each handoff. The
+        // allocation class and absolute boundary can differ between hosts.
+        let (mut low, mut high) = (1, NORMAL_QUOTA);
+        let found = loop {
+            if low > high {
+                break None;
+            }
+            let quota = low + (high - low) / 2;
+            let probe = Attempt::run(fixture, &sql, quota);
+            if probe.error.is_none() {
+                assert_eq!(probe.rows, control.rows, "{name} successful SQL rows");
+                high = quota - 1;
+                continue;
+            }
+            probe.assert_error(Some(8175));
+            assert!(probe.rows.len() <= if after_prefix { 32 } else { 0 });
+            assert_eq!(probe.rows, control.rows[..probe.rows.len()]);
+            match refused_stage(&probe, condition, after_prefix).cmp(&target) {
+                std::cmp::Ordering::Less => low = quota + 1,
+                std::cmp::Ordering::Greater => high = quota - 1,
+                std::cmp::Ordering::Equal => break Some(probe),
+            }
+        };
+        let Some(probe) = found else {
+            // No quota reaches it: `high` is the highest quota refused
+            // before it, `low` the lowest one past it.
+            let at = |quota: i64| {
+                let route = Attempt::run(fixture, &sql, quota);
+                let stage = route
+                    .error
+                    .is_some()
+                    .then(|| format!("{:?}", refused_stage(&route, condition, after_prefix)));
+                let native = Attempt::run_on(fixture, &sql, quota, true);
+                json!({"quota":quota, "route":{"stage":stage, "error":route.error.as_ref().map(|e| e["code"].clone()),
+                       "rows":route.rows.len(), "ru":route.ru, "refused_site":route.refusal.map(|v| v.0),
+                       "bytes":route.refusal.map(|v| v.1)},
+                       "native":{"error":native.error.as_ref().map(|e| e["code"].clone()), "rows":native.rows.len(), "ru":native.ru}})
+            };
+            search[name] = json!({"window":null, "before":at(high), "past":at(low)});
+            missing.push(name);
+            continue;
+        };
+        assert_eq!(probe.ru, expected_ru, "{name} at quota {}", probe.quota);
+        if after_prefix {
+            assert_eq!(probe.chunks, [32]);
+            assert_eq!(probe.rows, control.rows[..32]);
+        }
+        // Native at the same statement quota, for the comparison.
+        let native = Attempt::run_on(fixture, &sql, probe.quota, true);
+        search[name] = json!({"window":probe.quota, "route":{"error":8175, "rows":probe.rows.len(), "ru":probe.ru,
+                              "refused_site":probe.refusal.map(|v| v.0), "bytes":probe.refusal.map(|v| v.1)},
+                              "native":{"error":native.error.as_ref().map(|e| e["code"].clone()),
+                                        "rows":native.rows.len(), "ru":native.ru}});
+        cases[name] = probe.report();
+    }
+    missing
+}
+
+/// The source adapter and predicate evaluation have no quota window on this
+/// host (#refine:#49 B2 PR4, rulings c1a10256 item 2 and 2ad4f413): at T=1
+/// the Projection route charges at Open what the native ProjectionExec's
+/// serial path charges there (its child chunk, `projection.rs` `open`;
+/// `NativeCharge::Serial`), and the source adapter's and the Selection's
+/// predicate grants fit under that charge. Gathering disjoint matches can
+/// exceed the reservation. Check this separately against the quota sweep.
+/// With `after_reject`, the Selection rejects its
+/// first chunk and grows a validity buffer (0x4202) in the next; otherwise
+/// it grows its first chunk's values (0x4201). A quota below the route's
+/// Open charge fails the statement at Open with 8175 and no row, as the
+/// native serial path's. In this harness's config the native
+/// ProjectionExec has one worker and takes its parallel path instead (Open
+/// charges nothing, the first Next one input and one output chunk); the
+/// route keeps the serial path at one task (ruling 17e75ac7 item 2). Both
+/// native arms are recorded. (The grants' own refusals, under a lowered
+/// floor: `tiforth_sql_push_tests` `the_source_adapter_refuses_a_grant_above_a_lowered_floor`,
+/// `the_selection_refuses_its_first_chunk_above_a_lowered_floor` and
+/// `the_selection_refuses_a_chunk_after_a_reject_above_a_lowered_floor`.)
+#[cfg(feature = "tiforth")]
+fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Value) -> Value {
+    let serial = open_charges(fixture, sql, NORMAL_QUOTA, Arm::NativeSerial);
+    let native = open_charges(fixture, sql, NORMAL_QUOTA, Arm::Native);
+    let route = open_charges(fixture, sql, NORMAL_QUOTA, Arm::Route);
+    for arm in [&serial, &native, &route] {
+        assert!(
+            arm["open_error"].is_null()
+                && arm["next_error"].is_null()
+                && arm["rows"].as_u64() > Some(0),
+            "{arm}"
+        );
+    }
+    // The native serial path's ProjectionExec tracker: its Open charge.
+    let pre_charge = serial["projection"].as_array().unwrap();
+    assert_eq!(pre_charge.len(), 1, "{serial}");
+    let pre_charge = pre_charge[0].as_i64().unwrap();
+    assert!(
+        pre_charge > 0,
+        "the native serial path charged nothing at Open: {serial}"
+    );
+    // The route's trackers under the Projection's plan id: its charge (the
+    // floor) and the fused Selection's native chunk. The statement holds at
+    // Open what the native serial path holds.
+    assert!(
+        route["projection"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(pre_charge)),
+        "{serial} {route}"
+    );
+    assert_eq!(
+        route["statement"], serial["statement"],
+        "Open charges: {serial} {route}"
+    );
+    // The native parallel path of one worker: nothing at Open.
+    assert_eq!(native["projection"], json!([0]), "{native}");
+    let adapter: Vec<_> = route["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|grant| [json!(SOURCE_VALUES), json!(SOURCE_VALIDITY)].contains(&grant[0]))
+        .collect();
+    assert!(!adapter.is_empty(), "no source adapter grant: {route}");
+    assert!(
+        adapter.iter().all(|grant| grant[2] == 0),
+        "a source adapter grant charged: {route}"
+    );
+    let adapter_bytes: i64 = adapter.iter().map(|grant| grant[1].as_i64().unwrap()).sum();
+    // The Selection's pipes up to the Projection's first: the grants
+    // recorded before the end of each (`stages`).
+    let grants = route["grants"].as_array().unwrap();
+    let selection: Vec<(usize, &str)> = route["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|stage| {
+            (
+                stage[0].as_u64().unwrap() as usize,
+                stage[1].as_str().unwrap(),
+            )
+        })
+        .take_while(|(_, stage)| !stage.starts_with("pipe=projection "))
+        .filter_map(|(grants, stage)| Some((grants, stage.strip_prefix("pipe=selection ")?)))
+        .collect();
+    let rejected = "input_rows=32 result=PIPE_SINK_NEEDS_MORE output_rows=0";
+    assert!(
+        selection.len() >= 2 && selection[0].1 == rejected,
+        "{route}"
+    );
+    let (first, last) = (selection[0].0, selection[selection.len() - 1].0);
+    // Before the Projection, separate the predicate from any gather.
+    // This four-BIGINT fixture keeps all rows or eleven isolated rows.
+    let (inside, gather) = grants[..last].split_at(
+        grants[..last]
+            .iter()
+            .position(|g| g[0] == json!(SURVIVOR_INDICES))
+            .unwrap_or(last),
+    );
+    let selection_sites = [json!(BOOLEAN_VALUES), json!(BOOLEAN_VALIDITY)];
+    let source_sites = [json!(SOURCE_VALUES), json!(SOURCE_VALIDITY)];
+    assert!(
+        inside
+            .iter()
+            .all(|grant| selection_sites.contains(&grant[0]) || source_sites.contains(&grant[0])),
+        "{route}",
+    );
+    assert!(
+        inside.iter().all(|grant| grant[2] == 0),
+        "a grant under the Open charge charged: {route}"
+    );
+    let selected: Vec<_> = inside
+        .iter()
+        .filter(|grant| selection_sites.contains(&grant[0]))
+        .collect();
+    let selection_bytes: i64 = selected
+        .iter()
+        .map(|grant| grant[1].as_i64().unwrap())
+        .sum();
+    // The grant of the handoff no quota reaches: the first chunk's values,
+    // or the validity buffer of a chunk after the reject.
+    let (site, at) = if after_reject {
+        (BOOLEAN_VALIDITY, &inside[first..])
+    } else {
+        (BOOLEAN_VALUES, &inside[..first])
+    };
+    assert!(
+        at.iter().any(|grant| grant[0] == json!(site)),
+        "no {site:?} grant: {route}"
+    );
+    // Below the route's Open charge: the statement fails at Open, as the
+    // native serial path's; the native one-worker path, recorded.
+    let quota = route["statement"].as_i64().unwrap() - 1;
+    let below = open_charges(fixture, sql, quota, Arm::Route);
+    let serial_below = open_charges(fixture, sql, quota, Arm::NativeSerial);
+    let native_below = open_charges(fixture, sql, quota, Arm::Native);
+    // Stopped by the Open charge: the error at Open or, as an Open
+    // consumes without checking, at the first Next before any read.
+    for arm in [&below, &serial_below] {
+        let at_open = arm["open_error"] == 8175
+            || (arm["stopped_at_open"] == true
+                && arm["next_error"] == 8175
+                && arm["grants"] == json!([]));
+        assert!(at_open, "quota {quota}: not stopped at Open: {arm}");
+        assert_eq!(arm["rows"], 0, "quota {quota}: {arm}");
+        assert_eq!(arm["after_close"], 0, "quota {quota}: {arm}");
+    }
+    assert_eq!(
+        (&below["open_error"], &below["next_error"]),
+        (&serial_below["open_error"], &serial_below["next_error"])
+    );
+    println!("open pre-charge {pre_charge} (native serial path); route Open statement {}, native one-worker Open \
+              statement {} and after its first Next {} (ProjectionExec {}); source adapter grants {} of {adapter_bytes} B and Selection \
+              grants {} of {selection_bytes} B charged 0; quota {quota}: route and native serial fail at Open; native \
+              one worker: open {} next {} rows {}",
+        route["statement"], native["statement"], native["after_next"]["statement"], native["projection_after_next"],
+        adapter.len(), selected.len(),
+        native_below["open_error"], native_below["next_error"], native_below["rows"]);
+    let mut report = json!({"pre_charge":pre_charge, "adapter_grants":adapter.len(), "adapter_bytes":adapter_bytes,
+                            "selection_grants":selected.len(), "selection_bytes":selection_bytes, "after_reject":after_reject,
+                            "native_serial":serial, "native":native, "route":route,
+                            "below":{"quota":quota, "route":below, "native_serial":serial_below, "native":native_below}});
+    if after_reject {
+        assert_eq!(
+            selection[1].1,
+            "input_rows=32 result=SOURCE_PIPE_HAS_MORE output_rows=11"
+        );
+        assert_eq!(gather.len(), 5, "{route}");
+        assert_eq!(gather[0][0], json!(SURVIVOR_INDICES));
+        assert!(
+            gather[1..].iter().all(|g| g[0] == json!(GATHER_VALUES)),
+            "{route}"
+        );
+        // The rejected page is gone. The second input and predicate are
+        // still live while the index and four consecutive columns grow.
+        let mut live: i64 = inside[first..].iter().map(|g| g[1].as_i64().unwrap()).sum();
+        let mut charged = 0;
+        for grant in gather {
+            let bytes = grant[1].as_i64().unwrap();
+            assert!(bytes > 0);
+            let delta = pre_charge.max(live + bytes) - pre_charge.max(live);
+            assert_eq!(grant[2], delta, "{route}");
+            charged += delta;
+            live += bytes;
+        }
+        assert!(charged > 0);
+        report["gather_grants"] = json!(gather.len());
+        report["gather_bytes"] = json!(gather.iter().map(|g| g[1].as_i64().unwrap()).sum::<i64>());
+        report["gather_charged"] = json!(charged);
+        let denied = sweep
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["outcome"]["route"]["site"] == json!(GATHER_VALUES))
+            .expect("a quota that refuses the gather");
+        let attempt = &denied["outcome"]["route"];
+        assert_eq!(attempt["ru"], json!({"TableReaderExecutor":64}));
+        assert_eq!(attempt["error"], 8175);
+        assert_eq!(attempt["rows"], 0);
+        let refused = open_charges(fixture, sql, denied["from"].as_i64().unwrap(), Arm::Route);
+        assert!(refused["open_error"].is_null());
+        assert_eq!(refused["refusal"], json!([GATHER_VALUES, attempt["bytes"]]));
+        let granted = refused["grants"].as_array().unwrap();
+        assert!((inside.len() + 1..last).contains(&granted.len()));
+        assert_eq!(granted, &grants[..granted.len()]);
+        assert_eq!(refused["next_error"], 8175);
+        assert_eq!(refused["rows"], 0);
+        assert_eq!(refused["stmt_after_close"], 0, "{refused}");
+        assert_eq!(refused["session_after_finish"], 0, "{refused}");
+        report["gather_refused"] = refused;
+    } else {
+        assert!(
+            gather.is_empty(),
+            "a contiguous run must stay a slice: {route}"
+        );
+    }
+    report
+}
+
+#[cfg(feature = "tiforth")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Route,
+    /// The native executors as this harness configures them.
+    Native,
+    /// The native executors with a serial ProjectionExec: chunks may grow
+    /// past the table's estimated rows, so it gets no worker
+    /// (`native_projection_workers`).
+    NativeSerial,
+}
+
+/// Opens `sql` at `quota` (`native`: on the native executors) and runs its
+/// first Next: the charges at Open (the statement's, and the trackers under
+/// the Projection's plan id), the grants of the first Next, its rows, and
+/// the statement after close.
+#[cfg(feature = "tiforth")]
+fn open_charges(fixture: &Fixture, sql: &str, quota: i64, arm: Arm) -> Value {
+    let native = arm != Arm::Route;
+    let mut spec = json!({"quota":quota, "prepared":true, "blacklist":["lt","gt"]});
+    if arm == Arm::NativeSerial {
+        spec["max_chunk_rows"] = json!(1 << 30);
+    }
+    let ctx = super::natively(fixture.ctx(&spec), native);
+    let memory = ctx.statement_memory();
+    let code = |error: DriverError| error.to_mysql_error().code;
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("not a SELECT: {sql}")
+    };
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let opened = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    );
+    let projection_id = |events: &[String]| {
+        events.iter().find_map(|event| {
+            let (id, node) = event.strip_prefix("open_plan ")?.split_once(' ')?;
+            node.starts_with("Projection ")
+                .then(|| id.parse::<i64>().ok())?
+        })
+    };
+    let arm_name = match arm {
+        Arm::Route => "route",
+        Arm::Native => "native",
+        Arm::NativeSerial => "native_serial",
+    };
+    let mut result =
+        json!({"quota":quota, "arm":arm_name, "open_error":null, "next_error":null, "rows":0});
+    match opened {
+        Err(error) => result["open_error"] = json!(code(error)),
+        Ok(mut rs) => {
+            let events = EVENTS.with_borrow(|events| events.clone().unwrap());
+            let id = projection_id(&events).expect("a Projection plan");
+            let projection: Vec<i64> = memory
+                .stmt_tracker()
+                .get_children_for_test()
+                .iter()
+                .filter(|tracker| tracker.label() == id)
+                .map(|tracker| tracker.bytes_consumed())
+                .collect();
+            result["projection"] = json!(projection);
+            result["statement"] = json!(memory.bytes_consumed());
+            // Whether the Open charge stopped the statement: an executor's
+            // Open consumes without checking; its first Next reports it.
+            result["stopped_at_open"] = json!(memory.check().is_err());
+            tidb_tiforth_statement::host_parity_record_grants(&memory);
+            super::mark_grants_of(&memory);
+            let mut chunk = rs.new_chunk();
+            let next = rs.next(&mut chunk);
+            let marks = super::take_grant_marks();
+            let grants: Vec<_> = tidb_tiforth_statement::host_parity_take_grants(&memory)
+                .into_iter()
+                .map(|(site, class, charged)| (site_key(site), class, charged))
+                .collect();
+            result["grants"] = json!(grants);
+            // The stages' pipes, each with the grants recorded before its end.
+            let stages: Vec<_> = marks
+                .iter()
+                .filter_map(|(grants, trace)| {
+                    Some(json!([
+                        grants,
+                        format!("pipe={}", trace.split_once(" pipe=")?.1)
+                    ]))
+                })
+                .collect();
+            result["stages"] = json!(stages);
+            let trackers: Vec<Value> = memory
+                .stmt_tracker()
+                .get_children_for_test()
+                .iter()
+                .map(|tracker| {
+                    json!([
+                        tracker.label(),
+                        tracker.bytes_consumed(),
+                        tracker.max_consumed()
+                    ])
+                })
+                .collect();
+            result["after_next"] =
+                json!({"statement":memory.bytes_consumed(), "trackers":trackers});
+            let projection: Vec<i64> = memory
+                .stmt_tracker()
+                .get_children_for_test()
+                .iter()
+                .filter(|tracker| tracker.label() == id)
+                .map(|tracker| tracker.bytes_consumed())
+                .collect();
+            result["projection_after_next"] = json!(projection);
+            result["rows"] = json!(chunk.num_rows());
+            if let Err(error) = next {
+                result["next_error"] = json!(code(error));
+            }
+            let _ = rs.finish();
+        }
+    }
+    result["events"] = json!(EVENTS.with_borrow_mut(|events| events.take().unwrap()));
+    result["refusal"] = json!(tidb_tiforth_statement::host_parity_take_refusal(&memory)
+        .map(|(site, bytes)| (site_key(site), bytes)));
+    result["stmt_after_close"] = json!(memory.stmt_tracker().bytes_consumed());
+    memory.finish_statement();
+    result["session_after_finish"] = json!(memory.session_tracker().bytes_consumed());
+    result["after_close"] = json!(memory.bytes_consumed());
+    result
+}
+
+fn insert(table: &str, rows: impl Iterator<Item = String>) -> String {
+    format!(
+        "INSERT INTO {table} VALUES {}",
+        rows.collect::<Vec<_>>().join(",")
+    )
+}
+
+/// The meter tables of [`selection_handoffs`]: `meter` (`meter/filter_64`)
+/// and `meter_prefix` (`meter/prefix_64`).
+#[cfg(feature = "tiforth")]
+fn meter_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    let columns = "(a BIGINT, b BIGINT, v BIGINT, w BIGINT)";
+    let nullable_rows = (0..32).map(|i| {
+        let v = if i % 3 == 1 { "NULL" } else { "6" };
+        let w = if i % 3 == 2 { "NULL" } else { "7" };
+        format!("(1,2,{v},{w})")
+    });
+    fixture.setup(
+        &json!({"id":"meters","setup":[format!("CREATE TABLE meter {columns}"),
+        insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned())), insert("meter", nullable_rows)]}),
+    );
+    let first = (0..32).map(|_| "(1,2,5,8)".to_owned());
+    let second = (0..32).map(|i| {
+        let v = if i % 3 == 0 { "NULL" } else { "5" };
+        let w = if i % 3 == 1 { "NULL" } else { "8" };
+        format!("(1,2,{v},{w})")
+    });
+    fixture.setup(
+        &json!({"id":"meters/prefix","setup":[format!("CREATE TABLE meter_prefix {columns}"),
+        insert("meter_prefix", first.chain(second))]}),
+    );
+    fixture
+}
+
+/// Every quota from 4 KiB to 32 KiB in 32 B steps: a fused Selection and
+/// Projection completes wherever the native default path does.
+#[cfg(feature = "tiforth")]
+#[test]
+fn fused_filter_projection_fits_the_native_quotas() {
+    let fixture = meter_fixture();
+    for table in ["meter_prefix", "meter"] {
+        let sql = compared(table, "a < b", ("v", "w"));
+        let (mut route_first, mut native_first) = (None, None);
+        let mut failed = vec![];
+        for quota in (4096..=32768).step_by(32) {
+            let route = Attempt::run(&fixture, &sql, quota);
+            let native = Attempt::run_on(&fixture, &sql, quota, true);
+            if route.error.is_none() {
+                route_first.get_or_insert(quota);
+            }
+            if native.error.is_none() {
+                native_first.get_or_insert(quota);
+                if route.error.is_some() {
+                    failed.push((quota, route.rows.len(), route.refusal));
+                }
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{table}: the route failed where native completed: {failed:?}"
+        );
+        assert!(
+            route_first <= native_first,
+            "{table}: route {route_first:?} native {native_first:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "run host-tests/tidb/run.sh to isolate executor route switches"]
+fn selection_handoffs() {
+    let mut fixture = Fixture::new();
+    let columns = "(a BIGINT, b BIGINT, v BIGINT, w BIGINT)";
+    fixture.setup(
+        &json!({"id":"meters","setup":[format!("CREATE TABLE meter {columns}"),
+        insert("meter", (0..32).map(|_| "(1,1,7,7)".to_owned()))]}),
+    );
+
+    // This control measures native overflow work. The normal enabled SQL
+    // corpus independently observes any shared binding refusal.
+    let native = Attempt::run_on(
+        &fixture,
+        "SELECT v + 9223372036854775807 FROM meter WHERE a < v",
+        NORMAL_QUOTA,
+        true,
+    );
+    let go = super::bounded::go_case("meter/native_overflow");
+    native.assert_error(go["error"]["code"].as_u64());
+    assert_eq!(&native.rows, go["rows"].as_array().unwrap());
+    assert!(native.refusal.is_none());
+    assert_eq!(native.count_event("TiForth experimental SQL "), 0);
+    assert_eq!(
+        native.ru,
+        json!({"TableReaderExecutor":32,"SelectionExec":64})
+    );
+
+    let rejected = Attempt::run(
+        &fixture,
+        "SELECT v < w FROM meter WHERE a < b",
+        NORMAL_QUOTA,
+    );
+    let go = super::bounded::go_case("meter/rejected_eof");
+    rejected.assert_error(go["error"]["code"].as_u64());
+    assert_eq!(&rejected.rows, go["rows"].as_array().unwrap());
+    assert!(rejected.refusal.is_none());
+    assert_eq!(
+        rejected.ru,
+        json!({"TableReaderExecutor":32,"SelectionExec":32})
+    );
+    let selected = cfg!(feature = "tiforth");
+    assert_eq!(
+        rejected.count_event("FilterProjection opened "),
+        usize::from(selected)
+    );
+    assert_eq!(
+        rejected.count_event("FilterProjection EOF "),
+        usize::from(selected)
+    );
+    let ordinary = Attempt::measure(
+        &fixture,
+        "SELECT v < w FROM meter WHERE a < b",
+        NORMAL_QUOTA,
+        false,
+        false,
+    );
+    assert_eq!(ordinary.rows, rejected.rows);
+    assert_eq!(ordinary.error, rejected.error);
+    assert_eq!(ordinary.ru, rejected.ru);
+    assert_eq!(
+        ordinary
+            .events
+            .iter()
+            .filter(|event| event.ends_with(" Projection tiforth"))
+            .count(),
+        usize::from(selected),
+        "{:?}",
+        ordinary.events,
+    );
+    let mut cases = json!({"native_overflow":native.report(),"rejected_eof":rejected.report()});
+    let mut search = json!({});
+    let mut missing = vec![];
+
+    if selected {
+        let nullable_rows = (0..32).map(|i| {
+            let v = if i % 3 == 1 { "NULL" } else { "6" };
+            let w = if i % 3 == 2 { "NULL" } else { "7" };
+            format!("(1,2,{v},{w})")
+        });
+        fixture.setup(&json!({"id":"meters/denials","setup":[insert("meter", nullable_rows)]}));
+        missing.extend(check_denials(
+            &fixture,
+            "meter",
+            "a < b",
+            ("v", "w"),
+            "meter/filter_64",
+            &[Stage::Source, Stage::FirstSelection, Stage::Projection],
+            &mut cases,
+            &mut search,
+        ));
+        missing.extend(check_denials(
+            &fixture,
+            "meter",
+            "v < w",
+            ("a", "b"),
+            "meter/nullable_64",
+            &[Stage::SelectionAfterReject],
+            &mut cases,
+            &mut search,
+        ));
+
+        let first = (0..32).map(|_| "(1,2,5,8)".to_owned());
+        let second = (0..32).map(|i| {
+            let v = if i % 3 == 0 { "NULL" } else { "5" };
+            let w = if i % 3 == 1 { "NULL" } else { "8" };
+            format!("(1,2,{v},{w})")
+        });
+        fixture.setup(
+            &json!({"id":"meters/prefix","setup":[format!("CREATE TABLE meter_prefix {columns}"),
+            insert("meter_prefix", first.chain(second))]}),
+        );
+        missing.extend(check_denials(
+            &fixture,
+            "meter_prefix",
+            "a < b",
+            ("v", "w"),
+            "meter/prefix_64",
+            &[Stage::AfterPrefix],
+            &mut cases,
+            &mut search,
+        ));
+        println!("quota search: {search}");
+        // Route and native outcomes over the quotas around the handoffs,
+        // as ranges of equal outcome: the record behind the windows.
+        for (reference, condition, operands) in [
+            ("meter/filter_64", "a < b", ("v", "w")),
+            ("meter/nullable_64", "v < w", ("a", "b")),
+        ] {
+            let sql = super::bounded::go_case(reference)["sql"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                sql.ends_with(&format!("WHERE {condition}"))
+                    && sql.contains(&format!("{} < {}", operands.0, operands.1))
+            );
+            search[format!("staircase {reference}")] = staircase(&fixture, &sql);
+        }
+        #[cfg(feature = "tiforth")]
+        {
+            // The handoffs without a quota window: the source adapter and
+            // the Selection's first chunk (filter_64), and its chunk after a
+            // reject (nullable_64).
+            let mut pre_charge = json!({});
+            for (reference, after_reject) in
+                [("meter/filter_64", false), ("meter/nullable_64", true)]
+            {
+                let sql = super::bounded::go_case(reference)["sql"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let sweep = &search[format!("staircase {reference}")];
+                pre_charge[reference] = open_pre_charge(&fixture, &sql, after_reject, sweep);
+            }
+            cases["open_pre_charge"] = pre_charge;
+        }
+    }
+    let result = json!({"host":"rust-tidb", "harness":"tidb-executor::host_parity::meters::selection_handoffs",
+                       "allocator":if selected { "jemalloc" } else { "platform" }, "cases":cases,
+                       "quota_search":search});
+    fs::write(
+        env::var("TIFORTH_UNIT_METER_RESULT").unwrap(),
+        serde_json::to_vec(&result).unwrap(),
+    )
+    .unwrap();
+    if selected {
+        // The source adapter and predicate grants fit under the Open
+        // charge. Both Projection handoffs and the gather have a refusal
+        // window. The gather uses the independent sweep in open_pre_charge.
+        assert_eq!(
+            missing,
+            [
+                "source_adapter",
+                "failed_selection",
+                "failed_selection_after_reject"
+            ],
+            "handoffs no quota reaches: {}",
+            result["quota_search"]
+        );
+    }
+}
+
+/// Route and native outcomes of `sql` at quotas from 4096 to 13312 bytes in
+/// steps of 32, as ranges of equal outcome (error, rows, RU units, refused
+/// site and bytes).
+fn staircase(fixture: &Fixture, sql: &str) -> Value {
+    let outcome = |attempt: &Attempt| {
+        json!({"error":attempt.error.as_ref().map(|e| e["code"].clone()), "rows":attempt.rows.len(), "ru":attempt.ru,
+               "site":attempt.refusal.map(|v| v.0), "bytes":attempt.refusal.map(|v| v.1)})
+    };
+    let mut ranges: Vec<Value> = vec![];
+    for quota in (4096..=13312).step_by(32) {
+        let both = json!({"route":outcome(&Attempt::run(fixture, sql, quota)),
+                          "native":outcome(&Attempt::run_on(fixture, sql, quota, true))});
+        match ranges.last_mut() {
+            Some(last) if last["outcome"] == both => last["to"] = json!(quota),
+            _ => ranges.push(json!({"from":quota, "to":quota, "outcome":both})),
+        }
+    }
+    json!(ranges)
+}
+
+/// The fragment route's per-statement RUv2 detail and child reads are the same
+/// whether its steps run on the waiting writer or off it.
+#[cfg(feature = "tiforth")]
+#[test]
+fn pull_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    // Whole child chunks of rejected rows, then sparse kept rows.
+    let rows = (0..1000).map(|i| {
+        let a = if (i / 32) % 2 == 0 { 0 } else { i % 7 };
+        format!("({a},7,{i},{})", 3 * i)
+    });
+    fixture.setup(&json!({"id":"meters/pull","setup":[
+        "CREATE TABLE pull (a BIGINT, b BIGINT, v BIGINT, w BIGINT)", insert("pull", rows)]}));
+    // The child reads behind each output page. Pages are 32 rows: a full
+    // page reads no child chunk beyond the one that filled it, and a short
+    // Selection page has read the child's end.
+    let statements = [
+        (
+            "projection",
+            "SELECT v + w, v FROM pull",
+            json!({"Projection":(1..=32).collect::<Vec<_>>()}),
+        ),
+        // Every child chunk but the last fills the parent.
+        (
+            "selection_full",
+            "SELECT v, w, 1 FROM pull WHERE a < b",
+            json!({"FilterProjection":(1..=31).chain([33]).collect::<Vec<_>>()}),
+        ),
+        // A Next reads several child chunks, some wholly rejected.
+        (
+            "selection_sparse",
+            "SELECT v - w FROM pull WHERE a > 5",
+            json!({"FilterProjection":[14, 28, 33]}),
+        ),
+        (
+            "selection_only",
+            "SELECT * FROM pull WHERE a > 5",
+            json!({"Selection":[14, 28, 33]}),
+        ),
+    ];
+    // The child reads at each output page, by route label.
+    let page_reads = |events: &[String]| {
+        let mut reads = json!({});
+        for event in events {
+            let Some((label, page)) = event
+                .strip_prefix("TiForth SQL ")
+                .and_then(|event| event.split_once(" output "))
+            else {
+                continue;
+            };
+            let count = page
+                .split(' ')
+                .find_map(|field| field.strip_prefix("reads="))
+                .and_then(|count| count.parse::<u64>().ok())
+                .expect("reads on an output line");
+            match reads[label].as_array_mut() {
+                Some(list) => list.push(json!(count)),
+                None => reads[label] = json!([count]),
+            }
+        }
+        reads
+    };
+    let context = || fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    for (name, sql, reads) in statements {
+        let mut sites = vec![];
+        for off_writer in [false, true] {
+            crate::driver::run_steps_off_writer(off_writer);
+            let metrics = Arc::new(RUV2Metrics::new());
+            let ctx = context().with_ruv2_metrics(Some(metrics.clone()));
+            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+            let outcome = collect_query(
+                sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
+            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+            crate::driver::run_steps_off_writer(false);
+            ctx.statement_memory().finish_statement();
+            assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.starts_with("TiForth experimental SQL ")),
+                "{name} runs on the fragment route: {events:?}"
+            );
+            let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
+            sites.push(json!({"rows":rows, "chunks":chunks, "ru":detail,
+                              "executor_l2":executor_units(&metrics, "l2"), "events":events}));
+        }
+        assert_eq!(
+            sites[0], sites[1],
+            "{name}: inline and off the writer differ"
+        );
+        assert_eq!(
+            sites[0]["executor_l2"],
+            native_units(&fixture, sql, context()),
+            "{name}"
+        );
+        let events: Vec<String> = serde_json::from_value(sites[0]["events"].clone()).unwrap();
+        assert_eq!(page_reads(&events), reads, "{name}");
+    }
+}
+
+/// An `open_plan` event without the root its node runs in.
+#[cfg(feature = "tiforth")]
+fn node_of(event: &str) -> &str {
+    event.split_once(" in=").map_or(event, |(node, _)| node)
+}
+
+/// The executor units of the native run of `sql` under `ctx`.
+#[cfg(feature = "tiforth")]
+fn native_units(fixture: &Fixture, sql: &str, ctx: crate::StmtContext) -> Value {
+    let metrics = Arc::new(RUV2Metrics::new());
+    let ctx = super::natively(ctx, true).with_ruv2_metrics(Some(metrics.clone()));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
+    ctx.statement_memory().finish_statement();
+    executor_units(&metrics, "l2")
+}
+
+/// Runs each statement with its steps inline and off the writer, and returns
+/// what both runs agree on: rows, chunks, the RUv2 detail and its executor
+/// units, and the units of the native run (`native_l2`). `route` is the
+/// operator and engine the statement must open. The reads of a `read_ahead`
+/// statement vary by run: its sites agree on all but its reader's units and
+/// the RUv2 detail, and its case lists each site's reader units
+/// (`site_reads`) for the caller to bound.
+#[cfg(feature = "tiforth")]
+fn route_units(
+    fixture: &Fixture,
+    route: &str,
+    statements: &[(&str, &str)],
+    read_ahead: &[&str],
+    spec: Value,
+) -> Value {
+    let context = || {
+        let mut ctx_spec = json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]});
+        ctx_spec
+            .as_object_mut()
+            .unwrap()
+            .extend(spec.as_object().unwrap().clone());
+        let ctx = fixture.ctx(&ctx_spec);
+        // The hash join route takes one join worker.
+        use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+        let mut env = ctx.optimizer_cost_env().clone();
+        env.session.hash_join_concurrency = 1.0;
+        // A window takes one worker: no Shuffle above the reader.
+        env.session.shuffle_options.window_concurrency = 1;
+        ctx.with_optimizer_cost_env(env)
+    };
+    let mut cases = json!({});
+    for (name, sql) in statements {
+        let native = native_units(fixture, sql, context());
+        let mut sites = vec![];
+        for off_writer in [false, true] {
+            crate::driver::run_steps_off_writer(off_writer);
+            let metrics = Arc::new(RUV2Metrics::new());
+            let ctx = context().with_ruv2_metrics(Some(metrics.clone()));
+            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+            crate::driver::record_next_rows(true);
+            let outcome = collect_query(
+                sql,
+                fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
+            let next_rows = crate::driver::record_next_rows(false);
+            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+            let route_chunks = route_chunks(next_rows, &events, route);
+            crate::driver::run_steps_off_writer(false);
+            ctx.statement_memory().finish_statement();
+            assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.starts_with("open_plan ") && node_of(event).ends_with(route)),
+                "{name} opens {route}: {events:?}"
+            );
+            let detail = format_ruv_2_metrics(Some(&metrics), Default::default(), 0.0, 0.0);
+            sites.push(json!({"rows":rows, "chunks":chunks, "ru":detail,
+                              "executor_l2":executor_units(&metrics, "l2"), "route_chunks":route_chunks}));
+        }
+        if read_ahead.contains(name) {
+            let reads: Vec<Value> = sites
+                .iter_mut()
+                .map(|site| {
+                    site.as_object_mut().unwrap().remove("ru");
+                    site["executor_l2"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("TableReaderExecutor")
+                        .unwrap()
+                })
+                .collect();
+            sites[0]["site_reads"] = json!(reads);
+            sites[1]["site_reads"] = json!(reads);
+            // A window's input is the rows it read by its last Next.
+            let windows: Vec<Value> = sites
+                .iter_mut()
+                .filter_map(|site| {
+                    site["executor_l2"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("WindowExec")
+                })
+                .collect();
+            if !windows.is_empty() {
+                sites[0]["site_window"] = json!(windows);
+                sites[1]["site_window"] = json!(windows);
+            }
+        }
+        assert_eq!(
+            sites[0], sites[1],
+            "{name}: inline and off the writer differ"
+        );
+        cases[*name] = sites.swap_remove(0);
+        cases[*name]["native_l2"] = native;
+    }
+    cases
+}
+
+/// Asserts that no executor of the route charged more than natively.
+#[cfg(feature = "tiforth")]
+fn assert_units_within(name: &str, route: &Value, native: &Value) {
+    for (label, units) in route.as_object().unwrap() {
+        assert!(
+            units.as_u64() <= native[label].as_u64(),
+            "{name}: route {route} native {native}"
+        );
+    }
+}
+
+// The rows of each non-empty `Next` result of the segment of `route`, an
+// operator and its engine: of the executor its root opened.
+#[cfg(feature = "tiforth")]
+fn route_chunks(next_rows: Vec<(String, usize)>, events: &[String], route: &str) -> Vec<usize> {
+    let member = events.iter().find(|event| node_of(event).ends_with(route));
+    let root = member.and_then(|event| event.split_once(" in="));
+    let opened = root.and_then(|(_, root)| {
+        let prefix = format!("open_plan {root} ");
+        events.iter().find_map(|event| event.strip_prefix(&prefix))
+    });
+    let route = opened.unwrap_or(route);
+    next_rows
+        .into_iter()
+        .filter(|(kind, _)| kind.ends_with(route))
+        .map(|(_, rows)| rows)
+        .collect()
+}
+
+#[cfg(feature = "tiforth")]
+fn route_fixture(id: &str) -> Fixture {
+    let mut fixture = Fixture::new();
+    let rows = (0..1000).map(|i| {
+        let a = if (i / 32) % 2 == 0 { 0 } else { i % 7 };
+        format!("({a},7,{i},{})", 3 * i)
+    });
+    fixture.setup(&json!({"id":id,"setup":[
+        "CREATE TABLE t (a BIGINT, b BIGINT, v BIGINT, w BIGINT)", insert("t", rows)]}));
+    fixture
+}
+
+// The fused Selection and Projection charges what the native executors
+// charge, wherever its read step runs. Under a LIMIT it charges no more.
+#[cfg(feature = "tiforth")]
+#[test]
+fn filter_projection_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let fixture = route_fixture("meters/filter-projection-units");
+    let cases = route_units(
+        &fixture,
+        "tiforth",
+        &[
+            ("selection", "SELECT v, a < b FROM t WHERE a > 5"),
+            ("limit", "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10"),
+            (
+                "mapped",
+                "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s",
+            ),
+            (
+                "mapped_limit",
+                "SELECT c, v, c FROM (SELECT v, a < b AS c FROM t WHERE a > 5) s LIMIT 10",
+            ),
+        ],
+        &[],
+        json!({}),
+    );
+    for name in ["selection", "mapped"] {
+        let case = &cases[name];
+        assert_eq!(case["executor_l2"], case["native_l2"], "{name}");
+    }
+    for name in ["limit", "mapped_limit"] {
+        assert_units_within(name, &cases[name]["executor_l2"], &cases[name]["native_l2"]);
+    }
+    // The fragment fills its parent's chunk across its pages, as the native
+    // Selection it replaces does.
+    for (name, chunks) in [
+        ("selection", json!([32, 32, 6])),
+        ("mapped", json!([32, 32, 6])),
+        ("limit", json!([10])),
+        ("mapped_limit", json!([10])),
+    ] {
+        assert_eq!(cases[name]["route_chunks"], chunks, "{name}");
+    }
+}
+
+// The plain window's input is the rows it read by each Next, charged on the
+// session thread, wherever the read step runs. Without a LIMIT its units are
+// the native window's.
+#[cfg(feature = "tiforth")]
+#[test]
+fn window_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
+    let [mixed_table, mixed_rows] = mixed_table();
+    fixture.setup(&json!({"id":"meters/window-units","setup":[
+        "CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
+        insert("w", rows), mixed_table, mixed_rows]}));
+    let cases = route_units(&fixture, "Window tiforth", &[
+        ("row_number", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id"),
+        ("json_arrayagg", "SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 24 FOLLOWING) AS j FROM w ORDER BY g, id"),
+        ("under_limit", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id LIMIT 40"),
+        // A LIMIT on a page boundary: the writer's one take is a whole page.
+        ("page_limit", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id LIMIT 32"),
+    ], &["under_limit", "page_limit"], json!({}));
+    // The ROW_NUMBER shapes routed since #refine:#36, each with no LIMIT,
+    // under_limit (LIMIT 40) and page_limit (LIMIT 32).
+    let relaxed: Vec<(String, String)> = RELAXED_ROW_NUMBERS
+        .iter()
+        .flat_map(|(shape, sql)| {
+            [
+                ("", ""),
+                ("_under_limit", " LIMIT 40"),
+                ("_page_limit", " LIMIT 32"),
+            ]
+            .map(|(suffix, limit)| (format!("{shape}{suffix}"), format!("{sql}{limit}")))
+        })
+        .collect();
+    let relaxed_statements: Vec<(&str, &str)> = relaxed
+        .iter()
+        .map(|(name, sql)| (name.as_str(), sql.as_str()))
+        .collect();
+    let limited: Vec<&str> = relaxed_statements
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| name.ends_with("_limit"))
+        .collect();
+    let relaxed_cases = route_units(
+        &fixture,
+        "Window tiforth",
+        &relaxed_statements,
+        &limited,
+        json!({}),
+    );
+    let mut wide_fixture = Fixture::new();
+    let rows = (0..10000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
+    wide_fixture.setup(&json!({"id":"meters/window-wide-limit","setup":[
+        "CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
+        insert("w", rows)]}));
+    let wide = route_units(&wide_fixture, "Window tiforth", &[
+        ("wide_limit", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id LIMIT 40"),
+    ], &["wide_limit"], json!({"chunk_rows":1024}));
+    // Under a LIMIT both sites read no more than the native window.
+    let assert_native_reads = |name: &str, case: &Value| {
+        let native = case["native_l2"]["TableReaderExecutor"].as_u64().unwrap();
+        for reads in case["site_reads"].as_array().unwrap() {
+            assert!(
+                reads.as_u64().unwrap() <= native,
+                "{name} read {reads} rows, native {native}"
+            );
+        }
+    };
+    // As the native window, its one Next returns the first read's whole
+    // chunk.
+    assert_eq!(wide["wide_limit"]["route_chunks"], json!([1024]));
+    assert_native_reads("wide_limit", &wide["wide_limit"]);
+    for name in ["row_number", "json_arrayagg"] {
+        let case = &cases[name];
+        assert_eq!(case["executor_l2"], case["native_l2"], "{name}");
+    }
+    // The window returns one read's chunk per Next as the native window
+    // does (its chunks for these statements: 31 of 32 rows, then 8), under
+    // a LIMIT too, whatever rows the LIMIT asks for.
+    let full = json!([[32; 31].as_slice(), &[8]].concat());
+    assert_eq!(cases["row_number"]["route_chunks"], full);
+    assert_eq!(cases["json_arrayagg"]["route_chunks"], full);
+    // ROW_NUMBER's frame under the pipelined window, ROWS CURRENT ROW ..
+    // CURRENT ROW, needs the page after each returned page and no more
+    // (`NativeFetches::target`), so no Next takes a page ahead.
+    assert_eq!(cases["under_limit"]["route_chunks"], json!([32, 32]));
+    assert_native_reads("under_limit", &cases["under_limit"]);
+    assert_eq!(cases["page_limit"]["route_chunks"], json!([32]));
+    assert_native_reads("page_limit", &cases["page_limit"]);
+    // Under a LIMIT the window's input is the rows it read by its last
+    // Next, on each site: at least the pages of the rows it returned, at
+    // most what the reader read in all. Its output is those pages' rows
+    // (`window_output`), whatever the LIMIT keeps.
+    for (name, delivered) in [("under_limit", 40), ("page_limit", 32)] {
+        let case = &cases[name];
+        let sites = case["site_reads"].as_array().unwrap();
+        for (reads, window) in sites.iter().zip(case["site_window"].as_array().unwrap()) {
+            let (reads, input) = (
+                reads.as_u64().unwrap(),
+                window.as_u64().unwrap() - window_output(delivered),
+            );
+            assert_window_input(name, input, delivered, reads);
+        }
+    }
+    // The shapes routed since #refine:#36 read as the former one: whole
+    // chunks without a LIMIT, and under one no more than the native window.
+    for (shape, _) in RELAXED_ROW_NUMBERS {
+        assert_eq!(relaxed_cases[shape]["route_chunks"], full, "{shape}");
+        let under = format!("{shape}_under_limit");
+        assert_eq!(
+            relaxed_cases[&under]["route_chunks"],
+            json!([32, 32]),
+            "{under}"
+        );
+        assert_native_reads(&under, &relaxed_cases[&under]);
+        let page = format!("{shape}_page_limit");
+        assert_eq!(relaxed_cases[&page]["route_chunks"], json!([32]), "{page}");
+        assert_native_reads(&page, &relaxed_cases[&page]);
+        for (name, delivered) in [(under, 40), (page, 32)] {
+            let case = &relaxed_cases[&name];
+            let sites = case["site_reads"].as_array().unwrap();
+            for (reads, window) in sites.iter().zip(case["site_window"].as_array().unwrap()) {
+                let (reads, input) = (
+                    reads.as_u64().unwrap(),
+                    window.as_u64().unwrap() - window_output(delivered),
+                );
+                assert_window_input(&name, input, delivered, reads);
+            }
+        }
+    }
+}
+
+/// The ROW_NUMBER shapes the window route takes since #refine:#36 (empty
+/// ORDER BY, DESC, two partition keys, non-integer columns under a `_bin`
+/// key: a `_ci` partition key stays native), each over the ordered reader
+/// of `w` or [`mixed_table`]. The outer
+/// ORDER BY is the window's order, so a LIMIT stops the window early (for
+/// `no_order`, the reader's (g, id) order under `ORDER BY g`).
+#[cfg(feature = "tiforth")]
+const RELAXED_ROW_NUMBERS: [(&str, &str); 4] = [
+    ("no_order", "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g) AS rn FROM w ORDER BY g"),
+    ("desc", "SELECT g, id, ROW_NUMBER() OVER (ORDER BY g DESC, id DESC) AS rn FROM w ORDER BY g DESC, id DESC"),
+    ("two_keys", "SELECT s, d, id, ROW_NUMBER() OVER (PARTITION BY s, d ORDER BY id) AS rn FROM m ORDER BY s, d, id"),
+    ("mixed", "SELECT s, d, id, x, ROW_NUMBER() OVER (PARTITION BY s ORDER BY d, id) AS rn FROM m ORDER BY s, d, id"),
+];
+
+/// Table `m`: 1000 rows keyed by a `utf8mb4_bin` string, a DECIMAL and a
+/// BIGINT, with strings that differ only in case (one partition each: the
+/// route takes no `_ci` partition key) and a nullable DOUBLE.
+#[cfg(feature = "tiforth")]
+fn mixed_table() -> [String; 2] {
+    let words = ["a", "A", "b", "B", "c "];
+    let rows = (0..1000).map(|i| {
+        let x = if i % 9 == 4 {
+            "NULL".to_owned()
+        } else {
+            format!("{}", f64::from(i) * 0.5)
+        };
+        format!(
+            "('{}',{}.{:02},{i},{x})",
+            words[i as usize % 5],
+            (i / 5) % 7,
+            (i * 25) % 100
+        )
+    });
+    [
+        concat!(
+            "CREATE TABLE m (s VARCHAR(8) COLLATE utf8mb4_bin NOT NULL, d DECIMAL(10,2) NOT NULL, ",
+            "id BIGINT NOT NULL, x DOUBLE NULL, PRIMARY KEY (s, d, id) CLUSTERED)"
+        )
+        .to_owned(),
+        insert("m", rows),
+    ]
+}
+
+/// The rows the plain window returns before a LIMIT of `delivered` rows
+/// stops: whole 32-row reads, one per Next, as the native window returns
+/// them, whatever rows the LIMIT asks for.
+#[cfg(feature = "tiforth")]
+fn window_output(delivered: u64) -> u64 {
+    delivered.div_ceil(32) * 32
+}
+
+/// Asserts a window that returned `delivered` rows of 32-row chunks under
+/// a LIMIT charged `input` read rows: the reads of the pages those rows are
+/// on, or more, and no more than its reader's `reads`.
+#[cfg(feature = "tiforth")]
+fn assert_window_input(name: &str, input: u64, delivered: u64, reads: u64) {
+    let pages = delivered.div_ceil(32) * 32;
+    assert!(
+        (pages..=reads).contains(&input),
+        "{name}: input {input} not in {pages}..={reads}"
+    );
+}
+
+// The plain window under a LIMIT charges the rows it read, as the native
+// WindowExec charges every child chunk it fetched (window.rs `fetch_child`):
+// never more than native, since it reads no more, and as much on a run
+// that reads every row. The native run: the same statement with its
+// TiForth switch off.
+#[cfg(feature = "tiforth")]
+#[test]
+fn window_route_reads_against_native() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
+    let [mixed_table, mixed_rows] = mixed_table();
+    fixture.setup(&json!({"id":"meters/window-reads","setup":[
+        concat!("CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, ",
+                "PRIMARY KEY (g, id) CLUSTERED)"),
+        insert("w", rows), mixed_table, mixed_rows]}));
+    let row_number = concat!(
+        "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn ",
+        "FROM w ORDER BY g, id"
+    );
+    let json = concat!(
+        "SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY id ",
+        "ROWS BETWEEN 1 FOLLOWING AND 24 FOLLOWING) AS j FROM w ORDER BY g, id"
+    );
+    // Name, statement, rows returned, whether its reads are deterministic
+    // (every row: the route's input then equals native's).
+    let mut cases = vec![
+        ("no_limit".to_owned(), row_number.to_string(), 1000, true),
+        (
+            "all_rows".to_owned(),
+            format!("{row_number} LIMIT 1000"),
+            1000,
+            true,
+        ),
+        (
+            "past_rows".to_owned(),
+            format!("{row_number} LIMIT 5000"),
+            1000,
+            true,
+        ),
+        (
+            "json_all_rows".to_owned(),
+            format!("{json} LIMIT 1000"),
+            1000,
+            true,
+        ),
+        (
+            "under_limit".to_owned(),
+            format!("{row_number} LIMIT 40"),
+            40,
+            false,
+        ),
+        (
+            "page_limit".to_owned(),
+            format!("{row_number} LIMIT 32"),
+            32,
+            false,
+        ),
+        (
+            "mid_page".to_owned(),
+            format!("{row_number} LIMIT 500"),
+            500,
+            false,
+        ),
+        (
+            "json_under_limit".to_owned(),
+            format!("{json} LIMIT 40"),
+            40,
+            false,
+        ),
+    ];
+    // The shapes routed since #refine:#36, under the same limits.
+    for (shape, sql) in RELAXED_ROW_NUMBERS {
+        cases.extend([
+            (format!("{shape}_no_limit"), sql.to_string(), 1000, true),
+            (
+                format!("{shape}_under_limit"),
+                format!("{sql} LIMIT 40"),
+                40,
+                false,
+            ),
+            (
+                format!("{shape}_page_limit"),
+                format!("{sql} LIMIT 32"),
+                32,
+                false,
+            ),
+            (
+                format!("{shape}_mid_page"),
+                format!("{sql} LIMIT 500"),
+                500,
+                false,
+            ),
+        ]);
+    }
+    for (name, sql, delivered, all_rows) in cases {
+        let name = name.as_str();
+        let run = |native: bool| {
+            let metrics = Arc::new(RUV2Metrics::new());
+            let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+            use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+            let mut env = ctx.optimizer_cost_env().clone();
+            // A window takes one worker: no Shuffle above the reader.
+            env.session.shuffle_options.window_concurrency = 1;
+            let ctx = super::natively(ctx, native)
+                .with_optimizer_cost_env(env)
+                .with_ruv2_metrics(Some(metrics.clone()));
+            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+            collect_query(
+                &sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            )
+            .unwrap();
+            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+            ctx.statement_memory().finish_statement();
+            let routed = events
+                .iter()
+                .any(|event| event.ends_with(" Window tiforth"));
+            assert_eq!(routed, !native, "{name} (native: {native}): {events:#?}");
+            (rows, executor_units(&metrics, "l2"))
+        };
+        let (route_rows, route) = run(false);
+        let (native_rows, native) = run(true);
+        println!("{name}: route {route} native {native}");
+        assert_eq!(route_rows.len(), delivered as usize, "{name}");
+        assert_eq!(route_rows, native_rows, "{name}");
+        let units = |l2: &Value, label: &str| l2[label].as_u64().unwrap();
+        let window = |l2: &Value| units(l2, "WindowExec");
+        assert!(
+            window(&route) <= window(&native),
+            "{name}: route {route} native {native}"
+        );
+        if all_rows {
+            assert_eq!(route, native, "{name}");
+        } else {
+            let input = window(&route) - window_output(delivered);
+            assert_window_input(name, input, delivered, units(&route, "TableReaderExecutor"));
+        }
+    }
+}
+
+// JSON_ARRAYAGG over RANGE frames in TiForth, over BIGINT, BIGINT UNSIGNED,
+// DECIMAL, DOUBLE and DATETIME keys, and CURRENT ROW over a `_ci` string and a
+// BIGINT. Each statement takes the route and matches the native execution's rows and warnings, or, where
+// a bound overflows, its error code, SQLSTATE and message verbatim.
+#[cfg(feature = "tiforth")]
+#[test]
+#[ignore = "run with the window route switch set"]
+fn json_arrayagg_range_frames_match_native() {
+    let enabled = match env::var("TIDB_TIFORTH_ENABLED").as_deref() {
+        Ok("on") => true,
+        Ok("off") => false,
+        other => panic!("set TIDB_TIFORTH_ENABLED to on or off, got {other:?}"),
+    };
+    let mut fixture = Fixture::new();
+    let words = ["a", "A", "b", "B ", "c"];
+    fixture.setup(&json!({"id":"meters/window-range","setup":[
+        "CREATE TABLE ri (g BIGINT NOT NULL, k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        insert("ri", (0..120).map(|i| format!("({},{},{i},{})", i % 3, (i * 7) % 23 - 11, i * 5 - 300))),
+        "CREATE TABLE rk (k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (k, id) CLUSTERED)",
+        insert("rk", (0..80).map(|i| format!("({},{i},{})", (i * 7) % 23 - 11, i * 3 - 100))),
+        "CREATE TABLE ru (g BIGINT NOT NULL, k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        insert("ru", (0..120).map(|i| format!("({},{},{i},{})", i % 2, (i * 5) % 17 + 1, i))),
+        "CREATE TABLE rd (g BIGINT NOT NULL, k DECIMAL(10,2) NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        insert("rd", (0..120).map(|i| format!("({},{}.{:02},{i},{i})", i % 2, (i * 3) % 7 - 3, (i * 25) % 100))),
+        "CREATE TABLE rf (g BIGINT NOT NULL, k DOUBLE NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        insert("rf", (0..120).map(|i| format!("({},{},{i},{i})", i % 2, f64::from((i * 3) % 11) / 4.0 - 1.0))),
+        "CREATE TABLE rs (g BIGINT NOT NULL, s VARCHAR(8) COLLATE utf8mb4_general_ci NOT NULL, k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, s, k, id) CLUSTERED)",
+        insert("rs", (0..60).map(|i| format!("({},'{}',{},{i},{i})", i % 2, words[i % 5], (i / 5) % 3))),
+        "CREATE TABLE rt (g BIGINT NOT NULL, t DATETIME NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, t, id) CLUSTERED)",
+        insert("rt", (0..60).map(|i| format!("({},'2026-01-{:02} 0{}:00:00',{i},{i})", i % 2, 1 + i % 9, i % 3))),
+        "CREATE TABLE ovi (g BIGINT NOT NULL, k BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        "INSERT INTO ovi VALUES (1,-3,1,1),(1,0,2,2),(1,1,3,3),(2,9223372036854775807,4,4)",
+        "CREATE TABLE ovu (g BIGINT NOT NULL, k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        "INSERT INTO ovu VALUES (1,3,1,1),(1,5,2,2),(2,18446744073709551615,3,3)",
+        "CREATE TABLE ru_boundary (g BIGINT NOT NULL, k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        "INSERT INTO ru_boundary VALUES (1,0,1,1),(1,3,2,2),(1,7,3,3),(2,9223372036854775807,4,4),(2,9223372036854775808,5,5)",
+        "CREATE TABLE ru_desc (k BIGINT UNSIGNED NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (k, id) CLUSTERED)",
+        "INSERT INTO ru_desc VALUES (0,1,1),(3,2,2),(7,3,3)",
+        "CREATE TABLE ovf (g BIGINT NOT NULL, k DOUBLE NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, k, id) CLUSTERED)",
+        "INSERT INTO ovf VALUES (1,-3,1,1),(1,0,2,2),(2,1.7976931348623157e308,3,3)"]}));
+    let json = |table: &str, order: &str, frame: &str| {
+        format!("SELECT g, id, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY {order} RANGE BETWEEN {frame}) AS j FROM {table} ORDER BY g, id")
+    };
+    // Name, statement, whether it fails.
+    // The unsigned_signed_ cases enable NO_UNSIGNED_SUBTRACTION.
+    let cases = [
+        ("bigint", json("ri", "k", "2 PRECEDING AND 1 FOLLOWING"), false),
+        ("unsigned_signed_minus", json("ru_boundary", "k", "5 PRECEDING AND CURRENT ROW"), false),
+        ("unsigned_signed_desc", "SELECT k, id, JSON_ARRAYAGG(v) OVER (ORDER BY k DESC RANGE BETWEEN CURRENT ROW AND 5 FOLLOWING) AS j FROM ru_desc ORDER BY id".to_string(), false),
+        ("unsigned_signed_max", json("ru_boundary", "k", "1 PRECEDING AND CURRENT ROW"), false),
+        ("unsigned_signed_overflow", json("ovu", "k", "1 PRECEDING AND CURRENT ROW"), true),
+        ("unsigned_underflow", json("ru_boundary", "k", "5 PRECEDING AND CURRENT ROW"), true),
+        ("unsigned_sub_max", json("ovu", "k", "1 PRECEDING AND CURRENT ROW"), false),
+        ("bigint_desc", "SELECT k, id, JSON_ARRAYAGG(v) OVER (ORDER BY k DESC RANGE BETWEEN 1 PRECEDING AND 3 FOLLOWING) AS j FROM rk ORDER BY id".to_string(), false),
+        ("unsigned", json("ru", "k", "1 PRECEDING AND 3 FOLLOWING"), false),
+        ("decimal", json("rd", "k", "0.5 PRECEDING AND 1.25 FOLLOWING"), false),
+        ("double", json("rf", "k", "1.5 PRECEDING AND CURRENT ROW"), false),
+        ("current_ci", json("rs", "s, k", "CURRENT ROW AND CURRENT ROW"), false),
+        ("interval", json("rt", "t", "INTERVAL 1 DAY PRECEDING AND CURRENT ROW"), false),
+        ("bigint_overflow", json("ovi", "k", "CURRENT ROW AND 1 FOLLOWING"), true),
+        ("unsigned_overflow", json("ovu", "k", "CURRENT ROW AND 1 FOLLOWING"), true),
+        ("double_overflow", json("ovf", "k", "CURRENT ROW AND 1e308 FOLLOWING"), true),
+    ];
+    for (name, sql, fails) in cases {
+        let signed_minus = name.starts_with("unsigned_signed_");
+        let run = |native: bool| {
+            let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+            use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+            let mut env = ctx.optimizer_cost_env().clone();
+            env.session.shuffle_options.window_concurrency = 1;
+            let mut ctx = super::natively(ctx, native).with_optimizer_cost_env(env);
+            if signed_minus {
+                let mode = ctx.session_sql_mode() | tidb_mysql::consts::ModeNoUnsignedSubtraction;
+                ctx = ctx.with_ddl_sql_mode(mode.0);
+            }
+            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+            let outcome = collect_query(
+                &sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut fields,
+                &mut rows,
+                &mut chunks,
+            );
+            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+            ctx.statement_memory().finish_statement();
+            let warnings: Vec<Value> = ctx
+                .take_warnings()
+                .iter()
+                .map(|warning| json!([warning.level, warning.code(), warning.message()]))
+                .collect();
+            let outcome = outcome.map(|_| rows).map_err(|error| {
+                let error = error.to_mysql_error();
+                json!([
+                    error.code,
+                    String::from_utf8_lossy(&error.state),
+                    error.message
+                ])
+            });
+            (outcome, warnings, events)
+        };
+        let (route, route_warnings, events) = run(false);
+        let (native, native_warnings, native_events) = run(true);
+        let routed = |events: &[String]| {
+            events
+                .iter()
+                .any(|event| event.ends_with(" Window tiforth"))
+        };
+        // TiForth has no DATE_ADD, which an INTERVAL offset is.
+        let expected = enabled && name != "interval";
+        assert_eq!(routed(&events), expected, "{name}: {events:#?}");
+        assert!(!routed(&native_events), "{name}: {native_events:#?}");
+        println!("{name}: route {route:?} warnings {route_warnings:?}");
+        assert_eq!(route.is_err(), fails, "{name}: {route:?}");
+        assert_eq!(route, native, "{name}");
+        assert_eq!(route_warnings, native_warnings, "{name}");
+    }
+
+    for mode in [0, tidb_mysql::consts::ModeNoUnsignedSubtraction.0] {
+        for offset in [1_u64 << 63, (1_u64 << 63) + 1] {
+            let sql = json(
+                "ru_boundary",
+                "k",
+                &format!("{offset} PRECEDING AND CURRENT ROW"),
+            );
+            let ctx = fixture
+                .ctx(&json!({"quota":NORMAL_QUOTA}))
+                .with_ddl_sql_mode(mode);
+            let error = collect_query(
+                &sql,
+                &fixture,
+                &ctx,
+                false,
+                &mut vec![],
+                &mut vec![],
+                &mut vec![],
+            )
+            .unwrap_err()
+            .to_mysql_error();
+            ctx.statement_memory().finish_statement();
+            assert_eq!(error.code, 3586, "{sql}");
+            assert_eq!(&error.state, b"HY000", "{sql}");
+            assert_eq!(
+                error.message,
+                "Window '<unnamed window>': frame start or end is negative, NULL or of non-integral type",
+                "{sql}"
+            );
+        }
+    }
+}
+
+// A Window runs on one task, or on one for each worker of its Shuffle.
+#[cfg(feature = "tiforth")]
+#[test]
+fn window_routes_at_native_concurrency() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let rows = (0..1000).map(|i| format!("({},{i},{})", i % 3, 7 * i - 500));
+    fixture.setup(&json!({"id":"meters/window-concurrency","setup":[
+        "CREATE TABLE w (g BIGINT NOT NULL, id BIGINT NOT NULL, v BIGINT NULL, PRIMARY KEY (g, id) CLUSTERED)",
+        insert("w", rows),
+        "CREATE TABLE pw (handle BIGINT NOT NULL PRIMARY KEY CLUSTERED, g BIGINT NOT NULL, ord BIGINT NOT NULL, v BIGINT NULL)",
+        insert("pw", (0..1000).map(|i| format!("({i},{},{},{})", i % 5 - 2, (i * 37) % 1000, 13 * i - 400)))]}));
+    for (name, sorts, sql) in [
+        ("row_number", false, "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM w ORDER BY g, id"),
+        ("partition", true, "SELECT g, ord, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM pw ORDER BY ord, g"),
+    ] {
+        let mut results = vec![];
+        for (executor, projection, window) in [(1usize, 1usize, 1usize), (5, 4, 1), (5, 4, 4)] {
+            let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+            use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+            let mut env = ctx.optimizer_cost_env().clone();
+            env.session.union_concurrency = executor as f64;
+            env.session.projection_concurrency = projection as f64;
+            env.session.shuffle_options.window_concurrency = window;
+            let ctx = ctx.with_optimizer_cost_env(env);
+            assert_eq!((ctx.executor_concurrency(), ctx.projection_concurrency()), (executor, projection));
+            EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+            let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+            collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks).unwrap();
+            let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+            ctx.statement_memory().finish_statement();
+            let opened = |prefix: &str, name: &str| {
+                events.iter().filter(|event| event.starts_with(prefix) && event.contains(name)).count()
+            };
+            let at = format!("{name} at {executor}/{projection}/{window}");
+            let shuffle = sorts && window > 1;
+            assert_eq!(opened("open_plan ", " Window tiforth"), 1, "{at}: {events:#?}");
+            assert_eq!(opened("open_plan ", " Shuffle tiforth"), usize::from(shuffle), "{at}: {events:#?}");
+            assert_eq!(opened("open_plan ", " native"), 0, "{at}: {events:#?}");
+            results.push(rows.iter().map(|row| format!("{row:?}")).collect::<Vec<_>>());
+        }
+        assert_eq!(results[0].len(), 1000, "{name}");
+        assert_eq!(results[0], results[1], "{name}");
+        assert_eq!(results[0], results[2], "{name}");
+    }
+}
+
+// A Window over a Sort over an unordered reader: both charge their native
+// executors' units.
+#[cfg(feature = "tiforth")]
+#[test]
+fn partition_window_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let rows = (0..1000).map(|i| {
+        format!(
+            "({i},{},{},{})",
+            i % 5 - 2,
+            (i * 37) % 1000,
+            if i % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                (13 * i - 400).to_string()
+            }
+        )
+    });
+    fixture.setup(&json!({"id":"meters/partition-window-units","setup":[
+        "CREATE TABLE pw (handle BIGINT NOT NULL PRIMARY KEY CLUSTERED, g BIGINT NOT NULL, ord BIGINT NOT NULL, v BIGINT NULL)",
+        insert("pw", rows)]}));
+    for (name, sql) in [
+        ("json_arrayagg", "SELECT g, ord, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM pw ORDER BY ord, g"),
+        ("wide_frame", "SELECT g, ord, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN 1 FOLLOWING AND 24 FOLLOWING) AS j FROM pw ORDER BY ord, g"),
+    ] {
+        let context = || {
+            let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+            use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+            let mut env = ctx.optimizer_cost_env().clone();
+            // A window takes one worker: no Shuffle above the reader.
+            env.session.shuffle_options.window_concurrency = 1;
+            ctx.with_optimizer_cost_env(env)
+        };
+        let metrics = Arc::new(RUV2Metrics::new());
+        let ctx = context().with_ruv2_metrics(Some(metrics.clone()));
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        crate::driver::record_next_rows(true);
+        let outcome = collect_query(sql, &fixture, &ctx, false, &mut fields, &mut rows, &mut chunks);
+        let next_rows = crate::driver::record_next_rows(false);
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        ctx.statement_memory().finish_statement();
+        assert!(outcome.is_ok(), "{name}: {:?}", outcome.err());
+        assert!(
+            events.iter().any(|event| node_of(event).ends_with(" Window tiforth")),
+            "{name} opens the window route: {events:?}"
+        );
+        // `wide_frame`'s Next 31 also takes the fetch that ends the sorted
+        // rows (row 991's frame reaches past the last), which returns no row.
+        assert_eq!(executor_units(&metrics, "l2"), native_units(&fixture, sql, context()), "{name}");
+        // The segment fills each chunk across partitions as the native
+        // window does: 31 chunks of 32 rows, then 8.
+        assert_eq!(
+            route_chunks(next_rows, &events, "Window tiforth"),
+            [[32; 31].as_slice(), &[8]].concat(),
+            "{name}"
+        );
+    }
+}
+
+// The partition window's table for the Shuffle tests: `(ord, g)` is unique,
+// so the outer Sort fixes the row order and runs compare exactly.
+#[cfg(feature = "tiforth")]
+fn shuffle_window_fixture(id: &str) -> Fixture {
+    let count = 1000;
+    let mut fixture = Fixture::new();
+    let mut setup = vec![json!("CREATE TABLE pw (handle BIGINT NOT NULL PRIMARY KEY CLUSTERED, g BIGINT NOT NULL, ord BIGINT NOT NULL, v BIGINT NULL)")];
+    for start in (0..count).step_by(4096) {
+        let rows = (start..count.min(start + 4096)).map(|i| {
+            format!(
+                "({i},{},{},{})",
+                i % 5 - 2,
+                (i * 37) % count,
+                if i % 7 == 0 {
+                    "NULL".to_string()
+                } else {
+                    (13 * i - 400).to_string()
+                }
+            )
+        });
+        setup.push(json!(insert("pw", rows)));
+    }
+    fixture.setup(&json!({"id":id,"setup":setup}));
+    fixture
+}
+
+#[cfg(feature = "tiforth")]
+const SHUFFLE_WINDOW_SQL: &str = "SELECT g, ord, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM pw ORDER BY ord, g";
+
+/// One run of a statement planned with a Shuffle, or of the partition
+/// window's statement planned without one (window concurrency 1).
+#[cfg(feature = "tiforth")]
+struct ShuffleRun {
+    rows: Vec<String>,
+    events: Vec<String>,
+    l2: Value,
+    l3: Value,
+    // The Shuffle's concurrency in the plan that ran; 1 without a Shuffle.
+    concurrency: usize,
+    shuffle: Option<i64>,
+    window: i64,
+    inner_sort: i64,
+    // The Shuffle's registered runtime info (`ShuffleConcurrency`).
+    shuffle_info: Option<String>,
+    // Actual rows of the Shuffle and the Window plans.
+    act_rows: (i64, i64),
+    // The statement tracker's children after the last Next: label, peak.
+    trackers: Vec<(i64, i64)>,
+    peak: i64,
+}
+
+#[cfg(feature = "tiforth")]
+impl ShuffleRun {
+    fn opened(&self, prefix: &str, name: &str) -> usize {
+        self.events
+            .iter()
+            .filter(|event| event.starts_with(prefix) && event.contains(name))
+            .count()
+    }
+}
+
+/// Runs `sql` planned at window concurrency `window` and stream agg
+/// concurrency `stream_agg`, its Shuffle's concurrency set to `shuffle`
+/// when given (as the planner's NDV cap would). At window concurrency 1 a
+/// window has no Shuffle: the run is of its Window and inner Sort. `spill`:
+/// with temporary storage on.
+#[cfg(feature = "tiforth")]
+fn shuffle_run(
+    fixture: &Fixture,
+    sql: &str,
+    (window, stream_agg): (usize, usize),
+    shuffle: Option<usize>,
+    spill: bool,
+) -> ShuffleRun {
+    shuffle_run_on(fixture, sql, (window, stream_agg), shuffle, spill, false)
+}
+
+/// As [`shuffle_run`]; `native`: on the native executors.
+#[cfg(feature = "tiforth")]
+fn shuffle_run_on(
+    fixture: &Fixture,
+    sql: &str,
+    (window, stream_agg): (usize, usize),
+    shuffle: Option<usize>,
+    spill: bool,
+    native: bool,
+) -> ShuffleRun {
+    use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalShuffle};
+    fn shuffle_in(plan: &mut PhysicalPlan) -> Option<&mut PhysicalShuffle> {
+        match plan {
+            PhysicalPlan::Shuffle(shuffle) => Some(shuffle),
+            other => other
+                .base_mut()
+                .children_mut()
+                .iter_mut()
+                .find_map(shuffle_in),
+        }
+    }
+    fn window_in(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
+        match plan {
+            PhysicalPlan::Window(_) => Some(plan),
+            other => other.children().iter().find_map(window_in),
+        }
+    }
+    let metrics = Arc::new(RUV2Metrics::new());
+    let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
+    let ctx = fixture.ctx(
+        &json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "spill":spill, "max_chunk_rows":32}),
+    );
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let mut env = ctx.optimizer_cost_env().clone();
+    env.session.shuffle_options.window_concurrency = window;
+    env.session.shuffle_options.stream_agg_concurrency = stream_agg;
+    let ctx = super::natively(ctx, native)
+        .with_optimizer_cost_env(env)
+        .with_ruv2_metrics(Some(metrics.clone()))
+        .with_executor_runtime_stats_source(Some(coll.clone()));
+    assert_eq!(ctx.statement_memory().tmp_storage_on_oom(), spill);
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("not a SELECT: {sql}")
+    };
+    let mut physical =
+        crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let (concurrency, shuffle_id, reader, window, inner_sort) = match shuffle_in(&mut physical) {
+        Some(plan) => {
+            if let Some(concurrency) = shuffle {
+                plan.concurrency = concurrency;
+            }
+            let window_id = plan.base.children()[0].id();
+            let shuffle_id = Some(i64::from(plan.base.base.id()));
+            let reader = i64::from(plan.data_sources[0]);
+            (
+                plan.concurrency,
+                shuffle_id,
+                reader,
+                window_id,
+                plan.tails[0],
+            )
+        }
+        None => {
+            assert_eq!(
+                (window, shuffle),
+                (1, None),
+                "no Shuffle at {window}/{stream_agg}: {sql}"
+            );
+            let window_plan = window_in(&physical).expect("a Window");
+            let [sort] = window_plan.children() else {
+                panic!("the Window's one child")
+            };
+            let [reader] = sort.children() else {
+                panic!("the inner Sort's one child")
+            };
+            (1, None, i64::from(reader.id()), window_plan.id(), sort.id())
+        }
+    };
+    let memory = ctx.statement_memory();
+    // Recorded, each grant is charged alone: the peak holds none of the
+    // bytes a thread charges ahead (`tidb-tiforth-statement`, `Lane`).
+    tidb_tiforth_statement::host_parity_record_grants(&memory);
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        Some(&mut physical),
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
+    let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
+    let mut batch = rs.new_chunk();
+    let mut rows = vec![];
+    loop {
+        rs.next(&mut batch).unwrap();
+        if batch.num_rows() == 0 {
+            break;
+        }
+        rows.extend((0..batch.num_rows()).map(|idx| {
+            let row = Value::Array(
+                batch
+                    .get_row(idx)
+                    .get_datum_row(&types)
+                    .iter()
+                    .map(super::cell)
+                    .collect(),
+            );
+            format!("{row:?}")
+        }));
+    }
+    let trackers = memory
+        .stmt_tracker()
+        .get_children_for_test()
+        .iter()
+        .map(|tracker| (tracker.label(), tracker.max_consumed()))
+        .collect();
+    let peak = memory.stmt_tracker().max_consumed();
+    rs.finish().unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
+    memory.finish_statement();
+    ShuffleRun {
+        rows,
+        events,
+        l2: executor_units(&metrics, "l2"),
+        l3: executor_units(&metrics, "l3"),
+        concurrency,
+        shuffle: shuffle_id,
+        window: i64::from(window),
+        inner_sort: i64::from(inner_sort),
+        shuffle_info: shuffle_id.and_then(|id| coll.root_group_runtime_info(id)),
+        act_rows: (
+            shuffle_id.map_or(0, |id| coll.get_plan_act_rows(id)),
+            coll.get_plan_act_rows(i64::from(window)),
+        ),
+        trackers,
+        peak,
+    }
+}
+
+/// Check the serial route against native execution, with both sorts
+/// metered under their original node ids.
+#[cfg(feature = "tiforth")]
+fn assert_serial_route(route: &ShuffleRun, native: &ShuffleRun, at: &str) {
+    assert_eq!(route.rows.len(), 1000, "{at}");
+    assert_eq!(route.rows, native.rows, "{at}");
+    assert_eq!((route.concurrency, native.concurrency), (1, 1), "{at}");
+    assert_eq!((route.shuffle, native.shuffle), (None, None), "{at}");
+    // The route: opened as the Window, no Shuffle.
+    assert_eq!(
+        route.opened("open_plan ", " Window tiforth"),
+        1,
+        "{at}: {:#?}",
+        route.events
+    );
+    assert_eq!(
+        route.opened(&format!("open_plan {} Window tiforth", route.window), ""),
+        1,
+        "{at}: {:#?}",
+        route.events
+    );
+    assert_eq!(
+        route.opened("open_plan ", " Shuffle native"),
+        0,
+        "{at}: {:#?}",
+        route.events
+    );
+    assert_eq!(
+        native.opened("open_plan ", " Window tiforth"),
+        0,
+        "{at}: {:#?}",
+        native.events
+    );
+    assert_eq!(
+        native.opened("open_plan ", " Shuffle native"),
+        0,
+        "{at}: {:#?}",
+        native.events
+    );
+    // The same l2 units (WindowExec: input + output rows, under its label).
+    assert_eq!(route.l2, native.l2, "{at}");
+    assert_eq!(route.l2["WindowExec"], json!(2000), "{at}");
+    // The same l3 units at completion: SortExec is the outer Sort's 1000 x 4
+    // cells in and out (8000) and the inner Sort's 1000 x 3 in and out (6000).
+    assert_eq!(route.l3, native.l3, "{at}");
+    assert_eq!(route.l3["SortExec"], json!(14000), "{at}");
+    for run in [route, native] {
+        assert_eq!(run.act_rows.1, 1000, "{at}");
+        assert!(run.peak > 0, "{at}");
+        assert!(
+            run.trackers
+                .iter()
+                .any(|(label, peak)| *label == run.inner_sort && *peak > 0),
+            "{at}: {:?}",
+            run.trackers
+        );
+    }
+    assert!(
+        route
+            .trackers
+            .iter()
+            .any(|(label, peak)| *label == route.window && *peak > 0),
+        "{at}: {:?}",
+        route.trackers
+    );
+}
+
+#[cfg(feature = "tiforth")]
+#[test]
+fn partition_window_route_at_one_task() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let fixture = shuffle_window_fixture("meters/partition-window-one-task");
+    let route = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false);
+    let spill = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, true);
+    let native = shuffle_run_on(&fixture, SHUFFLE_WINDOW_SQL, (1, 1), None, false, true);
+    assert_serial_route(&route, &native, "window concurrency 1");
+    assert_serial_route(
+        &spill,
+        &native,
+        "window concurrency 1, temporary storage on",
+    );
+    assert_eq!(
+        native.opened("open_plan ", " tiforth"),
+        0,
+        "{:#?}",
+        native.events
+    );
+    assert_eq!(
+        route.opened("open_plan ", " Projection tiforth"),
+        1,
+        "{:#?}",
+        route.events
+    );
+    println!(
+        "PEAK_RATIO partition_window_route_at_one_task routed={} native={} ratio={:.3}",
+        route.peak,
+        native.peak,
+        route.peak as f64 / native.peak as f64
+    );
+    assert_eq!(route.peak, 183208);
+}
+
+/// The rows of `sql` with the TiForth switch at `routed` and the pipelined
+/// window at `pipelined`, whether its Window ran in TiForth, and the
+/// statement's memory peak.
+#[cfg(feature = "tiforth")]
+fn window_peak(
+    fixture: &Fixture,
+    sql: &str,
+    pipelined: bool,
+    routed: bool,
+) -> (Vec<Value>, bool, i64) {
+    let ctx = fixture
+        .ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"], "chunk_rows":1024}))
+        .with_tiforth_enabled(routed)
+        .with_pipelined_window_exec(pipelined);
+    let memory = ctx.statement_memory();
+    // Recorded, each grant is charged alone: the peak holds none of the
+    // bytes a thread charges ahead (`tidb-tiforth-statement`, `Lane`).
+    tidb_tiforth_statement::host_parity_record_grants(&memory);
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let _ = tidb_tiforth_statement::host_parity_take_grants(&memory);
+    let peak = memory.stmt_tracker().max_consumed();
+    memory.finish_statement();
+    let ran = events
+        .iter()
+        .any(|event| event.ends_with(" Window tiforth"));
+    (rows, ran, peak)
+}
+
+// The native window charges none of the chunks it fetches and holds, so its
+// tracked peak is its reader's; TiForth's is that and what the window holds.
+#[cfg(feature = "tiforth")]
+#[test]
+fn a_window_holds_a_few_pages_over_its_reader() {
+    let mut fixture = Fixture::new();
+    let rows = (0..9216).map(|i| format!("({},{i})", i / 3072));
+    fixture.setup(&json!({"id":"meters/window-peak","setup":[
+        "CREATE TABLE nw (g BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (g, id) CLUSTERED)",
+        insert("nw", rows)]}));
+    let sql =
+        "SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM nw ORDER BY g, id";
+    for pipelined in [true, false] {
+        let (rows, ran, peak) = window_peak(&fixture, sql, pipelined, true);
+        let (native_rows, native_ran, native_peak) = window_peak(&fixture, sql, pipelined, false);
+        assert_eq!((ran, native_ran), (true, false));
+        assert_eq!(rows, native_rows, "pipelined {pipelined}");
+        println!("WINDOW_PEAK pipelined={pipelined} tiforth={peak} native={native_peak}");
+        // Two BIGINT columns of 1024 rows, in and out, are 40 KiB.
+        assert!(
+            peak - native_peak < 4 * 40 * 1024,
+            "pipelined {pipelined}: {peak} against {native_peak}"
+        );
+    }
+}
+
+/// Asserts that `run`, of a statement with one Shuffle, opened it and the
+/// `worker` below it once each in TiForth, or natively, where each of the
+/// Shuffle's workers opens its own.
+#[cfg(feature = "tiforth")]
+fn assert_shuffle(run: &ShuffleRun, worker: &str, native: bool, at: &str) {
+    let opened = |node: &str| run.opened("open_plan ", node);
+    let engine = if native { "native" } else { "tiforth" };
+    let other = if native { " tiforth" } else { " native" };
+    let workers = if native { run.concurrency } else { 1 };
+    assert_eq!(opened(other), 0, "{at}: {:#?}", run.events);
+    let shuffles = opened(&format!(" Shuffle {engine}"));
+    let below = opened(&format!(" {worker} {engine}"));
+    assert_eq!((shuffles, below), (1, workers), "{at}: {:#?}", run.events);
+}
+
+// A Shuffle and its workers run in TiForth across frame and spill settings,
+// with a window or a StreamAgg in them.
+#[cfg(feature = "tiforth")]
+#[test]
+fn shuffle_window_and_stream_agg_worker_roots() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let fixture = shuffle_window_fixture("meters/shuffle-window-roots");
+    for (name, sql, ordered, spill) in [
+        ("rank", "SELECT g, ord, RANK() OVER (PARTITION BY g ORDER BY ord) AS r FROM pw ORDER BY ord, g", true, false),
+        ("no_outer_sort", "SELECT g, ord, JSON_ARRAYAGG(v) OVER (PARTITION BY g ORDER BY ord ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) AS j FROM pw", false, false),
+        ("spill_enabled", SHUFFLE_WINDOW_SQL, true, true),
+    ] {
+        let routed = shuffle_run(&fixture, sql, (4, 1), None, spill);
+        let native = shuffle_run_on(&fixture, sql, (4, 1), None, spill, true);
+        assert_eq!((routed.concurrency, native.concurrency), (4, 4), "{name}");
+        assert_shuffle(&routed, "Window", false, name);
+        assert_shuffle(&native, "Window", true, name);
+        let (mut rows, mut expected) = (routed.rows.clone(), native.rows.clone());
+        if !ordered {
+            rows.sort();
+            expected.sort();
+        }
+        assert_eq!(rows.len(), 1000, "{name}");
+        assert_eq!(rows, expected, "{name}");
+    }
+    // Compare with the statement's result without a Shuffle.
+    let mut fixture = Fixture::new();
+    let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
+    fixture.setup(&json!({"id":"meters/shuffle-stream-agg-ordered","setup":[
+        "CREATE TABLE p (id BIGINT NULL, k BIGINT NULL, v BIGINT NULL)", insert("p", rows)]}));
+    let sql =
+        "SELECT /*+ STREAM_AGG() */ k, COUNT(v), SUM(v) FROM p GROUP BY k ORDER BY COUNT(v), k";
+    let routed = shuffle_run(&fixture, sql, (1, 4), None, false);
+    assert_eq!(routed.concurrency, 4);
+    assert_shuffle(&routed, "StreamAgg", false, sql);
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "spill":true}));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    collect_query(
+        sql,
+        &fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
+    ctx.statement_memory().finish_statement();
+    let serial: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+    assert_eq!(serial.len(), 37);
+    assert_eq!(routed.rows, serial);
+}
+
+// Test both the planned width and the planner's NDV cap, simulated by
+// lowering the concurrency in the physical plan.
+#[cfg(feature = "tiforth")]
+#[test]
+fn shuffle_windows_match_native() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let fixture = shuffle_window_fixture("meters/shuffle-window-widths");
+    for (window, cap) in [(2, None), (4, None), (5, None), (5, Some(2)), (5, Some(3))] {
+        let routed = shuffle_run(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, false);
+        let native = shuffle_run_on(&fixture, SHUFFLE_WINDOW_SQL, (window, 1), cap, false, true);
+        let width = cap.unwrap_or(window);
+        let at = format!("window concurrency {window}, planned width {width}");
+        for run in [&routed, &native] {
+            assert_eq!(run.concurrency, width, "{at}");
+            let id = run.shuffle.expect("planned Shuffle");
+            let info = run.shuffle_info.as_deref().unwrap_or_default();
+            assert!(
+                info.contains(&format!("ShuffleConcurrency:{width}")),
+                "{at}: {info}"
+            );
+            assert_eq!(run.act_rows, (1000, 1000), "{at}");
+        }
+        // The native Shuffle has no memory tracker.
+        let id = native.shuffle.expect("planned Shuffle");
+        assert!(
+            native.trackers.iter().all(|(label, _)| *label != id),
+            "{at}"
+        );
+        assert_shuffle(&routed, "Window", false, &at);
+        assert_shuffle(&native, "Window", true, &at);
+        assert_eq!(routed.rows.len(), 1000, "{at}");
+        assert_eq!(routed.rows, native.rows, "{at}");
+        assert_eq!(routed.l2, native.l2, "{at}");
+        assert_eq!(routed.l3, native.l3, "{at}");
+    }
+}
+
+// HashJoin's native reads go through the same `Source::read`, which counts
+// them toward no executor's Next, wherever the read step runs. Since B2 PR4
+// the join charges its own reads to its Next as the native join does (V1:
+// every build and probe row; V2: every build row and the probe's first
+// chunk; `SqlHashJoin::next`), so its units equal native's, V1 and V2.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let lhs = (0..1000).map(|i| format!("({i},{})", (i * 7) % 211 - 100));
+    let rhs = (0..700).map(|i| format!("({i},{})", (i * 11) % 197 - 90));
+    fixture.setup(&json!({"id":"meters/hashjoin-units","setup":[
+        "CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
+        "CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)",
+        insert("lhs", lhs), insert("rhs", rhs)]}));
+    let cases = route_units(
+        &fixture,
+        "HashJoin tiforth",
+        &[("reordered", HASHJOIN_REORDERED), ("direct", JOINED)],
+        &[],
+        json!({}),
+    );
+    // The same units as the native join, V2 (the fixture's) and V1.
+    for (name, sql) in [("reordered", HASHJOIN_REORDERED), ("direct", JOINED)] {
+        let native = one_join_units(&fixture, sql, true, true);
+        assert_eq!(
+            cases[name]["executor_l2"], native,
+            "{name}: route V2 against native"
+        );
+        let route = one_join_units(&fixture, sql, false, false);
+        let native = one_join_units(&fixture, sql, false, true);
+        assert_eq!(route, native, "{name}: route V1 against native");
+    }
+}
+
+#[cfg(feature = "tiforth")]
+const HASHJOIN_REORDERED: &str = "SELECT /*+ HASH_JOIN(l,r) */ r.id AS rid, l.k AS lk, l.id AS lid, r.k AS rk FROM lhs l JOIN rhs r ON l.k = r.k";
+
+/// `route_units`' statement at one join worker, V2 or V1, on the route or
+/// (`native`) on the native join: its executor units.
+#[cfg(feature = "tiforth")]
+fn one_join_units(fixture: &Fixture, sql: &str, v2: bool, native: bool) -> Value {
+    let metrics = Arc::new(RUV2Metrics::new());
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let mut env = ctx.optimizer_cost_env().clone();
+    env.session.hash_join_concurrency = 1.0;
+    env.session.use_hash_join_v2 = v2;
+    let ctx = super::natively(ctx, native)
+        .with_optimizer_cost_env(env)
+        .with_ruv2_metrics(Some(metrics.clone()));
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    let outcome = collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    ctx.statement_memory().finish_statement();
+    assert!(outcome.is_ok(), "{sql}: {:?}", outcome.err());
+    let routed = events
+        .iter()
+        .any(|event| node_of(event).ends_with(" HashJoin tiforth"));
+    assert_eq!(routed, !native, "{sql}: {events:?}");
+    executor_units(&metrics, "l2")
+}
+
+/// One HashJoin statement of the B2 PR4 route tests: on the route or
+/// (`native`) on the native join, at join concurrency `workers`, V2 or V1.
+#[cfg(feature = "tiforth")]
+struct Joined {
+    rows: Vec<Value>,
+    chunks: Vec<usize>,
+    events: Vec<String>,
+    units: Value,
+    error: Option<u16>,
+    peak: i64,
+    disk_peak: i64,
+}
+
+#[cfg(feature = "tiforth")]
+impl Joined {
+    fn routed(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| node_of(event).ends_with(" HashJoin tiforth"))
+    }
+
+    fn event(&self, prefix: &str) -> Option<&str> {
+        self.events
+            .iter()
+            .find(|event| event.starts_with(prefix))
+            .map(String::as_str)
+    }
+
+    /// A `key=value` field of the first event with `prefix`.
+    fn field(&self, prefix: &str, key: &str) -> Option<u64> {
+        let key = format!("{key}=");
+        self.event(prefix)?
+            .split(' ')
+            .find_map(|field| field.strip_prefix(key.as_str()))
+            .map(|value| value.parse().unwrap())
+    }
+
+    fn sorted_rows(&self) -> Vec<Value> {
+        let mut rows = self.rows.clone();
+        rows.sort_by_cached_key(Value::to_string);
+        rows
+    }
+}
+
+#[cfg(feature = "tiforth")]
+const JOINED: &str = "SELECT /*+ HASH_JOIN(l,r) */ * FROM lhs l JOIN rhs r ON l.k = r.k";
+#[cfg(feature = "tiforth")]
+const JOINED_MAX_CHUNK: usize = 1024;
+
+#[cfg(feature = "tiforth")]
+fn joined(
+    fixture: &Fixture,
+    workers: usize,
+    v2: bool,
+    quota: i64,
+    oom: tidb_vardef::OomAction,
+    native: bool,
+) -> Joined {
+    let (ctx, metrics) = joined_ctx(fixture, workers, v2, quota, oom);
+    let ctx = super::natively(ctx, native);
+    let memory = ctx.statement_memory();
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    let outcome = collect_query(
+        JOINED,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let peak = memory.stmt_tracker().max_consumed();
+    let disk_peak = memory.stmt_disk_tracker().max_consumed();
+    memory.finish_statement();
+    let joined = Joined {
+        rows,
+        chunks,
+        events,
+        units: executor_units(&metrics, "l2"),
+        error: outcome.err().map(|error| error.to_mysql_error().code),
+        peak,
+        disk_peak,
+    };
+    assert_eq!(joined.routed(), !native, "{:#?}", joined.events);
+    joined
+}
+
+/// `JOINED`'s statement at join concurrency `workers`, V2 or V1, metered.
+#[cfg(feature = "tiforth")]
+fn joined_ctx(
+    fixture: &Fixture,
+    workers: usize,
+    v2: bool,
+    quota: i64,
+    oom: tidb_vardef::OomAction,
+) -> (crate::StmtContext, Arc<RUV2Metrics>) {
+    let metrics = Arc::new(RUV2Metrics::new());
+    // Temporary storage on, as TiDB's default: the route binds its spill.
+    fixture.session.configure(quota, oom, false);
+    let spec = json!({"spill":true, "chunk_rows":32, "max_chunk_rows":JOINED_MAX_CHUNK});
+    let ctx = super::statement(&fixture.store, &spec, fixture.session.statement(), false);
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let mut env = ctx.optimizer_cost_env().clone();
+    env.session.hash_join_concurrency = workers as f64;
+    env.session.use_hash_join_v2 = v2;
+    let ctx = ctx
+        .with_optimizer_cost_env(env)
+        .with_ruv2_metrics(Some(metrics.clone()));
+    (ctx, metrics)
+}
+
+/// With its own temporary storage. `dense`: `lhs` and `rhs` (24000 rows
+/// each) with the same unique keys, so every probe row finds exactly one
+/// build row. Otherwise probe `lhs` (24000 rows) against a unique build
+/// `rhs` (6000 rows): about half the probe rows find their one build row,
+/// some probe keys are NULL.
+#[cfg(feature = "tiforth")]
+fn joined_fixture(id: &str, dense: bool) -> (Fixture, tempfile::TempDir) {
+    let mut setup = vec![];
+    for part in 0..24 {
+        let rows = (part * 1000..(part + 1) * 1000).map(|i: i64| match dense {
+            true => format!("({i},{})", (i * 7919) % 24000),
+            false if i % 101 == 0 => format!("({i},NULL)"),
+            false => format!("({i},{})", (i * 7919) % 12011),
+        });
+        setup.push(json!(insert("lhs", rows)));
+    }
+    for part in 0..if dense { 24 } else { 6 } {
+        let rows = (part * 1000..(part + 1) * 1000).map(|i: i64| match dense {
+            true => format!("({i},{})", (i * 13) % 24000),
+            false => format!("({i},{})", 2 * i),
+        });
+        setup.push(json!(insert("rhs", rows)));
+    }
+    joined_tables(id, setup)
+}
+
+/// `lhs` and `rhs` filled by `inserts`, with their own temporary storage.
+#[cfg(feature = "tiforth")]
+fn joined_tables(id: &str, inserts: Vec<Value>) -> (Fixture, tempfile::TempDir) {
+    use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    fixture.session.set_spill_storage(Arc::new(
+        SpillStorage::open(SpillStorageSpec {
+            path: dir.path().into(),
+            quota_bytes: -1,
+            encryption: SpillEncryptionMethod::Plaintext,
+        })
+        .unwrap(),
+    ));
+    let mut setup = vec![
+        json!("CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)"),
+        json!("CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)"),
+    ];
+    setup.extend(inserts);
+    fixture.setup(&json!({"id": id, "setup": setup}));
+    (fixture, dir)
+}
+
+/// Duplicate build keys: probe `lhs` (24000 rows, keys 0..4000, some NULL)
+/// against `rhs` (3000 rows, keys 0..1000 three times each): a quarter of
+/// the probe rows find three build rows each.
+#[cfg(feature = "tiforth")]
+fn joined_duplicate_keys_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
+    let mut setup = vec![];
+    for part in 0..24 {
+        let rows = (part * 1000..(part + 1) * 1000).map(|i: i64| match i % 101 {
+            0 => format!("({i},NULL)"),
+            _ => format!("({i},{})", (i * 7919) % 4000),
+        });
+        setup.push(json!(insert("lhs", rows)));
+    }
+    for part in 0..3 {
+        let rows =
+            (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},{})", (i * 7) % 1000));
+        setup.push(json!(insert("rhs", rows)));
+    }
+    joined_tables(id, setup)
+}
+
+/// The tidb-hashjoin replay's input (`input.json`: `lhs` 97 rows, `rhs`
+/// 113 rows, ids from 1, keys -6..6 and NULL): every build key repeats.
+#[cfg(feature = "tiforth")]
+fn joined_replay_fixture(id: &str) -> (Fixture, tempfile::TempDir) {
+    const LHS: [Option<i64>; 97] = [
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        None,
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        None,
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        None,
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        None,
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        None,
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        None,
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        None,
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+        None,
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        Some(2),
+        Some(-6),
+        Some(-1),
+        Some(4),
+        None,
+        Some(1),
+        Some(6),
+        Some(-2),
+        Some(3),
+        Some(-5),
+        Some(0),
+        Some(5),
+        Some(-3),
+        None,
+        Some(-6),
+        Some(-1),
+        Some(4),
+        Some(-4),
+        Some(1),
+        Some(6),
+        Some(-2),
+    ];
+    const RHS: [Option<i64>; 113] = [
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        None,
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        None,
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        None,
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        None,
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        None,
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        None,
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        Some(-1),
+        Some(6),
+        None,
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        Some(-2),
+        Some(5),
+        None,
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        Some(-3),
+        Some(4),
+        None,
+        Some(5),
+        Some(-1),
+        Some(6),
+        Some(0),
+        Some(-6),
+        Some(1),
+        Some(-5),
+        Some(2),
+        Some(-4),
+        Some(3),
+        None,
+        Some(4),
+        Some(-2),
+        Some(5),
+    ];
+    let rows = |keys: &[Option<i64>]| {
+        keys.iter()
+            .zip(1..)
+            .map(|(k, i): (&Option<i64>, i64)| match k {
+                Some(k) => format!("({i},{k})"),
+                None => format!("({i},NULL)"),
+            })
+            .collect::<Vec<_>>()
+    };
+    joined_tables(
+        id,
+        vec![
+            json!(insert("lhs", rows(&LHS).into_iter())),
+            json!(insert("rhs", rows(&RHS).into_iter())),
+        ],
+    )
+}
+
+/// #refine:#49 B2 PR4: the HashJoin route at the native join's workers.
+/// V1 (`tidb_hash_join_version=legacy`) builds in one task and probes in
+/// `concurrency` tasks; V2 builds and probes in `concurrency` tasks. The rows
+/// equal native's as a multiset: a join's rows have no order in SQL, and the
+/// route keeps none where V1 does (#refine:#202). Both fill the parent's
+/// chunk (`RunOptions::fill`), and the join is metered as the native join it
+/// replaces.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_at_native_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    use tidb_vardef::OomAction::Cancel;
+    let tasks_line = "TiForth experimental SQL HashJoin tasks ";
+    let mut observed = vec![];
+    let fixtures = [
+        ("dense true", joined_fixture("hashjoin_tasks/dense", true)),
+        (
+            "dense false",
+            joined_fixture("hashjoin_tasks/sparse", false),
+        ),
+        (
+            "duplicate build keys",
+            joined_duplicate_keys_fixture("hashjoin_tasks/duplicates"),
+        ),
+    ];
+    for (rows, (fixture, _dir)) in &fixtures {
+        for (workers, v2) in [(4, false), (3, false), (4, true), (3, true)] {
+            let native = joined(fixture, workers, v2, NORMAL_QUOTA, Cancel, true);
+            let route = joined(fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
+            let at = format!("V{} at {workers} {rows}", if v2 { 2 } else { 1 });
+            assert!(
+                native.error.is_none() && !native.rows.is_empty(),
+                "{at}: {:?}",
+                native.error
+            );
+            assert!(route.error.is_none(), "{at}: {:?}", route.error);
+            assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
+            assert_eq!(
+                route.field(tasks_line, "tasks"),
+                Some(workers as u64),
+                "{:#?}",
+                route.events
+            );
+            assert_eq!(
+                route.field(tasks_line, "build_tasks"),
+                v2.then_some(workers as u64),
+                "{:#?}",
+                route.events
+            );
+            // The RU units are native's, region and counts: V1 charges every
+            // build and probe row it read, V2 every build row and the probe's
+            // first chunk.
+            let region = if v2 {
+                "HashJoinV2Exec"
+            } else {
+                "HashJoinV1Exec"
+            };
+            assert!(native.units.get(region).is_some(), "{}", native.units);
+            assert_eq!(route.units, native.units, "{at}");
+            if rows.starts_with("dense") {
+                observed.push((at, route.chunks.clone(), native.chunks.clone()));
+            }
+        }
+    }
+    // Chunks: the route fills the parent's chunk across its tasks' pages.
+    // Where each probe input's output is a full chunk (dense), native V1
+    // and V2 hand the parent the same full chunks. Native V1 coalesces
+    // whole worker outputs into the parent's chunk, so outputs of about
+    // half a chunk (sparse) go one per chunk there; native V2's workers
+    // send full chunks and each its last partial one.
+    for (at, route, native) in &observed {
+        let rows: usize = route.iter().sum();
+        let full = rows.div_ceil(JOINED_MAX_CHUNK);
+        assert_eq!(route.len(), full, "{at}: {route:?} native {native:?}");
+        assert!(
+            route
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|&rows| rows == JOINED_MAX_CHUNK),
+            "{at}: {route:?}"
+        );
+        if at.contains("dense true") {
+            assert_eq!(
+                route.len(),
+                native.len(),
+                "{at}: {route:?} native {native:?}"
+            );
+        } else {
+            assert!(native.len() >= full, "{at}: {route:?} native {native:?}");
+        }
+    }
+    println!("chunks (route, native): {observed:?}");
+}
+
+/// #refine:#49 B2 PR4: the route's RU units equal the native join's at one
+/// and two workers too (`hashjoin_route_at_native_workers` compares three
+/// and four), V1 and V2: V1 charges B+P+O to the join, V2 B+F+O (F: the
+/// probe reader's first chunk).
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_units_at_native_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    use tidb_vardef::OomAction::Cancel;
+    let mut observed = vec![];
+    for dense in [false, true] {
+        let (fixture, _dir) = joined_fixture("hashjoin_tasks/units", dense);
+        for workers in [1, 2] {
+            for v2 in [false, true] {
+                let at = format!("V{} at {workers} dense {dense}", if v2 { 2 } else { 1 });
+                let native = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, true);
+                let route = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
+                assert!(
+                    native.error.is_none() && route.error.is_none(),
+                    "{at}: {:?} {:?}",
+                    native.error,
+                    route.error
+                );
+                assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
+                let region = if v2 {
+                    "HashJoinV2Exec"
+                } else {
+                    "HashJoinV1Exec"
+                };
+                assert!(native.units.get(region).is_some(), "{at}: {}", native.units);
+                assert_eq!(route.units, native.units, "{at}");
+                observed.push((at, route.units));
+            }
+        }
+    }
+    println!("units: {observed:?}");
+}
+
+/// #refine:#49 B2 PR4, #refine:#202: an empty build side (every build key
+/// NULL, so its reader returns no row). Go reads the probe's first chunk F
+/// before it sees the empty build, V1 and V2 alike, and an inner join then
+/// reads no more: so do the TiForth join, whose units equal native V2's, and
+/// native V2. Native V1 reads no probe row, which is not Go's: the TiForth
+/// join's V1 units are F where native's are 0. Everything else is equal.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_empty_build_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    use tidb_vardef::OomAction::Cancel;
+    let dir = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::new();
+    fixture.session.set_spill_storage(Arc::new(
+        tidb_spill_storage::SpillStorage::open(tidb_spill_storage::SpillStorageSpec {
+            path: dir.path().into(),
+            quota_bytes: -1,
+            encryption: tidb_spill_storage::SpillEncryptionMethod::Plaintext,
+        })
+        .unwrap(),
+    ));
+    let mut setup = vec![
+        json!("CREATE TABLE lhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)"),
+        json!("CREATE TABLE rhs (id BIGINT NOT NULL PRIMARY KEY, k BIGINT NULL)"),
+    ];
+    for part in 0..24 {
+        // No NULL probe key: the probe reader's chunks are full.
+        let rows =
+            (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},{})", (i * 7919) % 24000));
+        setup.push(json!(insert("lhs", rows)));
+    }
+    for part in 0..6 {
+        let rows = (part * 1000..(part + 1) * 1000).map(|i: i64| format!("({i},NULL)"));
+        setup.push(json!(insert("rhs", rows)));
+    }
+    fixture.setup(&json!({"id": "hashjoin_tasks/empty_build", "setup": setup}));
+    let mut observed = vec![];
+    for workers in [1, 4] {
+        for v2 in [false, true] {
+            let at = format!("V{} at {workers}", if v2 { 2 } else { 1 });
+            let region = if v2 {
+                "HashJoinV2Exec"
+            } else {
+                "HashJoinV1Exec"
+            };
+            let native = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, true);
+            let route = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
+            assert!(
+                native.error.is_none() && route.error.is_none(),
+                "{at}: {:?} {:?}",
+                native.error,
+                route.error
+            );
+            assert!(native.rows.is_empty() && route.rows.is_empty(), "{at}");
+            let units = |joined: &Joined, label: &str| {
+                joined.units.get(label).and_then(Value::as_u64).unwrap_or(0)
+            };
+            let (native_join, native_reader) = (
+                units(&native, region),
+                units(&native, "TableReaderExecutor"),
+            );
+            let (route_join, route_reader) =
+                (units(&route, region), units(&route, "TableReaderExecutor"));
+            let shown = format!("{at}: native {} route {}", native.units, route.units);
+            // F: the first probe chunk, at most one reader chunk.
+            assert!(
+                (1..=JOINED_MAX_CHUNK as u64).contains(&route_join),
+                "{shown}"
+            );
+            assert_eq!(route_reader, route_join, "{shown}");
+            let native_first = if v2 { route_join } else { 0 };
+            assert_eq!(
+                (native_join, native_reader),
+                (native_first, native_first),
+                "{shown}"
+            );
+            let rest = |joined: &Joined| {
+                let mut units = joined.units.as_object().unwrap().clone();
+                units.remove(region);
+                units.remove("TableReaderExecutor");
+                units
+            };
+            assert_eq!(rest(&route), rest(&native), "{shown}");
+            observed.push(shown);
+        }
+    }
+    println!("empty build units: {observed:#?}");
+    drop(fixture);
+}
+
+/// `JOINED` stopped by a KILL after its first `chunks` chunks: the rows
+/// delivered and the executor units.
+#[cfg(feature = "tiforth")]
+fn joined_killed(
+    fixture: &Fixture,
+    workers: usize,
+    v2: bool,
+    native: bool,
+    chunks: usize,
+) -> (usize, Value) {
+    let (ctx, metrics) = joined_ctx(
+        fixture,
+        workers,
+        v2,
+        NORMAL_QUOTA,
+        tidb_vardef::OomAction::Cancel,
+    );
+    let ctx = super::natively(ctx, native);
+    let memory = ctx.statement_memory();
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let tidb_ast::Stmt::Query(query) = ctx.parse(JOINED).unwrap() else {
+        panic!("not a SELECT");
+    };
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let mut rs = crate::driver::open_query_meta_stmt_with_physical(
+        &query,
+        None,
+        &fixture.catalog,
+        "test",
+        &ctx,
+    )
+    .unwrap();
+    let mut chunk = rs.new_chunk();
+    let mut delivered = 0;
+    for _ in 0..chunks {
+        rs.next(&mut chunk).unwrap();
+        assert!(chunk.num_rows() > 0);
+        delivered += chunk.num_rows();
+    }
+    memory
+        .sql_killer()
+        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+    let error = rs.next(&mut chunk).unwrap_err().to_mysql_error();
+    assert_eq!(error.code, 1317);
+    let _ = rs.finish();
+    drop(rs);
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    memory.sql_killer().reset();
+    memory.finish_statement();
+    let routed = events
+        .iter()
+        .any(|event| node_of(event).ends_with(" HashJoin tiforth"));
+    assert_eq!(routed, !native, "{events:#?}");
+    (delivered, executor_units(&metrics, "l2"))
+}
+
+/// #refine:#49 B2 PR4: V1 stopped by a KILL mid-probe. The join charges the
+/// reads finished before its last successful Next returned, so its units
+/// stay within native V1's read-ahead bound: B + the probe rows delivered
+/// (dense: one output row per probe row) + 4·T reader chunks
+/// (`PARALLEL_PROBE_MAX_BATCH` per probe worker, `join.rs`), plus the output.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_v1_kill_units_bound() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let (fixture, _dir) = joined_fixture("hashjoin_tasks/kill", true);
+    let build = 24000;
+    let mut observed = vec![];
+    for workers in [1, 2, 4] {
+        for chunks in [1, 3] {
+            let at = format!("V1 at {workers} killed after {chunks}");
+            let (delivered, route) = joined_killed(&fixture, workers, false, false, chunks);
+            let (native_delivered, native) = joined_killed(&fixture, workers, false, true, chunks);
+            // The join's units are its reads plus its output (the rows
+            // delivered; the killed Next charges nothing).
+            let reads = route["HashJoinV1Exec"].as_u64().unwrap() as usize - delivered;
+            let bound = build + delivered + 4 * workers * JOINED_MAX_CHUNK;
+            assert!(reads <= bound, "{at}: read {reads} > {bound} ({route})");
+            // The build was read and charged before the first row.
+            assert!(reads >= build + delivered, "{at}: read {reads} ({route})");
+            observed.push((at, delivered, route, native_delivered, native));
+        }
+    }
+    println!("killed (delivered, route units, native delivered, native units): {observed:?}");
+}
+
+/// #refine:#49 B2 PR4: V1 over several probe tasks whose build spills at a
+/// quota (the route asks for a build spill above half of it) answers native
+/// V1's rows, as a multiset. Under LOG, so that a quota low enough to spill
+/// the build fails neither run. Unique build keys (`dense`) and duplicate
+/// ones.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_v1_spill_at_native_workers() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    use tidb_vardef::OomAction::{Cancel, Log};
+    for (keys, (fixture, dir)) in [
+        ("unique", joined_fixture("hashjoin_tasks/spill", true)),
+        (
+            "duplicate",
+            joined_duplicate_keys_fixture("hashjoin_tasks/spill_duplicates"),
+        ),
+    ] {
+        let workers = 4;
+        let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
+        let resident = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
+        assert!(native.error.is_none() && resident.error.is_none());
+        assert_eq!(resident.disk_peak, 0, "{keys} build keys");
+        for tenths in [9, 5, 2] {
+            let quota = resident.peak * tenths / 10;
+            let route = joined(&fixture, workers, false, quota, Log, false);
+            let at = format!("{keys} build keys at quota {quota} of {}", resident.peak);
+            assert!(route.error.is_none(), "{at}: {:?}", route.error);
+            // The peak can be the probe's: only the lowest quota is sure to
+            // be less than twice what the build holds.
+            assert!(tenths > 2 || route.disk_peak > 0, "{at}: no spill");
+            assert_eq!(route.sorted_rows(), native.sorted_rows(), "{at}");
+        }
+        drop(fixture);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+}
+
+/// #refine:#49 B2 PR4: a build that keeps 4096 bytes, as in the
+/// tidb-hashjoin replay's partial arm, spills with no quota and no forced
+/// spill: on the replay's input, V1 at the replay's five probe tasks answers
+/// native V1's rows.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_v1_spill_target_partial() {
+    use tidb_vardef::OomAction::Cancel;
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let _test = crate::driver::JoinTest {
+        spill_target: std::num::NonZeroUsize::new(4096),
+        ..Default::default()
+    }
+    .begin();
+    let (fixture, dir) = joined_replay_fixture("hashjoin_tasks/spill_target");
+    let workers = 5;
+    let native = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, true);
+    assert!(native.error.is_none());
+    let route = joined(&fixture, workers, false, NORMAL_QUOTA, Cancel, false);
+    assert!(route.error.is_none(), "{:?}", route.error);
+    assert!(route.disk_peak > 0, "no spill");
+    assert_eq!(route.sorted_rows(), native.sorted_rows());
+    println!(
+        "{} rows, route disk peak {}",
+        route.rows.len(),
+        route.disk_peak
+    );
+    drop(fixture);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+/// #refine:#49 B2 PR4: the build-failure hook arms on TiForth's join build
+/// at every task count: V1 over several probe tasks, V2 over three tasks,
+/// and V2 over two tasks without temporary storage, the single BIGINT key
+/// shape that took the Fast path before TiForth #39 left one build.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_build_failure_on_both_paths() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let _test = crate::driver::JoinTest {
+        fail_build: true,
+        ..Default::default()
+    }
+    .begin();
+    let (fixture, _dir) = joined_fixture("hashjoin_tasks/fail_build", false);
+    for (workers, v2) in [(4, false), (3, true)] {
+        let route = joined(
+            &fixture,
+            workers,
+            v2,
+            NORMAL_QUOTA,
+            tidb_vardef::OomAction::Cancel,
+            false,
+        );
+        assert_eq!(
+            route.error,
+            Some(8175),
+            "{workers} tasks v2 {v2}: {:#?}",
+            route.events
+        );
+        assert!(route.rows.is_empty());
+    }
+    // V2 at two tasks without temporary storage.
+    let ctx_spec = json!({"quota":NORMAL_QUOTA, "spill":false, "chunk_rows":32, "max_chunk_rows":JOINED_MAX_CHUNK});
+    let ctx = fixture.ctx(&ctx_spec);
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let mut env = ctx.optimizer_cost_env().clone();
+    env.session.hash_join_concurrency = 2.0;
+    env.session.use_hash_join_v2 = true;
+    let ctx = ctx.with_optimizer_cost_env(env);
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    let outcome = collect_query(
+        JOINED,
+        &fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
+    ctx.statement_memory().finish_statement();
+    assert_eq!(
+        outcome.err().map(|error| error.to_mysql_error().code),
+        Some(8175),
+        "two tasks v2"
+    );
+}
+
+/// #refine:#49 B2 PR5 (reviewer note b): a failed join Next charges no
+/// join units, as Go's `exec.Next` (`executor.go`: it returns the error
+/// before it records) and `next_with_ruv2`. The build reads every build
+/// row, then its index's first grant is refused, which fails the first
+/// Next (8175): the readers' units count the rows they returned, the
+/// join's are 0, V1 and V2.
+#[cfg(feature = "tiforth")]
+#[test]
+fn hashjoin_route_failed_next_charges_no_join_units() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let _test = crate::driver::JoinTest {
+        fail_build: true,
+        ..Default::default()
+    }
+    .begin();
+    use tidb_vardef::OomAction::Cancel;
+    let (fixture, _dir) = joined_fixture("hashjoin_tasks/failed_next_units", false);
+    let units =
+        |joined: &Joined, label: &str| joined.units.get(label).and_then(Value::as_u64).unwrap_or(0);
+    for (workers, v2) in [(1, false), (4, false), (1, true), (3, true)] {
+        let at = format!("V{} at {workers}", if v2 { 2 } else { 1 });
+        let region = if v2 {
+            "HashJoinV2Exec"
+        } else {
+            "HashJoinV1Exec"
+        };
+        let route = joined(&fixture, workers, v2, NORMAL_QUOTA, Cancel, false);
+        assert_eq!(route.error, Some(8175), "{at}: {:#?}", route.events);
+        assert!(route.rows.is_empty(), "{at}");
+        let read = units(&route, "TableReaderExecutor");
+        // The build table (`rhs`): 6000 rows. The probe side's first chunk,
+        // 1030 rows, is read beside the build, as Go's fetcher reads it
+        // (`fetchProbeSideChunks`), and counts where that read ends before
+        // the build fails.
+        assert!([6000, 7030].contains(&read), "{at}: {}", route.units);
+        assert_eq!(units(&route, region), 0, "{at}: {}", route.units);
+        println!("failed Next {at}: {}", route.units);
+    }
+}
+
+/// One statement at projection concurrency `projection` (the executor's
+/// stays 1), on the fragment route or (`native`) on the native executors: what
+/// the writer received, the RUv2 executor units, the route's events and
+/// the executors' non-empty Next results on the writer's thread and in the
+/// route's steps, wherever they run.
+#[cfg(feature = "tiforth")]
+fn at_projection_concurrency(
+    fixture: &Fixture,
+    sql: &str,
+    projection: usize,
+    native: bool,
+) -> Value {
+    let metrics = Arc::new(RUV2Metrics::new());
+    let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":["lt","gt"]}));
+    use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+    let mut env = ctx.optimizer_cost_env().clone();
+    env.session.projection_concurrency = projection as f64;
+    // GET_LOCK waits through a cancellable acquisition, which the
+    // fixture's process-local lock service does not offer.
+    let locks = tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::new(Arc::new(
+        CancellableLocks(Default::default()),
+    ));
+    let ctx = ctx
+        .with_optimizer_cost_env(env)
+        .with_ruv2_metrics(Some(metrics.clone()))
+        .with_advisory_locks(locks);
+    let ctx = super::natively(ctx, native);
+    assert_eq!(
+        (ctx.executor_concurrency(), ctx.projection_concurrency()),
+        (1, projection)
+    );
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    crate::driver::record_next_rows(true);
+    let outcome = collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    );
+    let next_rows = crate::driver::record_next_rows(false);
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    ctx.statement_memory().finish_statement();
+    assert!(
+        outcome.is_ok(),
+        "{sql} at {projection}: {:?}",
+        outcome.err()
+    );
+    let warnings: Vec<Value> = ctx
+        .take_warnings()
+        .iter()
+        .map(|warning| json!([warning.level, warning.code(), warning.message()]))
+        .collect();
+    json!({"rows":rows, "chunks":chunks, "executor_l2":executor_units(&metrics, "l2"),
+           "events":events, "next_rows":next_rows, "warnings":warnings})
+}
+
+/// A process-local lock service that grants a free lock at once, also to
+/// a cancellable acquisition (GET_LOCK's).
+#[cfg(feature = "tiforth")]
+struct CancellableLocks(tidb_sessionctx::advisory_lock_state::LocalAdvisoryLockService);
+
+#[cfg(feature = "tiforth")]
+impl tidb_sessionctx::advisory_lock_state::AdvisoryLockService for CancellableLocks {
+    fn acquire(
+        &self,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Result<
+        Box<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockLease>,
+        tidb_sessionctx::advisory_lock_state::AdvisoryLockError,
+    > {
+        self.0.acquire(name, timeout)
+    }
+
+    fn acquire_cancellable(
+        &self,
+        name: &str,
+        _: std::time::Duration,
+        _: &tidb_txnkv::rpc::UnaryCancellation,
+    ) -> Result<
+        Box<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockLease>,
+        tidb_sessionctx::advisory_lock_state::AdvisoryLockError,
+    > {
+        self.0.acquire(name, std::time::Duration::ZERO)
+    }
+
+    fn is_used(&self, name: &str) -> bool {
+        self.0.is_used(name)
+    }
+}
+
+/// #refine:#49 B2 PR3 step C: the fragment route at the native ProjectionExec's
+/// workers. At projection concurrency 2 and 5 it runs that many tasks and
+/// hands the writer the native rows, in the native order and chunks, with
+/// the native RUv2 units: its Selection's rows are not lost or doubled
+/// across tasks. Under a LIMIT it reads no more than the native
+/// ProjectionExec. A projection that calls a session service stays native
+/// at several workers and takes the route at one.
+#[cfg(feature = "tiforth")]
+#[test]
+fn pull_route_at_native_concurrency() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let fixture = route_fixture("meters/pull-concurrency");
+    let events =
+        |site: &Value| -> Vec<String> { serde_json::from_value(site["events"].clone()).unwrap() };
+    let count = |site: &Value, needle: &str| {
+        events(site)
+            .iter()
+            .filter(|event| event.contains(needle))
+            .count()
+    };
+    // The child reads behind each output page of the route.
+    let page_reads = |site: &Value| -> Vec<u64> {
+        events(site)
+            .iter()
+            .filter(|event| event.starts_with("TiForth SQL ") && event.contains(" output "))
+            .filter_map(|event| {
+                event
+                    .split(' ')
+                    .find_map(|field| field.strip_prefix("reads="))
+            })
+            .map(|reads| reads.parse().unwrap())
+            .collect()
+    };
+    for (name, sql) in [
+        ("projection", "SELECT v + w, v FROM t"),
+        // A Projection that cannot report over a Selection.
+        ("filter_projection", "SELECT v, a < b, 1 FROM t WHERE a > 5"),
+        (
+            "filter_projection_full",
+            "SELECT w, a < b, 1 FROM t WHERE a < b",
+        ),
+        // An overflow may report.
+        ("selection_projection", "SELECT v + w FROM t WHERE a > 5"),
+        // TiForth's own cast: it asks no session service.
+        ("decimal_cast", "SELECT CAST(v AS DECIMAL(20,2)), w FROM t"),
+        ("limit", "SELECT v + w, v FROM t LIMIT 100"),
+    ] {
+        let serial = at_projection_concurrency(&fixture, sql, 1, false);
+        for projection in [2usize, 5] {
+            let at = format!("{name} at {projection}");
+            let native = at_projection_concurrency(&fixture, sql, projection, true);
+            let routed = at_projection_concurrency(&fixture, sql, projection, false);
+            assert_eq!(count(&native, "TiForth experimental SQL "), 0, "{at}");
+            assert!(
+                count(&routed, &format!(" tasks={projection}")) >= 1,
+                "{at} runs {projection} tasks: {:#?}",
+                events(&routed)
+            );
+            assert_eq!(routed["rows"], native["rows"], "{at}: rows");
+            assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
+            // The native chunks: a Projection over a native child returns
+            // that child's chunks, as the native ProjectionExec; the
+            // FilterProjection fills its chunk across the Selection's runs,
+            // as the native batched SelectionExec under it (#17).
+            assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
+            assert_eq!(serial["chunks"], native["chunks"], "{name} at 1: chunks");
+            let routed_reads = page_reads(&routed);
+            if matches!(name, "projection" | "decimal_cast" | "limit") {
+                // One page per child chunk; each task holds at most one
+                // page the writer has not taken (its end's read included).
+                for (page, reads) in routed_reads.iter().enumerate() {
+                    assert!(
+                        *reads as usize <= page + 1 + projection,
+                        "{at}: {routed_reads:?}"
+                    );
+                }
+            }
+            if name == "limit" {
+                let reads =
+                    |site: &Value| site["executor_l2"]["TableReaderExecutor"].as_i64().unwrap();
+                assert!(
+                    reads(&routed) <= reads(&native),
+                    "{at}: read {} rows, native {}",
+                    reads(&routed),
+                    reads(&native)
+                );
+                assert_eq!(
+                    routed["executor_l2"]["ProjectionExec"],
+                    native["executor_l2"]["ProjectionExec"],
+                    "{at}"
+                );
+            } else {
+                assert_eq!(routed["executor_l2"], native["executor_l2"], "{at}: units");
+            }
+        }
+    }
+    // Strings: lock names, and positions that warn (20 rows of `p`).
+    let warned = {
+        let mut fixture = Fixture::new();
+        let rows = (0..1000).map(|i| {
+            let p = if i % 50 == 7 {
+                format!("{i}x")
+            } else {
+                (i % 9).to_string()
+            };
+            format!("('a','{}','{p}',{i})", if i % 2 == 0 { "a" } else { "ba" })
+        });
+        fixture.setup(&json!({"id":"meters/pull-warnings","setup":[
+            "CREATE TABLE src (n VARCHAR(20), h VARCHAR(20), p VARCHAR(30), v BIGINT)", insert("src", rows)]}));
+        fixture
+    };
+    // A session service: GET_LOCK takes a lock and may suspend (its name
+    // from a column: the planner folds GET_LOCK of constants). TiForth
+    // evaluates such a projection on its first task only
+    // (`Projection::requires_ordered_lane`): it takes the route at one task
+    // whatever the native workers, with the native results.
+    let session = "SELECT GET_LOCK(n, 0), v FROM src";
+    for projection in [1usize, 2, 5] {
+        let at = format!("get_lock at {projection}");
+        let native = at_projection_concurrency(&warned, session, projection, true);
+        let routed = at_projection_concurrency(&warned, session, projection, false);
+        assert_eq!(routed["rows"], native["rows"], "{at}: rows");
+        assert_eq!(routed["chunks"], native["chunks"], "{at}: chunks");
+        assert_eq!(routed["warnings"], native["warnings"], "{at}: warnings");
+        let opened = count(&routed, "TiForth experimental SQL Projection opened ");
+        let tasks = count(&routed, " tasks=");
+        assert_eq!((opened, tasks), (1, 0), "{at}: {:#?}", events(&routed));
+    }
+    // Warnings at several tasks: the tasks report at once, so the
+    // statement's warnings are the native ones in no fixed order. Under
+    // the statement's warning cap they compare as a multiset; past it
+    // (every row warns), by count. The native ProjectionExec's workers
+    // report in no fixed order either.
+    for (name, sql, capped) in [
+        ("warnings", "SELECT LOCATE(n, h, p), v FROM src", false),
+        (
+            "warnings_every_row",
+            "SELECT LOCATE(n, h, h), v FROM src",
+            true,
+        ),
+    ] {
+        for projection in [2usize, 5] {
+            let at = format!("{name} at {projection}");
+            let native = at_projection_concurrency(&warned, sql, projection, true);
+            let routed = at_projection_concurrency(&warned, sql, projection, false);
+            assert!(
+                count(&routed, &format!(" tasks={projection}")) >= 1,
+                "{at}: {:#?}",
+                events(&routed)
+            );
+            assert_eq!(routed["rows"], native["rows"], "{at}: rows");
+            let sorted = |site: &Value| {
+                let mut warnings = site["warnings"].as_array().unwrap().clone();
+                warnings.sort_by_key(|warning| warning.to_string());
+                warnings
+            };
+            let (routed_warnings, native_warnings) = (sorted(&routed), sorted(&native));
+            assert!(!native_warnings.is_empty(), "{at}");
+            assert_eq!(
+                routed_warnings.len(),
+                native_warnings.len(),
+                "{at}: warning count"
+            );
+            if capped {
+                // One warning per row: past a cap the warnings kept depend
+                // on their order, the count does not.
+                if native_warnings.len() == 1000 {
+                    assert_eq!(
+                        routed_warnings, native_warnings,
+                        "{at}: warnings (none dropped)"
+                    );
+                }
+            } else {
+                assert_eq!(native_warnings.len(), 20, "{at}: under the cap");
+                assert_eq!(routed_warnings, native_warnings, "{at}: warnings");
+            }
+        }
+    }
+}
+
+/// #refine:#49 B2 PR3 (Colvin bbcc0a72, 2): reads under a LIMIT the
+/// TableReader does not take (a root Selection the coprocessor cannot
+/// evaluate, `lt`/`gt` blacklisted, lies between), at projection
+/// concurrency 2 and 5: the route reads no more rows than the native
+/// executors.
+#[cfg(feature = "tiforth")]
+#[test]
+fn route_limit_reads_at_native_concurrency() {
+    let fixture = route_fixture("meters/pull-limit");
+    let filtered = {
+        // About 10% of the rows pass `v < 100` (v = i * 7 % 1000).
+        let mut fixture = Fixture::new();
+        let rows = (0..10000).map(|i| format!("({i},{},{})", i % 1024, i * 7 % 1000));
+        fixture.setup(&json!({"id":"meters/pull-limit-filter","setup":[
+            "CREATE TABLE p (id BIGINT NULL, k BIGINT NULL, v BIGINT NULL)", insert("p", rows)]}));
+        fixture
+    };
+    for (name, fixture, sql) in [
+        (
+            "projection_limit_100",
+            &fixture,
+            "SELECT v + w, v FROM t WHERE a > 0 LIMIT 100",
+        ),
+        (
+            "projection_limit_40",
+            &fixture,
+            "SELECT v + w, v FROM t WHERE a > 0 LIMIT 40",
+        ),
+        (
+            "filter_projection_limit_100",
+            &fixture,
+            "SELECT w, a < b FROM t WHERE a > 0 LIMIT 100",
+        ),
+        (
+            "filter10_projection_limit_500",
+            &filtered,
+            "SELECT v + k, v FROM p WHERE v < 100 LIMIT 500",
+        ),
+        (
+            "filter10_filter_projection_limit_500",
+            &filtered,
+            "SELECT k, v < k FROM p WHERE v < 100 LIMIT 500",
+        ),
+    ] {
+        for projection in [2usize, 5] {
+            let at = format!("{name} at {projection}");
+            let native = at_projection_concurrency(fixture, sql, projection, true);
+            let routed = at_projection_concurrency(fixture, sql, projection, false);
+            assert_eq!(routed["rows"], native["rows"], "{at}: rows");
+            let rows = |site: &Value| {
+                site["executor_l2"]["TableReaderExecutor"]
+                    .as_i64()
+                    .unwrap_or(0)
+            };
+            // The native Limit lies under the Projection, and so under the
+            // route's read-ahead: it reads no row more than native.
+            assert!(
+                rows(&routed) <= rows(&native),
+                "{at}: read {} rows, native {}",
+                rows(&routed),
+                rows(&native)
+            );
+        }
+    }
+}
+
+// With `tidb_streamagg_concurrency` above 1 a StreamAgg over a Sort becomes
+// a Shuffle whose workers each run the StreamAgg and the Projection that
+// casts SUM's argument. In TiForth the Shuffle, its workers and the
+// Projection above it are one segment (`tiforth_shuffle_stream_agg_tests` has
+// the other shapes). At concurrency 1 the same statement has no Shuffle.
+#[cfg(feature = "tiforth")]
+#[test]
+fn shuffle_workers_run_in_tiforth() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let mut fixture = Fixture::new();
+    let rows = (0..2000).map(|i| format!("({i},{},{})", i % 37, i * 7 % 1000));
+    fixture.setup(&json!({"id":"meters/shuffle-workers","setup":[
+        "CREATE TABLE p (id BIGINT NULL, k BIGINT NULL, v BIGINT NULL)", insert("p", rows)]}));
+    let sql = "SELECT /*+ STREAM_AGG() */ k, COUNT(v), SUM(v) FROM p GROUP BY k";
+    let mut results = vec![];
+    for concurrency in [1usize, 4] {
+        let ctx = fixture.ctx(&json!({"quota":NORMAL_QUOTA, "chunk_rows":32}));
+        use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+        let mut env = ctx.optimizer_cost_env().clone();
+        env.session.shuffle_options.stream_agg_concurrency = concurrency;
+        let ctx = ctx.with_optimizer_cost_env(env);
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        collect_query(
+            sql,
+            &fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        )
+        .unwrap();
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        ctx.statement_memory().finish_statement();
+        let opened = |name: &str| {
+            events
+                .iter()
+                .filter(|event| event.starts_with("open_plan ") && event.contains(name))
+                .count()
+        };
+        assert_eq!(opened(" native"), 0, "{events:#?}");
+        let shuffles = usize::from(concurrency > 1);
+        assert_eq!(opened(" Shuffle tiforth in="), shuffles, "{events:#?}");
+        assert_eq!(opened(" StreamAgg tiforth in="), 1, "{events:#?}");
+        // The Projection above the aggregate roots the only segment.
+        let roots = events
+            .iter()
+            .filter(|event| event.starts_with("open_plan ") && event.ends_with(" tiforth"))
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(roots[..], [root] if root.ends_with(" Projection tiforth")),
+            "{events:#?}"
+        );
+        let mut rows = rows
+            .iter()
+            .map(|row| format!("{row:?}"))
+            .collect::<Vec<_>>();
+        rows.sort();
+        assert_eq!(rows.len(), 37);
+        results.push(rows);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// The keys of an `execution info` cell (`time:.., loops:.., cop_task:
+/// {num:..}`), a key inside braces after its outer key and a dot
+/// (`partial_worker.max`).
+#[cfg(feature = "tiforth")]
+fn execution_info_keys(info: &str) -> Vec<String> {
+    let (mut parts, mut depth, mut start) = (vec![], 0i32, 0);
+    for (at, byte) in info.bytes().enumerate() {
+        match byte {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(&info[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&info[start..]);
+    let mut keys = vec![];
+    for part in parts {
+        let (key, value) = part.split_once(':').unwrap_or((part, ""));
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        keys.push(key.to_owned());
+        if let Some(inner) = value
+            .trim()
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+        {
+            keys.extend(
+                execution_info_keys(inner)
+                    .into_iter()
+                    .map(|inner| format!("{key}.{inner}")),
+            );
+        }
+    }
+    keys
+}
+
+/// EXPLAIN ANALYZE of `sql` (`native`: on the native executors): each
+/// operator's id, task, actRows, execution info and memory, and the
+/// statement's events.
+#[cfg(feature = "tiforth")]
+fn analyzed(
+    fixture: &Fixture,
+    sql: &str,
+    native: bool,
+    workers: Workers,
+) -> (Vec<Value>, Vec<String>) {
+    let ctx = super::natively(route_stats_ctx(fixture, workers), native);
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("not a SELECT: {sql}");
+    };
+    let tidb_ast::QueryStmt::Select(select) = &*query else {
+        panic!("not a SELECT: {sql}");
+    };
+    let format = crate::ExplainFormat::parse("row").unwrap();
+    let ctx = ctx
+        .with_in_explain_stmt(true)
+        .with_in_explain_analyze_stmt(true)
+        .with_explain_format(format);
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (columns, rows) =
+        crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format).unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    ctx.statement_memory().finish_statement();
+    let slot = |name: &str| columns.iter().position(|(n, _)| n == name).unwrap();
+    let operators = rows
+        .iter()
+        .map(|row| {
+            let text = |name: &str| super::cell(&row[slot(name)]);
+            json!({"id":text("id"), "task":text("task"), "actRows":text("actRows"),
+                   "info":text("execution info"), "memory":text("memory")})
+        })
+        .collect();
+    (operators, events)
+}
+
+/// The slow log's plans of `sql` run as an ordinary statement in a session
+/// collecting execution info (`native`: on the native executors): the
+/// binary plan (`Binary_plan`) and the encoded plan (`Plan`), each as the
+/// operators' id, task, actRows, execution info and memory, and the
+/// statement's events. The plans are rendered from the published
+/// [`crate::PlanSource`] after the record set closed, as
+/// `log_slow_query` renders them.
+#[cfg(feature = "tiforth")]
+fn slow_log_plans(
+    fixture: &Fixture,
+    sql: &str,
+    native: bool,
+    workers: Workers,
+) -> (Vec<Value>, Vec<Value>, Vec<String>) {
+    let sink = Arc::new(std::sync::Mutex::new(crate::ProcessPlanInfo::default()));
+    let ctx = super::natively(route_stats_ctx(fixture, workers), native)
+        .with_executor_runtime_stats_source(Some(Arc::new(
+            tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
+        )))
+        .with_process_plan_info_sink(Arc::clone(&sink));
+    EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+    let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+    collect_query(
+        sql,
+        fixture,
+        &ctx,
+        false,
+        &mut fields,
+        &mut rows,
+        &mut chunks,
+    )
+    .unwrap();
+    let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+    let source = sink
+        .lock()
+        .unwrap()
+        .plan_source
+        .clone()
+        .expect("no plan source published");
+    let (encoded, binary) = source.render();
+    ctx.statement_memory().finish_statement();
+    // `row`: id, estRows, actRows, task, access object, execution info,
+    // operator info, memory, disk.
+    let binary = tidb_plancodec::decode_binary_plan_for_connection(&binary, "row", false)
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            assert_eq!(
+                row.len(),
+                9,
+                "{sql}: binary plan without runtime stats: {row:?}"
+            );
+            json!({"id":row[0], "task":row[3], "actRows":row[2], "info":row[5], "memory":row[7]})
+        })
+        .collect();
+    // depth, type_id, task, estRows, operator info, actRows, execution
+    // info, memory, disk.
+    let encoded =
+        String::from_utf8(tidb_plancodec::decompress(encoded.as_bytes()).unwrap()).unwrap();
+    let encoded = encoded
+        .lines()
+        .map(|line| {
+            let field: Vec<&str> = line.split('\t').collect();
+            assert_eq!(field.len(), 9, "{sql}: plan without runtime stats: {line}");
+            json!({"id":field[1], "task":field[2], "actRows":field[5], "info":field[6], "memory":field[7]})
+        })
+        .collect();
+    (binary, encoded, events)
+}
+
+/// `routed`'s operators against `native`'s, as #17 compares them: id,
+/// task and actRows equal, the same execution info keys and Concurrency,
+/// and memory `N/A` for the same operators, but for those of a Window and its
+/// Shuffle.
+#[cfg(feature = "tiforth")]
+fn assert_route_stats(at: &str, native: &[Value], routed: &[Value]) {
+    assert_eq!(native.len(), routed.len(), "{at}: {native:#?}\n{routed:#?}");
+    for (native, routed) in native.iter().zip(routed) {
+        let at = format!("{at} {}", native["id"]);
+        for column in ["id", "task", "actRows"] {
+            assert_eq!(routed[column], native[column], "{at}: {column}");
+        }
+        // A route root's `boundary` (its conversions) has no native counterpart.
+        let keys = |op: &Value| {
+            let mut keys = execution_info_keys(op["info"].as_str().unwrap());
+            keys.retain(|key| key != "boundary" && !key.starts_with("boundary."));
+            keys
+        };
+        assert!(
+            !native["info"].as_str().unwrap().contains("boundary:"),
+            "{at}: native {}",
+            native["info"]
+        );
+        assert_eq!(
+            keys(routed),
+            keys(native),
+            "{at}: execution info {} / {}",
+            routed["info"],
+            native["info"]
+        );
+        let concurrency = |op: &Value| {
+            op["info"]
+                .as_str()
+                .unwrap()
+                .split(", ")
+                .find(|part| part.starts_with("Concurrency:"))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            concurrency(routed),
+            concurrency(native),
+            "{at}: Concurrency"
+        );
+        let name = native["id"].as_str().unwrap();
+        let kind = name.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let kind = kind.split('_').next().unwrap();
+        // The encoded plan has the number of a type for its name.
+        let kind = kind.parse().map_or_else(
+            |_| kind.to_owned(),
+            tidb_plancodec::physical_id_to_type_string,
+        );
+        // Natively these have no memory tracker. TiForth charges one for the
+        // rows it holds there.
+        let untracked = ["Window", "Shuffle", "ShuffleReceiver"].contains(&kind.as_str());
+        if routed["memory"] == "N/A" || !untracked {
+            assert_eq!(
+                routed["memory"] == "N/A",
+                native["memory"] == "N/A",
+                "{at}: memory {} / {}",
+                routed["memory"],
+                native["memory"]
+            );
+        }
+    }
+}
+
+/// The statement context of [`route_runtime_stats_match_native`]'s cases.
+/// With a parallel HashAgg, COUNT is not pushed to the coprocessor either
+/// (Go `IsPushDownEnabled` of the aggregate's name), so the root HashAgg
+/// reads the table's rows itself.
+#[cfg(feature = "tiforth")]
+fn route_stats_ctx(fixture: &Fixture, workers: Workers) -> crate::StmtContext {
+    let ctx = |blacklist: Value| fixture.ctx(&json!({"quota":NORMAL_QUOTA, "blacklist":blacklist}));
+    match workers {
+        Workers::Default => ctx(json!(["lt", "gt"])),
+        Workers::HashAgg(partial, final_) => {
+            ctx(json!(["lt", "gt", "count"])).with_hashagg_concurrency_values(partial, final_)
+        }
+        Workers::Shuffle(workers) => {
+            use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
+            let ctx = ctx(json!(["lt", "gt"]));
+            let mut env = ctx.optimizer_cost_env().clone();
+            env.session.shuffle_options.window_concurrency = workers;
+            env.session.shuffle_options.stream_agg_concurrency = workers;
+            ctx.with_optimizer_cost_env(env)
+        }
+    }
+}
+
+/// The workers of a statement whose runtime stats are compared.
+#[cfg(feature = "tiforth")]
+#[derive(Clone, Copy)]
+enum Workers {
+    /// The test session's.
+    Default,
+    /// A parallel HashAgg's partial and final ones.
+    HashAgg(usize, usize),
+    /// Those of a Shuffle under a Window or a StreamAgg.
+    Shuffle(usize),
+}
+
+/// #17: with execution info collected (the default session), the TiForth
+/// routes are taken, and EXPLAIN ANALYZE takes them as ordinary execution
+/// does (R3). Each operator has the native id, task and actRows and the
+/// native execution info keys (R1); a routed Projection registers the
+/// native `Concurrency` (R2); an operator with a native memory tracker has
+/// one (R4). A HashAgg route that replaces a parallel native HashAgg
+/// registers its worker stats with the native keys (grouped, at HashAgg
+/// concurrency 4). The slow log's `Binary_plan` and `Plan` of the
+/// statement run ordinarily compare the same way. Loops, times and memory
+/// amounts may differ (listed in
+/// the adapter notes). Run with `TIDB_TIFORTH_ENABLED=on|off`; `TIFORTH_UNIT_ROUTE_STATS`
+/// names a file for the observations.
+#[cfg(feature = "tiforth")]
+#[test]
+#[ignore = "run with the route switches set"]
+fn route_runtime_stats_match_native() {
+    let enabled = match env::var("TIDB_TIFORTH_ENABLED").as_deref() {
+        Ok("on") => true,
+        Ok("off") => false,
+        other => panic!("expected TIDB_TIFORTH_ENABLED=on or off, got {other:?}"),
+    };
+    let fixture = route_fixture("meters/route-runtime-stats");
+    let mut cases = vec![
+        (
+            "projection",
+            "SELECT v + w, v FROM t",
+            true,
+            Workers::Default,
+        ),
+        (
+            "selection",
+            "SELECT v FROM t WHERE a > 5",
+            true,
+            Workers::Default,
+        ),
+        (
+            "filter_projection",
+            "SELECT v, a < b FROM t WHERE a > 5",
+            true,
+            Workers::Default,
+        ),
+        (
+            "selection_projection",
+            "SELECT v + w FROM t WHERE a > 5",
+            true,
+            Workers::Default,
+        ),
+        (
+            "limit",
+            "SELECT v, a < b FROM t WHERE a > 5 LIMIT 10",
+            true,
+            Workers::Default,
+        ),
+        // A parallel native HashAgg (4 partial and 4 final workers) over
+        // the TableScan: the enabled arm routes the COUNT.
+        (
+            "grouped_count_parallel",
+            "SELECT /*+ HASH_AGG() */ a AS a, COUNT(*) AS n FROM t GROUP BY a",
+            true,
+            Workers::HashAgg(4, 4),
+        ),
+        (
+            "sort",
+            "SELECT v, a FROM t ORDER BY w, v",
+            true,
+            Workers::Default,
+        ),
+        (
+            "topn",
+            "SELECT v, a FROM t ORDER BY w, v LIMIT 10",
+            true,
+            Workers::Default,
+        ),
+        (
+            "window",
+            "SELECT v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) FROM t",
+            true,
+            Workers::Default,
+        ),
+        (
+            "window_in_a_chain",
+            "SELECT v, SUM(w) OVER (PARTITION BY a ORDER BY v) + 1 AS s FROM t ORDER BY s, v",
+            true,
+            Workers::Default,
+        ),
+        // Each worker of the Shuffle has executors of its own.
+        (
+            "window_shuffle",
+            "SELECT v, ROW_NUMBER() OVER (PARTITION BY a ORDER BY v) FROM t",
+            true,
+            Workers::Shuffle(4),
+        ),
+        (
+            "stream_agg_shuffle",
+            "SELECT /*+ STREAM_AGG() */ a, COUNT(v), SUM(v) FROM t GROUP BY a",
+            true,
+            Workers::Shuffle(4),
+        ),
+    ];
+    // Whether the planner gives these the routed aggregate shape is not
+    // asserted: their stats are compared either way.
+    for (name, sql) in [
+        ("count", "SELECT COUNT(v) FROM t"),
+        ("grouped_count", "SELECT COUNT(v) FROM t GROUP BY a"),
+        (
+            "grouped_count_projection",
+            "SELECT COUNT(*), a FROM t GROUP BY a",
+        ),
+    ] {
+        cases.push((name, sql, false, Workers::Default));
+    }
+    // A route's trace lines, or a route executor's open.
+    let tiforth = |events: &[String]| {
+        events
+            .iter()
+            .any(|event| event.starts_with("TiForth") || event.ends_with(" tiforth"))
+    };
+    let mut observed = json!({});
+    for (name, sql, routed_shape, workers) in cases {
+        let (native, native_events) = analyzed(&fixture, sql, true, workers);
+        let (routed, routed_events) = analyzed(&fixture, sql, false, workers);
+        assert!(
+            !tiforth(&native_events),
+            "{name}: the native control took a route: {native_events:#?}"
+        );
+        if !enabled {
+            assert!(
+                !tiforth(&routed_events),
+                "{name}: a disabled statement took a route"
+            );
+        } else if routed_shape {
+            assert!(
+                tiforth(&routed_events),
+                "{name}: no route taken: {routed_events:#?}\nnative plan: {native:#?}"
+            );
+        }
+        if matches!(workers, Workers::Shuffle(_)) {
+            assert!(
+                native.iter().any(|op| op["info"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ShuffleConcurrency:4")),
+                "{name}: no Shuffle: {native:#?}"
+            );
+        }
+        if name == "grouped_count_parallel" {
+            // The case is the parallel HashAgg's: native registers its
+            // worker stats.
+            assert!(
+                native
+                    .iter()
+                    .any(|op| op["info"].as_str().unwrap().contains("partial_worker:{")),
+                "{name}: no parallel native HashAgg: {native:#?}"
+            );
+        }
+        assert_route_stats(&format!("{name} EXPLAIN ANALYZE"), &native, &routed);
+        // Ordinary execution in a session collecting execution info: the
+        // route EXPLAIN ANALYZE took, and the slow log's plans.
+        let (native_binary, native_plan, native_plain_events) =
+            slow_log_plans(&fixture, sql, true, workers);
+        let (binary, plan, plain_events) = slow_log_plans(&fixture, sql, false, workers);
+        assert!(
+            !tiforth(&native_plain_events),
+            "{name}: the native slow-log control took a route"
+        );
+        assert_eq!(
+            tiforth(&plain_events),
+            tiforth(&routed_events),
+            "{name}: EXPLAIN ANALYZE route"
+        );
+        assert_route_stats(
+            &format!("{name} slow-log Binary_plan"),
+            &native_binary,
+            &binary,
+        );
+        assert_route_stats(&format!("{name} slow-log Plan"), &native_plan, &plan);
+        // The slow log's binary plan is EXPLAIN ANALYZE's operators.
+        assert_eq!(
+            binary.len(),
+            routed.len(),
+            "{name}: {binary:#?}\n{routed:#?}"
+        );
+        for (binary, analyzed) in binary.iter().zip(&routed) {
+            assert_eq!(
+                (&binary["id"], &binary["task"]),
+                (&analyzed["id"], &analyzed["task"]),
+                "{name}"
+            );
+        }
+        observed[format!("{name}/slow_log")] = json!({"native_binary":native_binary, "binary":binary,
+                                                      "native_plan":native_plan, "plan":plan});
+        observed[name] = json!({"native":native, "routed":routed});
+    }
+    if let Ok(path) = env::var("TIFORTH_UNIT_ROUTE_STATS") {
+        fs::write(path, serde_json::to_vec_pretty(&observed).unwrap()).unwrap();
+    }
+}
+
+/// The plan ids of a plan's operators: the number after the last `_` of
+/// an id (`Projection_4`, `└─Selection_7`, or the encoded plan's `3_4`).
+#[cfg(feature = "tiforth")]
+fn plan_id(op: &Value) -> &str {
+    let id = op["id"].as_str().unwrap();
+    id.rsplit_once('_').map_or(id, |(_, id)| id)
+}
+
+/// The `loops` of the operators with plan ids `ids` (execution info), each
+/// present and with loops. The TableReader below a routed Selection has
+/// one loop fewer than the native one on every Selection route: the native
+/// SelectionExec asks its child again in the Next after the one that saw
+/// its end; the route reads it to its end once.
+#[cfg(feature = "tiforth")]
+fn plan_loops(at: &str, operators: &[Value], ids: &[String]) -> Vec<(String, String)> {
+    let loops: Vec<(String, String)> = operators
+        .iter()
+        .filter(|op| ids.iter().any(|id| id == plan_id(op)))
+        .map(|op| {
+            let info = op["info"].as_str().unwrap();
+            let loops = info
+                .split(", ")
+                .find_map(|part| part.strip_prefix("loops:"));
+            let loops = loops.unwrap_or_else(|| panic!("{at}: no loops in {op}"));
+            (plan_id(op).to_owned(), loops.to_owned())
+        })
+        .collect();
+    assert_eq!(
+        loops.len(),
+        ids.len(),
+        "{at}: operators {ids:?} in {operators:#?}"
+    );
+    loops
+}
+
+/// A fused Selection and Projection fills its parent's chunk across its
+/// survivor pages, as the native batched SelectionExec under the
+/// ProjectionExec it replaces fills it across child chunks (#17):
+/// isolated survivors are gathered per input chunk. Each Next returns
+/// the native rows, and the Selection's and the Projection's loops are the
+/// native ones.
+#[cfg(feature = "tiforth")]
+#[test]
+fn fused_filter_projection_fills_chunks_as_native() {
+    // An off node runs none of it on TiForth.
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let fixture = route_fixture("meters/fused-sparse");
+    // `a > 5` keeps the rows `i % 7 == 6` of every other 32-row block: 70
+    // survivors, no two adjacent.
+    let sql = "SELECT v, a < b, 1 FROM t WHERE a > 5";
+    let run = |native: bool, stats: bool| {
+        let ctx = super::natively(route_stats_ctx(&fixture, Workers::Default), native);
+        let ctx = if stats {
+            ctx.with_executor_runtime_stats_source(Some(Arc::new(
+                tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
+            )))
+        } else {
+            ctx
+        };
+        EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
+        let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
+        collect_query(
+            sql,
+            &fixture,
+            &ctx,
+            false,
+            &mut fields,
+            &mut rows,
+            &mut chunks,
+        )
+        .unwrap();
+        let events = EVENTS.with_borrow_mut(|events| events.take().unwrap());
+        ctx.statement_memory().finish_statement();
+        (rows, chunks, events)
+    };
+    for stats in [false, true] {
+        let (native_rows, native_chunks, _) = run(true, stats);
+        let (rows, chunks, events) = run(false, stats);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.starts_with("TiForth SQL FilterProjection")),
+            "stats={stats}: not the fused route: {events:#?}"
+        );
+        assert_eq!(native_chunks, [32, 32, 6], "stats={stats}: native chunks");
+        assert_eq!(chunks, native_chunks, "stats={stats}: chunks");
+        assert_eq!(rows, native_rows, "stats={stats}: rows");
+    }
+    let (native, _) = analyzed(&fixture, sql, true, Workers::Default);
+    let (routed, routed_events) = analyzed(&fixture, sql, false, Workers::Default);
+    assert!(
+        routed_events
+            .iter()
+            .any(|event| event.starts_with("TiForth SQL FilterProjection")),
+        "EXPLAIN ANALYZE: not the fused route: {routed_events:#?}"
+    );
+    assert_route_stats("fused sparse EXPLAIN ANALYZE", &native, &routed);
+    // The Projection's and the Selection's plan ids.
+    let ids: Vec<String> = native
+        .iter()
+        .filter(|op| {
+            let id = op["id"].as_str().unwrap();
+            id.contains("Projection_") || id.contains("Selection_")
+        })
+        .map(|op| plan_id(op).to_owned())
+        .collect();
+    assert_eq!(ids.len(), 2, "{native:#?}");
+    let loops = |at: &str, native: &[Value], routed: &[Value]| {
+        assert_eq!(
+            plan_loops(at, routed, &ids),
+            plan_loops(at, native, &ids),
+            "{at} loops"
+        );
+    };
+    loops("EXPLAIN ANALYZE", &native, &routed);
+    let (native_binary, native_plan, _) = slow_log_plans(&fixture, sql, true, Workers::Default);
+    let (binary, plan, _) = slow_log_plans(&fixture, sql, false, Workers::Default);
+    loops("slow-log Binary_plan", &native_binary, &binary);
+    loops("slow-log Plan", &native_plan, &plan);
+}
