@@ -1868,3 +1868,164 @@ fn zero_value_variable_column_reads_as_empty_bytes() {
     let column = Column::default();
     assert!(column.get_bytes(0).is_empty());
 }
+
+/// A starting column for the batch-append tests: fresh with `capacity`
+/// rows of room, holding `prior` rows (the scratch element left at the last
+/// value), or `prior` rows then reset, so stale bytes lie past its length.
+fn batch_start(field: FieldTypeCode, capacity: usize, prior: usize, reset: bool) -> Column {
+    let mut column = Column::new_column(&FieldType::new(field), capacity);
+    for row in 0..prior {
+        match (field, row % 3) {
+            (_, 2) => column.append_null(),
+            (FieldTypeCode::Float, _) => column.append_float32(row as f32 - 0.5),
+            (FieldTypeCode::VarString, _) => column.append_bytes(&vec![b'p'; row % 5]),
+            _ => column.append_int64(row as i64 * 7 - 3),
+        }
+    }
+    if reset {
+        column.reset();
+    }
+    column
+}
+
+/// `append_fixed_cells` and `append_var_cells` leave the column -- rows,
+/// null bitmap, offsets, the bytes of every cell including a NULL's, the
+/// scratch element and every capacity -- as the per-row appends do, from
+/// fresh, partly filled (mid-byte) and reset columns, under growth, with
+/// NULLs at any bit offset of the source bitmap, and on a frozen backing.
+#[test]
+fn batch_appends_match_row_appends() {
+    let mut rng = Rng(7);
+    for (capacity, prior, reset) in [
+        (32, 0, false),
+        (4, 0, false),
+        (32, 5, false),
+        (8, 13, false),
+        (16, 9, true),
+        (0, 0, false),
+    ] {
+        for rows in [0, 1, 7, 8, 9, 64, 600] {
+            for null_every in [0, 1, 2, 5] {
+                let shift = (rng.next_u64() % 13) as usize;
+                // Arrow validity at bit `shift`: one row in `null_every` NULL
+                // (1: a third at random; 0: no bitmap, every row valid).
+                let mut bits = vec![0u8; (shift + rows).div_ceil(8) + 1];
+                for row in 0..rows {
+                    let valid = match null_every {
+                        0 => true,
+                        1 => rng.next_u64() % 3 != 0,
+                        every => row % every != 1,
+                    };
+                    if valid {
+                        bits[(shift + row) / 8] |= 1 << ((shift + row) % 8);
+                    }
+                }
+                let valid = (null_every != 0).then_some((bits.as_slice(), shift));
+                let valid_at = |row: usize| valid.is_none_or(|(bits, at)| bit(bits, at + row));
+                let label = format!("{capacity}/{prior}/{reset} rows {rows} nulls {null_every}");
+
+                // 8-byte cells.
+                let values: Vec<i64> = (0..rows).map(|_| rng.int63() - (1 << 61)).collect();
+                let mut batch = batch_start(FieldTypeCode::LongLong, capacity, prior, reset);
+                let mut each = batch_start(FieldTypeCode::LongLong, capacity, prior, reset);
+                batch.append_fixed_cells(rows, valid, |cells| {
+                    for (cell, value) in cells.chunks_exact_mut(8).zip(&values) {
+                        cell.copy_from_slice(&value.to_ne_bytes());
+                    }
+                });
+                for (row, value) in values.iter().enumerate() {
+                    if valid_at(row) {
+                        each.append_int64(*value)
+                    } else {
+                        each.append_null()
+                    }
+                }
+                assert_eq!(batch, each, "i64 {label}");
+                assert_eq!(batch.memory_usage(), each.memory_usage(), "i64 {label}");
+                assert_eq!(
+                    batch.get_null_bitmap_cap(),
+                    each.get_null_bitmap_cap(),
+                    "i64 {label}"
+                );
+
+                // 4-byte cells.
+                let floats: Vec<f32> = (0..rows).map(|row| row as f32 * 1.5 - 9.0).collect();
+                let mut batch = batch_start(FieldTypeCode::Float, capacity, prior, reset);
+                let mut each = batch_start(FieldTypeCode::Float, capacity, prior, reset);
+                batch.append_fixed_cells(rows, valid, |cells| {
+                    for (cell, value) in cells.chunks_exact_mut(4).zip(&floats) {
+                        cell.copy_from_slice(&value.to_ne_bytes());
+                    }
+                });
+                for (row, value) in floats.iter().enumerate() {
+                    if valid_at(row) {
+                        each.append_float32(*value)
+                    } else {
+                        each.append_null()
+                    }
+                }
+                assert_eq!(batch, each, "f32 {label}");
+                assert_eq!(batch.memory_usage(), each.memory_usage(), "f32 {label}");
+
+                // Variable-length cells; a NULL's source bytes are skipped.
+                let mut offsets = vec![3i32];
+                let mut bytes = vec![b'z'; 3];
+                for row in 0..rows {
+                    let size = (rng.next_u64() % 11) as usize;
+                    bytes.extend((0..size).map(|i| (row + i) as u8));
+                    offsets.push(bytes.len() as i32);
+                }
+                for empty_nulls in [false, true] {
+                    let mut offsets = offsets.clone();
+                    let mut values = bytes.clone();
+                    if empty_nulls {
+                        // NULL slots of zero length: one contiguous copy.
+                        let (mut kept, mut ends) = (bytes[..3].to_vec(), vec![3i32]);
+                        for row in 0..rows {
+                            if valid_at(row) {
+                                kept.extend_from_slice(
+                                    &bytes[offsets[row] as usize..offsets[row + 1] as usize],
+                                );
+                            }
+                            ends.push(kept.len() as i32);
+                        }
+                        (offsets, values) = (ends, kept);
+                    }
+                    let mut batch = batch_start(FieldTypeCode::VarString, capacity, prior, reset);
+                    let mut each = batch_start(FieldTypeCode::VarString, capacity, prior, reset);
+                    batch.append_var_cells(&values, &offsets, valid);
+                    for row in 0..rows {
+                        if valid_at(row) {
+                            each.append_bytes(
+                                &values[offsets[row] as usize..offsets[row + 1] as usize],
+                            );
+                        } else {
+                            each.append_null();
+                        }
+                    }
+                    assert_eq!(batch, each, "bytes {label} empty NULLs {empty_nulls}");
+                    assert_eq!(batch.memory_usage(), each.memory_usage(), "bytes {label}");
+                    assert_eq!(
+                        batch.get_offset_cap(),
+                        each.get_offset_cap(),
+                        "bytes {label}"
+                    );
+                }
+            }
+        }
+    }
+    // A frozen backing takes the per-row appends' copy-on-write path.
+    let mut frozen = Column::new_column(&FieldType::new(FieldTypeCode::LongLong), 4);
+    frozen.append_int64(5);
+    frozen.data =
+        crate::shared_bytes::SharedBytes::from_bytes(bytes::Bytes::from(frozen.data.snapshot()));
+    let mut each = frozen.clone();
+    let bits = [0b101u8];
+    frozen.append_fixed_cells(3, Some((&bits, 0)), |cells| {
+        cells.copy_from_slice(&[1u8; 24])
+    });
+    each.append_int64(i64::from_ne_bytes([1; 8]));
+    each.append_null();
+    each.append_int64(i64::from_ne_bytes([1; 8]));
+    assert_eq!(frozen, each);
+}
