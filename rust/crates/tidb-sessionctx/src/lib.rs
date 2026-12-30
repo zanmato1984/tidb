@@ -18,6 +18,8 @@
 
 pub mod statement_pushdown;
 pub mod advisory_lock_state;
+mod advisory_lock_wait;
+pub use advisory_lock_wait::{AdvisoryLockAcknowledgement, AdvisoryLockFuture};
 pub mod explain_format;
 #[cfg(test)]
 mod explain_tests;
