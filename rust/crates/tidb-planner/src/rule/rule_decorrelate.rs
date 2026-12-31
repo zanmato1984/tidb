@@ -331,7 +331,7 @@ impl DecorrelateSolver {
                 }
             }
             LogicalPlan::Aggregation(mut aggregation) => {
-                match Self::pull_up_aggregation(&mut apply, &outer_schema, &mut aggregation)? {
+                match Self::pull_up_aggregation(ctx, &mut apply, &outer_schema, &mut aggregation)? {
                     PullUpAggregation::NotFired => {}
                     PullUpAggregation::Above => {
                         let optimized =
@@ -521,6 +521,7 @@ impl DecorrelateSolver {
     /// ported, so step 2 is skipped when a default value would apply. The
     /// apply simply stays correlated, which is a valid plan.
     fn pull_up_aggregation(
+        ctx: &RuleContext<'_>,
         apply: &mut LogicalApply,
         outer_schema: &Schema,
         aggregation: &mut LogicalAggregation,
@@ -623,8 +624,9 @@ impl DecorrelateSolver {
                         _ => args.push(arg.clone()),
                     }
                 }
-                let descriptor = AggFuncDesc::new(&NoColumns, func.name(), args, func.has_distinct)
-                    .map_err(|error| PlanError::internal(error.to_string()))?;
+                let descriptor =
+                    AggFuncDesc::new(ctx.eval_context, func.name(), args, func.has_distinct)
+                        .map_err(|error| PlanError::internal(error.to_string()))?;
                 new_funcs.push(descriptor);
             }
             aggregation.agg_funcs = new_funcs;

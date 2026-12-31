@@ -6,6 +6,7 @@
 mod aggregates;
 mod collation;
 mod frames;
+mod projection;
 mod ranking;
 mod specs;
 mod upstream;
