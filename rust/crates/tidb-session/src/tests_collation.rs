@@ -8,7 +8,7 @@
 //! collation, and the exact 1267/1271/1253 error texts.
 #![cfg(test)]
 
-use crate::tests_support::row_text;
+use crate::tests_support::{ran_natively, row_text};
 use crate::*;
 
 /// The fixture the capture used: the same four values in a
@@ -713,9 +713,14 @@ fn a_utf8mb4_introducer_takes_the_default_collation_for_utf8mb4() {
 
 /// Go `topNRows`: GROUP_CONCAT's ORDER BY pushes rows onto a heap and then
 /// runs Go's unstable pdqsort, so rows the ORDER BY ties come out in that
-/// schedule's order (captured from TiDB: `Abc,abc,abc,def`).
+/// schedule's order (captured from TiDB: `Abc,abc,abc,def`). TiForth keeps
+/// tied rows in input order (#refine:#203), so this runs the native
+/// aggregate.
 #[test]
 fn group_concat_order_by_ties_follow_go_sort_schedule() {
+    if ran_natively("tests_collation::group_concat_order_by_ties_follow_go_sort_schedule") {
+        return;
+    }
     let mut s = Session::new();
     s.run("create table t(id int, value varchar(20) collate utf8mb4_general_ci)")
         .unwrap();

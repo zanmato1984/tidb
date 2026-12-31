@@ -47,6 +47,13 @@ fn int_hash64(mut x: u64) -> u64 {
     x
 }
 
+/// The hash of a row's `evalAndEncode` bytes that the sketch keeps: Go's
+/// `farm.Hash64(encodedBytes)`, which `InsertHash64` casts into uint32.
+#[must_use]
+pub fn value_hash(encoded: &[u8]) -> u32 {
+    farmhash::hash64(encoded) as u32
+}
+
 /// Go `partialResult4ApproxCountDistinct`, the BJKST sketch's mutable state.
 #[derive(Clone, Debug)]
 pub struct PartialResult4ApproxCountDistinct {
@@ -211,11 +218,6 @@ impl PartialResult4ApproxCountDistinct {
         self.shrink_if_need();
     }
 
-    /// Go `InsertHash64`: no need to rehash, just cast into uint32.
-    fn insert_hash64(&mut self, x: u64) {
-        self.insert_hash(x as u32);
-    }
-
     /// Go `MemUsage`: the hash buffer's `uint32`s.
     #[must_use]
     pub fn mem_usage(&self) -> i64 {
@@ -225,8 +227,7 @@ impl PartialResult4ApproxCountDistinct {
     /// Hashes `encoded` with the same FarmHash `Hash64` Go uses
     /// (`farm.Hash64(encodedBytes)`) and folds it into the sketch.
     pub fn insert(&mut self, encoded: &[u8]) {
-        let hash = farmhash::hash64(encoded);
-        self.insert_hash64(hash);
+        self.insert_hash(value_hash(encoded));
     }
 
     /// Go `merge`: folds another sketch's surviving elements into `self`.
