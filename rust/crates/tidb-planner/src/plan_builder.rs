@@ -235,6 +235,7 @@ use tidb_planner_core_operator_logicalop::data_source::{
     PREFER_TIFLASH, PREFER_TIKV,
 };
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
+use tidb_planner_core_operator_logicalop::max_one_row::LogicalMaxOneRow;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
@@ -2406,7 +2407,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // aggregate with `LogicalTableDual{RowCount: 1}`, which carries no
         // schema at all; only the row's existence is read from it.
         let schema = match (inner.schema(), kind) {
-            (Some(schema), _) => schema.clone(),
+            // Go `np.Schema()` of the `LogicalMaxOneRow` over the subquery: a
+            // subquery of no row is NULL, whatever its column declares.
+            (Some(schema), SubqueryKind::Scalar) => LogicalMaxOneRow::schema(schema),
+            (Some(schema), SubqueryKind::Exists) => schema.clone(),
             (None, SubqueryKind::Exists) => Schema::default(),
             (None, _) => {
                 return Err(PlanError::internal("uncorrelated subquery has no schema"));

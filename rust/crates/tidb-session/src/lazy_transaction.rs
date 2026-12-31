@@ -395,6 +395,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         presume_not_exists: std::collections::BTreeSet<Vec<u8>>,
         duplicate_hints: std::collections::BTreeMap<Vec<u8>, DuplicateKeyHint>,
         wait: LockWaitTime,
+        cancellation: Option<&tidb_txnkv::rpc::UnaryCancellation>,
     ) -> Result<LockKeysOutcome, String> {
         self.shared.with_open(|transaction| {
             transaction.lock_staged_keys_with_assertions(
@@ -402,6 +403,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
                 presume_not_exists,
                 duplicate_hints,
                 wait,
+                cancellation,
             )
         })
     }
