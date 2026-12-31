@@ -105,6 +105,13 @@ struct ParallelProjection<C> {
     child_done: bool,
 }
 
+/// Go `isUnparallelExec`: a ProjectionExec of `num_workers` workers and
+/// output `fields` runs on its serial path. The TiForth routes that stand
+/// for one take their child chunks by it (`ChildChunk::of_projection`).
+pub(crate) fn is_unparallel_exec(num_workers: usize, fields: &[FieldType]) -> bool {
+    num_workers == 0 || fields.is_empty()
+}
+
 /// One execution of a physical projection, with its own evaluator and buffer.
 pub struct ProjectionExec<C: Columns> {
     meta: ExecutorMeta,
@@ -180,7 +187,7 @@ impl<C: Columns> ProjectionExec<C> {
 
     /// Go `isUnparallelExec`.
     fn is_unparallel_exec(&self) -> bool {
-        self.num_workers == 0 || self.meta.ret_field_types().is_empty()
+        is_unparallel_exec(self.num_workers, self.meta.ret_field_types())
     }
 
     /// Marks a projection of a reader's coprocessor plan: its evaluation
