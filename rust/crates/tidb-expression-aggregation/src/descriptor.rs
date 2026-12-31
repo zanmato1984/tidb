@@ -83,7 +83,7 @@ impl AggFuncDesc {
     /// As Go's own comment says, this CANNOT be called twice on the same
     /// arguments: `TypeInfer` rewrites them the first time.
     pub fn new(
-        ctx: &impl Columns,
+        ctx: &dyn Columns,
         name: &str,
         args: Vec<Expression>,
         has_distinct: bool,
