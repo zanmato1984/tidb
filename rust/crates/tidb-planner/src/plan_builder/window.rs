@@ -1362,6 +1362,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 Some((0, false))
             }
             Expression::Constant(value) => match &value.value {
+                tidb_datatype::Datum::UInt(value) => {
+                    // Go Constant.EvalInt reads the signed view of Datum.i,
+                    // including for a BIGINT UNSIGNED literal.
+                    i64::try_from(*value).ok().map(|_| (*value, false))
+                }
                 tidb_datatype::Datum::Real(value) | tidb_datatype::Datum::Float32(value) => {
                     ((value.to_bits() as i64) >= 0).then_some((value.to_bits(), false))
                 }

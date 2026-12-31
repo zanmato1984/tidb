@@ -1,0 +1,7 @@
+[[disallowed-types]]
+path = "tiforth_memory::EngineSpace"
+reason = "Use SiteId::host for host allocations and named TiForth sites for observations."
+
+[[disallowed-methods]]
+path = "tiforth_memory::SiteId::engine"
+reason = "Use SiteId::host for host allocations and named TiForth sites for observations."
