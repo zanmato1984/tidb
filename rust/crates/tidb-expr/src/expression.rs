@@ -857,6 +857,40 @@ impl Expression {
             _ => None,
         }
     }
+
+    /// Detaches parameter and deferred markers after their current values
+    /// have been materialized, as an executor's own copy of a cached
+    /// physical expression needs. The cache-owned tree keeps its markers.
+    ///
+    /// An executor copies a plan's expression for each task or row where it
+    /// rebuilds, so the copy plans nothing: the plan it copies was planned
+    /// for this execution ([`crate::plan_tiforth_calls_for_execution`]).
+    ///
+    /// The copy evaluates without the statement's parameters (an executor's
+    /// own evaluation contexts serve none) and its constants are literals to
+    /// the executor's specializations. A detached parameter stays known as
+    /// one (`Constant::detached_parameter`): TiForth types it by its value,
+    /// as Go types a parameter, while native evaluation reads the literal.
+    pub fn detach_parameter_markers(&mut self) {
+        self.detach_markers();
+    }
+
+    pub(crate) fn detach_markers(&mut self) {
+        match self {
+            Expression::Column(_)
+            | Expression::CorrelatedColumn(_)
+            | Expression::ScalarSubQuery(_) => {}
+            Expression::Constant(constant) => {
+                constant.detached_parameter |= constant.param_marker.take().is_some();
+                constant.deferred_expr = None;
+            }
+            Expression::ScalarFunction(function) => {
+                for argument in &mut function.args {
+                    argument.detach_markers();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
