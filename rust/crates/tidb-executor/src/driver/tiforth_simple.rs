@@ -188,7 +188,7 @@ struct Tape {
     record: Mutex<Vec<Page>>,
 }
 
-static TAPES: Mutex<Vec<(String, Arc<Vec<Page>>)>> = Mutex::new(Vec::new());
+use crate::r390::TAPES;
 
 fn bare() -> bool {
     crate::r390::get(crate::r390::Rule::Bare) > 1

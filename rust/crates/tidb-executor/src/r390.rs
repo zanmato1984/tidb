@@ -72,3 +72,40 @@ pub fn set(name: &str, value: u8) {
     let at = NAMES.iter().position(|own| *own == name);
     SET[at.expect("a rule")].store(value, Relaxed);
 }
+
+#[cfg(feature = "tiforth")]
+pub use tapes::*;
+#[cfg(feature = "tiforth")]
+mod tapes {
+    use arrow_array::{make_array, RecordBatch};
+    use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
+    use arrow_data::ArrayData;
+    use std::sync::{Arc, Mutex};
+
+    /// The pages that a run without conversions reads, by query and side.
+    pub static TAPES: Mutex<Vec<(String, Arc<Vec<Arc<RecordBatch>>>)>> = Mutex::new(Vec::new());
+
+    /// A timing program calls it before each run: the run reads pages that no run has
+    /// read, as a native one does.
+    pub fn fresh() {
+        for (_, pages) in TAPES.lock().unwrap().iter_mut() {
+            *pages = Arc::new(pages.iter().map(|page| Arc::new(copied(page))).collect());
+        }
+    }
+
+    fn copied(page: &RecordBatch) -> RecordBatch {
+        let columns = page.columns().iter().map(|column| make_array(copy(&column.to_data())));
+        RecordBatch::try_new(page.schema(), columns.collect()).expect("a copied page")
+    }
+
+    fn copy(data: &ArrayData) -> ArrayData {
+        let nulls = data.nulls().map(|own| {
+            let bits = own.inner();
+            NullBuffer::new(BooleanBuffer::new(Buffer::from(bits.values()), bits.offset(), bits.len()))
+        });
+        let buffers = data.buffers().iter().map(|own| Buffer::from(own.as_slice()));
+        let own = ArrayData::builder(data.data_type().clone()).len(data.len()).offset(data.offset()).nulls(nulls);
+        let own = own.buffers(buffers.collect()).child_data(data.child_data().iter().map(copy).collect());
+        own.build().expect("copied data")
+    }
+}
