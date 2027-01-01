@@ -457,6 +457,8 @@ struct Fetched {
     done: u64,
     end: Option<Result<(), ArrowError>>,
     waiting: VecDeque<SharedResumer>,
+    /// `Rule::Inplace`: how many tasks wait on their threads.
+    asleep: usize,
     spare: Vec<Chunk>,
     /// What is charged for the pages in the run, in a run without an order.
     sizes: VecDeque<i64>,
@@ -530,6 +532,8 @@ struct Reader {
     room: usize,
     fetched: Mutex<Fetched>,
     taken: Condvar,
+    /// `Rule::Inplace`: a page came, or the end.
+    came: Condvar,
     /// Of the pages, if they are charged.
     charged: Chunks,
     gate: Option<Arc<Gate>>,
@@ -557,6 +561,7 @@ impl Reader {
     fn stop(&self) {
         lock(&self.fetched).stopped = true;
         self.taken.notify_all();
+        self.came.notify_all();
         self.lane.wait();
     }
 }
@@ -684,12 +689,18 @@ impl Source {
             let (ended, all) = (end.is_some(), fetched.waiting.len());
             mark(if ended { "input ended" } else { "page read" });
             fetched.end = end;
-            let woken: Vec<_> = fetched.waiting.drain(..if ended { all } else { all.min(1) }).collect();
+            let asleep = fetched.asleep;
+            let woken: Vec<_> = fetched.waiting.drain(..if ended { all } else { all.min(usize::from(asleep == 0)) }).collect();
             drop(fetched);
             woken.iter().for_each(|waiting| waiting.resume());
+            match asleep {
+                0 => {}
+                _ if ended => reader.came.notify_all(),
+                _ => reader.came.notify_one(),
+            }
             match &reader.gate {
                 Some(gate) if ended => gate.end(),
-                Some(gate) if woken.is_empty() => gate.page(),
+                Some(gate) if woken.is_empty() && asleep == 0 => gate.page(),
                 _ => {}
             }
             if ended {
@@ -717,6 +728,15 @@ impl Source {
     ) -> Result<OpOutput<Batch>, ArrowError> {
         self.start(reader)?;
         let mut fetched = lock(&reader.fetched);
+        // Not the thread in Next: it has to take the chunks that the reader waits for.
+        if crate::r390::get(crate::r390::Rule::Inplace) > 1 && !HELPS.get() {
+            while fetched.pages.is_empty() && fetched.end.is_none() && !fetched.stopped {
+                mark("task waits");
+                fetched.asleep += 1;
+                fetched = reader.came.wait(fetched).unwrap_or_else(|own| own.into_inner());
+                fetched.asleep -= 1;
+            }
+        }
         let Some((number, page)) = fetched.pages.pop_front() else {
             if let Some(end) = &mut fetched.end {
                 mark("task ends");
@@ -1146,7 +1166,7 @@ impl Steps {
         let mut queue = lock(&self.queue);
         queue.0.push_back(step);
         // No more calls than steps, however long the pool is busy.
-        let call = called && queue.1 < queue.0.len();
+        let call = called && queue.1 < queue.0.len() && crate::r390::get(crate::r390::Rule::Inline) < 2;
         queue.1 += usize::from(call);
         drop(queue);
         if call {
@@ -1388,6 +1408,7 @@ impl Run {
                 room: room(numbers.len()),
                 fetched: Mutex::default(),
                 taken: Condvar::new(),
+                came: Condvar::new(),
                 charged: self.accounts.first().filter(|own| own.pages && bare()).cloned(),
                 gate,
             })

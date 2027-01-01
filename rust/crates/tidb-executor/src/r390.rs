@@ -62,6 +62,12 @@ pub enum Rule {
     Watch,
     /// 2: a task starts once there is a page for it.
     Start,
+    /// To find what a hand-over costs. 2: a task without a page waits for it on its
+    /// thread, so that nobody has to start it again.
+    Inplace,
+    /// To find what a hand-over costs. 2: the pool is never called: the thread in Next
+    /// runs all steps.
+    Inline,
 }
 
 /// `Rule::Watch`: nanoseconds that tasks waited for a page, and for a place, and that
@@ -76,11 +82,11 @@ pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()
 /// program replays.
 pub static HELD: AtomicI64 = AtomicI64::new(0);
 
-pub const NAMES: [&str; 20] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START",
+pub const NAMES: [&str; 22] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE",
 ];
 
-static SET: LazyLock<[AtomicU8; 20]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 22]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))
@@ -103,11 +109,16 @@ pub fn set(name: &str, value: u8) {
 
 /// A timing program asks when a run gets to each step, and on which thread.
 pub static MARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub static MARKS: std::sync::Mutex<Vec<(std::time::Instant, &str, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+pub static MARKS: std::sync::Mutex<Vec<Mark>> = std::sync::Mutex::new(Vec::new());
+/// When, what, on which thread, and what the probe says there.
+pub type Mark = (std::time::Instant, &'static str, std::thread::ThreadId, [u64; 4]);
+/// Of the timing program: the core, and the instructions and the cycles of this thread.
+pub static PROBE: std::sync::OnceLock<fn() -> [u64; 4]> = std::sync::OnceLock::new();
 
 pub fn mark(what: &'static str) {
     if MARKED.load(Relaxed) {
-        let own = (std::time::Instant::now(), what, std::thread::current().id());
+        let probe = PROBE.get().map_or([0; 4], |probe| probe());
+        let own = (std::time::Instant::now(), what, std::thread::current().id(), probe);
         MARKS.lock().unwrap().push(own);
     }
 }
