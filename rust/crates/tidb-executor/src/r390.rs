@@ -82,6 +82,10 @@ pub enum Rule {
     /// 2: the lanes of an aggregation merge together if they have 32,768 groups, all added
     /// up; else one does it all. Only with the core of #refine:#391's trial.
     Merge,
+    /// 2: a join whose probe side is a join goes on in the tasks and the run of that one.
+    Joins,
+    /// 2: an aggregation that spills asks the statement's account before its groups grow.
+    Asks,
 }
 
 /// `Rule::Watch`: nanoseconds that tasks waited for a page, and for a place, and that
@@ -96,11 +100,11 @@ pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()
 /// program replays.
 pub static HELD: AtomicI64 = AtomicI64::new(0);
 
-pub const NAMES: [&str; 25] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE", "DIRECT", "LEAD", "MERGE",
+pub const NAMES: [&str; 27] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE", "DIRECT", "LEAD", "MERGE", "JOINS", "ASKS",
 ];
 
-static SET: LazyLock<[AtomicU8; 25]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 27]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))

@@ -237,6 +237,8 @@ pub(super) struct SpillGenerations {
     /// The last generation each task took.
     seen: Box<[AtomicU64]>,
     state: Mutex<GenerationState>,
+    /// #refine:#390: called when one opens: the tasks without a page have to take it too.
+    opened: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct GenerationState {
@@ -288,6 +290,7 @@ impl SpillGenerations {
                 finished: vec![false; tasks.get()].into(),
                 live: tasks.get(),
             }),
+            opened: OnceLock::new(),
         }
     }
 
@@ -308,7 +311,8 @@ impl SpillGenerations {
             return false;
         }
         let mut state = self.state();
-        if !state.is_open() {
+        let opens = !state.is_open();
+        if opens {
             // None is open, and a close clears the flag under this lock:
             // a set flag is a rise no generation has taken yet.
             if state.live == 0 || !self.flag.load(Ordering::SeqCst) {
@@ -327,9 +331,14 @@ impl SpillGenerations {
             seen.store(state.generation, Ordering::Relaxed);
             state.pending -= 1;
         }
+        let opened = self.opened.get().filter(|_| opens);
         match std::mem::replace(&mut state.hold[task], Hold::Writing) {
             Hold::Writing => {}
-            Hold::Free => state.writers += 1,
+            Hold::Free => {
+                state.writers += 1;
+                drop(state);
+                opened.iter().for_each(|all| all());
+            }
             // A waiter does not consume; should it, it writes again.
             Hold::Written(resumer) => {
                 state.writers += 1;
@@ -338,6 +347,13 @@ impl SpillGenerations {
             }
         }
         true
+    }
+
+    /// The open generation, if `task` has not taken it.
+    fn owes(&self, task: usize) -> Option<u64> {
+        let open = self.open.load(Ordering::Acquire);
+        let seen = self.seen.get(task)?;
+        (open != 0 && seen.load(Ordering::Relaxed) != open).then_some(open)
     }
 
     /// `task` asks for its next input: it has written all it held of the
@@ -689,17 +705,126 @@ pub(super) type Around = Box<
     dyn FnOnce(
             SharedSourceOp<TiForthTypes>,
             Vec<SharedPipeOp<TiForthTypes>>,
+            Box<dyn Fn() + Send + Sync>,
         ) -> (SharedSourceOp<TiForthTypes>, Vec<SharedPipeOp<TiForthTypes>>)
         + Send,
 >;
 
 /// `joined`: behind a probe.
 pub(super) fn around(joined: bool, generations: Arc<SpillGenerations>) -> Around {
-    Box::new(move |source, pipes| {
+    Box::new(move |source, pipes, all| {
+        let _ = generations.opened.set(all);
         let channel = RunChannel { source, pipes: Vec::new() };
         let (mut channels, pipes) = spilling_input(vec![channel], pipes, joined, &generations);
-        (channels.remove(0).source, pipes)
+        let source = Arc::new(Turns {
+            input: channels.remove(0).source,
+            told: generations.seen.iter().map(|_| AtomicU64::new(0)).collect(),
+            generations,
+        });
+        let pipes = pipes.into_iter().map(|pipe| Arc::new(Passes(pipe)) as SharedPipeOp<TiForthTypes>);
+        let mut pipes: Vec<_> = pipes.collect();
+        pipes.push(Arc::new(Enters(OnceLock::new())));
+        (source, pipes)
     })
+}
+
+/// A source whose tasks take the open generation before they look for a page: each gives
+/// an empty page for that, which the sink gets, whatever is between.
+struct Turns {
+    input: SharedSourceOp<TiForthTypes>,
+    generations: Arc<SpillGenerations>,
+    /// The last generation that each task gave a page for.
+    told: Box<[AtomicU64]>,
+}
+
+/// Such a page: no columns and no rows.
+fn is_turn(page: &Batch) -> bool {
+    page.page().num_columns() == 0 && page.page().num_rows() == 0
+}
+
+impl SourceOperator<TiForthTypes> for Turns {
+    fn name(&self) -> &str {
+        self.input.name()
+    }
+
+    fn source(&self, ctx: &TaskContext<TiForthTypes>, thread: ThreadId) -> Result<OpOutput<Batch>, ArrowError> {
+        if let Some(open) = self.generations.owes(thread) {
+            if self.told[thread].swap(open, Ordering::Relaxed) != open {
+                let page = RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()));
+                return Ok(OpOutput::SourcePipeHasMore(Batch::all(Arc::new(page))));
+            }
+            // It has no groups.
+            self.generations.requested(thread);
+        }
+        self.input.source(ctx, thread)
+    }
+
+    fn frontend(&self) -> Vec<broken_pipeline::TaskGroup<TiForthTypes>> {
+        self.input.frontend()
+    }
+
+    fn backend(&self) -> Option<broken_pipeline::TaskGroup<TiForthTypes>> {
+        self.input.backend()
+    }
+}
+
+/// Lets those pages through.
+struct Passes(SharedPipeOp<TiForthTypes>);
+
+impl PipeOperator<TiForthTypes> for Passes {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn pipe(
+        &self,
+        ctx: &TaskContext<TiForthTypes>,
+        thread: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        match input {
+            Some(page) if is_turn(&page) => Ok(OpOutput::PipeEven(page)),
+            input => self.0.pipe(ctx, thread, input),
+        }
+    }
+
+    fn has_drain(&self) -> bool {
+        self.0.has_drain()
+    }
+
+    fn drain(&self, ctx: &TaskContext<TiForthTypes>, thread: ThreadId) -> Result<OpOutput<Batch>, ArrowError> {
+        self.0.drain(ctx, thread)
+    }
+
+    fn implicit_source(&self) -> Option<SharedSourceOp<TiForthTypes>> {
+        self.0.implicit_source()
+    }
+}
+
+/// Gives them the columns that the sink reads, as some page before had them.
+struct Enters(OnceLock<SchemaRef>);
+
+impl PipeOperator<TiForthTypes> for Enters {
+    fn name(&self) -> &str {
+        "turn to write"
+    }
+
+    fn pipe(
+        &self,
+        _: &TaskContext<TiForthTypes>,
+        _: ThreadId,
+        input: Option<Batch>,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let page = input.ok_or_else(|| ArrowError::host("no page before the sink"))?;
+        if !is_turn(&page) {
+            self.0.get_or_init(|| page.page().schema().clone());
+            return Ok(OpOutput::PipeEven(page));
+        }
+        Ok(match self.0.get() {
+            Some(schema) => OpOutput::PipeEven(Batch::all(Arc::new(RecordBatch::new_empty(schema.clone())))),
+            None => OpOutput::PipeSinkNeedsMore,
+        })
+    }
 }
 
 /// What the native executor reports for `error`, a failure of the
@@ -1362,9 +1487,62 @@ mod spill_round {
     use super::*;
     use std::time::Duration;
 
-    /// Takes part in the round at each page, but not at the first one that the
-    /// thread in Next has: that is through once the other `tasks` all take part.
-    struct Writes(Arc<SpillGenerations>, AtomicUsize, Mutex<Option<(std::thread::ThreadId, usize)>>);
+    /// The threads of the pool, all busy until this is dropped.
+    struct Busy(#[allow(dead_code)] Vec<std::sync::mpsc::Sender<()>>);
+
+    fn busy(threads: usize) -> Busy {
+        use tidb_goruntime::worker_pool;
+        worker_pool::start_public_workers_for_test(threads);
+        let all = (0..threads).map(|_| {
+            let (end, busy) = std::sync::mpsc::channel();
+            let (sent, started) = std::sync::mpsc::channel();
+            worker_pool::enqueue_public(Box::new(move || {
+                sent.send(()).unwrap();
+                let _ = busy.recv();
+            }));
+            started.recv().unwrap();
+            end
+        });
+        Busy(all.collect())
+    }
+
+    /// Takes part in the round at each page, but the first one of the thread in Next, if it
+    /// is to be `Late`.
+    struct Writes(Arc<SpillGenerations>, AtomicUsize, Option<Late>);
+
+    /// Where the tasks stand when the round opens: the one thread of the pool has the
+    /// first of them, and was called for a second one. The thread in Next has read all
+    /// pages there is room for, and its task has none: they are for the others. Nobody
+    /// was called for the last one.
+    struct Late {
+        next: std::thread::ThreadId,
+        busy: Mutex<Option<Busy>>,
+        /// The pool has a page.
+        came: AtomicBool,
+        /// How many pages were read, and how many there is room for then.
+        read: Arc<AtomicUsize>,
+        room: usize,
+    }
+
+    impl Late {
+        /// Whether the thread takes part at this page.
+        fn stands(&self) -> bool {
+            if std::thread::current().id() == self.next {
+                let Some(busy) = self.busy.lock().unwrap().take() else { return true };
+                drop(busy);
+                while !self.came.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                return false;
+            }
+            if !self.came.swap(true, Ordering::SeqCst) {
+                while self.read.load(Ordering::SeqCst) < self.room {
+                    std::thread::yield_now();
+                }
+            }
+            true
+        }
+    }
 
     impl SinkOperator<TiForthTypes> for Writes {
         fn name(&self) -> &str {
@@ -1377,19 +1555,11 @@ mod spill_round {
             task: ThreadId,
             input: Option<Batch>,
         ) -> Result<OpOutput<Batch>, ArrowError> {
-            if input.is_some() {
-                let here = std::thread::current().id();
-                let first = self.2.lock().unwrap().take_if(|(next, _)| *next == here);
-                match first {
-                    Some((_, tasks)) => {
-                        let late = std::time::Instant::now() + Duration::from_secs(1);
-                        while self.1.load(Ordering::SeqCst) < tasks - 1 && std::time::Instant::now() < late {
-                            std::thread::yield_now();
-                        }
-                        // They are on their way to wait.
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    _ => drop(self.0.requested(task)),
+            if input.as_ref().is_some_and(|page| page.page().num_rows() == 0) {
+                self.0.requested(task);
+            } else if input.is_some() {
+                if self.2.as_ref().is_none_or(Late::stands) {
+                    self.0.requested(task);
                 }
                 self.1.fetch_add(1, Ordering::SeqCst);
             }
@@ -1397,7 +1567,7 @@ mod spill_round {
         }
     }
 
-    fn ends(pages: usize, tasks: usize, late: bool) {
+    fn ends(pages: usize, tasks: usize, late: Option<Busy>) {
         for (rule, value) in [("SIMPLE", 4), ("HELP", 3), ("LEAD", 2), ("ROOM", 2)] {
             crate::r390::set(rule, value);
         }
@@ -1412,15 +1582,26 @@ mod spill_round {
                 arrow_schema::Field::new("a", arrow_schema::DataType::Int64, false),
             ]));
             let (own, mut left) = (schema.clone(), pages);
+            let read = Arc::new(AtomicUsize::new(0));
+            let count = read.clone();
             let input = simple::Input::Pages(Mutex::new(Box::new(move || {
                 if left == 0 {
                     return Ok(None);
                 }
                 left -= 1;
+                count.fetch_add(1, Ordering::SeqCst);
                 let column = Arc::new(arrow_array::Int64Array::from(vec![left as i64]));
                 Ok(Some(Arc::new(RecordBatch::try_new(own.clone(), vec![column]).unwrap())))
             })));
-            let sink = Arc::new(Writes(generations.clone(), AtomicUsize::new(0), Mutex::new(late.then(|| (std::thread::current().id(), tasks)))));
+            let late = late.map(|busy| Late {
+                next: std::thread::current().id(),
+                busy: Mutex::new(Some(busy)),
+                came: AtomicBool::new(false),
+                read,
+                // Two are at work.
+                room: tasks + 2,
+            });
+            let sink = Arc::new(Writes(generations.clone(), AtomicUsize::new(0), late));
             let groups = simple::Groups {
                 into: sink.clone(),
                 many: None,
@@ -1437,7 +1618,7 @@ mod spill_round {
                 memory,
             };
             let mut run = simple::Run::stack(
-                None,
+                Vec::new(),
                 (input, Vec::new(), tasks),
                 Vec::new(),
                 Some(groups),
@@ -1455,13 +1636,25 @@ mod spill_round {
         assert!(rounds > 0);
     }
 
+    /// The thread in Next alone writes the groups of all tasks. One of them was given to
+    /// a thread of the pool, for a page, which does not come.
     #[test]
-    fn a_task_without_a_page_ends_its_part_when_the_input_is_over() {
-        ends(1, 4, false);
+    fn they_all_write_while_the_pool_is_busy() {
+        let _busy = busy(1);
+        ends(1, 4, None);
+        ends(64, 4, None);
     }
 
+    /// The others have no page, and none will come.
+    #[test]
+    fn a_task_without_a_page_ends_its_part_when_the_input_is_over() {
+        ends(1, 4, None);
+    }
+
+    /// That of the thread in Next has none, and one more, for which nobody was called:
+    /// the pages left are for others, which wait.
     #[test]
     fn a_task_without_a_page_gets_one_when_the_others_wait_for_it() {
-        ends(64, 4, true);
+        ends(64, 4, Some(busy(1)));
     }
 }

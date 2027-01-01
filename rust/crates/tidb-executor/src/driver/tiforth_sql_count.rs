@@ -1436,13 +1436,16 @@ impl SqlCountExec {
         let spilling = spill.as_ref().map(|spill| spill.binding(stage.tasks));
         let tracker = spill.as_ref().map_or(charged.chunk_tracker, |spill| spill.tracker.clone());
         let (memory, account) = simple::memory(&statement, charged.memory, || tracker);
+        if let (Some(_), Some(account)) = (&spill, &account) {
+            account.spills();
+        }
         let binding = &stage.binding;
         let decimals = match &binding.decimals {
             typed::StageDecimals::Rounded(scales) => scales.clone(),
             _ => return Err(refused("such result")),
         };
         let (tasks, mut failures, mut accounts) = (stage.tasks.get(), Vec::new(), Vec::new());
-        let (mut join, mut pipes) = (None, Vec::<SharedPipeOp<TiForthTypes>>::new());
+        let (mut join, mut pipes) = (Vec::new(), Vec::<SharedPipeOp<TiForthTypes>>::new());
         let input = match (&mut self.input, &mut self.join) {
             (AggInput::Native(reader), None) => {
                 lock_input(reader).reader.open()?;
@@ -1476,7 +1479,7 @@ impl SqlCountExec {
                     failures.push(failure);
                 }
                 assert_eq!(open.probe.2, tasks, "the tasks of the join and of the aggregation");
-                join = Some((open.join, open.build));
+                join = open.joins;
                 open.probe
             }
             (AggInput::Members(lowered, held), None) => {
@@ -1498,7 +1501,7 @@ impl SqlCountExec {
         // `Rule::Merge`: set by the timing copy, whose core has the rule.
         #[allow(unused_mut)]
         let mut many = None;
-        let (joined, mut around) = (join.is_some(), None);
+        let (joined, mut around) = (!join.is_empty(), None);
         let (sink, merge_tasks) = match &binding.bound {
             product::BoundStage::Single(bound) => {
                 // MANY

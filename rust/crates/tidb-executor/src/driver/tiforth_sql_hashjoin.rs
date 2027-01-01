@@ -1505,8 +1505,8 @@ pub(in crate::driver::physical_builder) struct OpenJoin {
 
 /// #refine:#390: one opening of a join, for a run by the simplest connection.
 pub(in crate::driver::physical_builder) struct SimpleJoin {
-    pub(in crate::driver::physical_builder) join: tiforth_operator::hash_join::HashJoin,
-    pub(in crate::driver::physical_builder) build: super::simple::Side,
+    /// From the lowest up; the last is its own.
+    pub(in crate::driver::physical_builder) joins: Vec<super::simple::Joined>,
     pub(in crate::driver::physical_builder) probe: super::simple::Side,
     pub(in crate::driver::physical_builder) failures: Vec<MemberFailure>,
     memory: HostMemory,
@@ -1848,9 +1848,17 @@ impl SegmentJoin {
             }
             _ => [None, None],
         };
-        for (side, spill) in self.sides.iter_mut().zip(spills) {
-            side.open(&self.statement, self.id, tracker, spill)?;
+        let mut below = [false; 2];
+        let asks = crate::r390::get(crate::r390::Rule::Joins) > 1 && super::simple::on();
+        for (at, (side, spill)) in self.sides.iter_mut().zip(spills).enumerate() {
+            super::simple::ASKS.set(asks && at != self.build);
+            super::simple::OPENED.set(false);
+            let open = side.open(&self.statement, self.id, tracker, spill);
+            super::simple::ASKS.set(false);
+            open?;
+            below[at] = super::simple::OPENED.take();
         }
+        super::simple::BELOW.set(below);
         Ok(())
     }
 
@@ -1870,6 +1878,7 @@ impl SegmentJoin {
         let failed = SqlErrorSlot::default();
         let config = join.conditions.config(&failed)?;
         let mut failures = Vec::new();
+        let mut below = simple::HANDED.take();
         let mut side = |side: usize, tasks: NonZeroUsize| {
             let (id, pages, _) = &join.inputs[side];
             let rows = Arc::new(SideRows {
@@ -1890,10 +1899,20 @@ impl SegmentJoin {
             let filter = filter.transpose().map_err(|error| diagnostic(statement, error))?;
             pipes.extend(filter.map(|filter| filter as SharedPipeOp<TiForthTypes>));
             let input = match join.sides[side].reader(&rows)? {
+                SideReader::Native(_, _) if side != join.build && below.is_some() => {
+                    let below = below.as_mut().expect("the join below");
+                    let mut before = std::mem::take(&mut below.above);
+                    before.push(Arc::new(simple::Relabels(pages.clone())));
+                    pipes.splice(0..0, before);
+                    std::mem::replace(&mut below.probe.0, simple::Input::Pages(Mutex::new(Box::new(|| Ok(None)))))
+                }
                 SideReader::Native(reader, _) => {
                     let next = reader.clone();
+                    // What a join below hands up is no page to play again.
+                    let reads = !simple::BELOW.get()[side];
+                    let name = format!("{}{id}", ["build", "probe"][usize::from(side != join.build)]);
                     let input = simple::Input::native(
-                        ["build", "probe"][usize::from(side != join.build)],
+                        if reads { &name } else { "" },
                         lock(&reader).native.reader.as_ref(),
                         move |chunk| lock(&next).native.reader.next(chunk),
                         pages.clone(),
@@ -1906,7 +1925,13 @@ impl SegmentJoin {
             Ok::<_, ExecError>((input, pipes, tasks.get()))
         };
         let build = side(join.build, join.tasks.build_tasks)?;
-        let probe = side(1 - join.build, join.tasks.tasks)?;
+        let (input, before, tasks) = side(1 - join.build, join.tasks.tasks)?;
+        let (mut joins, mut accounts) = (Vec::new(), Vec::new());
+        if let Some(below) = below {
+            assert!(below.probe.1.is_empty());
+            (joins, accounts) = (below.joins, below.accounts);
+            failures.extend(below.failures);
+        }
         failures.push(MemberFailure::new(failed));
         join.spill = statement
             .tmp_storage_on_oom()
@@ -1923,13 +1948,14 @@ impl SegmentJoin {
         let instance = template.instance(memory.clone(), config.clone(), spill);
         let instance = instance.map_err(|error| diagnostic(statement, error))?;
         self.begin();
+        joins.push((instance, build, before));
+        accounts.extend(account);
         Ok(SimpleJoin {
-            join: instance,
-            build,
-            probe,
+            joins,
+            probe: (input, Vec::new(), tasks),
             failures,
             memory,
-            accounts: account.into_iter().collect(),
+            accounts,
         })
     }
 
@@ -2770,10 +2796,11 @@ impl SqlHashJoin {
     /// #refine:#390: by the simplest connection.
     fn open_simple(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
         use super::simple;
+        let asked = simple::ASKS.replace(false);
         let SegmentStart::Join(join) = &mut self.join else {
             return Err(ExecError::internal("the simple run is for a HashJoin"));
         };
-        let SimpleJoin { join, build, probe, mut failures, memory, mut accounts } = join.simple()?;
+        let SimpleJoin { joins, probe, mut failures, memory, mut accounts } = join.simple()?;
         let above = self.open_members()?;
         failures.extend(above.failure);
         let output = match &self.above {
@@ -2788,10 +2815,15 @@ impl SqlHashJoin {
             },
         };
         accounts.extend(self.open_above.iter().flat_map(|open| open.members.accounts()));
+        if asked {
+            let handed = simple::Handed { joins, probe, above: above.pipes, schema: output.schema, failures, accounts };
+            simple::HANDED.set(Some(handed));
+            return Ok(());
+        }
         let statement = statement.clone();
         let error = move |error| MemberFailure::of(&failures, &statement, error);
-        let join = Some((join, build));
-        let run = simple::Run::stack(join, probe, above.pipes, None, output, accounts, Box::new(error));
+        simple::OPENED.set(true);
+        let run = simple::Run::stack(joins, probe, above.pipes, None, output, accounts, Box::new(error));
         self.simple = Some(run);
         Ok(())
     }

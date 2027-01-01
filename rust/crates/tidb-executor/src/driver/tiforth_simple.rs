@@ -16,6 +16,7 @@ use broken_pipeline::{
     TaskStatus,
 };
 use broken_pipeline_schedule::detail::CallbackResumer;
+use std::cell::Cell;
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
@@ -88,6 +89,7 @@ pub(in crate::driver::physical_builder) fn memory(
                 chunks: crate::r390::get(crate::r390::Rule::Charge) > 1,
                 pages: crate::r390::get(crate::r390::Rule::Charge) == 3,
                 sites: (crate::r390::get(crate::r390::Rule::Watch) > 1).then(Default::default),
+                grows: Mutex::default(),
             });
             (HostMemory::new(account.clone()), Some(account))
         }
@@ -171,6 +173,8 @@ pub(in crate::driver::physical_builder) struct Account {
     pages: bool,
     /// `Rule::Watch`: what is live by where it was asked for, and that at the peak.
     sites: Option<Mutex<(Sites, Sites)>>,
+    /// Its tables ask before they grow, one after the other, and spill if refused.
+    grows: Mutex<bool>,
 }
 
 type Sites = std::collections::BTreeMap<(u16, u16), i64>;
@@ -183,6 +187,11 @@ impl Account {
     /// on, and a Projection does (`Rule::Charge` 4).
     fn chunks(&self, ordered: bool) -> bool {
         self.chunks && (ordered || crate::r390::get(crate::r390::Rule::Charge) != 4)
+    }
+
+    /// What grows on it can spill instead (`Rule::Asks`).
+    pub(in crate::driver::physical_builder) fn spills(&self) {
+        *lock(&self.grows) = crate::r390::get(crate::r390::Rule::Asks) > 1;
     }
 
     /// The calling thread's.
@@ -230,6 +239,14 @@ impl Account {
         let part = self.part();
         // What the page needed at most, and then what is left of it.
         let (most, now) = (part.most.swap(0, Relaxed), part.bytes.swap(0, Relaxed));
+        // Near the quota it has to be right: what the others gave back since their last
+        // page comes first.
+        let session = self.statement.session_tracker();
+        let soft = session.get_bytes_soft_limit();
+        if soft > 0 && session.bytes_consumed().saturating_add(most) >= soft {
+            let back = self.parts.iter().filter(|part| part.bytes.load(Relaxed) < 0);
+            self.charge(back.map(|part| part.bytes.swap(0, Relaxed)).sum());
+        }
         let charged = self.charge(most);
         let end = if charged { self.statement.check() } else { Ok(()) };
         if self.charge(now - most) && end.is_ok() {
@@ -247,6 +264,13 @@ impl Account {
             self.statement.check()?;
         }
         Ok(())
+    }
+
+    /// No thread is at work: what they gave back since their last page.
+    fn ends(&self) {
+        if self.when > 2 {
+            self.charge(self.parts.iter().map(|part| part.bytes.swap(0, Relaxed)).sum());
+        }
     }
 
     fn settle(&self) {
@@ -280,6 +304,38 @@ impl HostAllocator for Account {
             return Err(MemoryError::Denied);
         }
         block(layout, site, self)
+    }
+
+    /// Below the soft limit alone, as the statement's allocator for groups that spill.
+    fn allocate_growth(self: Arc<Self>, layout: RetainedLayout, site: SiteId) -> Result<HostBlock, MemoryError> {
+        let grows = lock(&self.grows);
+        let session = self.statement.session_tracker();
+        let soft = session.get_bytes_soft_limit();
+        if !*grows || soft <= 0 || self.statement.is_finished() {
+            drop(grows);
+            return self.allocate(layout, site);
+        }
+        // The account knows what this thread has, and then what it gets.
+        self.page().map_err(|_| MemoryError::Denied)?;
+        let more = layout.layout().size() as i64;
+        // And what the others have in their pages now, which it does not know yet.
+        let others: i64 = self.parts.iter().map(|part| part.bytes.load(Relaxed)).sum();
+        let used = session.bytes_consumed().saturating_add(session.bytes_released()).saturating_add(others);
+        if used.saturating_add(more) >= soft {
+            return Err(MemoryError::Denied);
+        }
+        let block = self.clone().allocate(layout, site);
+        self.page().map_err(|_| MemoryError::Denied)?;
+        drop(grows);
+        block
+    }
+
+    fn allocate_growth_to_limit(self: Arc<Self>, layout: RetainedLayout, site: SiteId) -> Result<HostBlock, MemoryError> {
+        let asks = *lock(&self.grows) && !self.statement.allows_spill_buffer_past_query_quota(self.statement.session_tracker());
+        if asks && !self.clone().has_room(layout, site) {
+            return Err(MemoryError::Denied);
+        }
+        self.allocate(layout, site)
     }
 
     /// Asks for nothing, so that the question is not a part of the peak.
@@ -407,7 +463,7 @@ impl Input {
             types,
             schema,
             memory,
-            tape: Tape::of(side),
+            tape: Some(side).filter(|side| !side.is_empty()).and_then(Tape::of),
         })
     }
 }
@@ -778,8 +834,12 @@ impl Source {
         mark(if end.is_some() { "input ended" } else { "page read" });
         fetched.end = end;
         let left = self.others(&fetched);
+        let over = fetched.pages.is_empty() && fetched.end.is_some();
         drop(fetched);
         reader.steps.call(left);
+        if over {
+            reader.steps.everyone(false);
+        }
     }
 
     /// `Rule::Lead`: the page that `task` goes on with.
@@ -806,6 +866,7 @@ impl Source {
         let wakes = turn == ELSEWHERE && fetched.sleeps && (self.can_read(reader, &fetched) || self.mine(&fetched));
         fetched.sleeps &= !wakes;
         let left = fetched.pages.len();
+        let over = page.is_some() && left == 0 && fetched.end.is_some();
         if page.is_none() && left == 0 {
             if let Some(end) = &mut fetched.end {
                 mark("task ends");
@@ -815,6 +876,9 @@ impl Source {
         drop(fetched);
         if wakes {
             reader.consumer.unpark();
+        }
+        if over {
+            reader.steps.everyone(false);
         }
         if let Some((number, page)) = page {
             match turn {
@@ -1324,14 +1388,22 @@ struct Steps {
 /// The tasks of a run that the thread in Next leads (`Rule::Lead`).
 #[derive(Default)]
 struct Crew {
+    /// All that no thread has and that wait for nothing, whatever they did before.
+    parked: std::collections::BTreeMap<usize, Task>,
+    /// The work that nobody took, by the task that it is done with; and whether that is
+    /// more than a page to compute, which the thread in Next counts by the pages. Of a
+    /// task that a thread has, that thread does it when it is through with its page.
+    board: VecDeque<(usize, bool)>,
     /// What the thread in Next goes on with.
-    lead: Option<(Task, Needs)>,
+    lead: Option<(usize, Needs)>,
     /// Those without a page.
-    idle: Vec<Task>,
-    /// How many the driver has still to hand over.
+    idle: Vec<usize>,
+    /// The tasks of the input: whether each still has groups, or will have.
+    lanes: Vec<bool>,
+    /// How many of them the driver has still to hand over.
     coming: usize,
-    /// Those that a thread is to take, and whether one has work at hand.
-    queue: VecDeque<(Task, bool)>,
+    /// How many others it has handed over.
+    others: usize,
     /// How many threads of the pool are on their way.
     calling: usize,
 }
@@ -1340,11 +1412,42 @@ struct Crew {
 enum Needs {
     Page,
     Nothing,
-    Wait(SharedAwaiter),
+    Wait(SharedAwaiter, Task),
+}
+
+impl Crew {
+    /// Some thread has the task `id` now, and with it its work.
+    fn take(&mut self, id: usize) -> Option<Task> {
+        let task = self.parked.remove(&id)?;
+        self.idle.retain(|own| *own != id);
+        self.board.retain(|(own, _)| *own != id);
+        self.lead.take_if(|(own, _)| *own == id);
+        Some(task)
+    }
+
+    fn post(&mut self, id: usize, more: bool) {
+        match self.board.iter_mut().find(|(own, _)| *own == id) {
+            Some(work) => work.1 |= more,
+            None => self.board.push_back((id, more)),
+        }
+    }
+
+    /// The work that a thread can take.
+    fn free(&self) -> impl Iterator<Item = (usize, bool)> + '_ {
+        self.board.iter().copied().filter(|(id, _)| self.parked.contains_key(id))
+    }
+
+    /// The first of it of which `is`.
+    fn first(&mut self, is: impl Fn(bool) -> bool) -> Option<Task> {
+        let (id, _) = self.free().find(|(_, more)| is(*more))?;
+        self.take(id)
+    }
 }
 
 /// A task that goes back into the pool without the driver (`Rule::Direct`).
 struct Task {
+    /// In its `Crew`.
+    id: usize,
     step: Box<dyn FnMut() -> TaskStatus + Send>,
     done: oneshot::Sender<TaskStatus>,
 }
@@ -1378,12 +1481,17 @@ impl Steps {
     }
 
     /// `Rule::Lead`: the driver hands over `task`.
-    fn hand_over(self: &Arc<Self>, task: Task) {
+    fn hand_over(self: &Arc<Self>, mut task: Task) {
         let mut crew = lock(&self.crew);
         if crew.coming > 0 {
             crew.coming -= 1;
-            return crew.idle.push(task);
+            task.id = crew.coming;
+            crew.idle.push(task.id);
+            crew.parked.insert(task.id, task);
+            return;
         }
+        task.id = usize::MAX - crew.others;
+        crew.others += 1;
         drop(crew);
         // The thread in Next is here, and takes one.
         self.offer(task, if self.few() { usize::MAX } else { 1 });
@@ -1402,8 +1510,9 @@ impl Steps {
             drop(crew);
             return;
         }
-        crew.queue.push_back((task, true));
-        let call = crew.calling == 0 && crew.queue.len() > own;
+        crew.post(task.id, true);
+        crew.parked.insert(task.id, task);
+        let call = crew.calling == 0 && crew.free().count() > own;
         crew.calling += usize::from(call);
         drop(crew);
         if call {
@@ -1430,13 +1539,17 @@ impl Steps {
             None if matches!(crew.lead, Some((_, Needs::Page))) => crew.lead.take().expect("a task").0,
             None => return,
         };
-        crew.queue.push_back((task, false));
+        crew.post(task, false);
         crew.calling = 1;
         drop(crew);
         self.pool();
     }
 
     fn pool(self: &Arc<Self>) {
+        // Counted in place of what `Rule::Watch` measures.
+        if crate::r390::get(crate::r390::Rule::Watch) < 2 {
+            crate::r390::WAITS[0].fetch_add(1, Relaxed);
+        }
         let steps = self.clone();
         worker_pool::enqueue_public(Box::new(move || steps.come()));
     }
@@ -1445,8 +1558,8 @@ impl Steps {
     fn come(self: &Arc<Self>) {
         let mut crew = lock(&self.crew);
         crew.calling -= 1;
-        let Some((task, _)) = crew.queue.pop_front() else { return };
-        let call = crew.calling == 0 && !crew.queue.is_empty();
+        let Some(task) = crew.first(|_| true) else { return };
+        let call = crew.calling == 0 && crew.free().next().is_some();
         crew.calling += usize::from(call);
         *lock(&self.running) += 1;
         drop(crew);
@@ -1456,8 +1569,17 @@ impl Steps {
         let mut next = self.goes(task);
         // A page may have come while it became idle.
         while next && self.wanted() {
-            let Some(task) = lock(&self.crew).idle.pop() else { break };
+            let task = {
+                let mut crew = lock(&self.crew);
+                crew.idle.pop().and_then(|id| crew.take(id))
+            };
+            let Some(task) = task else { break };
             next = self.goes(task);
+        }
+        // `Rule::Merge` 4: and what is on the board, before another has to come for it.
+        while crate::r390::get(crate::r390::Rule::Merge) > 3 {
+            let Some(task) = lock(&self.crew).first(|more| more) else { break };
+            self.goes(task);
         }
         for account in &self.accounts {
             let _ = account.page();
@@ -1467,23 +1589,40 @@ impl Steps {
 
     /// `Rule::Lead`: runs `task`; whether it is idle now.
     fn goes(self: &Arc<Self>, mut task: Task) -> bool {
-        let status = (task.step)();
-        let idle = IDLE.replace(false);
-        match status {
-            TaskStatus::Blocked(_) if idle => {
-                let mut crew = lock(&self.crew);
-                if self.stopped.load(SeqCst) {
-                    drop(crew);
-                    return false;
+        loop {
+            let status = (task.step)();
+            let idle = IDLE.replace(false);
+            match status {
+                TaskStatus::Blocked(_) if idle => {
+                    let mut crew = lock(&self.crew);
+                    if self.stopped.load(SeqCst) {
+                        drop(crew);
+                        return false;
+                    }
+                    // Its own work that came while it had its page.
+                    if let Some(at) = crew.board.iter().position(|(id, _)| *id == task.id) {
+                        crew.board.remove(at);
+                        continue;
+                    }
+                    crew.idle.push(task.id);
+                    crew.parked.insert(task.id, task);
+                    return true;
                 }
-                crew.idle.push(task);
-                return true;
+                TaskStatus::Blocked(wait) => self.wait(task, &wait),
+                TaskStatus::Continue => self.offer(task, 0),
+                status => self.ended(task, status),
             }
-            TaskStatus::Blocked(wait) => self.wait(task, &wait),
-            TaskStatus::Continue => self.offer(task, 0),
-            status => drop(task.done.send(status)),
+            return false;
         }
-        false
+    }
+
+    /// `Rule::Lead`: `task` has no more work.
+    fn ended(&self, task: Task, status: TaskStatus) {
+        let mut crew = lock(&self.crew);
+        crew.board.retain(|(id, _)| *id != task.id);
+        crew.lanes.get_mut(task.id).into_iter().for_each(|lane| *lane = false);
+        drop(crew);
+        drop(task.done.send(status));
     }
 
     /// What the run reads now.
@@ -1504,10 +1643,9 @@ impl Steps {
     /// `Rule::Lead`: the thread in Next takes a task that has work at hand.
     fn help(self: &Arc<Self>) -> bool {
         let mut crew = lock(&self.crew);
-        let Some(at) = crew.queue.iter().position(|(_, work)| *work) else {
+        let Some(task) = crew.first(|more| more) else {
             return false;
         };
-        let (task, _) = crew.queue.remove(at).expect("a task");
         drop(crew);
         TURN.set(HELPED);
         self.goes(task);
@@ -1524,24 +1662,24 @@ impl Steps {
     /// so its task is any that is left.
     fn lead(&self, pages: bool, any: bool) -> bool {
         let mut crew = lock(&self.crew);
-        let free = |crew: &mut Crew| {
-            let called = |crew: &mut Crew| {
-                let at = crew.queue.iter().position(|(_, work)| any || !work)?;
-                crew.queue.remove(at).map(|(task, _)| task)
-            };
-            Some((crew.idle.pop().or_else(|| called(crew))?, Needs::Page))
-        };
         let can = match &crew.lead {
             Some((_, Needs::Page)) | None => pages,
             Some((_, Needs::Nothing)) => true,
-            Some((_, Needs::Wait(wait))) => Wait::of(wait).any(|resumer| resumer.is_resumed()),
+            Some((_, Needs::Wait(wait, _))) => Wait::of(wait).any(|resumer| resumer.is_resumed()),
         };
         if !can {
             return false;
         }
-        let task = crew.lead.take().or_else(|| free(&mut crew));
+        let task = match crew.lead.take() {
+            Some((_, Needs::Wait(_, task))) => Some(task),
+            Some((id, _)) => crew.take(id),
+            None => match crew.idle.last().copied() {
+                Some(id) => crew.take(id),
+                None => crew.first(|more| any || !more),
+            },
+        };
         drop(crew);
-        let Some((mut task, _)) = task else { return false };
+        let Some(mut task) = task else { return false };
         TURN.set(if any { GIVES } else { LEADS });
         let status = (task.step)();
         TURN.set(ELSEWHERE);
@@ -1553,18 +1691,21 @@ impl Steps {
                     let consumer = self.consumer.clone().expect("the thread in Next");
                     resumer.add_callback(move || consumer.unpark());
                 }
-                Needs::Wait(wait)
+                lock(&self.crew).lead = Some((task.id, Needs::Wait(wait, task)));
+                return true;
             }
             TaskStatus::Continue => Needs::Nothing,
             status => {
                 for account in &self.accounts {
                     let _ = account.page();
                 }
-                drop(task.done.send(status));
+                self.ended(task, status);
                 return true;
             }
         };
-        lock(&self.crew).lead = Some((task, needs));
+        let mut crew = lock(&self.crew);
+        crew.lead = Some((task.id, needs));
+        crew.parked.insert(task.id, task);
         true
     }
 
@@ -1583,64 +1724,54 @@ impl Steps {
             source.lead_reads(reader);
             return true;
         }
-        self.lead(pages, false) || self.help() || (over || self.stalled()) && self.ends()
+        self.lead(pages, false) || self.help()
     }
 
-    /// `Rule::Lead`: tasks wait, nobody runs or is called, and there is a task without a
-    /// page: they may wait for that one, as tasks that spill together do.
-    fn stalled(&self) -> bool {
-        // The lead is none of `waits`.
-        let leads = matches!(lock(&self.crew).lead, Some((_, Needs::Wait(_))));
-        if std::env::var_os("T_NO_STALL").is_some() || !leads && lock(&self.waits).1.is_empty() {
-            return false;
-        }
-        let pages = self.reads().is_some_and(|source| {
-            let fetched = lock(&source.reader.as_ref().expect("its queue").fetched);
-            !fetched.pages.is_empty() || fetched.end.is_some()
-        });
-        let crew = lock(&self.crew);
-        let free = !crew.idle.is_empty() || matches!(crew.lead, Some((_, Needs::Page)));
-        pages && free && crew.queue.is_empty() && crew.calling == 0 && *lock(&self.running) == 0
-    }
-
-    /// `Rule::Lead`: the lead waits for others, and the input is over, or the run is
-    /// `stalled`: the thread in Next goes on with a task that had no page.
-    fn ends(self: &Arc<Self>) -> bool {
-        if std::env::var_os("T_NO_STALL").is_some_and(|own| own == "2") {
-            return false;
+    /// `Rule::Lead`: all that have groups are to write them, or to hand them on, as the
+    /// input is over: one piece of work each, whatever their tasks do now. The thread in
+    /// Next does what nobody took; the pool is `called` if it is worth it.
+    fn everyone(self: &Arc<Self>, called: bool) {
+        if std::env::var_os("T_OLD").is_some() {
+            return;
         }
         let mut crew = lock(&self.crew);
-        let task = match crew.idle.pop() {
-            Some(task) => task,
-            None if matches!(crew.lead, Some((_, Needs::Page))) => crew.lead.take().expect("a task").0,
-            None => return false,
-        };
+        if self.stopped.load(SeqCst) {
+            return;
+        }
+        for id in 0..crew.lanes.len() {
+            if crew.lanes[id] {
+                crew.post(id, true);
+            }
+        }
+        let call = called && crew.calling == 0 && crew.free().next().is_some();
+        crew.calling += usize::from(call);
         drop(crew);
-        // It takes a page if there is one, whosever it is.
-        self.goes(task);
-        true
+        if call {
+            self.pool();
+        }
+        let consumer = self.consumer.as_ref().expect("the thread in Next");
+        if consumer.sleeps.swap(false, SeqCst) {
+            consumer.unpark();
+        }
     }
 
     /// `Rule::Lead`: whether the thread in Next can sleep; whoever brings work from now
     /// on wakes it.
     fn sleeps(&self) -> bool {
-        let (mut pages, mut over) = (false, false);
-        if self.stalled() {
-            return false;
-        }
+        let mut pages = false;
         if let Some(source) = self.reads() {
             let reader = source.reader.as_ref().expect("its queue");
             let mut fetched = lock(&reader.fetched);
             if source.can_read(reader, &fetched) {
                 return false;
             }
-            over = fetched.pages.is_empty() && fetched.end.is_some();
+            let over = fetched.pages.is_empty() && fetched.end.is_some();
             pages = source.mine(&fetched) || over;
             fetched.sleeps = true;
         }
         let crew = lock(&self.crew);
         let free = crew.lead.is_none() && !crew.idle.is_empty() || matches!(crew.lead, Some((_, Needs::Page)));
-        !(pages && free) && !(over && !crew.idle.is_empty()) && crew.queue.iter().all(|(_, work)| !work && !pages)
+        !(pages && free) && crew.free().all(|(_, more)| !more && !pages)
     }
 
     /// What a run that nobody goes on with waits for (`T_STUCK`).
@@ -1654,9 +1785,9 @@ impl Steps {
             None => "none",
             Some((_, Needs::Page)) => "a page",
             Some((_, Needs::Nothing)) => "nothing",
-            Some((_, Needs::Wait(_))) => "a wait",
+            Some((_, Needs::Wait(..))) => "a wait",
         };
-        eprintln!("STUCK pages, ended, for others, for the lead {pages:?}; the lead needs {lead}; idle {} coming {} queue {} calling {} waiting {} running {}", crew.idle.len(), crew.coming, crew.queue.len(), crew.calling, lock(&self.waits).1.len(), lock(&self.running));
+        eprintln!("STUCK pages, ended, for others, for the lead {pages:?}; the lead needs {lead}; idle {} coming {} work {:?} calling {} waiting {} running {}", crew.idle.len(), crew.coming, crew.board, crew.calling, lock(&self.waits).1.len(), lock(&self.running));
     }
 
     /// Has the pool come for the steps that nobody was called for.
@@ -1736,14 +1867,6 @@ impl Steps {
         *running -= 1;
         if *running == 0 {
             self.idle.notify_all();
-            drop(running);
-            // Those that wait may wait for a task without a page (`Self::stalled`).
-            if leads() {
-                let consumer = self.consumer.as_ref().expect("the thread in Next");
-                if consumer.sleeps.swap(false, SeqCst) {
-                    consumer.unpark();
-                }
-            }
         }
     }
 }
@@ -1776,11 +1899,11 @@ impl DispatchHost<TiForthTypes> for Pool {
         if steps.helped {
             let step: Step = match crate::r390::get(crate::r390::Rule::Direct) {
                 2.. => {
-                    let task = Task { step: Box::new(step), done };
+                    let task = Task { id: 0, step: Box::new(step), done };
                     Box::new(move || task.run(&steps))
                 }
                 _ if leads() => {
-                    steps.hand_over(Task { step: Box::new(step), done });
+                    steps.hand_over(Task { id: 0, step: Box::new(step), done });
                     return status.await.map_err(stopped);
                 }
                 _ => Box::new(move || drop(done.send(step()))),
@@ -1822,11 +1945,18 @@ async fn run(
         source.start(reader)?;
     }
     if leads() {
-        lock(&steps.crew).coming = tasks;
+        let mut crew = lock(&steps.crew);
+        crew.coming = tasks;
+        crew.lanes = vec![true; tasks];
+        drop(crew);
         *lock(&steps.source) = Arc::downgrade(&source);
     }
     let (source, pipes) = match around {
-        Some(around) => around(source, pipes),
+        Some(around) => {
+            let all = Arc::downgrade(steps);
+            let all = move || all.upgrade().into_iter().for_each(|steps| steps.everyone(true));
+            around(source, pipes, Box::new(all))
+        }
         None => (source as SharedSourceOp<TiForthTypes>, pipes),
     };
     drive(&pipeline(source, pipes, sink), tasks, &Pool(steps.clone(), gate)).await
@@ -1865,6 +1995,43 @@ type Work = Pin<Box<dyn Future<Output = Result<(), ArrowError>> + Send>>;
 /// An input, the pipes its pages go through, and how many tasks do that.
 pub(in crate::driver::physical_builder) type Side = (Input, Vec<SharedPipeOp<TiForthTypes>>, usize);
 
+/// A join of a stack: what it builds from, and the pipes between what it probes with and
+/// its probe.
+pub(in crate::driver::physical_builder) type Joined = (tiforth_operator::hash_join::HashJoin, Side, Vec<SharedPipeOp<TiForthTypes>>);
+
+/// `Rule::Joins`: one opening of a join for the run of the join above it, which asks for it.
+pub(in crate::driver::physical_builder) struct Handed {
+    pub(in crate::driver::physical_builder) joins: Vec<Joined>,
+    pub(in crate::driver::physical_builder) probe: Side,
+    /// The pipes above it, whose pages have `schema`.
+    pub(in crate::driver::physical_builder) above: Vec<SharedPipeOp<TiForthTypes>>,
+    pub(in crate::driver::physical_builder) schema: SchemaRef,
+    pub(in crate::driver::physical_builder) failures: Vec<super::members::MemberFailure>,
+    pub(in crate::driver::physical_builder) accounts: Vec<Arc<Account>>,
+}
+
+thread_local! {
+    pub(in crate::driver::physical_builder) static ASKS: Cell<bool> = const { Cell::new(false) };
+    /// A join was opened for a run of its own; and which sides of the last join were one.
+    pub(in crate::driver::physical_builder) static OPENED: Cell<bool> = const { Cell::new(false) };
+    pub(in crate::driver::physical_builder) static BELOW: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
+    pub(in crate::driver::physical_builder) static HANDED: std::cell::RefCell<Option<Handed>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The pages of the join below as those that the join above it reads.
+pub(in crate::driver::physical_builder) struct Relabels(pub(in crate::driver::physical_builder) SchemaRef);
+
+impl broken_pipeline::PipeOperator<TiForthTypes> for Relabels {
+    fn name(&self) -> &str {
+        "join below"
+    }
+
+    fn pipe(&self, _: &TaskContext<TiForthTypes>, _: ThreadId, input: Option<Batch>) -> Result<OpOutput<Batch>, ArrowError> {
+        let input = input.ok_or_else(|| ArrowError::ComputeError("no page of the join below".into()))?;
+        super::members::relabelled(&input, &self.0, "join below").map(OpOutput::PipeEven)
+    }
+}
+
 /// An aggregation in a stack.
 pub(in crate::driver::physical_builder) struct Groups {
     pub(in crate::driver::physical_builder) into: SharedSinkOp<TiForthTypes>,
@@ -1881,6 +2048,8 @@ pub(in crate::driver::physical_builder) type Around = Box<
     dyn FnOnce(
             SharedSourceOp<TiForthTypes>,
             Vec<SharedPipeOp<TiForthTypes>>,
+            // A round of writing starts: all tasks have work.
+            Box<dyn Fn() + Send + Sync>,
         ) -> (SharedSourceOp<TiForthTypes>, Vec<SharedPipeOp<TiForthTypes>>)
         + Send,
 >;
@@ -1919,7 +2088,7 @@ impl Run {
     /// pipes, the probe and the pipes `above` it, and then, if there are `groups`, their
     /// result through the pipes above them. Each is one pipeline, run one after the other.
     pub(in crate::driver::physical_builder) fn stack(
-        join: Option<(tiforth_operator::hash_join::HashJoin, Side)>,
+        joins: Vec<Joined>,
         (input, mut pipes, tasks): Side,
         above: Vec<SharedPipeOp<TiForthTypes>>,
         groups: Option<Groups>,
@@ -1931,21 +2100,23 @@ impl Run {
         if std::env::var_os("T_PLAN").is_some() {
             let over = groups.as_ref().map(|groups| groups.above.iter().map(|own| own.name().to_owned()).collect::<Vec<_>>());
             let below: Vec<_> = above.iter().map(|own| own.name().to_owned()).collect();
-            eprintln!("STACK join={} input={} above={below:?} groups={over:?}", join.is_some(), pipes.len());
+            eprintln!("STACK joins={} input={} above={below:?} groups={over:?}", joins.len(), pipes.len());
         }
         let mut own = Self::new(last, false, output, accounts, error);
-        let join = join.map(|(join, (input, pipes, tasks))| {
-            (join, own.source(input, numbers(tasks), false), pipes, tasks)
+        let joins = joins.into_iter().map(|(join, (input, pipes, tasks), before)| {
+            (join, own.source(input, numbers(tasks), false), pipes, tasks, before)
         });
+        let joins: Vec<_> = joins.collect();
         let (input, sink) = (own.source(input, numbers(tasks), false), own.sink.clone());
         let steps = own.steps.clone();
         if let Some(many) = groups.as_ref().and_then(|groups| groups.many.clone()) {
             let _ = steps.many.set(many);
         }
         own.work = Some(Box::pin(async move {
-            if let Some((join, build, build_pipes, build_tasks)) = join {
+            for (join, build, build_pipes, build_tasks, before) in joins {
                 let join = Arc::new(join);
                 run(build, build_pipes, join.clone(), build_tasks, &steps, None).await?;
+                pipes.extend(before);
                 pipes.push(Arc::new(join.probe()?));
             }
             pipes.extend(above);
@@ -2155,6 +2326,8 @@ impl Drop for Run {
         while *running > 0 {
             running = self.steps.idle.wait(running).unwrap_or_else(|own| own.into_inner());
         }
+        drop(running);
+        self.accounts.iter().for_each(|account| account.ends());
     }
 }
 
