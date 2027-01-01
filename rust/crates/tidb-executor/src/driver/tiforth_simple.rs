@@ -12,7 +12,7 @@
 use super::pipeline_run::{DispatchError, DispatchHost, PipelineRun};
 use super::*;
 use broken_pipeline::{
-    Awaiter, Pipeline, Resumer, SharedAwaiter, SharedResumer, SinkOperator, SourceOperator, TaskHintType,
+    Awaiter, Pipeline, Resumer, SharedAwaiter, SharedResumer, SharedSinkOp, SharedSourceOp, SinkOperator, SourceOperator, TaskHintType,
     TaskStatus,
 };
 use broken_pipeline_schedule::detail::CallbackResumer;
@@ -1095,7 +1095,7 @@ impl Ring {
             let before = held(&self.charged, std::hint::black_box(model));
             let _ = charge(&self.charged, std::hint::black_box(model), before);
         }
-        let converted = pages.is_empty();
+        let converted = pages.is_empty() && !bare();
         drop(pages);
         chunk.reset();
         // Without a conversion `chunk` has no columns, and what came for it does.
@@ -1117,6 +1117,8 @@ pub(in crate::driver::physical_builder) struct Output {
     pub(in crate::driver::physical_builder) schema: SchemaRef,
     pub(in crate::driver::physical_builder) computed: Vec<bool>,
     pub(in crate::driver::physical_builder) times: Vec<(usize, (TimeType, i64))>,
+    /// Of an aggregation: the DECIMAL columns that are rounded, and to which scale.
+    pub(in crate::driver::physical_builder) rounded: Option<Box<[(usize, i32)]>>,
     pub(in crate::driver::physical_builder) meta: ExecutorMeta,
     pub(in crate::driver::physical_builder) memory: HostMemory,
 }
@@ -1159,6 +1161,8 @@ const ELSEWHERE: u8 = 0;
 const HELPED: u8 = 1;
 const LEADS: u8 = 2;
 const LED: u8 = 3;
+/// There, the lead's own, over the result of an aggregation: it goes on once a chunk was taken.
+const GIVES: u8 = 4;
 thread_local!(static TURN: std::cell::Cell<u8> = const { std::cell::Cell::new(ELSEWHERE) });
 /// The step that ends on this thread has no page at hand.
 thread_local!(static IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
@@ -1192,7 +1196,7 @@ impl SinkOperator<TiForthTypes> for Sink {
                 own.place = None;
                 mark("put");
                 // The consumer runs this step, and is called: it goes on with the run.
-                if HELPS.get() && self.ring.calls() {
+                if (HELPS.get() || TURN.get() == GIVES) && self.ring.calls() {
                     let resumer = ctx.make_resumer()?;
                     resumer.resume();
                     return Ok(OpOutput::Blocked(resumer));
@@ -1242,12 +1246,17 @@ impl SinkOperator<TiForthTypes> for Sink {
             };
             let columns = PageOutput {
                 times: &self.output.times,
-                ..PageOutput::passed(&self.output.schema, &self.output.computed)
+                ..match &self.output.rounded {
+                    Some(scales) => PageOutput::aggregate(&self.output.schema, scales),
+                    None => PageOutput::passed(&self.output.schema, &self.output.computed),
+                }
             };
             let types = self.output.meta.ret_field_types();
             if self.bare {
                 chunk.set_num_virtual_rows(chunk.num_rows() + to - from);
-                own.pages.push(page.clone());
+                if crate::r390::get(crate::r390::Rule::Bare) < 4 {
+                    own.pages.push(page.clone());
+                }
                 if self.ring.charged.as_ref().is_some_and(|own| !own.pages) {
                     let new = own.model.is_none();
                     let model = own.model.get_or_insert_with(|| self.output.meta.new_first_chunk());
@@ -1307,6 +1316,9 @@ struct Steps {
     crew: Mutex<Crew>,
     /// `Rule::Lead`: what the run reads now.
     source: Mutex<std::sync::Weak<Source>>,
+    /// `Rule::Merge`: whether the lanes of an aggregation have so many groups that all
+    /// merge them. Else the thread in Next does, and hands up the result.
+    many: std::sync::OnceLock<Arc<AtomicBool>>,
 }
 
 /// The tasks of a run that the thread in Next leads (`Rule::Lead`).
@@ -1374,7 +1386,12 @@ impl Steps {
         }
         drop(crew);
         // The thread in Next is here, and takes one.
-        self.offer(task, 1);
+        self.offer(task, if self.few() { usize::MAX } else { 1 });
+    }
+
+    /// `Rule::Merge`: the input has ended, and has few groups.
+    fn few(&self) -> bool {
+        self.many.get().is_some_and(|many| !many.load(SeqCst))
     }
 
     /// `Rule::Lead`: some thread is to go on with `task`; the pool is called if there are
@@ -1503,11 +1520,13 @@ impl Steps {
 
     /// `Rule::Lead`: the thread in Next goes on with its task, if it can: `pages`, there
     /// is a page for it, or none will come.
-    fn lead(&self, pages: bool) -> bool {
+    /// `any`: what the run reads has no pages to wait for (the result of an aggregation),
+    /// so its task is any that is left.
+    fn lead(&self, pages: bool, any: bool) -> bool {
         let mut crew = lock(&self.crew);
         let free = |crew: &mut Crew| {
             let called = |crew: &mut Crew| {
-                let at = crew.queue.iter().position(|(_, work)| !work)?;
+                let at = crew.queue.iter().position(|(_, work)| any || !work)?;
                 crew.queue.remove(at).map(|(task, _)| task)
             };
             Some((crew.idle.pop().or_else(|| called(crew))?, Needs::Page))
@@ -1523,7 +1542,7 @@ impl Steps {
         let task = crew.lead.take().or_else(|| free(&mut crew));
         drop(crew);
         let Some((mut task, _)) = task else { return false };
-        TURN.set(LEADS);
+        TURN.set(if any { GIVES } else { LEADS });
         let status = (task.step)();
         TURN.set(ELSEWHERE);
         let idle = IDLE.replace(false);
@@ -1552,7 +1571,7 @@ impl Steps {
     /// `Rule::Lead`: the thread in Next does one thing of the run; false: there is none.
     fn work(self: &Arc<Self>) -> bool {
         let Some(source) = self.reads() else {
-            return self.help();
+            return self.lead(true, true) || self.help();
         };
         let reader = source.reader.as_ref().expect("its queue");
         let fetched = lock(&reader.fetched);
@@ -1564,7 +1583,7 @@ impl Steps {
             source.lead_reads(reader);
             return true;
         }
-        self.lead(pages) || self.help()
+        self.lead(pages, false) || self.help()
     }
 
     /// `Rule::Lead`: whether the thread in Next can sleep; whoever brings work from now
@@ -1725,13 +1744,14 @@ impl DispatchHost<TiForthTypes> for Pool {
     }
 }
 
+/// Returns what the sink hands up, if it is a source.
 async fn run(
     source: Arc<Source>,
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
-    sink: broken_pipeline::SharedSinkOp<TiForthTypes>,
+    sink: SharedSinkOp<TiForthTypes>,
     tasks: usize,
     steps: &Arc<Steps>,
-) -> Result<(), ArrowError> {
+) -> Result<Option<SharedSourceOp<TiForthTypes>>, ArrowError> {
     let gate = source.reader.as_ref().and_then(|reader| reader.gate.clone());
     if let (Some(gate), Some(reader)) = (&gate, &source.reader) {
         lock(&gate.held).coming = tasks;
@@ -1741,7 +1761,14 @@ async fn run(
         lock(&steps.crew).coming = tasks;
         *lock(&steps.source) = Arc::downgrade(&source);
     }
-    let (pipeline, pool) = (&pipeline(source, pipes, sink), &Pool(steps.clone(), gate));
+    drive(&pipeline(source, pipes, sink), tasks, &Pool(steps.clone(), gate)).await
+}
+
+async fn drive(
+    pipeline: &Pipeline<TiForthTypes>,
+    tasks: usize,
+    pool: &Pool,
+) -> Result<Option<SharedSourceOp<TiForthTypes>>, ArrowError> {
     let context = Arc::new(TaskContext::<TiForthTypes>::new(
         (),
         Arc::new(|| Ok(Arc::new(CallbackResumer::default()) as SharedResumer)),
@@ -1750,16 +1777,16 @@ async fn run(
     let steps = NonZeroUsize::new(256).expect("a number of steps");
     let run = PipelineRun::with_cpu_time_slice(steps, Duration::from_millis(5));
     let end = run.run(pipeline, tasks, context, pool, || Ok(())).await;
-    end.map(drop).map_err(|error| match error {
+    end.map_err(|error| match error {
         DispatchError::Callback(error) => error,
         error => ArrowError::ComputeError(format!("{error:?}")),
     })
 }
 
 fn pipeline(
-    source: Arc<Source>,
+    source: SharedSourceOp<TiForthTypes>,
     pipes: Vec<SharedPipeOp<TiForthTypes>>,
-    sink: broken_pipeline::SharedSinkOp<TiForthTypes>,
+    sink: SharedSinkOp<TiForthTypes>,
 ) -> Pipeline<TiForthTypes> {
     let channel = broken_pipeline::PipelineChannel::new(source, pipes);
     Pipeline::new("simple", vec![channel], sink)
@@ -1793,7 +1820,7 @@ impl Run {
         Arc::get_mut(&mut own.sink).expect("not yet shared").numbers = Some(numbers.clone());
         let source = own.source(input, numbers, true);
         let (sink, steps) = (own.sink.clone(), own.steps.clone());
-        own.work = Some(Box::pin(async move { run(source, pipes, sink, tasks, &steps).await }));
+        own.work = Some(Box::pin(async move { run(source, pipes, sink, tasks, &steps).await.map(drop) }));
         own
     }
 
@@ -1815,7 +1842,34 @@ impl Run {
             run(build, build_pipes, join.clone(), build_tasks, &steps).await?;
             pipes.push(Arc::new(join.probe()?));
             drop(join);
-            run(probe, pipes, sink, tasks, &steps).await
+            run(probe, pipes, sink, tasks, &steps).await.map(drop)
+        }));
+        own
+    }
+
+    /// The aggregation `into`: `tasks` tasks feed it all of `input`, and then `merge_tasks`
+    /// hand up its result.
+    /// `many`: whether its lanes have so many groups that all merge them (`Rule::Merge`).
+    pub(in crate::driver::physical_builder) fn aggregate(
+        into: SharedSinkOp<TiForthTypes>,
+        many: Option<Arc<AtomicBool>>,
+        (input, pipes, tasks): (Input, Vec<SharedPipeOp<TiForthTypes>>, usize),
+        merge_tasks: usize,
+        output: Output,
+        accounts: Vec<Arc<Account>>,
+        error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
+    ) -> Self {
+        let mut own = Self::new(merge_tasks, false, output, accounts, error);
+        let (input, sink) = (own.source(input, numbers(tasks), false), own.sink.clone());
+        let steps = own.steps.clone();
+        if let Some(many) = many {
+            let _ = steps.many.set(many);
+        }
+        own.work = Some(Box::pin(async move {
+            let result = run(input, pipes, into, tasks, &steps).await?;
+            let result = result.ok_or_else(|| ArrowError::ComputeError("no result".into()))?;
+            let merge_tasks = if steps.few() { 1 } else { merge_tasks };
+            drive(&pipeline(result, Vec::new(), sink), merge_tasks, &Pool(steps, None)).await.map(drop)
         }));
         own
     }

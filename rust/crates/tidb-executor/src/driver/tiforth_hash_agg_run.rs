@@ -959,7 +959,7 @@ impl SourceOperator<TiForthTypes> for LimitedInput {
     }
 }
 
-fn check_statement(statement: &crate::StatementMemory) -> Result<(), ArrowError> {
+pub(super) fn check_statement(statement: &crate::StatementMemory) -> Result<(), ArrowError> {
     statement
         .check()
         .map_err(|stop| ArrowError::ComputeError(stop.to_mysql_error().to_string()))

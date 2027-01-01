@@ -39,7 +39,8 @@ pub enum Rule {
     Pages,
     /// 2: it converts what it read only once the next task reads.
     Apart,
-    /// 2: and it converts nothing (`Tape`), nor reads its child; 3: it reads it.
+    /// 2: and it converts nothing (`Tape`), nor reads its child; 3: it reads it;
+    /// 4: and keeps no page of the result.
     Bare,
     /// 2: one thread of its own reads for all tasks, as in the native executors.
     Reader,
@@ -78,6 +79,9 @@ pub enum Rule {
     /// pages that are left, from the first one; only one that was called is on its way
     /// at a time. No `Reader`, `Start`, `Inplace`, `Inline` or `Direct` with it.
     Lead,
+    /// 2: the lanes of an aggregation merge together if they have 32,768 groups, all added
+    /// up; else one does it all. Only with the core of #refine:#391's trial.
+    Merge,
 }
 
 /// `Rule::Watch`: nanoseconds that tasks waited for a page, and for a place, and that
@@ -92,11 +96,11 @@ pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()
 /// program replays.
 pub static HELD: AtomicI64 = AtomicI64::new(0);
 
-pub const NAMES: [&str; 24] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE", "DIRECT", "LEAD",
+pub const NAMES: [&str; 25] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE", "DIRECT", "LEAD", "MERGE",
 ];
 
-static SET: LazyLock<[AtomicU8; 24]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 25]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))

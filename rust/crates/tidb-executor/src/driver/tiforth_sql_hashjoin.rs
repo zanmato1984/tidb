@@ -2643,7 +2643,7 @@ impl SqlHashJoin {
         let JoinTemplate::Hash(template) = join.template.clone() else {
             return Err(ExecError::internal("the simple run is for a HashJoin"));
         };
-        if self.above.is_some() {
+        if self.above.is_some() || self.projected.is_some() {
             return Err(ExecError::internal("the simple run has nothing above its HashJoin"));
         }
         join.open()?;
@@ -2701,6 +2701,7 @@ impl SqlHashJoin {
             schema: self.output_schema.clone(),
             computed: self.computed_outputs.clone(),
             times: Vec::new(),
+            rounded: None,
             meta: self.meta.clone(),
             memory,
         };

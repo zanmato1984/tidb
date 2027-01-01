@@ -582,6 +582,7 @@ pub(super) fn lower(
         root_id: owner.id(),
         serial: None,
         run: None,
+        simple: None,
         output_check: Default::default(),
         boundary: boundary.clone(),
     };
@@ -1240,6 +1241,8 @@ struct SqlCountExec {
     /// `run` releases the input.
     serial: Option<SerialRun>,
     run: Option<Run>,
+    /// #refine:#390: its run by the simplest connection, in place of `run`.
+    simple: Option<super::tiforth_sql_projection::tiforth_sql_push::simple::Run>,
     output_check: super::tiforth_sql_projection::OutputCheck,
     /// The route's conversions in and out, which its root reports
     /// (`RouteStats::boundary`).
@@ -1412,6 +1415,68 @@ fn trace_tasks(stages: &[Stage]) {
 }
 
 impl SqlCountExec {
+    /// #refine:#390: by the simplest connection, for one HashAgg over its native child.
+    fn open_simple(&mut self) -> Result<(), ExecError> {
+        use super::tiforth_sql_projection::tiforth_sql_push::simple;
+        let refused = || ExecError::internal("the simple run is for one HashAgg over a native child");
+        let (AggInput::Native(reader), [stage]) = (&self.input, &mut self.stages[..]) else {
+            return Err(refused());
+        };
+        if self.join.is_some() || self.result.is_some() || stage.spill != SpillKind::None {
+            return Err(refused());
+        }
+        let statement = self.statement.clone();
+        let charged = stage.take_memory(&statement, None, true)?;
+        let (memory, account) = simple::memory(&statement, charged.memory, || charged.chunk_tracker);
+        let binding = &stage.binding;
+        let decimals = match &binding.decimals {
+            typed::StageDecimals::Rounded(scales) => scales.clone(),
+            _ => return Err(refused()),
+        };
+        lock_input(reader).reader.open()?;
+        let next = reader.clone();
+        let input = simple::Input::native(
+            "input",
+            lock_input(reader).reader.as_ref(),
+            move |chunk| lock_input(&next).reader.next(chunk),
+            binding.schema.clone(),
+            memory.clone(),
+        );
+        let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::new();
+        if let Some(values) = &binding.values {
+            pipes.push(Arc::new(product::ValueColumns::new(values, &stage.values, memory.clone())));
+        }
+        let checked = statement.clone();
+        let check = move || product::check_statement(&checked);
+        // `Rule::Merge`: set by the timing copy, whose core has the rule.
+        #[allow(unused_mut)]
+        let mut many = None;
+        let (sink, merge_tasks) = match &binding.bound {
+            product::BoundStage::Single(bound) => {
+                // MANY
+                (bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check), stage.merge_tasks)
+            }
+            product::BoundStage::Scalar(bound) => {
+                (bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check), NonZeroUsize::MIN)
+            }
+            _ => return Err(refused()),
+        };
+        let sink = sink.map_err(|error| diagnostic(&statement, error))?;
+        let output = simple::Output {
+            schema: binding.declared_output.clone(),
+            computed: Vec::new(),
+            times: Vec::new(),
+            rounded: Some(decimals),
+            meta: self.meta.clone(),
+            memory,
+        };
+        let error = move |error| producer_error(&statement, error, &[]);
+        let (accounts, error) = (account.into_iter().collect(), Box::new(error));
+        let input = (input, pipes, stage.tasks.get());
+        self.simple = Some(simple::Run::aggregate(sink, many, input, merge_tasks.get(), output, accounts, error));
+        Ok(())
+    }
+
     /// The segment's other members than its lowest aggregate in its trace:
     /// its join and those below that one, and then those above it, from the
     /// lowest up.
@@ -1583,8 +1648,11 @@ impl Executor for SqlCountExec {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
-        if self.run.is_some() {
+        if self.run.is_some() || self.simple.is_some() {
             self.close()?;
+        }
+        if super::tiforth_sql_projection::tiforth_sql_push::simple::on() {
+            return self.open_simple();
         }
         if let Some(reopened) = &self.reopened {
             reopened.check()?;
@@ -1748,6 +1816,9 @@ impl Executor for SqlCountExec {
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        if let Some(run) = &mut self.simple {
+            return run.next(req);
+        }
         req.reset();
         let limit = NonZeroUsize::new(req.required_rows().max(1)).unwrap();
         let run = self
@@ -1831,6 +1902,8 @@ impl Executor for SqlCountExec {
         if self.reopened.is_some() && self.run.is_none() {
             return Ok(());
         }
+        // No task reads the child once it is gone.
+        drop(self.simple.take());
         let mut joined = Ok(());
         if let Some(serial) = &mut self.serial {
             serial.close();

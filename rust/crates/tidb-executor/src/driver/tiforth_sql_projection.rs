@@ -5436,6 +5436,7 @@ impl SqlFragment {
             schema: self.binding.output_schema.clone(),
             computed: self.binding.computed_outputs.clone(),
             times: self.binding.time_outputs.clone(),
+            rounded: None,
             meta: self.meta.clone(),
             memory: opening.memory.clone(),
         };
