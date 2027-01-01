@@ -340,6 +340,8 @@ struct Tape {
 
 use crate::r390::TAPES;
 
+use crate::r390::mark;
+
 fn bare() -> bool {
     crate::r390::get(crate::r390::Rule::Bare) > 1
 }
@@ -460,6 +462,67 @@ struct Fetched {
     sizes: VecDeque<i64>,
 }
 
+/// The tasks of a run that have not started (`Rule::Start` 2): one starts for each page
+/// that no started task waits for, and the others at the end of the input.
+struct Gate {
+    steps: Arc<Steps>,
+    consumer: Arc<Consumer>,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    first: VecDeque<Step>,
+    /// How many tasks the driver has still to hand over.
+    coming: usize,
+    /// How many of those can start at once.
+    pages: usize,
+    ended: bool,
+}
+
+type Step = Box<dyn FnOnce() + Send>;
+
+impl Gate {
+    /// The driver hands over `step`. Its first one for each task comes before any
+    /// second one.
+    fn hand_over(&self, step: Step) {
+        let mut held = lock(&self.held);
+        if held.coming == 0 {
+            drop(held);
+            return self.steps.put(step, true);
+        }
+        held.coming -= 1;
+        let starts = held.pages > 0;
+        held.pages -= usize::from(starts);
+        match starts || held.ended {
+            // Without a page the thread in Next, which is here, does what is left.
+            true => self.steps.put(step, starts),
+            false => held.first.push_back(step),
+        }
+    }
+
+    fn page(&self) {
+        let mut held = lock(&self.held);
+        match held.first.pop_front() {
+            Some(step) => self.steps.put(step, true),
+            None if held.coming > 0 => held.pages += 1,
+            None => return,
+        }
+        drop(held);
+        self.consumer.unpark();
+    }
+
+    fn end(&self) {
+        let mut held = lock(&self.held);
+        held.ended = true;
+        for step in held.first.drain(..) {
+            self.steps.put(step, false);
+        }
+        drop(held);
+        self.consumer.unpark();
+    }
+}
+
 /// One thread that reads for all tasks of a source (`Rule::Reader`), up to `room`
 /// pages ahead of them.
 struct Reader {
@@ -469,6 +532,7 @@ struct Reader {
     taken: Condvar,
     /// Of the pages, if they are charged.
     charged: Chunks,
+    gate: Option<Arc<Gate>>,
 }
 
 impl Reader {
@@ -562,6 +626,7 @@ impl Source {
 
     /// Reads the whole input, on the thread of `reader`.
     fn fetch(&self, reader: &Reader) {
+        mark("reader on");
         let mut own = Read::default();
         for number in 0.. {
             let mut fetched = lock(&reader.fetched);
@@ -602,14 +667,30 @@ impl Source {
                 Err(error) => Some(Err(error)),
             };
             let (ended, all) = (end.is_some(), fetched.waiting.len());
+            mark(if ended { "input ended" } else { "page read" });
             fetched.end = end;
             let woken: Vec<_> = fetched.waiting.drain(..if ended { all } else { all.min(1) }).collect();
             drop(fetched);
             woken.iter().for_each(|waiting| waiting.resume());
+            match &reader.gate {
+                Some(gate) if ended => gate.end(),
+                Some(gate) if woken.is_empty() => gate.page(),
+                _ => {}
+            }
             if ended {
                 return;
             }
         }
+    }
+
+    fn start(&self, reader: &Arc<Reader>) -> Result<(), ArrowError> {
+        if std::mem::replace(&mut lock(&reader.fetched).started, true) {
+            return Ok(());
+        }
+        mark("reader asked");
+        let (own, of) = (self.own.upgrade().expect("a running source"), reader.clone());
+        let started = reader.lane.submit_or_queue(move || own.fetch(&of));
+        started.map(drop).map_err(|()| ArrowError::ComputeError("no thread reads".into()))
     }
 
     /// The next page that the thread of `reader` read.
@@ -619,17 +700,14 @@ impl Source {
         ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
     ) -> Result<OpOutput<Batch>, ArrowError> {
+        self.start(reader)?;
         let mut fetched = lock(&reader.fetched);
-        if !fetched.started {
-            fetched.started = true;
-            let (own, of) = (self.own.upgrade().expect("a running source"), reader.clone());
-            let started = reader.lane.submit_or_queue(move || own.fetch(&of));
-            started.map_err(|()| ArrowError::ComputeError("no thread reads".into()))?;
-        }
         let Some((number, page)) = fetched.pages.pop_front() else {
             if let Some(end) = &mut fetched.end {
+                mark("task ends");
                 return std::mem::replace(end, Ok(())).map(|()| OpOutput::Finished(None));
             }
+            mark("task without page");
             let resumer = ctx.make_resumer()?;
             lock(&self.read[task]).waits = began();
             fetched.waiting.push_back(resumer.clone());
@@ -640,6 +718,7 @@ impl Source {
         if full {
             reader.taken.notify_one();
         }
+        mark("task has page");
         self.numbers[task].store(number, Relaxed);
         lock(&self.read[task]).has = true;
         let page = match (page, &self.input) {
@@ -825,6 +904,7 @@ impl Ring {
         let Some((mut chunk, pages)) = places.chunks.front_mut().and_then(Option::take) else {
             return false;
         };
+        mark("took");
         places.chunks.pop_front();
         places.taken += 1;
         places.out = places.out.saturating_sub(1);
@@ -918,6 +998,7 @@ impl SinkOperator<TiForthTypes> for Sink {
         let mut own = lock(&self.tasks[task]);
         waited(1, own.waits.take());
         if let Some(page) = input {
+            mark("computed");
             own.page = Some((materialize(&page, &self.output.memory)?, 0));
         }
         loop {
@@ -930,6 +1011,7 @@ impl SinkOperator<TiForthTypes> for Sink {
                     return Ok(OpOutput::Blocked(resumer));
                 }
                 own.place = None;
+                mark("put");
                 // The consumer runs this step, and is called: it goes on with the run.
                 if HELPS.get() && self.ring.calls() {
                     let resumer = ctx.make_resumer()?;
@@ -1038,17 +1120,18 @@ struct Steps {
     /// `Rule::Help`: the steps that no thread has taken, and how many times the pool
     /// has still to come for one.
     helped: bool,
-    queue: Mutex<(VecDeque<Box<dyn FnOnce() + Send>>, usize)>,
+    queue: Mutex<(VecDeque<Step>, usize)>,
     accounts: Vec<Arc<Account>>,
 }
 
 impl Steps {
-    /// Asks the pool to come for `step`, or for another of this run.
-    fn put(self: &Arc<Self>, step: Box<dyn FnOnce() + Send>) {
+    /// Asks the pool, if it is to be `called`, to come for `step`, or for another of
+    /// this run.
+    fn put(self: &Arc<Self>, step: Step, called: bool) {
         let mut queue = lock(&self.queue);
         queue.0.push_back(step);
         // No more calls than steps, however long the pool is busy.
-        let call = queue.1 < queue.0.len();
+        let call = called && queue.1 < queue.0.len();
         queue.1 += usize::from(call);
         drop(queue);
         if call {
@@ -1085,7 +1168,7 @@ impl Steps {
     }
 }
 
-struct Pool(Arc<Steps>);
+struct Pool(Arc<Steps>, Option<Arc<Gate>>);
 
 impl GroupWait<ArrowError> for Pool {
     fn watch(&self, wait: &SharedAwaiter, notify: GroupNotify) -> Result<(), ArrowError> {
@@ -1111,7 +1194,11 @@ impl DispatchHost<TiForthTypes> for Pool {
         let steps = self.0.clone();
         let stopped = |_| ArrowError::ComputeError("the run was stopped".into());
         if steps.helped {
-            steps.put(Box::new(move || drop(done.send(step()))));
+            let step: Step = Box::new(move || drop(done.send(step())));
+            match &self.1 {
+                Some(gate) => gate.hand_over(step),
+                None => steps.put(step, true),
+            }
             return status.await.map_err(stopped);
         }
         *lock(&steps.running) += 1;
@@ -1129,7 +1216,19 @@ impl DispatchHost<TiForthTypes> for Pool {
     }
 }
 
-async fn run(pipeline: &Pipeline<TiForthTypes>, tasks: usize, pool: &Pool) -> Result<(), ArrowError> {
+async fn run(
+    source: Arc<Source>,
+    pipes: Vec<SharedPipeOp<TiForthTypes>>,
+    sink: broken_pipeline::SharedSinkOp<TiForthTypes>,
+    tasks: usize,
+    steps: &Arc<Steps>,
+) -> Result<(), ArrowError> {
+    let gate = source.reader.as_ref().and_then(|reader| reader.gate.clone());
+    if let (Some(gate), Some(reader)) = (&gate, &source.reader) {
+        lock(&gate.held).coming = tasks;
+        source.start(reader)?;
+    }
+    let (pipeline, pool) = (&pipeline(source, pipes, sink), &Pool(steps.clone(), gate));
     let context = Arc::new(TaskContext::<TiForthTypes>::new(
         (),
         Arc::new(|| Ok(Arc::new(CallbackResumer::default()) as SharedResumer)),
@@ -1180,9 +1279,8 @@ impl Run {
         let (numbers, mut own) = (numbers(tasks), Self::new(tasks, true, output, accounts, error));
         Arc::get_mut(&mut own.sink).expect("not yet shared").numbers = Some(numbers.clone());
         let source = own.source(input, numbers, true);
-        let pipeline = pipeline(source, pipes, own.sink.clone());
-        let pool = Pool(own.steps.clone());
-        own.work = Some(Box::pin(async move { run(&pipeline, tasks, &pool).await }));
+        let (sink, steps) = (own.sink.clone(), own.steps.clone());
+        own.work = Some(Box::pin(async move { run(source, pipes, sink, tasks, &steps).await }));
         own
     }
 
@@ -1198,13 +1296,13 @@ impl Run {
         let mut own = Self::new(tasks, false, output, accounts, error);
         let build = own.source(build, numbers(build_tasks), false);
         let (probe, sink) = (own.source(probe, numbers(tasks), false), own.sink.clone());
-        let pool = Pool(own.steps.clone());
+        let steps = own.steps.clone();
         own.work = Some(Box::pin(async move {
             let join = Arc::new(join);
-            run(&pipeline(build, build_pipes, join.clone()), build_tasks, &pool).await?;
+            run(build, build_pipes, join.clone(), build_tasks, &steps).await?;
             pipes.push(Arc::new(join.probe()?));
             drop(join);
-            run(&pipeline(probe, pipes, sink), tasks, &pool).await
+            run(probe, pipes, sink, tasks, &steps).await
         }));
         own
     }
@@ -1262,6 +1360,13 @@ impl Run {
     }
 
     fn source(&self, input: Input, numbers: Numbers, ordered: bool) -> Arc<Source> {
+        let gate = (crate::r390::get(crate::r390::Rule::Start) > 1 && self.steps.helped).then(|| {
+            Arc::new(Gate {
+                steps: self.steps.clone(),
+                consumer: self.consumer.clone(),
+                held: Mutex::default(),
+            })
+        });
         let reader = (crate::r390::get(crate::r390::Rule::Reader) > 1).then(|| {
             Arc::new(Reader {
                 lane: LanePool::new("tidb-tiforth-simple", 1),
@@ -1269,6 +1374,7 @@ impl Run {
                 fetched: Mutex::default(),
                 taken: Condvar::new(),
                 charged: self.accounts.first().filter(|own| own.pages && bare()).cloned(),
+                gate,
             })
         });
         lock(&self.readers).extend(reader.clone());
@@ -1321,8 +1427,10 @@ impl Run {
                 continue;
             }
             let waker = Waker::from(self.consumer.clone());
+            mark("driver on");
             if let Poll::Ready(end) = work.as_mut().poll(&mut Context::from_waker(&waker)) {
                 self.work = None;
+                mark("run ended");
                 end.map_err(|error| {
                     let own = lock(&self.sink.failed).take();
                     own.unwrap_or_else(|| (self.error)(error))
@@ -1335,9 +1443,14 @@ impl Run {
 impl Drop for Run {
     /// No task reads the child once this returns.
     fn drop(&mut self) {
+        mark("run dropped");
         self.steps.stopped.store(true, SeqCst);
         lock(&self.readers).iter().for_each(|reader| reader.stop());
         self.work = None;
+        for gate in lock(&self.readers).iter().filter_map(|reader| reader.gate.as_ref()) {
+            let held = std::mem::take(&mut lock(&gate.held).first);
+            drop(held);
+        }
         let left = std::mem::take(&mut lock(&self.steps.queue).0);
         drop(left);
         let mut running = lock(&self.steps.running);

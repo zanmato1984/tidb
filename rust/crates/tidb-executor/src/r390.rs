@@ -60,6 +60,8 @@ pub enum Rule {
     Room,
     /// 2: the waits of a run are timed, and what is live at its peak is kept.
     Watch,
+    /// 2: a task starts once there is a page for it.
+    Start,
 }
 
 /// `Rule::Watch`: nanoseconds that tasks waited for a page, and for a place, and that
@@ -74,11 +76,11 @@ pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()
 /// program replays.
 pub static HELD: AtomicI64 = AtomicI64::new(0);
 
-pub const NAMES: [&str; 19] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH",
+pub const NAMES: [&str; 20] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START",
 ];
 
-static SET: LazyLock<[AtomicU8; 19]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 20]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))
@@ -97,6 +99,17 @@ pub(crate) fn on(rule: Rule) -> bool {
 pub fn set(name: &str, value: u8) {
     let at = NAMES.iter().position(|own| *own == name);
     SET[at.expect("a rule")].store(value, Relaxed);
+}
+
+/// A timing program asks when a run gets to each step, and on which thread.
+pub static MARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static MARKS: std::sync::Mutex<Vec<(std::time::Instant, &str, std::thread::ThreadId)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn mark(what: &'static str) {
+    if MARKED.load(Relaxed) {
+        let own = (std::time::Instant::now(), what, std::thread::current().id());
+        MARKS.lock().unwrap().push(own);
+    }
 }
 
 #[cfg(feature = "tiforth")]
