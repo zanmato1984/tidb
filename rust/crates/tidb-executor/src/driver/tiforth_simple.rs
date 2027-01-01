@@ -34,9 +34,37 @@ fn pages() -> usize {
     usize::from(crate::r390::get(crate::r390::Rule::Pages)).max(1)
 }
 
+/// How many pages are read ahead, and how many places there are for results.
+fn room(tasks: usize) -> usize {
+    match crate::r390::get(crate::r390::Rule::Room) {
+        2.. => tasks,
+        _ => 2 * tasks,
+    }
+}
+
+/// A run has at most as many pages between its child and its parent as it has tasks,
+/// as the native executors do (`Rule::Room` 3).
+fn windowed() -> bool {
+    crate::r390::get(crate::r390::Rule::Room) >= 3
+}
+
+/// Keeps `chunk`, whose rows are somewhere else now, for another page; or gives its
+/// memory back at once (`Rule::Room` 4).
+fn spared(chunk: Chunk, charged: &Chunks) -> Option<Chunk> {
+    if crate::r390::get(crate::r390::Rule::Room) < 4 {
+        return Some(chunk);
+    }
+    if let Some(account) = charged {
+        account.seen(CHUNKS, -chunk.memory_usage());
+        account.add(-chunk.memory_usage());
+    }
+    None
+}
+
 /// The memory of an operator whose charged memory is `charged`, on `tracker`, and its
 /// account where each thread has a part of it.
 pub(in crate::driver::physical_builder) fn memory(
+    statement: &crate::StatementMemory,
     charged: HostMemory,
     tracker: impl FnOnce() -> Arc<tidb_memory::Tracker>,
 ) -> (HostMemory, Option<Arc<Account>>) {
@@ -47,6 +75,11 @@ pub(in crate::driver::physical_builder) fn memory(
                 parts: std::array::from_fn(|_| Part::default()),
                 charged: AtomicI64::new(0),
                 tracker: tracker(),
+                statement: statement.clone(),
+                when: crate::r390::get(crate::r390::Rule::Settle),
+                chunks: crate::r390::get(crate::r390::Rule::Charge) > 1,
+                pages: crate::r390::get(crate::r390::Rule::Charge) == 3,
+                sites: (crate::r390::get(crate::r390::Rule::Watch) > 1).then(Default::default),
             });
             (HostMemory::new(account.clone()), Some(account))
         }
@@ -105,31 +138,123 @@ impl HostRelease for Unaccounted {
 /// What one thread took less what it gave back, on a cache line of its own.
 #[derive(Default)]
 #[repr(align(128))]
-struct Part(AtomicI64);
+struct Part {
+    bytes: AtomicI64,
+    /// The most that `bytes` was since the statement's account last got it
+    /// (`Rule::Settle` 4).
+    most: AtomicI64,
+}
+
+/// A thread has less than this many bytes that the statement's account does not know
+/// (`Rule::Settle` 2).
+const STEP: i64 = 64 << 10;
 
 /// An account of which each thread writes its own part. The thread in Next adds them
-/// up and charges the statement, once in each Next.
+/// up and charges the statement, once in each Next; or each thread does for its own.
 pub(in crate::driver::physical_builder) struct Account {
     parts: [Part; 64],
     charged: AtomicI64,
     tracker: Arc<tidb_memory::Tracker>,
+    statement: crate::StatementMemory,
+    when: u8,
+    /// The chunks of the host are in it.
+    chunks: bool,
+    /// The pages that a run without conversions reads are in it, in place of chunks.
+    pages: bool,
+    /// `Rule::Watch`: what is live by where it was asked for, and that at the peak.
+    sites: Option<Mutex<(Sites, Sites)>>,
 }
 
+type Sites = std::collections::BTreeMap<(u16, u16), i64>;
+/// The chunks of the host, and the pages that a run without conversions reads.
+const CHUNKS: (u16, u16) = (0, 1);
+const READ: (u16, u16) = (0, 2);
+
 impl Account {
-    fn add(&self, bytes: i64) {
+    /// As the native executors, a join does not charge the chunks it reads and hands
+    /// on, and a Projection does (`Rule::Charge` 4).
+    fn chunks(&self, ordered: bool) -> bool {
+        self.chunks && (ordered || crate::r390::get(crate::r390::Rule::Charge) != 4)
+    }
+
+    /// The calling thread's.
+    fn part(&self) -> &Part {
         static THREADS: AtomicUsize = AtomicUsize::new(0);
         thread_local!(static OWN: usize = THREADS.fetch_add(1, Relaxed) % 64);
-        self.parts[OWN.with(|own| *own)].0.fetch_add(bytes, Relaxed);
+        &self.parts[OWN.with(|own| *own)]
+    }
+
+    fn seen(&self, site: (u16, u16), bytes: i64) {
+        let Some(sites) = &self.sites else { return };
+        let (live, most) = &mut *lock(sites);
+        *live.entry(site).or_default() += bytes;
+        if bytes > 0 && live.values().sum::<i64>() > most.values().sum() {
+            *most = live.clone();
+        }
+    }
+
+    /// Whether the statement was charged, which may have reached its quota.
+    fn add(&self, bytes: i64) -> bool {
+        if self.when == 5 {
+            return self.charge(bytes);
+        }
+        let part = self.part();
+        let now = part.bytes.fetch_add(bytes, Relaxed) + bytes;
+        if self.when == 4 && now > part.most.load(Relaxed) {
+            part.most.store(now, Relaxed);
+        }
+        self.when == 2 && now.abs() >= STEP && self.charge(part.bytes.swap(0, Relaxed))
+    }
+
+    fn charge(&self, bytes: i64) -> bool {
+        if bytes != 0 {
+            self.charged.fetch_add(bytes, Relaxed);
+            self.tracker.consume(bytes);
+        }
+        bytes > 0
+    }
+
+    /// The calling thread ends a page or a step.
+    fn page(&self) -> Result<(), ExecError> {
+        if !matches!(self.when, 3 | 4) {
+            return Ok(());
+        }
+        let part = self.part();
+        // What the page needed at most, and then what is left of it.
+        let (most, now) = (part.most.swap(0, Relaxed), part.bytes.swap(0, Relaxed));
+        let charged = self.charge(most);
+        let end = if charged { self.statement.check() } else { Ok(()) };
+        if self.charge(now - most) && end.is_ok() {
+            return Ok(self.statement.check()?);
+        }
+        Ok(end?)
+    }
+
+    /// The chunk `chunk` of the host, of which `charged` bytes are in the account, is
+    /// to be in it as it is now.
+    fn chunk(&self, chunk: &Chunk, charged: i64) -> Result<(), ExecError> {
+        let more = chunk.memory_usage() - charged;
+        self.seen(CHUNKS, more);
+        if more != 0 && self.add(more) {
+            self.statement.check()?;
+        }
+        Ok(())
     }
 
     fn settle(&self) {
-        let now = self.parts.iter().map(|part| part.0.load(Relaxed)).sum();
+        if self.when > 1 {
+            return;
+        }
+        let now = self.parts.iter().map(|part| part.bytes.load(Relaxed)).sum();
         self.tracker.consume(now - self.charged.swap(now, Relaxed));
     }
 }
 
 impl Drop for Account {
     fn drop(&mut self) {
+        if let Some(sites) = &self.sites {
+            crate::r390::SITES.lock().unwrap().push(std::mem::take(&mut lock(sites).1));
+        }
         self.tracker.consume(-self.charged.load(Relaxed));
     }
 }
@@ -140,17 +265,42 @@ impl HostAllocator for Account {
         layout: RetainedLayout,
         site: SiteId,
     ) -> Result<HostBlock, MemoryError> {
-        self.add(layout.layout().size() as i64);
+        let bytes = layout.layout().size() as i64;
+        self.seen((site.version(), site.site()), bytes);
+        if self.add(bytes) && self.statement.check().is_err() {
+            self.add(-bytes);
+            return Err(MemoryError::Denied);
+        }
         block(layout, site, self)
+    }
+
+    /// Asks for nothing, so that the question is not a part of the peak.
+    fn has_room(self: Arc<Self>, layout: RetainedLayout, _: SiteId) -> bool {
+        let session = self.statement.session_tracker();
+        let (limit, more) = (session.get_bytes_limit(), layout.layout().size() as i64);
+        limit <= 0 || session.bytes_consumed().saturating_add(more) < limit
     }
 }
 
 impl HostRelease for Account {
-    unsafe fn release(&self, ptr: NonNull<u8>, layout: RetainedLayout, _: SiteId) {
+    unsafe fn release(&self, ptr: NonNull<u8>, layout: RetainedLayout, site: SiteId) {
+        self.seen((site.version(), site.site()), -(layout.layout().size() as i64));
         self.add(-(layout.layout().size() as i64));
         // SAFETY: `allocate` made it.
         unsafe { free(ptr, layout) };
     }
+}
+
+/// The account of the host's chunks on one side of a run, if they are charged.
+type Chunks = Option<Arc<Account>>;
+
+/// What `chunk` holds, to be given to [`Account::chunk`] after it has changed.
+fn held(chunks: &Chunks, chunk: &Chunk) -> i64 {
+    chunks.as_ref().map_or(0, |_| chunk.memory_usage())
+}
+
+fn charge(chunks: &Chunks, chunk: &Chunk, charged: i64) -> Result<(), ExecError> {
+    chunks.as_ref().map_or(Ok(()), |own| own.chunk(chunk, charged))
 }
 
 /// The first error of the host's own in a run.
@@ -210,6 +360,19 @@ impl Tape {
     }
 }
 
+/// `Rule::Watch`: when a task or the thread that reads began to wait.
+fn began() -> Option<std::time::Instant> {
+    (crate::r390::get(crate::r390::Rule::Watch) > 1).then(std::time::Instant::now)
+}
+
+/// It goes on: 0, a task that waited for a page; 1, a task that waited for a place;
+/// 2, the thread that reads, for room.
+fn waited(what: usize, since: Option<std::time::Instant>) {
+    if let Some(since) = since {
+        crate::r390::WAITS[what].fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+}
+
 /// Runs `convert`, a conversion in (0) or out (1).
 fn timed<T>(_way: usize, convert: impl FnOnce() -> T) -> T {
     let _start = std::time::Instant::now();
@@ -256,6 +419,11 @@ struct Read {
     chunks: Vec<Chunk>,
     /// How many of them are converted.
     converted: usize,
+    /// It is at work on a page of the reader.
+    has: bool,
+    waits: Option<std::time::Instant>,
+    /// Measured as the chunk read would be, in a run without conversions.
+    model: Option<Chunk>,
 }
 
 #[derive(Default)]
@@ -283,9 +451,13 @@ struct Fetched {
     /// The thread waits for room.
     full: bool,
     pages: VecDeque<(u64, Fetch)>,
+    /// How many pages the run is through with, if that is what the thread waits for.
+    done: u64,
     end: Option<Result<(), ArrowError>>,
     waiting: VecDeque<SharedResumer>,
     spare: Vec<Chunk>,
+    /// What is charged for the pages in the run, in a run without an order.
+    sizes: VecDeque<i64>,
 }
 
 /// One thread that reads for all tasks of a source (`Rule::Reader`), up to `room`
@@ -295,9 +467,29 @@ struct Reader {
     room: usize,
     fetched: Mutex<Fetched>,
     taken: Condvar,
+    /// Of the pages, if they are charged.
+    charged: Chunks,
 }
 
 impl Reader {
+    /// The run is through with one more page.
+    fn through(&self) {
+        if let Some(account) = &self.charged {
+            let size = lock(&self.fetched).sizes.pop_front();
+            account.seen(READ, -size.unwrap_or(0));
+            account.add(-size.unwrap_or(0));
+            crate::r390::HELD.fetch_sub(size.unwrap_or(0), Relaxed);
+            let _ = account.page();
+        }
+        let mut fetched = lock(&self.fetched);
+        fetched.done += 1;
+        let full = fetched.full;
+        drop(fetched);
+        if full {
+            self.taken.notify_one();
+        }
+    }
+
     fn stop(&self) {
         lock(&self.fetched).stopped = true;
         self.taken.notify_all();
@@ -316,8 +508,12 @@ struct Source {
     pages: usize,
     /// A task converts what it read once the next one reads.
     apart: bool,
+    windowed: bool,
     numbers: Numbers,
     failed: Failed,
+    charged: Chunks,
+    /// Each page makes one chunk, which the consumer takes in order.
+    ordered: bool,
 }
 
 impl Source {
@@ -329,13 +525,24 @@ impl Source {
             Input::Pages(pages) => return Ok((lock(pages))().map_err(failed)?.map(Some)),
         };
         if let Some((tape, pages)) = (child.tape.as_ref()).and_then(|own| Some((own, own.play.as_ref()?))) {
+            if self.charged.as_ref().is_some_and(|own| !own.pages) {
+                let new = own.model.is_none();
+                let model = own.model.get_or_insert_with(|| (child.empty)());
+                let before = if new { 0 } else { held(&self.charged, std::hint::black_box(model)) };
+                charge(&self.charged, std::hint::black_box(model), before).map_err(failed)?;
+            }
+            self.charged.as_ref().map_or(Ok(()), |own| own.page()).map_err(failed)?;
             return Ok(pages.get(tape.at.fetch_add(1, Relaxed)).cloned().map(Some));
         }
-        if own.chunks.len() == at {
-            own.chunks.push((child.empty)());
+        let mut before = 0;
+        match own.chunks.get(at) {
+            Some(chunk) => before = held(&self.charged, chunk),
+            None => own.chunks.push((child.empty)()),
         }
         let chunk = &mut own.chunks[at];
         (lock(&child.next))(chunk).map_err(failed)?;
+        charge(&self.charged, chunk, before).map_err(failed)?;
+        self.charged.as_ref().map_or(Ok(()), |own| own.page()).map_err(failed)?;
         if let Some(tape) = &child.tape {
             if chunk.num_rows() == 0 {
                 let pages = std::mem::take(&mut *lock(&tape.record));
@@ -358,11 +565,17 @@ impl Source {
         let mut own = Read::default();
         for number in 0.. {
             let mut fetched = lock(&reader.fetched);
-            while fetched.pages.len() >= reader.room && !fetched.stopped {
+            let full = |fetched: &Fetched| match self.windowed {
+                true => number >= fetched.done + reader.room as u64,
+                false => fetched.pages.len() >= reader.room,
+            };
+            let since = full(&fetched).then(began).flatten();
+            while full(&fetched) && !fetched.stopped {
                 fetched.full = true;
                 fetched = reader.taken.wait(fetched).unwrap_or_else(|own| own.into_inner());
             }
             fetched.full = false;
+            waited(2, since);
             if fetched.stopped {
                 return;
             }
@@ -372,6 +585,14 @@ impl Source {
             let mut fetched = lock(&reader.fetched);
             let end = match read {
                 Ok(Some(page)) => {
+                    if let (Some(account), Some(page)) = (&reader.charged, &page) {
+                        let size = page.get_array_memory_size() as i64;
+                        fetched.sizes.push_back(size);
+                        account.seen(READ, size);
+                        account.add(size);
+                        crate::r390::HELD.fetch_add(size, Relaxed);
+                        let _ = account.page();
+                    }
                     let page = page.map(Fetch::Page);
                     let page = page.unwrap_or_else(|| Fetch::Chunk(own.chunks.pop().expect("the chunk read")));
                     fetched.pages.push_back((number, page));
@@ -410,6 +631,7 @@ impl Source {
                 return std::mem::replace(end, Ok(())).map(|()| OpOutput::Finished(None));
             }
             let resumer = ctx.make_resumer()?;
+            lock(&self.read[task]).waits = began();
             fetched.waiting.push_back(resumer.clone());
             return Ok(OpOutput::Blocked(resumer));
         };
@@ -419,11 +641,13 @@ impl Source {
             reader.taken.notify_one();
         }
         self.numbers[task].store(number, Relaxed);
+        lock(&self.read[task]).has = true;
         let page = match (page, &self.input) {
             (Fetch::Page(page), _) => page,
             (Fetch::Chunk(chunk), Input::Native(child)) => {
                 let page = child.convert(&chunk)?;
-                lock(&reader.fetched).spare.push(chunk);
+                let spare = spared(chunk, &self.charged);
+                lock(&reader.fetched).spare.extend(spare);
                 page
             }
             (Fetch::Chunk(_), Input::Pages(_)) => unreachable!("pages are read as pages"),
@@ -464,6 +688,10 @@ impl SourceOperator<TiForthTypes> for Source {
         task: ThreadId,
     ) -> Result<OpOutput<Batch>, ArrowError> {
         if let Some(reader) = &self.reader {
+            waited(0, lock(&self.read[task]).waits.take());
+            if (self.windowed || reader.charged.is_some()) && !self.ordered && std::mem::take(&mut lock(&self.read[task]).has) {
+                reader.through();
+            }
             return self.fetched(reader, ctx, task);
         }
         let mut own = lock(&self.read[task]);
@@ -539,6 +767,11 @@ struct Places {
     waiting: Vec<(u64, SharedResumer)>,
     /// Chunks to write to.
     spare: Vec<Chunk>,
+    model: Option<Chunk>,
+    /// In a windowed run without an order: how many chunks are being filled or wait
+    /// for the consumer, and who waits for one.
+    out: u64,
+    starved: Vec<SharedResumer>,
 }
 
 /// A chunk of the result, and its pages where they are not converted.
@@ -548,9 +781,18 @@ struct Ring {
     places: Mutex<Places>,
     room: u64,
     consumer: Arc<Consumer>,
+    charged: Chunks,
+    accounts: Vec<Arc<Account>>,
+    /// Of a windowed run in order.
+    reader: std::sync::OnceLock<Arc<Reader>>,
 }
 
 impl Ring {
+    /// Whether the consumer has something to take, or to drive the run.
+    fn calls(&self) -> bool {
+        self.consumer.woken.load(SeqCst) || matches!(lock(&self.places).chunks.front(), Some(Some(_)))
+    }
+
     /// Puts `chunk` in the place `at`; gives it back with what to wait for while
     /// there is no such place.
     fn put(
@@ -585,8 +827,9 @@ impl Ring {
         };
         places.chunks.pop_front();
         places.taken += 1;
+        places.out = places.out.saturating_sub(1);
         let end = places.taken + self.room;
-        let mut woken = Vec::new();
+        let mut woken = Vec::from_iter(places.starved.pop());
         places.waiting.retain(|(at, waiting)| {
             let wait = *at >= end;
             if !wait {
@@ -596,11 +839,26 @@ impl Ring {
         });
         drop(places);
         woken.iter().for_each(|waiting| waiting.resume());
+        let before = held(&self.charged, &chunk);
         req.swap_columns(&mut chunk);
+        // The Next that takes a chunk does not fail; the task that fills the next one does.
+        let _ = charge(&self.charged, &chunk, before);
+        if let Some(model) = &lock(&self.places).model {
+            let before = held(&self.charged, std::hint::black_box(model));
+            let _ = charge(&self.charged, std::hint::black_box(model), before);
+        }
+        let converted = pages.is_empty();
+        drop(pages);
         chunk.reset();
         // Without a conversion `chunk` has no columns, and what came for it does.
-        if pages.is_empty() {
+        if let Some(chunk) = converted.then(|| spared(chunk, &self.charged)).flatten() {
             lock(&self.places).spare.push(chunk);
+        }
+        for account in &self.accounts {
+            let _ = account.page();
+        }
+        if let Some(reader) = self.reader.get() {
+            reader.through();
         }
         true
     }
@@ -623,6 +881,9 @@ struct Writing {
     place: Option<u64>,
     /// The page whose rows from here on are not written.
     page: Option<(Page, usize)>,
+    waits: Option<std::time::Instant>,
+    /// As the chunk would be, in a run without conversions.
+    model: Option<Chunk>,
 }
 
 struct Sink {
@@ -630,6 +891,7 @@ struct Sink {
     output: Output,
     check: OutputCheck,
     bare: bool,
+    windowed: bool,
     tasks: Vec<Mutex<Writing>>,
     /// Each page makes one chunk, in the place of the page that its task read. Else
     /// a task fills its chunk across its pages, and the chunks have no order.
@@ -637,7 +899,10 @@ struct Sink {
     /// The next place, where the chunks have no order.
     next: AtomicU64,
     failed: Failed,
+    accounts: Vec<Arc<Account>>,
 }
+
+thread_local!(static HELPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 impl SinkOperator<TiForthTypes> for Sink {
     fn name(&self) -> &str {
@@ -651,6 +916,7 @@ impl SinkOperator<TiForthTypes> for Sink {
         input: Option<Batch>,
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let mut own = lock(&self.tasks[task]);
+        waited(1, own.waits.take());
         if let Some(page) = input {
             own.page = Some((materialize(&page, &self.output.memory)?, 0));
         }
@@ -660,20 +926,54 @@ impl SinkOperator<TiForthTypes> for Sink {
                 let done = (chunk, std::mem::take(&mut own.pages));
                 if let Some(((chunk, pages), resumer)) = self.ring.put(at, done, ctx)? {
                     (own.chunk, own.pages) = (Some(chunk), pages);
+                    own.waits = began();
                     return Ok(OpOutput::Blocked(resumer));
                 }
                 own.place = None;
+                // The consumer runs this step, and is called: it goes on with the run.
+                if HELPS.get() && self.ring.calls() {
+                    let resumer = ctx.make_resumer()?;
+                    resumer.resume();
+                    return Ok(OpOutput::Blocked(resumer));
+                }
             }
             let Some((page, from)) = own.page.take() else {
+                for account in &self.accounts {
+                    account.page().map_err(|error| host_failed(&self.failed, error))?;
+                }
                 return Ok(OpOutput::PipeSinkNeedsMore);
             };
-            let mut chunk = own.chunk.take().unwrap_or_else(|| {
-                let spare = lock(&self.ring.places).spare.pop();
-                spare.unwrap_or_else(|| match self.bare {
-                    true => Chunk::new_empty_chunk(&[]),
-                    false => self.output.meta.new_first_chunk(),
-                })
-            });
+            let mut before = 0;
+            let mut chunk = match own.chunk.take() {
+                Some(chunk) => {
+                    before = held(&self.ring.charged, &chunk);
+                    chunk
+                }
+                None => {
+                    let mut places = lock(&self.ring.places);
+                    if self.windowed && self.numbers.is_none() {
+                        if places.out >= self.ring.room {
+                            let resumer = ctx.make_resumer()?;
+                            places.starved.push(resumer.clone());
+                            drop(places);
+                            own.page = Some((page, from));
+                            own.waits = began();
+                            return Ok(OpOutput::Blocked(resumer));
+                        }
+                        places.out += 1;
+                    }
+                    let spare = places.spare.pop();
+                    drop(places);
+                    match spare {
+                        Some(chunk) => {
+                            before = held(&self.ring.charged, &chunk);
+                            chunk
+                        }
+                        None if self.bare => Chunk::new_empty_chunk(&[]),
+                        None => self.output.meta.new_first_chunk(),
+                    }
+                }
+            };
             let (rows, full) = (page.num_rows(), self.output.meta.max_chunk_size());
             let to = match self.numbers {
                 Some(_) => rows,
@@ -687,10 +987,18 @@ impl SinkOperator<TiForthTypes> for Sink {
             if self.bare {
                 chunk.set_num_virtual_rows(chunk.num_rows() + to - from);
                 own.pages.push(page.clone());
+                if self.ring.charged.as_ref().is_some_and(|own| !own.pages) {
+                    let new = own.model.is_none();
+                    let model = own.model.get_or_insert_with(|| self.output.meta.new_first_chunk());
+                    let before = if new { 0 } else { held(&self.ring.charged, std::hint::black_box(model)) };
+                    charge(&self.ring.charged, std::hint::black_box(model), before)
+                        .map_err(|error| host_failed(&self.failed, error))?;
+                }
             } else {
                 timed(1, || {
                     write_selection_page(&page, from..to, columns, types, &mut chunk, &self.check)
                 })
+                .and_then(|()| charge(&self.ring.charged, &chunk, before))
                 .map_err(|error| host_failed(&self.failed, error))?;
             }
             let filled = chunk.num_rows() == full;
@@ -727,6 +1035,54 @@ struct Steps {
     running: Mutex<usize>,
     idle: Condvar,
     stopped: AtomicBool,
+    /// `Rule::Help`: the steps that no thread has taken, and how many times the pool
+    /// has still to come for one.
+    helped: bool,
+    queue: Mutex<(VecDeque<Box<dyn FnOnce() + Send>>, usize)>,
+    accounts: Vec<Arc<Account>>,
+}
+
+impl Steps {
+    /// Asks the pool to come for `step`, or for another of this run.
+    fn put(self: &Arc<Self>, step: Box<dyn FnOnce() + Send>) {
+        let mut queue = lock(&self.queue);
+        queue.0.push_back(step);
+        // No more calls than steps, however long the pool is busy.
+        let call = queue.1 < queue.0.len();
+        queue.1 += usize::from(call);
+        drop(queue);
+        if call {
+            let steps = self.clone();
+            worker_pool::enqueue_public(Box::new(move || drop(steps.take(true))));
+        }
+    }
+
+    /// Takes a step of this run and runs it; false: there is none. `called`: on a
+    /// thread of the pool, which was asked to.
+    fn take(&self, called: bool) -> bool {
+        let mut queue = lock(&self.queue);
+        queue.1 -= usize::from(called);
+        let Some(step) = queue.0.pop_front() else {
+            return false;
+        };
+        *lock(&self.running) += 1;
+        drop(queue);
+        step();
+        // What is beyond the quota stops the next step that asks for memory.
+        for account in &self.accounts {
+            let _ = account.page();
+        }
+        self.ran();
+        true
+    }
+
+    fn ran(&self) {
+        let mut running = lock(&self.running);
+        *running -= 1;
+        if *running == 0 {
+            self.idle.notify_all();
+        }
+    }
 }
 
 struct Pool(Arc<Steps>);
@@ -753,19 +1109,22 @@ impl DispatchHost<TiForthTypes> for Pool {
     ) -> Result<TaskStatus, ArrowError> {
         let (done, status) = oneshot::channel();
         let steps = self.0.clone();
+        let stopped = |_| ArrowError::ComputeError("the run was stopped".into());
+        if steps.helped {
+            steps.put(Box::new(move || drop(done.send(step()))));
+            return status.await.map_err(stopped);
+        }
         *lock(&steps.running) += 1;
         worker_pool::enqueue_public(Box::new(move || {
             match steps.stopped.load(SeqCst) {
                 true => drop((step, done)),
                 false => drop(done.send(step())),
             }
-            let mut running = lock(&steps.running);
-            *running -= 1;
-            if *running == 0 {
-                steps.idle.notify_all();
+            for account in &steps.accounts {
+                let _ = account.page();
             }
+            steps.ran();
         }));
-        let stopped = |_| ArrowError::ComputeError("the run was stopped".into());
         status.await.map_err(stopped)
     }
 }
@@ -804,7 +1163,7 @@ pub(in crate::driver::physical_builder) struct Run {
     readers: Mutex<Vec<Arc<Reader>>>,
     sink: Arc<Sink>,
     consumer: Arc<Consumer>,
-    pub(in crate::driver::physical_builder) accounts: Vec<Arc<Account>>,
+    accounts: Vec<Arc<Account>>,
     error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
 }
 
@@ -815,11 +1174,12 @@ impl Run {
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
         tasks: usize,
         output: Output,
+        accounts: Vec<Arc<Account>>,
         error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
     ) -> Self {
-        let (numbers, mut own) = (numbers(tasks), Self::new(tasks, output, error));
+        let (numbers, mut own) = (numbers(tasks), Self::new(tasks, true, output, accounts, error));
         Arc::get_mut(&mut own.sink).expect("not yet shared").numbers = Some(numbers.clone());
-        let source = own.source(input, numbers);
+        let source = own.source(input, numbers, true);
         let pipeline = pipeline(source, pipes, own.sink.clone());
         let pool = Pool(own.steps.clone());
         own.work = Some(Box::pin(async move { run(&pipeline, tasks, &pool).await }));
@@ -831,12 +1191,13 @@ impl Run {
         join: tiforth_operator::hash_join::HashJoin,
         inputs: [(Input, Vec<SharedPipeOp<TiForthTypes>>, usize); 2],
         output: Output,
+        accounts: Vec<Arc<Account>>,
         error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
     ) -> Self {
         let [(build, build_pipes, build_tasks), (probe, mut pipes, tasks)] = inputs;
-        let mut own = Self::new(tasks, output, error);
-        let build = own.source(build, numbers(build_tasks));
-        let (probe, sink) = (own.source(probe, numbers(tasks)), own.sink.clone());
+        let mut own = Self::new(tasks, false, output, accounts, error);
+        let build = own.source(build, numbers(build_tasks), false);
+        let (probe, sink) = (own.source(probe, numbers(tasks), false), own.sink.clone());
         let pool = Pool(own.steps.clone());
         own.work = Some(Box::pin(async move {
             let join = Arc::new(join);
@@ -848,57 +1209,85 @@ impl Run {
         own
     }
 
-    fn new(tasks: usize, output: Output, error: Box<dyn Fn(ArrowError) -> ExecError + Send>) -> Self {
+    fn new(
+        tasks: usize,
+        ordered: bool,
+        output: Output,
+        accounts: Vec<Arc<Account>>,
+        error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
+    ) -> Self {
+        let charged = accounts.last().filter(|own| own.chunks(ordered)).cloned();
+        let model = (bare() && charged.as_ref().is_some_and(|own| !own.pages)).then(|| output.meta.new_first_chunk());
         let consumer = Arc::new(Consumer {
             thread: Mutex::new(std::thread::current()),
             woken: AtomicBool::new(true),
         });
         let ring = Ring {
-            places: Mutex::default(),
-            room: (2 * tasks * pages()) as u64,
+            places: Mutex::new(Places {
+                model,
+                ..Places::default()
+            }),
+            room: (room(tasks) * pages()) as u64,
             consumer: consumer.clone(),
+            charged,
+            accounts: accounts.clone(),
+            reader: Default::default(),
         };
         let sink = Sink {
             ring: Arc::new(ring),
             output,
             check: OutputCheck::default(),
             bare: bare(),
+            windowed: windowed(),
             tasks: (0..tasks).map(|_| Mutex::default()).collect(),
             numbers: None,
             next: AtomicU64::new(0),
             failed: Failed::default(),
+            accounts: accounts.clone(),
+        };
+        let steps = Steps {
+            helped: crate::r390::get(crate::r390::Rule::Help) > 1,
+            accounts: accounts.clone(),
+            ..Steps::default()
         };
         Self {
             work: None,
-            steps: Arc::default(),
+            steps: Arc::new(steps),
             readers: Mutex::default(),
             sink: Arc::new(sink),
             consumer,
-            accounts: Vec::new(),
+            accounts,
             error,
         }
     }
 
-    fn source(&self, input: Input, numbers: Numbers) -> Arc<Source> {
+    fn source(&self, input: Input, numbers: Numbers, ordered: bool) -> Arc<Source> {
         let reader = (crate::r390::get(crate::r390::Rule::Reader) > 1).then(|| {
             Arc::new(Reader {
                 lane: LanePool::new("tidb-tiforth-simple", 1),
-                room: 2 * numbers.len(),
+                room: room(numbers.len()),
                 fetched: Mutex::default(),
                 taken: Condvar::new(),
+                charged: self.accounts.first().filter(|own| own.pages && bare()).cloned(),
             })
         });
         lock(&self.readers).extend(reader.clone());
+        if let Some(reader) = reader.as_ref().filter(|own| ordered && (windowed() || own.charged.is_some())) {
+            let _ = self.sink.ring.reader.set(reader.clone());
+        }
         Arc::new_cyclic(|own| Source {
             own: own.clone(),
             reader,
+            ordered,
             turn: Mutex::default(),
             input,
             read: numbers.iter().map(|_| Mutex::default()).collect(),
             pages: pages(),
             apart: crate::r390::get(crate::r390::Rule::Apart) > 1,
+            windowed: windowed(),
             numbers,
             failed: self.sink.failed.clone(),
+            charged: self.accounts.first().filter(|own| own.chunks(ordered)).cloned(),
         })
     }
 
@@ -923,7 +1312,12 @@ impl Run {
                 return Ok(());
             };
             if !self.consumer.woken.swap(false, SeqCst) {
-                std::thread::park();
+                HELPS.set(crate::r390::get(crate::r390::Rule::Help) > 2);
+                let helped = self.steps.helped && self.steps.take(false);
+                HELPS.set(false);
+                if !helped {
+                    std::thread::park();
+                }
                 continue;
             }
             let waker = Waker::from(self.consumer.clone());
@@ -944,6 +1338,8 @@ impl Drop for Run {
         self.steps.stopped.store(true, SeqCst);
         lock(&self.readers).iter().for_each(|reader| reader.stop());
         self.work = None;
+        let left = std::mem::take(&mut lock(&self.steps.queue).0);
+        drop(left);
         let mut running = lock(&self.steps.running);
         while *running > 0 {
             running = self.steps.idle.wait(running).unwrap_or_else(|own| own.into_inner());

@@ -251,7 +251,7 @@ impl Charges {
                 .map(|charged| {
                     let tracker = || statement.operator_tracker(i64::from(stages[at].id));
                     let (memory, account) =
-                        super::tiforth_sql_push::simple::memory(charged, tracker);
+                        super::tiforth_sql_push::simple::memory(statement, charged, tracker);
                     accounts.extend(account);
                     memory
                 })

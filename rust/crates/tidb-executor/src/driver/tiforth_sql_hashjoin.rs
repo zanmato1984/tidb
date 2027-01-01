@@ -2650,7 +2650,7 @@ impl SqlHashJoin {
         let tracker = join.tracker.clone().expect("an open join's tracker");
         let charged = tidb_tiforth_statement::bind_page_on(statement, tracker.clone())
             .map_err(|error| diagnostic(statement, error))?;
-        let (memory, account) = simple::memory(charged, || tracker);
+        let (memory, account) = simple::memory(statement, charged, || tracker);
         let failed = SqlErrorSlot::default();
         let config = join.conditions.config(&failed)?;
         let mut failures = Vec::new();
@@ -2706,8 +2706,7 @@ impl SqlHashJoin {
         };
         let statement = statement.clone();
         let error = move |error| MemberFailure::of(&failures, &statement, error);
-        let mut run = simple::Run::join(instance, inputs, output, Box::new(error));
-        run.accounts.extend(account);
+        let run = simple::Run::join(instance, inputs, output, account.into_iter().collect(), Box::new(error));
         self.simple = Some(run);
         Ok(())
     }

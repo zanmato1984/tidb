@@ -2,7 +2,7 @@
 //! over fewer pages, or wakes fewer threads, than the native executors would.
 //! `R390_<NAME>=n` sets it; a timing program also changes it between two runs.
 
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::LazyLock;
 
 /// 1 is what `fab3e0a10` does; 0 turns the rule off.
@@ -43,16 +43,42 @@ pub enum Rule {
     Bare,
     /// 2: one thread of its own reads for all tasks, as in the native executors.
     Reader,
+    /// 2: the simplest connection charges for the chunks of the host too; 3: and a run
+    /// without conversions charges the pages it reads (for peaks, not for times);
+    /// 4: as the native executors do, in a Projection and not in a join.
+    Charge,
+    /// When a thread adds its part to the statement's account. 1: the one in Next
+    /// does for all; 2: once it has 64 KiB; 3: after each page and each step;
+    /// 4: and then first the most that it needed since; 5: at once (for peaks).
+    Settle,
+    /// 2: the thread in Next runs steps while it waits; 3: and gives one back after
+    /// a page once it has something to take.
+    Help,
+    /// 2: half as many pages ahead, and half as many places for results;
+    /// 3: and no more pages in the whole run than it has tasks; 4: and a chunk whose
+    /// rows were converted, or handed on, gives its memory back.
+    Room,
+    /// 2: the waits of a run are timed, and what is live at its peak is kept.
+    Watch,
 }
+
+/// `Rule::Watch`: nanoseconds that tasks waited for a page, and for a place, and that
+/// the thread that reads waited for room; and the bytes at each account's peak.
+pub static WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub static SITES: std::sync::Mutex<Vec<std::collections::BTreeMap<(u16, u16), i64>>> = std::sync::Mutex::new(Vec::new());
 
 /// The query that a timing program runs, for `Rule::Bare`.
 pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-pub const NAMES: [&str; 14] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER",
+/// Bytes of pages that a run holds and did not ask the allocator for: what a timing
+/// program replays.
+pub static HELD: AtomicI64 = AtomicI64::new(0);
+
+pub const NAMES: [&str; 19] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH",
 ];
 
-static SET: LazyLock<[AtomicU8; 14]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 19]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))

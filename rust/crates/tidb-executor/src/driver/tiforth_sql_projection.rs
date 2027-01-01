@@ -5441,8 +5441,8 @@ impl SqlFragment {
         };
         let (statement, reported) = (self.statement.clone(), self.sql_error.clone());
         let error = move |error| fragment_error(&statement, &reported, error);
-        let mut run = simple::Run::in_order(input, pipes, self.tasks, output, Box::new(error));
-        run.accounts = self.template()?.charges.accounts.clone();
+        let accounts = self.template()?.charges.accounts.clone();
+        let run = simple::Run::in_order(input, pipes, self.tasks, output, accounts, Box::new(error));
         self.simple = Some(run);
         Ok(())
     }
