@@ -62,6 +62,49 @@ macro_rules! row_budget_event {
     ($phase:literal, $bytes:expr, $tracker:ident) => {};
 }
 
+/// #refine:#390, never merged: `R390_ACCOUNT=0` grants every block at once and
+/// charges nothing; and what the blocks of a run did to the shared books.
+pub mod r390 {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    static ACCOUNT: LazyLock<AtomicBool> = LazyLock::new(|| {
+        AtomicBool::new(std::env::var("R390_ACCOUNT").map_or(true, |n| n != "0"))
+    });
+    /// Only in runs that are not timed: the counters are shared.
+    static COUNTS: AtomicBool = AtomicBool::new(false);
+    /// Blocks; of those, the ones whose charge reached the trackers; refunds
+    /// that reached them; charges and refunds under a floor's lock; bytes.
+    static ALL: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    pub fn accounts() -> bool {
+        ACCOUNT.load(Relaxed)
+    }
+    pub fn account(on: bool) {
+        ACCOUNT.store(on, Relaxed);
+    }
+    pub fn count(on: bool) -> [u64; 5] {
+        COUNTS.store(on, Relaxed);
+        [0, 1, 2, 3, 4].map(|at| ALL[at].swap(0, Relaxed))
+    }
+    pub(super) fn add(at: usize, n: u64) {
+        if COUNTS.load(Relaxed) {
+            ALL[at].fetch_add(n, Relaxed);
+        }
+    }
+
+    /// Releases a block that was not charged.
+    pub(super) struct Free;
+}
+
+impl HostRelease for r390::Free {
+    unsafe fn release(&self, ptr: NonNull<u8>, layout: RetainedLayout, _: SiteId) {
+        // SAFETY: the only HostBlock owning this allocation hands it back
+        // on its final drop, with the original layout.
+        unsafe { free(ptr, layout.layout()) };
+    }
+}
+
 /// A statement binding.
 struct StatementAllocator {
     statement: StatementMemory,
@@ -363,7 +406,10 @@ impl Owner {
     fn release(&self, statement: &Arc<Tracker>, bytes: i64) {
         match self {
             Self::Floor(floor) => floor.adjust(floor.change_live(-bytes)),
-            _ => self.tracker(statement).release(bytes),
+            _ => {
+                r390::add(2, 1);
+                self.tracker(statement).release(bytes);
+            }
         }
     }
 }
@@ -457,6 +503,7 @@ impl ChargeFloor {
     /// The tracker is adjusted outside the lock: a quota action it runs
     /// may take other locks. Adjustments commute.
     fn change(&self, change: impl FnOnce(&mut FloorState)) -> i64 {
+        r390::add(3, 1);
         let mut state = self.state();
         change(&mut state);
         state.settle(self.reopens.as_ref().map(|(_, reserve)| &**reserve))
@@ -468,8 +515,10 @@ impl ChargeFloor {
 
     fn adjust(&self, delta: i64) {
         if delta > 0 {
+            r390::add(1, 1);
             self.tracker.consume(delta);
         } else if delta < 0 {
+            r390::add(2, 1);
             self.tracker.release(-delta);
         }
     }
@@ -1172,6 +1221,25 @@ impl StatementAllocator {
         }))
     }
 
+    /// #refine:#390: the block, if nothing is charged.
+    fn uncharged(
+        &self,
+        layout: RetainedLayout,
+        site: SiteId,
+        class: i64,
+    ) -> Option<Result<HostBlock, MemoryError>> {
+        r390::add(0, 1);
+        r390::add(4, u64::try_from(class).unwrap_or(0));
+        if r390::accounts() {
+            return None;
+        }
+        let block = self.running().and_then(|()| alloc(layout.layout()));
+        // SAFETY: fresh unique storage (or aligned empty pointer).
+        Some(block.map(|ptr| unsafe {
+            HostBlock::from_raw_parts(ptr, layout, site, Arc::new(r390::Free))
+        }))
+    }
+
     fn running(&self) -> Result<(), MemoryError> {
         if self.statement.is_finished() {
             return Err(MemoryError::HostClosing);
@@ -1267,6 +1335,7 @@ impl StatementAllocator {
             if to_limit {
                 return tracker.consume_below_limit(statement.session_tracker(), grow);
             }
+            r390::add(1, 1);
             tracker.consume(grow);
             true
         };
@@ -1388,6 +1457,9 @@ impl HostAllocator for StatementAllocator {
         site: SiteId,
     ) -> Result<HostBlock, MemoryError> {
         let class = charged_bytes(layout)?;
+        if let Some(block) = self.uncharged(layout, site, class) {
+            return block;
+        }
         match self.take_reserved(class)? {
             Some(lane) => Self::block(layout, site, class, lane),
             None => self.grant(layout, site, class, false),
@@ -1411,6 +1483,9 @@ impl HostAllocator for StatementAllocator {
         // What `allocate` charges: the class, all of it on the binding's
         // operator tracker (a spill binding has no floor).
         let class = charged_bytes(layout)?;
+        if let Some(block) = self.uncharged(layout, site, class) {
+            return block;
+        }
         // The reserve is charged already, below the soft limit.
         if let Some(lane) = self.take_reserved(class)? {
             return Self::block(layout, site, class, lane);
