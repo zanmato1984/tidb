@@ -41,11 +41,13 @@ pub(super) trait DispatchHost<T: PipelineTypes>: GroupWait<T::Error> + Sync {
     /// until it returns. The driver prevents later queued steps from entering
     /// BP callbacks. A task or continuation starts on its BP hint lane.
     /// Yield moves its next invocation to I/O. Continue or a ready
-    /// awaiter restores the hinted lane.
+    /// awaiter restores the hinted lane. The host may itself invoke the work again
+    /// after Continue, and once its awaiter is ready after Blocked; it returns the
+    /// status of the last invocation.
     fn dispatch(
         &self,
         lane: TaskHintType,
-        step: impl FnOnce() -> TaskStatus + Send + 'static,
+        step: impl FnMut() -> TaskStatus + Send + 'static,
     ) -> impl Future<Output = Result<TaskStatus, T::Error>> + Send;
 
     /// Optionally signal successful feed completion to a service backend that

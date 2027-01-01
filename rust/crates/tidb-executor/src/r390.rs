@@ -68,6 +68,16 @@ pub enum Rule {
     /// To find what a hand-over costs. 2: the pool is never called: the thread in Next
     /// runs all steps.
     Inline,
+    /// 2: what ends the wait of a task puts it into the pool itself, not by way of the
+    /// driver; and wakes the thread in Next too if that sleeps, for the pool may be busy.
+    /// 3: not that thread, so a run hangs while the pool is busy (for times only).
+    /// 4: that thread, if it sleeps, or else the pool.
+    Direct,
+    /// 2: the thread in Next reads and delivers, and computes only the page that it waits
+    /// for, the oldest one that is not computed, if nobody has it. Other tasks take the
+    /// pages that are left, from the first one; only one that was called is on its way
+    /// at a time. No `Reader`, `Start`, `Inplace`, `Inline` or `Direct` with it.
+    Lead,
 }
 
 /// `Rule::Watch`: nanoseconds that tasks waited for a page, and for a place, and that
@@ -82,11 +92,11 @@ pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new()
 /// program replays.
 pub static HELD: AtomicI64 = AtomicI64::new(0);
 
-pub const NAMES: [&str; 22] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE",
+pub const NAMES: [&str; 24] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER", "CHARGE", "SETTLE", "HELP", "ROOM", "WATCH", "START", "INPLACE", "INLINE", "DIRECT", "LEAD",
 ];
 
-static SET: LazyLock<[AtomicU8; 22]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 24]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))

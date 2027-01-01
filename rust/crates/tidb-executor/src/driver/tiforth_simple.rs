@@ -29,6 +29,11 @@ pub(in crate::driver::physical_builder) fn on() -> bool {
     crate::r390::get(crate::r390::Rule::Simple) >= 2
 }
 
+/// The thread in Next reads, computes and delivers (`Rule::Lead`).
+fn leads() -> bool {
+    crate::r390::get(crate::r390::Rule::Lead) > 1
+}
+
 /// How many pages a task reads in its turn.
 fn pages() -> usize {
     usize::from(crate::r390::get(crate::r390::Rule::Pages)).max(1)
@@ -36,6 +41,9 @@ fn pages() -> usize {
 
 /// How many pages are read ahead, and how many places there are for results.
 fn room(tasks: usize) -> usize {
+    if leads() {
+        return tasks;
+    }
     match crate::r390::get(crate::r390::Rule::Room) {
         2.. => tasks,
         _ => 2 * tasks,
@@ -462,6 +470,13 @@ struct Fetched {
     spare: Vec<Chunk>,
     /// What is charged for the pages in the run, in a run without an order.
     sizes: VecDeque<i64>,
+    /// `Rule::Lead`: the number of the next page, that of the oldest one that is not
+    /// computed, and whether those from it on are.
+    number: u64,
+    oldest: u64,
+    computed: VecDeque<bool>,
+    /// The thread in Next sleeps, and has to know when it can read or compute.
+    sleeps: bool,
 }
 
 /// The tasks of a run that have not started (`Rule::Start` 2): one starts for each page
@@ -537,6 +552,8 @@ struct Reader {
     /// Of the pages, if they are charged.
     charged: Chunks,
     gate: Option<Arc<Gate>>,
+    consumer: Arc<Consumer>,
+    steps: Arc<Steps>,
 }
 
 impl Reader {
@@ -573,6 +590,8 @@ struct Source {
     input: Input,
     /// Of each task.
     read: Vec<Mutex<Read>>,
+    /// `Rule::Lead`: of the thread in Next.
+    own_read: Mutex<Read>,
     /// How many pages a task reads in its turn.
     pages: usize,
     /// A task converts what it read once the next one reads.
@@ -709,6 +728,127 @@ impl Source {
         }
     }
 
+    /// `Rule::Lead`: whether the thread in Next can read one more page now.
+    fn can_read(&self, reader: &Reader, fetched: &Fetched) -> bool {
+        fetched.end.is_none() && match self.windowed {
+            true => fetched.number < fetched.done + reader.room as u64,
+            false => fetched.pages.len() < reader.room,
+        }
+    }
+
+    /// `Rule::Lead`: whether the first page left is one for the thread in Next.
+    fn mine(&self, fetched: &Fetched) -> bool {
+        let awaited = if self.ordered { fetched.done } else { fetched.oldest };
+        fetched.pages.front().is_some_and(|(number, _)| *number == awaited)
+    }
+
+    /// `Rule::Lead`: how many pages are left for the others.
+    fn others(&self, fetched: &Fetched) -> usize {
+        fetched.pages.len() - usize::from(self.mine(fetched))
+    }
+
+    /// `Rule::Lead`: the thread in Next reads a page.
+    fn lead_reads(&self, reader: &Reader) {
+        let mut own = lock(&self.own_read);
+        let spare = lock(&reader.fetched).spare.pop();
+        own.chunks.extend(spare);
+        let read = self.read(&mut own, 0);
+        let mut fetched = lock(&reader.fetched);
+        let end = match read {
+            Ok(Some(page)) => {
+                if let (Some(account), Some(page)) = (&reader.charged, &page) {
+                    let size = page.get_array_memory_size() as i64;
+                    fetched.sizes.push_back(size);
+                    account.seen(READ, size);
+                    account.add(size);
+                    crate::r390::HELD.fetch_add(size, Relaxed);
+                    let _ = account.page();
+                }
+                let page = page.map(Fetch::Page);
+                let page = page.unwrap_or_else(|| Fetch::Chunk(own.chunks.pop().expect("the chunk read")));
+                let number = fetched.number;
+                fetched.number += 1;
+                fetched.computed.push_back(false);
+                fetched.pages.push_back((number, page));
+                None
+            }
+            Ok(None) => Some(Ok(())),
+            Err(error) => Some(Err(error)),
+        };
+        mark(if end.is_some() { "input ended" } else { "page read" });
+        fetched.end = end;
+        let left = self.others(&fetched);
+        drop(fetched);
+        reader.steps.call(left);
+    }
+
+    /// `Rule::Lead`: the page that `task` goes on with.
+    fn led(&self, reader: &Reader, ctx: &TaskContext<TiForthTypes>, task: ThreadId) -> Result<OpOutput<Batch>, ArrowError> {
+        let had = std::mem::take(&mut lock(&self.read[task]).has);
+        if had && !self.ordered && (self.windowed || reader.charged.is_some()) {
+            reader.through();
+        }
+        let turn = TURN.get();
+        let mut fetched = lock(&reader.fetched);
+        if had && !self.ordered {
+            let at = (self.numbers[task].load(Relaxed) - fetched.oldest) as usize;
+            fetched.computed[at] = true;
+            while fetched.computed.front() == Some(&true) {
+                fetched.computed.pop_front();
+                fetched.oldest += 1;
+            }
+        }
+        let page = match turn {
+            ELSEWHERE => fetched.pages.pop_front(),
+            LEADS if self.mine(&fetched) => fetched.pages.pop_front(),
+            _ => None,
+        };
+        let wakes = turn == ELSEWHERE && fetched.sleeps && (self.can_read(reader, &fetched) || self.mine(&fetched));
+        fetched.sleeps &= !wakes;
+        let left = fetched.pages.len();
+        if page.is_none() && left == 0 {
+            if let Some(end) = &mut fetched.end {
+                mark("task ends");
+                return std::mem::replace(end, Ok(())).map(|()| OpOutput::Finished(None));
+            }
+        }
+        drop(fetched);
+        if wakes {
+            reader.consumer.unpark();
+        }
+        if let Some((number, page)) = page {
+            match turn {
+                LEADS => TURN.set(LED),
+                _ => reader.steps.call(left),
+            }
+            lock(&self.read[task]).has = true;
+            return self.goes_on(reader, task, number, page);
+        }
+        if turn < LEADS {
+            mark("task without page");
+        }
+        IDLE.set(true);
+        let resumer = ctx.make_resumer()?;
+        resumer.resume();
+        Ok(OpOutput::Blocked(resumer))
+    }
+
+    fn goes_on(&self, reader: &Reader, task: ThreadId, number: u64, page: Fetch) -> Result<OpOutput<Batch>, ArrowError> {
+        mark("task has page");
+        self.numbers[task].store(number, Relaxed);
+        let page = match (page, &self.input) {
+            (Fetch::Page(page), _) => page,
+            (Fetch::Chunk(chunk), Input::Native(child)) => {
+                let page = child.convert(&chunk)?;
+                let spare = spared(chunk, &self.charged);
+                lock(&reader.fetched).spare.extend(spare);
+                page
+            }
+            (Fetch::Chunk(_), Input::Pages(_)) => unreachable!("pages are read as pages"),
+        };
+        Ok(OpOutput::SourcePipeHasMore(Batch::all(page)))
+    }
+
     fn start(&self, reader: &Arc<Reader>) -> Result<(), ArrowError> {
         if std::mem::replace(&mut lock(&reader.fetched).started, true) {
             return Ok(());
@@ -753,20 +893,8 @@ impl Source {
         if full {
             reader.taken.notify_one();
         }
-        mark("task has page");
-        self.numbers[task].store(number, Relaxed);
         lock(&self.read[task]).has = true;
-        let page = match (page, &self.input) {
-            (Fetch::Page(page), _) => page,
-            (Fetch::Chunk(chunk), Input::Native(child)) => {
-                let page = child.convert(&chunk)?;
-                let spare = spared(chunk, &self.charged);
-                lock(&reader.fetched).spare.extend(spare);
-                page
-            }
-            (Fetch::Chunk(_), Input::Pages(_)) => unreachable!("pages are read as pages"),
-        };
-        Ok(OpOutput::SourcePipeHasMore(Batch::all(page)))
+        self.goes_on(reader, task, number, page)
     }
 
     fn hand_on(&self, own: &mut Read, task: usize) -> Result<Option<OpOutput<Batch>>, ArrowError> {
@@ -803,6 +931,9 @@ impl SourceOperator<TiForthTypes> for Source {
     ) -> Result<OpOutput<Batch>, ArrowError> {
         if let Some(reader) = &self.reader {
             waited(0, lock(&self.read[task]).waits.take());
+            if leads() {
+                return self.led(reader, ctx, task);
+            }
             if (self.windowed || reader.charged.is_some()) && !self.ordered && std::mem::take(&mut lock(&self.read[task]).has) {
                 reader.through();
             }
@@ -857,6 +988,8 @@ impl SourceOperator<TiForthTypes> for Source {
 struct Consumer {
     thread: Mutex<Thread>,
     woken: AtomicBool,
+    /// `Rule::Direct`: it has nothing to do, and nobody has woken it for a step.
+    sleeps: AtomicBool,
 }
 
 impl Consumer {
@@ -1019,6 +1152,17 @@ struct Sink {
 
 thread_local!(static HELPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
+/// `Rule::Lead`: what the calling thread runs. A step on another thread than that in
+/// Next; there, one that another thread has not come for; there, the lead's own, before
+/// and after it has taken its page.
+const ELSEWHERE: u8 = 0;
+const HELPED: u8 = 1;
+const LEADS: u8 = 2;
+const LED: u8 = 3;
+thread_local!(static TURN: std::cell::Cell<u8> = const { std::cell::Cell::new(ELSEWHERE) });
+/// The step that ends on this thread has no page at hand.
+thread_local!(static IDLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
 impl SinkOperator<TiForthTypes> for Sink {
     fn name(&self) -> &str {
         "simple write"
@@ -1156,14 +1300,333 @@ struct Steps {
     /// has still to come for one.
     helped: bool,
     queue: Mutex<(VecDeque<Step>, usize)>,
+    /// `Rule::Direct`: the tasks that wait, by the number of the wait.
+    waits: Mutex<(u64, std::collections::HashMap<u64, Task>)>,
     accounts: Vec<Arc<Account>>,
+    consumer: Option<Arc<Consumer>>,
+    crew: Mutex<Crew>,
+    /// `Rule::Lead`: what the run reads now.
+    source: Mutex<std::sync::Weak<Source>>,
+}
+
+/// The tasks of a run that the thread in Next leads (`Rule::Lead`).
+#[derive(Default)]
+struct Crew {
+    /// What the thread in Next goes on with.
+    lead: Option<(Task, Needs)>,
+    /// Those without a page.
+    idle: Vec<Task>,
+    /// How many the driver has still to hand over.
+    coming: usize,
+    /// Those that a thread is to take, and whether one has work at hand.
+    queue: VecDeque<(Task, bool)>,
+    /// How many threads of the pool are on their way.
+    calling: usize,
+}
+
+/// What the lead needs to go on.
+enum Needs {
+    Page,
+    Nothing,
+    Wait(SharedAwaiter),
+}
+
+/// A task that goes back into the pool without the driver (`Rule::Direct`).
+struct Task {
+    step: Box<dyn FnMut() -> TaskStatus + Send>,
+    done: oneshot::Sender<TaskStatus>,
+}
+
+impl Task {
+    fn run(mut self, steps: &Arc<Steps>) {
+        match (self.step)() {
+            TaskStatus::Blocked(wait) => steps.wait(self, &wait),
+            TaskStatus::Continue => steps.again(self),
+            status => drop(self.done.send(status)),
+        }
+    }
 }
 
 impl Steps {
+    fn again(self: &Arc<Self>, task: Task) {
+        if leads() {
+            return self.offer(task, 0);
+        }
+        let steps = self.clone();
+        let step = Box::new(move || task.run(&steps));
+        let direct = crate::r390::get(crate::r390::Rule::Direct);
+        self.put(step, direct < 4);
+        let consumer = self.consumer.as_ref().expect("the thread in Next");
+        // It looks for steps once more after it says that it sleeps.
+        if direct != 3 && consumer.sleeps.swap(false, SeqCst) {
+            consumer.unpark();
+        } else if direct > 3 {
+            self.call_all();
+        }
+    }
+
+    /// `Rule::Lead`: the driver hands over `task`.
+    fn hand_over(self: &Arc<Self>, task: Task) {
+        let mut crew = lock(&self.crew);
+        if crew.coming > 0 {
+            crew.coming -= 1;
+            return crew.idle.push(task);
+        }
+        drop(crew);
+        // The thread in Next is here, and takes one.
+        self.offer(task, 1);
+    }
+
+    /// `Rule::Lead`: some thread is to go on with `task`; the pool is called if there are
+    /// more than `own` and nobody is on the way.
+    fn offer(self: &Arc<Self>, task: Task, own: usize) {
+        let mut crew = lock(&self.crew);
+        if self.stopped.load(SeqCst) {
+            drop(crew);
+            return;
+        }
+        crew.queue.push_back((task, true));
+        let call = crew.calling == 0 && crew.queue.len() > own;
+        crew.calling += usize::from(call);
+        drop(crew);
+        if call {
+            self.pool();
+        }
+        let consumer = self.consumer.as_ref().expect("the thread in Next");
+        if consumer.sleeps.swap(false, SeqCst) {
+            consumer.unpark();
+        }
+    }
+
+    /// `Rule::Lead`: `left` pages are there for others: one more comes, unless one is on
+    /// the way or all are at work.
+    fn call(self: &Arc<Self>, left: usize) {
+        if left == 0 {
+            return;
+        }
+        let mut crew = lock(&self.crew);
+        if crew.calling > 0 {
+            return;
+        }
+        let task = match crew.idle.pop() {
+            Some(task) => task,
+            None if matches!(crew.lead, Some((_, Needs::Page))) => crew.lead.take().expect("a task").0,
+            None => return,
+        };
+        crew.queue.push_back((task, false));
+        crew.calling = 1;
+        drop(crew);
+        self.pool();
+    }
+
+    fn pool(self: &Arc<Self>) {
+        let steps = self.clone();
+        worker_pool::enqueue_public(Box::new(move || steps.come()));
+    }
+
+    /// `Rule::Lead`: a thread of the pool, which was called, is here.
+    fn come(self: &Arc<Self>) {
+        let mut crew = lock(&self.crew);
+        crew.calling -= 1;
+        let Some((task, _)) = crew.queue.pop_front() else { return };
+        let call = crew.calling == 0 && !crew.queue.is_empty();
+        crew.calling += usize::from(call);
+        *lock(&self.running) += 1;
+        drop(crew);
+        if call {
+            self.pool();
+        }
+        let mut next = self.goes(task);
+        // A page may have come while it became idle.
+        while next && self.wanted() {
+            let Some(task) = lock(&self.crew).idle.pop() else { break };
+            next = self.goes(task);
+        }
+        for account in &self.accounts {
+            let _ = account.page();
+        }
+        self.ran();
+    }
+
+    /// `Rule::Lead`: runs `task`; whether it is idle now.
+    fn goes(self: &Arc<Self>, mut task: Task) -> bool {
+        let status = (task.step)();
+        let idle = IDLE.replace(false);
+        match status {
+            TaskStatus::Blocked(_) if idle => {
+                let mut crew = lock(&self.crew);
+                if self.stopped.load(SeqCst) {
+                    drop(crew);
+                    return false;
+                }
+                crew.idle.push(task);
+                return true;
+            }
+            TaskStatus::Blocked(wait) => self.wait(task, &wait),
+            TaskStatus::Continue => self.offer(task, 0),
+            status => drop(task.done.send(status)),
+        }
+        false
+    }
+
+    /// What the run reads now.
+    fn reads(&self) -> Option<Arc<Source>> {
+        lock(&self.source).upgrade()
+    }
+
+    /// `Rule::Lead`: whether an idle task has something to do that nobody comes for.
+    fn wanted(&self) -> bool {
+        let Some(source) = self.reads() else { return false };
+        let reader = source.reader.as_ref().expect("its queue");
+        let fetched = lock(&reader.fetched);
+        let (left, over) = (source.others(&fetched), fetched.pages.is_empty() && fetched.end.is_some());
+        drop(fetched);
+        over || left > lock(&self.crew).calling
+    }
+
+    /// `Rule::Lead`: the thread in Next takes a task that has work at hand.
+    fn help(self: &Arc<Self>) -> bool {
+        let mut crew = lock(&self.crew);
+        let Some(at) = crew.queue.iter().position(|(_, work)| *work) else {
+            return false;
+        };
+        let (task, _) = crew.queue.remove(at).expect("a task");
+        drop(crew);
+        TURN.set(HELPED);
+        self.goes(task);
+        TURN.set(ELSEWHERE);
+        for account in &self.accounts {
+            let _ = account.page();
+        }
+        true
+    }
+
+    /// `Rule::Lead`: the thread in Next goes on with its task, if it can: `pages`, there
+    /// is a page for it, or none will come.
+    fn lead(&self, pages: bool) -> bool {
+        let mut crew = lock(&self.crew);
+        let free = |crew: &mut Crew| {
+            let called = |crew: &mut Crew| {
+                let at = crew.queue.iter().position(|(_, work)| !work)?;
+                crew.queue.remove(at).map(|(task, _)| task)
+            };
+            Some((crew.idle.pop().or_else(|| called(crew))?, Needs::Page))
+        };
+        let can = match &crew.lead {
+            Some((_, Needs::Page)) | None => pages,
+            Some((_, Needs::Nothing)) => true,
+            Some((_, Needs::Wait(wait))) => Wait::of(wait).any(|resumer| resumer.is_resumed()),
+        };
+        if !can {
+            return false;
+        }
+        let task = crew.lead.take().or_else(|| free(&mut crew));
+        drop(crew);
+        let Some((mut task, _)) = task else { return false };
+        TURN.set(LEADS);
+        let status = (task.step)();
+        TURN.set(ELSEWHERE);
+        let idle = IDLE.replace(false);
+        let needs = match status {
+            TaskStatus::Blocked(_) if idle => Needs::Page,
+            TaskStatus::Blocked(wait) => {
+                for resumer in Wait::of(&wait) {
+                    let consumer = self.consumer.clone().expect("the thread in Next");
+                    resumer.add_callback(move || consumer.unpark());
+                }
+                Needs::Wait(wait)
+            }
+            TaskStatus::Continue => Needs::Nothing,
+            status => {
+                for account in &self.accounts {
+                    let _ = account.page();
+                }
+                drop(task.done.send(status));
+                return true;
+            }
+        };
+        lock(&self.crew).lead = Some((task, needs));
+        true
+    }
+
+    /// `Rule::Lead`: the thread in Next does one thing of the run; false: there is none.
+    fn work(self: &Arc<Self>) -> bool {
+        let Some(source) = self.reads() else {
+            return self.help();
+        };
+        let reader = source.reader.as_ref().expect("its queue");
+        let fetched = lock(&reader.fetched);
+        let reads = source.can_read(reader, &fetched);
+        let over = fetched.pages.is_empty() && fetched.end.is_some();
+        let pages = source.mine(&fetched) || over;
+        drop(fetched);
+        if reads {
+            source.lead_reads(reader);
+            return true;
+        }
+        self.lead(pages) || self.help()
+    }
+
+    /// `Rule::Lead`: whether the thread in Next can sleep; whoever brings work from now
+    /// on wakes it.
+    fn sleeps(&self) -> bool {
+        let mut pages = false;
+        if let Some(source) = self.reads() {
+            let reader = source.reader.as_ref().expect("its queue");
+            let mut fetched = lock(&reader.fetched);
+            if source.can_read(reader, &fetched) {
+                return false;
+            }
+            pages = source.mine(&fetched) || (fetched.pages.is_empty() && fetched.end.is_some());
+            fetched.sleeps = true;
+        }
+        let crew = lock(&self.crew);
+        let free = crew.lead.is_none() && !crew.idle.is_empty() || matches!(crew.lead, Some((_, Needs::Page)));
+        !(pages && free) && crew.queue.iter().all(|(_, work)| !work && !pages)
+    }
+
+    /// Has the pool come for the steps that nobody was called for.
+    fn call_all(self: &Arc<Self>) {
+        let mut queue = lock(&self.queue);
+        let calls = queue.0.len().saturating_sub(queue.1);
+        queue.1 += calls;
+        drop(queue);
+        for _ in 0..calls {
+            let steps = self.clone();
+            worker_pool::enqueue_public(Box::new(move || drop(steps.take(true))));
+        }
+    }
+
+    /// Whoever ends `wait` puts `task` into the pool.
+    fn wait(self: &Arc<Self>, task: Task, wait: &SharedAwaiter) {
+        let mut waits = lock(&self.waits);
+        if self.stopped.load(SeqCst) {
+            drop(waits);
+            return;
+        }
+        waits.0 += 1;
+        let at = waits.0;
+        waits.1.insert(at, task);
+        drop(waits);
+        for resumer in Wait::of(wait) {
+            let steps = self.clone();
+            resumer.add_callback(move || {
+                let task = lock(&steps.waits).1.remove(&at);
+                if let Some(task) = task {
+                    steps.again(task);
+                }
+            });
+        }
+    }
+
     /// Asks the pool, if it is to be `called`, to come for `step`, or for another of
     /// this run.
     fn put(self: &Arc<Self>, step: Step, called: bool) {
         let mut queue = lock(&self.queue);
+        if self.stopped.load(SeqCst) {
+            drop(queue);
+            return;
+        }
         queue.0.push_back(step);
         // No more calls than steps, however long the pool is busy.
         let call = called && queue.1 < queue.0.len() && crate::r390::get(crate::r390::Rule::Inline) < 2;
@@ -1223,13 +1686,24 @@ impl DispatchHost<TiForthTypes> for Pool {
     async fn dispatch(
         &self,
         _: TaskHintType,
-        step: impl FnOnce() -> TaskStatus + Send + 'static,
+        mut step: impl FnMut() -> TaskStatus + Send + 'static,
     ) -> Result<TaskStatus, ArrowError> {
         let (done, status) = oneshot::channel();
         let steps = self.0.clone();
         let stopped = |_| ArrowError::ComputeError("the run was stopped".into());
         if steps.helped {
-            let step: Step = Box::new(move || drop(done.send(step())));
+            let step: Step = match crate::r390::get(crate::r390::Rule::Direct) {
+                2.. => {
+                    let task = Task { step: Box::new(step), done };
+                    Box::new(move || task.run(&steps))
+                }
+                _ if leads() => {
+                    steps.hand_over(Task { step: Box::new(step), done });
+                    return status.await.map_err(stopped);
+                }
+                _ => Box::new(move || drop(done.send(step()))),
+            };
+            let steps = &self.0;
             match &self.1 {
                 Some(gate) => gate.hand_over(step),
                 None => steps.put(step, true),
@@ -1262,6 +1736,10 @@ async fn run(
     if let (Some(gate), Some(reader)) = (&gate, &source.reader) {
         lock(&gate.held).coming = tasks;
         source.start(reader)?;
+    }
+    if leads() {
+        lock(&steps.crew).coming = tasks;
+        *lock(&steps.source) = Arc::downgrade(&source);
     }
     let (pipeline, pool) = (&pipeline(source, pipes, sink), &Pool(steps.clone(), gate));
     let context = Arc::new(TaskContext::<TiForthTypes>::new(
@@ -1354,6 +1832,7 @@ impl Run {
         let consumer = Arc::new(Consumer {
             thread: Mutex::new(std::thread::current()),
             woken: AtomicBool::new(true),
+            sleeps: AtomicBool::new(false),
         });
         let ring = Ring {
             places: Mutex::new(Places {
@@ -1381,6 +1860,7 @@ impl Run {
         let steps = Steps {
             helped: crate::r390::get(crate::r390::Rule::Help) > 1,
             accounts: accounts.clone(),
+            consumer: Some(consumer.clone()),
             ..Steps::default()
         };
         Self {
@@ -1395,14 +1875,14 @@ impl Run {
     }
 
     fn source(&self, input: Input, numbers: Numbers, ordered: bool) -> Arc<Source> {
-        let gate = (crate::r390::get(crate::r390::Rule::Start) > 1 && self.steps.helped).then(|| {
+        let gate = (crate::r390::get(crate::r390::Rule::Start) > 1 && self.steps.helped && !leads()).then(|| {
             Arc::new(Gate {
                 steps: self.steps.clone(),
                 consumer: self.consumer.clone(),
                 held: Mutex::default(),
             })
         });
-        let reader = (crate::r390::get(crate::r390::Rule::Reader) > 1).then(|| {
+        let reader = (crate::r390::get(crate::r390::Rule::Reader) > 1 || leads()).then(|| {
             Arc::new(Reader {
                 lane: LanePool::new("tidb-tiforth-simple", 1),
                 room: room(numbers.len()),
@@ -1411,10 +1891,12 @@ impl Run {
                 came: Condvar::new(),
                 charged: self.accounts.first().filter(|own| own.pages && bare()).cloned(),
                 gate,
+                consumer: self.consumer.clone(),
+                steps: self.steps.clone(),
             })
         });
         lock(&self.readers).extend(reader.clone());
-        if let Some(reader) = reader.as_ref().filter(|own| ordered && (windowed() || own.charged.is_some())) {
+        if let Some(reader) = reader.as_ref().filter(|own| ordered && (windowed() || leads() || own.charged.is_some())) {
             let _ = self.sink.ring.reader.set(reader.clone());
         }
         Arc::new_cyclic(|own| Source {
@@ -1424,6 +1906,7 @@ impl Run {
             turn: Mutex::default(),
             input,
             read: numbers.iter().map(|_| Mutex::default()).collect(),
+            own_read: Mutex::default(),
             pages: pages(),
             apart: crate::r390::get(crate::r390::Rule::Apart) > 1,
             windowed: windowed(),
@@ -1439,6 +1922,9 @@ impl Run {
         self.accounts.iter().for_each(|account| account.settle());
         loop {
             if self.sink.ring.take(req) {
+                if crate::r390::get(crate::r390::Rule::Direct) > 3 {
+                    self.steps.call_all();
+                }
                 return Ok(());
             }
             let Some(work) = &mut self.work else {
@@ -1453,12 +1939,31 @@ impl Run {
                 }
                 return Ok(());
             };
+            if leads() {
+                // The driver, which hears of a task's end, last.
+                let steps = self.steps.clone();
+                if steps.work() {
+                    continue;
+                }
+                if !self.consumer.woken.load(SeqCst) {
+                    self.consumer.sleeps.store(true, SeqCst);
+                    if steps.sleeps() {
+                        std::thread::park();
+                    }
+                    self.consumer.sleeps.store(false, SeqCst);
+                    continue;
+                }
+            }
             if !self.consumer.woken.swap(false, SeqCst) {
                 HELPS.set(crate::r390::get(crate::r390::Rule::Help) > 2);
                 let helped = self.steps.helped && self.steps.take(false);
                 HELPS.set(false);
                 if !helped {
-                    std::thread::park();
+                    self.consumer.sleeps.store(true, SeqCst);
+                    if lock(&self.steps.queue).0.is_empty() {
+                        std::thread::park();
+                    }
+                    self.consumer.sleeps.store(false, SeqCst);
                 }
                 continue;
             }
@@ -1488,6 +1993,10 @@ impl Drop for Run {
             drop(held);
         }
         let left = std::mem::take(&mut lock(&self.steps.queue).0);
+        drop(left);
+        let left = std::mem::take(&mut lock(&self.steps.waits).1);
+        drop(left);
+        let left = std::mem::take(&mut *lock(&self.steps.crew));
         drop(left);
         let mut running = lock(&self.steps.running);
         while *running > 0 {
