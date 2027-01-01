@@ -1365,7 +1365,7 @@ impl Segment<'_> {
         let mut tasks = RunTasks::One;
         if !open.takes_no_rows() {
             let rows = run.input.read_limit();
-            let first = FirstPages::of(run.input.reader(), rows, RunTasks::PAGES);
+            let first = FirstPages::of(run.input.reader(), rows, RunTasks::pages());
             tasks = RunTasks::after(&first);
             run.first = Some(first);
         }

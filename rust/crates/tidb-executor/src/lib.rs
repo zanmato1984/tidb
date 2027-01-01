@@ -48,6 +48,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 pub mod executor_errors;
+pub mod r390;
 pub mod inspection_profile;
 pub mod consistency_errors;
 pub mod admin_errors;

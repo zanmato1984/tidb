@@ -57,7 +57,7 @@ impl ProbeStart {
         #[cfg(test)]
         return CHANGES.with_borrow(|changes| Some(changes.as_ref()?.0));
         #[cfg(not(test))]
-        Some(match keeps {
+        crate::r390::on(crate::r390::Rule::Probes).then_some(match keeps {
             true => Self::All,
             false => Self::One,
         })

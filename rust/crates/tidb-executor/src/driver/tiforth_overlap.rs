@@ -62,7 +62,7 @@ impl Overlap {
             ..Self::new(tasks)
         });
         #[cfg(not(test))]
-        Some(Self::new(tasks))
+        crate::r390::on(crate::r390::Rule::Alone).then(|| Self::new(tasks))
     }
 
     /// The writer waits for a page.

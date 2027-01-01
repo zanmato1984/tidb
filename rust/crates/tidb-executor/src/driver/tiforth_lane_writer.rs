@@ -224,7 +224,7 @@ impl LaneWriter {
             boundary: boundary.clone(),
             tracker: statement.stmt_tracker().clone(),
             // The times of a test say nothing: there the tasks write at once.
-            on: AtomicBool::new(cfg!(test)),
+            on: AtomicBool::new(cfg!(test) || !crate::r390::on(crate::r390::Rule::Writer)),
             dear: AtomicUsize::default(),
             kept: None,
             spare: Mutex::default(),

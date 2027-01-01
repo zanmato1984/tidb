@@ -5426,7 +5426,7 @@ impl SqlFragment {
         else {
             return Ok(());
         };
-        let first = FirstPages::of(run.reader.clone(), run.ask.rows(), RunTasks::PAGES);
+        let first = FirstPages::of(run.reader.clone(), run.ask.rows(), RunTasks::pages());
         // A Projection hands up each page before the next is read and keeps
         // nothing of it, so the others can take over between any two.
         let mut stages = self.binding.stages.iter();

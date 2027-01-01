@@ -182,6 +182,12 @@ type Page = Arc<RecordBatch>;
 /// (`Outlet::lanes`): until it has this many chunks of rows there, or pages
 /// that hold this many bytes.
 const LANE_CHUNKS: usize = 8;
+fn lane_chunks() -> usize {
+    match crate::r390::on(crate::r390::Rule::Lanes) {
+        true => LANE_CHUNKS,
+        false => 1,
+    }
+}
 const LANE_BYTES: usize = 128 << 10;
 /// Or this many chunks its task wrote ([`LaneWriter`]), if they hold more: with
 /// one the task would wait for the writer after each. However few rows such a
@@ -552,6 +558,12 @@ impl RunHelp {
         self.idle_pool -= usize::from(worker_pool::on_shared_pool());
     }
 
+    /// Whether the thread in Next takes reads. Always while no other step of
+    /// the run is under way: nothing else would wake it.
+    fn reads(&self) -> bool {
+        crate::r390::on(crate::r390::Rule::HelpReads) || self.running == 0
+    }
+
     /// The next piece of work for the calling waiting thread. A thread of
     /// the shared CPU pool takes no I/O step: it would block a pool thread
     /// on a native read, which goes to the run's I/O lane instead.
@@ -569,7 +581,7 @@ impl RunHelp {
             }
             return Some(Help::Poll(producer));
         }
-        let step = if worker_pool::on_shared_pool() {
+        let step = if worker_pool::on_shared_pool() || !self.reads() {
             self.cpu.pop_front()?
         } else {
             self.cpu.pop_front().or_else(|| self.io.pop_front())?
@@ -651,7 +663,7 @@ impl OutletState {
     /// is lost. Nor is the writer's: it holds the lock from finding too few rows
     /// until it waits.
     fn poll_room(&mut self, task: usize, spare: bool, cx: &std::task::Context<'_>) -> Poll<()> {
-        let chunks = if spare { LANE_CHUNKS } else { 1 };
+        let chunks = if spare { lane_chunks() } else { 1 };
         if self.is_short() || self.lanes[task].has_room(self.fill, chunks) {
             return Poll::Ready(());
         }
@@ -722,7 +734,10 @@ impl OutletState {
         // those that other idle threads can take.
         let cpu_kept = capacity.min(cpu);
         let cpu_by_others = cpu_kept - pool.min(cpu_kept);
-        let io_kept = (capacity - pool - cpu_by_others).min(io);
+        let io_kept = match help.reads() {
+            true => (capacity - pool - cpu_by_others).min(io),
+            false => 0,
+        };
         let missing = [cpu - cpu_kept, io - io_kept];
         help.pulls[0] += missing[0];
         help.pulls[1] += missing[1];
@@ -1647,6 +1662,9 @@ impl Outlet {
     /// Not in a run that delivers in input order: behind the chunk there may be
     /// rows of later inputs. Nor where a page would have to wait for the writer.
     fn reopen(&self, task: usize) -> Option<Arc<Written>> {
+        if !crate::r390::on(crate::r390::Rule::Reopen) {
+            return None;
+        }
         let mut state = lock(&self.state);
         let accepts = state.has_lane(task) || state.is_short();
         if state.fill == 0 || state.order.is_some() || !accepts || !state.accepts_work() {
@@ -1926,7 +1944,7 @@ impl Outlet {
                 lane.rows -= end - start;
                 lane.bytes -= if whole { bytes } else { 0 };
                 lane.written -= usize::from(whole && page.is_written());
-                if lane.has_room(state.fill, LANE_CHUNKS) {
+                if lane.has_room(state.fill, lane_chunks()) {
                     wake.append(&mut lane.waiting);
                 }
             }

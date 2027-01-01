@@ -1,0 +1,59 @@
+//! #refine:#390, never merged: one switch for each rule by which this host hands
+//! over fewer pages, or wakes fewer threads, than the native executors would.
+//! `R390_<NAME>=n` sets it; a timing program also changes it between two runs.
+
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::LazyLock;
+
+/// 1 is what `fab3e0a10` does; 0 turns the rule off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// A Projection starts with one task (`tiforth_overlap.rs`).
+    Alone,
+    /// The probe side of a join starts with one, and goes back to one
+    /// (`tiforth_probe_tasks.rs`).
+    Probes,
+    /// The tasks of a join write their rows only once the writer is slow
+    /// (`tiforth_lane_writer.rs`). Off: always.
+    Writer,
+    /// An input that ends within two pages has one task (`RunTasks`). Off: no
+    /// page is read before the tasks start.
+    Short,
+    /// A sink task goes on for 8 chunks past the writer. Off: for one.
+    Lanes,
+    /// A task writes more rows to a chunk that the writer has not taken.
+    Reopen,
+    /// A task runs steps for up to 5 ms. Off: one step, then the driver.
+    Slice,
+    /// The thread in Next also runs reads of the run.
+    HelpReads,
+    /// A task asks for its next page before it works on one. 1: only where the
+    /// run reads its input to the end first (an aggregation, a build side);
+    /// 0: nowhere; 2: everywhere.
+    Ahead,
+}
+
+pub const NAMES: [&str; 9] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD",
+];
+
+static SET: LazyLock<[AtomicU8; 9]> = LazyLock::new(|| {
+    NAMES.map(|name| {
+        let value = std::env::var(format!("R390_{name}"));
+        AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))
+    })
+});
+
+pub fn get(rule: Rule) -> u8 {
+    SET[rule as usize].load(Relaxed)
+}
+
+pub(crate) fn on(rule: Rule) -> bool {
+    get(rule) > 0
+}
+
+/// For the runs that start from now on.
+pub fn set(name: &str, value: u8) {
+    let at = NAMES.iter().position(|own| *own == name);
+    SET[at.expect("a rule")].store(value, Relaxed);
+}

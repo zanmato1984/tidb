@@ -637,7 +637,10 @@ impl RunHost {
         T::Error: HostError,
     {
         let run = if dop > 1 {
-            PipelineRun::with_cpu_time_slice(TASK_SLICE_STEPS, TASK_SLICE)
+            match crate::r390::on(crate::r390::Rule::Slice) {
+                true => PipelineRun::with_cpu_time_slice(TASK_SLICE_STEPS, TASK_SLICE),
+                false => PipelineRun::default(),
+            }
         } else {
             PipelineRun::default()
         };
@@ -913,7 +916,12 @@ pub(in crate::driver::physical_builder) enum RunTasks {
 impl RunTasks {
     /// The most pages read before the tasks are chosen: a first one with fewer
     /// rows than were asked for can be the only one, and the next read tells.
-    pub(in crate::driver::physical_builder) const PAGES: usize = 2;
+    pub(in crate::driver::physical_builder) fn pages() -> usize {
+        match crate::r390::on(crate::r390::Rule::Short) {
+            true => 2,
+            false => 0,
+        }
+    }
 
     /// Of a run that has read `first`.
     pub(in crate::driver::physical_builder) fn after(first: &FirstPages) -> Self {
@@ -1428,7 +1436,12 @@ where
             // this one, as the native fetchers fill a chunk for each worker
             // meanwhile. A single task would only move its read to another
             // thread.
-            let ahead = state.to_end
+            let ahead = match crate::r390::get(crate::r390::Rule::Ahead) {
+                0 => false,
+                1 => state.to_end,
+                _ => true,
+            };
+            let ahead = ahead
                 && page.is_some()
                 && !state.ended
                 && state.budget.is_none()
