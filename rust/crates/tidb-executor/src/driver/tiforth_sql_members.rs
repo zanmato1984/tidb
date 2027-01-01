@@ -344,6 +344,7 @@ fn open_members(
         sql_error: fragment.sql_error.clone(),
         pipes,
         limits,
+        accounts: fragment.template()?.charges.accounts.clone(),
         bounding: std::mem::take(&mut opening.bounding),
         asked: opening.plan.asked.take(),
         meters: std::mem::take(&mut opening.plan.meters),
@@ -747,6 +748,7 @@ impl MiddleMembers {
                     sql_error: Default::default(),
                     pipes: MemberPipes::default(),
                     limits: Vec::new(),
+                    accounts: Vec::new(),
                     bounding: Vec::new(),
                     asked: None,
                     meters: Vec::new(),
@@ -835,6 +837,19 @@ impl ResultMembers {
 
     pub(in crate::driver::physical_builder) fn ids(&self) -> &str {
         member_ids(&self.fragment)
+    }
+
+    /// #refine:#390: how the simplest connection writes their rows, its copies of `memory`.
+    pub(in crate::driver::physical_builder) fn simple_output(&self, memory: HostMemory) -> tiforth_sql_push::simple::Output {
+        let binding = &self.fragment.binding;
+        tiforth_sql_push::simple::Output {
+            schema: binding.output_schema.clone(),
+            computed: binding.computed_outputs.clone(),
+            times: binding.time_outputs.clone(),
+            rounded: None,
+            meta: self.fragment.meta.clone(),
+            memory,
+        }
     }
 
     /// The meta of the segment's root.
@@ -1190,6 +1205,7 @@ pub(in crate::driver::physical_builder) struct OpenMembers {
     sql_error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
     pipes: MemberPipes,
     limits: Vec<Arc<Limit>>,
+    accounts: Vec<Arc<tiforth_sql_push::simple::Account>>,
     /// Those of them that take the rows of the members' input as they are.
     bounding: Vec<Arc<Limit>>,
     /// As in the fragment's `Run`.
@@ -1296,6 +1312,14 @@ impl OpenInput {
         self.members.meters.first().cloned()
     }
 
+    /// #refine:#390: as the simplest connection reads it, into `memory`.
+    pub(in crate::driver::physical_builder) fn simple_input(&self, memory: HostMemory) -> tiforth_sql_push::simple::Input {
+        let reader = self.members.reader.clone();
+        let input = lock_read(&self.members.reader);
+        let next = move |chunk: &mut Chunk| lock_read(&reader).reader.next(chunk);
+        tiforth_sql_push::simple::Input::native("input", input.child(), next, self.pages.clone(), memory)
+    }
+
     /// The native input the run reads.
     pub(in crate::driver::physical_builder) fn input(&self) -> Arc<Mutex<dyn NativeRead>> {
         self.members.reader.clone()
@@ -1349,6 +1373,11 @@ impl OpenMembers {
     ) -> Vec<SharedPipeOp<TiForthTypes>> {
         debug_assert!(self.pipes.later.is_none(), "pipes without their tasks");
         std::mem::take(&mut self.pipes.made)
+    }
+
+    /// #refine:#390: the accounts of their memory in a run by the simplest connection.
+    pub(in crate::driver::physical_builder) fn accounts(&self) -> Vec<Arc<tiforth_sql_push::simple::Account>> {
+        self.accounts.clone()
     }
 
     /// The members' pipes, which `InputMembers::pipes` and its like make.

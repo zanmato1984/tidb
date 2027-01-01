@@ -583,6 +583,9 @@ pub(super) fn lower(
         serial: None,
         run: None,
         simple: None,
+        simple_below: None,
+        simple_result: None,
+        simple_spill: None,
         output_check: Default::default(),
         boundary: boundary.clone(),
     };
@@ -1243,6 +1246,10 @@ struct SqlCountExec {
     run: Option<Run>,
     /// #refine:#390: its run by the simplest connection, in place of `run`.
     simple: Option<super::tiforth_sql_projection::tiforth_sql_push::simple::Run>,
+    /// That run's members below the aggregate, and above it.
+    simple_below: Option<OpenInput>,
+    simple_result: Option<OpenResult>,
+    simple_spill: Option<product::Spill>,
     output_check: super::tiforth_sql_projection::OutputCheck,
     /// The route's conversions in and out, which its root reports
     /// (`RouteStats::boundary`).
@@ -1415,34 +1422,74 @@ fn trace_tasks(stages: &[Stage]) {
 }
 
 impl SqlCountExec {
-    /// #refine:#390: by the simplest connection, for one HashAgg over its native child.
+    /// #refine:#390: by the simplest connection, for one HashAgg over its native child or a
+    /// join, with members between them and above it.
     fn open_simple(&mut self) -> Result<(), ExecError> {
         use super::tiforth_sql_projection::tiforth_sql_push::simple;
-        let refused = || ExecError::internal("the simple run is for one HashAgg over a native child");
-        let (AggInput::Native(reader), [stage]) = (&self.input, &mut self.stages[..]) else {
-            return Err(refused());
+        let refused = |what: &str| ExecError::internal(format!("the simple run has no {what}"));
+        let [stage] = &mut self.stages[..] else {
+            return Err(refused("second aggregation"));
         };
-        if self.join.is_some() || self.result.is_some() || stage.spill != SpillKind::None {
-            return Err(refused());
-        }
         let statement = self.statement.clone();
         let charged = stage.take_memory(&statement, None, true)?;
-        let (memory, account) = simple::memory(&statement, charged.memory, || charged.chunk_tracker);
+        let spill = charged.spill;
+        let spilling = spill.as_ref().map(|spill| spill.binding(stage.tasks));
+        let tracker = spill.as_ref().map_or(charged.chunk_tracker, |spill| spill.tracker.clone());
+        let (memory, account) = simple::memory(&statement, charged.memory, || tracker);
         let binding = &stage.binding;
         let decimals = match &binding.decimals {
             typed::StageDecimals::Rounded(scales) => scales.clone(),
-            _ => return Err(refused()),
+            _ => return Err(refused("such result")),
         };
-        lock_input(reader).reader.open()?;
-        let next = reader.clone();
-        let input = simple::Input::native(
-            "input",
-            lock_input(reader).reader.as_ref(),
-            move |chunk| lock_input(&next).reader.next(chunk),
-            binding.schema.clone(),
-            memory.clone(),
-        );
-        let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::new();
+        let (tasks, mut failures, mut accounts) = (stage.tasks.get(), Vec::new(), Vec::new());
+        let (mut join, mut pipes) = (None, Vec::<SharedPipeOp<TiForthTypes>>::new());
+        let input = match (&mut self.input, &mut self.join) {
+            (AggInput::Native(reader), None) => {
+                lock_input(reader).reader.open()?;
+                let next = reader.clone();
+                let input = simple::Input::native(
+                    "input",
+                    lock_input(reader).reader.as_ref(),
+                    move |chunk| lock_input(&next).reader.next(chunk),
+                    binding.schema.clone(),
+                    memory.clone(),
+                );
+                (input, Vec::new(), tasks)
+            }
+            (input, Some(below)) => {
+                let (mut pages, mut meter) = (binding.schema.clone(), None);
+                let mut members = None;
+                if let AggInput::Members(lowered, held) = input {
+                    let mut open = lowered.open(*held)?;
+                    (pages, meter) = (open.pages.clone(), open.lowest_meter());
+                    let made = open.members.take_member_pipes();
+                    members = Some((lowered.pipes(made, RunTasks::Planned)?, open.members.failure()));
+                    accounts.extend(open.members.accounts());
+                    self.simple_below = Some(open);
+                }
+                let (open, last) = below.simple(pages, meter)?;
+                accounts.splice(0..0, open.accounts);
+                failures.extend(open.failures);
+                pipes.push(last);
+                if let Some((members, failure)) = members {
+                    pipes.extend(members);
+                    failures.push(failure);
+                }
+                assert_eq!(open.probe.2, tasks, "the tasks of the join and of the aggregation");
+                join = Some((open.join, open.build));
+                open.probe
+            }
+            (AggInput::Members(lowered, held), None) => {
+                let mut open = lowered.open(*held)?;
+                let made = open.members.take_member_pipes();
+                let below = lowered.pipes(made, RunTasks::Planned)?;
+                failures.push(open.members.failure());
+                accounts.extend(open.members.accounts());
+                let input = open.simple_input(memory.clone());
+                self.simple_below = Some(open);
+                (input, below, tasks)
+            }
+        };
         if let Some(values) = &binding.values {
             pipes.push(Arc::new(product::ValueColumns::new(values, &stage.values, memory.clone())));
         }
@@ -1451,29 +1498,60 @@ impl SqlCountExec {
         // `Rule::Merge`: set by the timing copy, whose core has the rule.
         #[allow(unused_mut)]
         let mut many = None;
+        let (joined, mut around) = (join.is_some(), None);
         let (sink, merge_tasks) = match &binding.bound {
             product::BoundStage::Single(bound) => {
                 // MANY
-                (bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check), stage.merge_tasks)
+                let sink = match spilling {
+                    Some(product::SpillBinding::Serial(spill)) => {
+                        bound.sink_with_serial_spill::<TiForthTypes>(memory.clone(), spill, check)
+                    }
+                    Some(product::SpillBinding::Spilling(spill, generations)) => {
+                        around = Some(product::around(joined, generations));
+                        bound.sink_with_spill::<TiForthTypes>(memory.clone(), spill, check)
+                    }
+                    None => bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check),
+                };
+                (sink, stage.merge_tasks)
             }
             product::BoundStage::Scalar(bound) => {
                 (bound.sink_with_cancel::<TiForthTypes>(memory.clone(), check), NonZeroUsize::MIN)
             }
-            _ => return Err(refused()),
+            _ => return Err(refused("such aggregation")),
         };
-        let sink = sink.map_err(|error| diagnostic(&statement, error))?;
-        let output = simple::Output {
-            schema: binding.declared_output.clone(),
-            computed: Vec::new(),
-            times: Vec::new(),
-            rounded: Some(decimals),
-            meta: self.meta.clone(),
-            memory,
+        let mut groups = simple::Groups {
+            into: sink.map_err(|error| diagnostic(&statement, error))?,
+            many,
+            tasks: merge_tasks.get(),
+            above: Vec::new(),
+            around,
         };
-        let error = move |error| producer_error(&statement, error, &[]);
-        let (accounts, error) = (account.into_iter().collect(), Box::new(error));
-        let input = (input, pipes, stage.tasks.get());
-        self.simple = Some(simple::Run::aggregate(sink, many, input, merge_tasks.get(), output, accounts, error));
+        self.simple_spill = spill;
+        accounts.extend(account);
+        let output = match &mut self.result {
+            Some(result) => {
+                let mut open = result.open(Arc::default())?;
+                let made = open.members.take_member_pipes();
+                groups.above = result.pipes(made, RunTasks::Planned)?;
+                failures.push(open.members.failure());
+                accounts.extend(open.members.accounts());
+                self.simple_result = Some(open);
+                result.simple_output(memory)
+            }
+            None => simple::Output {
+                schema: binding.declared_output.clone(),
+                computed: Vec::new(),
+                times: Vec::new(),
+                rounded: Some(decimals),
+                meta: self.meta.clone(),
+                memory,
+            },
+        };
+        let error = move |error| producer_error(&statement, error, &failures);
+        let run = simple::Run::stack(join, input, pipes, Some(groups), output, accounts, Box::new(error));
+        self.simple = Some(run);
+        trace_tasks(&self.stages);
+        self.trace_open();
         Ok(())
     }
 
@@ -1899,11 +1977,22 @@ impl Executor for SqlCountExec {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        if self.reopened.is_some() && self.run.is_none() {
+        if self.reopened.is_some() && self.run.is_none() && self.simple.is_none() {
             return Ok(());
         }
         // No task reads the child once it is gone.
         drop(self.simple.take());
+        drop((self.simple_below.take(), self.simple_result.take()));
+        if let Some(spill) = self.simple_spill.take() {
+            let (requests, writes, reads, peak, live) = spill.close();
+            sql_proof_trace!(
+                "TiForth BP native spill aggregate={} kind={} requests={requests} writes={writes} reads={reads} peak={peak} live={live} memory_peak={} memory_after={}",
+                self.stages[0].id,
+                spill.kind(),
+                spill.tracker.max_consumed(),
+                spill.tracker.bytes_consumed(),
+            );
+        }
         let mut joined = Ok(());
         if let Some(serial) = &mut self.serial {
             serial.close();

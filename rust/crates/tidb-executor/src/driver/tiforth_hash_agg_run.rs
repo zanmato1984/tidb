@@ -683,6 +683,25 @@ fn spilling_input(
     (channels, pipes)
 }
 
+/// #refine:#390: puts what makes the tasks spill together around the source and the pipes
+/// of an input that the `spilling` sink reads.
+pub(super) type Around = Box<
+    dyn FnOnce(
+            SharedSourceOp<TiForthTypes>,
+            Vec<SharedPipeOp<TiForthTypes>>,
+        ) -> (SharedSourceOp<TiForthTypes>, Vec<SharedPipeOp<TiForthTypes>>)
+        + Send,
+>;
+
+/// `joined`: behind a probe.
+pub(super) fn around(joined: bool, generations: Arc<SpillGenerations>) -> Around {
+    Box::new(move |source, pipes| {
+        let channel = RunChannel { source, pipes: Vec::new() };
+        let (mut channels, pipes) = spilling_input(vec![channel], pipes, joined, &generations);
+        (channels.remove(0).source, pipes)
+    })
+}
+
 /// What the native executor reports for `error`, a failure of the
 /// aggregate's run (`From<AggregateError> for ArrowError`), where it is not a
 /// diagnostic of the route.
@@ -1334,3 +1353,115 @@ pub(super) async fn produce(
 #[cfg(test)]
 #[path = "tiforth_hash_agg_serial_spill_tests.rs"]
 mod serial_spill_tests;
+
+/// #refine:#390: tasks that spill together wait for each other, and some have no page:
+/// there are fewer than tasks, or all that are left are for others.
+#[cfg(test)]
+mod spill_round {
+    use super::super::super::tiforth_sql_projection::tiforth_sql_push::simple;
+    use super::*;
+    use std::time::Duration;
+
+    /// Takes part in the round at each page, but not at the first one that the
+    /// thread in Next has: that is through once the other `tasks` all take part.
+    struct Writes(Arc<SpillGenerations>, AtomicUsize, Mutex<Option<(std::thread::ThreadId, usize)>>);
+
+    impl SinkOperator<TiForthTypes> for Writes {
+        fn name(&self) -> &str {
+            "writes"
+        }
+
+        fn sink(
+            &self,
+            _: &TaskContext<TiForthTypes>,
+            task: ThreadId,
+            input: Option<Batch>,
+        ) -> Result<OpOutput<Batch>, ArrowError> {
+            if input.is_some() {
+                let here = std::thread::current().id();
+                let first = self.2.lock().unwrap().take_if(|(next, _)| *next == here);
+                match first {
+                    Some((_, tasks)) => {
+                        let late = std::time::Instant::now() + Duration::from_secs(1);
+                        while self.1.load(Ordering::SeqCst) < tasks - 1 && std::time::Instant::now() < late {
+                            std::thread::yield_now();
+                        }
+                        // They are on their way to wait.
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => drop(self.0.requested(task)),
+                }
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(OpOutput::PipeSinkNeedsMore)
+        }
+    }
+
+    fn ends(pages: usize, tasks: usize, late: bool) {
+        for (rule, value) in [("SIMPLE", 4), ("HELP", 3), ("LEAD", 2), ("ROOM", 2)] {
+            crate::r390::set(rule, value);
+        }
+        let (ended, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let statement = crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Log, 1);
+            let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+            let flag = Arc::new(AtomicBool::new(true));
+            let count = NonZeroUsize::new(tasks).unwrap();
+            let generations = Arc::new(SpillGenerations::new(flag.clone(), count));
+            let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("a", arrow_schema::DataType::Int64, false),
+            ]));
+            let (own, mut left) = (schema.clone(), pages);
+            let input = simple::Input::Pages(Mutex::new(Box::new(move || {
+                if left == 0 {
+                    return Ok(None);
+                }
+                left -= 1;
+                let column = Arc::new(arrow_array::Int64Array::from(vec![left as i64]));
+                Ok(Some(Arc::new(RecordBatch::try_new(own.clone(), vec![column]).unwrap())))
+            })));
+            let sink = Arc::new(Writes(generations.clone(), AtomicUsize::new(0), Mutex::new(late.then(|| (std::thread::current().id(), tasks)))));
+            let groups = simple::Groups {
+                into: sink.clone(),
+                many: None,
+                tasks: 1,
+                above: Vec::new(),
+                around: Some(around(false, generations.clone())),
+            };
+            let output = simple::Output {
+                schema,
+                computed: Vec::new(),
+                times: Vec::new(),
+                rounded: None,
+                meta: crate::ExecutorMeta::new(Default::default(), 1, 32, 32),
+                memory,
+            };
+            let mut run = simple::Run::stack(
+                None,
+                (input, Vec::new(), tasks),
+                Vec::new(),
+                Some(groups),
+                output,
+                Vec::new(),
+                Box::new(|error| ExecError::internal(error.to_string())),
+            );
+            // The sink has no result to read.
+            let error = run.next(&mut tidb_chunk::chunk::Chunk::new_empty_chunk(&[])).unwrap_err();
+            let _ = ended.send((format!("{error:?}"), sink.1.load(Ordering::SeqCst), generations.generations()));
+        });
+        let (error, read, rounds) = end.recv_timeout(Duration::from_secs(5)).expect("the run ends");
+        assert!(error.contains("no result"), "{error}");
+        assert_eq!(read, pages);
+        assert!(rounds > 0);
+    }
+
+    #[test]
+    fn a_task_without_a_page_ends_its_part_when_the_input_is_over() {
+        ends(1, 4, false);
+    }
+
+    #[test]
+    fn a_task_without_a_page_gets_one_when_the_others_wait_for_it() {
+        ends(64, 4, true);
+    }
+}

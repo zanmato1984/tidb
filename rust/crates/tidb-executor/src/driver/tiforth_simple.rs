@@ -1583,25 +1583,80 @@ impl Steps {
             source.lead_reads(reader);
             return true;
         }
-        self.lead(pages, false) || self.help()
+        self.lead(pages, false) || self.help() || (over || self.stalled()) && self.ends()
+    }
+
+    /// `Rule::Lead`: tasks wait, nobody runs or is called, and there is a task without a
+    /// page: they may wait for that one, as tasks that spill together do.
+    fn stalled(&self) -> bool {
+        // The lead is none of `waits`.
+        let leads = matches!(lock(&self.crew).lead, Some((_, Needs::Wait(_))));
+        if std::env::var_os("T_NO_STALL").is_some() || !leads && lock(&self.waits).1.is_empty() {
+            return false;
+        }
+        let pages = self.reads().is_some_and(|source| {
+            let fetched = lock(&source.reader.as_ref().expect("its queue").fetched);
+            !fetched.pages.is_empty() || fetched.end.is_some()
+        });
+        let crew = lock(&self.crew);
+        let free = !crew.idle.is_empty() || matches!(crew.lead, Some((_, Needs::Page)));
+        pages && free && crew.queue.is_empty() && crew.calling == 0 && *lock(&self.running) == 0
+    }
+
+    /// `Rule::Lead`: the lead waits for others, and the input is over, or the run is
+    /// `stalled`: the thread in Next goes on with a task that had no page.
+    fn ends(self: &Arc<Self>) -> bool {
+        if std::env::var_os("T_NO_STALL").is_some_and(|own| own == "2") {
+            return false;
+        }
+        let mut crew = lock(&self.crew);
+        let task = match crew.idle.pop() {
+            Some(task) => task,
+            None if matches!(crew.lead, Some((_, Needs::Page))) => crew.lead.take().expect("a task").0,
+            None => return false,
+        };
+        drop(crew);
+        // It takes a page if there is one, whosever it is.
+        self.goes(task);
+        true
     }
 
     /// `Rule::Lead`: whether the thread in Next can sleep; whoever brings work from now
     /// on wakes it.
     fn sleeps(&self) -> bool {
-        let mut pages = false;
+        let (mut pages, mut over) = (false, false);
+        if self.stalled() {
+            return false;
+        }
         if let Some(source) = self.reads() {
             let reader = source.reader.as_ref().expect("its queue");
             let mut fetched = lock(&reader.fetched);
             if source.can_read(reader, &fetched) {
                 return false;
             }
-            pages = source.mine(&fetched) || (fetched.pages.is_empty() && fetched.end.is_some());
+            over = fetched.pages.is_empty() && fetched.end.is_some();
+            pages = source.mine(&fetched) || over;
             fetched.sleeps = true;
         }
         let crew = lock(&self.crew);
         let free = crew.lead.is_none() && !crew.idle.is_empty() || matches!(crew.lead, Some((_, Needs::Page)));
-        !(pages && free) && crew.queue.iter().all(|(_, work)| !work && !pages)
+        !(pages && free) && !(over && !crew.idle.is_empty()) && crew.queue.iter().all(|(_, work)| !work && !pages)
+    }
+
+    /// What a run that nobody goes on with waits for (`T_STUCK`).
+    fn stuck(&self) {
+        let pages = self.reads().map(|source| {
+            let fetched = lock(&source.reader.as_ref().expect("its queue").fetched);
+            (fetched.pages.len(), fetched.end.is_some(), source.others(&fetched), source.mine(&fetched))
+        });
+        let crew = lock(&self.crew);
+        let lead = match &crew.lead {
+            None => "none",
+            Some((_, Needs::Page)) => "a page",
+            Some((_, Needs::Nothing)) => "nothing",
+            Some((_, Needs::Wait(_))) => "a wait",
+        };
+        eprintln!("STUCK pages, ended, for others, for the lead {pages:?}; the lead needs {lead}; idle {} coming {} queue {} calling {} waiting {} running {}", crew.idle.len(), crew.coming, crew.queue.len(), crew.calling, lock(&self.waits).1.len(), lock(&self.running));
     }
 
     /// Has the pool come for the steps that nobody was called for.
@@ -1681,6 +1736,14 @@ impl Steps {
         *running -= 1;
         if *running == 0 {
             self.idle.notify_all();
+            drop(running);
+            // Those that wait may wait for a task without a page (`Self::stalled`).
+            if leads() {
+                let consumer = self.consumer.as_ref().expect("the thread in Next");
+                if consumer.sleeps.swap(false, SeqCst) {
+                    consumer.unpark();
+                }
+            }
         }
     }
 }
@@ -1751,6 +1814,7 @@ async fn run(
     sink: SharedSinkOp<TiForthTypes>,
     tasks: usize,
     steps: &Arc<Steps>,
+    around: Option<Around>,
 ) -> Result<Option<SharedSourceOp<TiForthTypes>>, ArrowError> {
     let gate = source.reader.as_ref().and_then(|reader| reader.gate.clone());
     if let (Some(gate), Some(reader)) = (&gate, &source.reader) {
@@ -1761,6 +1825,10 @@ async fn run(
         lock(&steps.crew).coming = tasks;
         *lock(&steps.source) = Arc::downgrade(&source);
     }
+    let (source, pipes) = match around {
+        Some(around) => around(source, pipes),
+        None => (source as SharedSourceOp<TiForthTypes>, pipes),
+    };
     drive(&pipeline(source, pipes, sink), tasks, &Pool(steps.clone(), gate)).await
 }
 
@@ -1794,6 +1862,29 @@ fn pipeline(
 
 type Work = Pin<Box<dyn Future<Output = Result<(), ArrowError>> + Send>>;
 
+/// An input, the pipes its pages go through, and how many tasks do that.
+pub(in crate::driver::physical_builder) type Side = (Input, Vec<SharedPipeOp<TiForthTypes>>, usize);
+
+/// An aggregation in a stack.
+pub(in crate::driver::physical_builder) struct Groups {
+    pub(in crate::driver::physical_builder) into: SharedSinkOp<TiForthTypes>,
+    /// Whether its lanes have so many groups that all merge them (`Rule::Merge`).
+    pub(in crate::driver::physical_builder) many: Option<Arc<AtomicBool>>,
+    /// Those that hand up its result.
+    pub(in crate::driver::physical_builder) tasks: usize,
+    pub(in crate::driver::physical_builder) above: Vec<SharedPipeOp<TiForthTypes>>,
+    /// What stands around its input where its tasks spill together.
+    pub(in crate::driver::physical_builder) around: Option<Around>,
+}
+
+pub(in crate::driver::physical_builder) type Around = Box<
+    dyn FnOnce(
+            SharedSourceOp<TiForthTypes>,
+            Vec<SharedPipeOp<TiForthTypes>>,
+        ) -> (SharedSourceOp<TiForthTypes>, Vec<SharedPipeOp<TiForthTypes>>)
+        + Send,
+>;
+
 /// The run of one opening.
 pub(in crate::driver::physical_builder) struct Run {
     /// Until the run has ended.
@@ -1820,56 +1911,51 @@ impl Run {
         Arc::get_mut(&mut own.sink).expect("not yet shared").numbers = Some(numbers.clone());
         let source = own.source(input, numbers, true);
         let (sink, steps) = (own.sink.clone(), own.steps.clone());
-        own.work = Some(Box::pin(async move { run(source, pipes, sink, tasks, &steps).await.map(drop) }));
+        own.work = Some(Box::pin(async move { run(source, pipes, sink, tasks, &steps, None).await.map(drop) }));
         own
     }
 
-    /// The join `join`, `inputs` and the tasks over each: the build side, then the other.
-    pub(in crate::driver::physical_builder) fn join(
-        join: tiforth_operator::hash_join::HashJoin,
-        inputs: [(Input, Vec<SharedPipeOp<TiForthTypes>>, usize); 2],
+    /// A stack: the build side of `join` if it starts with one, `input` through its
+    /// pipes, the probe and the pipes `above` it, and then, if there are `groups`, their
+    /// result through the pipes above them. Each is one pipeline, run one after the other.
+    pub(in crate::driver::physical_builder) fn stack(
+        join: Option<(tiforth_operator::hash_join::HashJoin, Side)>,
+        (input, mut pipes, tasks): Side,
+        above: Vec<SharedPipeOp<TiForthTypes>>,
+        groups: Option<Groups>,
         output: Output,
         accounts: Vec<Arc<Account>>,
         error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
     ) -> Self {
-        let [(build, build_pipes, build_tasks), (probe, mut pipes, tasks)] = inputs;
-        let mut own = Self::new(tasks, false, output, accounts, error);
-        let build = own.source(build, numbers(build_tasks), false);
-        let (probe, sink) = (own.source(probe, numbers(tasks), false), own.sink.clone());
-        let steps = own.steps.clone();
-        own.work = Some(Box::pin(async move {
-            let join = Arc::new(join);
-            run(build, build_pipes, join.clone(), build_tasks, &steps).await?;
-            pipes.push(Arc::new(join.probe()?));
-            drop(join);
-            run(probe, pipes, sink, tasks, &steps).await.map(drop)
-        }));
-        own
-    }
-
-    /// The aggregation `into`: `tasks` tasks feed it all of `input`, and then `merge_tasks`
-    /// hand up its result.
-    /// `many`: whether its lanes have so many groups that all merge them (`Rule::Merge`).
-    pub(in crate::driver::physical_builder) fn aggregate(
-        into: SharedSinkOp<TiForthTypes>,
-        many: Option<Arc<AtomicBool>>,
-        (input, pipes, tasks): (Input, Vec<SharedPipeOp<TiForthTypes>>, usize),
-        merge_tasks: usize,
-        output: Output,
-        accounts: Vec<Arc<Account>>,
-        error: Box<dyn Fn(ArrowError) -> ExecError + Send>,
-    ) -> Self {
-        let mut own = Self::new(merge_tasks, false, output, accounts, error);
+        let last = groups.as_ref().map_or(tasks, |groups| groups.tasks);
+        if std::env::var_os("T_PLAN").is_some() {
+            let over = groups.as_ref().map(|groups| groups.above.iter().map(|own| own.name().to_owned()).collect::<Vec<_>>());
+            let below: Vec<_> = above.iter().map(|own| own.name().to_owned()).collect();
+            eprintln!("STACK join={} input={} above={below:?} groups={over:?}", join.is_some(), pipes.len());
+        }
+        let mut own = Self::new(last, false, output, accounts, error);
+        let join = join.map(|(join, (input, pipes, tasks))| {
+            (join, own.source(input, numbers(tasks), false), pipes, tasks)
+        });
         let (input, sink) = (own.source(input, numbers(tasks), false), own.sink.clone());
         let steps = own.steps.clone();
-        if let Some(many) = many {
+        if let Some(many) = groups.as_ref().and_then(|groups| groups.many.clone()) {
             let _ = steps.many.set(many);
         }
         own.work = Some(Box::pin(async move {
-            let result = run(input, pipes, into, tasks, &steps).await?;
+            if let Some((join, build, build_pipes, build_tasks)) = join {
+                let join = Arc::new(join);
+                run(build, build_pipes, join.clone(), build_tasks, &steps, None).await?;
+                pipes.push(Arc::new(join.probe()?));
+            }
+            pipes.extend(above);
+            let Some(groups) = groups else {
+                return run(input, pipes, sink, tasks, &steps, None).await.map(drop);
+            };
+            let result = run(input, pipes, groups.into, tasks, &steps, groups.around).await?;
             let result = result.ok_or_else(|| ArrowError::ComputeError("no result".into()))?;
-            let merge_tasks = if steps.few() { 1 } else { merge_tasks };
-            drive(&pipeline(result, Vec::new(), sink), merge_tasks, &Pool(steps, None)).await.map(drop)
+            let tasks = if steps.few() { 1 } else { groups.tasks };
+            drive(&pipeline(result, groups.above, sink), tasks, &Pool(steps, None)).await.map(drop)
         }));
         own
     }
@@ -2002,7 +2088,15 @@ impl Run {
                 if !self.consumer.woken.load(SeqCst) {
                     self.consumer.sleeps.store(true, SeqCst);
                     if steps.sleeps() {
-                        std::thread::park();
+                        if std::env::var_os("T_STUCK").is_some() {
+                            let slept = std::time::Instant::now();
+                            std::thread::park_timeout(Duration::from_secs(3));
+                            if slept.elapsed().as_secs() > 2 && !self.consumer.woken.load(SeqCst) && self.consumer.sleeps.load(SeqCst) {
+                                steps.stuck();
+                            }
+                        } else {
+                            std::thread::park();
+                        }
                     }
                     self.consumer.sleeps.store(false, SeqCst);
                     continue;
@@ -2050,7 +2144,12 @@ impl Drop for Run {
         drop(left);
         let left = std::mem::take(&mut lock(&self.steps.waits).1);
         drop(left);
-        let left = std::mem::take(&mut *lock(&self.steps.crew));
+        let left = {
+            let mut crew = lock(&self.steps.crew);
+            // Those of the pool that are on their way still come.
+            let calling = crew.calling;
+            std::mem::replace(&mut *crew, Crew { calling, ..Crew::default() })
+        };
         drop(left);
         let mut running = lock(&self.steps.running);
         while *running > 0 {

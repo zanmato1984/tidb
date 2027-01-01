@@ -1022,7 +1022,8 @@ impl<'a> LoweredJoin<'a> {
         };
         let order: Option<Vec<usize>> = projection.exprs.iter().map(column).collect();
         let around = self.surroundings(order.as_deref());
-        if order.is_some() && self.planned.kept(around).is_some() {
+        // The simplest connection keeps no columns: the Projection is a pipe then.
+        if order.is_some() && !super::simple::on() && self.planned.kept(around).is_some() {
             (self.keeps, self.order) = (true, order);
         }
         Ok(())
@@ -1502,7 +1503,31 @@ pub(in crate::driver::physical_builder) struct OpenJoin {
     pub(in crate::driver::physical_builder) above: Option<MemberFailure>,
 }
 
+/// #refine:#390: one opening of a join, for a run by the simplest connection.
+pub(in crate::driver::physical_builder) struct SimpleJoin {
+    pub(in crate::driver::physical_builder) join: tiforth_operator::hash_join::HashJoin,
+    pub(in crate::driver::physical_builder) build: super::simple::Side,
+    pub(in crate::driver::physical_builder) probe: super::simple::Side,
+    pub(in crate::driver::physical_builder) failures: Vec<MemberFailure>,
+    memory: HostMemory,
+    pub(in crate::driver::physical_builder) accounts: Vec<Arc<super::simple::Account>>,
+}
+
 impl JoinBelow {
+    /// #refine:#390: as [`Self::open`] and [`Self::feed`], with its last pipe.
+    pub(in crate::driver::physical_builder) fn simple(
+        &mut self,
+        pages: SchemaRef,
+        above: Option<Arc<MemberMeter>>,
+    ) -> Result<(SimpleJoin, SharedPipeOp<TiForthTypes>), ExecError> {
+        let SegmentStart::Join(join) = &mut self.join else {
+            return Err(ExecError::internal("the simple run is for a HashJoin"));
+        };
+        let open = join.simple()?;
+        let reads = join.read_charge.clone();
+        Ok((open, self.member.open(pages, above, None, reads, None)))
+    }
+
     /// `join` for a run of `scoped`, as [`LoweredJoin::build`]; with `route`,
     /// which reports its runtime stats.
     pub(in crate::driver::physical_builder) fn lower(
@@ -1829,6 +1854,85 @@ impl SegmentJoin {
         Ok(())
     }
 
+    /// #refine:#390: opens it for the simplest connection.
+    fn simple(&mut self) -> Result<SimpleJoin, ExecError> {
+        use super::simple;
+        let JoinTemplate::Hash(template) = self.template.clone() else {
+            return Err(ExecError::internal("the simple run is for a HashJoin"));
+        };
+        self.open()?;
+        let statement = &self.statement.clone();
+        let join = &mut *self;
+        let tracker = join.tracker.clone().expect("an open join's tracker");
+        let charged = tidb_tiforth_statement::bind_page_on(statement, tracker.clone())
+            .map_err(|error| diagnostic(statement, error))?;
+        let (memory, account) = simple::memory(statement, charged, || tracker);
+        let failed = SqlErrorSlot::default();
+        let config = join.conditions.config(&failed)?;
+        let mut failures = Vec::new();
+        let mut side = |side: usize, tasks: NonZeroUsize| {
+            let (id, pages, _) = &join.inputs[side];
+            let rows = Arc::new(SideRows {
+                id: *id,
+                key: None,
+                charge: join.read_charge.clone(),
+                charged: ChargedRows::All,
+                width: 0,
+            });
+            let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::new();
+            if let Some(members) = join.sides[side].pipes(pages, statement, &rows)? {
+                pipes.extend(members.pipes);
+                pipes.push(members.pages);
+                failures.push(members.failure);
+            }
+            let filter = join.filters[side].as_ref();
+            let filter = filter.map(|filter| filter.pipe(&memory, tasks.get(), &config));
+            let filter = filter.transpose().map_err(|error| diagnostic(statement, error))?;
+            pipes.extend(filter.map(|filter| filter as SharedPipeOp<TiForthTypes>));
+            let input = match join.sides[side].reader(&rows)? {
+                SideReader::Native(reader, _) => {
+                    let next = reader.clone();
+                    let input = simple::Input::native(
+                        ["build", "probe"][usize::from(side != join.build)],
+                        lock(&reader).native.reader.as_ref(),
+                        move |chunk| lock(&next).native.reader.next(chunk),
+                        pages.clone(),
+                        memory.clone(),
+                    );
+                    input
+                }
+                SideReader::Members(read) => simple::Input::Pages(Mutex::new(Box::new(move || read.read(0, None)))),
+            };
+            Ok::<_, ExecError>((input, pipes, tasks.get()))
+        };
+        let build = side(join.build, join.tasks.build_tasks)?;
+        let probe = side(1 - join.build, join.tasks.tasks)?;
+        failures.push(MemberFailure::new(failed));
+        join.spill = statement
+            .tmp_storage_on_oom()
+            .then(|| Arc::new(NativeSpill::new(statement, i64::from(join.id))));
+        let spill = join.spill.clone().map(|service| {
+            hash_spill(
+                service,
+                statement,
+                join.output_rows,
+                #[cfg(any(test, feature = "tiforth-count-test"))]
+                JOIN_TEST.get(),
+            )
+        });
+        let instance = template.instance(memory.clone(), config.clone(), spill);
+        let instance = instance.map_err(|error| diagnostic(statement, error))?;
+        self.begin();
+        Ok(SimpleJoin {
+            join: instance,
+            build,
+            probe,
+            failures,
+            memory,
+            accounts: account.into_iter().collect(),
+        })
+    }
+
     /// The run of this open starts ([`Side::begin`]).
     fn begin(&mut self) {
         self.sides.iter_mut().for_each(Side::begin);
@@ -2087,6 +2191,48 @@ pub(in crate::driver::physical_builder) struct JoinProbe {
     pub(in crate::driver::physical_builder) end: ProbeEnd,
 }
 
+fn spill_requested(
+    statement: &crate::StatementMemory,
+    #[cfg(any(test, feature = "tiforth-count-test"))] test: JoinTest,
+) -> SpillRequested {
+    #[cfg(any(test, feature = "tiforth-count-test"))]
+    if test.force_spill {
+        return Arc::new(|| true);
+    }
+    let tracker = statement.session_tracker().clone();
+    let limit = tracker.get_bytes_limit();
+    Arc::new(move || limit > 0 && tracker.bytes_consumed() > limit / 2)
+}
+
+fn hash_spill(
+    service: Arc<NativeSpill>,
+    statement: &crate::StatementMemory,
+    output_rows: NonZeroUsize,
+    #[cfg(any(test, feature = "tiforth-count-test"))] test: JoinTest,
+) -> HashJoinSpill {
+    let limit = statement.session_tracker().get_bytes_limit();
+    let requested = spill_requested(
+        statement,
+        #[cfg(any(test, feature = "tiforth-count-test"))]
+        test,
+    );
+    let target = usize::try_from(limit)
+        .ok()
+        .filter(|&n| n > 0)
+        .map_or(usize::MAX, |n| (n / 2).max(1));
+    #[cfg(any(test, feature = "tiforth-count-test"))]
+    let target = test.spill_target.map_or(target, NonZeroUsize::get);
+    HashJoinSpill {
+        service,
+        target_build_bytes: NonZeroUsize::new(target).unwrap(),
+        max_page_rows: output_rows,
+        max_restore_rounds: 4,
+        // The statement does not say how much it needs back.
+        allowed_build_bytes: Arc::new(move |_| if requested() { 0 } else { usize::MAX }),
+        check_cancel: check_cancel(statement),
+    }
+}
+
 /// A channel of a run's pipeline up to the pipes it shares with the others.
 pub(in crate::driver::physical_builder) struct RunChannel {
     pub(in crate::driver::physical_builder) source: SharedSourceOp<TiForthTypes>,
@@ -2169,34 +2315,21 @@ impl JoinSides {
     /// The statement asks its joins to spill once its session holds more than
     /// half of its limit.
     fn spill_requested(&self, statement: &crate::StatementMemory) -> SpillRequested {
-        #[cfg(any(test, feature = "tiforth-count-test"))]
-        if self.test.force_spill {
-            return Arc::new(|| true);
-        }
-        let tracker = statement.session_tracker().clone();
-        let limit = tracker.get_bytes_limit();
-        Arc::new(move || limit > 0 && tracker.bytes_consumed() > limit / 2)
+        spill_requested(
+            statement,
+            #[cfg(any(test, feature = "tiforth-count-test"))]
+            self.test,
+        )
     }
 
     fn hash_spill(&self, statement: &crate::StatementMemory) -> Option<HashJoinSpill> {
-        let service = self.spill.clone()?;
-        let limit = statement.session_tracker().get_bytes_limit();
-        let requested = self.spill_requested(statement);
-        let target = usize::try_from(limit)
-            .ok()
-            .filter(|&n| n > 0)
-            .map_or(usize::MAX, |n| (n / 2).max(1));
-        #[cfg(any(test, feature = "tiforth-count-test"))]
-        let target = self.test.spill_target.map_or(target, NonZeroUsize::get);
-        Some(HashJoinSpill {
-            service,
-            target_build_bytes: NonZeroUsize::new(target).unwrap(),
-            max_page_rows: self.output_rows,
-            max_restore_rounds: 4,
-            // The statement does not say how much it needs back.
-            allowed_build_bytes: Arc::new(move |_| if requested() { 0 } else { usize::MAX }),
-            check_cancel: check_cancel(statement),
-        })
+        Some(hash_spill(
+            self.spill.clone()?,
+            statement,
+            self.output_rows,
+            #[cfg(any(test, feature = "tiforth-count-test"))]
+            self.test,
+        ))
     }
 
     /// The pipes of each side up to the join: its members, then the
@@ -2634,80 +2767,31 @@ impl SqlHashJoin {
         Ok(above)
     }
 
-    /// #refine:#390: by the simplest connection, for a HashJoin that roots its segment.
+    /// #refine:#390: by the simplest connection.
     fn open_simple(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
         use super::simple;
         let SegmentStart::Join(join) = &mut self.join else {
             return Err(ExecError::internal("the simple run is for a HashJoin"));
         };
-        let JoinTemplate::Hash(template) = join.template.clone() else {
-            return Err(ExecError::internal("the simple run is for a HashJoin"));
+        let SimpleJoin { join, build, probe, mut failures, memory, mut accounts } = join.simple()?;
+        let above = self.open_members()?;
+        failures.extend(above.failure);
+        let output = match &self.above {
+            Some(members) => members.simple_output(memory),
+            None => simple::Output {
+                schema: self.output_schema.clone(),
+                computed: self.computed_outputs.clone(),
+                times: Vec::new(),
+                rounded: None,
+                meta: self.meta.clone(),
+                memory,
+            },
         };
-        if self.above.is_some() || self.projected.is_some() {
-            return Err(ExecError::internal("the simple run has nothing above its HashJoin"));
-        }
-        join.open()?;
-        let tracker = join.tracker.clone().expect("an open join's tracker");
-        let charged = tidb_tiforth_statement::bind_page_on(statement, tracker.clone())
-            .map_err(|error| diagnostic(statement, error))?;
-        let (memory, account) = simple::memory(statement, charged, || tracker);
-        let failed = SqlErrorSlot::default();
-        let config = join.conditions.config(&failed)?;
-        let mut failures = Vec::new();
-        let mut side = |side: usize, tasks: NonZeroUsize| {
-            let (id, pages, _) = &join.inputs[side];
-            let rows = Arc::new(SideRows {
-                id: *id,
-                key: None,
-                charge: join.read_charge.clone(),
-                charged: ChargedRows::All,
-                width: 0,
-            });
-            let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::new();
-            if let Some(members) = join.sides[side].pipes(pages, statement, &rows)? {
-                pipes.extend(members.pipes);
-                pipes.push(members.pages);
-                failures.push(members.failure);
-            }
-            let filter = join.filters[side].as_ref();
-            let filter = filter.map(|filter| filter.pipe(&memory, tasks.get(), &config));
-            let filter = filter.transpose().map_err(|error| diagnostic(statement, error))?;
-            pipes.extend(filter.map(|filter| filter as SharedPipeOp<TiForthTypes>));
-            let input = match join.sides[side].reader(&rows)? {
-                SideReader::Native(reader, _) => {
-                    let next = reader.clone();
-                    let input = simple::Input::native(
-                        ["build", "probe"][usize::from(side != join.build)],
-                        lock(&reader).native.reader.as_ref(),
-                        move |chunk| lock(&next).native.reader.next(chunk),
-                        pages.clone(),
-                        memory.clone(),
-                    );
-                    input
-                }
-                SideReader::Members(read) => simple::Input::Pages(Mutex::new(Box::new(move || read.read(0, None)))),
-            };
-            Ok::<_, ExecError>((input, pipes, tasks.get()))
-        };
-        let inputs = [
-            side(join.build, join.tasks.build_tasks)?,
-            side(1 - join.build, join.tasks.tasks)?,
-        ];
-        join.begin();
-        failures.push(MemberFailure::new(failed));
-        let instance = template.instance(memory.clone(), config.clone(), None);
-        let instance = instance.map_err(|error| diagnostic(statement, error))?;
-        let output = simple::Output {
-            schema: self.output_schema.clone(),
-            computed: self.computed_outputs.clone(),
-            times: Vec::new(),
-            rounded: None,
-            meta: self.meta.clone(),
-            memory,
-        };
+        accounts.extend(self.open_above.iter().flat_map(|open| open.members.accounts()));
         let statement = statement.clone();
         let error = move |error| MemberFailure::of(&failures, &statement, error);
-        let run = simple::Run::join(instance, inputs, output, account.into_iter().collect(), Box::new(error));
+        let join = Some((join, build));
+        let run = simple::Run::stack(join, probe, above.pipes, None, output, accounts, Box::new(error));
         self.simple = Some(run);
         Ok(())
     }

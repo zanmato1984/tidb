@@ -3079,6 +3079,7 @@ mod tests {
                 &*host.dispatch,
                 TaskHintType::Io,
                 move || {
+                    let ran = ran.clone();
                     let peer: Step = Box::new(move || ran.store(true, Ordering::SeqCst));
                     lock(&failing.state)
                         .help
@@ -3212,13 +3213,14 @@ mod tests {
         run.spawn(async move {
             DispatchHost::<TiForthTypes>::enter_tasks(&*host.dispatch, 1);
             let (mid, woken) = oneshot::channel::<()>();
+            let mut mid = Some(mid);
             let step =
                 DispatchHost::<TiForthTypes>::dispatch(&*host.dispatch, TaskHintType::Cpu, {
                     let seen = seen.clone();
                     move || {
                         // The poll that dispatched this step has returned.
                         std::thread::sleep(Duration::from_millis(20));
-                        let _ = mid.send(());
+                        let _ = mid.take().expect("one step").send(());
                         let deadline = Instant::now() + Duration::from_secs(5);
                         while !seen.load(Ordering::SeqCst) {
                             if Instant::now() > deadline {
