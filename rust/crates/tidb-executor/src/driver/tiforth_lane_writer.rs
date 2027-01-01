@@ -110,6 +110,9 @@ pub(in crate::driver::physical_builder) struct LaneWriter {
     kept: Option<KeptWriter>,
     /// Empty chunks for the next rows, charged.
     spare: Mutex<Vec<(Chunk, i64)>>,
+    /// Tests: no chunk takes rows of a second page ([`page_by_page`]).
+    #[cfg(test)]
+    page_by_page: bool,
 }
 
 /// What the pages of a join do not have, because its inputs keep it in their
@@ -149,6 +152,26 @@ thread_local! {
 /// How often a task wrote rows behind those of an earlier page, in all tests.
 #[cfg(test)]
 pub(in crate::driver::physical_builder) static REOPENED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static PAGE_BY_PAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `test`, on whose thread the tasks of joins write each page to chunks of its
+/// own. How many pages share a chunk, and so how many Nexts take the rows, otherwise
+/// depends on when the writer takes it.
+#[cfg(test)]
+pub(in crate::driver::physical_builder) fn page_by_page<T>(test: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PAGE_BY_PAGE.set(self.0);
+        }
+    }
+    let _restore = Restore(PAGE_BY_PAGE.replace(true));
+    test()
+}
 
 /// A page and the rows of the inputs' chunks that belong to it. Of a statement
 /// without memory to spare: the writer copies them straight into its chunk.
@@ -205,6 +228,8 @@ impl LaneWriter {
             dear: AtomicUsize::default(),
             kept: None,
             spare: Mutex::default(),
+            #[cfg(test)]
+            page_by_page: PAGE_BY_PAGE.get(),
         }
     }
 
@@ -380,6 +405,8 @@ impl Written {
     pub(super) fn room(&self) -> usize {
         match &self.failed {
             Some(_) => 0,
+            #[cfg(test)]
+            None if self.writer.page_by_page => 0,
             None => self.writer.max_chunk_size - self.rows,
         }
     }

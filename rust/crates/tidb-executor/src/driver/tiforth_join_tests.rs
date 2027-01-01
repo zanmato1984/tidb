@@ -1192,10 +1192,11 @@ fn a_join_whose_inputs_keep_columns_ends_at_every_quota() {
 /// A Projection that computes nothing above a join whose inputs keep columns has no
 /// pipe of its own. EXPLAIN ANALYZE shows it and the join as it shows those of the
 /// same rows that TiForth projects: rows, time and workers. Both have the loops of
-/// the same join without a Projection.
+/// the same join without a Projection, if no chunk has rows of several pages.
 #[test]
 fn explain_analyze_shows_a_projection_that_a_join_does_the_work_of() {
     use tiforth_sql_projection::tiforth_sql_push::hashjoin::KEEPING as JOINS;
+    use tiforth_sql_projection::tiforth_sql_push::lane_writer::page_by_page;
     // Name, rows, loops, workers.
     type Line = (String, String, Option<String>, Option<String>);
     let mut fixture = Fixture::new(&record().0);
@@ -1210,9 +1211,10 @@ fn explain_analyze_shows_a_projection_that_a_join_does_the_work_of() {
         };
         JOINS.set(0);
         let format = crate::ExplainFormat::Brief;
-        let (_, lines) =
+        let (_, lines) = page_by_page(|| {
             crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format)
-                .unwrap();
+        })
+        .unwrap();
         ctx.statement_memory().finish_statement();
         assert_eq!(JOINS.get(), keeps, "{sql}");
         let line = |line: &Vec<Datum>| {
