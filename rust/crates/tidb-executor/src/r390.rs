@@ -31,13 +31,19 @@ pub enum Rule {
     /// run reads its input to the end first (an aggregation, a build side);
     /// 0: nowhere; 2: everywhere.
     Ahead,
+    /// 2: a Projection and a HashJoin run by the simplest connection
+    /// (`tiforth_simple.rs`); 3: and its memory is charged as today; 4: and each
+    /// thread has its part of the account.
+    Simple,
+    /// How many pages a task of the simplest connection reads in its turn.
+    Pages,
 }
 
-pub const NAMES: [&str; 9] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD",
+pub const NAMES: [&str; 11] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES",
 ];
 
-static SET: LazyLock<[AtomicU8; 9]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 11]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))

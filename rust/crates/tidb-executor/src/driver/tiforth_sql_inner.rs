@@ -200,6 +200,8 @@ pub(super) struct Charges {
     pub(super) chunk: Option<Arc<tidb_memory::Tracker>>,
     /// The chunk's charge on that tracker, where the fragment opens again.
     pub(super) chunk_floor: Option<Arc<ChargeFloor>>,
+    /// #refine:#390.
+    pub(super) accounts: Vec<Arc<super::tiforth_sql_push::simple::Account>>,
 }
 
 impl Charges {
@@ -224,6 +226,7 @@ impl Charges {
             .collect();
         let first_projection = binding.first_projection();
         let mut pages = None;
+        let mut accounts = Vec::new();
         let memory = (0..stages.len())
             .map(|at| {
                 // A member with no charge of its own: over the native input
@@ -245,6 +248,13 @@ impl Charges {
                     },
                 }
                 .map_err(|e| diagnostic(statement, e))
+                .map(|charged| {
+                    let tracker = || statement.operator_tracker(i64::from(stages[at].id));
+                    let (memory, account) =
+                        super::tiforth_sql_push::simple::memory(charged, tracker);
+                    accounts.extend(account);
+                    memory
+                })
             })
             .collect::<Result<_, _>>()?;
         let chunk: Option<Arc<_>> = stages
@@ -256,6 +266,7 @@ impl Charges {
             memory,
             floors,
             chunk,
+            accounts,
         })
     }
 }

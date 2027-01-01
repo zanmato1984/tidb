@@ -28,6 +28,8 @@ pub(in crate::driver::physical_builder) mod lane_writer;
 mod pipeline_run;
 #[path = "tiforth_probe_tasks.rs"]
 pub(in crate::driver::physical_builder) mod probe_tasks;
+#[path = "tiforth_simple.rs"]
+pub(in crate::driver::physical_builder) mod simple;
 
 /// Test probe, on for the current thread: counts deliveries whose `take`
 /// still counted its demand after releasing the outlet.

@@ -1931,6 +1931,7 @@ impl Binding {
             sql_error: Default::default(),
             serial: None,
             run: None,
+            simple: None,
             output_check: OutputCheck::default(),
             boundary: Arc::default(),
             tasks: tasks.max(1),
@@ -4055,6 +4056,8 @@ struct SqlFragment {
     // `run` releases their charges.
     serial: Option<SerialRun>,
     run: Option<Run>,
+    /// #refine:#390.
+    simple: Option<tiforth_sql_push::simple::Run>,
     output_check: OutputCheck,
     // The fragment's conversions in and out, which its root reports
     // (`RouteStats::boundary`).
@@ -5322,6 +5325,7 @@ impl SqlFragment {
         if let Some(serial) = &mut self.serial {
             serial.close();
         }
+        self.simple = None;
         self.run = None;
     }
 
@@ -5329,6 +5333,10 @@ impl SqlFragment {
         // A reopen without a close.
         self.stop();
         let mut opening = self.configure(values)?;
+        let projects = self.binding.stages.iter().all(FragmentStage::is_projection);
+        if tiforth_sql_push::simple::on() && projects && self.inner.is_none() {
+            return self.start_simple(&opening);
+        }
         // One task reads only while the writer waits for its page. Several
         // are known once the first Next has read (`Self::start_planned`).
         let pipes = match self.tasks {
@@ -5406,6 +5414,35 @@ impl SqlFragment {
             self.ids,
             self.binding.output_schema.fields().len()
         );
+        Ok(())
+    }
+
+    /// #refine:#390: by the simplest connection.
+    fn start_simple(&mut self, opening: &Opening) -> Result<(), ExecError> {
+        use tiforth_sql_push::simple;
+        let pipes = self.pipes(&opening.plan, self.tasks)?;
+        let mut child = lock_read(&self.reader);
+        child.reader.open()?;
+        let reader = self.reader.clone();
+        let input = simple::Input::native(
+            child.child(),
+            move |chunk| lock_read(&reader).reader.next(chunk),
+            opening.schema.clone(),
+            opening.memory.clone(),
+        );
+        drop(child);
+        let output = simple::Output {
+            schema: self.binding.output_schema.clone(),
+            computed: self.binding.computed_outputs.clone(),
+            times: self.binding.time_outputs.clone(),
+            meta: self.meta.clone(),
+            memory: opening.memory.clone(),
+        };
+        let (statement, reported) = (self.statement.clone(), self.sql_error.clone());
+        let error = move |error| fragment_error(&statement, &reported, error);
+        let mut run = simple::Run::in_order(input, pipes, self.tasks, output, Box::new(error));
+        run.accounts = self.template()?.charges.accounts.clone();
+        self.simple = Some(run);
         Ok(())
     }
 
@@ -5543,6 +5580,9 @@ impl SqlFragment {
     }
 
     fn read_next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        if let Some(simple) = &mut self.simple {
+            return simple.next(req);
+        }
         let max_chunk_size = self.meta.max_chunk_size();
         req.grow_and_reset(max_chunk_size);
         let limit = NonZeroUsize::new(req.required_rows().max(1)).unwrap();

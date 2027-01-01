@@ -1629,6 +1629,7 @@ impl SegmentJoin {
             }
         }
         let output_rows = NonZeroUsize::new(meta.max_chunk_size()).expect("nonempty host chunks");
+        let keeps = keeps.filter(|_| !super::simple::on());
         let kept = keeps.and_then(|around| planned.kept(around));
         #[cfg(test)]
         KEEPING.set(KEEPING.get() + usize::from(kept.is_some()));
@@ -2388,6 +2389,8 @@ struct SqlHashJoin {
     meta: ExecutorMeta,
     opened: bool,
     run: Option<SegmentRun>,
+    /// #refine:#390.
+    simple: Option<super::simple::Run>,
     // The run's producer until the first Next, which starts it, as Go's
     // joins start their workers.
     producer: Option<BoxFuture<'static, Result<(), ExecError>>>,
@@ -2572,6 +2575,7 @@ impl SqlHashJoin {
             meta,
             opened: false,
             run: None,
+            simple: None,
             producer: None,
             tcp_probe: None,
             boundary: boundary.clone(),
@@ -2630,6 +2634,83 @@ impl SqlHashJoin {
         Ok(above)
     }
 
+    /// #refine:#390: by the simplest connection, for a HashJoin that roots its segment.
+    fn open_simple(&mut self, statement: &crate::StatementMemory) -> Result<(), ExecError> {
+        use super::simple;
+        let SegmentStart::Join(join) = &mut self.join else {
+            return Err(ExecError::internal("the simple run is for a HashJoin"));
+        };
+        let JoinTemplate::Hash(template) = join.template.clone() else {
+            return Err(ExecError::internal("the simple run is for a HashJoin"));
+        };
+        if self.above.is_some() {
+            return Err(ExecError::internal("the simple run has nothing above its HashJoin"));
+        }
+        join.open()?;
+        let tracker = join.tracker.clone().expect("an open join's tracker");
+        let charged = tidb_tiforth_statement::bind_page_on(statement, tracker.clone())
+            .map_err(|error| diagnostic(statement, error))?;
+        let (memory, account) = simple::memory(charged, || tracker);
+        let failed = SqlErrorSlot::default();
+        let config = join.conditions.config(&failed)?;
+        let mut failures = Vec::new();
+        let mut side = |side: usize, tasks: NonZeroUsize| {
+            let (id, pages, _) = &join.inputs[side];
+            let rows = Arc::new(SideRows {
+                id: *id,
+                key: None,
+                charge: join.read_charge.clone(),
+                charged: ChargedRows::All,
+                width: 0,
+            });
+            let mut pipes: Vec<SharedPipeOp<TiForthTypes>> = Vec::new();
+            if let Some(members) = join.sides[side].pipes(pages, statement, &rows)? {
+                pipes.extend(members.pipes);
+                pipes.push(members.pages);
+                failures.push(members.failure);
+            }
+            let filter = join.filters[side].as_ref();
+            let filter = filter.map(|filter| filter.pipe(&memory, tasks.get(), &config));
+            let filter = filter.transpose().map_err(|error| diagnostic(statement, error))?;
+            pipes.extend(filter.map(|filter| filter as SharedPipeOp<TiForthTypes>));
+            let input = match join.sides[side].reader(&rows)? {
+                SideReader::Native(reader, _) => {
+                    let next = reader.clone();
+                    let input = simple::Input::native(
+                        lock(&reader).native.reader.as_ref(),
+                        move |chunk| lock(&next).native.reader.next(chunk),
+                        pages.clone(),
+                        memory.clone(),
+                    );
+                    input
+                }
+                SideReader::Members(read) => simple::Input(Box::new(move || read.read(0, None))),
+            };
+            Ok::<_, ExecError>((input, pipes, tasks.get()))
+        };
+        let inputs = [
+            side(join.build, join.tasks.build_tasks)?,
+            side(1 - join.build, join.tasks.tasks)?,
+        ];
+        join.begin();
+        failures.push(MemberFailure::new(failed));
+        let instance = template.instance(memory.clone(), config.clone(), None);
+        let instance = instance.map_err(|error| diagnostic(statement, error))?;
+        let output = simple::Output {
+            schema: self.output_schema.clone(),
+            computed: self.computed_outputs.clone(),
+            times: Vec::new(),
+            meta: self.meta.clone(),
+            memory,
+        };
+        let statement = statement.clone();
+        let error = move |error| MemberFailure::of(&failures, &statement, error);
+        let mut run = simple::Run::join(instance, inputs, output, Box::new(error));
+        run.accounts.extend(account);
+        self.simple = Some(run);
+        Ok(())
+    }
+
     /// Opens a run on the thread in Next, if the join has one
     /// ([`SegmentStart::serial`]).
     fn open_serial(&mut self, statement: &crate::StatementMemory) -> Result<bool, ExecError> {
@@ -2685,6 +2766,9 @@ impl Executor for SqlHashJoin {
         check(&statement)?;
         self.opened = true;
         self.tcp_probe = Probe::new(&statement);
+        if super::simple::on() {
+            return self.open_simple(&statement);
+        }
         if self.open_serial(&statement)? {
             return Ok(());
         }
@@ -2805,6 +2889,9 @@ impl Executor for SqlHashJoin {
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        if let Some(simple) = &mut self.simple {
+            return simple.next(req);
+        }
         let asked = match (&self.above, &self.open_above) {
             (Some(above), Some(open)) => above.asks_below(open, req),
             _ => req.required_rows(),
@@ -2876,6 +2963,7 @@ impl Executor for SqlHashJoin {
         }
         // A producer no Next started holds the run's host.
         self.producer = None;
+        self.simple = None;
         self.run = None;
         let joined = self.reopened.as_ref().map_or(Ok(()), ReopenRounds::wait);
         self.open_above = None;
