@@ -37,13 +37,22 @@ pub enum Rule {
     Simple,
     /// How many pages a task of the simplest connection reads in its turn.
     Pages,
+    /// 2: it converts what it read only once the next task reads.
+    Apart,
+    /// 2: and it converts nothing (`Tape`).
+    Bare,
+    /// 2: one thread of its own reads for all tasks, as in the native executors.
+    Reader,
 }
 
-pub const NAMES: [&str; 11] = [
-    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES",
+/// The query that a timing program runs, for `Rule::Bare`.
+pub static QUERY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub const NAMES: [&str; 14] = [
+    "ALONE", "PROBES", "WRITER", "SHORT", "LANES", "REOPEN", "SLICE", "HELPREADS", "AHEAD", "SIMPLE", "PAGES", "APART", "BARE", "READER",
 ];
 
-static SET: LazyLock<[AtomicU8; 11]> = LazyLock::new(|| {
+static SET: LazyLock<[AtomicU8; 14]> = LazyLock::new(|| {
     NAMES.map(|name| {
         let value = std::env::var(format!("R390_{name}"));
         AtomicU8::new(value.map_or(1, |n| n.parse().expect("a small number")))

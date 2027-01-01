@@ -2677,6 +2677,7 @@ impl SqlHashJoin {
                 SideReader::Native(reader, _) => {
                     let next = reader.clone();
                     let input = simple::Input::native(
+                        ["build", "probe"][usize::from(side != join.build)],
                         lock(&reader).native.reader.as_ref(),
                         move |chunk| lock(&next).native.reader.next(chunk),
                         pages.clone(),
@@ -2684,7 +2685,7 @@ impl SqlHashJoin {
                     );
                     input
                 }
-                SideReader::Members(read) => simple::Input(Box::new(move || read.read(0, None))),
+                SideReader::Members(read) => simple::Input::Pages(Mutex::new(Box::new(move || read.read(0, None)))),
             };
             Ok::<_, ExecError>((input, pipes, tasks.get()))
         };

@@ -5425,6 +5425,7 @@ impl SqlFragment {
         child.reader.open()?;
         let reader = self.reader.clone();
         let input = simple::Input::native(
+            "input",
             child.child(),
             move |chunk| lock_read(&reader).reader.next(chunk),
             opening.schema.clone(),

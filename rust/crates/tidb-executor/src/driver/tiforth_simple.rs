@@ -161,33 +161,101 @@ fn host_failed(failed: &Failed, error: ExecError) -> ArrowError {
     ArrowError::ComputeError("the host failed".into())
 }
 
-/// The next page of an input.
-pub(in crate::driver::physical_builder) struct Input(
-    pub(in crate::driver::physical_builder) Box<
-        dyn FnMut() -> Result<Option<Page>, ExecError> + Send,
-    >,
-);
+/// What a run reads.
+pub(in crate::driver::physical_builder) enum Input {
+    Native(Native),
+    /// The pages of members of the run's segment.
+    Pages(Mutex<Box<dyn FnMut() -> Result<Option<Page>, ExecError> + Send>>),
+}
+
+/// A native child, whose pages have `schema`.
+pub(in crate::driver::physical_builder) struct Native {
+    next: Mutex<Box<dyn FnMut(&mut Chunk) -> Result<(), ExecError> + Send>>,
+    empty: Box<dyn Fn() -> Chunk + Send + Sync>,
+    types: Vec<FieldType>,
+    schema: SchemaRef,
+    memory: HostMemory,
+    tape: Option<Tape>,
+}
+
+/// Measure without conversions (`Rule::Bare`): a run hands on the pages that an
+/// earlier one of the same query converted, and the host takes its result as pages,
+/// of which it reads the number of rows.
+struct Tape {
+    key: String,
+    play: Option<Arc<Vec<Page>>>,
+    at: AtomicUsize,
+    record: Mutex<Vec<Page>>,
+}
+
+static TAPES: Mutex<Vec<(String, Arc<Vec<Page>>)>> = Mutex::new(Vec::new());
+
+fn bare() -> bool {
+    crate::r390::get(crate::r390::Rule::Bare) > 1
+}
+
+impl Tape {
+    fn of(side: &str) -> Option<Self> {
+        let key = format!("{} {side}", lock(&crate::r390::QUERY));
+        let mut tapes = lock(&TAPES);
+        tapes.retain(|(own, _)| own.split(' ').next() == key.split(' ').next());
+        let play = tapes.iter().find(|(own, _)| *own == key);
+        let play = play.map(|(_, pages)| pages.clone());
+        bare().then(|| Self {
+            key,
+            play,
+            at: AtomicUsize::new(0),
+            record: Mutex::default(),
+        })
+    }
+}
+
+/// Runs `convert`, a conversion in (0) or out (1).
+fn timed<T>(_way: usize, convert: impl FnOnce() -> T) -> T {
+    let _start = std::time::Instant::now();
+    let converted = convert();
+    // CONVERTED
+    converted
+}
 
 impl Input {
-    /// A native child, whose pages have `schema`: each chunk that `next` reads is
-    /// converted, and the next one is read into it.
     pub(in crate::driver::physical_builder) fn native(
+        side: &str,
         child: &dyn Executor,
-        mut next: impl FnMut(&mut Chunk) -> Result<(), ExecError> + Send + 'static,
+        next: impl FnMut(&mut Chunk) -> Result<(), ExecError> + Send + 'static,
         schema: SchemaRef,
         memory: HostMemory,
     ) -> Self {
-        let (mut chunk, types) = (child.new_first_chunk(), child.ret_field_types().to_vec());
-        Self(Box::new(move || {
-            next(&mut chunk)?;
-            if chunk.num_rows() == 0 {
-                return Ok(None);
-            }
-            convert_input_page(&chunk, &schema, &types, &memory, None, None)
-                .map(Some)
-                .map_err(|error| ExecError::internal(error.to_string()))
-        }))
+        let types = child.ret_field_types().to_vec();
+        let (of, first, most) = (types.clone(), child.init_cap(), child.max_chunk_size());
+        Self::Native(Native {
+            next: Mutex::new(Box::new(next)),
+            empty: Box::new(move || Chunk::new(&of, first, most)),
+            types,
+            schema,
+            memory,
+            tape: Tape::of(side),
+        })
     }
+}
+
+impl Native {
+    fn convert(&self, chunk: &Chunk) -> Result<Page, ArrowError> {
+        timed(0, || {
+            convert_input_page(chunk, &self.schema, &self.types, &self.memory, None, None)
+        })
+    }
+}
+
+/// What a task has read and not handed on.
+#[derive(Default)]
+struct Read {
+    /// By their numbers; `None`: still a chunk.
+    pages: VecDeque<(u64, Option<Page>)>,
+    /// A chunk for each page of a turn.
+    chunks: Vec<Chunk>,
+    /// How many of them are converted.
+    converted: usize,
 }
 
 #[derive(Default)]
@@ -202,15 +270,187 @@ struct Turn {
 /// Of each task, the number of the page it read last.
 type Numbers = Arc<[AtomicU64]>;
 
+/// What the thread that reads has read, by number.
+enum Fetch {
+    Chunk(Chunk),
+    Page(Page),
+}
+
+#[derive(Default)]
+struct Fetched {
+    started: bool,
+    stopped: bool,
+    /// The thread waits for room.
+    full: bool,
+    pages: VecDeque<(u64, Fetch)>,
+    end: Option<Result<(), ArrowError>>,
+    waiting: VecDeque<SharedResumer>,
+    spare: Vec<Chunk>,
+}
+
+/// One thread that reads for all tasks of a source (`Rule::Reader`), up to `room`
+/// pages ahead of them.
+struct Reader {
+    lane: LanePool,
+    room: usize,
+    fetched: Mutex<Fetched>,
+    taken: Condvar,
+}
+
+impl Reader {
+    fn stop(&self) {
+        lock(&self.fetched).stopped = true;
+        self.taken.notify_all();
+        self.lane.wait();
+    }
+}
+
 struct Source {
     turn: Mutex<Turn>,
-    input: Mutex<Input>,
-    /// Of each task, the pages that it read and has not handed on, by their numbers.
-    read: Vec<Mutex<VecDeque<(u64, Page)>>>,
-    /// How many a task reads in its turn.
+    reader: Option<Arc<Reader>>,
+    own: std::sync::Weak<Source>,
+    input: Input,
+    /// Of each task.
+    read: Vec<Mutex<Read>>,
+    /// How many pages a task reads in its turn.
     pages: usize,
+    /// A task converts what it read once the next one reads.
+    apart: bool,
     numbers: Numbers,
     failed: Failed,
+}
+
+impl Source {
+    /// Reads the page `at` of a turn; `Some(None)`: it stays in its chunk for now.
+    fn read(&self, own: &mut Read, at: usize) -> Result<Option<Option<Page>>, ArrowError> {
+        let failed = |error| host_failed(&self.failed, error);
+        let child = match &self.input {
+            Input::Native(child) => child,
+            Input::Pages(pages) => return Ok((lock(pages))().map_err(failed)?.map(Some)),
+        };
+        if let Some((tape, pages)) = (child.tape.as_ref()).and_then(|own| Some((own, own.play.as_ref()?))) {
+            return Ok(pages.get(tape.at.fetch_add(1, Relaxed)).cloned().map(Some));
+        }
+        if own.chunks.len() == at {
+            own.chunks.push((child.empty)());
+        }
+        let chunk = &mut own.chunks[at];
+        (lock(&child.next))(chunk).map_err(failed)?;
+        if let Some(tape) = &child.tape {
+            if chunk.num_rows() == 0 {
+                let pages = std::mem::take(&mut *lock(&tape.record));
+                lock(&TAPES).push((tape.key.clone(), Arc::new(pages)));
+                return Ok(None);
+            }
+            let page = child.convert(chunk)?;
+            lock(&tape.record).push(page.clone());
+            return Ok(Some(Some(page)));
+        }
+        Ok(match chunk.num_rows() {
+            0 => None,
+            _ if self.apart || self.reader.is_some() => Some(None),
+            _ => Some(Some(child.convert(chunk)?)),
+        })
+    }
+
+    /// Reads the whole input, on the thread of `reader`.
+    fn fetch(&self, reader: &Reader) {
+        let mut own = Read::default();
+        for number in 0.. {
+            let mut fetched = lock(&reader.fetched);
+            while fetched.pages.len() >= reader.room && !fetched.stopped {
+                fetched.full = true;
+                fetched = reader.taken.wait(fetched).unwrap_or_else(|own| own.into_inner());
+            }
+            fetched.full = false;
+            if fetched.stopped {
+                return;
+            }
+            own.chunks.extend(fetched.spare.pop());
+            drop(fetched);
+            let read = self.read(&mut own, 0);
+            let mut fetched = lock(&reader.fetched);
+            let end = match read {
+                Ok(Some(page)) => {
+                    let page = page.map(Fetch::Page);
+                    let page = page.unwrap_or_else(|| Fetch::Chunk(own.chunks.pop().expect("the chunk read")));
+                    fetched.pages.push_back((number, page));
+                    None
+                }
+                Ok(None) => Some(Ok(())),
+                Err(error) => Some(Err(error)),
+            };
+            let (ended, all) = (end.is_some(), fetched.waiting.len());
+            fetched.end = end;
+            let woken: Vec<_> = fetched.waiting.drain(..if ended { all } else { all.min(1) }).collect();
+            drop(fetched);
+            woken.iter().for_each(|waiting| waiting.resume());
+            if ended {
+                return;
+            }
+        }
+    }
+
+    /// The next page that the thread of `reader` read.
+    fn fetched(
+        &self,
+        reader: &Arc<Reader>,
+        ctx: &TaskContext<TiForthTypes>,
+        task: ThreadId,
+    ) -> Result<OpOutput<Batch>, ArrowError> {
+        let mut fetched = lock(&reader.fetched);
+        if !fetched.started {
+            fetched.started = true;
+            let (own, of) = (self.own.upgrade().expect("a running source"), reader.clone());
+            let started = reader.lane.submit_or_queue(move || own.fetch(&of));
+            started.map_err(|()| ArrowError::ComputeError("no thread reads".into()))?;
+        }
+        let Some((number, page)) = fetched.pages.pop_front() else {
+            if let Some(end) = &mut fetched.end {
+                return std::mem::replace(end, Ok(())).map(|()| OpOutput::Finished(None));
+            }
+            let resumer = ctx.make_resumer()?;
+            fetched.waiting.push_back(resumer.clone());
+            return Ok(OpOutput::Blocked(resumer));
+        };
+        let full = fetched.full;
+        drop(fetched);
+        if full {
+            reader.taken.notify_one();
+        }
+        self.numbers[task].store(number, Relaxed);
+        let page = match (page, &self.input) {
+            (Fetch::Page(page), _) => page,
+            (Fetch::Chunk(chunk), Input::Native(child)) => {
+                let page = child.convert(&chunk)?;
+                lock(&reader.fetched).spare.push(chunk);
+                page
+            }
+            (Fetch::Chunk(_), Input::Pages(_)) => unreachable!("pages are read as pages"),
+        };
+        Ok(OpOutput::SourcePipeHasMore(Batch::all(page)))
+    }
+
+    fn hand_on(&self, own: &mut Read, task: usize) -> Result<Option<OpOutput<Batch>>, ArrowError> {
+        let Some((number, page)) = own.pages.pop_front() else {
+            return Ok(None);
+        };
+        self.numbers[task].store(number, Relaxed);
+        let page = match (page, &self.input) {
+            (Some(page), _) => page,
+            (None, Input::Native(child)) => {
+                // The chunks of a turn are converted in the order they were read.
+                let page = child.convert(&own.chunks[own.converted])?;
+                own.converted += 1;
+                page
+            }
+            (None, Input::Pages(_)) => unreachable!("pages are read as pages"),
+        };
+        if own.pages.is_empty() {
+            own.converted = 0;
+        }
+        Ok(Some(OpOutput::SourcePipeHasMore(Batch::all(page))))
+    }
 }
 
 impl SourceOperator<TiForthTypes> for Source {
@@ -223,13 +463,11 @@ impl SourceOperator<TiForthTypes> for Source {
         ctx: &TaskContext<TiForthTypes>,
         task: ThreadId,
     ) -> Result<OpOutput<Batch>, ArrowError> {
+        if let Some(reader) = &self.reader {
+            return self.fetched(reader, ctx, task);
+        }
         let mut own = lock(&self.read[task]);
-        let hand_on = |own: &mut VecDeque<(u64, Page)>| {
-            let (number, page) = own.pop_front()?;
-            self.numbers[task].store(number, Relaxed);
-            Some(OpOutput::SourcePipeHasMore(Batch::all(page)))
-        };
-        if let Some(page) = hand_on(&mut own) {
+        if let Some(page) = self.hand_on(&mut own, task)? {
             return Ok(page);
         }
         let mut turn = lock(&self.turn);
@@ -244,20 +482,18 @@ impl SourceOperator<TiForthTypes> for Source {
         turn.reading = true;
         let mut next = turn.next;
         drop(turn);
-        let mut input = lock(&self.input);
         let mut end = Ok(false);
-        for _ in 0..self.pages {
-            match (input.0)() {
-                Ok(Some(page)) => own.push_back((next, page)),
+        for at in 0..self.pages {
+            match self.read(&mut own, at) {
+                Ok(Some(page)) => own.pages.push_back((next, page)),
                 Ok(None) => end = Ok(true),
-                Err(error) => end = Err(host_failed(&self.failed, error)),
+                Err(error) => end = Err(error),
             }
             if !matches!(end, Ok(false)) {
                 break;
             }
             next += 1;
         }
-        drop(input);
         let mut turn = lock(&self.turn);
         turn.reading = false;
         turn.ended = !matches!(end, Ok(false));
@@ -270,7 +506,8 @@ impl SourceOperator<TiForthTypes> for Source {
         drop(turn);
         woken.iter().for_each(|waiting| waiting.resume());
         end?;
-        Ok(hand_on(&mut own).unwrap_or(OpOutput::Finished(None)))
+        let page = self.hand_on(&mut own, task)?;
+        Ok(page.unwrap_or(OpOutput::Finished(None)))
     }
 }
 
@@ -298,11 +535,14 @@ struct Places {
     /// How many chunks the consumer took.
     taken: u64,
     /// Those after them.
-    chunks: VecDeque<Option<Chunk>>,
+    chunks: VecDeque<Option<Done>>,
     waiting: Vec<(u64, SharedResumer)>,
     /// Chunks to write to.
     spare: Vec<Chunk>,
 }
+
+/// A chunk of the result, and its pages where they are not converted.
+type Done = (Chunk, Vec<Page>);
 
 struct Ring {
     places: Mutex<Places>,
@@ -316,9 +556,9 @@ impl Ring {
     fn put(
         &self,
         at: u64,
-        chunk: Chunk,
+        chunk: Done,
         ctx: &TaskContext<TiForthTypes>,
-    ) -> Result<Option<(Chunk, SharedResumer)>, ArrowError> {
+    ) -> Result<Option<(Done, SharedResumer)>, ArrowError> {
         let mut places = lock(&self.places);
         if at >= places.taken + self.room {
             let resumer = ctx.make_resumer()?;
@@ -340,7 +580,7 @@ impl Ring {
     /// Swaps the next chunk, if it is there, for the columns of `req`.
     fn take(&self, req: &mut Chunk) -> bool {
         let mut places = lock(&self.places);
-        let Some(mut chunk) = places.chunks.front_mut().and_then(Option::take) else {
+        let Some((mut chunk, pages)) = places.chunks.front_mut().and_then(Option::take) else {
             return false;
         };
         places.chunks.pop_front();
@@ -358,7 +598,10 @@ impl Ring {
         woken.iter().for_each(|waiting| waiting.resume());
         req.swap_columns(&mut chunk);
         chunk.reset();
-        lock(&self.places).spare.push(chunk);
+        // Without a conversion `chunk` has no columns, and what came for it does.
+        if pages.is_empty() {
+            lock(&self.places).spare.push(chunk);
+        }
         true
     }
 }
@@ -375,6 +618,7 @@ pub(in crate::driver::physical_builder) struct Output {
 #[derive(Default)]
 struct Writing {
     chunk: Option<Chunk>,
+    pages: Vec<Page>,
     /// The place of the chunk, once nothing more goes into it.
     place: Option<u64>,
     /// The page whose rows from here on are not written.
@@ -385,6 +629,7 @@ struct Sink {
     ring: Arc<Ring>,
     output: Output,
     check: OutputCheck,
+    bare: bool,
     tasks: Vec<Mutex<Writing>>,
     /// Each page makes one chunk, in the place of the page that its task read. Else
     /// a task fills its chunk across its pages, and the chunks have no order.
@@ -412,8 +657,9 @@ impl SinkOperator<TiForthTypes> for Sink {
         loop {
             if let Some(at) = own.place {
                 let chunk = own.chunk.take().expect("a written chunk");
-                if let Some((chunk, resumer)) = self.ring.put(at, chunk, ctx)? {
-                    own.chunk = Some(chunk);
+                let done = (chunk, std::mem::take(&mut own.pages));
+                if let Some(((chunk, pages), resumer)) = self.ring.put(at, done, ctx)? {
+                    (own.chunk, own.pages) = (Some(chunk), pages);
                     return Ok(OpOutput::Blocked(resumer));
                 }
                 own.place = None;
@@ -421,9 +667,12 @@ impl SinkOperator<TiForthTypes> for Sink {
             let Some((page, from)) = own.page.take() else {
                 return Ok(OpOutput::PipeSinkNeedsMore);
             };
-            let chunk = own.chunk.get_or_insert_with(|| {
+            let mut chunk = own.chunk.take().unwrap_or_else(|| {
                 let spare = lock(&self.ring.places).spare.pop();
-                spare.unwrap_or_else(|| self.output.meta.new_first_chunk())
+                spare.unwrap_or_else(|| match self.bare {
+                    true => Chunk::new_empty_chunk(&[]),
+                    false => self.output.meta.new_first_chunk(),
+                })
             });
             let (rows, full) = (page.num_rows(), self.output.meta.max_chunk_size());
             let to = match self.numbers {
@@ -435,13 +684,21 @@ impl SinkOperator<TiForthTypes> for Sink {
                 ..PageOutput::passed(&self.output.schema, &self.output.computed)
             };
             let types = self.output.meta.ret_field_types();
-            write_selection_page(&page, from..to, columns, types, chunk, &self.check)
+            if self.bare {
+                chunk.set_num_virtual_rows(chunk.num_rows() + to - from);
+                own.pages.push(page.clone());
+            } else {
+                timed(1, || {
+                    write_selection_page(&page, from..to, columns, types, &mut chunk, &self.check)
+                })
                 .map_err(|error| host_failed(&self.failed, error))?;
+            }
             let filled = chunk.num_rows() == full;
             own.place = match &self.numbers {
                 Some(numbers) => Some(numbers[task].load(Relaxed)),
                 None => filled.then(|| self.next.fetch_add(1, Relaxed)),
             };
+            own.chunk = Some(chunk);
             if to < rows {
                 own.page = Some((page, to));
             }
@@ -544,6 +801,7 @@ pub(in crate::driver::physical_builder) struct Run {
     /// Until the run has ended.
     work: Option<Work>,
     steps: Arc<Steps>,
+    readers: Mutex<Vec<Arc<Reader>>>,
     sink: Arc<Sink>,
     consumer: Arc<Consumer>,
     pub(in crate::driver::physical_builder) accounts: Vec<Arc<Account>>,
@@ -604,6 +862,7 @@ impl Run {
             ring: Arc::new(ring),
             output,
             check: OutputCheck::default(),
+            bare: bare(),
             tasks: (0..tasks).map(|_| Mutex::default()).collect(),
             numbers: None,
             next: AtomicU64::new(0),
@@ -612,6 +871,7 @@ impl Run {
         Self {
             work: None,
             steps: Arc::default(),
+            readers: Mutex::default(),
             sink: Arc::new(sink),
             consumer,
             accounts: Vec::new(),
@@ -620,11 +880,23 @@ impl Run {
     }
 
     fn source(&self, input: Input, numbers: Numbers) -> Arc<Source> {
-        Arc::new(Source {
+        let reader = (crate::r390::get(crate::r390::Rule::Reader) > 1).then(|| {
+            Arc::new(Reader {
+                lane: LanePool::new("tidb-tiforth-simple", 1),
+                room: 2 * numbers.len(),
+                fetched: Mutex::default(),
+                taken: Condvar::new(),
+            })
+        });
+        lock(&self.readers).extend(reader.clone());
+        Arc::new_cyclic(|own| Source {
+            own: own.clone(),
+            reader,
             turn: Mutex::default(),
-            input: Mutex::new(input),
+            input,
             read: numbers.iter().map(|_| Mutex::default()).collect(),
             pages: pages(),
+            apart: crate::r390::get(crate::r390::Rule::Apart) > 1,
             numbers,
             failed: self.sink.failed.clone(),
         })
@@ -670,6 +942,7 @@ impl Drop for Run {
     /// No task reads the child once this returns.
     fn drop(&mut self) {
         self.steps.stopped.store(true, SeqCst);
+        lock(&self.readers).iter().for_each(|reader| reader.stop());
         self.work = None;
         let mut running = lock(&self.steps.running);
         while *running > 0 {
