@@ -1815,9 +1815,11 @@ fn a_hash_agg_over_a_comparison_records_its_cut() {
 }
 
 /// Projections whose native executors run workers: one segment of as many
-/// tasks, its rows, warnings and error those of the native operators.
+/// tasks, its rows, warnings, error and RU those of the native operators. Those
+/// run without workers here: native ones lose warnings now and then.
 #[test]
 fn chains_run_several_tasks() {
+    let serial = Fixture::new();
     let mut fixture = Fixture::new();
     fixture.projection_concurrency = 3.0;
     // `/` casts its integers to DECIMAL.
@@ -1826,7 +1828,10 @@ fn chains_run_several_tasks() {
         ("x, IF(x / y IS NULL, y, x)", "x > 0", "x / 0, y"),
     ] {
         for (name, layers) in shapes(lower, filter, upper) {
-            let on = fixture.parity(&name, &layers, Some(12.0));
+            let off = serial.run_layers(&layers, Some(12.0), false);
+            let on = fixture.run_layers(&layers, Some(12.0), true);
+            agree(&name, &off, &on);
+            assert_eq!(on.layers_ru(), off.layers_ru(), "{name}: RU");
             let root = layers.len() - 1;
             one_segment(&name, &on, root);
             assert_eq!(on.tasks(layer(&on, root)), 3, "{name}: {:?}", on.events);

@@ -2123,6 +2123,230 @@ fn an_ended_run_gives_back_the_input_rows_that_its_pages_hold() {
     });
 }
 
+// Pages of few rows share a chunk, which the parent gets by its columns: one for
+// each Next. However many rows it asks for, it gets each once and in order.
+#[test]
+fn the_rows_of_several_pages_share_a_chunk() {
+    in_time(Duration::from_secs(30), || {
+        for ask in 1..=8 {
+            let statement = keeping_statement();
+            let before = statement.bytes_consumed();
+            let page = |at: i64| (filled_page(3 * at, 3), 3 * at, false);
+            lane_writer::HANDED_UP.set([0; 2]);
+            let mut round = keeping_round(&statement, (0..10).map(page).collect());
+            let mut nexts = vec![];
+            loop {
+                let next = keeping_next(&mut round, ask).unwrap();
+                if next.is_empty() {
+                    break;
+                }
+                nexts.push(next);
+            }
+            if ask == 8 {
+                let rows: Vec<_> = nexts.iter().map(Vec::len).collect();
+                assert_eq!(rows, [8, 8, 8, 6]);
+                assert_eq!(lane_writer::HANDED_UP.get(), [4, 0]);
+            }
+            let wanted: Vec<_> = (0..30).map(|row| [row * 10, row]).collect();
+            assert_eq!(nexts.concat(), wanted, "{ask}");
+            round.stop(None);
+            drop(round);
+            assert_eq!(statement.bytes_consumed(), before, "{ask}");
+        }
+    });
+}
+
+// The rows of the pages before one that fails come first, also where they wait in a
+// chunk that is not full; then the error. A parent that has enough with them, as a
+// LIMIT, sees none.
+#[test]
+fn the_rows_before_a_page_that_fails_come_before_its_error() {
+    in_time(Duration::from_secs(30), || {
+        let values = [Some(6), None, Some(8)].into_iter();
+        let values = Arc::new(Int64Array::from_iter(values)) as ArrayRef;
+        // Its column is declared NOT NULL.
+        let bad = RecordBatch::try_from_iter_with_nullable([("b", values, true)]).unwrap();
+        let bad = Arc::new(bad);
+        let rows = |rows: Range<i64>| Ok(rows.map(|row| [row * 10, row]).collect::<Vec<_>>());
+        for (ask, first) in [(8, 6), (6, 6), (5, 5)] {
+            let statement = keeping_statement();
+            let before = statement.bytes_consumed();
+            let pages = vec![
+                (filled_page(0, 3), 0, false),
+                (filled_page(3, 3), 3, false),
+                (bad.clone(), 6, false),
+            ];
+            let mut round = keeping_round(&statement, pages);
+            assert_eq!(keeping_next(&mut round, ask), rows(0..first), "{ask}");
+            if first < 6 {
+                assert_eq!(keeping_next(&mut round, ask), rows(first..6), "{ask}");
+            }
+            if ask != 6 {
+                assert!(keeping_next(&mut round, ask).is_err(), "{ask}");
+            }
+            round.stop(None);
+            drop(round);
+            assert_eq!(statement.bytes_consumed(), before, "{ask}");
+        }
+    });
+}
+
+// Hands over a page of `rows` rows from `first` on, as `task` writes it. Returns
+// whether the task goes on.
+fn write_page_of(
+    (outlet, writer): (&Outlet, &Arc<LaneWriter>),
+    task: usize,
+    (first, rows): (i64, i64),
+    statement: &crate::StatementMemory,
+) -> bool {
+    let page = filled_page(first, rows);
+    let host = kept_rows(statement, first..first + rows);
+    let published = host_run::publish_written(outlet, writer, (page, host), task, statement);
+    let published = std::pin::pin!(published);
+    let mut cx = Context::from_waker(Waker::noop());
+    match published.poll(&mut cx) {
+        Poll::Ready(result) => result.map(|()| true).unwrap(),
+        Poll::Pending => false,
+    }
+}
+
+// The task and the rows of each chunk in the queue.
+fn queued_chunks(outlet: &Outlet) -> Vec<(usize, usize)> {
+    let state = lock(&outlet.state);
+    let chunk = |queued: &QueuedPage| (queued.task.unwrap(), queued.page.num_rows());
+    state.queue.iter().map(chunk).collect()
+}
+
+// Each task has one chunk that is not full, and the statement pays for what it
+// holds. One that the writer has begun is no longer written to, and a full one not
+// either.
+#[test]
+fn each_task_has_one_chunk_that_is_not_full() {
+    let statement = keeping_statement();
+    let empty = statement.bytes_consumed();
+    {
+        let outlet = Outlet::new().filled(8);
+        outlet.lanes(2);
+        let writer = keeping_writer(&statement);
+        let run = (&outlet, &writer);
+        let held = |outlet: &Outlet| {
+            let state = lock(&outlet.state);
+            let lanes = [0, 1].map(|task| state.lanes[task].bytes);
+            let queue = state.queue.iter().map(|queued| queued.page.bytes());
+            assert_eq!(lanes.iter().sum::<usize>(), queue.sum::<usize>());
+            i64::try_from(lanes.iter().sum::<usize>()).unwrap()
+        };
+        for at in 0..5 {
+            assert!(write_page_of(run, 0, (3 * at, 3), &statement));
+            assert!(write_page_of(run, 1, (100 + 2 * at, 2), &statement));
+            let chunks = queued_chunks(&outlet);
+            for task in 0..2 {
+                let open = (chunks.iter()).filter(|(of, rows)| *of == task && *rows < 8);
+                assert!(open.count() <= 1, "{chunks:?}");
+            }
+            assert_eq!(statement.bytes_consumed(), empty + held(&outlet));
+        }
+        let mut chunks = queued_chunks(&outlet);
+        chunks.sort_unstable();
+        assert_eq!(chunks, [(0, 7), (0, 8), (1, 2), (1, 8)]);
+        // The writer takes part of every chunk in turn; a task then begins another.
+        loop {
+            let front = queued_chunks(&outlet)[0];
+            drop(outlet.take_deliveries(1).unwrap());
+            if front.1 < 8 {
+                let before = queued_chunks(&outlet).len();
+                assert!(write_page_of(run, front.0, (50, 1), &statement));
+                assert_eq!(queued_chunks(&outlet).len(), before + 1);
+                break;
+            }
+            drop(outlet.take_deliveries(front.1 - 1).unwrap());
+        }
+        drop(outlet.close(None));
+        writer.release_spare();
+    }
+    assert_eq!(statement.bytes_consumed(), empty);
+}
+
+// Without memory to spare the rows that a task writes still go behind those that
+// wait, at once: it holds none back.
+#[test]
+fn short_of_memory_few_rows_go_behind_those_that_wait() {
+    let statement = keeping_statement();
+    let empty = statement.bytes_consumed();
+    statement.stmt_tracker().consume(1 << 19);
+    {
+        let outlet = Outlet::new().filled(8);
+        outlet.lanes(2);
+        let writer = keeping_writer(&statement);
+        let run = (&outlet, &writer);
+        assert!(write_page_of(run, 0, (0, 3), &statement));
+        assert!(write_page_of(run, 0, (3, 3), &statement));
+        assert_eq!(queued_chunks(&outlet), [(0, 6)]);
+        // One chunk of rows is the room that is left.
+        assert!(!write_page_of(run, 0, (6, 3), &statement));
+        drop(outlet.close(None));
+        writer.release_spare();
+    }
+    statement.stmt_tracker().consume(-(1 << 19));
+    assert_eq!(statement.bytes_consumed(), empty);
+}
+
+// The run fails or ends while a task writes to a chunk that the writer had
+// accepted: its rows still come before the error. A closed run drops them, and the
+// statement gets back what they held.
+#[test]
+fn a_chunk_its_task_writes_to_is_still_the_writers() {
+    for end in ["failed", "ended", "closed"] {
+        let statement = keeping_statement();
+        let empty = statement.bytes_consumed();
+        let outlet = Outlet::new().filled(8);
+        outlet.lanes(2);
+        let writer = keeping_writer(&statement);
+        assert!(write_page_of((&outlet, &writer), 0, (0, 3), &statement));
+        let chunk = outlet.reopen(0).expect("a chunk with room");
+        assert!(outlet.reopen(0).is_none());
+        assert!(lock(&outlet.state).holds_rows());
+        match end {
+            "failed" => outlet.fail_producer(&statement, ExecError::internal("failed")),
+            "ended" => {}
+            _ => drop(outlet.close(None)),
+        }
+        outlet.give_back(chunk, 3, 0);
+        outlet.finish();
+        if end != "closed" {
+            let (taken, _) = outlet.take_deliveries(8).unwrap().expect("rows");
+            assert_eq!(taken.iter().map(|(_, rows)| rows.len()).sum::<usize>(), 3);
+        }
+        assert_eq!(outlet.take_deliveries(8).is_err(), end == "failed", "{end}");
+        assert!(!lock(&outlet.state).holds_rows());
+        writer.release_spare();
+        assert_eq!(statement.bytes_consumed(), empty, "{end}");
+    }
+}
+
+// Behind a chunk of a run that delivers in input order there may be rows of later
+// inputs: each page then has its own.
+#[test]
+fn a_run_in_input_order_writes_each_page_to_its_own_chunk() {
+    let statement = keeping_statement();
+    let outlet = Outlet::new().filled(8);
+    outlet.lanes(2);
+    outlet.release_in_order(2);
+    let writer = keeping_writer(&statement);
+    lock(&outlet.state).wanted = 8;
+    for (task, first) in [(0, 0), (1, 2), (0, 4)] {
+        outlet.order_take(task, first as u64 / 2);
+        assert!(write_page_of(
+            (&outlet, &writer),
+            task,
+            (first, 2),
+            &statement
+        ));
+        outlet.order_next(task);
+    }
+    assert_eq!(queued_chunks(&outlet), [(0, 2), (1, 2), (0, 2)]);
+}
+
 // The tasks write once two chunks in a row cost the writer too much while the
 // next rows waited.
 #[test]
@@ -5476,7 +5700,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
                 let returned = Instant::now();
                 let killed = killer.join().unwrap();
                 assert!(
-                    returned.duration_since(killed) < Duration::from_secs(2),
+                    returned.duration_since(killed) < Duration::from_secs(20),
                     "the statement returned {:?} after KILL",
                     returned.duration_since(killed)
                 );

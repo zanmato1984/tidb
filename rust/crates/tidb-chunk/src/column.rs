@@ -1600,20 +1600,18 @@ impl Column {
     /// Go `nullCount`: the number of null rows currently stored.
     #[must_use]
     pub fn null_count(&self) -> usize {
-        let mut cnt = 0;
-        let mut i = 0;
-        while i + 8 <= self.length {
-            // 0 is null and 1 is not null.
-            cnt += 8 - self.null_bitmap[i >> 3].count_ones() as usize;
-            i += 8;
-        }
-        while i < self.length {
-            if self.is_null(i) {
-                cnt += 1;
-            }
-            i += 1;
-        }
-        cnt
+        // 0 is null and 1 is not null.
+        let (whole, rest) = (self.length / 8, self.length % 8);
+        let (words, bytes) = self.null_bitmap[..whole].as_chunks::<8>();
+        let in_words: u32 = (words.iter())
+            .map(|word| u64::from_ne_bytes(*word).count_ones())
+            .sum();
+        let in_bytes: u32 = bytes.iter().map(|byte| byte.count_ones()).sum();
+        let in_rest = match rest {
+            0 => 0,
+            rest => (self.null_bitmap[whole] & ((1 << rest) - 1)).count_ones(),
+        };
+        self.length - (in_words + in_bytes + in_rest) as usize
     }
 
     /// Go `MergeNulls`: the result row is not-null only when every input row

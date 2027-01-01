@@ -8,7 +8,7 @@ use crate::driver::physical_builder::tiforth_host_rows::ChunkColumns;
 use futures::channel::oneshot;
 use futures::future::{poll_fn, BoxFuture, FutureExt};
 use futures::task::{waker_ref, ArcWake};
-use lane_writer::{Delivery, LaneWriter};
+use lane_writer::{Delivery, LaneWriter, Written};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -224,6 +224,8 @@ pub(in crate::driver::physical_builder) fn has_spare_memory(
 /// An accepted page of a filled outlet.
 struct QueuedPage {
     page: Delivery,
+    // The sink task that handed it over.
+    task: Option<usize>,
     // The task whose `OutletLane` counts it, and the bytes counted.
     lane: Option<(usize, usize)>,
 }
@@ -247,6 +249,9 @@ struct OutletState {
     // before `queue_taken` are already taken.
     queued_rows: usize,
     queue_taken: usize,
+    // The rows of chunks that their tasks took out of the queue for a moment, to
+    // write more behind them (`Outlet::reopen`). Not in `queued_rows`.
+    reopened_rows: usize,
     // The rows the waiting writer of a filled outlet needs: a publication
     // that reaches them wakes it, one that does not leaves it waiting.
     wanted: usize,
@@ -595,6 +600,7 @@ impl OutletState {
         self.page.is_some()
             || self.remainder.is_some()
             || self.queued_rows > 0
+            || self.reopened_rows > 0
             || (self.order.as_ref()).is_some_and(|order| order.ready_slot().is_some())
     }
 
@@ -605,6 +611,55 @@ impl OutletState {
         !self.lanes.is_empty()
             && self.order.is_none()
             && !self.help.as_ref().is_some_and(|help| help.on_demand)
+    }
+
+    /// Whether sink task `task` has such room.
+    fn has_lane(&self, task: usize) -> bool {
+        self.has_lanes() && task < self.lanes.len()
+    }
+
+    /// Whether the writer waits for more rows than are queued.
+    fn is_short(&self) -> bool {
+        self.wanted > 0 && self.queued_rows < self.wanted
+    }
+
+    /// Puts `page`, of `bytes` bytes, at the end of the queue of a filled outlet.
+    /// Returns whether the writer waits for no more than is there now.
+    fn enqueue(&mut self, page: Delivery, bytes: usize, task: Option<usize>) -> bool {
+        let rows = page.num_rows();
+        let lane = task.filter(|task| self.has_lane(*task));
+        if let Some(task) = lane {
+            let lane = &mut self.lanes[task];
+            lane.written += usize::from(page.is_written());
+            lane.rows += rows;
+            lane.bytes += bytes;
+        }
+        self.queue.push_back(QueuedPage {
+            page,
+            task,
+            lane: lane.map(|task| (task, bytes)),
+        });
+        self.queued_rows += rows;
+        self.wanted > 0 && !self.is_short()
+    }
+
+    /// Whether sink task `task`, which has room of its own, may go on: while it
+    /// has some left, and always while the writer waits for more rows than are
+    /// queued: these may be only its own to bring. This check and the waker's
+    /// registration hold the lock under which the writer takes rows, or finds too
+    /// few, and then takes the wakers of the tasks concerned (`take_rows`): no wake
+    /// is lost. Nor is the writer's: it holds the lock from finding too few rows
+    /// until it waits.
+    fn poll_room(&mut self, task: usize, spare: bool, cx: &std::task::Context<'_>) -> Poll<()> {
+        let chunks = if spare { LANE_CHUNKS } else { 1 };
+        if self.is_short() || self.lanes[task].has_room(self.fill, chunks) {
+            return Poll::Ready(());
+        }
+        let waiting = &mut self.lanes[task].waiting;
+        if !waiting.iter().any(|w| w.will_wake(cx.waker())) {
+            waiting.push(cx.waker().clone());
+        }
+        Poll::Pending
     }
 
     /// The publications waiting for room of their own.
@@ -1512,41 +1567,14 @@ impl Outlet {
             let pass_tail =
                 |state: &mut OutletState| tail.then(|| state.order.as_mut()?.pass_tail()).flatten();
             if state.fill > 0 {
-                if let Some(task) =
-                    task.filter(|task| state.has_lanes() && *task < state.lanes.len())
-                {
+                if let Some(task) = task.filter(|task| state.has_lane(*task)) {
                     if let Some(page) = page.take() {
-                        state.lanes[task].written += usize::from(page.is_written());
-                        state.lanes[task].rows += rows;
-                        state.lanes[task].bytes += bytes;
-                        state.queued_rows += rows;
                         state.accepted = index;
-                        state.queue.push_back(QueuedPage {
-                            page,
-                            lane: Some((task, bytes)),
-                        });
-                        if state.wanted > 0 && state.queued_rows >= state.wanted {
+                        if state.enqueue(page, bytes, Some(task)) {
                             self.changed.notify_all();
                         }
                     }
-                    // The task goes on while it has room, and always while
-                    // the writer waits for more rows than are queued: these
-                    // may be only its own to bring. This check and the
-                    // waker's registration hold the lock under which the
-                    // writer takes rows, or finds too few, and then takes the
-                    // wakers of the tasks concerned (`take_rows`): no wake is
-                    // lost. Nor is the writer's: it holds the lock from
-                    // finding too few rows until it waits.
-                    let chunks = if spare { LANE_CHUNKS } else { 1 };
-                    let short = state.wanted > 0 && state.queued_rows < state.wanted;
-                    if short || state.lanes[task].has_room(state.fill, chunks) {
-                        return Poll::Ready(Ok(()));
-                    }
-                    let waiting = &mut state.lanes[task].waiting;
-                    if !waiting.iter().any(|w| w.will_wake(cx.waker())) {
-                        waiting.push(cx.waker().clone());
-                    }
-                    return Poll::Pending;
+                    return state.poll_room(task, spare, cx).map(Ok);
                 }
                 // Invariant without such room: a publication is accepted
                 // only while the writer waits (`wanted > 0`, set and cleared
@@ -1564,21 +1592,16 @@ impl Outlet {
                 // the waiting publishers' wakers (`take_rows`): either this
                 // publisher sees the writer waiting or the writer finds it
                 // registered, so no wake is lost.
-                if !(state.wanted > 0 && state.queued_rows < state.wanted) {
+                if !state.is_short() {
                     if !state.blocked.iter().any(|w| w.will_wake(cx.waker())) {
                         state.blocked.push(cx.waker().clone());
                     }
                     return Poll::Pending;
                 }
-                state.queue.push_back(QueuedPage {
-                    page: page.take().expect("one accepted delivery"),
-                    lane: None,
-                });
-                state.queued_rows += rows;
                 state.accepted = index;
                 // The waiting writer wakes once its rows are there; the
                 // run's end and a failure wake it on their own.
-                if state.wanted > 0 && state.queued_rows >= state.wanted {
+                if state.enqueue(page.take().expect("one accepted delivery"), bytes, task) {
                     self.changed.notify_all();
                 }
                 let next = pass_tail(&mut *state);
@@ -1611,6 +1634,87 @@ impl Outlet {
                 return Poll::Pending;
             }
             Poll::Ready(Ok(()))
+        })
+        .await
+    }
+
+    /// Takes the chunk that sink task `task` handed over last out of the queue, for
+    /// the task to write rows of its next page behind those in it, if it has room
+    /// and the writer has taken nothing of it. The task gives it back in the same
+    /// poll ([`Self::give_back`]); the writer meanwhile does without it, as without
+    /// a page that the task still writes.
+    ///
+    /// Not in a run that delivers in input order: behind the chunk there may be
+    /// rows of later inputs. Nor where a page would have to wait for the writer.
+    fn reopen(&self, task: usize) -> Option<Arc<Written>> {
+        let mut state = lock(&self.state);
+        let accepts = state.has_lane(task) || state.is_short();
+        if state.fill == 0 || state.order.is_some() || !accepts || !state.accepts_work() {
+            return None;
+        }
+        let at = (state.queue.iter()).rposition(|queued| queued.task == Some(task))?;
+        if at == 0 && state.queue_taken > 0 {
+            return None;
+        }
+        match &mut state.queue[at].page {
+            Delivery::Written(last) if last.room() > 0 => Arc::get_mut(last)?,
+            _ => return None,
+        };
+        let queued = state.queue.remove(at)?;
+        let rows = queued.page.num_rows();
+        if let Some((task, bytes)) = queued.lane {
+            let lane = &mut state.lanes[task];
+            lane.rows -= rows;
+            lane.bytes -= bytes;
+            lane.written -= 1;
+        }
+        state.queued_rows -= rows;
+        state.reopened_rows += rows;
+        #[cfg(test)]
+        lane_writer::REOPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match queued.page {
+            Delivery::Written(last) => Some(last),
+            _ => unreachable!("a written chunk"),
+        }
+    }
+
+    /// `chunk`, which had `had` rows when [`Self::reopen`] gave it to sink task
+    /// `task`, goes back to the writer with those it has now. Also after a failure
+    /// of the run: the writer had accepted its rows before.
+    fn give_back(&self, chunk: Arc<Written>, had: usize, task: usize) {
+        let chunk = Delivery::Written(chunk);
+        let bytes = chunk.bytes();
+        let mut state = lock(&self.state);
+        state.reopened_rows -= had;
+        if state.closed {
+            // Not under the lock: it gives its bytes back to the statement.
+            drop(state);
+            drop(chunk);
+            return;
+        }
+        if state.enqueue(chunk, bytes, Some(task)) {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Sink task `task` gave a chunk back: it goes on as after a publication.
+    async fn wait_for_room(
+        &self,
+        task: usize,
+        statement: &crate::StatementMemory,
+    ) -> Result<(), ExecError> {
+        poll_fn(|cx| {
+            // Read with no lock held, as in `publish_from`.
+            let spare = has_spare_memory(statement);
+            let mut state = lock(&self.state);
+            if !state.accepts_work() {
+                drop(state);
+                return Poll::Ready(self.check_producer());
+            }
+            match state.has_lane(task) {
+                true => state.poll_room(task, spare, cx).map(Ok),
+                false => Poll::Ready(Ok(())),
+            }
         })
         .await
     }
@@ -1802,9 +1906,10 @@ impl Outlet {
             let start = state.queue_taken;
             let first = state.queue.front().expect("queued rows");
             // A written chunk that no longer fits goes to the next Next whole,
-            // by its columns; a native join returns short chunks as well.
-            if !pages.is_empty() && first.page.is_written() && first.page.num_rows() - start > left
-            {
+            // by its columns; a native join returns short chunks as well. One that
+            // could not be written fails its Next, without rows before it.
+            let fits = first.page.num_rows() - start <= left && !first.page.has_failed();
+            if !pages.is_empty() && first.page.is_written() && !fits {
                 rows -= left;
                 break;
             }

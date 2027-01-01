@@ -2029,3 +2029,19 @@ fn batch_appends_match_row_appends() {
     each.append_int64(i64::from_ne_bytes([1; 8]));
     assert_eq!(frozen, each);
 }
+
+/// The NULLs are counted whole words, then whole bytes, then bits at a time.
+#[test]
+fn null_count_of_every_length() {
+    let mut col = Column::new_fixed_len_column(8, 4);
+    let mut nulls = 0;
+    for row in 0..300_i64 {
+        assert_eq!(col.null_count(), nulls, "{row} rows");
+        if row % 7 < 3 || (64..140).contains(&row) {
+            col.append_null();
+            nulls += 1;
+        } else {
+            col.append_int64(row);
+        }
+    }
+}

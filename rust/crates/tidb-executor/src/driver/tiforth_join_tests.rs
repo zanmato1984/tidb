@@ -1313,9 +1313,12 @@ fn some_pages(rows: usize) -> [usize; 8] {
 }
 
 /// Whichever pages a join goes from one probe task to all or back after, also when
-/// other tasks have met the end of its input, it answers the same.
+/// other tasks have met the end of its input, it answers the same. What a task wrote
+/// to a chunk that is not full reaches the parent whether it goes on, rests or ends.
 #[test]
 fn a_join_whose_probe_tasks_change_answers_the_same() {
+    use tiforth_sql_projection::tiforth_sql_push::lane_writer::REOPENED;
+    let before = REOPENED.load(Ordering::SeqCst);
     with_resting_tasks(|| {
         let mut fixture = Fixture::new(&record().0);
         fixture.add_wide();
@@ -1334,6 +1337,7 @@ fn a_join_whose_probe_tasks_change_answers_the_same() {
             });
         }
     });
+    assert!(REOPENED.load(Ordering::SeqCst) > before);
 }
 
 /// So it does from disk; and it ends, holding nothing ([`Fixture::run`]), where the

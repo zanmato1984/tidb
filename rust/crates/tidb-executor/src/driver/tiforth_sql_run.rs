@@ -1621,8 +1621,10 @@ impl<T> NativeInput<T> {
 }
 
 /// Hands the rows of `page` to the writer, on a thread of sink task `task`:
-/// written by `lanes` a chunk at a time, the next once there is room for it, if
-/// the statement has memory to spare; else as the page, where that is not more.
+/// written by `lanes` a chunk at a time, first to the end of the last one that
+/// still waits for the writer and is not full, and the next once there is room for
+/// it. If the statement has no memory to spare they go as the page, where that is
+/// not more.
 pub(super) async fn publish_written(
     outlet: &Outlet,
     lanes: &Arc<LaneWriter>,
@@ -1639,8 +1641,24 @@ pub(super) async fn publish_written(
                 .await;
         }
     }
-    let mut runs = lanes.chunks(page.num_rows()).peekable();
+    let mut first = 0;
+    let last = (page.num_rows() > 0).then(|| outlet.reopen(task));
+    if let Some(mut last) = last.flatten() {
+        let had = last.rows();
+        let rows = page.num_rows().min(last.room());
+        // If this fails the same rows fail below, behind this chunk.
+        let more = Arc::get_mut(&mut last).expect("a chunk of its task alone");
+        first = more.append(&page, 0..rows, &host).map_or(0, |()| rows);
+        outlet.give_back(last, had, task);
+    }
+    let mut runs = lanes.chunks(first..page.num_rows()).peekable();
     let mut page = Some((page, host));
+    if first > 0 {
+        if runs.peek().is_none() {
+            page = None;
+        }
+        outlet.wait_for_room(task, statement).await?;
+    }
     while let Some(rows) = runs.next() {
         let (batch, host) = page.as_ref().expect("rows of the page");
         let written = lanes.write(batch, rows, host);

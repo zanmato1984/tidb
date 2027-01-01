@@ -1,7 +1,9 @@
 //! The rows of a run of several tasks, written in TiDB's form by the tasks
 //! (#refine:#346). The run's one writer otherwise writes every row, so the
 //! tasks of a join with wide rows wait for it. Native workers fill the chunks
-//! they hand up as well.
+//! they hand up as well: as theirs, a chunk takes the rows of page after page
+//! until it is full. It is the writer's all the same from its first row on, which
+//! takes it as it is when it needs it (`Outlet::reopen`): no task holds rows back.
 
 use super::*;
 use crate::driver::physical_builder::tiforth_host_rows::append_column;
@@ -72,6 +74,11 @@ impl Delivery {
         matches!(self, Self::Written(_))
     }
 
+    /// Whether its rows could not be written: the Next that takes it fails.
+    pub(super) fn has_failed(&self) -> bool {
+        matches!(self, Self::Written(written) if written.failed.is_some())
+    }
+
     /// The page of a run without a [`LaneWriter`].
     pub(super) fn into_page(self) -> Page {
         match self {
@@ -139,6 +146,10 @@ thread_local! {
         const { std::cell::Cell::new([0; 2]) };
 }
 
+/// How often a task wrote rows behind those of an earlier page, in all tests.
+#[cfg(test)]
+pub(in crate::driver::physical_builder) static REOPENED: AtomicUsize = AtomicUsize::new(0);
+
 /// A page and the rows of the inputs' chunks that belong to it. Of a statement
 /// without memory to spare: the writer copies them straight into its chunk.
 pub(super) struct KeptPage {
@@ -162,11 +173,11 @@ impl KeptPage {
     }
 }
 
-/// Rows of one page as a task wrote them.
+/// Rows of one page or several as a task wrote them.
 pub(super) struct Written {
     chunk: Mutex<Chunk>,
     /// Why they could not be written, which fails the Next that takes them.
-    failed: Mutex<Option<ExecError>>,
+    failed: Option<ExecError>,
     rows: usize,
     charged: i64,
     writer: Arc<LaneWriter>,
@@ -312,53 +323,35 @@ impl LaneWriter {
         }
     }
 
-    /// `rows` rows in runs of one chunk.
-    pub(super) fn chunks(&self, rows: usize) -> impl Iterator<Item = Range<usize>> {
+    /// `rows` in runs of one chunk.
+    pub(super) fn chunks(&self, rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
         let chunk = self.max_chunk_size;
-        (0..rows)
-            .step_by(chunk)
-            .map(move |first| first..rows.min(first + chunk))
+        (rows.clone().step_by(chunk)).map(move |first| first..rows.end.min(first + chunk))
     }
 
     /// The rows `rows` of `page`, whose columns that the inputs kept are in
-    /// `host`, written. If that fails, the statement fails only once the writer
-    /// takes these rows, after those before them: given them as a page it finds the
-    /// error itself, which it cannot without the kept columns.
+    /// `host`, written to a chunk of their own. If that fails, the statement fails
+    /// only once the writer takes these rows, after those before them.
     pub(super) fn write(
         self: &Arc<Self>,
         page: &RecordBatch,
         rows: Range<usize>,
         host: &HostPage,
     ) -> Delivery {
-        let (mut chunk, held) = lock(&self.spare).pop().unwrap_or_else(|| {
+        let (chunk, charged) = lock(&self.spare).pop().unwrap_or_else(|| {
             let chunk = Chunk::new(&self.types, rows.len(), self.max_chunk_size);
             (chunk, 0)
         });
-        let written = match &self.kept {
-            Some(kept) => self.write_kept(kept, page, rows.clone(), host, &mut chunk),
-            None => write_page(
-                page,
-                rows.clone(),
-                PageOutput::passed(&self.schema, &self.computed),
-                &self.types,
-                &mut chunk,
-                &self.check,
-                &self.boundary,
-            ),
-        };
-        let charged = chunk.memory_usage();
-        self.tracker.consume(charged - held);
-        let failed = written.err();
-        let is_page = failed.is_some() && self.kept.is_none();
-        let written = Written {
+        let mut written = Written {
             chunk: Mutex::new(chunk),
-            failed: Mutex::new(failed),
-            rows: rows.len(),
+            failed: None,
+            rows: 0,
             charged,
             writer: self.clone(),
         };
-        if is_page {
-            return Delivery::Page(Arc::new(page.slice(rows.start, rows.len())));
+        let count = rows.len();
+        if let Err(error) = written.append(page, rows, host) {
+            (written.failed, written.rows) = (Some(error), count);
         }
         Delivery::Written(Arc::new(written))
     }
@@ -379,6 +372,49 @@ impl Drop for LaneWriter {
 }
 
 impl Written {
+    pub(super) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// How many rows more it takes.
+    pub(super) fn room(&self) -> usize {
+        match &self.failed {
+            Some(_) => 0,
+            None => self.writer.max_chunk_size - self.rows,
+        }
+    }
+
+    /// The rows `rows` of `page`, as [`LaneWriter::write`], behind its own. If that
+    /// fails it keeps those it had.
+    pub(super) fn append(
+        &mut self,
+        page: &RecordBatch,
+        rows: Range<usize>,
+        host: &HostPage,
+    ) -> Result<(), ExecError> {
+        let chunk = (self.chunk.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (writer, count) = (&self.writer, rows.len());
+        let written = match &writer.kept {
+            Some(kept) => writer.write_kept(kept, page, rows, host, chunk),
+            None => write_page(
+                page,
+                rows,
+                PageOutput::passed(&writer.schema, &writer.computed),
+                &writer.types,
+                chunk,
+                &writer.check,
+                &writer.boundary,
+            ),
+        };
+        match written {
+            Ok(()) => self.rows += count,
+            Err(_) => chunk.truncate_to(self.rows),
+        }
+        let held = std::mem::replace(&mut self.charged, chunk.memory_usage());
+        writer.tracker.consume(self.charged - held);
+        written
+    }
+
     /// Its rows `rows` go to `req`: all of them into an empty one by its
     /// columns, as the chunks of native workers.
     pub(super) fn hand_up(&self, rows: Range<usize>, req: &mut Chunk) -> Result<(), ExecError> {
@@ -386,8 +422,8 @@ impl Written {
         if self.writer.kept.is_some() {
             HANDED_UP.set([HANDED_UP.get()[0] + 1, HANDED_UP.get()[1]]);
         }
-        if let Some(error) = lock(&self.failed).take() {
-            return Err(error);
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
         }
         let mut chunk = lock(&self.chunk);
         if req.num_rows() == 0 && rows == (0..self.rows) {
