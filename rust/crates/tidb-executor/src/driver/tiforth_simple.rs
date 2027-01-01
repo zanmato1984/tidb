@@ -589,6 +589,21 @@ impl Source {
             Input::Pages(pages) => return Ok((lock(pages))().map_err(failed)?.map(Some)),
         };
         if let Some((tape, pages)) = (child.tape.as_ref()).and_then(|own| Some((own, own.play.as_ref()?))) {
+            // The child is read as in any run; only its conversion is left out.
+            if crate::r390::get(crate::r390::Rule::Bare) > 2 {
+                let mut before = 0;
+                match own.chunks.get(at) {
+                    Some(chunk) => before = held(&self.charged, chunk),
+                    None => own.chunks.push((child.empty)()),
+                }
+                let chunk = &mut own.chunks[at];
+                (lock(&child.next))(chunk).map_err(failed)?;
+                charge(&self.charged, chunk, before).map_err(failed)?;
+                self.charged.as_ref().map_or(Ok(()), |own| own.page()).map_err(failed)?;
+                let page = (chunk.num_rows() > 0).then(|| pages[tape.at.fetch_add(1, Relaxed)].clone());
+                assert!(page.as_ref().is_none_or(|page| page.num_rows() == chunk.num_rows()), "another page");
+                return Ok(page.map(Some));
+            }
             if self.charged.as_ref().is_some_and(|own| !own.pages) {
                 let new = own.model.is_none();
                 let model = own.model.get_or_insert_with(|| (child.empty)());

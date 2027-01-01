@@ -39,7 +39,7 @@ pub enum Rule {
     Pages,
     /// 2: it converts what it read only once the next task reads.
     Apart,
-    /// 2: and it converts nothing (`Tape`).
+    /// 2: and it converts nothing (`Tape`), nor reads its child; 3: it reads it.
     Bare,
     /// 2: one thread of its own reads for all tasks, as in the native executors.
     Reader,
