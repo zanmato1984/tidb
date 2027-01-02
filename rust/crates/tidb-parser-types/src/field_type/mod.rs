@@ -18,16 +18,16 @@ mod json;
 mod memory;
 mod names;
 
-pub use tidb_charset::CharsetName;
-use tidb_mysql::types as mysql;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::EvalType;
-use tidb_charset::{Charset, Collation};
-use tidb_goruntime::GoString;
 use tidb_mysql::consts::{MaxDecimalScale, MaxDecimalWidth};
-use tidb_parser_format::output_format;
+use tidb_mysql::types as mysql;
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
+pub use tidb_charset::CharsetName;
+use tidb_charset::{Charset, Collation};
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::GoString;
+use tidb_parser_format::output_format;
 
 pub use builder::FieldTypeBuilder;
 pub use names::{str_to_type, type_str, type_to_str, GeometryType};
@@ -463,6 +463,12 @@ pub struct FieldType {
     /// A variant of `code` with the same value representation, 0 for none.
     /// For `TypeGeometry` it is a [`GeometryType`].
     subtype: u8,
+    // See `holds_year`. Go has no such field, so `==` does not read it.
+    holds_year: bool,
+    // See `holds_unsigned`, which `==` does not read either.
+    holds_unsigned: bool,
+    // See `holds_null`, which `==` does not read either.
+    holds_null: bool,
 }
 
 impl PartialEq for FieldType {
@@ -529,6 +535,9 @@ impl FieldType {
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
             subtype: 0,
+            holds_year: false,
+            holds_unsigned: false,
+            holds_null: false,
         }
     }
 
@@ -547,6 +556,9 @@ impl FieldType {
             elems_is_binary_literal: GoSharedSlice::default(),
             array: false,
             subtype: 0,
+            holds_year: false,
+            holds_unsigned: false,
+            holds_null: false,
         }
     }
 
@@ -839,6 +851,44 @@ impl FieldType {
     /// Returns whether this metadata carries the ARRAY marker.
     pub const fn is_array(&self) -> bool {
         self.array
+    }
+
+    /// Whether this is a TINYINT with the values of a YEAR too: `AggFieldType`
+    /// merges the two into a TINYINT, and a chunk stores 2024 in it.
+    pub const fn holds_year(&self) -> bool {
+        self.holds_year && matches!(self.code, FieldTypeCode::Tiny)
+    }
+
+    /// See [`Self::holds_year`].
+    pub const fn set_holds_year(&mut self) {
+        self.holds_year = true;
+    }
+
+    /// Whether this is a signed integer with the values of an UNSIGNED one:
+    /// `lead` drops the UNSIGNED of a result that is never NULL, and a chunk
+    /// stores 4000000000 in that INT.
+    pub const fn holds_unsigned(&self) -> bool {
+        use FieldTypeCode::{Int24, Long, Short, Tiny};
+        self.holds_unsigned
+            && !self.is_unsigned()
+            && matches!(self.code, Tiny | Short | Int24 | Long)
+    }
+
+    /// See [`Self::holds_unsigned`].
+    pub const fn set_holds_unsigned(&mut self) {
+        self.holds_unsigned = true;
+    }
+
+    /// Whether a value can be NULL though the type may say NOT NULL: `@v` has
+    /// the type of the value the plan last assigned to it, and is NULL when
+    /// no row assigned it.
+    pub const fn holds_null(&self) -> bool {
+        self.holds_null
+    }
+
+    /// See [`Self::holds_null`].
+    pub const fn set_holds_null(&mut self) {
+        self.holds_null = true;
     }
 
     /// Returns a cloned element type when this is ARRAY metadata.
@@ -1363,10 +1413,10 @@ impl fmt::Display for FieldType {
 
 #[cfg(test)]
 mod tests {
-    use tidb_charset::{Charset, Collation};
-    use tidb_goruntime::GoString;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use tidb_charset::{Charset, Collation};
+    use tidb_goruntime::GoString;
 
     use super::{
         FieldType, FieldTypeCode, FieldTypeFlags, 
@@ -1455,10 +1505,7 @@ mod tests {
         assert_eq!(ft.collation_name(), "BINARY");
         assert_eq!(ft.collation(), Collation::Utf8Mb4Bin);
         assert!(!ft.is_binary_string());
-        assert_eq!(
-            ft.collation(),
-            Collation::Utf8Mb4Bin
-        );
+        assert_eq!(ft.collation(), Collation::Utf8Mb4Bin);
     }
 
     #[test]

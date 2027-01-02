@@ -15,11 +15,14 @@
 //! Random-access AES-CTR layer from `pkg/util/encrypt/aes_layer.go`.
 
 use super::aes::{AesCipher, CtrStream, AES_BLOCK_SIZE};
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Arc;
 use tidb_layered_io::{CloseWrite, ReadAt, ReadAtResult};
 
-const DEFAULT_ENCRYPT_BLOCK_SIZE: i64 = 1024;
+/// Native default writer or reader buffer capacity.
+pub const DEFAULT_ENCRYPT_BLOCK_SIZE: i64 = 1024;
 
 /// AES-CTR key, nonce, and random-access block geometry.
 #[derive(Clone)]
@@ -82,6 +85,23 @@ impl CtrCipher {
 
     fn counter(&self, block_index: u64) -> u128 {
         (u128::from(self.nonce) << 64) | u128::from(block_index)
+    }
+
+    #[cfg(unix)]
+    fn can_read_file_block_in_place(&self, bytes: usize) -> bool {
+        self.encrypt_block_size == DEFAULT_ENCRYPT_BLOCK_SIZE
+            && bytes == DEFAULT_ENCRYPT_BLOCK_SIZE as usize
+    }
+
+    /// Additional scratch for an aligned FileReader request of this size.
+    /// The caller must supply each destination and its aligned file offset.
+    #[cfg(unix)]
+    pub fn aligned_file_read_scratch_bytes(&self, bytes: usize) -> usize {
+        if self.can_read_file_block_in_place(bytes) {
+            0
+        } else {
+            self.encrypt_block_size as usize
+        }
     }
 }
 
@@ -296,6 +316,56 @@ where
             block_offset = 0;
         }
         ReadAtResult::ok(total)
+    }
+}
+
+/// Positional decryption of a sealed native file. The default aligned block
+/// can be read directly into the caller's buffer.
+#[cfg(unix)]
+pub struct FileReader<'a>(Reader<&'a File>);
+
+#[cfg(unix)]
+impl<'a> FileReader<'a> {
+    /// Creates a reader for a sealed file using its original cipher.
+    pub fn new(file: &'a File, cipher: &CtrCipher) -> Self {
+        Self(Reader::new(file, cipher))
+    }
+}
+
+#[cfg(unix)]
+impl ReadAt for FileReader<'_> {
+    fn read_at(&self, destination: &mut [u8], offset: i64) -> ReadAtResult {
+        let cipher = &self.0.cipher;
+        if !cipher.can_read_file_block_in_place(destination.len())
+            || offset < 0
+            || offset % DEFAULT_ENCRYPT_BLOCK_SIZE != 0
+        {
+            return self.0.read_at(destination, offset);
+        }
+
+        // A short native File read carries EOF. Keep trying its suffix in
+        // the same destination until the aligned block is full or the
+        // next read confirms EOF or fails, as the generic reader does.
+        let mut total = 0;
+        let error = loop {
+            let result = self
+                .0
+                .underlying
+                .read_at(&mut destination[total..], offset.wrapping_add(total as i64));
+            if let Some(error) = result.error {
+                if result.n == 0 || !error.is_eof() {
+                    break Some(error);
+                }
+            }
+            total += result.n;
+            if total == destination.len() {
+                break None;
+            }
+        };
+        let counter = (offset / DEFAULT_ENCRYPT_BLOCK_SIZE).wrapping_mul(cipher.aes_block_count);
+        CtrStream::new(cipher.block.as_ref(), cipher.counter(counter as u64))
+            .xor_key_stream(&mut destination[..total]);
+        ReadAtResult { n: total, error }
     }
 }
 

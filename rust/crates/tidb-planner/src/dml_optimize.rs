@@ -356,7 +356,9 @@ fn build(
     // read (`StmtCtx.ColRefFromUpdatePlan`).
     let do_optimize = |builder: &PlanBuilder<'_, tidb_infoschema::PlannerCatalog>, plan, flags, update_refs: &_| {
         ctx.set_block_as_names(builder.statement_block_as_names());
-        parts.do_optimize_with_update_refs(plan, flags, update_refs).map(|(_, physical, _)| physical)
+        parts
+            .do_optimize_with_update_refs(plan, flags, update_refs, true)
+            .map(|(_, physical, _)| physical)
     };
     let pessimistic = ctx.pessimistic_transaction();
     let built = crate::statement_plan::timed_build(ctx, || {
@@ -411,7 +413,9 @@ fn build_insert(parts: &BuilderParts<'_>, insert: &tidb_ast::InsertStmt) -> Resu
                             .order_aware_join_reorder
                             .store(true, std::sync::atomic::Ordering::Release);
                     }
-                    parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
+                    parts
+                        .do_optimize_with_update_refs(logical, opt_flag, &Default::default(), true)
+                        .map(|(_, physical, _)| physical)
                 },
                 |target, on_duplicate_columns| {
                     let spec = FkPlanSpec {

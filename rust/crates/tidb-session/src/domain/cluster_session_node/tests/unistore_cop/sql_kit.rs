@@ -308,7 +308,8 @@ impl Drop for OldCollations {
 /// `=> ERR code message`; one without an answer line succeeds. A
 /// `=> NEXTGEN ` line gives the answer of Go's NextGen build where it is
 /// another one (`OK` for success). Timestamps in an error's text are not
-/// compared. The statement `last message` gives the OK packet's text of the
+/// compared. A `=> TIFORTH ` line gives the answer with TiForth on where it is
+/// another one. The statement `last message` gives the OK packet's text of the
 /// statement before it. The statement `tiflash replica T` gives table T an available
 /// TiFlash replica, on a store with a mock TiFlash node. A section that starts
 /// with the statement `old collations` runs with new collations off.
@@ -339,10 +340,21 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
             super::mpp_execution::replica_available(&stack, &mut tk, table);
             continue;
         }
-        let mut expected = lines.next_if(|line| line.starts_with("=> ") && !line.starts_with("=> NEXTGEN ")).map(str::to_owned);
+        let of_go = |line: &&str| {
+            line.starts_with("=> ")
+                && !line.starts_with("=> NEXTGEN ")
+                && !line.starts_with("=> TIFORTH ")
+        };
+        let mut expected = lines.next_if(of_go).map(str::to_owned);
         if let Some(next_gen) = lines.next_if(|line| line.starts_with("=> NEXTGEN ")) {
             if tidb_config_kerneltype::is_next_gen() {
                 expected = Some(next_gen.replacen("NEXTGEN ", "", 1)).filter(|answer| answer != "=> OK");
+            }
+        }
+        if let Some(tiforth) = lines.next_if(|line| line.starts_with("=> TIFORTH ")) {
+            if tidb_expr::plans_tiforth_calls() {
+                expected =
+                    Some(tiforth.replacen("TIFORTH ", "", 1)).filter(|answer| answer != "=> OK");
             }
         }
         let expected = expected.as_deref();
@@ -351,7 +363,9 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
         } else if sql == "last message" {
             tk.statement_message().to_owned()
         } else {
-            mask_timestamps(&answer(&mut tk, sql))
+            // An error carries raw bytes as escapes; the recorder wrote U+FFFD.
+            let got = mask_timestamps(&answer(&mut tk, sql));
+            tidb_goruntime::decode_go_utf8_lossy(tidb_hack::raw_bytes::str_to_bytes(&got).as_ref())
         };
         let same = match expected {
             Some(expected) if expected.starts_with("=> RS ") => {
@@ -364,6 +378,10 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
                 rows(&expected["=> RS ".len()..]) == rows(&got)
             }
             Some(expected) if expected.starts_with("=> ROWS ") => expected["=> ROWS ".len()..] == got,
+            // Go panicked: the message is the Go runtime's.
+            Some(expected) if expected.starts_with("=> ERR 1105 runtime error: ") => {
+                got.starts_with("ERR 1105 ")
+            }
             Some(expected) => expected[3..] == got,
             None => !got.starts_with("ERR "),
         };

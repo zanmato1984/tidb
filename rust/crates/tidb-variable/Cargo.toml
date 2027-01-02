@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Go pkg/sessionctx/variable for the TiDB Rust rewrite."
 
+[features]
+# Test support: `StatementMemory::with_tiforth_enabled`.
+test-util = []
+
 [dependencies]
 tidb-size = { path = "../tidb-size" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }

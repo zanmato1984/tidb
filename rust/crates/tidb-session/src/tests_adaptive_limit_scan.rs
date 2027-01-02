@@ -18,7 +18,7 @@
 //! the baseline's) has no Rust request hook and is not ported.
 
 use crate::testkit::TestKit;
-use crate::tests_support::rows_of;
+use crate::tests_support::{ran_natively, rows_of};
 
 fn sorted_rows_of(tk: &mut TestKit, sql: &str) -> Vec<String> {
     let mut rows = rows_of(tk, sql);
@@ -44,6 +44,11 @@ fn join_adaptive_counters(analyze: &str) -> [u64; 6] {
 /// Go `TestAdaptiveLimitExecution`.
 #[test]
 fn test_adaptive_limit_execution() {
+    // A TiForth Limit does not drive the adaptive scan yet, so only the
+    // native one is tested. With TiForth on it reads more, never other rows.
+    if ran_natively("tests_adaptive_limit_scan::test_adaptive_limit_execution") {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec(
         "create table adaptive_outer (
@@ -165,6 +170,11 @@ fn test_adaptive_limit_execution() {
 /// Go `TestAdaptiveLimitSingleReadIndexJoin`.
 #[test]
 fn test_adaptive_limit_single_read_index_join() {
+    // A TiForth Limit does not drive the adaptive scan yet, so only the
+    // native one is tested. With TiForth on it reads more, never other rows.
+    if ran_natively("tests_adaptive_limit_scan::test_adaptive_limit_single_read_index_join") {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec(
         "create table adaptive_single_outer (
@@ -356,6 +366,12 @@ fn outer_only_adaptive_stats(analyze: &str) -> Vec<(u64, u64)> {
 /// Go `TestAdaptiveLimitDirectIndexLookUpExecution`.
 #[test]
 fn test_adaptive_limit_direct_index_look_up_execution() {
+    // A TiForth Limit does not drive the adaptive scan yet, so only the
+    // native one is tested. With TiForth on it reads more, never other rows.
+    if ran_natively("tests_adaptive_limit_scan::test_adaptive_limit_direct_index_look_up_execution")
+    {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec(
         "create table adaptive_direct_lookup (

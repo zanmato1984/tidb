@@ -7,4 +7,8 @@ disallowed-types = [
     { path = "std::sync::RwLock", reason = "use tidb_goruntime::sync::RwLock (goroutine-aware)" },
     { path = "std::sync::Condvar", reason = "use tidb_goruntime::sync::Condvar (goroutine-aware)" },
     { path = "std::sync::Barrier", reason = "use tidb_goruntime::sync::Barrier (goroutine-aware)" },
+    { path = "tiforth_memory::EngineSpace", reason = "Use SiteId::host for host allocations and named TiForth sites for observations." },
+]
+disallowed-methods = [
+    { path = "tiforth_memory::SiteId::engine", reason = "Use SiteId::host for host allocations and named TiForth sites for observations." },
 ]

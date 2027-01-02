@@ -807,6 +807,16 @@ impl Tracker {
         self.bytes_limit.load(SeqCst)
     }
 
+    /// The soft byte limit, 80% of the hard one; `<= 0` means none. A
+    /// consume whose `consumed + released` reaches it runs the soft-limit
+    /// action.
+    pub fn get_bytes_soft_limit(&self) -> i64 {
+        match self.get_bytes_limit() {
+            hard if hard > 0 => (hard as f64 * SOFT_SCALE) as i64,
+            none => none,
+        }
+    }
+
     /// Whether consumption reached the hard limit (Go `CheckExceed`).
     pub fn check_exceed(&self) -> bool {
         let hard = self.get_bytes_limit();
@@ -969,7 +979,7 @@ impl Tracker {
     /// moment reaches the operator at its next consumption or check instead
     /// of unwinding the tree change.
     fn account(self: &Arc<Self>, bs: i64) {
-        let _ = self.consume_inner(bs, true);
+        let _ = self.consume_inner(bs, true, None);
     }
 
     /// Consumes (or, negative, releases) memory, bubbling through every
@@ -979,7 +989,7 @@ impl Tracker {
     /// whose quota action kills the statement.
     #[must_use = "a positive consumption reports the statement's kill, as Go's Consume panics"]
     pub fn consume(self: &Arc<Self>, bs: i64) -> Result<(), crate::KillStop> {
-        match self.consume_inner(bs, true) {
+        match self.consume_inner(bs, true, None) {
             Consumed::Killed(error) => Err(error),
             Consumed::Accounted { .. } => Ok(()),
         }
@@ -993,15 +1003,42 @@ impl Tracker {
     /// and configured tracker actions remain identical to [`Self::consume`].
     #[must_use]
     pub fn consume_and_check_exceed(self: &Arc<Self>, bs: i64) -> bool {
-        match self.consume_inner(bs, true) {
+        match self.consume_inner(bs, true, None) {
             Consumed::Killed(_) => false,
             Consumed::Accounted { hard_limit_reached } => hard_limit_reached,
         }
     }
 
+    /// Consumes bytes like [`Self::consume`], unless `session`, an ancestor,
+    /// would reach its hard limit with them. It then returns false, charges
+    /// no tracker and runs no action. The check and the charge of `session`
+    /// are one atomic step, so this is never the charge that reaches the
+    /// limit, whatever others charge meanwhile.
+    #[must_use]
+    pub fn consume_below_limit(self: &Arc<Self>, session: &Arc<Tracker>, bs: i64) -> bool {
+        let limit = session.get_bytes_limit();
+        let charged = session
+            .bytes_consumed
+            .try_update(SeqCst, SeqCst, |consumed| {
+                let total = consumed + bs + session.bytes_released();
+                (limit <= 0 || total < limit).then_some(consumed + bs)
+            });
+        let Ok(before) = charged else {
+            return false;
+        };
+        let _ = self.consume_inner(bs, true, Some((session, before + bs)));
+        true
+    }
+
     /// Go `Tracker.consume`: `enforce` false accounts the bytes without
     /// checking kill signals, running quota actions or reserving memory.
-    fn consume_inner(self: &Arc<Self>, bs: i64, enforce: bool) -> Consumed {
+    /// `charged` is an ancestor that has `bs` already, and its bytes with it.
+    fn consume_inner(
+        self: &Arc<Self>,
+        bs: i64,
+        enforce: bool,
+        charged: Option<(&Arc<Tracker>, i64)>,
+    ) -> Consumed {
         if bs == 0 {
             return Consumed::Accounted {
                 hard_limit_reached: false,
@@ -1021,7 +1058,10 @@ impl Tracker {
                     arbitration.consume(bs, enforce);
                 }
             }
-            let consumed = tracker.bytes_consumed.fetch_add(bs, SeqCst) + bs;
+            let consumed = match charged {
+                Some((session, consumed)) if Arc::ptr_eq(session, tracker) => consumed,
+                _ => tracker.bytes_consumed.fetch_add(bs, SeqCst) + bs,
+            };
             let hard = tracker.get_bytes_limit();
             if hard > 0 {
                 let used = consumed + tracker.bytes_released.load(SeqCst);
@@ -1098,6 +1138,17 @@ impl Tracker {
         Consumed::Accounted { hard_limit_reached }
     }
 
+    /// Runs this tracker's hard-limit action, then its soft-limit action,
+    /// through the same entry ([`ActionSlot::try_action`]) a consume that
+    /// reaches this tracker's hard limit uses. For a test hook that refuses
+    /// one charge as a reached quota without changing a limit other
+    /// consumers read.
+    #[cfg(feature = "test-util")]
+    pub fn run_limit_actions(self: &Arc<Self>) {
+        self.action_for_hard_limit.try_action(self);
+        self.action_for_soft_limit.try_action(self);
+    }
+
     /// Go `HandleKillSignal`.
     pub fn handle_kill_signal(self: &Arc<Self>) {
         let mut session_root: Option<Arc<Tracker>> = None;
@@ -1138,7 +1189,7 @@ impl Tracker {
             return;
         }
         // A release never checks the killer (Go `Consume`'s `bs > 0`).
-        let _ = self.consume_inner(-bytes, true);
+        let _ = self.consume_inner(-bytes, true, None);
     }
 
     /// Go `BufferedRelease`.
@@ -1258,7 +1309,7 @@ impl Tracker {
     /// subsequent `consume` calls enforce limits as usual. Like
     /// `replace_bytes_used`, concurrent replacements are not supported.
     pub fn replace_bytes_used_for_cleanup(self: &Arc<Self>, bytes: i64) {
-        let _ = self.consume_inner(bytes - self.bytes_consumed(), false);
+        let _ = self.consume_inner(bytes - self.bytes_consumed(), false, None);
     }
 
     /// Go `Reset`: detach, zero consumption, drop children (label and limit
@@ -2382,6 +2433,31 @@ mod tests {
         assert!(tracker3.get_fallback_for_test(false).is_none());
         tracker3.unbind_actions();
         assert!(tracker3.get_fallback_for_test(false).is_none());
+    }
+
+    // A charge that would reach the session's limit changes no tracker and runs
+    // no action; one that stays below it charges the whole tree.
+    #[test]
+    fn a_charge_below_the_limit_never_reaches_it() {
+        let session = Tracker::new(1, -1);
+        session.set_bytes_limit(100);
+        let action = MockAction::with_priority(0);
+        session.set_action_on_exceed(Some(action.clone()));
+        let operator = Tracker::new(2, -1);
+        operator.attach_to(&session);
+        assert!(operator.consume_below_limit(&session, 60));
+        assert!(!operator.consume_below_limit(&session, 40));
+        assert!(operator.consume_below_limit(&session, 39));
+        for tracker in [&operator, &session] {
+            assert_eq!(tracker.bytes_consumed(), 99);
+            assert_eq!(tracker.max_consumed(), 99);
+        }
+        operator.release(9);
+        assert!(!operator.consume_below_limit(&session, 10));
+        assert!(!action.called());
+        session.set_bytes_limit(-1);
+        assert!(operator.consume_below_limit(&session, 1000));
+        assert_eq!(session.bytes_consumed(), 1090);
     }
 
     /// Regression test: two goroutines sharing a worker thread both exceed the

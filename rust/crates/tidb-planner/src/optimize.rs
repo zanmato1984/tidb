@@ -358,6 +358,19 @@ pub trait PlanningHooks {
         plan: &mut PhysicalPlan,
         ctx: &StmtContext,
     ) -> Result<(), tidb_driver_error::DriverError>;
+    /// Plans the TiForth calls of an optimized plan and marks the nodes that
+    /// TiForth runs, the parts it holds in fields included (a CTE's seed and
+    /// recursive parts, a Shuffle's data sources).
+    ///
+    /// # Errors
+    ///
+    /// An internal error of a binder: the statement fails with it.
+    fn cut_tiforth_segments(
+        &self,
+        plan: &mut PhysicalPlan,
+        ctx: &StmtContext,
+        in_write_stmt: bool,
+    ) -> Result<(), PlanError>;
     /// Go `evalFieldDefaultValue`: `DEFAULT(column)` as a constant.
     ///
     /// # Errors
@@ -459,12 +472,13 @@ impl BuilderParts<'_> {
     ///
     /// The optimization's failure.
     pub fn do_optimize(&self, plan: LogicalPlan, opt_flag: u64) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
-        self.do_optimize_with_update_refs(plan, opt_flag, &std::collections::BTreeSet::new())
+        self.do_optimize_with_update_refs(plan, opt_flag, &std::collections::BTreeSet::new(), false)
     }
 
     /// [`Self::do_optimize`] for an UPDATE's read: Go's
     /// `StmtCtx.ColRefFromUpdatePlan`, the columns its assignments read, keeps
-    /// the projection that names them.
+    /// the projection that names them. `in_write_stmt` says that the plan is
+    /// the read of a statement that writes.
     ///
     /// # Errors
     ///
@@ -474,6 +488,7 @@ impl BuilderParts<'_> {
         plan: LogicalPlan,
         opt_flag: u64,
         col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
+        in_write_stmt: bool,
     ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
         let logical = crate::optimizer::optimize_built_logical(
             plan,
@@ -485,7 +500,7 @@ impl BuilderParts<'_> {
             self.column_ids,
             &self.ctx.session_zone(),
         )?;
-        let (physical, cost) = crate::optimizer::do_optimize_physical(
+        let (mut physical, cost) = crate::optimizer::do_optimize_physical(
             &logical,
             self.plan_ids,
             self.column_ids,
@@ -493,6 +508,8 @@ impl BuilderParts<'_> {
             col_ref_from_update_plan,
             &crate::optimizer::StatementUsedStats { catalog: self.catalog, context: self.ctx },
         )?;
+        self.hooks
+            .cut_tiforth_segments(&mut physical, self.ctx, in_write_stmt)?;
         Ok((logical, physical, cost))
     }
 
@@ -1976,4 +1993,142 @@ pub fn record_relevant_opt_vars_and_fixes(
     crate::statement_plan::optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     let recorded = scope.recorded();
     Ok((recorded.vars.into_iter().collect(), recorded.fixes.into_keys().collect()))
+}
+
+/// Plan the calls TiForth can evaluate in a final physical plan: a root
+/// Projection's expressions and a root Selection's or join's conditions
+/// (TiForth's binders read no other plan), in `plan` and in the CTE parts and
+/// Shuffle data sources it holds, which are cut with it. A reader's
+/// pushed-down plan is a field of the reader, not a child, so it is never
+/// visited; another operator's expressions are not planned. A DML
+/// statement's source plan and a scalar subquery's plan are optimized, and
+/// planned, on their own. The executor's segmenter calls this before it
+/// cuts `plan` ([`PlanningHooks::cut_tiforth_segments`]); it does nothing unless
+/// [`tidb_expr::plans_tiforth_calls`]. `statement` is the statement being
+/// planned.
+pub fn plan_tiforth_calls(plan: &mut PhysicalPlan, statement: &dyn tidb_exprctx::Columns) {
+    if tidb_expr::plans_tiforth_calls() {
+        plan_final_calls(plan, statement);
+    }
+}
+
+fn plan_final_calls(plan: &mut PhysicalPlan, statement: &dyn tidb_exprctx::Columns) {
+    match plan {
+        PhysicalPlan::Projection(projection) => {
+            tidb_expr::plan_tiforth_calls(&mut projection.exprs, statement);
+        }
+        PhysicalPlan::Selection(selection) => {
+            tidb_expr::plan_tiforth_calls(&mut selection.conditions, statement);
+        }
+        PhysicalPlan::HashJoin(join) => {
+            let join = &mut **join;
+            for conditions in [
+                &mut join.left_conditions,
+                &mut join.right_conditions,
+                &mut join.other_conditions,
+            ] {
+                tidb_expr::plan_tiforth_calls(conditions, statement);
+            }
+        }
+        PhysicalPlan::MergeJoin(join) => {
+            let join = &mut **join;
+            for conditions in [
+                &mut join.left_conditions,
+                &mut join.right_conditions,
+                &mut join.other_conditions,
+            ] {
+                tidb_expr::plan_tiforth_calls(conditions, statement);
+            }
+        }
+        PhysicalPlan::CTE(cte) => {
+            plan_final_calls(&mut cte.seed_plan, statement);
+            if let Some(recursive) = cte.recur_plan.as_mut() {
+                plan_final_calls(recursive, statement);
+            }
+        }
+        PhysicalPlan::ShuffleReceiver(receiver) => {
+            plan_final_calls(&mut receiver.data_source, statement);
+        }
+        _ => {}
+    }
+    for child in plan.base_mut().children_mut() {
+        plan_final_calls(child, statement);
+    }
+}
+
+/// Plan again, for the execution about to run `plan`, the TiForth calls
+/// planned over a parameter or a deferred constant (#refine:#172) and the
+/// DECIMAL divisions planned under another `div_precision_increment`: each
+/// root Projection's expressions and root Selection's and join's
+/// conditions, in `plan` and in the plans it holds that are not its children
+/// (a CTE's seed and recursive plans, a Shuffle receiver's data source, a DML
+/// statement's source plan). The executor runs this once per execution, once
+/// the execution's values are in the plan (a cached plan's rebuilt by the plan
+/// cache) and before it builds the executor tree (`prepare_execution_plan`).
+/// The executor's copies of these expressions, made for each task, worker or
+/// outer row where it rebuilds, carry this plan and plan nothing; see
+/// [`tidb_expr::plan_tiforth_calls_for_execution`] for why a cached plan is
+/// planned again for each execution. `statement` is the executing
+/// statement. An error is internal: the execution fails with it.
+pub fn plan_tiforth_calls_for_execution(
+    plan: &mut PhysicalPlan,
+    statement: &dyn tidb_exprctx::Columns,
+) -> Result<(), String> {
+    if tidb_expr::plans_tiforth_calls() {
+        plan_execution_calls(plan, statement)?;
+    }
+    Ok(())
+}
+
+fn plan_execution_calls(
+    plan: &mut PhysicalPlan,
+    statement: &dyn tidb_exprctx::Columns,
+) -> Result<(), String> {
+    match plan {
+        PhysicalPlan::Projection(projection) => {
+            tidb_expr::plan_tiforth_calls_for_execution(&mut projection.exprs, statement)?;
+        }
+        PhysicalPlan::Selection(selection) => {
+            tidb_expr::plan_tiforth_calls_for_execution(&mut selection.conditions, statement)?;
+        }
+        PhysicalPlan::HashJoin(join) => {
+            let join = &mut **join;
+            for conditions in [
+                &mut join.left_conditions,
+                &mut join.right_conditions,
+                &mut join.other_conditions,
+            ] {
+                tidb_expr::plan_tiforth_calls_for_execution(conditions, statement)?;
+            }
+        }
+        PhysicalPlan::MergeJoin(join) => {
+            let join = &mut **join;
+            for conditions in [
+                &mut join.left_conditions,
+                &mut join.right_conditions,
+                &mut join.other_conditions,
+            ] {
+                tidb_expr::plan_tiforth_calls_for_execution(conditions, statement)?;
+            }
+        }
+        PhysicalPlan::CTE(cte) => {
+            plan_execution_calls(&mut cte.seed_plan, statement)?;
+            if let Some(recursive) = cte.recur_plan.as_mut() {
+                plan_execution_calls(recursive, statement)?;
+            }
+        }
+        PhysicalPlan::ShuffleReceiver(receiver) => {
+            plan_execution_calls(&mut receiver.data_source, statement)?;
+        }
+        PhysicalPlan::Dml(dml) => {
+            if let Some(select_plan) = dml.select_plan.as_mut() {
+                plan_execution_calls(select_plan, statement)?;
+            }
+        }
+        _ => {}
+    }
+    for child in plan.base_mut().children_mut() {
+        plan_execution_calls(child, statement)?;
+    }
+    Ok(())
 }
