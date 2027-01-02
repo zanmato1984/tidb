@@ -5,7 +5,7 @@
 //! subplan ([`tiforth_operator::subplan`]).
 //!
 //! An IndexJoin asks for a batch of outer rows at a time: the native readers
-//! that [`IndexJoinReaderBuilder`] builds for each batch are read on an I/O
+//! that the join's `IndexJoinReaderBuilder` builds for each batch are read on an I/O
 //! lane. An Apply's is in [`apply`].
 //!
 //! The rows, errors and warnings come in the order of the outer rows, as Go
@@ -20,9 +20,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tidb_driver_error::panic_recovery::recover_worker_panic;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
-use tidb_executor_internal_exec::ruv2::{with_next_io_acc, NextIoAcc};
-use tidb_executor_join::index_lookup::{IndexJoinInnerWorker, IndexJoinReaderBuilder};
-use tidb_executor_join::join::{IndexLookupPlan, IndexLookupSource, LookupContents};
+use tidb_executor_join::index_lookup_join::{InnerCtx, LookupCharge, LookupContents, OuterCtx};
 use tidb_executor_join::join_stats::IndexLookUpJoinRuntimeStats;
 use tiforth_operator::lookup_join::{
     BatchRows, LookupJoin, LookupJoinExecution, LookupJoinTemplate,
@@ -30,7 +28,7 @@ use tiforth_operator::lookup_join::{
 use tiforth_operator::subplan::{BoundSubplan, Subplan, SubplanLayout, SubplanRun};
 
 #[path = "tiforth_sql_apply.rs"]
-pub(in crate::driver::physical_builder) mod apply;
+pub(in crate::builder::tiforth) mod apply;
 use apply::{ApplyFeed, ApplySide};
 pub(super) use apply::{ApplyNative, StartedApply};
 
@@ -53,7 +51,7 @@ impl LookupFailed {
 }
 
 /// The native error that `error` carries, if a lookup failed with it.
-pub(in crate::driver::physical_builder) fn native_error(error: &ArrowError) -> Option<ExecError> {
+pub(in crate::builder::tiforth) fn native_error(error: &ArrowError) -> Option<ExecError> {
     let ArrowError::ExternalError(cause) = error else {
         return None;
     };
@@ -64,24 +62,24 @@ pub(in crate::driver::physical_builder) fn native_error(error: &ArrowError) -> O
 /// An IndexJoin or an Apply of a segment as it is lowered: its node, its binding,
 /// the segment's members on its outer side, the top one first, the built native
 /// input there, and its inner side.
-pub(in crate::driver::physical_builder) struct LoweredLookup<'a> {
-    pub(in crate::driver::physical_builder) plan: &'a PhysicalPlan,
-    pub(in crate::driver::physical_builder) join: JoinNode<'a>,
-    pub(in crate::driver::physical_builder) planned: &'a PlannedJoin,
-    pub(in crate::driver::physical_builder) members: Vec<FragmentMember<'a>>,
-    pub(in crate::driver::physical_builder) outer: Box<dyn Executor>,
-    pub(in crate::driver::physical_builder) inner: LoweredInner,
+pub(in crate::builder::tiforth) struct LoweredLookup<'a> {
+    pub(in crate::builder::tiforth) plan: &'a PhysicalPlan,
+    pub(in crate::builder::tiforth) join: JoinNode<'a>,
+    pub(in crate::builder::tiforth) planned: &'a PlannedJoin,
+    pub(in crate::builder::tiforth) members: Vec<FragmentMember<'a>>,
+    pub(in crate::builder::tiforth) outer: Box<dyn Executor>,
+    pub(in crate::builder::tiforth) inner: LoweredInner,
     /// Of the native join.
-    pub(in crate::driver::physical_builder) meta: ExecutorMeta,
+    pub(in crate::builder::tiforth) meta: BaseExecutorV2,
     /// Whether a stage takes its rows ([`Self::tasks`]).
-    pub(in crate::driver::physical_builder) below_stage: bool,
+    pub(in crate::builder::tiforth) below_stage: bool,
     /// What takes its rows takes in each Next as many as it is asked for: no
     /// stage, and no member that drops rows.
-    pub(in crate::driver::physical_builder) taken_as_asked: bool,
+    pub(in crate::builder::tiforth) taken_as_asked: bool,
 }
 
 /// The inner side of a [`LoweredLookup`].
-pub(in crate::driver::physical_builder) enum LoweredInner {
+pub(in crate::builder::tiforth) enum LoweredInner {
     Index(Box<IndexLookups>),
     /// The executors that an Apply opens again, one for each worker, built in the
     /// statement of the segment's run where there are several.
@@ -89,16 +87,14 @@ pub(in crate::driver::physical_builder) enum LoweredInner {
 }
 
 /// What looks up the inner side of an IndexJoin.
-pub(in crate::driver::physical_builder) struct IndexLookups {
-    pub(in crate::driver::physical_builder) lookup: IndexLookupPlan,
-    /// Its keys as native equalities over the rows of both children.
-    pub(in crate::driver::physical_builder) equalities: Vec<Expression>,
+pub(in crate::builder::tiforth) struct IndexLookups {
+    /// Of the native join.
+    pub(in crate::builder::tiforth) outer: OuterCtx,
+    pub(in crate::builder::tiforth) inner: InnerCtx,
     /// The bytes of the ranges that each native inner worker has a copy of.
-    pub(in crate::driver::physical_builder) ranges_bytes: i64,
-    /// Of the native executors of its left and right child.
-    pub(in crate::driver::physical_builder) children: [ExecutorMeta; 2],
+    pub(in crate::builder::tiforth) ranges_bytes: i64,
     /// The native executor is an IndexNestedLoopHashJoin.
-    pub(in crate::driver::physical_builder) hashes_outer: bool,
+    pub(in crate::builder::tiforth) hashes_outer: bool,
 }
 
 impl LoweredLookup<'_> {
@@ -129,7 +125,7 @@ impl LoweredLookup<'_> {
     pub(super) fn build(
         self,
         scoped: &crate::StmtContext,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         boundary: &Arc<Boundary>,
         route: RouteStats,
     ) -> Result<(SegmentLookup, RouteStats), DriverError> {
@@ -168,8 +164,7 @@ impl LoweredLookup<'_> {
             "TiForth SQL LookupJoin id={id} tasks={tasks} {}",
             planned.describe()
         );
-        let stats = state.executor_runtime_stats_source.clone();
-        let stats = stats.filter(|_| !state.untraced);
+        let stats = state.ctx.executor_runtime_stats_source().cloned();
         let (required, edge) = (Arc::<AtomicUsize>::default(), inner as u32);
         let inner = match (self.inner, self.join.apply()) {
             (LoweredInner::Index(lookups), _) => InnerSide::Index(Box::new(lookups.build(
@@ -199,7 +194,6 @@ impl LoweredLookup<'_> {
             statement: statement.clone(),
             tracker,
             required,
-            read_charge: Arc::default(),
             opened: false,
         };
         Ok((lookup, route))
@@ -212,39 +206,29 @@ impl IndexLookups {
         self,
         planned: &PlannedJoin,
         template: &LookupJoinTemplate,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         scoped: &crate::StmtContext,
         tracker: &Arc<tidb_memory::Tracker>,
         stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
         boundary: &Arc<Boundary>,
         edge: u32,
     ) -> Result<IndexSide, DriverError> {
-        let outer = 1 - planned.inner;
-        let input = &planned.inputs[outer];
-        let types = self.children[outer].ret_field_types();
-        let left_width = self.children[0].schema().len();
+        let input = &planned.inputs[1 - planned.inner];
         let contents = LookupContents::new(
-            &self.lookup,
-            &self.equalities,
-            left_width,
-            types,
+            self.outer,
+            self.inner,
             &planned.parameters,
+            scoped.clone(),
+            scoped.statement_memory(),
+            tracker.clone(),
         )?;
-        let IndexLookupSource::Builder(builder) = self.lookup.source;
         let inner = Inner {
-            types: builder.ret_field_types().to_vec(),
-            builder,
-            idle: Mutex::default(),
             contents,
             layout: template.subplan().clone(),
-            parameter_types: (planned.parameters.iter())
-                .map(|&column| types[column].clone())
-                .collect(),
             parameters_computed: (planned.parameters.iter())
                 .map(|&column| input.computed(column))
                 .collect(),
             parameter_check: OutputCheck::default(),
-            stmt: scoped.clone(),
             tracker: tracker.clone(),
             chunk_rows: (meta.init_cap(), meta.max_chunk_size()),
             boundary: boundary.clone(),
@@ -256,7 +240,6 @@ impl IndexLookups {
             most: scoped.index_join_batch_size().max(1),
             reads_as_asked: planned.limits_probe() && !self.hashes_outer,
             ranges_bytes: self.ranges_bytes,
-            outer_width: self.children[outer].schema().len(),
             stats,
             hashes_outer: self.hashes_outer,
             hashes_batch: planned.hashes_batch(),
@@ -346,18 +329,11 @@ impl PipeOperator<TiForthTypes> for TimedPipe {
 
 /// The inner side, for every task and every open.
 struct Inner {
-    builder: Arc<dyn IndexJoinReaderBuilder>,
-    /// The inner workers that no lookup uses now, until the join closes: at
-    /// most one for each task.
-    idle: Mutex<Vec<Box<dyn IndexJoinInnerWorker>>>,
-    contents: LookupContents,
+    contents: LookupContents<crate::StmtContext>,
     layout: SubplanLayout,
-    parameter_types: Vec<FieldType>,
     /// Of each parameter, whether a member below the join computed it.
     parameters_computed: Vec<bool>,
     parameter_check: OutputCheck,
-    types: Vec<FieldType>,
-    stmt: crate::StmtContext,
     tracker: Arc<tidb_memory::Tracker>,
     /// The capacity of the chunk its rows are read into, at first and at most.
     chunk_rows: (usize, usize),
@@ -369,16 +345,17 @@ struct Inner {
 struct ChunkBytes(Arc<tidb_memory::Tracker>, i64);
 
 impl ChunkBytes {
-    fn set(&mut self, bytes: i64) {
-        // Counted before the charge, whose quota action may unwind.
+    /// Fails once the statement is to end.
+    fn set(&mut self, bytes: i64) -> Result<(), ExecError> {
         let grown = bytes - std::mem::replace(&mut self.1, bytes);
-        self.0.consume(grown);
+        self.0.consume(grown)?;
+        Ok(())
     }
 }
 
 impl Drop for ChunkBytes {
     fn drop(&mut self) {
-        self.0.consume(-self.1);
+        self.0.release(self.1);
     }
 }
 
@@ -394,7 +371,6 @@ struct Lookups {
     lane: host_run::IoLane,
     memory: HostMemory,
     scope: Arc<ReaderScope>,
-    reads: Arc<ReadCharge>,
     times: Option<Arc<LookupTimes>>,
     /// How many rows a lookup reads before the join takes them.
     window: usize,
@@ -410,33 +386,24 @@ impl Drop for Open {
         let Some(reading) = self.1.take() else { return };
         let Reading {
             mut executor,
-            worker,
-            next_io,
             fetched,
             ..
         } = *reading;
-        let counts = with_next_io_acc(Some(next_io.clone()));
         // Go logs an error of this Close.
         let _ = recover_worker_panic(|| executor.close());
         drop(executor);
-        drop(counts);
-        self.0.reads.add_worker(&next_io);
         if let Some(times) = &self.0.times {
             times.stats.record_fetch(fetched);
         }
-        lock(&self.0.inner.idle).extend(worker);
     }
 }
 
 /// What an [`Open`] lookup has.
 struct Reading {
     executor: Box<dyn Executor>,
-    /// None once a read has panicked: no other lookup takes it then.
-    worker: Option<Box<dyn IndexJoinInnerWorker>>,
     chunk: Chunk,
     charge: ChunkBytes,
-    _probes: tidb_executor_join::join::LookupCharge,
-    next_io: Arc<NextIoAcc>,
+    _probes: LookupCharge,
     fetched: Duration,
 }
 
@@ -456,36 +423,31 @@ impl Lookups {
         for page in parameters {
             let page = materialize(&page, &self.memory).map_err(failed)?;
             let rows = page.num_rows();
-            let mut chunk = Chunk::new(&inner.parameter_types, rows, rows);
+            let types = inner.contents.outer_types();
+            let mut chunk = Chunk::new(types, rows, rows);
             write_page(
                 &page,
                 0..rows,
                 PageOutput::passed(&inner.layout.parameters, &inner.parameters_computed),
-                &inner.parameter_types,
+                types,
                 &mut chunk,
                 &inner.parameter_check,
                 &inner.boundary,
             )?;
             chunks.push(chunk);
         }
-        let (probes, charge) = inner.contents.probes(&inner.stmt, chunks, &inner.tracker)?;
+        let (probes, charge) = inner.contents.probes(&chunks)?;
         if let Some(times) = &self.times {
             times.stats.record_construct(start.elapsed());
         }
         let start = Instant::now();
-        // Its workers, too, count here what they read.
-        let next_io = Arc::<NextIoAcc>::default();
-        let _next_io = with_next_io_acc(Some(next_io.clone()));
-        let idle = lock(&inner.idle).pop();
-        let mut worker = idle.unwrap_or_else(|| inner.builder.clone().worker());
-        let executor = worker.build_executor_for_index_join(probes)?;
+        let executor = inner.contents.build_executor(probes)?;
+        let (first, most) = inner.chunk_rows;
         Ok(Reading {
             executor,
-            worker: Some(worker),
-            chunk: Chunk::new(&inner.types, inner.chunk_rows.0, inner.chunk_rows.1),
+            chunk: Chunk::new(inner.contents.inner_types(), first, most),
             charge: ChunkBytes(inner.tracker.clone(), 0),
             _probes: charge,
-            next_io,
             fetched: start.elapsed(),
         })
     }
@@ -494,12 +456,11 @@ impl Lookups {
     fn window(&self, reading: &mut Reading, pages: &mut Vec<Page>) -> Result<bool, ExecError> {
         let inner = &*self.inner;
         let start = Instant::now();
-        let _next_io = with_next_io_acc(Some(reading.next_io.clone()));
         let (mut rows, mut ended) = (0, false);
         while rows < self.window && !ended {
             self.going()?;
             reading.executor.next(&mut reading.chunk)?;
-            reading.charge.set(reading.chunk.memory_usage());
+            reading.charge.set(reading.chunk.memory_usage())?;
             rows += reading.chunk.num_rows();
             ended = reading.chunk.num_rows() == 0;
             if !ended {
@@ -507,11 +468,11 @@ impl Lookups {
                 let page = input_page(
                     &reading.chunk,
                     &inner.layout.rows,
-                    &inner.types,
+                    inner.contents.inner_types(),
                     &self.memory,
                     inlet,
                 );
-                pages.push(page.map_err(|error| diagnostic(&self.scope.statement, error))?);
+                pages.push(page.map_err(|error| run_error(&self.scope.statement, error))?);
             }
         }
         reading.fetched += start.elapsed();
@@ -532,12 +493,7 @@ impl Lookups {
             Next::Window(open) => open,
         };
         let reading = open.1.as_mut().expect("an open lookup");
-        // The outer result is that of a panic.
-        let read = recover_worker_panic(|| Ok(self.window(reading, pages)));
-        if read.is_err() {
-            reading.worker = None;
-        }
-        let ended = read??;
+        let ended = recover_worker_panic(|| self.window(reading, pages))?;
         Ok((!ended).then_some(open))
     }
 
@@ -668,9 +624,6 @@ struct OuterRead {
     read: JoinRead,
     /// What `read` asks its child for.
     asks: Arc<AtomicUsize>,
-    /// What its native reads count in.
-    next_io: Arc<NextIoAcc>,
-    reads: Arc<ReadCharge>,
     batch: BatchRows,
     /// Of the batch at hand, and the rows it still takes.
     size: usize,
@@ -681,10 +634,6 @@ struct OuterRead {
 
 impl NativeRead for OuterRead {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        self.read_for(0)
-    }
-
-    fn read_for(&mut self, task: usize) -> Result<Option<Page>, ExecError> {
         if self.left == 0 {
             self.size = match self.batch {
                 BatchRows::Wanted(most) => self.required.load(Ordering::Acquire).clamp(1, most),
@@ -694,9 +643,7 @@ impl NativeRead for OuterRead {
             self.left = self.size;
         }
         self.asks.store(self.left, Ordering::Release);
-        let page = self.read.read_for(task);
-        self.reads.add_worker(&self.next_io);
-        let page = page?;
+        let page = self.read.read()?;
         let rows = page.as_ref().map_or(0, |page| page.num_rows());
         self.left = self.left.saturating_sub(rows);
         Ok(page)
@@ -720,9 +667,8 @@ pub(super) struct SegmentLookup {
     pub(super) tasks: NonZeroUsize,
     pub(super) statement: crate::StatementMemory,
     tracker: Arc<tidb_memory::Tracker>,
-    /// As `SegmentJoin::required` and `SegmentJoin::read_charge`.
+    /// As `SegmentJoin::required`.
     pub(super) required: Arc<AtomicUsize>,
-    pub(super) read_charge: Arc<ReadCharge>,
     opened: bool,
 }
 
@@ -742,8 +688,6 @@ struct IndexSide {
     /// many as its parent asks for. Go's IndexNestedLoopHashJoin does not.
     reads_as_asked: bool,
     ranges_bytes: i64,
-    /// The columns of its native outer child.
-    outer_width: usize,
     stats: Option<Arc<dyn ExecutorRuntimeStatsSource>>,
     /// [`IndexLookups::hashes_outer`].
     hashes_outer: bool,
@@ -768,13 +712,14 @@ impl SegmentLookup {
     /// As `SegmentJoin::begin`. The workers of Go's IndexJoin start here, each
     /// with a copy of the ranges, which stay charged as long as the statement
     /// runs.
-    pub(super) fn begin(&mut self) {
+    pub(super) fn begin(&mut self) -> Result<(), ExecError> {
         if let InnerSide::Index(index) = &self.inner {
             let workers = i64::try_from(index.workers.get()).unwrap_or(i64::MAX);
             let ranges = index.ranges_bytes.saturating_mul(workers);
-            self.statement.stmt_tracker().consume(ranges);
+            self.statement.stmt_tracker().consume(ranges)?;
         }
         self.side.begin();
+        Ok(())
     }
 
     /// Whether its run is one task over one native input, so that the thread in
@@ -796,7 +741,6 @@ impl SegmentLookup {
     pub(super) fn feed(&mut self, scope: &Arc<ReaderScope>) -> Result<LookupFeed, ExecError> {
         let memory = tidb_tiforth_statement::bind_page_on(&self.statement, self.tracker.clone())
             .map_err(|error| diagnostic(&self.statement, error))?;
-        self.read_charge = Arc::default();
         let failed = SqlErrorSlot::default();
         let config = self.conditions.config(&failed)?;
         let filter = self
@@ -806,29 +750,16 @@ impl SegmentLookup {
             .transpose()
             .map_err(|error| diagnostic(&self.statement, error))?;
         let (id, key) = self.input;
-        let (inner, required, charged, width) = match &mut self.inner {
+        let (inner, required) = match &mut self.inner {
             InnerSide::Index(index) => {
                 let feed = index.feed();
-                let charged = match &self.side {
-                    Side::Native(reader) => {
-                        lock(reader).native.next_io = Some(feed.next_io.clone());
-                        ChargedRows::ByRead
-                    }
-                    _ => ChargedRows::FirstNext(self.read_charge.clone()),
-                };
                 let asks = Some(feed.asks.clone());
-                (FeedInner::Index(feed), asks, charged, index.outer_width)
+                (FeedInner::Index(feed), asks)
             }
-            // Go's NestedLoopApplyExec asks for full chunks, in its own Next.
-            InnerSide::Apply(apply) => (FeedInner::Apply(apply.feed()), None, ChargedRows::All, 0),
+            // Go's NestedLoopApplyExec asks for full chunks.
+            InnerSide::Apply(apply) => (FeedInner::Apply(apply.feed()), None),
         };
-        let rows = Arc::new(SideRows {
-            id,
-            key,
-            charge: self.read_charge.clone(),
-            charged,
-            width,
-        });
+        let rows = Arc::new(SideRows { id, key });
         let members = self.side.pipes(&self.pages, &self.statement, &rows)?;
         // As in `SegmentJoin::feed`.
         let mut failures: Vec<_> = (members.iter())
@@ -853,7 +784,6 @@ impl SegmentLookup {
             template: self.template.clone(),
             tasks: self.tasks,
             required: self.required.clone(),
-            reads: self.read_charge.clone(),
             stmt: self.conditions.stmt.clone(),
         };
         Ok(LookupFeed { outer, inner })
@@ -888,7 +818,6 @@ impl IndexSide {
             .map(|_| Arc::new(LookupTimes::new(self.workers, self.hashes_outer)));
         IndexFeed {
             asks: Arc::default(),
-            next_io: Arc::default(),
             inner: self.inner.clone(),
             workers: self.workers,
             most: self.most,
@@ -899,7 +828,6 @@ impl IndexSide {
     }
 
     fn close(&mut self, id: i32) {
-        lock(&self.inner.idle).clear();
         if let (Some(source), Some(times)) = (&self.stats, self.times.take()) {
             times.register(source, id);
         }
@@ -926,7 +854,6 @@ pub(super) struct OuterFeed {
     template: Arc<LookupJoinTemplate>,
     tasks: NonZeroUsize,
     required: Arc<AtomicUsize>,
-    reads: Arc<ReadCharge>,
     stmt: crate::StmtContext,
 }
 
@@ -936,9 +863,8 @@ enum FeedInner {
 }
 
 struct IndexFeed {
-    /// [`OuterRead::asks`] and [`OuterRead::next_io`].
+    /// [`OuterRead::asks`].
     asks: Arc<AtomicUsize>,
-    next_io: Arc<NextIoAcc>,
     inner: Arc<Inner>,
     workers: NonZeroUsize,
     most: usize,
@@ -1015,8 +941,6 @@ impl IndexFeed {
         let outer = OuterRead {
             read: feed.read,
             asks: self.asks,
-            next_io: self.next_io,
-            reads: feed.reads.clone(),
             batch,
             size: 0,
             left: 0,
@@ -1043,7 +967,6 @@ impl IndexFeed {
                 lane,
                 memory: feed.memory.clone(),
                 scope: host.reader_scope().clone(),
-                reads: feed.reads,
                 times: self.times.clone(),
                 window: match self.hashes_batch {
                     true => window,

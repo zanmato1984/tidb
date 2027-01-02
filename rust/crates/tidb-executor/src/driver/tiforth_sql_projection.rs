@@ -14,9 +14,10 @@ use arrow_buffer::{ArrowNativeType, NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use tidb_datatype::TimeType;
 use tidb_expr::tiforth_binding::{self, field_type, nullable};
+use tidb_goruntime::sync::Mutex;
 #[cfg(test)]
 use tidb_proto::tipb::ScalarFuncSig;
 #[path = "tiforth_sql_expand.rs"]
@@ -30,7 +31,7 @@ pub(super) mod overlap;
 #[path = "tiforth_serial_run.rs"]
 pub(super) mod serial;
 #[path = "tiforth_sql_functions.rs"]
-mod tiforth_sql_functions;
+pub(super) mod tiforth_sql_functions;
 #[path = "tiforth_sql_push.rs"]
 pub(super) mod tiforth_sql_push;
 #[path = "tiforth_window_values.rs"]
@@ -40,7 +41,6 @@ use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadI
 use overlap::Overlap;
 use serial::SerialRun;
 use tidb_driver_error::panic_recovery::recover_worker_panic;
-use tidb_executor_internal_exec::ruv2;
 use tidb_tiforth_statement::{input_sites, ChargeFloor, ReopenReserve};
 use tiforth_expression::{BatchReporter, BoundExpression};
 use tiforth_functions::{
@@ -89,7 +89,7 @@ pub(super) fn input_fields_from<'a>(
     debug_assert_eq!(
         columns.len(),
         types.len(),
-        "`ExecutorMeta` types each column"
+        "`BaseExecutorV2` types each column"
     );
     columns
         .iter()
@@ -276,8 +276,6 @@ struct FragmentStage {
     /// root, and for a Selection, a MaxOneRow or another Limit, which pass
     /// their input's columns on.
     output: Option<StageOutput>,
-    /// Below the segment's root: its native executor's RU v2 recording.
-    meter: Option<ruv2::Ruv2NextCache>,
     /// Below the segment's root, its basic stats, when collected: the pages
     /// it hands up (#17).
     stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
@@ -287,7 +285,7 @@ struct StageOutput {
     declared: MemberOutput,
     /// The meta of its native executor, whose chunks the native member
     /// above it takes.
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
 }
 
 enum StageOperator {
@@ -411,18 +409,6 @@ impl StageOperator {
             Self::Shuffle => "shuffle",
         }
     }
-
-    /// The Go executor type of the native operator it stands for.
-    const fn native_type(&self) -> &'static str {
-        match self {
-            Self::Selection { .. } => "*executor.SelectionExec",
-            Self::Limit { .. } => "*executor.LimitExec",
-            Self::MaxOneRow => "*executor.MaxOneRowExec",
-            Self::Projection { .. } => "*executor.ProjectionExec",
-            Self::Expand(_) => "*executor.ExpandExec",
-            Self::Shuffle => "*executor.ShuffleExec",
-        }
-    }
 }
 
 impl FragmentStage {
@@ -432,7 +418,6 @@ impl FragmentStage {
             operator,
             native_workers: 0,
             output: None,
-            meter: None,
             stats: None,
         }
     }
@@ -639,7 +624,7 @@ impl MemberOutput {
             return None;
         }
         for ((name, _), column) in self.fields.iter_mut().zip(&schema.columns) {
-            name.clone_from(&column.orig_name);
+            *name = column.orig_name.to_string();
         }
         Some(self)
     }
@@ -666,7 +651,7 @@ impl MemberOutput {
     /// where TiForth cannot declare it (R24). A stored DECIMAL has the digits
     /// of its declaration and no more, so its values take the storage of its
     /// precision; a computed one keeps the words of its cell.
-    pub(super) fn of_input(input: &ExecutorMeta) -> Option<Self> {
+    pub(super) fn of_input(input: &BaseExecutorV2) -> Option<Self> {
         let fields = input_fields_from(input.schema(), input.ret_field_types(), field_type)?;
         let mut layouts = page_layouts(declared_input(&fields)?);
         for (at, layout) in layouts.iter_mut().enumerate() {
@@ -893,7 +878,7 @@ pub(super) fn fragment_binding(
     ctx: &crate::StmtContext,
     native_workers: impl Fn(&PhysicalPlan) -> usize,
     place: Place,
-) -> Result<(Binding, ExecutorMeta), DriverError> {
+) -> Result<(Binding, BaseExecutorV2), DriverError> {
     let internal = |message: &str| DriverError::from(ExecError::internal(message.to_owned()));
     let (root, _) = members
         .first()
@@ -976,9 +961,6 @@ pub(super) fn fragment_binding(
                 _ => 0,
             },
             output,
-            meter: below_root
-                .then(|| ruv2::Ruv2NextCache::new(operator.native_type(), ctx.ruv2_metrics()))
-                .flatten(),
             ..FragmentStage::new(plan.id(), operator)
         });
     }
@@ -1059,8 +1041,8 @@ pub(super) fn fragment_binding(
         _ => members
             .iter()
             .find_map(|(plan, _)| plan.base().base.schema())
-            .unwrap_or_else(|| input.schema())
-            .clone(),
+            .map_or_else(|| input.schema().clone(), |schema| schema.clone())
+            .into(),
     };
     let output = match root {
         PhysicalPlan::MaxOneRow(_) => max_one_row_meta(ctx, root, output),
@@ -1076,12 +1058,11 @@ fn limit_meta(
     ctx: &crate::StmtContext,
     plan: &PhysicalPlan,
     count: u64,
-    schema: Schema,
-) -> ExecutorMeta {
+    schema: Arc<Schema>,
+) -> BaseExecutorV2 {
     let max_chunk_size = ctx.executor_chunk_sizes().1;
     let init_cap = count.min(max_chunk_size as u64) as usize;
-    ExecutorMeta::new(schema, i64::from(plan.id()), init_cap, max_chunk_size)
-        .with_alloc_pool(ctx.chunk_allocator())
+    sized_meta(ctx, plan, schema, init_cap, max_chunk_size)
 }
 
 /// Go `buildMaxOneRow`: `SetInitCap(2)`, `SetMaxChunkSize(2)`.
@@ -1091,10 +1072,9 @@ const MAX_ONE_ROW_CHUNK: usize = 2;
 pub(super) fn max_one_row_meta(
     ctx: &crate::StmtContext,
     plan: &PhysicalPlan,
-    schema: Schema,
-) -> ExecutorMeta {
-    let (rows, id) = (MAX_ONE_ROW_CHUNK, i64::from(plan.id()));
-    ExecutorMeta::new(schema, id, rows, rows).with_alloc_pool(ctx.chunk_allocator())
+    schema: Arc<Schema>,
+) -> BaseExecutorV2 {
+    sized_meta(ctx, plan, schema, MAX_ONE_ROW_CHUNK, MAX_ONE_ROW_CHUNK)
 }
 
 /// This execution's values of the parameters a fragment's `members` read,
@@ -1115,7 +1095,7 @@ pub(super) fn fragment_parameters(
         .collect::<Vec<_>>();
     top.parameters
         .values(&sources)
-        .map_err(|error| diagnostic(statement, error))
+        .map_err(|error| value_error(statement, error))
 }
 
 /// The executor of a fragment segment, its `members` root first, over
@@ -1127,7 +1107,7 @@ pub(super) fn lower_fragment(
     child: Box<dyn Executor>,
     chain_cut: Option<&'static str>,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let root = members
         .first()
@@ -1135,9 +1115,7 @@ pub(super) fn lower_fragment(
         .ok_or_else(|| DriverError::from(ExecError::internal("an empty TiForth segment")))?;
     let lowest = members.last().map_or(root, |(plan, _)| *plan);
     let input_plan = only_child(lowest)?;
-    let max_chunk_size = ctx.executor_chunk_sizes().1;
-    let native_workers =
-        |plan: &PhysicalPlan| super::native_projection_workers(plan, max_chunk_size, ctx, state);
+    let native_workers = |plan: &PhysicalPlan| super::native_projection_workers(plan, state);
     let (mut binding, output) =
         fragment_binding(members, child.as_ref(), ctx, native_workers, Place::Whole)?;
     let parameters = fragment_parameters(members, &ctx.statement_memory())?;
@@ -1148,8 +1126,9 @@ pub(super) fn lower_fragment(
     for stats in covered {
         route = route.segment(Some(stats));
     }
-    for stage in binding.stages.iter().filter(|stage| stage.is_projection()) {
-        route = route.projection_concurrency(state, stage.id, stage.native_workers);
+    for stage in (binding.stages.iter()).filter(|stage| stage.is_projection() || stage.is_expand())
+    {
+        route = route.concurrency(state, stage.id, stage.native_workers);
     }
     let tasks = binding.pull_tasks(child.as_ref(), ctx)?;
     let mut fragment = binding.fragment_at(
@@ -1167,11 +1146,11 @@ pub(super) fn lower_fragment(
     let executor = route
         .boundary(state, &ctx.statement_memory(), root.id(), &boundary)
         .wrap(Box::new(fragment));
-    state.decisions.delegated(root, &folded);
+    state.tiforth.decisions.delegated(root, &folded);
     if let Some(cause) = chain_cut {
-        state.decisions.segment_cut(root, cause);
+        state.tiforth.decisions.segment_cut(root, cause);
     }
-    Ok(state.meter(root, executor, ctx.statement_memory()))
+    Ok(state.meter(root, executor))
 }
 
 impl std::fmt::Debug for PlannedBinding {
@@ -1223,16 +1202,15 @@ pub(super) struct RuntimeSlots {
 /// constant binds as a runtime input in `slots` (D1). The binding keeps no
 /// statement. Names and SQL text do not select a route.
 pub(super) fn plan_projection(
-    plan: &PhysicalPlan,
     read: &MemberOutput,
     expressions: &mut [Expression],
-    output: &ExecutorMeta,
+    output: &BaseExecutorV2,
     ctx: &crate::StmtContext,
     mut slots: RuntimeSlots,
 ) -> Result<Option<PlannedBinding>, DriverError> {
     bind_projection(
         expressions,
-        physical_result_columns(plan, output.schema()),
+        named_columns(output.schema()),
         read,
         ctx,
         slots.correlated,
@@ -1325,11 +1303,11 @@ fn bind_projection(
     let Some(input) = read.input(&fields) else {
         return Ok(None);
     };
-    tiforth_sql_functions::install();
     let attached = tiforth_binding::attach(
         expressions,
         input,
         tiforth_binding::AttachOptions {
+            functions: Some(&tiforth_sql_functions::FUNCTIONS),
             capabilities: Some(tiforth_sql_functions::capabilities(ctx)),
             correlated: correlated.as_mut(),
             parameters: parameters.as_deref_mut(),
@@ -1470,7 +1448,7 @@ fn bind_predicate(
         || output
             .columns
             .iter()
-            .map(|c| c.ret_type.as_ref())
+            .map(|c| c.ret_type.as_deref())
             .ne(input_types.iter().map(Some))
     {
         return Err(ExecError::internal("TiForth Selection: its output is not its input").into());
@@ -1478,11 +1456,11 @@ fn bind_predicate(
     if filters.is_empty() {
         return Ok(Some((vec![every_row()], FunctionRequirements::default())));
     }
-    tiforth_sql_functions::install();
     let attached = tiforth_binding::attach(
         filters,
         input,
         tiforth_binding::AttachOptions {
+            functions: Some(&tiforth_sql_functions::FUNCTIONS),
             capabilities: Some(tiforth_sql_functions::capabilities(ctx)),
             correlated,
             parameters,
@@ -1599,7 +1577,7 @@ impl Binding {
     /// The initial and the largest number of rows in the chunks the native
     /// executors below the root read into, where `meta` is the root's: a
     /// MaxOneRowExec's own hold two rows.
-    fn input_chunk_sizes(&self, meta: &ExecutorMeta) -> (usize, usize) {
+    fn input_chunk_sizes(&self, meta: &BaseExecutorV2) -> (usize, usize) {
         match self.stages.last().map(|root| &root.operator) {
             Some(StageOperator::MaxOneRow) => self.statement_policy.1.executor_chunk_sizes(),
             _ => (meta.init_cap(), meta.max_chunk_size()),
@@ -1749,7 +1727,10 @@ impl Binding {
         if requirements.services().is_empty() {
             return config;
         }
-        config.host(Arc::new(Mutex::new(
+        // TiForth's interface asks for the standard lock. A call that waits
+        // under it runs on one task, so nobody else waits for the lock.
+        #[allow(clippy::disallowed_types)]
+        config.host(Arc::new(std::sync::Mutex::new(
             tiforth_sql_functions::NativeFunctionContext {
                 ctx: self.statement_policy.1.clone(),
                 error,
@@ -1810,7 +1791,7 @@ impl Binding {
     fn fragment_at(
         mut self,
         reader: Box<dyn Executor>,
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         statement: crate::StatementMemory,
         reader_id: i32,
         operator_id: i32,
@@ -1837,7 +1818,7 @@ impl Binding {
                 let correlated = match &correlated {
                     Some(correlated) => correlated
                         .snapshot()
-                        .map_err(|e| diagnostic(&statement, e))?,
+                        .map_err(|error| value_error(&statement, error))?,
                     None => Vec::new(),
                 };
                 Ok(inner::Bindings {
@@ -1861,7 +1842,7 @@ impl Binding {
     fn fragment(
         mut self,
         reader: Box<dyn Executor>,
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         statement: crate::StatementMemory,
         reader_id: i32,
         operator_id: i32,
@@ -1876,7 +1857,7 @@ impl Binding {
     fn with_child(
         mut self,
         reader: Box<dyn Executor>,
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         statement: crate::StatementMemory,
         reader_id: i32,
         operator_id: i32,
@@ -1977,7 +1958,7 @@ impl NativeCharge {
 
     /// Go `isUnparallelExec` for `workers` (`native_projection_workers`),
     /// a route of one task taking the serial path.
-    pub(super) fn of(workers: usize, meta: &ExecutorMeta) -> Self {
+    pub(super) fn of(workers: usize, meta: &BaseExecutorV2) -> Self {
         if workers <= 1 || meta.ret_field_types().is_empty() {
             Self::Serial
         } else {
@@ -1994,7 +1975,7 @@ impl NativeCharge {
         self,
         first_chunk: impl FnOnce() -> i64,
         child_chunk: i64,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
     ) -> (i64, Option<i64>) {
         match self {
             Self::Serial => (child_chunk, None),
@@ -2019,7 +2000,7 @@ impl NativeCharge {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChildChunk {
     /// Go `exec.TryNewCacheChunk(child)` / `AllocPool.Alloc`
-    /// (`Executor::new_chunk`, `ExecutorMeta::new_chunk_with_capacity`):
+    /// (`Executor::new_chunk`, `BaseExecutorV2::new_chunk_with_capacity`):
     /// from the session's allocator.
     Pooled,
     /// Go `exec.NewFirstChunk(child)` / `chunk.New`: never from it.
@@ -2033,7 +2014,7 @@ impl ChildChunk {
     /// its parallel path, one worker included, never (`parallel_next`'s
     /// `new_first_chunk`, Go `prepare`'s `NewFirstChunk`). Not
     /// [`NativeCharge::of`], whose serial path also stands for one worker.
-    pub(super) fn of_projection(workers: usize, meta: &ExecutorMeta) -> Self {
+    pub(super) fn of_projection(workers: usize, meta: &BaseExecutorV2) -> Self {
         if crate::projection::is_unparallel_exec(workers, meta.ret_field_types()) {
             Self::Pooled
         } else {
@@ -2139,7 +2120,7 @@ impl ChildChunks {
 
     /// From `meta`'s pool anew for every read, at the V1 build's
     /// capacities.
-    pub(super) fn per_read_growing(meta: &ExecutorMeta) -> Self {
+    pub(super) fn per_read_growing(meta: &BaseExecutorV2) -> Self {
         Self {
             cadence: Cadence::EachReadGrowing,
             ..Self::at_open(ChildChunk::Pooled)
@@ -2151,7 +2132,7 @@ impl ChildChunks {
     /// one from `meta`'s.
     pub(super) fn holding(
         mut self,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         held: impl IntoIterator<Item = ChunkCap>,
     ) -> Self {
         self.held.extend(held);
@@ -2163,7 +2144,7 @@ impl ChildChunks {
     /// covered HashAgg.
     pub(super) fn holding_typed(
         mut self,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         fields: Vec<FieldType>,
         rows: usize,
     ) -> Self {
@@ -2171,7 +2152,7 @@ impl ChildChunks {
         self.sized_by(meta)
     }
 
-    fn sized_by(mut self, meta: &ExecutorMeta) -> Self {
+    fn sized_by(mut self, meta: &BaseExecutorV2) -> Self {
         self.pool = meta.alloc_pool().cloned();
         self.init_cap = meta.init_cap();
         self.max_chunk_size = meta.max_chunk_size();
@@ -2259,11 +2240,12 @@ impl ChunkCharge {
         }
     }
 
+    /// A charge that stops the statement leaves the stop in its killer, where
+    /// the next check of the statement finds it.
     pub(super) fn consume(&mut self, delta: i64) {
         match self {
-            Self::Tracker(tracker) => tracker.consume(delta),
+            Self::Tracker(tracker) => drop(tracker.consume(delta)),
             Self::Floor { floor, bytes } => {
-                // Counted before the charge, whose quota action may unwind.
                 *bytes += delta;
                 floor.consume_live(delta);
             }
@@ -2274,7 +2256,7 @@ impl ChunkCharge {
 impl Drop for ChunkCharge {
     fn drop(&mut self) {
         match self {
-            Self::Tracker(tracker) => tracker.replace_bytes_used(0),
+            Self::Tracker(tracker) => tracker.release(tracker.bytes_consumed()),
             Self::Floor { floor, bytes } => floor.consume_live(-std::mem::take(bytes)),
         }
     }
@@ -2287,12 +2269,19 @@ fn diagnostic(statement: &crate::StatementMemory, error: impl std::fmt::Display)
     }
 }
 
+/// What the statement reports for `error` of a value that no page holds: a
+/// parameter's or an outer row's.
+fn value_error(statement: &crate::StatementMemory, error: tidb_exprctx::EvalError) -> ExecError {
+    tiforth_routes::condition(&error).unwrap_or_else(|text| diagnostic(statement, text))
+}
+
 /// A fragment's own failure at run time, when no SQL condition was reported
 /// for it. A kernel failure Go raises as a plain error reaches the client as
 /// Go's text (`go_kernel_text`), not as the TiForth error.
 fn run_error(statement: &crate::StatementMemory, error: ArrowError) -> ExecError {
     if statement.check().is_ok() {
-        if let Some(error) = hashjoin::lookup::native_error(&error) {
+        let raised = tiforth_routes::Raised::of(&error);
+        if let Some(error) = raised.or_else(|| hashjoin::lookup::native_error(&error)) {
             return error;
         }
         if let Some(text) = go_kernel_text(&error) {
@@ -2490,19 +2479,19 @@ fn byte_column(
     if chunk.sel().is_none() && !(cfg!(target_endian = "big") && packed_enum_set) {
         let column = chunk.column(slot);
         let bulk = column.with_buffers(|data, nulls, ends| {
-            let ends = ends.get(..rows + 1)?;
-            if chunk_null_rows(nulls, rows).any(|row| ends[row] != ends[row + 1]) {
+            let ends = ends.first(rows + 1)?;
+            if chunk_null_rows(nulls, rows).any(|row| ends.at(row) != ends.at(row + 1)) {
                 return None;
             }
-            let first = ends[0];
+            let first = ends.at(0);
             Some((|| {
                 let overflow =
                     || ArrowError::ArithmeticOverflow("native Arrow input exceeds layout".into());
-                for (target, end) in offsets.as_mut_bytes().chunks_exact_mut(4).zip(ends) {
+                for (target, end) in offsets.as_mut_bytes().chunks_exact_mut(4).zip(ends.iter()) {
                     let end = i32::try_from(end - first).map_err(|_| overflow())?;
                     target.copy_from_slice(&end.to_ne_bytes());
                 }
-                let (start, end) = (usize::try_from(first), usize::try_from(ends[rows]));
+                let (start, end) = (usize::try_from(first), usize::try_from(ends.at(rows)));
                 let source = match (start, end) {
                     (Ok(start), Ok(end)) => data.get(start..end).ok_or_else(overflow)?,
                     _ => return Err(overflow()),
@@ -2775,11 +2764,6 @@ fn convert_input_page(
     let mut columns = Vec::with_capacity(native.len());
     for (index, (field, ty)) in schema.fields().iter().zip(native).enumerate() {
         let slot = at(index);
-        // A column of the type NULL holds no value and no validity bitmap.
-        if field.data_type() == &DataType::Null {
-            columns.push(Arc::new(NullArray::new(rows)) as ArrayRef);
-            continue;
-        }
         let has_null = source_has_null(slot);
         let stores_null = !field.is_nullable() && has_null;
         relaxed |= stores_null && !base.field(index).is_nullable();
@@ -3218,7 +3202,7 @@ pub(super) fn decimal_output_scales(descriptors: &[AggFuncDesc]) -> Box<[(usize,
                 return None;
             }
             let scale = match ty.decimal() {
-                -1 => tidb_datatype::MAX_DECIMAL_SCALE as i32,
+                -1 => tidb_mysql::consts::MaxDecimalScale as i32,
                 scale => scale as i32,
             };
             Some((index, scale))
@@ -3645,8 +3629,6 @@ struct Run {
     // The rows the writer's Next asks for, where a Selection's pages are
     // the chunks it hands up (`Binding::asked_selection`).
     asked: Option<Arc<AtomicUsize>>,
-    // Several tasks planned: the writer's Next their work counts toward.
-    charge: Option<Arc<NextCharge>>,
     // The members' own charges (`NativeCharge`), from the lowest up, and
     // the floors the first Next sets (the native parallel path's chunks).
     floors: Vec<Arc<ChargeFloor>>,
@@ -3713,7 +3695,7 @@ impl HeldError {
     }
 }
 
-fn lock_read(reader: &Mutex<FragmentRead>) -> std::sync::MutexGuard<'_, FragmentRead> {
+fn lock_read(reader: &Mutex<FragmentRead>) -> tidb_goruntime::sync::MutexGuard<'_, FragmentRead> {
     reader
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3749,9 +3731,8 @@ struct FragmentRead {
 /// writer would wait for it in every Next.
 struct ReadAsk {
     /// Set by the writer for each Next, for the reads that start after it: the
-    /// child's row demand, and the RU input meter of the Next waiting for
-    /// these rows.
-    next: Mutex<(usize, Option<Arc<ruv2::NextIoAcc>>)>,
+    /// child's row demand.
+    rows: AtomicUsize,
     /// The child's reads so far.
     reads: AtomicUsize,
 }
@@ -3759,13 +3740,17 @@ struct ReadAsk {
 impl ReadAsk {
     fn new(rows: usize) -> Arc<Self> {
         Arc::new(Self {
-            next: Mutex::new((rows, None)),
+            rows: AtomicUsize::new(rows),
             reads: AtomicUsize::new(0),
         })
     }
 
     fn rows(&self) -> usize {
-        self.next.lock().unwrap().0
+        self.rows.load(Ordering::Relaxed)
+    }
+
+    fn ask(&self, rows: usize) {
+        self.rows.store(rows, Ordering::Relaxed);
     }
 
     fn reads(&self) -> usize {
@@ -3789,8 +3774,6 @@ struct FragmentInput {
     memory: HostMemory,
     // The fragment's conversions (`SqlFragment::boundary`).
     boundary: Arc<Boundary>,
-    // The lowest member's, when the fragment has another above it.
-    meter: Option<Arc<MemberMeter>>,
     max_chunk_size: usize,
     ask: Arc<ReadAsk>,
     // The fragment's Limits: once one has its rows, the child is read no
@@ -3805,10 +3788,6 @@ struct FragmentInput {
     one_row: bool,
     // A segment of Limits alone.
     own_rows: Option<OwnRows>,
-    // Several tasks: where the child's rows count instead of the Next's meter.
-    charge: Option<Arc<NextCharge>>,
-    // The BP task the current read is for.
-    task: usize,
     input_eof: bool,
     read_failed: bool,
 }
@@ -3923,11 +3902,6 @@ impl FragmentRead {
 }
 
 impl NativeRead for FragmentRead {
-    fn read_for(&mut self, task: usize) -> Result<Option<Arc<RecordBatch>>, ExecError> {
-        self.input.as_mut().expect("an open fragment input").task = task;
-        self.read()
-    }
-
     fn read(&mut self) -> Result<Option<Arc<RecordBatch>>, ExecError> {
         let input = self.input.as_mut().expect("an open fragment input");
         if input
@@ -3950,10 +3924,9 @@ impl NativeRead for FragmentRead {
             input.chunk_charge.consume(usage);
         }
         let chunk = input.chunk.as_mut().expect("the fragment's child chunk");
-        let (rows, next_io) = input.ask.next.lock().unwrap().clone();
         let limit = match input.one_row && input.ask.reads() > 0 {
             true => input.max_chunk_size,
-            false => rows,
+            false => input.ask.rows(),
         };
         let demand = input
             .bounding
@@ -3965,15 +3938,7 @@ impl NativeRead for FragmentRead {
             input.max_chunk_size,
         );
         let previous_bytes = chunk.memory_usage();
-        let reader = &mut self.reader;
-        let fetched = match (&input.meter, &input.charge) {
-            (Some(meter), _) => meter.read(input.task, || reader.next(chunk)),
-            (None, Some(charge)) => charge.read(|| reader.next(chunk)),
-            (None, None) => {
-                let _scope = ruv2::with_next_io_acc(next_io);
-                reader.next(chunk)
-            }
-        };
+        let fetched = self.reader.next(chunk);
         let bytes = chunk.memory_usage();
         input.chunk_charge.consume(bytes - previous_bytes);
         input.read_failed = fetched.is_err();
@@ -4017,7 +3982,7 @@ impl NativeRead for FragmentRead {
             let consume = |bytes| input.chunk_charge.consume(bytes);
             let (page, host) = kept
                 .take(chunk, next, consume, &input.memory, inlet)
-                .map_err(|e| diagnostic(&self.statement, e))?;
+                .map_err(|e| run_error(&self.statement, e))?;
             self.host = host;
             Ok(Some(page))
         } else {
@@ -4030,7 +3995,7 @@ impl NativeRead for FragmentRead {
                 input.boundary.inlet(self.edge),
             )
             .map(Some)
-            .map_err(|e| diagnostic(&self.statement, e))
+            .map_err(|e| run_error(&self.statement, e))
         }
     }
 }
@@ -4046,11 +4011,11 @@ struct SqlFragment {
     // segment, where it opens again and again.
     reserve: Option<Arc<ReopenReserve>>,
     reader: Arc<Mutex<FragmentRead>>,
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     statement: crate::StatementMemory,
     label: &'static str,
     ids: Arc<str>,
-    sql_error: Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
+    sql_error: Arc<tidb_goruntime::sync::Mutex<Option<tidb_terror::MysqlError>>>,
     // The run of one task, for all openings. Its pages are dropped before
     // `run` releases their charges.
     serial: Option<SerialRun>,
@@ -4203,7 +4168,7 @@ pub(super) fn condition_reporter(
        + 'static {
     let (ctx, failed) = (ctx.clone(), failed.clone());
     move |_, level, condition| {
-        let error = mysql_condition(condition).ok_or(KernelError::DiagnosticSink)?;
+        let error = mysql_error(condition).ok_or(KernelError::DiagnosticSink)?;
         match level {
             // Several tasks: kept for the reporting task's input
             // (`InputOrderedPipe`).
@@ -4231,7 +4196,8 @@ pub(super) fn condition_reporter(
 pub(super) fn statement_context(
     ctx: &crate::StmtContext,
 ) -> Result<Arc<StatementContext>, ExecError> {
-    use tidb_exprctx::{BlockEncryptionMode as Mode, Columns, ErrorLevel};
+    use tidb_errctx::Level as ErrorLevel;
+    use tidb_exprctx::{BlockEncryptionMode as Mode, Columns};
     use tiforth_types::statement::SourceErrorLevel as Level;
     let level = |l| match l {
         ErrorLevel::Warn => Level::Warn,
@@ -4249,7 +4215,7 @@ pub(super) fn statement_context(
     });
     let now = StatementInstant::from_unix(seconds, nanos).ok_or_else(|| invalid(&"clock"))?;
     let settings = settings_from_session(&WireSessionSettings {
-        sql_mode: ctx.session_sql_mode().0 as u64,
+        sql_mode: ctx.sql_mode().0 as u64,
         type_flags: ctx.type_flags().bits(),
         pushdown_flags: ctx.push_down_flags(),
         // The pinned native expression Columns context exposes these three
@@ -4297,9 +4263,11 @@ fn reporting(
         + Sync
         + 'static,
 ) -> ExpressionConfig {
-    let parameters = stmt.prepared_params().cloned();
+    let parameters: Arc<[tidb_datatype::Datum]> = (0..)
+        .map_while(|order| tidb_exprctx::Columns::get_param_value(stmt, order).ok())
+        .collect();
     config.statement.diagnostics = Some(BatchReporter::forward(move |row, level, condition| {
-        tiforth_binding::with_parameter_values(parameters.as_ref(), || {
+        tiforth_binding::with_parameter_values(Some(&parameters), || {
             condition.with_rendered(|ready| report(row, level, ready))
         })
     }));
@@ -4331,11 +4299,6 @@ fn a_statement_runs_at_its_own_instant() {
     assert_eq!(instant(&lazy), started);
 }
 
-/// The error a condition of an expression reaches the client as.
-fn mysql_condition(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlError> {
-    Some(mysql_error(report)?.from_evaluation())
-}
-
 /// The error a report reaches the client as: TiForth's text and Go's error
 /// class, with the user's data redacted as `tidb_redact_log` asks.
 pub(super) fn mysql_error(report: RenderedCondition<'_>) -> Option<tidb_terror::MysqlError> {
@@ -4358,7 +4321,7 @@ fn mysql_error_under(
         }
     })?;
     let code = report.template.mysql_code;
-    let mut error = MysqlError::from_parts(
+    let mut error = MysqlError::new(
         code,
         report.template.sqlstate,
         bytes_to_str(&message).into_owned(),
@@ -4370,34 +4333,16 @@ fn mysql_error_under(
     Some(error)
 }
 
-// What a member below the segment's root counts as its native executor's
-// Next does: the rows it read, those it hands the member above it, and its
-// basic stats. A native Selection Next can read several rejected batches
-// before it returns. Keep those child receipts pending until the equivalent
-// successful handoff (or EOF); a failed read/predicate must not commit them.
-pub(in crate::driver::physical_builder) struct MemberMeter {
-    cache: Option<ruv2::Ruv2NextCache>,
-    // The meter of the member above it, whose input its handoffs are; the
-    // segment root's input counts toward its Next (`parent`, `charge`).
-    above: Option<Arc<MemberMeter>>,
-    // Per BP task: the rows its reads returned since its last handoff. Of
-    // several, one can hand a page on while its next read still runs
-    // (`NativeInput::read_to_end`): a read counts once it has returned.
-    inputs: Vec<std::sync::Mutex<Arc<ruv2::NextIoAcc>>>,
-    // What the handoff counts toward, set for each Next: a step may run on
-    // another thread. Of a run that only a waiting Next drives.
-    parent: std::sync::Mutex<InputMeter>,
-    // Several tasks: where their handoffs count instead of `parent`.
-    charge: Option<Arc<NextCharge>>,
-    // Its basic stats, when collected (#17).
+/// The basic stats of a member below the segment's root, as its native
+/// executor's: what it hands the member above it.
+pub(in crate::builder::tiforth) struct MemberMeter {
+    /// When collected (#17).
     stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
     loops: MemberLoops,
-    // The rows a LIMIT above it still asks for (`demands`): a page can hold
-    // more, which its native executor would not hand up.
+    /// The rows a LIMIT above it still asks for (`demands`): a page can hold
+    /// more, which its native executor would not hand up.
     asked: Option<AtomicUsize>,
-    // Its output columns, where its pages carry row numbers (`OwnRows`).
-    width: Option<usize>,
-    // Whether its end is counted.
+    /// Whether its end is counted.
     ended: AtomicBool,
 }
 
@@ -4416,7 +4361,7 @@ enum MemberLoops {
 }
 
 impl MemberLoops {
-    fn filled(meta: &ExecutorMeta) -> Self {
+    fn filled(meta: &BaseExecutorV2) -> Self {
         Self::Filled {
             chunk: meta.max_chunk_size().max(1),
             rows: AtomicUsize::new(0),
@@ -4435,11 +4380,6 @@ impl MemberLoops {
         }
     }
 
-    /// Whether the native executor has filled a chunk.
-    fn any_filled(&self) -> bool {
-        matches!(self, Self::Filled { chunk, rows } if rows.load(Ordering::Relaxed) >= *chunk)
-    }
-
     /// The loops of the member's end: the last rows' and the empty one.
     fn end(&self) -> usize {
         1 + self.last()
@@ -4455,32 +4395,28 @@ impl MemberLoops {
 }
 
 impl MemberMeter {
-    /// `read`, for `task`, whose rows stay pending until the task's next
-    /// handoff to the member above.
-    fn read<T>(&self, task: usize, read: impl FnOnce() -> T) -> T {
-        if let [inputs] = &self.inputs[..] {
-            // The child's own workers may go on counting there until the
-            // handoff, as toward the native executor's Next.
-            let inputs = inputs.lock().unwrap().clone();
-            let _scope = ruv2::with_next_io_acc(Some(inputs));
-            return read();
+    fn new(
+        stats: Option<Arc<super::tiforth_route_stats::SegmentStats>>,
+        loops: MemberLoops,
+        asked: Option<usize>,
+    ) -> Self {
+        Self {
+            stats,
+            loops,
+            asked: asked.map(AtomicUsize::new),
+            ended: AtomicBool::new(false),
         }
-        let (result, rows) = counted(read);
-        self.inputs[task].lock().unwrap().absorb(&rows);
-        result
     }
 
-    // BP calls the next pipe in the same task before returning to the host.
-    // Commit here, not when Projection succeeds or the host takes its page.
-    fn handoff(&self, task: usize, rows: usize, width: usize) {
-        let width = self.width.unwrap_or(width);
+    /// A task of it hands on a page of `rows` rows.
+    fn handoff(&self, rows: usize) {
+        let Some(stats) = &self.stats else { return };
         let rows = self.asked.as_ref().map_or(rows, |asked| {
             let take = |left: usize| Some(left.saturating_sub(rows));
             let left = asked.try_update(Ordering::Relaxed, Ordering::Relaxed, take);
             left.unwrap_or_default().min(rows)
         });
-        let inputs = std::mem::take(&mut *self.inputs[task].lock().unwrap());
-        self.record(task, &inputs, rows, width, self.loops.handoff(rows));
+        stats.handed_up(self.loops.handoff(rows), rows);
     }
 
     /// A Next that filled its chunk across handoffs delivered rows: one
@@ -4491,8 +4427,8 @@ impl MemberMeter {
         }
     }
 
-    /// The handoff of the fragment's end, once every task has finished:
-    /// the reads no handoff took yet, with no row. It counts once.
+    /// The handoff of the fragment's end, once every task has finished, with
+    /// no row. It counts once.
     fn handoff_end(&self) {
         self.end_after(self.loops.end());
     }
@@ -4504,151 +4440,9 @@ impl MemberMeter {
     }
 
     fn end_after(&self, loops: usize) {
-        if self.ended.swap(true, Ordering::Relaxed) {
-            return;
+        if let (false, Some(stats)) = (self.ended.swap(true, Ordering::Relaxed), &self.stats) {
+            stats.handed_up(loops, 0);
         }
-        if self.inputs.len() == 1 {
-            let inputs = std::mem::take(&mut *self.inputs[0].lock().unwrap());
-            return self.record(0, &inputs, 0, 0, loops);
-        }
-        let inputs = ruv2::NextIoAcc::default();
-        for task in &self.inputs {
-            let read: Arc<ruv2::NextIoAcc> = std::mem::take(&mut *task.lock().unwrap());
-            inputs.absorb(&read);
-        }
-        self.record(0, &inputs, 0, 0, loops);
-    }
-
-    fn record(
-        &self,
-        task: usize,
-        inputs: &ruv2::NextIoAcc,
-        rows: usize,
-        width: usize,
-        loops: usize,
-    ) {
-        if let Some(stats) = &self.stats {
-            stats.handed_up(loops, rows);
-        }
-        match (&self.above, &self.charge) {
-            (Some(above), _) => above.inputs[task].lock().unwrap().add_input(rows, width),
-            (None, Some(charge)) => charge.add_input(rows, width),
-            (None, None) => {
-                if let Some(parent) = self.parent.lock().unwrap().current() {
-                    parent.add_input(rows, width);
-                }
-            }
-        }
-        if let Some(cache) = &self.cache {
-            ruv2::add_ruv2_executor_metric_cached(
-                &cache.metrics,
-                cache.info,
-                &cache.recorder,
-                inputs.in_rows(),
-                rows as i64,
-                inputs.in_cells(),
-                ruv2::calc_cell_count(rows, width),
-            );
-        }
-    }
-}
-
-/// `read`, and the rows it returned.
-fn counted<T>(read: impl FnOnce() -> T) -> (T, Arc<ruv2::NextIoAcc>) {
-    let rows = Arc::new(ruv2::NextIoAcc::default());
-    let _scope = ruv2::with_next_io_acc(Some(rows.clone()));
-    (read(), rows)
-}
-
-/// The RU input meter of the operator that reads some rows.
-pub(super) struct InputMeter(InputOf);
-
-enum InputOf {
-    /// The Next that waits for them, if it has a meter.
-    Next(Option<Arc<ruv2::NextIoAcc>>),
-    /// The aggregate of the segment. A StreamAgg goes on reading after it
-    /// handed groups to the member above it, for its next handoff.
-    Aggregate(Arc<MemberMeter>),
-}
-
-impl InputMeter {
-    /// Of no Next: the rows count nowhere.
-    pub(super) fn uncounted() -> Self {
-        Self(InputOf::Next(None))
-    }
-
-    /// Of the Next that runs on this thread.
-    pub(super) fn of_next() -> Self {
-        Self(InputOf::Next(ruv2::current_next_io_acc()))
-    }
-
-    /// Where rows read now count.
-    pub(super) fn current(&self) -> Option<Arc<ruv2::NextIoAcc>> {
-        match &self.0 {
-            InputOf::Next(meter) => meter.clone(),
-            InputOf::Aggregate(meter) => Some(meter.inputs[0].lock().unwrap().clone()),
-        }
-    }
-}
-
-/// Where a pull run of several tasks counts its child's rows and the
-/// handoffs of the member below its root (#refine:#49 B2 PR3): toward the writer's Next
-/// running at the time, as the native ProjectionExec's fetcher reads inside
-/// its parent's Next and forwards that Next's required rows. The tasks also
-/// read between two Nexts; that work counts toward the next Next, so the
-/// statement's totals are the native ones. (One task reads only while the
-/// writer waits inside a Next, and counts there directly.)
-#[derive(Default)]
-pub(in crate::driver::physical_builder) struct NextCharge(std::sync::Mutex<NextChargeState>);
-
-#[derive(Default)]
-struct NextChargeState {
-    // While a Next runs: its meter, if it has one.
-    current: Option<Option<Arc<ruv2::NextIoAcc>>>,
-    // The work since the last Next returned.
-    between: ruv2::NextIoAcc,
-}
-
-impl NextCharge {
-    /// A Next with `meter` runs until the returned guard drops.
-    fn begin(self: Arc<Self>, meter: Option<Arc<ruv2::NextIoAcc>>) -> ChargedNext {
-        {
-            let mut state = self.0.lock().unwrap();
-            let between = std::mem::take(&mut state.between);
-            if let Some(meter) = &meter {
-                meter.absorb(&between);
-            }
-            state.current = Some(meter);
-        }
-        ChargedNext(self)
-    }
-
-    fn charge(&self, add: impl FnOnce(&ruv2::NextIoAcc)) {
-        let state = self.0.lock().unwrap();
-        match &state.current {
-            Some(Some(meter)) => add(meter),
-            Some(None) => {}
-            None => add(&state.between),
-        }
-    }
-
-    /// `read`, whose rows count toward the Next that runs when it returns.
-    fn read<T>(&self, read: impl FnOnce() -> T) -> T {
-        let (result, rows) = counted(read);
-        self.charge(|meter| meter.absorb(&rows));
-        result
-    }
-
-    fn add_input(&self, rows: usize, width: usize) {
-        self.charge(|meter| meter.add_input(rows, width));
-    }
-}
-
-struct ChargedNext(Arc<NextCharge>);
-
-impl Drop for ChargedNext {
-    fn drop(&mut self) {
-        self.0 .0.lock().unwrap().current = None;
     }
 }
 
@@ -4733,9 +4527,8 @@ fn metered(
         meter: Arc<MemberMeter>,
     }
     impl Metered {
-        fn handoff(&self, thread: ThreadId, batch: &Batch) {
-            self.meter
-                .handoff(thread, batch.len(), batch.page().num_columns());
+        fn handoff(&self, batch: &Batch) {
+            self.meter.handoff(batch.len());
         }
     }
     impl PipeOperator<TiForthTypes> for Metered {
@@ -4750,7 +4543,7 @@ fn metered(
         ) -> Result<OpOutput<Batch>, ArrowError> {
             let output = self.pipe.pipe(ctx, thread, input)?;
             if let OpOutput::PipeEven(batch) | OpOutput::SourcePipeHasMore(batch) = &output {
-                self.handoff(thread, batch);
+                self.handoff(batch);
             }
             Ok(output)
         }
@@ -4764,7 +4557,7 @@ fn metered(
         ) -> Result<OpOutput<Batch>, ArrowError> {
             let output = self.pipe.drain(ctx, thread)?;
             if let OpOutput::Finished(Some(batch)) = &output {
-                self.handoff(thread, batch);
+                self.handoff(batch);
             }
             Ok(output)
         }
@@ -4789,13 +4582,13 @@ struct PipePlan {
 }
 
 /// A member's pipe that counts the rows of all its tasks.
-pub(in crate::driver::physical_builder) struct CountingPipe {
+pub(in crate::builder::tiforth) struct CountingPipe {
     /// The number of pipes below it.
-    pub(in crate::driver::physical_builder) at: usize,
-    pub(in crate::driver::physical_builder) counts: Counts,
+    pub(in crate::builder::tiforth) at: usize,
+    pub(in crate::builder::tiforth) counts: Counts,
 }
 
-pub(in crate::driver::physical_builder) enum Counts {
+pub(in crate::builder::tiforth) enum Counts {
     Limit(Arc<tiforth_operator::limit::Limit>),
     /// A MaxOneRow, with where its run says how many tasks it has.
     OneRow(Arc<std::sync::OnceLock<usize>>),
@@ -4818,7 +4611,6 @@ struct Opening {
     // As in `Run`.
     fill: bool,
     full_reads: bool,
-    charge: Option<Arc<NextCharge>>,
     // Set as the input is taken (`SqlFragment::take_input`).
     floors: Vec<Arc<ChargeFloor>>,
     first_next_floors: Vec<(Arc<ChargeFloor>, i64)>,
@@ -4893,7 +4685,6 @@ impl SqlFragment {
         }
         // The last opening's run has ended.
         *self.sql_error.lock().unwrap() = None;
-        let tasks = self.tasks;
         let config = template.config(values);
         let own_columns = &template.own_columns;
         let stages = &self.binding.stages;
@@ -4901,10 +4692,6 @@ impl SqlFragment {
         let place = self.binding.place;
         let filling = self.binding.filling_selection();
         let fill = filling.is_some();
-        // Several tasks, or a join's: the writer's Next their work counts
-        // toward. An aggregate reads its input only while its Next waits.
-        let charge = ((tasks > 1 && !place.feeds_aggregate()) || place == Place::AboveHashJoin)
-            .then(|| Arc::new(NextCharge::default()));
         // Each member below the segment's root counts as its native
         // executor's Next (`MemberMeter`): a loop for each handoff, but,
         // from the Selection its parent's chunk is filled from up, one for
@@ -4917,14 +4704,9 @@ impl SqlFragment {
         let demands = &template.demands;
         let mut meters: Vec<Arc<MemberMeter>> = Vec::with_capacity(below_root);
         for (at, stage) in stages[..below_root].iter().enumerate().rev() {
-            meters.push(Arc::new(MemberMeter {
-                cache: stage.meter.clone(),
-                above: meters.last().cloned(),
-                inputs: (0..tasks).map(|_| Default::default()).collect(),
-                parent: Mutex::new(InputMeter::uncounted()),
-                charge: charge.clone(),
-                stats: stage.stats.clone(),
-                loops: match (place, filling.is_none_or(|filling| at >= filling)) {
+            meters.push(Arc::new(MemberMeter::new(
+                stage.stats.clone(),
+                match (place, filling.is_none_or(|filling| at >= filling)) {
                     _ if max_one_row.is_some_and(|top| at < top) => MemberLoops::Handoff,
                     (Place::BelowAggregate, true) if fill => filled(),
                     (Place::BetweenAggregates, _) => filled(),
@@ -4933,10 +4715,8 @@ impl SqlFragment {
                     (Place::AboveAggregate | Place::AboveHashJoin, false) => filled(),
                     _ => MemberLoops::Handoff,
                 },
-                asked: demands[at + 1].map(AtomicUsize::new),
-                width: own_columns.as_ref().map(|stages| stages[at].len()),
-                ended: AtomicBool::new(false),
-            }));
+                demands[at + 1],
+            )));
         }
         meters.reverse();
         let limits = template.limits();
@@ -4964,7 +4744,6 @@ impl SqlFragment {
                 .and_then(|stages| stages.last().cloned()),
             fill,
             full_reads: stages.iter().any(FragmentStage::is_selection),
-            charge,
             floors: Vec::new(),
             first_next_floors: Vec::new(),
             plan: PipePlan {
@@ -5256,11 +5035,8 @@ impl SqlFragment {
             schema: opening.schema.clone(),
             memory: opening.memory.clone(),
             boundary: self.boundary.clone(),
-            meter: opening.plan.meters.first().cloned(),
             max_chunk_size,
             ask: ReadAsk::new(max_chunk_size),
-            charge: opening.charge.clone(),
-            task: 0,
             input_eof: false,
             read_failed: false,
             limits: std::mem::take(&mut opening.limits),
@@ -5354,7 +5130,6 @@ impl SqlFragment {
             memory,
             fill,
             full_reads,
-            charge,
             floors,
             first_next_floors,
             ..
@@ -5383,7 +5158,6 @@ impl SqlFragment {
             fill,
             full_reads,
             asked,
-            charge,
             floors,
             first_next_floors,
         });
@@ -5567,9 +5341,6 @@ impl SqlFragment {
         statement
             .check()
             .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
-        // The child's rows and the members' handoffs count toward this
-        // Next, on whichever thread its read and steps run.
-        let next_io = ruv2::current_next_io_acc();
         {
             // A standalone Selection gives its child an independent native
             // Chunk. The parent's row limit only controls delivery of the
@@ -5578,7 +5349,7 @@ impl SqlFragment {
                 true => run.max_chunk_size,
                 false => limit.get(),
             };
-            *run.ask.next.lock().unwrap() = (rows, next_io.clone());
+            run.ask.ask(rows);
         }
         // Only a child that is read again after its end needs to know it.
         let reads_again = run.fill && self.inner.is_some();
@@ -5588,14 +5359,6 @@ impl SqlFragment {
                 .as_ref()
                 .expect("an open fragment input")
                 .input_eof;
-        // Several tasks: their work counts toward this Next until it returns.
-        let _charged = run
-            .charge
-            .clone()
-            .map(|charge| charge.begin(next_io.clone()));
-        if let Some(meter) = run.meters.last() {
-            *meter.parent.lock().unwrap() = InputMeter(InputOf::Next(next_io));
-        }
         self.start_planned()?;
         // As the native ProjectionExec and LimitExec, whatever the parent
         // asks for: the rows of one child chunk.
@@ -5831,20 +5594,8 @@ impl Executor for SqlFragment {
         lock_read(&self.reader).reader.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -5869,7 +5620,7 @@ mod diagnostic_tests {
             (invalid_boundary, b"\x82 after precision"),
         ] {
             let operand = [prefix.as_slice(), tail].concat();
-            let error = mysql_condition(RenderedCondition::new(
+            let error = mysql_error(RenderedCondition::new(
                 SqlCondition {
                     mysql_code: 1292,
                     sqlstate: *b"22007",
@@ -5882,7 +5633,6 @@ mod diagnostic_tests {
             assert_eq!(error.code, 1292);
             assert_eq!(error.state, *b"22007");
             assert!(error.equal(&tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL));
-            assert!(error.is_from_evaluation());
             let expected = [
                 b"Truncated incorrect INTEGER value: '".as_slice(),
                 &prefix,
@@ -5893,42 +5643,6 @@ mod diagnostic_tests {
                 expected.concat()
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod meter_tests {
-    use super::*;
-
-    /// A task hands its page on in the middle of its next read: the rows of
-    /// that read count toward its next handoff, or the end.
-    #[test]
-    fn a_read_counts_after_the_handoff_it_overlaps() {
-        let metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
-        let meter = MemberMeter {
-            cache: ruv2::Ruv2NextCache::new("*executor.SelectionExec", Some(&metrics)),
-            above: None,
-            inputs: (0..2).map(|_| Default::default()).collect(),
-            parent: Mutex::new(InputMeter::uncounted()),
-            charge: None,
-            stats: None,
-            loops: MemberLoops::Handoff,
-            asked: None,
-            width: None,
-            ended: AtomicBool::new(false),
-        };
-        // As the child's Next, which counts its rows as it returns.
-        let returns = |rows| ruv2::current_next_io_acc().unwrap().add_input(rows, 1);
-        let units = || crate::host_parity::ru(&metrics)["l2"]["SelectionExec"].clone();
-        meter.read(1, || returns(4));
-        meter.read(1, || {
-            meter.handoff(1, 2, 1);
-            assert_eq!(units(), 6);
-            returns(3);
-        });
-        assert_eq!(units(), 6);
-        meter.handoff_end();
-        assert_eq!(units(), 9);
     }
 }
 
@@ -6032,7 +5746,7 @@ mod carried_page_tests {
             } else {
                 field.add_flags(FieldTypeFlags::NOT_NULL);
             }
-            let result_type = field.clone();
+            let result_type = FieldType::clone(field);
             let expressions = std::slice::from_mut(&mut expression);
             tiforth_binding::plan_unplanned(expressions, 4);
             let binding = bind_projection(

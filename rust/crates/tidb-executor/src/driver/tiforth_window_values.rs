@@ -9,7 +9,7 @@ use arrow_buffer::{i256, NullBuffer};
 use arrow_schema::{DataType, Field};
 use std::{ops::Range, sync::Arc};
 use tidb_datatype::{Decimal, MyDecimal, TimeType, MYDECIMAL_STRUCT_SIZE};
-use tidb_expr::tiforth_binding::time_kind;
+use tidb_expr::tiforth_binding::{packed_civil, time_kind};
 use tidb_tiforth_statement::input_sites;
 use tiforth_memory::HostMemory;
 use tiforth_types::{
@@ -71,7 +71,8 @@ fn packed_of_cell(raw: u64) -> u64 {
 }
 
 /// The Chunk time cell `Time::from_packed_uint(packed, ..)` builds, before
-/// its type and fsp bits, for a packed value it accepts ([`packed_fits`]).
+/// its type and fsp bits: of a year over 14 bits and microseconds over 20, the
+/// low bits.
 #[inline]
 fn cell_of_packed(packed: u64) -> u64 {
     let year_month = packed >> 46;
@@ -79,14 +80,6 @@ fn cell_of_packed(packed: u64) -> u64 {
         | ((year_month % 13) << 46)
         | (packed & CIVIL_IN_PLACE)
         | ((packed & 0x0f_ffff) << 4)
-}
-
-/// Whether `Time::from_packed_uint` accepts `packed`: its year (the packed
-/// `year * 13 + month` over 13) fits 14 bits and its 24-bit microseconds
-/// 20. Every other field fits its `CoreTime` bits by construction.
-#[inline]
-fn packed_fits(packed: u64) -> bool {
-    (packed >> 46) / 13 < 1 << 14 && packed & 0x00ff_ffff < 1 << 20
 }
 
 /// The DATE, DATETIME or TIMESTAMP input column `slot` under TiForth's
@@ -215,9 +208,7 @@ pub(super) fn read_civil_rows(
         let row = chunk.get_row(i);
         if !row.is_null(slot) {
             let time = row.get_time(slot);
-            let n = time
-                .to_packed_uint()
-                .map_err(|e| ArrowError::ComputeError(format!("{e:?}")))?;
+            let n = packed_civil(&time).map_err(super::tiforth_routes::Raised::arrow)?;
             dst.copy_from_slice(&n.to_ne_bytes());
             status.as_mut_bytes()[i] = cell_status(time, n, ty, fsp)?;
         }
@@ -229,10 +220,9 @@ pub(super) fn read_civil_rows(
 /// DATE, DATETIME or TIMESTAMP column `slot` of `kind` and declared `fsp`:
 /// each cell is `Time::from_packed_uint(packed, kind, fsp).go_raw()`, built
 /// with bit operations in one batch append ([`Chunk::append_fixed_cells`]);
-/// the type and fsp bits come from that constructor once. The rows before
-/// the first value it refuses are appended, and its error returned, as the
-/// former row loop ([`write_civil_rows`]) does; a column of another width
-/// takes that loop. No time zone conversion happens here.
+/// the type and fsp bits come from that constructor once. A column of another
+/// width takes the row loop ([`write_civil_rows`]). No time zone conversion
+/// happens here.
 pub(super) fn write_civil(
     values: &arrow_array::StructArray,
     packed: &arrow_array::UInt64Array,
@@ -256,31 +246,17 @@ pub(super) fn write_civil(
         return write_civil_rows(values, packed, rows, kind, fsp, slot, output);
     }
     let natives = &packed.values()[rows.clone()];
-    // The first valid row the constructor refuses, if any.
-    let refused = if natives.iter().all(|&value| packed_fits(value)) {
-        None
-    } else {
-        (0..natives.len()).find(|&i| !values.is_null(rows.start + i) && !packed_fits(natives[i]))
-    };
-    let accepted = refused.unwrap_or(natives.len());
     output.append_fixed_cells(
         slot,
-        accepted,
+        natives.len(),
         super::batch_validity(values, rows.start),
         |cells| {
-            for (cell, &value) in cells.chunks_exact_mut(8).zip(&natives[..accepted]) {
+            for (cell, &value) in cells.chunks_exact_mut(8).zip(natives) {
                 cell.copy_from_slice(&(cell_of_packed(value) | metadata).to_ne_bytes());
             }
         },
     );
-    match refused {
-        None => Ok(()),
-        Some(i) => {
-            let error = tidb_datatype::Time::from_packed_uint(natives[i], kind, fsp)
-                .expect_err("a refused packed value");
-            Err(ExecError::internal(format!("{error:?}")))
-        }
-    }
+    Ok(())
 }
 
 /// The former civil output loop: each row's `Time::from_packed_uint`, then
@@ -713,12 +689,12 @@ fn written_decimal(raw: MyDecimal, write: super::DecimalWrite) -> MyDecimal {
     match write {
         super::DecimalWrite::Original => raw,
         // The native datum writer preserves hidden fractional words.
-        super::DecimalWrite::Computed => Decimal::from_my_decimal(&raw).to_chunk_my_decimal_lossy(),
+        super::DecimalWrite::Computed => raw,
         // Round the exported copy only. Grouping and accumulation read
         // the original work value, including digits past its display scale.
         super::DecimalWrite::Rounded(scale) => Decimal::from_my_decimal(&raw)
             .round_to_scale(scale)
-            .to_chunk_my_decimal_lossy(),
+            .to_my_decimal(),
     }
 }
 
@@ -1113,14 +1089,6 @@ mod decimal_oracle_tests {
         cells
     }
 
-    /// The Decimal128 value of the former path: its i256 coefficient,
-    /// which then had to fit an `i128`.
-    fn former_i128(decimal: &MyDecimal, scale: i8) -> Option<i128> {
-        text_coefficient(decimal, scale, &mut Vec::new())
-            .ok()?
-            .to_i128()
-    }
-
     /// `cell_coefficient` (the direct read of the words) gives each cell the
     /// former text path's coefficient at every bound scale, or fails where
     /// it failed: digits past the scale that are not zeros, a magnitude
@@ -1506,9 +1474,8 @@ mod civil_oracle_tests {
     /// `write_civil` (bit operations, one batch append per page) leaves the
     /// Chunk column as the former row loop does -- cells, NULL bits, a
     /// NULL's bytes, capacities -- over three pages of a (sliced) struct,
-    /// the first two ending mid-byte, for every declaration; and where a
-    /// packed value is refused (a year past 14 bits, microseconds past 20)
-    /// it appends the same rows before failing with the same error.
+    /// the first two ending mid-byte, for every declaration, a year past 14
+    /// bits and microseconds past 20 included.
     #[test]
     fn civil_output_matches_the_row_loop() {
         let mut rng = Rng(0x0dd_c1e5);
@@ -1518,7 +1485,7 @@ mod civil_oracle_tests {
                 let rows = 300;
                 let packed: Vec<u64> = (0..rows + 5)
                     .map(|row| match (round, row % 97) {
-                        // Mostly accepted values; a refused one in some rounds.
+                        // Mostly real values; any bits in some rounds.
                         (0..=29, _) | (_, 0..=95) => {
                             civil(&mut rng, kind, fsp.min(6)).to_packed_uint().unwrap()
                                 | if rng.below(4) == 0 {
@@ -1552,16 +1519,8 @@ mod civil_oracle_tests {
                 let mut by_row = Chunk::new(std::slice::from_ref(&ty), 32, 1024);
                 let fsp = fsp.max(0);
                 for page in [0..37, 37..203, 203..rows] {
-                    let one = write_civil(&values, packed, page.clone(), kind, fsp, 0, &mut direct);
-                    let other = write_civil_rows(&values, packed, page, kind, fsp, 0, &mut by_row);
-                    assert_eq!(
-                        format!("{one:?}"),
-                        format!("{other:?}"),
-                        "{kind:?} fsp {fsp} round {round}"
-                    );
-                    if one.is_err() {
-                        break;
-                    }
+                    write_civil(&values, packed, page.clone(), kind, fsp, 0, &mut direct).unwrap();
+                    write_civil_rows(&values, packed, page, kind, fsp, 0, &mut by_row).unwrap();
                 }
                 assert_eq!(
                     *direct.column(0),
@@ -1580,8 +1539,7 @@ mod civil_oracle_tests {
 
     /// The bit transforms are `Time`'s: `packed_of_cell` is
     /// `from_go_raw(..).to_packed_uint()` on any cell, and `cell_of_packed`
-    /// is `from_packed_uint(..).go_raw()` (before its type and fsp bits)
-    /// exactly where `packed_fits` says it accepts the value.
+    /// is `from_packed_uint(..).go_raw()` (before its type and fsp bits).
     #[test]
     fn civil_bit_transforms_are_times() {
         let mut rng = Rng(0xb17_5);
@@ -1598,17 +1556,14 @@ mod civil_oracle_tests {
                 "{raw:#x}"
             );
             for kind in [TimeType::Date, TimeType::DateTime, TimeType::Timestamp] {
-                let built = Time::from_packed_uint(raw, kind, 3);
-                assert_eq!(built.is_ok(), packed_fits(raw), "{raw:#x}");
-                if let Ok(built) = built {
-                    assert_eq!(cell_of_packed(raw), built.go_raw() & !0xf, "{raw:#x}");
-                }
+                let built = Time::from_packed_uint(raw, kind, 3).unwrap();
+                assert_eq!(cell_of_packed(raw), built.go_raw() & !0xf, "{raw:#x}");
             }
         }
     }
 }
 
-pub(in crate::driver::physical_builder) fn describe_enum_or_set(
+pub(in crate::builder::tiforth) fn describe_enum_or_set(
     array: &dyn Array,
     row: usize,
 ) -> Result<String, ArrowError> {
@@ -1621,7 +1576,7 @@ pub(in crate::driver::physical_builder) fn describe_enum_or_set(
     Ok(String::from_utf8_lossy(name).into_owned())
 }
 
-pub(in crate::driver::physical_builder) fn describe_vector(
+pub(in crate::builder::tiforth) fn describe_vector(
     array: &dyn Array,
     row: usize,
 ) -> Result<String, ArrowError> {

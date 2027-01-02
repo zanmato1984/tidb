@@ -30,16 +30,15 @@ impl BoundExpand {
 /// # Errors
 ///
 /// Levels that the planner does not make are an internal error.
-pub(in crate::driver::physical_builder) fn plan_expand(
-    plan: &PhysicalPlan,
+pub(in crate::builder::tiforth) fn plan_expand(
     read: &MemberOutput,
     levels: &[Vec<Expression>],
-    output: &ExecutorMeta,
+    output: &BaseExecutorV2,
     slots: RuntimeSlots,
 ) -> Result<Option<PlannedBinding>, DriverError> {
     let internal =
         |what: &str| DriverError::from(ExecError::internal(format!("TiForth Expand: {what}")));
-    let columns = physical_result_columns(plan, output.schema());
+    let columns = named_columns(output.schema());
     if levels.iter().any(|level| level.len() != columns.len()) {
         return Err(internal("a level has another width than the output"));
     }
@@ -82,15 +81,19 @@ pub(in crate::driver::physical_builder) fn plan_expand(
             Expression::Column(column) => usize::try_from(column.index)
                 .map(LevelColumn::Input)
                 .map_err(|_| internal("a level reads an unresolved column")),
-            Expression::Constant(constant) => match (&constant.value, ty) {
-                (Datum::Null, ty) => Ok(LevelColumn::Constant(arrow_array::new_null_array(ty, 1))),
-                (Datum::UInt(number), DataType::UInt64) => {
-                    Ok(LevelColumn::Constant(Arc::new(UInt64Array::from(vec![
-                        *number,
-                    ]))))
+            Expression::Constant(constant) => {
+                match (constant.stored().map_err(crate::ExecError::from)?, ty) {
+                    (Datum::Null, ty) => {
+                        Ok(LevelColumn::Constant(arrow_array::new_null_array(ty, 1)))
+                    }
+                    (Datum::UInt(number), DataType::UInt64) => {
+                        Ok(LevelColumn::Constant(Arc::new(UInt64Array::from(vec![
+                            *number,
+                        ]))))
+                    }
+                    _ => Err(internal("a level has a value that is no grouping number")),
                 }
-                _ => Err(internal("a level has a value that is no grouping number")),
-            },
+            }
             _ => Err(internal("a level computes a value")),
         }
     };

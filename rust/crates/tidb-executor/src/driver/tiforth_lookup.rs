@@ -1,22 +1,21 @@
 //! The TiForth segments of an index join's inner side (#refine:#207).
 //!
 //! Go builds the inner side anew for each lookup task
-//! (`dataReaderBuilder.buildExecutorForIndexJoinInternal`). An inner worker
-//! ([`super::DataReaderBuilder`]) builds each task's readers so, and the
-//! native executors over them. It builds the executor of a segment once, on
-//! its first task: over a [`TaskInput`], which each task gives the executor
-//! it built below the segment, and over the other side of the segment's
-//! join, if it has one. Each task opens it, as an Apply opens its inner side
-//! for each outer row.
+//! (`dataReaderBuilder.buildExecutorForIndexJoinInternal`). So does
+//! [`super::DataReaderBuilder`] each task's readers, and the native executors
+//! over them. The executor of a segment is kept: over a [`TaskInput`], which
+//! each task gives the executor it built below the segment, and over the other
+//! side of the segment's join, if it has one. Each task opens one that no other
+//! uses ([`Idle`]), as an Apply opens its inner side for each outer row.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
-use tidb_executor_internal_exec::Executor;
+use tidb_executor_internal_exec::{BaseExecutorV2, Executor};
 use tidb_expr::column::Column;
-use tidb_expr::schema::Schema;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, TiForthMark};
 
 use super::{index_join_lookup_child_idx, only_child, DriverError};
@@ -58,7 +57,7 @@ pub(super) fn task_input<'p>(
     }
 }
 
-/// The plans whose executors a worker builds once for the segment `root`
+/// The plans whose executors a [`WorkerSegment`] keeps for the segment `root`
 /// roots: every one below it but those of a task, from `input` down.
 fn retained(root: &PhysicalPlan, input: i32, ids: &mut Vec<i64>) {
     if root.id() == input {
@@ -72,30 +71,11 @@ fn retained(root: &PhysicalPlan, input: i32, ids: &mut Vec<i64>) {
 
 type Task = Arc<Mutex<Option<Box<dyn Executor>>>>;
 
-/// The schema, types and sizes of an executor a mutex holds.
-struct Shape {
-    schema: Schema,
-    types: Vec<FieldType>,
-    init_cap: usize,
-    max_chunk_size: usize,
-}
-
-impl Shape {
-    fn of(executor: &dyn Executor) -> Self {
-        Self {
-            schema: executor.schema().clone(),
-            types: executor.ret_field_types().to_vec(),
-            init_cap: executor.init_cap(),
-            max_chunk_size: executor.max_chunk_size(),
-        }
-    }
-}
-
-/// What a segment's executor reads of its worker's tasks: the executor of
-/// the running one, which arrives opened. Its close drops that.
+/// What a segment's executor reads of its tasks: the executor of the running
+/// one, which arrives opened. Its close drops that.
 pub(super) struct TaskInput {
     task: Task,
-    shape: Shape,
+    base: BaseExecutorV2,
 }
 
 impl TaskInput {
@@ -125,39 +105,36 @@ impl Executor for TaskInput {
             .map_or(Ok(()), |mut task| task.close())
     }
 
-    fn schema(&self) -> &Schema {
-        &self.shape.schema
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        &self.shape.types
-    }
-
-    fn init_cap(&self) -> usize {
-        self.shape.init_cap
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.shape.max_chunk_size
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        match lock(&self.task).as_ref() {
-            Some(task) => task.new_chunk(),
-            None => self.new_first_chunk(),
-        }
-    }
-
     fn agg_tree_input_empty(&self) -> bool {
         lock(&self.task)
             .as_ref()
             .is_some_and(|task| task.agg_tree_input_empty())
     }
+
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
+    }
 }
 
-/// An inner worker's executor of one segment, for all its tasks.
+/// The executors of the segments of an index join's inner side that no task
+/// uses, each with its root's plan id: at most one of each for every task that
+/// ran at once.
+#[derive(Clone, Default)]
+pub(super) struct Idle(Arc<Mutex<Vec<(i32, WorkerSegment)>>>);
+
+impl Idle {
+    /// One of the segment that `root` roots.
+    pub(super) fn take(&self, root: i32) -> Option<WorkerSegment> {
+        let mut idle = lock(&self.0);
+        let at = idle.iter().position(|(id, _)| *id == root)?;
+        Some(idle.swap_remove(at).1)
+    }
+}
+
+/// An executor of one segment, for one task after the other.
 pub(super) struct WorkerSegment {
-    executor: Arc<Mutex<Box<dyn Executor>>>,
+    root: i32,
+    executor: Box<dyn Executor>,
     task: Task,
     /// The types of the rows it reads of each task.
     types: Vec<FieldType>,
@@ -184,13 +161,14 @@ impl WorkerSegment {
             input_plan.id(),
             Box::new(TaskInput {
                 task: task.clone(),
-                shape: Shape::of(input),
+                base: input.base().clone(),
             }),
         ))?;
         let mut plans = Vec::new();
         retained(root, input_plan.id(), &mut plans);
         Ok(Self {
-            executor: Arc::new(Mutex::new(executor)),
+            root: root.id(),
+            executor,
             task,
             types: input.ret_field_types().to_vec(),
             stats,
@@ -200,10 +178,11 @@ impl WorkerSegment {
     }
 
     /// The executor of a task that reads `input`, opened. One that does not
-    /// open is closed, `input` too.
+    /// open is closed, `input` too. The task's close gives it back to `idle`.
     pub(super) fn open(
-        &mut self,
+        mut self,
         mut input: Box<dyn Executor>,
+        idle: &Idle,
     ) -> Result<Box<dyn Executor>, ExecError> {
         if input.ret_field_types() != self.types {
             let _ = input.close();
@@ -217,28 +196,38 @@ impl WorkerSegment {
             }
         }
         *lock(&self.task) = Some(input);
-        let mut executor = lock(&self.executor);
-        if let Err(error) = executor.open() {
-            let _ = executor.close();
-            if let Some(mut input) = lock(&self.task).take() {
+        if let Err(error) = self.executor.open() {
+            let _ = self.executor.close();
+            let input = lock(&self.task).take();
+            if let Some(mut input) = input {
                 let _ = input.close();
             }
             return Err(error);
         }
         Ok(Box::new(TaskSegment {
-            shape: Shape::of(executor.as_ref()),
-            executor: self.executor.clone(),
-            open: true,
+            base: self.executor.base().clone(),
+            segment: Some(self),
+            reading: false,
+            idle: idle.clone(),
         }))
     }
 }
 
-/// One task's use of its worker's [`WorkerSegment`]. A task the join
-/// abandons closes it as it drops.
+/// One task's use of a [`WorkerSegment`]. A task the join abandons closes it
+/// as it drops, and no other task takes it then.
 struct TaskSegment {
-    executor: Arc<Mutex<Box<dyn Executor>>>,
-    shape: Shape,
-    open: bool,
+    base: BaseExecutorV2,
+    /// Until its close.
+    segment: Option<WorkerSegment>,
+    /// A read has not returned: it panicked.
+    reading: bool,
+    idle: Idle,
+}
+
+impl TaskSegment {
+    fn closed() -> ExecError {
+        ExecError::internal("an index join task's inner executor is closed")
+    }
 }
 
 impl Executor for TaskSegment {
@@ -249,43 +238,39 @@ impl Executor for TaskSegment {
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
-        lock(&self.executor).next(req)
+        let segment = self.segment.as_mut().ok_or_else(Self::closed)?;
+        self.reading = true;
+        let read = segment.executor.next(req);
+        self.reading = false;
+        read
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        if !std::mem::take(&mut self.open) {
+        let Some(mut segment) = self.segment.take() else {
             return Ok(());
+        };
+        let closed = segment.executor.close();
+        if !self.reading {
+            lock(&self.idle.0).push((segment.root, segment));
         }
-        lock(&self.executor).close()
-    }
-
-    fn schema(&self) -> &Schema {
-        &self.shape.schema
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        &self.shape.types
-    }
-
-    fn init_cap(&self) -> usize {
-        self.shape.init_cap
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.shape.max_chunk_size
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        lock(&self.executor).new_chunk()
+        closed
     }
 
     fn agg_tree_input_empty(&self) -> bool {
-        lock(&self.executor).agg_tree_input_empty()
+        self.segment
+            .as_ref()
+            .is_some_and(|segment| segment.executor.agg_tree_input_empty())
+    }
+
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.base
     }
 }
 
 impl Drop for TaskSegment {
     fn drop(&mut self) {
-        let _ = self.close();
+        if let Some(mut segment) = self.segment.take() {
+            let _ = segment.executor.close();
+        }
     }
 }

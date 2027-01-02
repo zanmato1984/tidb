@@ -93,16 +93,3 @@ impl TiForthMark {
         }
     }
 }
-
-/// What cuts a final physical plan into TiForth segments: the executor's
-/// segmenter, for the statement whose plan it is.
-pub trait TiForthSegmenter {
-    /// Plans the TiForth calls of `plan` and marks each of its nodes
-    /// ([`TiForthMark`]), including those of the parts it holds in fields
-    /// (a CTE's seed and recursive parts, a Shuffle's data sources).
-    ///
-    /// # Errors
-    ///
-    /// An internal error of a binder: the statement fails with it.
-    fn cut(&self, plan: &mut crate::PhysicalPlan) -> Result<(), tidb_planner_core_base::PlanError>;
-}

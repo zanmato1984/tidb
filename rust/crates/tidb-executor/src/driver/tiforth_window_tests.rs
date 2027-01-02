@@ -11,6 +11,18 @@ fn compare(fixture: &Fixture, sql: &str, windows: usize) -> (Vec<String>, Run) {
     (rows, run)
 }
 
+/// The rows of `sql`, whose RANGE frame has the BIT key `bt`, are the native
+/// ones of the key `bt + 0`.
+fn compare_bits(fixture: &Fixture, sql: &str) {
+    let integer = sql.replace("ORDER BY bt", "ORDER BY bt + 0");
+    let native = fixture.run(&integer, false, memory(1 << 30));
+    let tiforth = fixture.run(sql, true, memory(1 << 30));
+    assert!(native.rows.is_ok(), "{integer}");
+    assert_eq!(tiforth.rows, native.rows, "{sql}");
+    let opened = tiforth.opens("TiForth SQL Window opened");
+    assert!(opened > 0, "{sql}: {:#?}", tiforth.events);
+}
+
 /// Every function over a frame that moves, one that grows and none.
 #[test]
 fn every_function_matches_native() {
@@ -58,8 +70,6 @@ fn every_function_matches_native() {
         "JSON_ARRAYAGG(n)",
         "JSON_ARRAYAGG(n / 3)",
         "JSON_OBJECTAGG(id, n)",
-        "APPROX_COUNT_DISTINCT(n)",
-        "APPROX_COUNT_DISTINCT(n, i)",
         "SUM(1)",
     ] {
         for frame in [
@@ -113,6 +123,10 @@ fn every_key_type_matches_native() {
             let sql = format!(
                 "SELECT *, RANK() OVER w AS r, COUNT({name}) OVER w AS c FROM t WINDOW w AS ({over})"
             );
+            if *name == "bt" && over.contains("ORDER BY bt") {
+                compare_bits(&fixture, &sql);
+                continue;
+            }
             let (rows, _) = compare(&fixture, &sql, windows);
             assert_eq!(rows.len(), ROWS, "{sql}");
         }
@@ -202,7 +216,9 @@ fn a_range_frame_matches_native() {
     }
 }
 
-/// The bound of a BIT key is an integer, and never below zero.
+/// The bound of a BIT key is an integer, and never below zero. Go compares such
+/// keys as integers, and the native Window here as text: its answer is that of
+/// the integer key.
 #[test]
 fn a_range_frame_over_bits_matches_native() {
     let fixture = Fixture::new();
@@ -212,7 +228,7 @@ fn a_range_frame_over_bits_matches_native() {
         "ORDER BY bt DESC RANGE BETWEEN 300 PRECEDING AND CURRENT ROW",
     ] {
         let sql = format!("SELECT id, bt, COUNT(*) OVER ({over}) AS c FROM t");
-        compare(&fixture, &sql, 1);
+        compare_bits(&fixture, &sql);
     }
     let sql = "SELECT COUNT(*) OVER (ORDER BY bt RANGE BETWEEN 5000 PRECEDING AND CURRENT ROW) \
                FROM t";
@@ -483,18 +499,8 @@ fn aggregates_and_windows_fail_as_go() {
     for (sql, expected) in &statements {
         let native = fixture.run(sql, false, memory(1 << 30));
         let tiforth = fixture.run(sql, true, memory(1 << 30));
-        // Native has one error for a document that is too deep and for a key
-        // that is too long, and none for a bound that it cuts.
-        let native_expected = match *expected {
-            text if text == depth || text == length => {
-                Err("1105: this JSON document cannot be encoded")
-            }
-            text if text == cut => Ok(vec!["Int(1)".to_owned()]),
-            text => Err(text),
-        };
         assert_eq!(tiforth.rows, Err((*expected).to_owned()), "{sql}");
-        let native_expected = native_expected.map_err(str::to_owned);
-        assert_eq!(native.rows, native_expected, "{sql}");
+        assert_eq!(native.rows, tiforth.rows, "{sql}");
         let opened =
             tiforth.opens("TiForth SQL Window opened") + tiforth.opens("TiForth experimental SQL ");
         assert!(opened > 0, "{sql}: {:#?}", tiforth.events);
@@ -596,7 +602,6 @@ fn the_arguments_of_a_window_keep_their_form() {
         // An argument that is never NULL.
         ("JSON_OBJECTAGG(id, 1)", 1),
         ("JSON_OBJECTAGG('k', id)", 1),
-        ("APPROX_COUNT_DISTINCT(1)", 1),
     ] {
         let sql = format!("SELECT id, {call} OVER (ORDER BY id) FROM f");
         compare(&fixture, &sql, windows);

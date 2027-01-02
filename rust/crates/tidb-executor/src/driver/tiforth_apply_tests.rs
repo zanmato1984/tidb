@@ -2,7 +2,7 @@
 //! against the native one: the rows and their order, the warnings in their
 //! order, the errors, and how often each operator of the inner side opens.
 use super::*;
-use crate::driver::physical_builder::tiforth_sql_projection::hashjoin::lookup::apply::inner_run;
+use crate::builder::tiforth::tiforth_sql_projection::hashjoin::lookup::apply::inner_run;
 use std::collections::BTreeMap;
 
 const OUTER: &str = "INSERT INTO o VALUES (1,1,5,'1'),(2,2,NULL,'2x'),(3,NULL,7,'3'),(4,3,1,'4'),(5,1,9,'5'),(6,2,2,'6y'),(7,4,3,'7'),(8,3,8,'8'),(9,NULL,4,NULL),(10,1,6,'10'),(11,5,5,'11'),(12,2,0,'12')";
@@ -18,7 +18,7 @@ fn fixture() -> Fixture {
     }
     for sql in [OUTER, INNER] {
         let ctx = fixture.ctx();
-        crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
     }
     fixture
 }
@@ -55,12 +55,11 @@ fn see(
     };
     let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+    crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let mut rows = vec![];
     let ((result, nodes), events) = crate::host_parity::record_events(|| {
         tiforth_routes::capture::rows(|| {
-            let state = query_build_state();
-            let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+            let mut executor = build_root(&plan, &fixture.catalog, &ctx).unwrap();
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut drain = || -> Result<(), crate::ExecError> {
                 executor.open()?;
@@ -158,7 +157,9 @@ fn an_apply_answers_as_the_native_one_and_runs_its_inner_side_as_often() {
             // No cache, one that holds all answers and one that holds some.
             for cache in [0, 1 << 20, 40] {
                 let ctx = || {
-                    let ctx = fixture.ctx().with_apply_cache_capacity(cache);
+                    let ctx = fixture
+                        .ctx()
+                        .with_vars(|vars| vars.apply_cache_capacity = cache);
                     ctx.with_executor_chunk_sizes(chunk, chunk)
                 };
                 let at = format!("chunk {chunk}, cache {cache}: {sql}");
@@ -186,7 +187,9 @@ fn an_apply_under_a_limit_runs_its_inner_side_no_more_often() {
             for chunk in [1, 4, 32] {
                 let sql = format!("{sql} LIMIT {limit}");
                 let ctx = || {
-                    let ctx = fixture.ctx().with_apply_cache_capacity(0);
+                    let ctx = fixture
+                        .ctx()
+                        .with_vars(|vars| vars.apply_cache_capacity = 0);
                     ctx.with_executor_chunk_sizes(chunk, chunk)
                 };
                 let [off, on] = both(&fixture, &sql, ctx);
@@ -235,7 +238,9 @@ fn an_apply_warns_and_fails_in_the_order_of_its_runs() {
     let nested_fails = "SELECT o.id, (SELECT /*+ NO_DECORRELATE() */ SUM(i.v) FROM i WHERE i.k = o.k AND EXISTS (SELECT /*+ NO_DECORRELATE() */ 1 FROM i j WHERE j.id >= i.id AND j.v + o.v + 9223372036854775793 > 0)) FROM o";
     for chunk in [1, 32] {
         let ctx = || {
-            let ctx = fixture.ctx().with_apply_cache_capacity(0);
+            let ctx = fixture
+                .ctx()
+                .with_vars(|vars| vars.apply_cache_capacity = 0);
             ctx.with_executor_chunk_sizes(chunk, chunk)
         };
         let [off, on] = both(&fixture, warns, ctx);
@@ -265,13 +270,17 @@ fn a_kill_ends_an_apply_in_its_inner_side() {
         .flat_map(|sql| [1, 32].map(|chunk| (sql, chunk)))
         .flat_map(|(sql, chunk)| [false, true].map(|switch| (sql, chunk, switch)))
     {
-        let ctx = fixture.ctx().with_apply_cache_capacity(0);
+        let ctx = fixture
+            .ctx()
+            .with_vars(|vars| vars.apply_cache_capacity = 0);
         let ctx = ctx.with_executor_chunk_sizes(chunk, chunk);
         let killer = ctx.statement_memory().sql_killer().clone();
         let begun = std::time::Instant::now();
         let (seen, applies) = std::thread::scope(|scope| {
             scope.spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                // Time for the outer rows before the one that sleeps, on a busy
+                // machine too.
+                std::thread::sleep(std::time::Duration::from_secs(1));
                 killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
             });
             see(&fixture, sql, switch, ctx)
@@ -304,7 +313,9 @@ fn explain_analyze_counts_an_apply_and_its_inner_side_as_a_native_one() {
 /// By line of the EXPLAIN ANALYZE of `sql`: the operator and its rows, and the
 /// loops of an Apply and of its inner side.
 fn explained(fixture: &Fixture, sql: &str, chunk: usize, on: bool) -> Vec<String> {
-    let ctx = fixture.ctx().with_apply_cache_capacity(0);
+    let ctx = fixture
+        .ctx()
+        .with_vars(|vars| vars.apply_cache_capacity = 0);
     let ctx = ctx.with_executor_chunk_sizes(chunk, chunk);
     let ctx = ctx.with_tiforth_enabled(on);
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
@@ -314,7 +325,7 @@ fn explained(fixture: &Fixture, sql: &str, chunk: usize, on: bool) -> Vec<String
         panic!("not a SELECT: {sql}")
     };
     let format = crate::ExplainFormat::Brief;
-    let (_, lines) =
+    let lines =
         crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format).unwrap();
     ctx.statement_memory().finish_statement();
     let lines = lines.iter().map(|line| {
@@ -348,7 +359,9 @@ fn a_serial_apply_runs_its_inner_side_on_the_statements_thread() {
         (nested.to_owned(), 12 * (1 + 3)),
     ] {
         for (off_writer, chunk) in [(false, 1), (false, 32), (true, 1), (true, 32)] {
-            let ctx = fixture.ctx().with_apply_cache_capacity(0);
+            let ctx = fixture
+                .ctx()
+                .with_vars(|vars| vars.apply_cache_capacity = 0);
             let ctx = ctx.with_executor_chunk_sizes(chunk, chunk);
             let count = std::rc::Rc::new(std::cell::Cell::new(0));
             let counts = count.clone();
@@ -377,7 +390,9 @@ fn a_panic_in_the_inner_side_is_an_error_of_the_statement() {
         for chunk in [1, 32] {
             for at in [1, 5] {
                 let ctx = || {
-                    let ctx = fixture.ctx().with_apply_cache_capacity(0);
+                    let ctx = fixture
+                        .ctx()
+                        .with_vars(|vars| vars.apply_cache_capacity = 0);
                     ctx.with_executor_chunk_sizes(chunk, chunk)
                 };
                 let mut runs = 0;
@@ -431,7 +446,7 @@ fn a_parallel_apply_answers_as_the_native_one() {
             for cache in [0, 1 << 20, 40] {
                 let ctx = |parallel| {
                     let ctx = fixture.apply_ctx(parallel);
-                    let ctx = ctx.with_apply_cache_capacity(cache);
+                    let ctx = ctx.with_vars(|vars| vars.apply_cache_capacity = cache);
                     ctx.with_executor_chunk_sizes(chunk, chunk)
                 };
                 let at = format!("chunk {chunk}, cache {cache}: {sql}");
@@ -459,7 +474,9 @@ fn a_parallel_apply_hands_on_the_rows_as_they_come() {
     let slow = "SELECT o.id, (SELECT /*+ NO_DECORRELATE() */ SUM(i.v) FROM i WHERE i.k = o.k AND SLEEP(IF(o.id = 1, 0.3, 0)) = 0) FROM o";
     for chunk in [1, 3, 32] {
         let ctx = || {
-            let ctx = fixture.apply_ctx(true).with_apply_cache_capacity(0);
+            let ctx = fixture
+                .apply_ctx(true)
+                .with_vars(|vars| vars.apply_cache_capacity = 0);
             ctx.with_executor_chunk_sizes(chunk, chunk)
         };
         let id = |row: &String| row.split(' ').next().unwrap().parse::<i64>().unwrap();
@@ -497,7 +514,9 @@ fn a_parallel_apply_hands_on_the_rows_as_they_come() {
 fn a_parallel_apply_ends_under_a_limit() {
     let fixture = fixture();
     let ctx = |chunk| {
-        let ctx = fixture.apply_ctx(true).with_apply_cache_capacity(0);
+        let ctx = fixture
+            .apply_ctx(true)
+            .with_vars(|vars| vars.apply_cache_capacity = 0);
         ctx.with_executor_chunk_sizes(chunk, chunk)
     };
     for sql in STATEMENTS.iter().filter(|sql| !sql.contains("HASH_AGG")) {
@@ -532,7 +551,9 @@ fn a_parallel_apply_warns_and_fails_as_the_native_one() {
     ];
     for chunk in [1, 32] {
         let ctx = || {
-            let ctx = fixture.apply_ctx(true).with_apply_cache_capacity(0);
+            let ctx = fixture
+                .apply_ctx(true)
+                .with_vars(|vars| vars.apply_cache_capacity = 0);
             ctx.with_executor_chunk_sizes(chunk, chunk)
         };
         assert!(workers(&fixture, warns, ctx()) > 1);
@@ -566,8 +587,8 @@ fn an_apply_selects_its_inner_rows_without_the_predicate_pushdown() {
                 let ctx = || {
                     let rules = ["predicate_push_down".to_owned()].into();
                     let ctx = fixture.apply_ctx(parallel);
-                    let ctx = ctx.with_pushdown_blacklists((Default::default(), Arc::new(rules)));
-                    let ctx = ctx.with_apply_cache_capacity(cache);
+                    let ctx = ctx.refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(Default::default(), rules));
+                    let ctx = ctx.with_vars(|vars| vars.apply_cache_capacity = cache);
                     ctx.with_executor_chunk_sizes(chunk, chunk)
                 };
                 let at = format!("parallel {parallel}, chunk {chunk}, cache {cache}: {sql}");

@@ -29,11 +29,12 @@ use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, SharedSinkOp, TaskContext, ThreadId};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::Weak;
 use tidb_datatype::Datum;
 use tidb_executor_sortexec::{
     sort_partition::spill_action_of, topn::RankPrefix, topn_spill::TopNSpillAction,
 };
+use tidb_goruntime::sync::Mutex;
 use tidb_memory::{ActionOnExceed, ArcAction, BaseOomAction, Tracker, DEF_LOG_PRIORITY};
 use tiforth_memory::HostMemory;
 use tiforth_operator::merge_join::MergeJoinSplit;
@@ -207,7 +208,8 @@ impl std::fmt::Debug for PlannedSort {
 
 /// The child columns a Sort or a TopN orders by, of the `columns` there are,
 /// each with whether it is descending: `keys`, resolved against the child's
-/// output. `None`, noted why, where it stays native.
+/// output; none where all keys are constants. `None`, noted why, where it stays
+/// native.
 fn key_columns(keys: &[(Expression, bool)], columns: usize) -> Option<Vec<(usize, bool)>> {
     let mut order = Vec::with_capacity(keys.len());
     for (key, descending) in keys {
@@ -226,9 +228,6 @@ fn key_columns(keys: &[(Expression, bool)], columns: usize) -> Option<Vec<(usize
             .filter(|&column| column < columns)
             .or_impossible("sort.key_column")?;
         order.push((column, *descending));
-    }
-    if order.is_empty() {
-        return None.or_impossible("sort.constant_keys");
     }
     Some(order)
 }
@@ -277,7 +276,7 @@ pub(super) fn plan_over(
     plan: &PhysicalPlan,
     schema: &Schema,
     keys: &[(Expression, bool)],
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     below: &MemberOutput,
     tasks: NonZeroUsize,
     lanes: Option<(&[usize], NonZeroUsize)>,
@@ -315,7 +314,7 @@ pub(super) fn plan_over(
 
 /// The prefix of the TopN `plan` over a prefix index whose groups end its
 /// read; `None` within, where it has none.
-fn rank_prefix(plan: &PhysicalPlan, input: &ExecutorMeta) -> Option<Option<RankPrefix>> {
+fn rank_prefix(plan: &PhysicalPlan, input: &BaseExecutorV2) -> Option<Option<RankPrefix>> {
     let PhysicalPlan::TopN(topn) = plan else {
         return Some(None);
     };
@@ -338,7 +337,7 @@ pub(super) fn plan(
     plan: &PhysicalPlan,
     schema: &Schema,
     keys: &[(Expression, bool)],
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
 ) -> Option<PlannedSort> {
     let output = output_columns(plan, schema, input.schema())?;
     let rank = rank_prefix(plan, input)?;
@@ -350,6 +349,15 @@ pub(super) fn plan(
             slots.push(*column);
             slots.len() - 1
         });
+    }
+    if slots.is_empty() {
+        // Keys that are all constants: a page still counts its rows, in a
+        // column of the input. Without one (`column_prune` is off, over a
+        // dual table) the native operator sorts.
+        (!input.schema().is_empty())
+            .then_some(())
+            .or_decline_as("R24", "sort.no_column")?;
+        slots.push(0);
     }
     let columns = input.of_columns(&slots);
     let native = columns.ret_field_types().to_vec();
@@ -530,7 +538,7 @@ pub(super) fn lower(
     chain_cut: Option<&'static str>,
     child: Box<dyn Executor>,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let statement = ctx.statement_memory();
     let meta = meta(ctx, plan, unary_schema(plan, child.as_ref()));
@@ -573,15 +581,15 @@ pub(super) fn lower(
     let executor = RouteStats::default()
         .boundary(state, &statement, plan.id(), &boundary)
         .wrap(Box::new(exec));
-    state.decisions.delegated(plan, &[]);
+    state.tiforth.decisions.delegated(plan, &[]);
     if let Some(cause) = chain_cut {
-        state.decisions.segment_cut(plan, cause);
+        state.tiforth.decisions.segment_cut(plan, cause);
     }
-    Ok(state.meter(plan, executor, statement))
+    Ok(state.meter(plan, executor))
 }
 
 struct SqlSortExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     id: i32,
     child: Box<dyn Executor>,
     operator: Operator,
@@ -858,7 +866,7 @@ impl Requests {
     /// `task` goes on, which it does only once its write ended.
     fn settle(&self, task: usize) {
         if let Some(pages) = &self.pages {
-            self.held.consume(-pages.written(task));
+            self.held.release(pages.written(task));
         }
     }
 
@@ -935,7 +943,8 @@ impl PipeOperator<TiForthTypes> for HeldRows {
             let bytes = page.map(|column| column.into_array().get_array_memory_size());
             let bytes = i64::try_from(bytes.sum::<usize>()).unwrap_or(i64::MAX);
             let more = pages.read(task, input.len(), bytes);
-            requests.held.consume(more);
+            // A stop it raises is the run's at its next check.
+            drop(requests.held.consume(more));
         }
         Ok(OpOutput::PipeEven(input))
     }
@@ -1168,7 +1177,7 @@ pub(super) fn read(
         &keys.schema,
         boundary.inlet(0),
     )
-    .map_err(|error| failure(statement, error))?;
+    .map_err(|error| run_failure(statement, error))?;
     let host = rows
         .page(chunk)
         .map_err(|error: HostError| failure(statement, error))?;
@@ -1280,23 +1289,7 @@ impl Executor for SqlSortExec {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

@@ -2,11 +2,13 @@
 
 use super::super::tiforth_sql_projection as columns;
 use super::*;
-use crate::driver::physical_builder::tiforth_routes;
+use crate::builder::tiforth::tiforth_routes;
 use arrow_array::ArrayRef;
 use arrow_schema::{ArrowError, SchemaRef};
 use tidb_datatype::Datum;
-use tidb_expr::tiforth_binding::{cell_type, field_type, input_value, nullable, InputType};
+use tidb_expr::tiforth_binding::{
+    cell_type, column_declaration, field_type, input_value, nullable, InputType,
+};
 use tidb_expression_aggregation::AggDescError;
 use tiforth_expression::ExecutionError;
 use tiforth_functions::{
@@ -35,7 +37,7 @@ const ORDERED_PAGE_ROWS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 /// How the DECIMAL columns of a stage's result are written.
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) enum StageDecimals {
+pub(in crate::builder::tiforth) enum StageDecimals {
     /// An aggregate's: the output positions and scales rounded only when
     /// writing the result Chunk.
     Rounded(Box<[(usize, i32)]>),
@@ -48,7 +50,7 @@ pub(in crate::driver::physical_builder) enum StageDecimals {
 }
 
 impl StageDecimals {
-    pub(in crate::driver::physical_builder) fn page_output<'a>(
+    pub(in crate::builder::tiforth) fn page_output<'a>(
         &'a self,
         schema: &'a SchemaRef,
     ) -> columns::PageOutput<'a> {
@@ -84,7 +86,7 @@ pub(super) struct TypedAggregate {
 
 /// The operator of a stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::driver::physical_builder) enum StageKind {
+pub(in crate::builder::tiforth) enum StageKind {
     HashAgg,
     /// Its child's rows come group by group, and it hands up groups while it
     /// reads.
@@ -97,7 +99,7 @@ pub(in crate::driver::physical_builder) enum StageKind {
 }
 
 impl StageKind {
-    pub(in crate::driver::physical_builder) fn name(self) -> &'static str {
+    pub(in crate::builder::tiforth) fn name(self) -> &'static str {
         match self {
             Self::HashAgg => "HashAgg",
             Self::StreamAgg => "StreamAgg",
@@ -108,26 +110,26 @@ impl StageKind {
     }
 
     /// Whether it is a Sort or a TopN, whose rows are its input's.
-    pub(in crate::driver::physical_builder) fn is_order(self) -> bool {
+    pub(in crate::builder::tiforth) fn is_order(self) -> bool {
         matches!(self, Self::Sort | Self::TopN)
     }
 
-    pub(in crate::driver::physical_builder) fn is_aggregate(self) -> bool {
+    pub(in crate::builder::tiforth) fn is_aggregate(self) -> bool {
         matches!(self, Self::HashAgg | Self::StreamAgg)
     }
 
     /// Whether it hands up rows while it reads.
-    pub(in crate::driver::physical_builder) fn is_stream(self) -> bool {
+    pub(in crate::builder::tiforth) fn is_stream(self) -> bool {
         matches!(self, Self::StreamAgg | Self::Window)
     }
 
     /// Traces an opening of the Sort, TopN or Window with plan id `id`.
-    pub(in crate::driver::physical_builder) fn trace_opened(self, id: i32) {
+    pub(in crate::builder::tiforth) fn trace_opened(self, id: i32) {
         sql_proof_trace!("TiForth SQL {} opened {}={id}", self.name(), self.label());
     }
 
     /// What names its plan id in a trace.
-    pub(in crate::driver::physical_builder) fn label(self) -> &'static str {
+    pub(in crate::builder::tiforth) fn label(self) -> &'static str {
         match self {
             Self::HashAgg | Self::StreamAgg => "aggregate",
             Self::Sort => "sort",
@@ -216,7 +218,8 @@ pub(super) struct InputValues {
 /// input it is.
 #[derive(Clone)]
 pub(super) struct ValueColumn {
-    /// `None` is an untyped NULL column, which has no other value.
+    /// `None` is a NULL-typed column that the function reads as NULL
+    /// ([`reads_null`]).
     place: Option<Place>,
     native: FieldType,
     input: InputType,
@@ -336,8 +339,8 @@ impl ValueColumn {
         if single {
             read.sql_type.kind = SqlKind::Float64;
         }
-        let value =
-            input_value(value, &self.native, (read, layout)).map_err(ArrowError::ComputeError)?;
+        let value = input_value(value, &self.native, (read, layout))
+            .map_err(tiforth_routes::Raised::arrow)?;
         let row = |_: usize| match value {
             Scalar::F64(Some(value)) if single => Ok(Scalar::F32(value as f32)),
             _ if value.is_null() => Scalar::null_for_type(ty.sql_type),
@@ -365,7 +368,7 @@ fn always_equal(left: &Expression, right: &Expression) -> bool {
 }
 
 /// Whether `expression` has the type of an untyped NULL.
-fn untyped(expression: &Expression) -> bool {
+pub(in crate::builder::tiforth) fn untyped(expression: &Expression) -> bool {
     let ty = expression.static_type();
     ty.is_some_and(|ty| ty.code() == FieldTypeCode::Null)
 }
@@ -380,10 +383,23 @@ fn adds(function: &str) -> bool {
     )
 }
 
-/// The type that a NULL of no type has as the argument at `index` of
-/// `function`, which returns `result`, when the function reads no NULL
-/// column: the sums, the variances and GROUP_CONCAT read the type they
-/// return, and the key of JSON_OBJECTAGG is a string.
+/// Whether `function` reads a column of the type NULL at `index` as NULL on
+/// every row, whatever its cells hold. Go's JSON aggregates do. The sums and
+/// the variances read the cast that the planner puts over such an argument
+/// (`Columns::casts_null_columns`), and a window converts it itself.
+pub(in crate::builder::tiforth) fn reads_null(function: &str, index: usize) -> bool {
+    use tidb_expression_aggregation::names;
+    match function {
+        names::JSON_ARRAYAGG => true,
+        names::JSON_OBJECTAGG => index == 1,
+        _ => false,
+    }
+}
+
+/// The type that a constant NULL of no type has as the argument at `index` of
+/// `function`, which returns `result`, when the function reads no string: the
+/// sums, the variances and GROUP_CONCAT read the type they return. The key of
+/// JSON_OBJECTAGG is a string, and no binary one.
 fn null_argument(function: &str, index: usize, result: &FieldType) -> Option<FieldType> {
     use tidb_expression_aggregation::names;
     match function {
@@ -407,26 +423,26 @@ struct Lifted<'a> {
 impl Lifted<'_> {
     /// Makes `expression`, which the plan holds at `place`, the input column
     /// of its value, where it is the same on every row. `null` is the type of
-    /// an untyped NULL where the type NULL is not read, be it a constant or a
-    /// column. `double` keeps a FLOAT's double.
+    /// an untyped NULL where it is not the one of a NULL-typed column
+    /// ([`column_declaration`]); `null_column` reads such a column as NULL
+    /// ([`reads_null`]). `double` keeps a FLOAT's double.
     fn lift(
         &mut self,
         expression: &mut Expression,
         place: Place,
         null: Option<FieldType>,
+        null_column: bool,
         double: bool,
     ) -> Result<(), Unbound> {
         let planned = self.planned.at(place);
         // `expression` holds the value this planning has of a parameter.
         let (place, value) = match &*expression {
             Expression::Constant(constant) => {
-                let value = constant
-                    .eval()
-                    .map_err(|error| Unbound::Raised(crate::ExecError::from(error).into()))?;
+                let value = constant.eval().map_err(raised)?;
                 (Some(place), value)
             }
             Expression::CorrelatedColumn(_) => (Some(place), Datum::Null),
-            Expression::Column(_) if null.is_some() && untyped(expression) => (None, Datum::Null),
+            Expression::Column(_) if null_column && untyped(expression) => (None, Datum::Null),
             // Only a plan that EXPLAIN shows and nothing runs holds one.
             Expression::ScalarSubQuery(_) => return Err(Unbound::Gap),
             _ => return Ok(()),
@@ -435,11 +451,12 @@ impl Lifted<'_> {
         let native = native.ok_or_else(|| malformed(format!("{expression:?} has no type")))?;
         let native = null
             .filter(|_| untyped(expression))
-            .unwrap_or_else(|| native.clone());
+            .unwrap_or_else(|| column_declaration(native).clone());
         let declared = field_type(&native);
         let mut input = cell_type(&value, &native).map_err(|error| {
             if declared.is_some() {
-                return malformed(error);
+                return tiforth_routes::condition(&error)
+                    .map_or_else(malformed, |error| Unbound::Raised(error.into()));
             }
             tiforth_routes::note_as("R24", "input.field_type");
             Unbound::Gap
@@ -498,7 +515,7 @@ fn lift_values<'a>(
         // The planner drops the DISTINCT over a unique key and keeps every
         // argument. Go's COUNT then reads the first one only.
         if name == names::COUNT && !distinct {
-            args.truncate(1);
+            args.items_mut().truncate(1);
         }
         let count = args.len();
         for (index, argument) in args.iter_mut().enumerate() {
@@ -511,12 +528,13 @@ fn lift_values<'a>(
             };
             if !bound {
                 let null = null_argument(name, index, ret_type);
-                lifted.lift(argument, Place::Argument { call, index }, null, adds(name))?;
+                let place = Place::Argument { call, index };
+                lifted.lift(argument, place, null, reads_null(name, index), adds(name))?;
             }
         }
     }
     for (at, group) in groups.iter_mut().enumerate() {
-        lifted.lift(group, Place::Group(at), None, false)?;
+        lifted.lift(group, Place::Group(at), None, false, false)?;
     }
     Ok(lifted)
 }
@@ -540,35 +558,26 @@ fn aggregate_mode(mode: AggFunctionMode) -> Option<AggregateMode> {
 }
 
 /// An aggregate argument as far as the shared binding reads it.
-fn aggregate_argument(argument: &Expression) -> AggregateArgument {
-    match argument {
+fn aggregate_argument(argument: &Expression) -> Result<AggregateArgument, Unbound> {
+    Ok(match argument {
         Expression::Constant(value) => AggregateArgument::Constant {
-            null: value.value.is_null(),
+            null: value.stored().map_err(raised)?.is_null(),
         },
         _ => slot(argument).map_or(AggregateArgument::Other, AggregateArgument::Column),
-    }
+    })
 }
 
-/// A cut GROUP_CONCAT's error 1260, as `Error::native_error` reads it back
-/// from the run.
-#[derive(Debug)]
-pub(super) struct GroupConcatCut(pub(super) tidb_exprctx::EvalError);
-
-impl std::fmt::Display for GroupConcatCut {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.0)
-    }
+fn raised(error: tidb_exprctx::EvalError) -> Unbound {
+    Unbound::Raised(crate::ExecError::from(error).into())
 }
-
-impl std::error::Error for GroupConcatCut {}
 
 /// The text of a constant argument of GROUP_CONCAT; `None` is NULL. The
 /// planner casts it to a string, except a hexadecimal literal, an ENUM and a
 /// SET; the text of the last two is their name.
 fn constant_text(value: &tidb_expr::constant::Constant) -> Result<Option<Vec<u8>>, Unbound> {
-    match &value.value {
+    match value.stored().map_err(raised)? {
         Datum::Null => Ok(None),
-        text => match text.sql_bytes() {
+        text => match text.to_bytes() {
             Ok(text) => Ok(Some(text)),
             Err(error) => Err(refused("group_concat", error)),
         },
@@ -602,7 +611,7 @@ fn group_concat(
                 return Ok(());
             }
             tidb_executor_aggfuncs::func_group_concat::report_cut(&ctx, &first)
-                .map_err(|error| ArrowError::ExternalError(Box::new(GroupConcatCut(error))))
+                .map_err(|error| tiforth_routes::Raised::arrow(error))
         }
     };
     let arguments = arguments
@@ -627,8 +636,8 @@ fn group_concat(
                     | Expression::ScalarSubQuery(_)
             )
         })
-        .map(|item| (aggregate_argument(&item.expr), item.desc))
-        .collect::<Vec<_>>();
+        .map(|item| Ok((aggregate_argument(&item.expr)?, item.desc)))
+        .collect::<Result<Vec<_>, Unbound>>()?;
     bind_group_concat(WireGroupConcat {
         mode,
         distinct: descriptor.has_distinct,
@@ -699,7 +708,10 @@ fn resolve_column(
         // tipb has no number for it.
         approx_percentile(descriptor, mode)?
     } else {
-        let arguments = args.iter().map(aggregate_argument).collect::<Vec<_>>();
+        let arguments = args
+            .iter()
+            .map(aggregate_argument)
+            .collect::<Result<Vec<_>, _>>()?;
         let aggregate = WireAggregate {
             tp,
             mode,
@@ -779,12 +791,20 @@ fn calls_of_output(
 pub(super) fn bind(
     planned: Planned<'_>,
     output: &Schema,
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     declared: Option<&columns::MemberOutput>,
     ctx: &crate::StmtContext,
     settings: AggregateSettings,
     shape: HashAggShape,
 ) -> Result<Option<TypedAggregate>, DriverError> {
+    use tidb_expression_aggregation::names::{MAX_COUNT, MIN_COUNT};
+    let lacks = |call: &&AggFuncDesc| [MAX_COUNT, MIN_COUNT].contains(&call.base.name.as_str());
+    if let Some(call) = planned.calls.iter().find(lacks) {
+        let operator = tiforth_routes::snake(planned.kind.name());
+        let cause = format!("{operator}.catalog:{}", call.base.name);
+        tiforth_routes::note_as("R26", cause);
+        return Ok(None);
+    }
     let descriptors = calls_of_output(planned.calls, input.schema(), output)?;
     let group_items = resolve_expressions(planned.groups, input.schema())?;
     let bound = bind_typed(
@@ -826,7 +846,7 @@ fn bind_typed(
     mut descriptors: Vec<AggFuncDesc>,
     mut group_items: Vec<Expression>,
     output: &Schema,
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     declared: Option<&columns::MemberOutput>,
     ctx: &crate::StmtContext,
     settings: AggregateSettings,
@@ -902,7 +922,7 @@ fn bind_typed(
                     ctx,
                     settings.division_increment,
                 )?,
-                name: native_column.orig_name.clone(),
+                name: native_column.orig_name.to_string(),
             })
         })
         .collect::<Result<Vec<_>, Unbound>>()?;
@@ -987,8 +1007,8 @@ fn bind_typed(
     // plan's too, whatever TiForth infers from the nullable inputs.
     let mut declared = Vec::with_capacity(output.columns.len());
     for (at, (result, col)) in bound.output_types().iter().zip(&output.columns).enumerate() {
-        let plan = col.ret_type.as_ref().and_then(field_type);
-        match col.ret_type.as_ref() {
+        let plan = col.ret_type.as_deref().and_then(field_type);
+        match col.ret_type.as_deref() {
             Some(ty) if plan.is_some_and(|plan| returns(result.sql_type, plan)) => {
                 declared.push(nullable(ty));
             }
@@ -1039,7 +1059,7 @@ fn scalar_first_row_declares_the_plan_nullability() {
     let mut column = Column::new(1, ty);
     column.index = 0;
     let input = Schema::new(vec![column.clone()]);
-    let empty = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let empty = crate::table_dual::TableDualExec::new(BaseExecutorV2::new(input, 1, 32, 1024), 0);
     let argument = Expression::Column(column);
     let first =
         AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![argument.clone()], false).unwrap();
@@ -1052,7 +1072,7 @@ fn scalar_first_row_declares_the_plan_nullability() {
                 kind: StageKind::HashAgg,
             },
             output,
-            &ExecutorMeta::new(empty.schema().clone(), 0, 1, 1024),
+            &BaseExecutorV2::new(empty.schema().clone(), 0, 1, 1024),
             None,
             &crate::StmtContext::for_query(),
             AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
@@ -1164,7 +1184,7 @@ fn values_make_their_columns_once_an_opening() {
     let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
     column.index = 0;
     let input = Schema::new(vec![column]);
-    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let child = crate::table_dual::TableDualExec::new(BaseExecutorV2::new(input, 1, 32, 1024), 0);
     let constant = |value, code| {
         Expression::Constant(tidb_expr::constant::Constant::new(
             value,
@@ -1191,7 +1211,7 @@ fn values_make_their_columns_once_an_opening() {
     let binding = bind(
         planned,
         &output,
-        &ExecutorMeta::new(child.schema().clone(), 0, 1, 1024),
+        &BaseExecutorV2::new(child.schema().clone(), 0, 1, 1024),
         None,
         &crate::StmtContext::for_query(),
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
@@ -1229,7 +1249,7 @@ fn values_make_their_columns_once_an_opening() {
         assert!(!output.column(0).is_constant());
         let (fives, nulls) = (output.column(1), output.column(2));
         assert!(fives.is_constant() && nulls.is_constant());
-        assert_eq!(nulls.into_array().data_type(), &DataType::Null);
+        assert_eq!(nulls.into_array().data_type(), &DataType::Binary);
         let fives = fives.into_array();
         let words = fives.as_any().downcast_ref::<arrow_array::Int64Array>();
         assert_eq!(words.unwrap().values(), &[5]);
@@ -1262,7 +1282,7 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     column.index = 0;
     column.id = 7;
     let input = Schema::new(vec![column.clone()]);
-    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let child = crate::table_dual::TableDualExec::new(BaseExecutorV2::new(input, 1, 32, 1024), 0);
     let argument = Expression::Column(column.clone());
     let separator = Expression::Constant(tidb_expr::constant::Constant::new(
         Datum::Bytes(b",".to_vec()),
@@ -1287,7 +1307,7 @@ fn ordered_group_concat_reads_a_stored_null_argument_as_sql_null() {
     let binding = bind(
         planned,
         &output,
-        &ExecutorMeta::new(child.schema().clone(), 0, 1, 1024),
+        &BaseExecutorV2::new(child.schema().clone(), 0, 1, 1024),
         None,
         &crate::StmtContext::for_query(),
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &[]).unwrap(),
@@ -1353,7 +1373,7 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     let mut v = Column::new(2, bigint(false));
     v.index = 1;
     let input = Schema::new(vec![k.clone(), v.clone()]);
-    let child = crate::table_dual::TableDualExec::new(ExecutorMeta::new(input, 1, 32, 1024), 0);
+    let child = crate::table_dual::TableDualExec::new(BaseExecutorV2::new(input, 1, 32, 1024), 0);
     let groups = [Expression::Column(k)];
     let first =
         AggFuncDesc::new(&NoColumns, names::FIRST_ROW, vec![groups[0].clone()], false).unwrap();
@@ -1373,7 +1393,7 @@ fn hash_agg_takes_an_output_null_key_from_the_page_and_checks_it_at_receipt() {
     let binding = bind(
         planned,
         &output,
-        &ExecutorMeta::new(child.schema().clone(), 0, 1, 1024),
+        &BaseExecutorV2::new(child.schema().clone(), 0, 1, 1024),
         None,
         &crate::StmtContext::for_query(),
         AggregateSettings::for_groups(&crate::StmtContext::for_query(), &groups).unwrap(),

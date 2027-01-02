@@ -1395,7 +1395,7 @@ fn rewrite_charset_binary(charset: &str, value: &Expr, resolver: &impl ColumnRes
     let mut rewritten = rewrite_leaf(value, resolver)?;
     let lower = charset.to_ascii_lowercase();
     let collation = if lower == "utf8mb4" {
-        resolver.default_collation_for_utf8mb4()
+        resolver.get_default_collation_for_utf8mb4()
     } else {
         tidb_charset::get_default_collation(&lower)
             .map_err(|_| EvalError::Unsupported("unknown character introducer"))?

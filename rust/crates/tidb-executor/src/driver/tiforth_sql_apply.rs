@@ -28,7 +28,7 @@ use tiforth_types::RecordBatchRows;
 
 /// Test hook: runs in each run of an inner side on this thread.
 #[cfg(test)]
-pub(in crate::driver::physical_builder) mod inner_run {
+pub(in crate::builder::tiforth) mod inner_run {
     use std::cell::RefCell;
 
     type Hook = Box<dyn FnMut()>;
@@ -38,7 +38,7 @@ pub(in crate::driver::physical_builder) mod inner_run {
     }
 
     /// Sets the hook, or none, and returns the one there was.
-    pub(in crate::driver::physical_builder) fn set(hook: Option<Hook>) -> Option<Hook> {
+    pub(in crate::builder::tiforth) fn set(hook: Option<Hook>) -> Option<Hook> {
         HOOK.replace(hook)
     }
 
@@ -106,8 +106,6 @@ struct Inner {
     /// The cells that it reads the outer row from, each with its column of
     /// [`Parameters`].
     columns: Vec<(usize, CorrelatedColumn)>,
-    /// What it reads counts toward no Next of the join's parent.
-    next_io: Arc<NextIoAcc>,
     boundary: Arc<Boundary>,
     edge: u32,
 }
@@ -129,7 +127,6 @@ struct Parameters {
 /// The answers that one open keeps.
 struct Cache {
     answers: ApplyCache<Vec<Page>>,
-    tracker: Mutex<Arc<tidb_memory::Tracker>>,
     accesses: AtomicU64,
     hits: AtomicU64,
     chunk_sizes: (usize, usize),
@@ -152,7 +149,7 @@ impl ApplySide {
         let failed = |text| DriverError::from(ExecError::internal(text));
         let types = apply.outer_schema.iter();
         let types = types
-            .map(|column| column.column.ret_type.clone())
+            .map(|column| column.column.ret_type.as_deref().cloned())
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed("Apply correlation has no type"))?;
         let outer = &planned.inputs[1 - planned.inner];
@@ -174,7 +171,6 @@ impl ApplySide {
                 executor,
                 columns: (columns.into_iter().map(column).collect::<Option<_>>())
                     .ok_or_else(|| failed("a worker of an Apply reads another outer column"))?,
-                next_io: Arc::default(),
                 boundary: boundary.clone(),
                 edge,
             })
@@ -224,11 +220,10 @@ impl ApplySide {
         let mut parameters = lock(&self.parameters);
         parameters.rows = Arc::new(Chunk::new(&parameters.types, 1, 1));
         self.cache = self.quota.map(|quota| {
-            let tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_APPLY_CACHE, -1);
-            tracker.attach_to(&self.tracker);
+            let answers = ApplyCache::new(quota);
+            answers.get_mem_tracker().attach_to(&self.tracker);
             Arc::new(Cache {
-                answers: ApplyCache::new(quota),
-                tracker: Mutex::new(tracker),
+                answers,
                 accesses: AtomicU64::new(0),
                 hits: AtomicU64::new(0),
                 chunk_sizes: parameters.stmt.executor_chunk_sizes(),
@@ -282,7 +277,7 @@ impl ApplySide {
         parameters.page = None;
         parameters.rows = Arc::default();
         if let Some(cache) = cache {
-            lock(&cache.tracker).detach();
+            cache.answers.get_mem_tracker().detach();
         }
     }
 }
@@ -352,9 +347,8 @@ impl Cache {
 
     fn set(&self, key: Vec<u8>, pages: &Pages) {
         let charge = charged(pages, self.chunk_sizes);
-        let tracker = lock(&self.tracker);
-        self.answers.set_shared(key, pages.clone(), charge);
-        tracker.replace_bytes_used(self.answers.memory_consumed());
+        // A charge that stops the statement shows at the next check of it.
+        drop(self.answers.set_shared(key, pages.clone(), charge));
     }
 }
 
@@ -366,7 +360,6 @@ impl Inner {
             let ty = &runs.types[*index];
             column.bind(request.rows.get_row(request.row).get_datum(*index, ty));
         }
-        let _next_io = with_next_io_acc(Some(self.next_io.clone()));
         let rows = recover_executor_panic(|| {
             let mut pages = Vec::new();
             #[cfg(test)]
@@ -380,7 +373,7 @@ impl Inner {
                 }
                 let inlet = self.boundary.inlet(self.edge);
                 let page = input_page(&self.chunk, &self.rows, &self.types, &runs.memory, inlet);
-                pages.push(page.map_err(|error| diagnostic(stmt, error))?);
+                pages.push(page.map_err(|error| run_error(stmt, error))?);
                 check(stmt)?;
             }
         });
@@ -569,7 +562,7 @@ impl Runs {
         };
         let end = Instant::now() + Duration::from_millis(millis.max(0) as u64);
         while Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
             check(&self.scope.statement)?;
             self.scope.outlet.check_reads()?;
         }
@@ -792,16 +785,12 @@ struct Outer {
 
 impl NativeRead for Outer {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        self.read_for(0)
-    }
-
-    fn read_for(&mut self, task: usize) -> Result<Option<Page>, ExecError> {
         if self.parallel {
             tidb_failpoint::eval(
                 "github.com/pingcap/tidb/pkg/executor/parallelApplyOuterWorkerPanic",
             );
         }
-        let page = self.read.read_for(task)?;
+        let page = self.read.read()?;
         let first = !std::mem::replace(&mut self.begun, true);
         // Go does not run the inner side for the row of an aggregate that has
         // no input (`fetchSelectedOuterRow`).
@@ -874,28 +863,28 @@ pub(super) struct ApplyFeed {
 }
 
 /// The join of one open and what goes with it.
-pub(in crate::driver::physical_builder) struct StartedApply {
-    pub(in crate::driver::physical_builder) native: ApplyNative,
+pub(in crate::builder::tiforth) struct StartedApply {
+    pub(in crate::builder::tiforth) native: ApplyNative,
     /// The members of its outer side and the join.
-    pub(in crate::driver::physical_builder) pipes: Vec<SharedPipeOp<TiForthTypes>>,
-    pub(in crate::driver::physical_builder) end: ProbeEnd,
+    pub(in crate::builder::tiforth) pipes: Vec<SharedPipeOp<TiForthTypes>>,
+    pub(in crate::builder::tiforth) end: ProbeEnd,
 }
 
 /// The native work of an Apply: its outer side to read, and its inner side to
 /// run where the workers have no lane.
-pub(in crate::driver::physical_builder) struct ApplyNative {
+pub(in crate::builder::tiforth) struct ApplyNative {
     outer: Outer,
     runs: Arc<Runs>,
 }
 
 impl ApplyNative {
     /// The next page of the outer side.
-    pub(in crate::driver::physical_builder) fn read(&mut self) -> Result<Option<Batch>, ExecError> {
+    pub(in crate::builder::tiforth) fn read(&mut self) -> Result<Option<Batch>, ExecError> {
         Ok(self.outer.read()?.map(Batch::all))
     }
 
     /// Runs the inner side for what the join waits for, if it does.
-    pub(in crate::driver::physical_builder) fn work(&self) -> bool {
+    pub(in crate::builder::tiforth) fn work(&self) -> bool {
         self.runs.work_here()
     }
 }

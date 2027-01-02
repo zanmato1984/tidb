@@ -114,7 +114,7 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
 /// plan does. A Projection and a Window above the lock run in TiForth.
 #[test]
 fn a_locking_read_retries_and_returns_its_rows_once() {
-    if crate::domain::isolate_process_globals() {
+    if tidb_intest::isolate_process_globals() {
         return;
     }
     let (mut session, cluster) = open_session();

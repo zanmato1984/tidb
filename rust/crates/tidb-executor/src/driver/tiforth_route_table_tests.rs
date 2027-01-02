@@ -24,7 +24,7 @@ struct Tune {
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
 }
 
 impl Fixture {
@@ -61,7 +61,7 @@ impl Fixture {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = tune.executor_concurrency.max(1) as f64;
-        env.session.projection_concurrency = 1.0;
+        env.session.projection_concurrency = crate::tiforth_test_store::SERIAL_PROJECTION;
         env.session.use_hash_join_v2 =
             tune.v2 && tidb_executor_join_joinversion::is_hash_join_v2_supported();
         env.session.shuffle_options.window_concurrency = tune.window_concurrency.max(1);
@@ -69,11 +69,14 @@ impl Fixture {
         let blacklist: HashMap<String, u32> = [("gt".to_owned(), 1), ("lt".to_owned(), 1)].into();
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_projection_push_down(false)
+            .with_vars(|vars| vars.allow_projection_push_down = false)
             .with_executor_chunk_sizes(32, 32)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
-            .with_pushdown_blacklists((blacklist.into(), Default::default()))
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                blacklist,
+                Default::default(),
+            ))
             .with_tmp_storage_on_oom(tune.tmp_storage_on_oom)
             .with_parallel_apply(tune.parallel_apply)
             .with_txn_store(Box::new(self.store.clone()))
@@ -91,10 +94,10 @@ impl Fixture {
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-        let state = query_build_state();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut physical, &self.catalog, &ctx)
+            .unwrap();
         let ((built, entries), mut routes) =
-            capture::rows(|| record::entries(|| build_root(&physical, &self.catalog, &ctx, state)));
+            capture::rows(|| record::entries(|| build_root(&physical, &self.catalog, &ctx)));
         drop(built.unwrap_or_else(|e| panic!("{sql}: {e:?}")));
         let mut table: Vec<String> = entries
             .iter()
@@ -231,7 +234,7 @@ fn receipt(row: &Row) -> String {
 /// successful reads and for storage errors, natively and in a segment.
 #[test]
 fn a_shuffle_keeps_native_reader_rows_and_errors() {
-    use tidb_txnkv::{Client, QueryResponseError, QueryResultSubset, Response, TransportRequest};
+    use tidb_kv::{Client, QueryResponseError, QueryResultSubset, Response, TransportRequest};
 
     #[derive(Debug)]
     struct ReadError;
@@ -264,7 +267,7 @@ fn a_shuffle_keeps_native_reader_rows_and_errors() {
         .map(|i| format!("({},0,{i},{})", i % 5, i * 3))
         .collect::<Vec<_>>()
         .join(",");
-    crate::run_insert_on(
+    crate::tiforth_test_store::run_insert_on(
         &format!("INSERT INTO t VALUES {values}"),
         &mut fixture.catalog,
         &ctx,
@@ -287,11 +290,11 @@ fn a_shuffle_keeps_native_reader_rows_and_errors() {
         };
         let mut plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = query_build_state();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &fixture.catalog, &ctx)
+            .unwrap();
         // Built while events are recorded, so its open reports its nodes.
         let ((built, entries), _) = crate::host_parity::record_events(|| {
-            record::entries(|| build_root(&plan, &fixture.catalog, &ctx, state))
+            record::entries(|| build_root(&plan, &fixture.catalog, &ctx))
         });
         let mut executor = built.unwrap();
         let readers: Vec<_> = entries
@@ -665,7 +668,6 @@ MergeJoin_11 route=tiforth
 == index_join
 IndexJoin_11 route=tiforth
   TableReader_25 route=host
-  TableReader_27 route=-
 == apply_serial
 Apply_12 route=tiforth
   TableReader_14 route=host
@@ -673,13 +675,13 @@ Apply_12 route=tiforth
     TableReader_31 route=host
 + StreamAgg_30 route=folded:15
 == apply_serial_window_over_sort
-Apply_17 route=tiforth
-  TableReader_19 route=host
-  Limit_22 route=tiforth
-    Sort_28 route=tiforth
-      TableReader_27 route=host
-+ Selection_23 route=folded:22
-+ Window_24 route=folded:22
+Apply_19 route=tiforth
+  TableReader_21 route=host
+  Limit_24 route=tiforth
+    Sort_30 route=tiforth
+      TableReader_29 route=host
++ Selection_25 route=folded:24
++ Window_26 route=folded:24
 == apply_serial_window_over_reader
 Sort_19 route=tiforth
   TableReader_25 route=host
@@ -749,7 +751,7 @@ Sort_58 route=tiforth
 + Selection_56 route=folded:34
 == lock
 Projection_5 route=tiforth
-  SelectLock_6 route=host
+  SelectLock_6 route=-
     Selection_9 route=tiforth
       TableReader_8 route=host
 == topn_expand
@@ -809,7 +811,7 @@ fn a_lock_does_not_narrow_routes() {
 #[test]
 fn concurrent_projection_builds_share_the_native_registry() {
     const WORKERS: usize = 5;
-    let start = std::sync::Barrier::new(WORKERS);
+    let start = tidb_goruntime::sync::Barrier::new(WORKERS);
     std::thread::scope(|scope| {
         for _ in 0..WORKERS {
             scope.spawn(|| {
@@ -822,10 +824,14 @@ fn concurrent_projection_builds_share_the_native_registry() {
                 let mut plan =
                     crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
                         .unwrap();
-                prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-                let state = query_build_state();
+                crate::mem_table_retrieval::prepare_execution_plan(
+                    &mut plan,
+                    &fixture.catalog,
+                    &ctx,
+                )
+                .unwrap();
                 let ((), events) = crate::host_parity::record_events(|| {
-                    let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+                    let mut executor = build_root(&plan, &fixture.catalog, &ctx).unwrap();
                     executor.open().unwrap();
                     executor.close().unwrap();
                 });
@@ -855,7 +861,6 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
         // reads its own parameter.
         (
             "SELECT k, COUNT(?) FROM (SELECT b + ? AS k FROM t) s GROUP BY k ORDER BY k",
-            2,
             [
                 (vec![int(7), int(0)], true),
                 (vec![int(8), int(10)], false),
@@ -865,7 +870,6 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
         // The same of a StreamAgg.
         (
             "SELECT /*+ STREAM_AGG() */ COUNT(?), SUM(b + ?) FROM (SELECT b FROM t LIMIT 10) s",
-            2,
             [
                 (vec![int(7), int(0)], true),
                 (vec![int(8), int(10)], false),
@@ -875,7 +879,6 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
         // Two parameters that are equal in the execution that binds them.
         (
             "SELECT /*+ HASH_AGG() */ b, MAX(?), MIN(?) FROM (SELECT b FROM t LIMIT 10) s GROUP BY b ORDER BY b",
-            2,
             [
                 (vec![int(5), int(5)], true),
                 (vec![int(5), int(6)], false),
@@ -886,7 +889,6 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
         // that is no integer.
         (
             "SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(b, ?) FROM t",
-            1,
             [
                 (vec![text("50x")], true),
                 (vec![text("50x")], false),
@@ -897,7 +899,6 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
         // time, which is 59 minutes past the hour in the last execution.
         (
             "SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(b, CAST(? AS SIGNED)) FROM t",
-            1,
             [
                 (vec![int(50)], true),
                 (vec![int(50)], false),
@@ -906,13 +907,11 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
         ),
         (
             "SELECT /*+ HASH_AGG() */ APPROX_PERCENTILE(b, MINUTE(NOW()) + 24) FROM t",
-            0,
             [(vec![], true), (vec![], false), (vec![], true)],
         ),
         // Each execution warns of its own cut result.
         (
             "SELECT /*+ HASH_AGG() */ GROUP_CONCAT(b, ?) FROM (SELECT b FROM t LIMIT 10) s",
-            1,
             [
                 (vec![int(5)], true),
                 (vec![int(6)], true),
@@ -923,37 +922,29 @@ fn a_cached_aggregate_reads_each_executions_parameters() {
     let mut fixture = Fixture::new();
     let ctx = fixture.ctx(Tune::default());
     let rows = "INSERT INTO t VALUES (1, 1, 0, 0), (2, 1, 0, 0), (3, 2, 0, 0)";
-    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
     ctx.statement_memory().finish_statement();
-    let environment = crate::PreparedPlanCacheEnvironment::default();
     // A statement that runs `minute` minutes past the hour.
     let statement = |minute: i64, on: bool| {
         let clock = (1_599_998_400 + minute * 60, 0, 0);
         fixture
             .ctx(Tune::default())
             .with_clock(clock, tidb_datatype::SessionTimeZone::utc())
-            .with_group_concat_max_len(4)
+            .with_vars(|vars| vars.group_concat_max_len = 4)
             .with_tiforth_enabled(on)
     };
-    for (sql, count, executions) in &cases {
-        let stmt = tidb_parser::parse(sql).unwrap();
+    for (sql, executions) in &cases {
         // The rows and warnings of each execution, the switch `on`.
         let run = |on: bool| {
-            let ctx = statement(26, on);
-            let plan =
-                crate::build_prepared_select_plan(&stmt, *count, &fixture.catalog, "test", &ctx);
-            let plan = Arc::new(plan.unwrap());
-            let cache = crate::SessionPlanCache::default();
+            let plan = crate::tiforth_test_store::Prepared::new(sql);
             let mut results = Vec::new();
             for (round, (values, binds)) in executions.iter().enumerate() {
                 let label = format!("{sql} #{round}, switch on: {on}");
                 let ctx = statement(if round < 2 { 26 } else { 59 }, on);
                 let bound = tiforth_sql_count::BOUND.get();
-                let execution = plan
-                    .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
-                    .unwrap();
+                let execution = plan.bind(values, &fixture.catalog, &ctx);
                 let (meta, routes) = capture::rows(|| {
-                    crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                    crate::tiforth_test_store::run_prepared(&execution, &fixture.catalog, &ctx)
                         .unwrap()
                 });
                 if round == 1 {
@@ -1026,22 +1017,19 @@ fn a_cached_window_reads_each_executions_parameters() {
     let null = || Datum::Null;
     // Per execution its values and its results for the rows 1 to 5.
     type Executions = Vec<(Vec<Datum>, [Datum; 5])>;
-    let cases: Vec<(&str, usize, Executions)> = vec![
+    let cases: Vec<(&str, Executions)> = vec![
+        (
+            "LEAD(a, ?)",
+            vec![
+                (vec![int(2)], [int(3), int(4), int(5), null(), null()]),
+                (vec![int(1)], [int(2), int(3), int(4), int(5), null()]),
+                (vec![int(0)], [1, 2, 3, 4, 5].map(int)),
+            ],
+        ),
         // The minute of the hour is 26 plus the execution's number, so the
         // argument is 2, 1, 0 and -1.
         (
-            "LEAD(a, 28 - MINUTE(NOW()))",
-            0,
-            vec![
-                (vec![], [int(3), int(4), int(5), null(), null()]),
-                (vec![], [int(2), int(3), int(4), int(5), null()]),
-                (vec![], [1, 2, 3, 4, 5].map(int)),
-                (vec![], [1, 2, 3, 4, 5].map(int)),
-            ],
-        ),
-        (
-            "NTILE(28 - MINUTE(NOW()))",
-            0,
+            "NTILE((28 - MINUTE(NOW())))",
             vec![
                 (vec![], [1, 1, 1, 2, 2].map(Datum::UInt)),
                 (vec![], [1; 5].map(Datum::UInt)),
@@ -1050,8 +1038,7 @@ fn a_cached_window_reads_each_executions_parameters() {
             ],
         ),
         (
-            "NTH_VALUE(a, 28 - MINUTE(NOW()))",
-            0,
+            "NTH_VALUE(a, (28 - MINUTE(NOW())))",
             vec![
                 (vec![], [null(), int(2), int(2), int(2), int(2)]),
                 (vec![], [1; 5].map(int)),
@@ -1061,7 +1048,6 @@ fn a_cached_window_reads_each_executions_parameters() {
         ),
         (
             "COUNT(?)",
-            1,
             vec![
                 (vec![int(7)], [1, 2, 3, 4, 5].map(int)),
                 (vec![int(8)], [1, 2, 3, 4, 5].map(int)),
@@ -1069,7 +1055,6 @@ fn a_cached_window_reads_each_executions_parameters() {
         ),
         (
             "MAX(? + a)",
-            1,
             vec![
                 (vec![int(10)], [11, 12, 13, 14, 15].map(int)),
                 (vec![int(20)], [21, 22, 23, 24, 25].map(int)),
@@ -1077,7 +1062,6 @@ fn a_cached_window_reads_each_executions_parameters() {
         ),
         (
             "LEAD(a, 1, ?)",
-            1,
             vec![
                 (vec![int(100)], [2, 3, 4, 5, 100].map(int)),
                 (vec![int(200)], [2, 3, 4, 5, 200].map(int)),
@@ -1085,7 +1069,6 @@ fn a_cached_window_reads_each_executions_parameters() {
         ),
         (
             "LAG(a, 2, ? + 1)",
-            1,
             vec![
                 (vec![int(7)], [8, 8, 1, 2, 3].map(int)),
                 (vec![int(8)], [9, 9, 1, 2, 3].map(int)),
@@ -1093,7 +1076,6 @@ fn a_cached_window_reads_each_executions_parameters() {
         ),
         (
             "LEAD(a, 1, MINUTE(NOW()))",
-            0,
             vec![
                 (vec![], [2, 3, 4, 5, 26].map(int)),
                 (vec![], [2, 3, 4, 5, 27].map(int)),
@@ -1103,9 +1085,8 @@ fn a_cached_window_reads_each_executions_parameters() {
     let mut fixture = Fixture::new();
     let ctx = fixture.ctx(Tune::default());
     let rows = "INSERT INTO t (a) VALUES (1), (2), (3), (4), (5)";
-    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
     ctx.statement_memory().finish_statement();
-    let environment = crate::PreparedPlanCacheEnvironment::default();
     let statement = |minute: usize, on: bool| {
         let clock = (1_599_998_400 + minute as i64 * 60, 0, 0);
         fixture
@@ -1113,44 +1094,27 @@ fn a_cached_window_reads_each_executions_parameters() {
             .with_clock(clock, tidb_datatype::SessionTimeZone::utc())
             .with_tiforth_enabled(on)
     };
-    for (call, count, executions) in &cases {
+    for (call, executions) in &cases {
         for chained in [false, true] {
             let window = format!("SELECT a, {call} OVER (ORDER BY a) AS w FROM t");
             let sql = match chained {
                 true => format!("SELECT a + 100, w FROM ({window}) x"),
                 false => window,
             };
-            let stmt = tidb_parser::parse(&sql).unwrap();
             for on in [false, true] {
-                let ctx = statement(26, on);
-                let plan = crate::build_prepared_select_plan(
-                    &stmt,
-                    *count,
-                    &fixture.catalog,
-                    "test",
-                    &ctx,
-                );
-                let plan = Arc::new(plan.unwrap());
-                let cache = crate::SessionPlanCache::default();
+                let plan = crate::tiforth_test_store::Prepared::new(&sql);
                 // The second time with the values of the time before.
                 let twice =
                     (executions.iter().enumerate()).flat_map(|run| [(run, false), (run, true)]);
                 for ((round, (values, expected)), again) in twice {
                     let label = format!("{sql} #{round} {values:?} again: {again}, on: {on}");
                     let ctx = statement(26 + round, on);
-                    let execution = plan
-                        .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
-                        .unwrap_or_else(|| panic!("{label}"));
+                    let execution = plan.bind(values, &fixture.catalog, &ctx);
                     assert_eq!(execution.cache_hit(), round > 0 || again, "{label}");
                     let cuts = tiforth_segments::EXECUTION_CUTS.get();
                     let ((_, rows), routes) = capture::rows(|| {
-                        crate::run_prepared_select_for_test(
-                            &execution,
-                            &fixture.catalog,
-                            "test",
-                            &ctx,
-                        )
-                        .unwrap()
+                        crate::tiforth_test_store::run_prepared(&execution, &fixture.catalog, &ctx)
+                            .unwrap()
                     });
                     let cuts = tiforth_segments::EXECUTION_CUTS.get() - cuts;
                     if again {
@@ -1186,17 +1150,15 @@ fn a_cached_projection_binds_again_for_a_null_value() {
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 47);
     let ctx = fixture.ctx_with(Tune::default(), session.statement());
     let rows = "INSERT INTO t VALUES (1, 1, 0, 0), (2, 2, 0, 0), (3, NULL, 0, 0)";
-    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
     ctx.statement_memory().finish_statement();
-    let environment = crate::PreparedPlanCacheEnvironment::default();
     let int = Datum::Int;
     // Per execution: its values, the factor they give, then how many calls it
     // binds, how many it reuses, and how often it cuts the plan again.
-    for (sql, count, executions) in [
+    for (sql, executions) in [
         // NULL has a type of its own: another plan, with a call of its own.
         (
             "SELECT b * ? FROM t",
-            1,
             [
                 (vec![int(1747)], Some(1747), (1, 0, 1)),
                 (vec![Datum::Null], None, (1, 0, 1)),
@@ -1206,7 +1168,6 @@ fn a_cached_projection_binds_again_for_a_null_value() {
         // `1747 % 0` is NULL and still a BIGINT: only the nullability differs.
         (
             "SELECT b * (? % ?) FROM t",
-            2,
             [
                 (vec![int(1747), int(1000)], Some(747), (1, 0, 1)),
                 (vec![int(1747), int(0)], None, (1, 0, 1)),
@@ -1214,31 +1175,22 @@ fn a_cached_projection_binds_again_for_a_null_value() {
             ],
         ),
     ] {
-        let stmt = tidb_parser::parse(sql).unwrap();
         for on in [true, false] {
             let statement = || {
                 fixture
                     .ctx_with(Tune::default(), session.statement())
                     .with_tiforth_enabled(on)
             };
-            let ctx = statement();
-            let plan = Arc::new(
-                crate::build_prepared_select_plan(&stmt, count, &fixture.catalog, "test", &ctx)
-                    .unwrap(),
-            );
-            ctx.statement_memory().finish_statement();
-            let cache = crate::SessionPlanCache::default();
+            let plan = crate::tiforth_test_store::Prepared::new(sql);
             for (round, (values, factor, counts)) in executions.iter().enumerate() {
                 let label = format!("{sql} #{round}, switch on: {on}");
                 let ctx = statement();
                 let bound = tidb_expr::tiforth_binding::execution_plans().len();
                 let reused = tidb_expr::tiforth_binding::execution_reuses().len();
                 let cuts = tiforth_segments::EXECUTION_CUTS.get();
-                let execution = plan
-                    .bind(&cache, values, &fixture.catalog, "test", &ctx, &environment)
-                    .unwrap();
+                let execution = plan.bind(values, &fixture.catalog, &ctx);
                 let (meta, routes) = capture::rows(|| {
-                    crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                    crate::tiforth_test_store::run_prepared(&execution, &fixture.catalog, &ctx)
                         .unwrap()
                 });
                 ctx.statement_memory().finish_statement();
@@ -1281,41 +1233,25 @@ fn a_parameter_in_a_shuffles_data_source_binds_in_each_execution() {
     };
     let ctx = fixture.ctx_with(tune, session.statement());
     let rows = "INSERT INTO t VALUES (1, 1, 1, 0), (2, 2, 2, 0), (2, 3, 3, 0), (3, 4, 4, 0)";
-    crate::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(rows, &mut fixture.catalog, &ctx).unwrap();
     ctx.statement_memory().finish_statement();
-    let environment = crate::PreparedPlanCacheEnvironment::default();
     let sql = "SELECT /*+ STREAM_AGG() */ a, COUNT(v) FROM \
                (SELECT * FROM t WHERE v > ? LIMIT 100) x GROUP BY a";
-    let stmt = tidb_parser::parse(sql).unwrap();
     let statement = || {
         fixture
             .ctx_with(tune, session.statement())
             .with_tiforth_enabled(true)
     };
-    let ctx = statement();
-    let plan = Arc::new(
-        crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
-    );
-    ctx.statement_memory().finish_statement();
-    let cache = crate::SessionPlanCache::default();
+    let plan = crate::tiforth_test_store::Prepared::new(sql);
     for (above, expected) in [
         (0, vec![[1, 1], [2, 2], [3, 1]]),
         (2, vec![[2, 1], [3, 1]]),
         (0, vec![[1, 1], [2, 2], [3, 1]]),
     ] {
         let ctx = statement();
-        let execution = plan
-            .bind(
-                &cache,
-                &[Datum::Int(above)],
-                &fixture.catalog,
-                "test",
-                &ctx,
-                &environment,
-            )
-            .unwrap();
+        let execution = plan.bind(&[Datum::Int(above)], &fixture.catalog, &ctx);
         let (meta, routes) = capture::rows(|| {
-            crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx).unwrap()
+            crate::tiforth_test_store::run_prepared(&execution, &fixture.catalog, &ctx).unwrap()
         });
         ctx.statement_memory().finish_statement();
         let mut rows = meta.1;

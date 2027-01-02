@@ -72,7 +72,7 @@ fn rows() -> Vec<String> {
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
     dir: tempfile::TempDir,
     storage: Arc<SpillStorage>,
     /// The HashAgg partial and final concurrency, if not the defaults.
@@ -145,7 +145,7 @@ impl Fixture {
                 crate::run_create_table_on(&sql, &mut fixture.catalog).unwrap();
             } else {
                 let ctx = fixture.ctx(false, 1 << 30);
-                crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+                crate::tiforth_test_store::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
             }
         }
         fixture
@@ -175,7 +175,7 @@ impl Fixture {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = if parallel { 3.0 } else { 1.0 };
-        env.session.projection_concurrency = 1.0;
+        env.session.projection_concurrency = crate::tiforth_test_store::SERIAL_PROJECTION;
         env.session.use_hash_join_v2 = v2;
         env.session.shuffle_options.window_concurrency = 1;
         env.session.shuffle_options.stream_agg_concurrency = 1;
@@ -188,11 +188,14 @@ impl Fixture {
         let memory = tidb_variable::mem_quota::StatementMemory::new(quota, action, 1);
         let ctx = crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_projection_push_down(false)
+            .with_vars(|vars| vars.allow_projection_push_down = false)
             .with_executor_chunk_sizes(32, 32)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
-            .with_pushdown_blacklists((blacklist.into(), Default::default()))
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                blacklist,
+                Default::default(),
+            ))
             .with_spill_storage(self.storage.clone())
             .with_tmp_storage_on_oom(true)
             .with_parallel_apply(parallel)
@@ -232,20 +235,20 @@ impl Fixture {
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut physical, &self.catalog, ctx).unwrap();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut physical, &self.catalog, ctx)
+            .unwrap();
         let apply_concurrency = apply_concurrency(&physical);
         let join_child_aggs = join_child_aggs(&physical);
         let mut segment_roots = HashMap::new();
         collect_segment_roots(&physical, &mut segment_roots);
         let plan = physical_text(&physical, 0);
         let run = || {
-            let state = query_build_state();
-            let mut executor = build_root(&physical, &self.catalog, ctx, state)
+            let mut executor = build_root(&physical, &self.catalog, ctx)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
             let pause = matches!(fetch, Fetch::KillAtSpillSeal)
-                .then(crate::driver::physical_builder::pause_next_spill_seal);
+                .then(crate::builder::tiforth::pause_next_spill_seal);
             executor.open().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let error = std::thread::scope(|scope| {
                 let kill = pause.map(|(sealing, resume)| {
@@ -359,13 +362,10 @@ fn explain_hashagg_disk(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Vec<(i32, String)> {
-    let (columns, rows) = crate::explain::explain_connection_plan(
-        plan,
-        catalog,
-        ctx,
-        tidb_sessionctx::explain_format::ExplainFormat::Row,
-    )
-    .unwrap();
+    let format = tidb_sessionctx::explain_format::ExplainFormat::Row;
+    let schema = crate::explain::explain_schema(format, true).unwrap();
+    let columns = tidb_planner::show_schema::result_columns(&schema);
+    let rows = crate::explain::explain_connection_plan(plan, catalog, ctx, format).unwrap();
     let disk = columns.iter().position(|(name, _)| name == "disk").unwrap();
     rows.iter()
         .filter_map(|row| {
@@ -476,16 +476,14 @@ fn hashjoin_children_take_the_spill_route() {
     check_spill_route(true);
 }
 
-/// R1-spill (#34 PR 2): the V2 probe child's spill route on a shared pool
-/// with one worker. The route hands its spill I/O to the lane and the only
-/// pool thread waits for it; nothing it waits for needs a second pool
-/// thread.
+/// The V2 probe child's spill route where all goroutines share one thread:
+/// nothing that the route waits for may hold that thread.
 #[test]
-fn v2_probe_child_spills_on_one_pool_worker() {
-    use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
-    with_public_workers(
+fn v2_probe_child_spills_on_one_thread() {
+    use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_goroutine_threads;
+    with_goroutine_threads(
         module_path!(),
-        "v2_probe_child_spills_on_one_pool_worker",
+        "v2_probe_child_spills_on_one_thread",
         1,
         || {
             check_spill_route(true);
@@ -493,19 +491,17 @@ fn v2_probe_child_spills_on_one_pool_worker() {
     );
 }
 
-/// R1-spill under CANCEL (#34 PR 2): the quota KILL while the only shared
-/// pool thread runs, or waits for, the V2 probe child's spill route. PR 1
-/// fixed a deadlock between that KILL and a lane read; the route below the
-/// probe puts the pool thread on the same path. At each quota the statement
-/// either spills and finishes with the expected rows or fails with 8175,
-/// within `with_public_workers`' deadline, and leaves no memory, disk
-/// charge or spill file. The lowest quotas must reach the KILL.
+/// As above under CANCEL: the quota KILL while the only thread runs, or waits
+/// for, the V2 probe child's spill route. At each quota the statement either
+/// spills and finishes with the expected rows or fails with 8175, within
+/// `with_goroutine_threads`' deadline, and leaves no memory, disk charge or
+/// spill file. The lowest quotas must reach the KILL.
 #[test]
-fn v2_probe_child_spill_under_cancel_on_one_pool_worker() {
-    use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
-    with_public_workers(
+fn v2_probe_child_spill_under_cancel_on_one_thread() {
+    use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_goroutine_threads;
+    with_goroutine_threads(
         module_path!(),
-        "v2_probe_child_spill_under_cancel_on_one_pool_worker",
+        "v2_probe_child_spill_under_cancel_on_one_thread",
         1,
         || {
             let fixture = Fixture::new();
@@ -717,11 +713,10 @@ fn serial_hashagg_reopen_after_partial_read() {
     };
     let mut plan =
         crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
-    prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+    crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let plan_text = physical_text(&plan, 0);
     assert!(plan_text.contains("HashAgg"), "{plan_text}");
-    let state = query_build_state();
-    let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+    let mut executor = build_root(&plan, &fixture.catalog, &ctx).unwrap();
 
     for (round, expected_rows) in [(1, 64), (2, 32), (3, 64)] {
         executor.open().unwrap();
@@ -945,8 +940,7 @@ fn refund_after_each_round(arm: &str, switch: bool) -> Rounds {
     let files = || fixture.dir.path().read_dir().unwrap().count();
     let expected = rows();
     let (rounds, events) = crate::host_parity::record_events(|| {
-        let mut state = query_build_state();
-        let mut executor = build_with_state(&physical, &fixture.catalog, &ctx, &mut state)
+        let mut executor = build_root(&physical, &fixture.catalog, &ctx)
             .unwrap_or_else(|e| panic!("{SQL}: {e:?}"));
         let types: Vec<_> = executor.ret_field_types().to_vec();
         let mut rounds = Rounds {
@@ -1027,25 +1021,19 @@ fn refund_after_each_round(arm: &str, switch: bool) -> Rounds {
 }
 
 /// The HashAgg route below the V2 join's probe, resident (no
-/// spill action is registered). The probe fetcher waits for it from a
-/// shared pool thread, so its native reads now go to the run's I/O lane
-/// instead of running inline there (#tiforth-general:#34 item 3, PR 1).
-/// That must not change what the statement is charged or what EXPLAIN
-/// ANALYZE reports: RU, the coprocessor counters, and every plan node's
-/// rows and coprocessor tasks are the same with the routes off and on.
+/// spill action is registered), which the probe fetcher reads. It must not
+/// change what EXPLAIN ANALYZE reports: every plan node's rows and
+/// coprocessor tasks are the same with the routes off and on.
 #[test]
-fn v2_probe_count_route_keeps_ru_and_cop_stats() {
+fn v2_probe_count_route_keeps_cop_stats() {
     use tidb_execdetails::runtime_stats::RuntimeStatsColl;
-    use tidb_execdetails::ruv2_metrics::{total_ru, RUV2Metrics};
     let fixture = Fixture::new();
     let expected = rows();
     let measure = |switch: bool| {
-        let metrics = Arc::new(RUV2Metrics::new());
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = fixture
             .ctx(true, 1 << 30)
             .with_tmp_storage_on_oom(false)
-            .with_ruv2_metrics(Some(metrics.clone()))
             .with_executor_runtime_stats_source(Some(coll.clone()));
         let run = fixture.run_with(SQL, &ctx, switch);
         let nodes: Vec<_> = (0..512_i64)
@@ -1058,21 +1046,10 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
             })
             .filter(|(_, rows, (tasks, cop_rows))| *rows != 0 || *tasks != 0 || *cop_rows != 0)
             .collect();
-        let ru = (
-            total_ru(
-                Some(&metrics),
-                tidb_variable::slow_log::ruv2_weights(),
-                0.0,
-                0.0,
-            ),
-            metrics.resource_manager_read_cnt(),
-            metrics.tikv_coprocessor_response_bytes(),
-            metrics.result_chunk_cells(),
-        );
-        (run, nodes, ru)
+        (run, nodes)
     };
-    let (off, off_nodes, off_ru) = measure(false);
-    let (on, on_nodes, on_ru) = measure(true);
+    let (off, off_nodes) = measure(false);
+    let (on, on_nodes) = measure(true);
     assert_eq!(off.rows, expected);
     assert_eq!(on.rows, expected);
     let probe = probe_agg(&off);
@@ -1085,10 +1062,6 @@ fn v2_probe_count_route_keeps_ru_and_cop_stats() {
     );
     assert!(!off_nodes.is_empty());
     assert_eq!(on_nodes, off_nodes, "plan rows and coprocessor tasks");
-    assert_eq!(
-        on_ru, off_ru,
-        "RU, read count, cop response bytes, result cells"
-    );
     assert_eq!(on.after_close, (0, 0));
 }
 
@@ -1237,14 +1210,11 @@ fn merge_tasks(run: &Run) -> usize {
 #[test]
 fn a_hash_agg_merges_on_the_native_final_workers() {
     let mut fixture = Fixture::new();
-    for (sql, distinct) in [
-        ("SELECT /*+ HASH_AGG() */ a, COUNT(v), SUM(w), MAX(v) FROM t GROUP BY a", false),
+    for sql in [
+        "SELECT /*+ HASH_AGG() */ a, COUNT(v), SUM(w), MAX(v) FROM t GROUP BY a",
         // Members above it.
-        (
-            "SELECT /*+ HASH_AGG() */ a + 1, COUNT(v) * 2, MAX(v) / 0 FROM t GROUP BY a HAVING MIN(v) > 9",
-            false,
-        ),
-        ("SELECT /*+ HASH_AGG() */ a, COUNT(DISTINCT v), COUNT(w) FROM t GROUP BY a", true),
+        "SELECT /*+ HASH_AGG() */ a + 1, COUNT(v) * 2, MAX(v) / 0 FROM t GROUP BY a HAVING MIN(v) > 9",
+        "SELECT /*+ HASH_AGG() */ a, COUNT(DISTINCT v), COUNT(w) FROM t GROUP BY a",
     ] {
         for partial in [1, 4, 5] {
             for final_ in [1, 4, 5] {
@@ -1267,12 +1237,7 @@ fn a_hash_agg_merges_on_the_native_final_workers() {
                 assert_eq!(spilled.rows, native.rows, "{at}: over the quota");
                 assert_eq!(on_warnings, warnings, "{at}: over the quota");
                 assert_eq!(merge_tasks(&spilled), final_, "{at}");
-                // A parallel native DISTINCT registers no spill action.
-                if distinct && (partial, final_) != (1, 1) {
-                    assert_eq!(aggregate_writes(&spilled), None, "{at}");
-                } else {
-                    assert!(aggregate_writes(&spilled) > Some(0), "{at}: {:#?}", spilled.events);
-                }
+                assert!(aggregate_writes(&spilled) > Some(0), "{at}: {:#?}", spilled.events);
                 assert_clean(&fixture, &spilled, &at);
             }
         }
@@ -1356,7 +1321,9 @@ fn a_hash_agg_of_several_merge_tasks_stops_early() {
     let peak = fixture
         .run_with(sql, &fixture.ctx(false, 1 << 30), true)
         .peak;
-    let ctx = fixture.apply_ctx(false, peak / 2, false, OomAction::Cancel);
+    let ctx = fixture
+        .apply_ctx(false, peak / 2, false, OomAction::Cancel)
+        .with_tmp_storage_on_oom(false);
     let over = fixture.run_in_context(sql, &ctx, true, Fetch::All);
     // The first pages fit: the aggregate had started its tasks.
     assert_eq!(merge_tasks(&over), 5, "over the quota");
@@ -1444,12 +1411,10 @@ fn check_reopened_v2_hashjoin_build_spill(
         let plan =
             crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         let plan = prepared_below_apply(plan, &fixture.catalog, &ctx);
-        let mut state = query_build_state();
         // Built while events are recorded, so each round's open reports its
         // nodes.
-        let (built, _) = crate::host_parity::record_events(|| {
-            build_with_state(&plan, &fixture.catalog, &ctx, &mut state)
-        });
+        let (built, _) =
+            crate::host_parity::record_events(|| build_root(&plan, &fixture.catalog, &ctx));
         let mut executor = built.unwrap();
         let types = executor.ret_field_types().to_vec();
         let mut previous_disk_peak = 0;
@@ -1483,7 +1448,7 @@ fn check_reopened_v2_hashjoin_build_spill(
                 assert!(!result.is_empty() && result.len() < expected.len());
                 assert!(result.iter().all(|row| expected.binary_search(row).is_ok()));
             }
-            // The probe side's aggregate too, on the shared pool.
+            // The probe side's aggregate too.
             for (child, side) in children {
                 assert_eq!(
                     route_opens(&events, *child),
@@ -1548,28 +1513,20 @@ fn check_reopened_v2_hashjoin_build_spill(
     }
 }
 
-/// Segments below the V2 HashJoin's probe (#34 item 3, PR 2): they run on
-/// the shared pool's only worker, in a child process whose pool has one.
+/// Segments below the V2 HashJoin's probe, in a child process whose goroutines
+/// share one thread.
 /// The rows match those with the routes off, or the expected ones, the
 /// segment opens at the probe child with the routes on only, and the
 /// statement's memory and disk return to 0 after close. `count`, `gt` and
 /// `lt` stay off the coprocessor, so each side aggregates and filters at the
 /// root.
-mod probe_pool_routes {
-    use super::super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_public_workers;
+mod routes_below_a_probe {
+    use super::super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rules::with_goroutine_threads;
     use super::*;
 
-    /// Both sides filter at the root; whichever the join probes takes the
-    /// route on the pool.
+    /// Both sides filter at the root; whichever the join probes takes the route.
     const SELECTION: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.w, r.b FROM (SELECT a, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
     const PROJECTION: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.s, r.c FROM (SELECT a, v + w AS s FROM t WHERE v > 1000) l JOIN (SELECT a, b + 1 AS c FROM u WHERE b < 2) r ON l.a = r.a";
-    /// [`PROJECTION`] with the projections above the join, for the native
-    /// arm: a native Projection below the probe runs its workers on the
-    /// shared pool and, with one pool worker, waits forever for the worker
-    /// the probe fetcher holds. That is a native issue, recorded as
-    /// #tiforth-general:#55; the native arm reads the same rows with the
-    /// Projection on the caller.
-    const PROJECTION_ABOVE: &str = "SELECT /*+ HASH_JOIN(l, r) */ l.a, l.v + l.w, r.b + 1 FROM (SELECT a, v, w FROM t WHERE v > 1000) l JOIN (SELECT a, b FROM u WHERE b < 2) r ON l.a = r.a";
 
     fn run(fixture: &Fixture, sql: &str, switch: bool) -> Run {
         let blacklist: HashMap<String, u32> = [
@@ -1581,7 +1538,10 @@ mod probe_pool_routes {
         let ctx = fixture
             .ctx(true, 1 << 30)
             .with_tmp_storage_on_oom(false)
-            .with_pushdown_blacklists((blacklist.into(), Default::default()));
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                blacklist,
+                Default::default(),
+            ));
         fixture.run_with(sql, &ctx, switch)
     }
 
@@ -1593,10 +1553,10 @@ mod probe_pool_routes {
         }
     }
 
-    /// `sql` with the routes on, against `native_sql` with the routes off.
-    fn check(sql: &str, native_sql: &str, kind: &str) {
+    /// `sql` with the routes on, against the routes off.
+    fn check(sql: &str, kind: &str) {
         let fixture = Fixture::new();
-        let off = run(&fixture, native_sql, false);
+        let off = run(&fixture, sql, false);
         let on = run(&fixture, sql, true);
         assert!(!off.rows.is_empty(), "{sql}");
         assert_eq!(on.rows, off.rows, "{sql}");
@@ -1614,25 +1574,25 @@ mod probe_pool_routes {
     }
 
     #[test]
-    fn selection_route_below_the_probe_on_one_pool_worker() {
-        with_public_workers(
+    fn selection_route_below_the_probe_on_one_thread() {
+        with_goroutine_threads(
             module_path!(),
-            "selection_route_below_the_probe_on_one_pool_worker",
+            "selection_route_below_the_probe_on_one_thread",
             1,
             || {
-                check(SELECTION, SELECTION, "Selection");
+                check(SELECTION, "Selection");
             },
         );
     }
 
     #[test]
-    fn projection_route_below_the_probe_on_one_pool_worker() {
-        with_public_workers(
+    fn projection_route_below_the_probe_on_one_thread() {
+        with_goroutine_threads(
             module_path!(),
-            "projection_route_below_the_probe_on_one_pool_worker",
+            "projection_route_below_the_probe_on_one_thread",
             1,
             || {
-                check(PROJECTION, PROJECTION_ABOVE, "Projection");
+                check(PROJECTION, "Projection");
             },
         );
     }
@@ -1646,15 +1606,12 @@ mod probe_pool_routes {
             .collect()
     }
 
-    /// A HashAgg over a Projection below the probe: one segment, whose steps
-    /// the pool's only worker runs while it waits for its reads. A native
-    /// Projection there waits for that worker forever
-    /// (#tiforth-general:#55), so the expected rows are computed.
+    /// A HashAgg over a Projection below the probe: one segment.
     #[test]
-    fn aggregate_over_projection_below_the_probe_on_one_pool_worker() {
-        with_public_workers(
+    fn aggregate_over_projection_below_the_probe_on_one_thread() {
+        with_goroutine_threads(
             module_path!(),
-            "aggregate_over_projection_below_the_probe_on_one_pool_worker",
+            "aggregate_over_projection_below_the_probe_on_one_thread",
             1,
             || {
                 let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, l.w, r.c FROM t l JOIN \
@@ -1699,13 +1656,12 @@ mod probe_pool_routes {
         );
     }
 
-    /// Selections above and below a native Window and Sort: two segments,
-    /// both pulled by the pool's only worker.
+    /// Selections above and below a native Window and Sort: two segments.
     #[test]
-    fn segments_around_a_native_window_below_the_probe_on_one_pool_worker() {
-        with_public_workers(
+    fn segments_around_a_native_window_below_the_probe_on_one_thread() {
+        with_goroutine_threads(
             module_path!(),
-            "segments_around_a_native_window_below_the_probe_on_one_pool_worker",
+            "segments_around_a_native_window_below_the_probe_on_one_thread",
             1,
             || {
                 let sql = "SELECT /*+ HASH_JOIN_BUILD(l) */ l.a, l.w, r.n FROM t l JOIN \

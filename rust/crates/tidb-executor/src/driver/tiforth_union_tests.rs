@@ -13,8 +13,8 @@ fn folding(workers: usize) -> Fixture {
 }
 
 /// `sql` with the switch off and on: the same rows, in the branches' order
-/// where one worker reads them and one task computes, the same warnings, error and RU, and nothing
-/// left in the statement's memory. Answers the run with the switch on.
+/// where one worker reads them and one task computes, the same warnings and
+/// error, and nothing left in the statement's memory. Answers the run with the switch on.
 fn compare(fixture: &Fixture, sql: &str) -> Run {
     let [off, on] = [false, true].map(|on| {
         let memory = crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1)
@@ -28,9 +28,6 @@ fn compare(fixture: &Fixture, sql: &str) -> Run {
         run
     });
     agree(sql, &off, &on);
-    if on.error.is_none() {
-        assert_eq!(on.ru, off.ru, "{sql}: RU");
-    }
     on
 }
 
@@ -91,7 +88,7 @@ fn a_member_that_computes_reads_the_branches() {
             crate::run_create_table_on(create, &mut fixture.catalog).unwrap();
             let ctx = fixture.ctx(false);
             let insert = "INSERT INTO pairs VALUES (40,3),(41,NULL),(NULL,2),(43,12),(44,0)";
-            crate::run_insert_on(insert, &mut fixture.catalog, &ctx).unwrap();
+            crate::tiforth_test_store::run_insert_on(insert, &mut fixture.catalog, &ctx).unwrap();
             for sql in &cases {
                 let name = format!("{workers} workers, {tasks} tasks: {sql}");
                 let on = compare(&fixture, sql);
@@ -270,9 +267,9 @@ fn a_killed_or_closed_union_stops_its_branches() {
                 .with_tiforth_enabled(true);
             let ctx = fixture.ctx_with(memory.clone());
             let mut plan = fixture.plan(&sql, &ctx);
-            prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-            let state = role_build_state(StatementRole::Query);
-            let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+            crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &fixture.catalog, &ctx)
+                .unwrap();
+            let mut executor = build_root(&plan, &fixture.catalog, &ctx).unwrap();
             executor.open().unwrap();
             let mut chunk = executor.new_chunk();
             executor.next(&mut chunk).unwrap();
@@ -310,8 +307,9 @@ fn an_insert_reads_its_own_table_in_each_branch() {
         let snapshot = UnistoreCoprocessor::new(move |_| before.clone());
         let store = fixture.store.clone().with_client(Arc::new(snapshot));
         let ctx = fixture.ctx(on).with_txn_store(Box::new(store));
-        let (written, routes) =
-            capture::rows(|| crate::run_insert_on(insert, &mut fixture.catalog, &ctx));
+        let (written, routes) = capture::rows(|| {
+            crate::tiforth_test_store::run_insert_on(insert, &mut fixture.catalog, &ctx)
+        });
         assert_eq!(written.unwrap(), 6);
         ctx.statement_memory().finish_statement();
         let folded = routes

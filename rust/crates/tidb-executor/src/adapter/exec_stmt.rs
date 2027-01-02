@@ -66,6 +66,7 @@ pub(crate) struct DmlExec {
     /// the processed DML work of this `Open`, when runtime stats are
     /// collected.
     write: Option<Mutex<tidb_execdetails::runtime_stats::WriteRuntimeStats>>,
+    opens: crate::builder::tiforth::tiforth_routes::Opens,
 }
 
 impl DmlExec {
@@ -108,6 +109,8 @@ impl DmlExec {
             insert: None,
             update: None,
             write,
+            opens: crate::builder::tiforth::tiforth_routes::Decisions::default()
+                .take(plan, &ctx.statement_memory()),
         }
     }
 
@@ -173,8 +176,17 @@ impl DmlExec {
     }
 
     /// Go `exec.Open(ctx, e)`: the executor's `Open`, which opens its child.
-    pub(crate) fn open<T>(&self, open: impl FnOnce() -> T) -> T {
-        self.record(open, |calls, elapsed| calls.open += elapsed)
+    pub(crate) fn open<E: From<crate::ExecError>>(
+        &self,
+        open: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.record(open, |calls, elapsed| calls.open += elapsed)?;
+        Ok(self.opens.record()?)
+    }
+
+    /// The open of a write of VALUES, which has no child to open.
+    pub(crate) fn opened_without_source(&self) -> Result<(), crate::ExecError> {
+        self.opens.record()
     }
 
     /// Go `exec.Next(ctx, e, req)`: (part of) the one `Next` that reads the

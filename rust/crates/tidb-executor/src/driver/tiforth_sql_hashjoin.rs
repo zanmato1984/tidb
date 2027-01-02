@@ -14,19 +14,19 @@ use super::inner::ReopenRounds;
 use super::lane_writer::KeptOutput;
 use super::members::{
     only_selects, relabelled, InputMembers, JoinMember, JoinPages, KeptSide, MemberFailure,
-    OpenInput, OpenResult, ReadCharge, ResultMembers, SideRead, WrittenJoin,
+    OpenInput, OpenResult, ResultMembers, SideRead, WrittenJoin,
 };
 use super::probe_tasks::{ProbeStart, ProbeTasks};
 use super::*;
-use crate::driver::physical_builder::tiforth_route_stats::RouteStats;
-use crate::driver::physical_builder::tiforth_routes::{self, OrDecline};
-use crate::driver::physical_builder::tiforth_sort::SortSpill;
-use crate::driver::physical_builder::tiforth_sql_count::{
+use crate::builder::tiforth::tiforth_route_stats::RouteStats;
+use crate::builder::tiforth::tiforth_routes::{self, OrDecline};
+use crate::builder::tiforth::tiforth_sort::SortSpill;
+use crate::builder::tiforth::tiforth_sql_count::{
     sorted_side::{SideSort, SortedSide},
     spill_io::NativeSpill,
     SegmentStage,
 };
-use crate::driver::physical_builder::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
+use crate::builder::tiforth::tiforth_tasks::{tiforth_tasks, NativeWorkers, TaskPlan};
 use crate::tiforth_hashjoin_tcp_probe::Probe;
 use binding::{Algorithm, JoinInput, JoinNode, JoinTemplate, PlannedJoin, Surroundings};
 use broken_pipeline::{
@@ -50,20 +50,20 @@ use tiforth_types::HostColumns;
 use tiforth_types::{RecordBatchLayout, SqlType};
 
 #[path = "tiforth_sql_join_binding.rs"]
-pub(in crate::driver::physical_builder) mod binding;
+pub(in crate::builder::tiforth) mod binding;
 #[path = "tiforth_channel_sink.rs"]
 mod channel_sink;
 #[path = "tiforth_sql_lookup.rs"]
-pub(in crate::driver::physical_builder) mod lookup;
+pub(in crate::builder::tiforth) mod lookup;
 #[path = "tiforth_sql_join_stats.rs"]
 mod stats;
 #[path = "tiforth_sql_union.rs"]
 mod union;
 use channel_sink::ChannelSink;
 use lookup::{ApplyNative, LookupFeed, SegmentLookup, StartedApply};
-pub(in crate::driver::physical_builder) use lookup::{IndexLookups, LoweredInner, LoweredLookup};
+pub(in crate::builder::tiforth) use lookup::{IndexLookups, LoweredInner, LoweredLookup};
 use serial::SerialRun;
-pub(in crate::driver::physical_builder) use union::LoweredUnion;
+pub(in crate::builder::tiforth) use union::LoweredUnion;
 use union::{SegmentUnion, UnionFeed};
 
 #[derive(Clone, Copy, Debug)]
@@ -396,7 +396,7 @@ impl Side {
         input: &JoinInput,
         child: Box<dyn Executor>,
         chunks: ChildChunks,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         boundary: &Arc<Boundary>,
         edge: u32,
         kept: Option<KeptInput>,
@@ -431,7 +431,7 @@ impl Side {
         match self {
             Self::Members(SideMembers {
                 open: Some(open), ..
-            }) => open.members.begin_next(InputMeter::uncounted()),
+            }) => open.members.begin_next(),
             Self::Sorted(side) => side.begin(),
             Self::Native(_) | Self::Members(_) => {}
         }
@@ -481,7 +481,7 @@ impl Side {
         }))
     }
 
-    /// What this open's pipeline reads, whose rows count in `rows`.
+    /// What this open's pipeline reads, whose pages `rows` traces.
     fn reader(&self, rows: &Arc<SideRows>) -> Result<SideReader, ExecError> {
         Ok(match self {
             Self::Native(reader) => SideReader::Native(reader.clone(), rows.clone()),
@@ -537,62 +537,18 @@ impl Side {
     }
 }
 
-/// The rows a side hands the join: counted where its child is read or, of
-/// the segment's members, where the top one hands them on.
+/// Traces the rows a side hands the join: where its child is read or, of the
+/// segment's members, where the top one hands them on.
 struct SideRows {
     /// The side's plan id.
     id: i32,
     /// The first key's column, whose NULLs the trace counts.
     key: Option<usize>,
-    /// The rows this side charges to the join's Next (`SqlHashJoin::next`):
-    /// those of its chunks in `charged`.
-    charge: Arc<ReadCharge>,
-    charged: ChargedRows,
-    /// The columns of the side's native executor; 0 where the units of the
-    /// native join count rows.
-    width: usize,
-}
-
-/// The chunks of a side whose rows the native join charges to its Next.
-enum ChargedRows {
-    All,
-    /// The first one (V2's probe side), which is the first page; whether it
-    /// was counted.
-    FirstPage(AtomicBool),
-    /// The first one, of as many rows as a Selection hands up in one: the
-    /// rows it still takes.
-    FirstChunk(AtomicUsize),
-    /// Those read until the join's first Next has returned.
-    FirstNext(Arc<ReadCharge>),
-    /// None here: the read counts them ([`Source::next_io`]).
-    ByRead,
-}
-
-impl ChargedRows {
-    /// How many of a page's `rows` rows are.
-    fn of(&self, rows: usize) -> usize {
-        match self {
-            Self::All => rows,
-            Self::FirstPage(counted) => match counted.swap(true, Ordering::AcqRel) {
-                true => 0,
-                false => rows,
-            },
-            Self::FirstChunk(left) => {
-                let take = |left: usize| Some(left.saturating_sub(rows));
-                let left = left.try_update(Ordering::AcqRel, Ordering::Acquire, take);
-                left.unwrap_or_default().min(rows)
-            }
-            Self::FirstNext(reads) if reads.first_ended() => 0,
-            Self::FirstNext(_) => rows,
-            Self::ByRead => 0,
-        }
-    }
 }
 
 impl SideRows {
     /// A read of `rows` rows, which are in `page`.
     fn count(&self, rows: usize, page: &RecordBatch) {
-        self.charge.add(self.charged.of(rows), self.width);
         let (id, nulls) = (
             self.id,
             self.key.map_or(0, |key| page.column(key).null_count()),
@@ -662,10 +618,6 @@ struct JoinRead {
 
 impl NativeRead for JoinRead {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        self.read_for(0)
-    }
-
-    fn read_for(&mut self, task: usize) -> Result<Option<Page>, ExecError> {
         let required = self
             .required
             .as_ref()
@@ -677,7 +629,7 @@ impl NativeRead for JoinRead {
                 let page = lock(reader).read(required, &self.memory, &self.scope)?;
                 page.inspect(|page| rows.count(page.num_rows(), page))
             }
-            SideReader::Members(read) => read.read(task, required)?,
+            SideReader::Members(read) => read.read(required)?,
         };
         if page.is_none() {
             eprintln!("HASHJOIN reader_eof id={}", self.id);
@@ -697,7 +649,7 @@ impl NativeRead for JoinRead {
 /// (`PlannedJoin::settled_by_empty_build`), which its executors give to `held`: the
 /// statement's from the moment the build is known to hold a row, and nobody's
 /// before.
-pub(in crate::driver::physical_builder) struct ProbeWarnings {
+pub(in crate::builder::tiforth) struct ProbeWarnings {
     held: crate::StmtContext,
     statement: crate::StmtContext,
     counted: AtomicBool,
@@ -706,7 +658,7 @@ pub(in crate::driver::physical_builder) struct ProbeWarnings {
 impl ProbeWarnings {
     /// Of an execution of `statement`; the probe child is built with
     /// [`Self::context`].
-    pub(in crate::driver::physical_builder) fn new(statement: &crate::StmtContext) -> Arc<Self> {
+    pub(in crate::builder::tiforth) fn new(statement: &crate::StmtContext) -> Arc<Self> {
         Arc::new(Self {
             held: statement.with_held_warnings(),
             statement: statement.clone(),
@@ -714,7 +666,7 @@ impl ProbeWarnings {
         })
     }
 
-    pub(in crate::driver::physical_builder) fn context(&self) -> &crate::StmtContext {
+    pub(in crate::builder::tiforth) fn context(&self) -> &crate::StmtContext {
         &self.held
     }
 
@@ -742,8 +694,7 @@ impl ProbeWarnings {
 /// fetcher reads its first chunk (`fetchProbeSideChunks`), and handed on once
 /// the build is done; no member of the segment on this side runs before.
 /// Where the build settles the result (`PlannedJoin::settled_by_empty_build`)
-/// only its RU count, no row, warning or error of it, and no other page is
-/// read.
+/// no row, warning or error of it counts, and no other page is read.
 struct ProbeRead {
     read: JoinRead,
     // The first page's read has started, and its result until the probe
@@ -779,10 +730,6 @@ impl ProbeRead {
 
 impl NativeRead for ProbeRead {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        self.read_for(0)
-    }
-
-    fn read_for(&mut self, task: usize) -> Result<Option<Page>, ExecError> {
         if !self.published.load(Ordering::Acquire) {
             return Err(ExecError::internal("HashJoin probed before publication"));
         }
@@ -801,7 +748,7 @@ impl NativeRead for ProbeRead {
         self.started = true;
         let page = match self.first.take() {
             Some(first) => first,
-            None => self.read.read_for(task),
+            None => self.read.read(),
         };
         if let Some(warnings) = &self.warnings {
             warnings.publish();
@@ -830,7 +777,7 @@ pub(super) fn side_chunks(
     build: bool,
     algorithm: Algorithm,
     build_tasks: usize,
-    meta: &ExecutorMeta,
+    meta: &BaseExecutorV2,
 ) -> ChildChunks {
     match (algorithm, build) {
         (Algorithm::Merge { .. }, _) => ChildChunks::at_open(ChildChunk::Pooled),
@@ -926,7 +873,7 @@ impl ConditionInputs {
             parameters: slots
                 .parameters
                 .values(lists)
-                .map_err(|error| diagnostic(&statement, error))?,
+                .map_err(|error| value_error(&statement, error))?,
             correlated: correlated.transpose()?,
             context: statement_context(ctx)?,
             stmt: ctx.clone(),
@@ -940,10 +887,10 @@ impl ConditionInputs {
             .correlated
             .as_ref()
             .map_or_else(|| Ok(Vec::new()), |cells| cells.snapshot())
-            .map_err(|error| diagnostic(&self.stmt.statement_memory(), error))?;
+            .map_err(|error| value_error(&self.stmt.statement_memory(), error))?;
         let (stmt, failed) = (self.stmt.clone(), failed.clone());
         let report = move |_: usize, level, condition: RenderedCondition<'_>| {
-            let error = mysql_condition(condition).ok_or(KernelError::TypeMismatch)?;
+            let error = mysql_error(condition).ok_or(KernelError::TypeMismatch)?;
             match level {
                 // Of a run in order, its task's (`InputOrderedPipe`).
                 ConditionLevel::Warning => {
@@ -969,28 +916,28 @@ impl ConditionInputs {
 /// A join of a segment as it is lowered: its node, its binding, the
 /// segment's members on each side, the top one first, the built native input
 /// of each side, and the warnings the probe side's was built with, if any.
-pub(in crate::driver::physical_builder) struct LoweredJoin<'a> {
-    pub(in crate::driver::physical_builder) plan: &'a PhysicalPlan,
-    pub(in crate::driver::physical_builder) join: JoinNode<'a>,
-    pub(in crate::driver::physical_builder) planned: &'a PlannedJoin,
-    pub(in crate::driver::physical_builder) sides: [Vec<FragmentMember<'a>>; 2],
+pub(in crate::builder::tiforth) struct LoweredJoin<'a> {
+    pub(in crate::builder::tiforth) plan: &'a PhysicalPlan,
+    pub(in crate::builder::tiforth) join: JoinNode<'a>,
+    pub(in crate::builder::tiforth) planned: &'a PlannedJoin,
+    pub(in crate::builder::tiforth) sides: [Vec<FragmentMember<'a>>; 2],
     /// The Sorts over them, of a MergeJoin in the workers of a Shuffle.
-    pub(in crate::driver::physical_builder) sorts: [Option<SegmentStage<'a>>; 2],
-    pub(in crate::driver::physical_builder) inputs: [Box<dyn Executor>; 2],
-    pub(in crate::driver::physical_builder) warnings: Option<Arc<ProbeWarnings>>,
+    pub(in crate::builder::tiforth) sorts: [Option<SegmentStage<'a>>; 2],
+    pub(in crate::builder::tiforth) inputs: [Box<dyn Executor>; 2],
+    pub(in crate::builder::tiforth) warnings: Option<Arc<ProbeWarnings>>,
     /// Of the native join.
-    pub(in crate::driver::physical_builder) meta: ExecutorMeta,
+    pub(in crate::builder::tiforth) meta: BaseExecutorV2,
     /// The host takes its rows, so its inputs may keep columns
     /// (`PlannedJoin::kept`).
-    pub(in crate::driver::physical_builder) keeps: bool,
+    pub(in crate::builder::tiforth) keeps: bool,
     /// Its outputs as a Projection above it hands them on, which has no pipe of its
     /// own then ([`Self::hand_on`]).
-    pub(in crate::driver::physical_builder) order: Option<Vec<usize>>,
+    pub(in crate::builder::tiforth) order: Option<Vec<usize>>,
 }
 
 impl<'a> LoweredJoin<'a> {
     /// The members on its sides.
-    pub(in crate::driver::physical_builder) fn side_plans(&self) -> Vec<&'a PhysicalPlan> {
+    pub(in crate::builder::tiforth) fn side_plans(&self) -> Vec<&'a PhysicalPlan> {
         let mut plans = Vec::new();
         for (sort, members) in self.sorts.iter().zip(&self.sides) {
             plans.extend(sort.iter().map(|sort| sort.plan));
@@ -1028,22 +975,13 @@ impl<'a> LoweredJoin<'a> {
         Ok(())
     }
 
-    /// Go meters the join it builds: V2's region when the native join here
-    /// would be V2 (#refine:#49 B2 PR4).
-    fn region(&self) -> Option<&'static str> {
-        self.planned
-            .v2()
-            .then_some("*join.HashJoinV2Exec.Next")
-            .or_else(|| go_executor_next_region(self.plan))
-    }
-
     /// The join for a run of `scoped`, the execution's statement with the
     /// scope of its readers' requests; its conversions count in `boundary`.
     /// With `route`, which reports the runtime stats of its sides' members.
     fn build(
         self,
         scoped: &crate::StmtContext,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         boundary: &Arc<Boundary>,
         mut route: RouteStats,
     ) -> Result<(SegmentJoin, RouteStats), DriverError> {
@@ -1085,15 +1023,15 @@ impl<'a> LoweredJoin<'a> {
             self.keeps.then_some(around),
         )?;
         join.warnings = self.warnings;
-        let reported = self.planned.v2() && !state.untraced;
-        let stats = state.executor_runtime_stats_source.clone();
+        let reported = self.planned.v2();
+        let stats = state.ctx.executor_runtime_stats_source().cloned();
         join.stats = stats
             .filter(|_| reported)
             .zip(self.join.hash_join())
             .map(|(source, join)| JoinStats {
                 source,
                 plan_id: id,
-                ga: is_ga_for_hash_join_v2(join),
+                ga: join.is_ga_for_hash_join_v2(),
             });
         Ok((join, route))
     }
@@ -1107,13 +1045,12 @@ fn scope_reads(input: &mut Box<dyn Executor>, scoped: &crate::StmtContext) {
         .and_then(|reader| reader.downcast_mut::<crate::table_reader::TableReaderExecutor>())
         .is_some_and(|reader| reader.supports_tiforth_input());
     if scopes {
-        native_reader(input)
-            .scope_tiforth_push_reads(scoped, |client| Arc::new(ScopedClient(client)));
+        native_reader(input).scope_tiforth_push_reads(scoped);
     }
 }
 
 /// What a segment over several native inputs starts with, as it is lowered.
-pub(in crate::driver::physical_builder) enum LoweredStart<'a> {
+pub(in crate::builder::tiforth) enum LoweredStart<'a> {
     Join(LoweredJoin<'a>),
     Lookup(Box<LoweredLookup<'a>>),
     Union(LoweredUnion<'a>),
@@ -1129,21 +1066,13 @@ impl<'a> LoweredStart<'a> {
     }
 
     /// Its node, and those of the segment's members below it.
-    pub(in crate::driver::physical_builder) fn plans(&self) -> Vec<&'a PhysicalPlan> {
+    pub(in crate::builder::tiforth) fn plans(&self) -> Vec<&'a PhysicalPlan> {
         let below = match self {
             Self::Join(join) => join.side_plans(),
             Self::Lookup(join) => join.members.iter().map(|(plan, _)| *plan).collect(),
             Self::Union(union) => union.branch_plans(),
         };
         std::iter::once(self.plan()).chain(below).collect()
-    }
-
-    fn region(&self) -> Option<&'static str> {
-        match self {
-            Self::Join(join) => join.region(),
-            Self::Lookup(join) => go_executor_next_region(join.plan),
-            Self::Union(union) => go_executor_next_region(union.plan),
-        }
     }
 
     /// It, for a segment whose lowest stage takes its rows.
@@ -1164,7 +1093,7 @@ impl<'a> LoweredStart<'a> {
     }
 
     /// Of the native executor.
-    fn meta(&self) -> &ExecutorMeta {
+    fn meta(&self) -> &BaseExecutorV2 {
         match self {
             Self::Join(join) => &join.meta,
             Self::Lookup(join) => &join.meta,
@@ -1196,7 +1125,7 @@ impl<'a> LoweredStart<'a> {
     fn build(
         self,
         scoped: &crate::StmtContext,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         boundary: &Arc<Boundary>,
         route: RouteStats,
     ) -> Result<(SegmentStart, RouteStats), DriverError> {
@@ -1222,13 +1151,13 @@ impl<'a> LoweredStart<'a> {
 /// of `ctx`'s statement. `chain_cut`: why the segment did not chain onto the
 /// one below, for its receipt. An Apply opens it again for each outer row
 /// (`reopen`). Records its route receipt.
-pub(in crate::driver::physical_builder) fn lower(
+pub(in crate::builder::tiforth) fn lower(
     join: LoweredStart<'_>,
     above: &[FragmentMember<'_>],
     chain_cut: Option<&'static str>,
     reopen: bool,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let mut join = join;
     if let LoweredStart::Join(join) = &mut join {
@@ -1241,7 +1170,7 @@ pub(in crate::driver::physical_builder) fn lower(
             matches!(plan, Projection(_) | Limit(_) | MaxOneRow(_))
         });
     }
-    let (plan, region, output) = (join.plan(), join.region(), join.host_output());
+    let (plan, output) = (join.plan(), join.host_output());
     let below = join.plans();
     let root = above.first().map_or(plan, |(root, _)| *root);
     let boundary = Arc::<Boundary>::default();
@@ -1249,12 +1178,11 @@ pub(in crate::driver::physical_builder) fn lower(
     let (mut meta, mut members, mut projected) = (join.meta().clone(), None, None);
     if !above.is_empty() {
         let (tasks, meta_below) = (join.tasks(), meta.clone());
-        let (member, with_join) =
-            JoinMember::lower(plan, meta_below, tasks, region, ctx, state, route);
+        let (member, with_join) = JoinMember::lower(plan, meta_below, tasks, state, route);
         if join.is_projected() {
             meta = self::meta(ctx, root, plan_schema(root)?);
-            let workers = native_projection_workers(root, meta.max_chunk_size(), ctx, state);
-            route = with_join.projection_concurrency(state, root.id(), workers);
+            let workers = native_projection_workers(root, state);
+            route = with_join.concurrency(state, root.id(), workers);
             projected = Some(Projected {
                 join: member,
                 rows: None,
@@ -1287,16 +1215,11 @@ pub(in crate::driver::physical_builder) fn lower(
         .chain(below)
         .skip(1)
         .collect();
-    state.decisions.delegated(root, &folded);
+    state.tiforth.decisions.delegated(root, &folded);
     if let Some(cause) = chain_cut {
-        state.decisions.segment_cut(root, cause);
+        state.tiforth.decisions.segment_cut(root, cause);
     }
-    let region = if above.is_empty() {
-        region
-    } else {
-        go_executor_next_region(root)
-    };
-    Ok(state.meter_as(root, executor, ctx.statement_memory(), region))
+    Ok(state.meter(root, executor))
 }
 
 /// What a segment over several native inputs starts with, lowered for one
@@ -1406,15 +1329,6 @@ impl SegmentStart {
         }
     }
 
-    /// The rows it read and its next `Next` charges as its input.
-    fn read_charge(&self) -> &Arc<ReadCharge> {
-        match self {
-            Self::Join(join) => &join.read_charge,
-            Self::Lookup(join) => &join.read_charge,
-            Self::Union(union) => &union.read_charge,
-        }
-    }
-
     fn open(&mut self) -> Result<(), ExecError> {
         match self {
             Self::Join(join) => join.open(),
@@ -1423,12 +1337,13 @@ impl SegmentStart {
         }
     }
 
-    fn begin(&mut self) {
+    fn begin(&mut self) -> Result<(), ExecError> {
         match self {
             Self::Join(join) => join.begin(),
-            Self::Lookup(join) => join.begin(),
+            Self::Lookup(join) => return join.begin(),
             Self::Union(union) => union.begin(),
         }
+        Ok(())
     }
 
     fn feed(&mut self, host: &RunHost) -> Result<StartFeed, ExecError> {
@@ -1489,43 +1404,42 @@ impl StartFeed {
 }
 
 /// The join, or the UnionAll, of a segment whose lowest stage takes its rows.
-pub(in crate::driver::physical_builder) struct JoinBelow {
+pub(in crate::builder::tiforth) struct JoinBelow {
     join: SegmentStart,
     member: JoinMember,
 }
 
 /// One opening of it, for the producer of the aggregate's run.
-pub(in crate::driver::physical_builder) struct OpenJoin {
+pub(in crate::builder::tiforth) struct OpenJoin {
     feed: StartFeed,
     pages: Arc<JoinPages>,
     /// Where the members above it, below the lowest aggregate, fail.
-    pub(in crate::driver::physical_builder) above: Option<MemberFailure>,
+    pub(in crate::builder::tiforth) above: Option<MemberFailure>,
 }
 
 impl JoinBelow {
     /// `join` for a run of `scoped`, as [`LoweredJoin::build`]; with `route`,
     /// which reports its runtime stats.
-    pub(in crate::driver::physical_builder) fn lower(
+    pub(in crate::builder::tiforth) fn lower(
         join: LoweredStart<'_>,
         scoped: &crate::StmtContext,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         boundary: &Arc<Boundary>,
         route: RouteStats,
     ) -> Result<(Self, RouteStats), DriverError> {
         let join = join.below_stage();
         let (tasks, meta) = (join.tasks(), join.meta().clone());
-        let (plan, region) = (join.plan(), join.region());
-        let (member, route) = JoinMember::lower(plan, meta, tasks, region, scoped, state, route);
+        let (member, route) = JoinMember::lower(join.plan(), meta, tasks, state, route);
         let (join, route) = join.build(scoped, state, boundary, route)?;
         Ok((Self { join, member }, route))
     }
 
-    pub(in crate::driver::physical_builder) fn member(&self) -> &JoinMember {
+    pub(in crate::builder::tiforth) fn member(&self) -> &JoinMember {
         &self.member
     }
 
     /// As a trace names it.
-    pub(in crate::driver::physical_builder) fn ids(&self) -> String {
+    pub(in crate::builder::tiforth) fn ids(&self) -> String {
         match &self.join {
             SegmentStart::Join(join) => format!("join={}", join.id),
             SegmentStart::Lookup(join) => format!("join={}", join.id),
@@ -1534,17 +1448,17 @@ impl JoinBelow {
     }
 
     /// The I/O lanes its reads take at once.
-    pub(in crate::driver::physical_builder) fn read_lanes(&self) -> usize {
+    pub(in crate::builder::tiforth) fn read_lanes(&self) -> usize {
         self.join.read_lanes()
     }
 
     /// The runs of its segment, where that opens again.
-    pub(in crate::driver::physical_builder) fn reopened(&self) -> ReopenRounds {
+    pub(in crate::builder::tiforth) fn reopened(&self) -> ReopenRounds {
         self.join.reopened()
     }
 
     /// Opens the join's children ([`SegmentJoin::open`]).
-    pub(in crate::driver::physical_builder) fn open(&mut self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn open(&mut self) -> Result<(), ExecError> {
         self.join
             .required()
             .store(self.member.full_chunk(), Ordering::Release);
@@ -1552,18 +1466,16 @@ impl JoinBelow {
     }
 
     /// What `host`'s run takes of this opening, which hands its rows on as
-    /// `pages` to the member whose meter `above` is, or to the aggregate.
-    pub(in crate::driver::physical_builder) fn feed(
+    /// `pages`.
+    pub(in crate::builder::tiforth) fn feed(
         &mut self,
         host: &RunHost,
         pages: SchemaRef,
-        above: Option<Arc<MemberMeter>>,
     ) -> Result<OpenJoin, ExecError> {
         // An aggregate takes its input in any order. Its run starts here.
         let feed = self.join.feed(host)?;
-        self.join.begin();
-        let reads = self.join.read_charge().clone();
-        let pages = self.member.open(pages, above, None, reads, None);
+        self.join.begin()?;
+        let pages = self.member.open(pages, None);
         Ok(OpenJoin {
             feed,
             pages,
@@ -1572,25 +1484,25 @@ impl JoinBelow {
     }
 
     /// Closes it once the run has joined ([`SegmentJoin::close`]).
-    pub(in crate::driver::physical_builder) fn close(&mut self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn close(&mut self) -> Result<(), ExecError> {
         self.join.close()
     }
 }
 
 impl OpenJoin {
     /// The last pipe of the join.
-    pub(in crate::driver::physical_builder) fn pages(&self) -> &Arc<JoinPages> {
+    pub(in crate::builder::tiforth) fn pages(&self) -> &Arc<JoinPages> {
         &self.pages
     }
 
     /// Where the members on its sides and its conditions report the error
     /// that ends the run ([`JoinSides::failures`]).
-    pub(in crate::driver::physical_builder) fn failures(&self) -> Vec<MemberFailure> {
+    pub(in crate::builder::tiforth) fn failures(&self) -> Vec<MemberFailure> {
         self.feed.failures().to_vec()
     }
 
     /// Starts the join ([`JoinFeed::build`]).
-    pub(in crate::driver::physical_builder) async fn build(
+    pub(in crate::builder::tiforth) async fn build(
         self,
         host: &RunHost,
         context: &Arc<TaskContext<TiForthTypes>>,
@@ -1612,7 +1524,7 @@ impl SegmentJoin {
         planned: &PlannedJoin,
         lists: &[&[Expression]],
         inputs: [SideInput; 2],
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         scoped: &crate::StmtContext,
         boundary: &Arc<Boundary>,
         keeps: Option<Surroundings<'_>>,
@@ -1741,12 +1653,10 @@ impl SegmentJoin {
             statement: statement.clone(),
             tracker,
             output_rows,
-            v2: planned.v2(),
             settled_by_empty_build: planned.settled_by_empty_build(),
             warnings: None,
             limits_probe: planned.limits_probe(),
             required: Arc::default(),
-            read_charge: Arc::default(),
             spill: None,
             handed_on: Arc::default(),
             stats: None,
@@ -1776,17 +1686,12 @@ struct SegmentJoin {
     // the peak, over every open.
     tracker: Option<Arc<tidb_memory::Tracker>>,
     output_rows: NonZeroUsize,
-    // The native join is V2.
-    v2: bool,
     // `PlannedJoin::settled_by_empty_build` and `limits_probe`.
     settled_by_empty_build: bool,
     warnings: Option<Arc<ProbeWarnings>>,
     limits_probe: bool,
     // The rows the last Next asked for.
     required: Arc<AtomicUsize>,
-    // The rows the join read and its next `Next` charges as its input
-    // (`SideRows::charge`).
-    read_charge: Arc<ReadCharge>,
     spill: Option<Arc<NativeSpill>>,
     // `GroupTrace::handed_on`, this open's.
     handed_on: Arc<AtomicUsize>,
@@ -1865,32 +1770,9 @@ impl SegmentJoin {
             filter(build, self.tasks.build_tasks)?,
             filter(probe, self.tasks.tasks)?,
         ];
-        // `Source::read` counts no read toward any Next, but the native join
-        // charges its children's rows to its own Next: V1 and a MergeJoin
-        // every chunk (`join.rs` fetchers on the session thread), V2 every
-        // build chunk (the build coordinator inherits the first Next's
-        // context) and the probe's first chunk only (read in the first Next;
-        // the probe fetcher's later reads inherit none). Each read adds its
-        // page's rows here and the join's next `Next` charges them.
-        self.read_charge = Arc::default();
         let rows = [0, 1].map(|side| {
-            let (id, _, key) = &self.inputs[side];
-            Arc::new(SideRows {
-                id: *id,
-                key: *key,
-                charge: self.read_charge.clone(),
-                charged: match &self.sides[side] {
-                    _ if !self.v2 || side == build => ChargedRows::All,
-                    Side::Members(side) => match side.members.selected_chunk() {
-                        Some(rows) => ChargedRows::FirstChunk(rows.into()),
-                        None => ChargedRows::FirstPage(AtomicBool::new(false)),
-                    },
-                    Side::Native(_) => ChargedRows::FirstPage(AtomicBool::new(false)),
-                    // A MergeJoin's: not V2.
-                    Side::Sorted(_) => ChargedRows::All,
-                },
-                width: 0,
-            })
+            let (id, _, key) = self.inputs[side];
+            Arc::new(SideRows { id, key })
         });
         let mut pipes = |side: usize| {
             self.sides[side].pipes(&self.inputs[side].1, &self.statement, &rows[side])
@@ -2069,34 +1951,34 @@ struct SidePipes {
 }
 
 /// The start of the pipeline that takes a join's rows, on its probe tasks.
-pub(in crate::driver::physical_builder) struct JoinProbe {
+pub(in crate::builder::tiforth) struct JoinProbe {
     /// A HashJoin's probe side; both sides of a MergeJoin.
-    pub(in crate::driver::physical_builder) channels: Vec<RunChannel>,
+    pub(in crate::builder::tiforth) channels: Vec<RunChannel>,
     /// Over the rows of all of them.
-    pub(in crate::driver::physical_builder) pipes: Vec<SharedPipeOp<TiForthTypes>>,
+    pub(in crate::builder::tiforth) pipes: Vec<SharedPipeOp<TiForthTypes>>,
     /// At most those the segment was lowered for.
-    pub(in crate::driver::physical_builder) tasks: usize,
+    pub(in crate::builder::tiforth) tasks: usize,
     /// The last of its tasks start when these are resumed
     /// ([`RunHost::run_parked`]).
-    pub(in crate::driver::physical_builder) parked: Vec<SharedResumer>,
+    pub(in crate::builder::tiforth) parked: Vec<SharedResumer>,
     /// Several tasks hand the rows on in the order of the inputs: the pipes
     /// above fail, and warn the statement, in it too.
-    pub(in crate::driver::physical_builder) ordered:
+    pub(in crate::builder::tiforth) ordered:
         Option<(host_run::InputOrderedFailure, crate::StmtContext)>,
-    pub(in crate::driver::physical_builder) end: ProbeEnd,
+    pub(in crate::builder::tiforth) end: ProbeEnd,
 }
 
 /// A channel of a run's pipeline up to the pipes it shares with the others.
-pub(in crate::driver::physical_builder) struct RunChannel {
-    pub(in crate::driver::physical_builder) source: SharedSourceOp<TiForthTypes>,
-    pub(in crate::driver::physical_builder) pipes: Vec<SharedPipeOp<TiForthTypes>>,
+pub(in crate::builder::tiforth) struct RunChannel {
+    pub(in crate::builder::tiforth) source: SharedSourceOp<TiForthTypes>,
+    pub(in crate::builder::tiforth) pipes: Vec<SharedPipeOp<TiForthTypes>>,
 }
 
 impl RunChannel {
     /// The pipeline of `channels`, each followed by `shared`, into `sink` on
     /// `tasks` tasks. Their pages are one input to what follows: a
     /// MergeJoin's channels hand on rows of the same join.
-    pub(in crate::driver::physical_builder) fn pipeline(
+    pub(in crate::builder::tiforth) fn pipeline(
         name: &'static str,
         channels: Vec<Self>,
         shared: &[SharedPipeOp<TiForthTypes>],
@@ -2113,7 +1995,7 @@ impl RunChannel {
 }
 
 /// Told when that pipeline has run.
-pub(in crate::driver::physical_builder) struct ProbeEnd {
+pub(in crate::builder::tiforth) struct ProbeEnd {
     times: Option<Arc<JoinTimes>>,
     // Of the members on the join's sides, each side's from the lowest up.
     meters: Vec<Arc<MemberMeter>>,
@@ -2124,7 +2006,7 @@ pub(in crate::driver::physical_builder) struct ProbeEnd {
 }
 
 impl ProbeEnd {
-    pub(in crate::driver::physical_builder) fn reached(&self) {
+    pub(in crate::builder::tiforth) fn reached(&self) {
         if let Some(times) = &self.times {
             times.probed();
         }
@@ -2385,7 +2267,7 @@ struct SqlHashJoin {
     // `PlannedJoin::host_output`.
     computed_outputs: Vec<bool>,
     reopened: Option<ReopenRounds>,
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     opened: bool,
     run: Option<SegmentRun>,
     // The run's producer until the first Next, which starts it, as Go's
@@ -2556,7 +2438,7 @@ impl SqlHashJoin {
         join: SegmentStart,
         above: Option<ResultMembers>,
         (output_schema, computed_outputs): (SchemaRef, Vec<bool>),
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         reopen: bool,
         boundary: &Arc<Boundary>,
     ) -> Self {
@@ -2587,13 +2469,13 @@ impl SqlHashJoin {
         match run {
             SegmentRun::Round(run) => {
                 if let Some(producer) = self.producer.take() {
-                    self.join.begin();
+                    self.join.begin()?;
                     run.spawn(producer);
                 }
             }
             SegmentRun::Serial(run) => {
                 if !std::mem::replace(&mut run.begun, true) {
-                    self.join.begin();
+                    self.join.begin()?;
                 }
             }
         }
@@ -2604,12 +2486,12 @@ impl SqlHashJoin {
     fn open_members(&mut self) -> Result<Above, ExecError> {
         self.member_failed = Arc::default();
         if let Some(Projected { join, rows, .. }) = &mut self.projected {
-            *rows = Some(join.open_written(self.join.read_charge().clone()));
+            *rows = Some(join.open_written());
         }
         let Some(members) = &mut self.above else {
             return Ok(Above::default());
         };
-        let mut open = members.open(self.join.read_charge().clone())?;
+        let mut open = members.open()?;
         let pages = open.join_pages();
         let mut pipes: Vec<_> = pages
             .map(|pages| pages as SharedPipeOp<TiForthTypes>)
@@ -2817,7 +2699,7 @@ impl Executor for SqlHashJoin {
         let run = self.run.as_mut().expect("a started run");
         if let (Some(above), Some(open)) = (&self.above, &mut self.open_above) {
             let mut pages = VecDeque::new();
-            let result = above.next(open, req, |limit, _| {
+            let result = above.next(open, req, |limit| {
                 if pages.is_empty() {
                     let taken = run.take_rows(limit.get()).map_err(|error| {
                         // Else a read or the join failed.
@@ -2834,7 +2716,6 @@ impl Executor for SqlHashJoin {
                     }
                 }))
             });
-            self.join.read_charge().end_first();
             self.join.taken(above.taken_below(open, req.num_rows()));
             if let Err(error) = &result {
                 run.stop(error.clone());
@@ -2842,27 +2723,16 @@ impl Executor for SqlHashJoin {
             return result;
         }
         req.grow_and_reset(self.meta.max_chunk_size());
-        let projected = self.projected.as_ref();
-        let projected = projected.and_then(|projected| projected.rows.as_ref());
-        if let Some(join) = projected {
-            join.begin_next();
-        }
         let result = run.write_next(
             PageOutput::passed(&self.output_schema, &self.computed_outputs),
             self.meta.ret_field_types(),
             req,
             &self.boundary,
         );
-        self.join.read_charge().end_first();
         self.join.taken(req.num_rows());
-        // The join's own reads since the last Next are this Next's input, or that of
-        // the join's Next below it.
-        if let Some(join) = projected {
-            if result.is_ok() {
-                join.wrote(req.num_rows());
-            }
-        } else if let Some(next) = tidb_executor_internal_exec::ruv2::current_next_io_acc() {
-            self.join.read_charge().charge(&next);
+        let projected = self.projected.as_ref();
+        if let (Ok(()), Some(join)) = (&result, projected.and_then(|own| own.rows.as_ref())) {
+            join.wrote(req.num_rows());
         }
         if let Err(error) = &result {
             run.stop(error.clone());
@@ -2886,24 +2756,8 @@ impl Executor for SqlHashJoin {
         joined.and(closed)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -2950,7 +2804,7 @@ impl JoinTest {
 #[cfg(test)]
 thread_local! {
     /// How many joins that this thread built have inputs that keep columns.
-    pub(in crate::driver::physical_builder) static KEEPING: std::cell::Cell<usize> =
+    pub(in crate::builder::tiforth) static KEEPING: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
@@ -2962,7 +2816,7 @@ mod tests {
 
     /// A child of `rows` rows `(n, n)`, which notes what each Next asks for.
     struct Numbers {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         rows: i64,
         at: i64,
         asked: Arc<Mutex<Vec<usize>>>,
@@ -2989,24 +2843,8 @@ mod tests {
             Ok(())
         }
 
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -3016,9 +2854,8 @@ mod tests {
     #[test]
     fn a_limited_probe_reads_what_the_parent_asked_for() {
         let cop = ScriptedCop(Arc::new(Mutex::new(std::sync::mpsc::channel().1)));
-        let store =
-            ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
-                .with_client(Arc::new(cop));
+        let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
+            .with_client(Arc::new(cop));
         let ctx = crate::StmtContext::for_query_with_memory(crate::StatementMemory::default())
             .with_txn_store(Box::new(store));
         for (mode, limited) in [(JoinMode::ProbeOuter, true), (JoinMode::Inner, false)] {

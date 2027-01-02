@@ -1,11 +1,11 @@
 //! The adapter's one runner for a statement's TiForth pipelines.
 //!
 //! Each pipeline runs through the driver in `pipeline_run`. Its CPU steps go
-//! to the host CPU pool and its I/O steps to this run's own I/O lane; both go
-//! through the run's queue on its outlet, so the thread waiting for a page
-//! can run them as well. A native child is read only by the read service
-//! below, one `next` at a time. Pages reach the SQL writer through the
-//! run's outlet.
+//! to the host's worker pool (each a goroutine when its caller is one) and its
+//! I/O steps to this run's own I/O lane; both go through the run's queue on its
+//! outlet, so the thread waiting for a page can run them as well. A native
+//! child is read only by the read service below, one `next` at a time. Pages
+//! reach the SQL writer through the run's outlet.
 
 use super::*;
 use broken_pipeline::{
@@ -25,7 +25,7 @@ use tiforth_pipeline::wake::{GroupNotify, GroupWait};
 use super::pipeline_run::{DispatchError, DispatchHost, PipelineRun};
 
 /// The host error of a route's BP types.
-pub(in crate::driver::physical_builder) trait HostError:
+pub(in crate::builder::tiforth) trait HostError:
     Sized + Send + 'static
 {
     fn host(message: &'static str) -> Self;
@@ -61,7 +61,7 @@ fn waiters<E: HostError>(wait: &SharedAwaiter) -> Result<&[SharedResumer], E> {
 
 /// The BP task context of every run: callback resumers and one awaiter
 /// over all of a step's resumers.
-pub(in crate::driver::physical_builder) fn context<T>() -> Arc<TaskContext<T>>
+pub(in crate::builder::tiforth) fn context<T>() -> Arc<TaskContext<T>>
 where
     T: PipelineTypes<Context = ()>,
     T::Error: HostError,
@@ -154,7 +154,7 @@ impl<F> Drop for DispatchTicket<F> {
 /// What a host worker takes on for one of the statement's steps: its
 /// profiler labels, its `TRACE` span and, in host parity, its recorder.
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) struct StepScope {
+pub(in crate::builder::tiforth) struct StepScope {
     labels: Option<labels::LabelSet>,
     // The span the regions of the steps' native calls are children of
     // ([`Self::follow`]), shared by the run's steps. None in a statement
@@ -168,7 +168,7 @@ pub(in crate::driver::physical_builder) struct StepScope {
     // The opening thread's recording of `Next` results, which the steps'
     // native calls add to wherever they run.
     #[cfg(test)]
-    next_rows: Option<crate::driver::physical_builder::NextRows>,
+    next_rows: Option<crate::builder::tiforth::NextRows>,
 }
 
 impl StepScope {
@@ -184,7 +184,7 @@ impl StepScope {
             #[cfg(test)]
             drop_events: !events,
             #[cfg(test)]
-            next_rows: crate::driver::physical_builder::next_rows_recording(),
+            next_rows: crate::builder::tiforth::next_rows_recording(),
         }
     }
 
@@ -201,7 +201,7 @@ impl StepScope {
         let _span = span.map(|span| tidb_tracing::with_thread_span(Some(span)));
         with_worker_labels(self.labels.as_ref(), || {
             #[cfg(test)]
-            return crate::driver::physical_builder::with_next_rows_recording(
+            return crate::builder::tiforth::with_next_rows_recording(
                 self.next_rows.as_ref(),
                 || crate::host_parity::with_forward(self.forward.as_ref(), f),
             );
@@ -225,13 +225,13 @@ impl StepScope {
     }
 }
 
-/// Dispatches a run's steps to the host CPU pool and the run's I/O lane.
+/// Dispatches a run's steps to the host's worker pool and the run's I/O lane.
 ///
 /// A CPU step may wait on that pool for the memory arbitrator, as the native
 /// HashAgg's and Projection's workers do on the same process-wide pool: it
 /// adds no new way to starve it.
-pub(in crate::driver::physical_builder) struct HostDispatch {
-    io: Arc<LanePool>,
+pub(in crate::builder::tiforth) struct HostDispatch {
+    io: Arc<Lanes>,
     failure: Option<LaneFailure>,
     scope: StepScope,
     drain: Arc<DispatchDrain>,
@@ -240,39 +240,8 @@ pub(in crate::driver::physical_builder) struct HostDispatch {
     // The BP tasks of this run whose steps may run now, a backend group's
     // included (`DispatchHost::enter_tasks`).
     tasks: Arc<AtomicUsize>,
-    // I/O pulls asked for on one of this run's lanes, run by that lane
-    // after its current step (`LanePull`).
-    deferred_io: Arc<AtomicUsize>,
     // Its native reads go on beside each other (`RunHost::read_in_parallel`).
     parallel_reads: AtomicBool,
-}
-
-thread_local! {
-    // The outlet whose I/O lane pull this thread is running, if any.
-    static IO_PULL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Marks the calling thread as one of `outlet`'s I/O lanes while a pull
-/// runs. A lane admits no more pulls than it has lanes, and this pull holds
-/// one, so a pull this thread asks for meanwhile (a read step that fails
-/// the producer and hands its queued peer read to the lanes) must not wait
-/// for a lane: the lane runs it after its current step instead.
-struct LanePull(usize);
-
-impl LanePull {
-    fn enter(outlet: &Outlet) -> Self {
-        Self(IO_PULL.replace(std::ptr::from_ref(outlet) as usize))
-    }
-
-    fn on_lane(outlet: &Outlet) -> bool {
-        IO_PULL.get() == std::ptr::from_ref(outlet) as usize
-    }
-}
-
-impl Drop for LanePull {
-    fn drop(&mut self) {
-        IO_PULL.set(self.0);
-    }
 }
 
 impl HostDispatch {
@@ -282,11 +251,11 @@ impl HostDispatch {
         scope: StepScope,
         outlet: Arc<Outlet>,
     ) -> Arc<Self> {
-        Self::with_io(Arc::new(LanePool::new(name, io_lanes)), scope, outlet, None)
+        Self::with_io(Arc::new(Lanes::new(name, io_lanes)), scope, outlet, None)
     }
 
     fn with_io(
-        io: Arc<LanePool>,
+        io: Arc<Lanes>,
         scope: StepScope,
         outlet: Arc<Outlet>,
         failure: Option<LaneFailure>,
@@ -294,26 +263,18 @@ impl HostDispatch {
         let on_repost = failure.clone();
         let lanes = Arc::downgrade(&io);
         let pulled = Arc::downgrade(&outlet);
-        let deferred_io = Arc::new(AtomicUsize::new(0));
-        let deferred = deferred_io.clone();
         // A pull the gate turned away is submitted again once it opens.
-        outlet.set_repost(Arc::new(move |io, queue| {
+        outlet.set_repost(Arc::new(move |io| {
             let Some(outlet) = pulled.upgrade() else {
                 return;
             };
             #[cfg(test)]
             outlet.jobs.pool_job();
-            if io {
-                if LanePull::on_lane(&outlet) {
-                    deferred.fetch_add(1, Ordering::SeqCst);
-                    return;
-                }
-                if let Some(lanes) = lanes.upgrade() {
-                    let pull = Self::pull(outlet, io, deferred.clone());
-                    let _ = submit_io(&lanes, &on_repost, queue, pull);
-                }
-            } else {
-                worker_pool::enqueue_public(Box::new(Self::pull(outlet, io, deferred.clone())));
+            let pull = Self::pull(outlet, io);
+            if !io {
+                worker_pool::enqueue_public(Box::new(pull));
+            } else if let Some(lanes) = lanes.upgrade() {
+                let _ = submit_io(&lanes, &on_repost, pull);
             }
         }));
         Arc::new(Self {
@@ -323,7 +284,6 @@ impl HostDispatch {
             drain: Arc::default(),
             outlet,
             tasks: Arc::default(),
-            deferred_io,
             parallel_reads: AtomicBool::new(false),
         })
     }
@@ -332,13 +292,12 @@ impl HostDispatch {
     /// whose steps may run now, so no other step of it could run meanwhile
     /// or wait for this one, and the outlet's waiting
     /// thread is polling the producer with the gate open
-    /// (`Outlet::runs_inline`). `io`: an I/O step or a native read, which
-    /// never runs inline on a shared CPU pool thread, nor where the run's one
-    /// task waits for several reads at once.
+    /// (`Outlet::runs_inline`). Not an I/O step or a native read where the
+    /// run's one task waits for several reads at once.
     fn runs_inline(&self, io: bool) -> bool {
         let inline = self.tasks.load(Ordering::SeqCst) == 1
             && !(io && self.parallel_reads.load(Ordering::Relaxed))
-            && self.outlet.runs_inline(io);
+            && self.outlet.runs_inline();
         #[cfg(test)]
         if inline {
             self.outlet.jobs.inline_step();
@@ -348,53 +307,37 @@ impl HostDispatch {
         inline
     }
 
-    /// One lane pull. An I/O lane then runs the pulls asked for on it
-    /// meanwhile (`LanePull`), one queued step each.
-    fn pull(
-        outlet: Arc<Outlet>,
-        io: bool,
-        deferred: Arc<AtomicUsize>,
-    ) -> impl FnOnce() + Send + 'static {
+    /// One lane pull.
+    fn pull(outlet: Arc<Outlet>, io: bool) -> impl FnOnce() + Send + 'static {
         move || {
-            let _lane = io.then(|| LanePull::enter(&outlet));
-            let mut pulls = 1;
-            while pulls > 0 {
-                pulls -= 1;
-                if let Some(step) = outlet.pop_step(io) {
-                    // A lane task that unwinds still owes the writer the
-                    // running-step decrement before the failure wakes it.
-                    struct Running<'a>(&'a Outlet);
-                    impl Drop for Running<'_> {
-                        fn drop(&mut self) {
-                            self.0.step_done();
-                        }
-                    }
-                    let _running = Running(&outlet);
-                    if io {
-                        step();
-                    } else {
-                        // A CPU pull runs on a pool thread: the producer
-                        // poll its step's result wakes runs here next, before
-                        // the step is counted done (`carrying`). An I/O lane
-                        // polls no producer.
-                        super::carrying(&outlet, false, step);
-                    }
-                    #[cfg(test)]
-                    outlet.jobs.before_step_done(io);
-                }
-                if io {
-                    pulls += deferred.swap(0, Ordering::SeqCst);
+            let Some(step) = outlet.pop_step(io) else {
+                return;
+            };
+            // A lane task that unwinds still owes the writer the
+            // running-step decrement before the failure wakes it.
+            struct Running<'a>(&'a Outlet);
+            impl Drop for Running<'_> {
+                fn drop(&mut self) {
+                    self.0.step_done();
                 }
             }
+            let _running = Running(&outlet);
+            if io {
+                step();
+            } else {
+                // The producer poll that its step's result wakes runs here
+                // next, before the step is counted done (`carrying`). An I/O
+                // lane polls no producer.
+                super::carrying(&outlet, false, step);
+            }
+            #[cfg(test)]
+            outlet.jobs.before_step_done(io);
         }
     }
 
-    /// `queue`: the caller must not wait for a lane, not even its own: a
-    /// read step handing the child's lock to the next read (`hand_off`),
-    /// which then runs on a free lane or once one frees, while the caller
-    /// finishes its own read. `busy`: the caller has a step to finish first,
-    /// so it does not take this one itself (`Outlet::queue_step`).
-    fn submit(&self, io: bool, queue: bool, busy: bool, work: Step) -> Result<(), ()> {
+    /// Never waits. `busy`: the caller has a step to finish first, so it does
+    /// not take this one itself (`Outlet::queue_step`).
+    fn submit(&self, io: bool, busy: bool, work: Step) -> Result<(), ()> {
         let helped = lock(&self.outlet.state).help.is_some();
         if helped {
             // A lane gets one pull per queued step that no idle waiting
@@ -416,20 +359,16 @@ impl HostDispatch {
                 for _ in 0..pulls {
                     #[cfg(test)]
                     self.outlet.jobs.pool_job();
-                    if lane && !queue && LanePull::on_lane(&self.outlet) {
-                        self.deferred_io.fetch_add(1, Ordering::SeqCst);
-                        continue;
-                    }
-                    let pull = Self::pull(self.outlet.clone(), lane, self.deferred_io.clone());
+                    let pull = Self::pull(self.outlet.clone(), lane);
                     if lane {
-                        submit_io(&self.io, &self.failure, queue, pull)?;
+                        submit_io(&self.io, &self.failure, pull)?;
                     } else {
                         worker_pool::enqueue_public(Box::new(pull));
                     }
                 }
             }
         } else if io {
-            submit_io(&self.io, &self.failure, queue, work)?;
+            submit_io(&self.io, &self.failure, work)?;
         } else {
             worker_pool::enqueue_public(work);
         }
@@ -439,24 +378,18 @@ impl HostDispatch {
     /// Runs a host step that is not a BP callback, such as a native read,
     /// under this run's admission: the run is not joined until it returns.
     fn spawn(&self, io: bool, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        self.spawn_with(io, false, false, step)
+        self.spawn_with(io, false, step)
     }
 
-    /// [`Self::spawn`] of a native read that must not wait for a lane
-    /// (`submit`'s `queue`).
-    fn spawn_queued(&self, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        self.spawn_with(true, true, false, step)
-    }
-
-    /// [`Self::spawn_queued`] from inside a step that goes on after it.
+    /// [`Self::spawn`] of a native read from inside a step that goes on after
+    /// it.
     fn spawn_beside(&self, step: impl FnOnce() + Send + 'static) -> Result<(), ()> {
-        self.spawn_with(true, true, true, step)
+        self.spawn_with(true, true, step)
     }
 
     fn spawn_with(
         &self,
         io: bool,
-        queue: bool,
         busy: bool,
         step: impl FnOnce() + Send + 'static,
     ) -> Result<(), ()> {
@@ -469,7 +402,6 @@ impl HostDispatch {
         let scope = self.scope.clone();
         self.submit(
             io,
-            queue,
             busy,
             Box::new(move || {
                 scope.enter(step);
@@ -545,7 +477,7 @@ where
                 let _ = reply.send(result);
             }
         };
-        self.submit(io, false, false, Box::new(worker))
+        self.submit(io, false, Box::new(worker))
             .map_err(|()| T::Error::host("TiDB BP I/O lanes closed"))?;
         let result = done
             .await
@@ -578,10 +510,10 @@ impl StepTasks {
 }
 
 /// The run's dispatch and statement scope, owned by its producer.
-pub(in crate::driver::physical_builder) struct RunHost {
+pub(in crate::builder::tiforth) struct RunHost {
     dispatch: Arc<HostDispatch>,
     scope: Arc<ReaderScope>,
-    own_lanes: Mutex<Vec<Arc<LanePool>>>,
+    own_lanes: Mutex<Vec<Arc<Lanes>>>,
 }
 
 /// How long the tasks of a run over several workers go on in one dispatched
@@ -591,7 +523,7 @@ const TASK_SLICE: Duration = Duration::from_millis(5);
 const TASK_SLICE_STEPS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 impl RunHost {
-    pub(in crate::driver::physical_builder) fn statement(&self) -> &crate::StatementMemory {
+    pub(in crate::builder::tiforth) fn statement(&self) -> &crate::StatementMemory {
         &self.scope.statement
     }
 
@@ -610,7 +542,7 @@ impl RunHost {
     /// up to [`TASK_SLICE`], as a native worker does. It stops where it would
     /// have without that: at a page the writer has not taken, at a read, and,
     /// checked before every step, at a KILL or a failure.
-    pub(in crate::driver::physical_builder) async fn run<T>(
+    pub(in crate::builder::tiforth) async fn run<T>(
         &self,
         pipeline: &Pipeline<T>,
         dop: usize,
@@ -625,7 +557,7 @@ impl RunHost {
 
     /// [`Self::run`], whose last tasks start when `parked` are resumed, one
     /// for each of them.
-    pub(in crate::driver::physical_builder) async fn run_parked<T>(
+    pub(in crate::builder::tiforth) async fn run_parked<T>(
         &self,
         pipeline: &Pipeline<T>,
         dop: usize,
@@ -662,7 +594,7 @@ impl RunHost {
     }
 
     /// A BP source over one native child, read by this run's read service.
-    pub(in crate::driver::physical_builder) fn input<T: 'static>(
+    pub(in crate::builder::tiforth) fn input<T: 'static>(
         &self,
         name: &'static str,
         reader: Arc<Mutex<dyn NativeRead>>,
@@ -723,7 +655,7 @@ impl RunHost {
     /// the process, `name`'s, where it has some, and go back when the run is
     /// dropped, after its join.
     pub(super) fn own_lanes(&self, name: &'static str, lanes: usize) -> IoLane {
-        let own = Arc::new(LanePool::new(name, lanes));
+        let own = Arc::new(Lanes::new(name, lanes));
         lock(&self.own_lanes).push(own.clone());
         IoLane {
             dispatch: self.dispatch.clone(),
@@ -779,7 +711,7 @@ impl RunHost {
 
     /// The BP sink that delivers pages to the SQL writer. It gathers the
     /// rows a batch carries into one page with `memory`, the fragment's.
-    pub(in crate::driver::physical_builder) fn outlet<T: 'static>(
+    pub(in crate::builder::tiforth) fn outlet<T: 'static>(
         &self,
         dop: usize,
         memory: &HostMemory,
@@ -797,13 +729,13 @@ impl RunHost {
     }
 
     /// The sink tasks of this run may write their rows with `writer`.
-    pub(in crate::driver::physical_builder) fn write_on_lanes(&self, writer: LaneWriter) {
+    pub(in crate::builder::tiforth) fn write_on_lanes(&self, writer: LaneWriter) {
         let _ = self.scope.outlet.lane_writer.set(Arc::new(writer));
     }
 
     /// Tests: [`Self::outlet`] charging the run's statement.
     #[cfg(test)]
-    pub(in crate::driver::physical_builder) fn statement_outlet<T: 'static>(
+    pub(in crate::builder::tiforth) fn statement_outlet<T: 'static>(
         &self,
         dop: usize,
     ) -> Arc<OutletSink<T>> {
@@ -816,7 +748,7 @@ impl RunHost {
     /// number is given where its task takes it (`NativeInput::in_order`).
     /// Only for several tasks: one task publishes in its input's order
     /// anyway.
-    pub(in crate::driver::physical_builder) fn release_in_order(&self, tasks: usize) {
+    pub(in crate::builder::tiforth) fn release_in_order(&self, tasks: usize) {
         if tasks > 1 {
             self.scope.outlet.release_in_order(tasks);
         }
@@ -824,19 +756,19 @@ impl RunHost {
 
     /// Each sink task of this run holds its page until the writer takes it
     /// from the one-page outlet (`Outlet::hold_until_taken`).
-    pub(in crate::driver::physical_builder) fn hold_pages_until_taken(&self) {
+    pub(in crate::builder::tiforth) fn hold_pages_until_taken(&self) {
         self.scope.outlet.hold_until_taken();
     }
 
     /// Each input of this ordered run, which holds its pages until they are
     /// taken, has one output at most (`Outlet::one_output_each`).
-    pub(in crate::driver::physical_builder) fn one_output_each(&self) {
+    pub(in crate::builder::tiforth) fn one_output_each(&self) {
         self.scope.outlet.one_output_each();
     }
 
     /// Fails this run with a task's error in the order of the inputs
     /// (`Outlet::fail_in_order`).
-    pub(in crate::driver::physical_builder) fn input_ordered_failure(&self) -> InputOrderedFailure {
+    pub(in crate::builder::tiforth) fn input_ordered_failure(&self) -> InputOrderedFailure {
         InputOrderedFailure(self.scope.clone(), 0)
     }
 
@@ -848,19 +780,19 @@ impl RunHost {
 
     /// The pipeline has ended for a LIMIT that has its rows
     /// (`Outlet::settle`).
-    pub(in crate::driver::physical_builder) fn settle(&self) {
+    pub(in crate::builder::tiforth) fn settle(&self) {
         self.scope.outlet.settle();
     }
 
     /// Waits for every admitted step of this run.
-    pub(in crate::driver::physical_builder) async fn join(&self) {
+    pub(in crate::builder::tiforth) async fn join(&self) {
         self.dispatch.join().await
     }
 }
 
 /// The first pages of a native child, and then its others. They are read before
 /// the operators that take them are made: a run chooses its tasks by them.
-pub(in crate::driver::physical_builder) struct FirstPages {
+pub(in crate::builder::tiforth) struct FirstPages {
     reader: Arc<Mutex<dyn NativeRead>>,
     pages: VecDeque<Page>,
     /// How the child ended meanwhile.
@@ -871,7 +803,7 @@ impl FirstPages {
     /// Reads pages of `reader` on this thread until they have `rows` rows or
     /// are `most`, or it ends. An error of it is its end, which comes after
     /// them.
-    pub(in crate::driver::physical_builder) fn of(
+    pub(in crate::builder::tiforth) fn of(
         reader: Arc<Mutex<dyn NativeRead>>,
         mut rows: usize,
         most: usize,
@@ -880,8 +812,7 @@ impl FirstPages {
         let mut end = None;
         let mut child = lock(&reader);
         while rows > 0 && pages.len() < most && end.is_none() {
-            let read =
-                tidb_driver_error::panic_recovery::recover_worker_panic(|| child.read_for(0));
+            let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| child.read());
             match read {
                 Ok(Some(page)) => {
                     rows = rows.saturating_sub(page.num_rows());
@@ -896,7 +827,7 @@ impl FirstPages {
     }
 
     /// Whether these are all its pages.
-    pub(in crate::driver::physical_builder) fn ended(&self) -> bool {
+    pub(in crate::builder::tiforth) fn ended(&self) -> bool {
         self.end.is_some()
     }
 }
@@ -905,7 +836,7 @@ impl FirstPages {
 /// executors it replaces, or one, where its input ended with them. More would
 /// only start and end.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::driver::physical_builder) enum RunTasks {
+pub(in crate::builder::tiforth) enum RunTasks {
     One,
     Planned,
 }
@@ -913,10 +844,10 @@ pub(in crate::driver::physical_builder) enum RunTasks {
 impl RunTasks {
     /// The most pages read before the tasks are chosen: a first one with fewer
     /// rows than were asked for can be the only one, and the next read tells.
-    pub(in crate::driver::physical_builder) const PAGES: usize = 2;
+    pub(in crate::builder::tiforth) const PAGES: usize = 2;
 
     /// Of a run that has read `first`.
-    pub(in crate::driver::physical_builder) fn after(first: &FirstPages) -> Self {
+    pub(in crate::builder::tiforth) fn after(first: &FirstPages) -> Self {
         match first.ended() {
             true => Self::One,
             false => Self::Planned,
@@ -924,7 +855,7 @@ impl RunTasks {
     }
 
     /// Of an operator or a pipeline of `planned` tasks.
-    pub(in crate::driver::physical_builder) fn of(self, planned: NonZeroUsize) -> NonZeroUsize {
+    pub(in crate::builder::tiforth) fn of(self, planned: NonZeroUsize) -> NonZeroUsize {
         match self {
             Self::One => NonZeroUsize::MIN,
             Self::Planned => planned,
@@ -934,16 +865,12 @@ impl RunTasks {
 
 impl NativeRead for FirstPages {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        self.read_for(0)
-    }
-
-    fn read_for(&mut self, task: TaskId) -> Result<Option<Page>, ExecError> {
         if let Some(page) = self.pages.pop_front() {
             return Ok(Some(page));
         }
         match self.end.take() {
             Some(end) => end.map(|()| None),
-            None => lock(&self.reader).read_for(task),
+            None => lock(&self.reader).read(),
         }
     }
 }
@@ -951,7 +878,7 @@ impl NativeRead for FirstPages {
 /// I/O lanes of a run ([`RunHost::io_lane`], [`RunHost::own_lanes`]).
 pub(super) struct IoLane {
     dispatch: Arc<HostDispatch>,
-    own: Option<Arc<LanePool>>,
+    own: Option<Arc<Lanes>>,
 }
 
 impl IoLane {
@@ -966,8 +893,8 @@ impl IoLane {
             drop(admission);
         };
         match &self.own {
-            Some(own) => own.submit_or_queue(read).map(drop),
-            None => self.dispatch.submit(true, true, false, Box::new(read)),
+            Some(own) => own.submit(Box::new(read)),
+            None => self.dispatch.submit(true, false, Box::new(read)),
         }
     }
 }
@@ -975,19 +902,19 @@ impl IoLane {
 /// Fails an ordered run in input order: the error of the earliest input
 /// that failed, as the native ProjectionExec returns it.
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) struct InputOrderedFailure(Arc<ReaderScope>, usize);
+pub(in crate::builder::tiforth) struct InputOrderedFailure(Arc<ReaderScope>, usize);
 
 impl InputOrderedFailure {
     /// The same for the pipe at `place` above the join of the run, whose
     /// failures count until a LIMIT from there up has its rows; the join and
     /// what it reads are at 0.
-    pub(in crate::driver::physical_builder) fn at(&self, place: usize) -> Self {
+    pub(in crate::builder::tiforth) fn at(&self, place: usize) -> Self {
         Self(self.0.clone(), place)
     }
 
     /// Task `task` failed on its current input with `error`. Ready once
     /// the run has failed: with `error` if no earlier input failed.
-    pub(in crate::driver::physical_builder) fn fail(
+    pub(in crate::builder::tiforth) fn fail(
         &self,
         task: TaskId,
         error: ExecError,
@@ -1004,18 +931,18 @@ impl InputOrderedFailure {
 
     /// Task `task` asks for its next input: its current one, if any, is done
     /// (`Outlet::order_next`).
-    pub(in crate::driver::physical_builder) fn next_input(&self, task: TaskId) {
+    pub(in crate::builder::tiforth) fn next_input(&self, task: TaskId) {
         self.0.outlet.order_next(task);
     }
 
     /// The pipeline whose tasks took the inputs has ended.
-    pub(in crate::driver::physical_builder) fn ended(&self) {
+    pub(in crate::builder::tiforth) fn ended(&self) {
         self.0.outlet.end_ordered_release();
     }
 
     /// Waits for the turn of `task`'s current input, and until the writer waits
     /// for rows (`Outlet::input_turn`).
-    pub(in crate::driver::physical_builder) fn turn(&self, task: TaskId) -> SpillFuture<bool> {
+    pub(in crate::builder::tiforth) fn turn(&self, task: TaskId) -> SpillFuture<bool> {
         self.turn_with(task, true)
     }
 
@@ -1030,7 +957,7 @@ impl InputOrderedFailure {
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     // Set while a task whose warnings wait for its input's turn evaluates on
     // this thread: the warnings its calls reported (`keep_task_warning`).
     static TASK_WARNINGS: std::cell::RefCell<Option<Vec<tidb_terror::MysqlError>>> =
@@ -1039,7 +966,7 @@ thread_local! {
 
 /// Runs one task's evaluation, whose warnings are added to `held` instead of
 /// reaching the statement.
-pub(in crate::driver::physical_builder) fn with_task_warnings<R>(
+pub(in crate::builder::tiforth) fn with_task_warnings<R>(
     held: &mut Vec<tidb_terror::MysqlError>,
     evaluate: impl FnOnce() -> R,
 ) -> R {
@@ -1063,7 +990,7 @@ pub(in crate::driver::physical_builder) fn with_task_warnings<R>(
 
 /// A reported warning: kept for the task evaluating on this thread
 /// (`with_task_warnings`), or returned to the caller when none does.
-pub(in crate::driver::physical_builder) fn keep_task_warning(
+pub(in crate::builder::tiforth) fn keep_task_warning(
     warning: tidb_terror::MysqlError,
 ) -> Option<tidb_terror::MysqlError> {
     TASK_WARNINGS.with(|slot| match &mut *slot.borrow_mut() {
@@ -1078,7 +1005,7 @@ pub(in crate::driver::physical_builder) fn keep_task_warning(
     })
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     // Set while a task of an ordered run evaluates on this thread: the
     // error its calls reported (`keep_task_error`).
     static TASK_ERROR: std::cell::RefCell<Option<Option<tidb_terror::MysqlError>>> =
@@ -1088,7 +1015,7 @@ thread_local! {
 /// Runs one task's evaluation and returns, with its result, the error it
 /// reported on this thread (`keep_task_error`): several tasks report at
 /// once, and each run keeps the error of its earliest failed input.
-pub(in crate::driver::physical_builder) fn with_task_errors<R>(
+pub(in crate::builder::tiforth) fn with_task_errors<R>(
     evaluate: impl FnOnce() -> R,
 ) -> (R, Option<tidb_terror::MysqlError>) {
     /// Puts the enclosing slot back on every exit, a panic included: the
@@ -1118,7 +1045,7 @@ pub(in crate::driver::physical_builder) fn with_task_errors<R>(
 
 /// A reported error: kept for the task evaluating on this thread
 /// (`with_task_errors`), or returned to the caller when none does.
-pub(in crate::driver::physical_builder) fn keep_task_error(
+pub(in crate::builder::tiforth) fn keep_task_error(
     error: tidb_terror::MysqlError,
 ) -> Option<tidb_terror::MysqlError> {
     TASK_ERROR.with(|slot| match &mut *slot.borrow_mut() {
@@ -1132,17 +1059,9 @@ pub(in crate::driver::physical_builder) fn keep_task_error(
 }
 
 /// A native child executor as the read service sees it.
-pub(in crate::driver::physical_builder) trait NativeRead:
-    Send
-{
+pub(in crate::builder::tiforth) trait NativeRead: Send {
     /// One native `next`, converted. None at the child's end.
     fn read(&mut self) -> Result<Option<Page>, ExecError>;
-
-    /// [`Self::read`] for the request of BP task `task`.
-    fn read_for(&mut self, task: TaskId) -> Result<Option<Page>, ExecError> {
-        let _ = task;
-        self.read()
-    }
 
     /// The host's rows of the page it returned last.
     fn host(&mut self) -> HostPage {
@@ -1193,7 +1112,7 @@ struct InputState {
 /// read order, as an operator's error does (`InputOrderedFailure`): the
 /// task that asked for that read fails the run only once every page read
 /// before it was delivered, and the other tasks take the input's end.
-pub(in crate::driver::physical_builder) struct NativeInput<T> {
+pub(in crate::builder::tiforth) struct NativeInput<T> {
     name: &'static str,
     service: Arc<ReadService>,
     _types: PhantomData<fn() -> T>,
@@ -1248,9 +1167,8 @@ impl ReadService {
                     // HashJoin reader: it must not unwind through a lane, the
                     // waiting thread's help or the driver. The step's scope
                     // already carries the statement's labels.
-                    let read = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
-                        reader.read_for(task)
-                    });
+                    let read =
+                        tidb_driver_error::panic_recovery::recover_worker_panic(|| reader.read());
                     read_failed = read.is_err();
                     read
                 })
@@ -1560,7 +1478,7 @@ impl ReadService {
         // On this read step's own lane, which the next read must not wait for.
         let spawned = match &self.lane {
             Some(lane) => lane.spawn(self.read_step()),
-            None => self.dispatch.spawn_queued(self.read_step()),
+            None => self.dispatch.spawn(true, self.read_step()),
         };
         if spawned.is_err() {
             // The run's lanes closed under started steps: the writer learns
@@ -1581,7 +1499,7 @@ impl<T> NativeInput<T> {
     /// go on to the writer: a LIMIT above may end the statement before the
     /// next page, whose error or warnings it then must not get. Set before
     /// the run starts.
-    pub(in crate::driver::physical_builder) fn read_to_end(&self) {
+    pub(in crate::builder::tiforth) fn read_to_end(&self) {
         lock(&self.service.state).to_end = true;
     }
 
@@ -1589,13 +1507,13 @@ impl<T> NativeInput<T> {
     /// release (`RunHost::release_in_order`), and the child's error fails
     /// the run after every page read before it (#216). Set before the run
     /// starts.
-    pub(in crate::driver::physical_builder) fn in_order(&self) {
+    pub(in crate::builder::tiforth) fn in_order(&self) {
         self.service.ordered.store(true, Ordering::Relaxed);
     }
 
     /// From now on at most `reads` read steps start; a request beyond
     /// them waits without one until [`Self::unlimit_reads_beside`].
-    pub(in crate::driver::physical_builder) fn limit_reads(&self, reads: usize) {
+    pub(in crate::builder::tiforth) fn limit_reads(&self, reads: usize) {
         let mut state = lock(&self.service.state);
         state.budget = Some(reads);
     }
@@ -1675,7 +1593,7 @@ pub(super) async fn publish_written(
 
 /// Delivers each page to the run's outlet; a page waits there for
 /// capacity without holding a host worker.
-pub(in crate::driver::physical_builder) struct OutletSink<T> {
+pub(in crate::builder::tiforth) struct OutletSink<T> {
     outlet: Arc<Outlet>,
     statement: crate::StatementMemory,
     // Charged for gathering the rows a batch carries into one page.
@@ -1765,26 +1683,26 @@ where
 }
 
 /// How a route's run delivers and when its steps may run.
-pub(in crate::driver::physical_builder) struct RunOptions {
+pub(in crate::builder::tiforth) struct RunOptions {
     /// Steps run only while the writer waits for a page.
-    pub(in crate::driver::physical_builder) on_demand: bool,
+    pub(in crate::builder::tiforth) on_demand: bool,
     /// The host-parity events of the run's steps reach the statement's
     /// recorder.
-    pub(in crate::driver::physical_builder) step_events: bool,
+    pub(in crate::builder::tiforth) step_events: bool,
     /// Above 0: the writer takes the rows it asks for, at most this many,
     /// across the pages the outlet queues (`Outlet::filled`), as a native
     /// operator fills its chunk across its input's batches. Several sink
     /// tasks queue pages ahead of it (`Outlet::lanes`). A chunk that such a
     /// task wrote (`LaneWriter`) and that does not fit behind the rows already
     /// taken goes to the next Next whole: the writer then takes fewer rows.
-    pub(in crate::driver::physical_builder) fill: usize,
+    pub(in crate::builder::tiforth) fill: usize,
 }
 
 /// One run per worker of a repeatedly opened inner subplan. Only the I/O
 /// lanes and their health outlive a round. Calls can move between threads but
 /// the owner closes and joins one round before beginning the next.
-pub(in crate::driver::physical_builder) struct StatementRun {
-    io: Arc<LanePool>,
+pub(in crate::builder::tiforth) struct StatementRun {
+    io: Arc<Lanes>,
     failed: Arc<AtomicBool>,
 }
 
@@ -1792,21 +1710,21 @@ const INNER_IO: &str = "tidb-tiforth-inner-io";
 
 impl StatementRun {
     /// With `lanes` I/O lanes.
-    pub(in crate::driver::physical_builder) fn new(lanes: usize) -> Self {
+    pub(in crate::builder::tiforth) fn new(lanes: usize) -> Self {
         Self {
-            io: Arc::new(LanePool::new(INNER_IO, lanes)),
+            io: Arc::new(Lanes::new(INNER_IO, lanes)),
             failed: Arc::default(),
         }
     }
 
-    pub(in crate::driver::physical_builder) fn check(&self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn check(&self) -> Result<(), ExecError> {
         if self.failed.load(Ordering::Acquire) {
             return Err(ExecError::internal("TiForth inner I/O lane failed"));
         }
         Ok(())
     }
 
-    pub(in crate::driver::physical_builder) fn begin(
+    pub(in crate::builder::tiforth) fn begin(
         &mut self,
         statement: &crate::StatementMemory,
         options: RunOptions,
@@ -1819,7 +1737,7 @@ impl StatementRun {
 
     /// Use the private scope also installed in this worker's native readers.
     /// Opening renews it only after the previous round has joined.
-    pub(in crate::driver::physical_builder) fn begin_scoped(
+    pub(in crate::builder::tiforth) fn begin_scoped(
         &mut self,
         statement: &crate::StatementMemory,
         options: RunOptions,
@@ -1831,7 +1749,7 @@ impl StatementRun {
 
     /// [`Self::begin_scoped`] where the native readers have opened in that
     /// scope since it was renewed.
-    pub(in crate::driver::physical_builder) fn begin_renewed(
+    pub(in crate::builder::tiforth) fn begin_renewed(
         &mut self,
         statement: &crate::StatementMemory,
         options: RunOptions,
@@ -1860,7 +1778,7 @@ impl StatementRun {
 
     // After joining the producer, retire even unclaimed lane pulls and
     // observe a dropped or unwound task before accepting another round.
-    pub(in crate::driver::physical_builder) fn wait(&self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn wait(&self) -> Result<(), ExecError> {
         self.io.wait();
         self.check()
     }
@@ -1904,54 +1822,114 @@ impl Drop for LaneTicket {
     }
 }
 
-/// Test count: I/O work a shared pool thread queued on a full lane.
-#[cfg(test)]
-pub(super) static QUEUED_FROM_POOL: AtomicUsize = AtomicUsize::new(0);
-
-/// Submits one pull or step to the run's I/O lanes. A thread of the shared
-/// CPU pool (the V2 HashJoin's probe fetcher waits for this run from one)
-/// does not wait for a free lane, nor does a caller that asks to `queue`
-/// (a run's close, which a memory-quota KILL reaches under the tracker's
-/// action lock): the work is queued and the lane task that frees a slot
-/// starts it (`LanePool::submit_or_queue`). Any other thread waits for a
-/// slot, as before.
+/// Submits one pull or step to the run's I/O lanes.
 fn submit_io(
-    io: &LanePool,
+    io: &Lanes,
     failure: &Option<LaneFailure>,
-    queue: bool,
     step: impl FnOnce() + Send + 'static,
 ) -> Result<(), ()> {
-    let submit = |task: Box<dyn FnOnce() + Send + 'static>| {
-        let on_pool = worker_pool::on_shared_pool();
-        if queue || on_pool {
-            let queued = io.submit_or_queue(task)?;
-            #[cfg(test)]
-            if queued && on_pool {
-                QUEUED_FROM_POOL.fetch_add(1, Ordering::SeqCst);
-            }
-            let _ = queued;
-            Ok(())
-        } else {
-            io.submit(task)
-        }
-    };
     let Some(failure) = failure else {
-        return submit(Box::new(step));
+        return io.submit(Box::new(step));
     };
     if failure.failed.load(Ordering::Acquire) {
         return Err(());
     }
     let mut ticket = LaneTicket(Some(failure.clone()));
-    submit(Box::new(move || {
+    io.submit(Box::new(move || {
         step();
         ticket.0.take();
     }))
 }
 
+/// Goroutines for steps that may wait outside the run, at most `width` at
+/// once. Unlike for a `LanePool`, a step that finds them all at work waits in
+/// line and its caller goes on: a run's close, which a memory-quota KILL
+/// reaches under the tracker's action lock, must not wait for a read that
+/// waits for that lock. Dropping them waits for the steps.
+struct Lanes {
+    width: usize,
+    state: Arc<(Mutex<LaneLine>, Condvar)>,
+}
+
+#[derive(Default)]
+struct LaneLine {
+    running: usize,
+    steps: VecDeque<Step>,
+}
+
+impl Lanes {
+    /// `name` labels the work, as a goroutine has no name.
+    fn new(name: &'static str, width: usize) -> Self {
+        let _ = name;
+        Self {
+            width: width.max(1),
+            state: Arc::default(),
+        }
+    }
+
+    /// An error: no goroutine could be started for the step.
+    fn submit(&self, step: Step) -> Result<(), ()> {
+        let mut line = lock(&self.state.0);
+        line.steps.push_back(step);
+        if line.running == self.width {
+            return Ok(());
+        }
+        line.running += 1;
+        drop(line);
+        let state = self.state.clone();
+        if tidb_goruntime::goroutine::go(move || Self::run(&state)).is_ok() {
+            return Ok(());
+        }
+        let left = Self::leave(&self.state, lock(&self.state.0));
+        drop(left);
+        Err(())
+    }
+
+    /// One goroutine: the steps in line, until there is none.
+    fn run(state: &(Mutex<LaneLine>, Condvar)) {
+        loop {
+            let mut line = lock(&state.0);
+            let Some(step) = line.steps.pop_front() else {
+                Self::leave(state, line);
+                return;
+            };
+            drop(line);
+            // A step that unwinds drops what it holds, which tells its owner.
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(step));
+        }
+    }
+
+    /// One goroutine fewer. Returns the steps that none is left to run.
+    fn leave(
+        state: &(Mutex<LaneLine>, Condvar),
+        mut line: MutexGuard<'_, LaneLine>,
+    ) -> VecDeque<Step> {
+        line.running -= 1;
+        if line.running > 0 {
+            return VecDeque::new();
+        }
+        state.1.notify_all();
+        std::mem::take(&mut line.steps)
+    }
+
+    /// Waits until no step is left.
+    fn wait(&self) {
+        let (line, idle) = &*self.state;
+        let none = idle.wait_while(lock(line), |line| line.running > 0);
+        drop(none.unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+}
+
+impl Drop for Lanes {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
 /// SQL writer's side of one producer. A one-shot executor opens this
 /// directly. Reopenable executors borrow their worker's lane via begin.
 /// Dropping the round stops the outlet, cancels reads and joins the producer.
-pub(in crate::driver::physical_builder) struct StatementRound {
+pub(in crate::builder::tiforth) struct StatementRound {
     // Dropped first: a spawned producer holds its own handle until it
     // retires, so the join below waits only for a spawned producer. A run
     // dropped before `spawn` (a failure between open and spawn) has none
@@ -2022,7 +2000,7 @@ pub(crate) fn run_steps_off_writer(on: bool) {
 }
 
 impl StatementRound {
-    pub(in crate::driver::physical_builder) fn open(
+    pub(in crate::builder::tiforth) fn open(
         statement: &crate::StatementMemory,
         options: RunOptions,
     ) -> Self {
@@ -2082,7 +2060,7 @@ impl StatementRound {
     }
 
     /// The producer's handle on this run, with an I/O lane of its own.
-    pub(in crate::driver::physical_builder) fn host(
+    pub(in crate::builder::tiforth) fn host(
         &self,
         io_lane: &'static str,
         io_lanes: usize,
@@ -2103,7 +2081,7 @@ impl StatementRound {
     /// the statement's own error if it was stopped meanwhile. A KILL stops
     /// the statement before its subscription interrupts the outlet, and a
     /// step stopped in between fails as `TiDB statement stopped`.
-    pub(in crate::driver::physical_builder) fn spawn(
+    pub(in crate::builder::tiforth) fn spawn(
         &self,
         producer: impl Future<Output = Result<(), ExecError>> + Send + 'static,
     ) {
@@ -2134,7 +2112,7 @@ impl StatementRound {
 
     /// The next delivered rows of a filled outlet, at most `required_rows`
     /// (at least one), across its pages.
-    pub(in crate::driver::physical_builder) fn take_rows(
+    pub(in crate::builder::tiforth) fn take_rows(
         &mut self,
         required_rows: usize,
     ) -> Result<Vec<(Page, std::ops::Range<usize>)>, ExecError> {
@@ -2145,7 +2123,7 @@ impl StatementRound {
     }
 
     /// The next delivered rows, at most `required_rows` (at least one).
-    pub(in crate::driver::physical_builder) fn take(
+    pub(in crate::builder::tiforth) fn take(
         &mut self,
         required_rows: usize,
     ) -> Result<Option<(Page, std::ops::Range<usize>)>, ExecError> {
@@ -2158,7 +2136,7 @@ impl StatementRound {
 
     /// Writes the next delivered rows into `req`, counted in the route's
     /// `boundary`.
-    pub(in crate::driver::physical_builder) fn write_next(
+    pub(in crate::builder::tiforth) fn write_next(
         &mut self,
         output: PageOutput<'_>,
         types: &[FieldType],
@@ -2176,7 +2154,7 @@ impl StatementRound {
 
     /// The writer stopped: no further steps start, and native transport
     /// is cancelled before the producer is joined.
-    pub(in crate::driver::physical_builder) fn stop(&self, error: Option<ExecError>) {
+    pub(in crate::builder::tiforth) fn stop(&self, error: Option<ExecError>) {
         self.run.stop(error);
     }
 
@@ -2195,6 +2173,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+    use tidb_gocontext::GoContext;
 
     const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -3077,7 +3056,7 @@ mod tests {
                         &crate::StatementMemory::default(),
                         ExecError::internal("injected native read failure"),
                     );
-                    let _ = returned.send(std::thread::current().name().map(str::to_owned));
+                    let _ = returned.send(std::thread::current().id());
                     TaskStatus::Finished
                 },
             )
@@ -3090,7 +3069,7 @@ mod tests {
             std::mem::forget(run);
             panic!("the failing step waited for its own lane");
         };
-        assert_eq!(lane.as_deref(), Some("tidb-tiforth-lane-repost-test"));
+        assert_ne!(lane, std::thread::current().id());
         let deadline = Instant::now() + TIMEOUT;
         while !peer_ran.load(Ordering::SeqCst) {
             if Instant::now() > deadline {
@@ -3526,7 +3505,7 @@ mod tests {
     struct KillHold {
         entered: AtomicBool,
         released: Mutex<bool>,
-        wake: std::sync::Condvar,
+        wake: tidb_goruntime::sync::Condvar,
     }
 
     impl KillHold {
@@ -3933,7 +3912,7 @@ mod tests {
         hold: usize,
         pages: Arc<AtomicUsize>,
         inside: Mutex<mpsc::Sender<()>>,
-        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        release: Arc<(Mutex<bool>, tidb_goruntime::sync::Condvar)>,
     }
 
     impl SinkOperator<TiForthTypes> for HoldSink {
@@ -3991,7 +3970,7 @@ mod tests {
             let service = Arc::downgrade(&input.service);
             let (inside, entered) = mpsc::channel();
             let pages = Arc::new(AtomicUsize::new(0));
-            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let release = Arc::new((Mutex::new(false), tidb_goruntime::sync::Condvar::new()));
             let sink = Arc::new(HoldSink {
                 hold: tasks,
                 pages: pages.clone(),
@@ -5381,7 +5360,7 @@ mod tests {
                     drop(old);
                     closed.send(usage()).unwrap();
                 });
-                assert!(token.unary_cancellation().wait_timeout(TIMEOUT));
+                assert!(GoContext::sleep(&token.context(), TIMEOUT));
                 let early = done.recv_timeout(Duration::from_millis(100));
                 release.send(()).unwrap();
                 let outstanding = match early {
@@ -5602,7 +5581,7 @@ mod tests {
             fail_first,
         });
         let pipes = if wrapped {
-            crate::driver::physical_builder::tiforth_sql_projection::InputOrderedPipe::wrap(
+            crate::builder::tiforth::tiforth_sql_projection::InputOrderedPipe::wrap(
                 vec![pipe],
                 TASKS,
                 &host.input_ordered_failure(),
@@ -5788,7 +5767,7 @@ mod tests {
                 panic!("injected lane failure");
             })
             .unwrap();
-        assert!(token.unary_cancellation().wait_timeout(TIMEOUT));
+        assert!(GoContext::sleep(&token.context(), TIMEOUT));
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(lock(&host.dispatch.drain.state).active, 0);
         // What a refused step owns is dropped before the call returns, such as a
@@ -5852,7 +5831,7 @@ mod tests {
             worker.wait().unwrap();
             done.send(worker).unwrap();
         });
-        assert!(request.unary_cancellation().wait_timeout(TIMEOUT));
+        assert!(GoContext::sleep(&request.context(), TIMEOUT));
         assert!(matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty)));
         release.send(()).unwrap();
         let mut worker = closed
@@ -5914,130 +5893,31 @@ mod tests {
         right.wait().unwrap();
     }
 
-    // A registry entry is a cache, not a fixed six-thread pool. Warm one
-    // three-lane worker set and three one-lane I/O sets. In the second case
-    // hold those I/O sets busy before making the three workers request I/O.
+    /// A caller that submits a step to lanes at work does not wait: the step
+    /// stays in line, and the lane that frees runs it.
     #[test]
-    fn reusable_three_workers_make_progress_with_six_or_three_warm_lanes() {
-        struct Gate {
-            worker: std::thread::ThreadId,
-            ready: mpsc::Sender<(std::thread::ThreadId, std::thread::ThreadId)>,
-            held: mpsc::Receiver<()>,
-        }
-        impl NativeRead for Gate {
-            fn read(&mut self) -> Result<Option<Page>, ExecError> {
-                let lane = std::thread::current();
-                assert_eq!(lane.name(), Some(INNER_IO));
-                self.ready.send((self.worker, lane.id())).unwrap();
-                self.held.recv_timeout(TIMEOUT).unwrap();
-                Ok(None)
-            }
-        }
-        const WORKERS: &str = "tidb-inner-worker-test";
-        drop(LanePool::new(WORKERS, 3));
-        let warm: Vec<_> = (0..3).map(|_| LanePool::new(INNER_IO, 1)).collect();
-        drop(warm);
-        for busy in [0, 3] {
-            let mut occupied = vec![];
-            for _ in 0..busy {
-                let pool = LanePool::new(INNER_IO, 1);
-                let (start, started) = mpsc::channel();
-                let (release, held) = mpsc::channel();
-                pool.submit(move || {
-                    start.send(()).unwrap();
-                    let _ = held.recv_timeout(TIMEOUT);
-                })
-                .unwrap();
-                started.recv_timeout(TIMEOUT).unwrap();
-                occupied.push((release, pool));
-            }
-            let workers = LanePool::new(WORKERS, 3);
-            let (ready, all) = mpsc::channel();
-            let mut gates = vec![];
-            for _ in 0..3 {
-                let ready = ready.clone();
-                let (release, held) = mpsc::channel();
-                gates.push(release);
-                workers
-                    .submit(move || {
-                        let statement = crate::StatementMemory::default();
-                        let mut worker = StatementRun::new(1);
-                        writer_takes_no_steps(true);
-                        let (mut round, host) = worker.begin(&statement, read_ahead()).unwrap();
-                        writer_takes_no_steps(false);
-                        start_reader(
-                            &round,
-                            host,
-                            Gate {
-                                worker: std::thread::current().id(),
-                                ready,
-                                held,
-                            },
-                        );
-                        assert!(round.take(1).unwrap().is_none());
-                        drop(round);
-                        worker.wait().unwrap();
-                    })
-                    .unwrap();
-            }
-            drop(ready);
-            let mut threads = HashSet::new();
-            for _ in 0..3 {
-                let (worker, io) = all.recv_timeout(TIMEOUT / 2).expect("starved inner lane");
-                assert!(threads.insert(worker) && threads.insert(io));
-            }
-            for gate in gates {
-                gate.send(()).unwrap();
-            }
-            workers.wait();
-            for (release, pool) in occupied {
-                release.send(()).unwrap();
-                pool.wait();
-            }
-        }
-    }
-
-    /// Rule 2 with the lane full: a shared pool thread submits a run's I/O
-    /// while the run's only lane is busy. It does not wait for the slot:
-    /// the work is queued, the call returns, and the lane task that frees
-    /// the slot starts it on that lane.
-    #[test]
-    fn a_shared_pool_thread_queues_io_on_a_full_lane() {
-        let lane = Arc::new(LanePool::new("tidb-tiforth-full-lane-test", 1));
-        let (release, held) = mpsc::channel::<()>();
-        let (busy, started) = mpsc::channel();
-        lane.submit(move || {
-            let _ = busy.send(());
-            let _ = held.recv();
-        })
-        .unwrap();
-        started
-            .recv_timeout(TIMEOUT)
-            .expect("the lane's task did not start");
-        let queued_before = QUEUED_FROM_POOL.load(Ordering::SeqCst);
-        let (ran_on, ran) = mpsc::channel();
-        let pool_lane = Arc::clone(&lane);
-        // Returns while the lane is still busy: the pool thread did not wait.
-        let submitted = worker_pool::submit(move || {
-            assert!(worker_pool::on_shared_pool());
-            submit_io(&pool_lane, &None, false, move || {
-                let _ = ran_on.send(std::thread::current().name().map(str::to_owned));
-            })
-        });
-        assert_eq!(submitted, Ok(()));
-        assert!(QUEUED_FROM_POOL.load(Ordering::SeqCst) > queued_before);
+    fn a_step_waits_in_line_for_a_lane_at_work() {
+        let lanes = Lanes::new("tidb-tiforth-full-lane-test", 1);
+        let (release, held) = tidb_goruntime::chan::unbounded::<()>();
+        lanes
+            .submit(Box::new(move || {
+                let _ = held.recv();
+            }))
+            .unwrap();
+        let (ran, done) = mpsc::channel();
+        // Returns while the lane is at work.
+        lanes
+            .submit(Box::new(move || {
+                let _ = ran.send(());
+            }))
+            .unwrap();
         assert!(
-            ran.recv_timeout(Duration::from_millis(50)).is_err(),
-            "the queued work ran before the slot freed"
+            done.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the step ran before the lane was free"
         );
         release.send(()).unwrap();
-        assert_eq!(
-            ran.recv_timeout(TIMEOUT)
-                .expect("the queued work never ran")
-                .as_deref(),
-            Some("tidb-tiforth-full-lane-test")
-        );
-        lane.wait();
+        done.recv_timeout(TIMEOUT).expect("the step never ran");
+        lanes.wait();
     }
 
     /// A memory-quota KILL runs its kill callback while the statement's
@@ -6078,7 +5958,7 @@ mod tests {
         let outlet = Arc::new(Outlet::new().on_demand());
         let scope = Arc::new(ReaderScope::new(statement.clone(), outlet.clone()));
         let _subscription = scope.subscribe();
-        let lane = Arc::new(LanePool::new("tidb-tiforth-quota-kill-test", 1));
+        let lane = Arc::new(Lanes::new("tidb-tiforth-quota-kill-test", 1));
         let _dispatch = HostDispatch::with_io(
             lane.clone(),
             StepScope::capture(false),
@@ -6104,12 +5984,12 @@ mod tests {
         let (read_charged, charged) = mpsc::channel();
         let tracker = Arc::clone(statement.stmt_tracker());
         let read_tracker = Arc::clone(&tracker);
-        lane.submit(move || {
+        lane.submit(Box::new(move || {
             let _ = read_started.send(());
             let _ = rows.recv();
-            read_tracker.consume(64 << 10);
+            let _ = read_tracker.consume(64 << 10);
             let _ = read_charged.send(());
-        })
+        }))
         .unwrap();
         started
             .recv_timeout(TIMEOUT)
@@ -6120,7 +6000,7 @@ mod tests {
         let (killer_done, killed) = mpsc::channel();
         let killer_tracker = Arc::clone(&tracker);
         let killer = std::thread::spawn(move || {
-            killer_tracker.consume(QUOTA);
+            let _ = killer_tracker.consume(QUOTA);
             let _ = killer_done.send(());
         });
         // Release the read only once the kill callback has closed the run:
@@ -6157,7 +6037,7 @@ mod tests {
             8175,
             "the quota KILL is the writer's error"
         );
-        tracker.consume(-(QUOTA + (64 << 10)));
+        let _ = tracker.consume(-(QUOTA + (64 << 10)));
         assert_eq!(tracker.bytes_consumed(), 0);
         assert_eq!(statement.session_tracker().bytes_consumed(), 0);
     }

@@ -358,6 +358,19 @@ pub trait PlanningHooks {
         plan: &mut PhysicalPlan,
         ctx: &StmtContext,
     ) -> Result<(), tidb_driver_error::DriverError>;
+    /// Plans the TiForth calls of an optimized plan and marks the nodes that
+    /// TiForth runs, the parts it holds in fields included (a CTE's seed and
+    /// recursive parts, a Shuffle's data sources).
+    ///
+    /// # Errors
+    ///
+    /// An internal error of a binder: the statement fails with it.
+    fn cut_tiforth_segments(
+        &self,
+        plan: &mut PhysicalPlan,
+        ctx: &StmtContext,
+        in_write_stmt: bool,
+    ) -> Result<(), PlanError>;
     /// Go `evalFieldDefaultValue`: `DEFAULT(column)` as a constant.
     ///
     /// # Errors
@@ -459,12 +472,13 @@ impl BuilderParts<'_> {
     ///
     /// The optimization's failure.
     pub fn do_optimize(&self, plan: LogicalPlan, opt_flag: u64) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
-        self.do_optimize_with_update_refs(plan, opt_flag, &std::collections::BTreeSet::new())
+        self.do_optimize_with_update_refs(plan, opt_flag, &std::collections::BTreeSet::new(), false)
     }
 
     /// [`Self::do_optimize`] for an UPDATE's read: Go's
     /// `StmtCtx.ColRefFromUpdatePlan`, the columns its assignments read, keeps
-    /// the projection that names them.
+    /// the projection that names them. `in_write_stmt` says that the plan is
+    /// the read of a statement that writes.
     ///
     /// # Errors
     ///
@@ -474,6 +488,7 @@ impl BuilderParts<'_> {
         plan: LogicalPlan,
         opt_flag: u64,
         col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
+        in_write_stmt: bool,
     ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
         let logical = crate::optimizer::optimize_built_logical(
             plan,
@@ -485,7 +500,7 @@ impl BuilderParts<'_> {
             self.column_ids,
             &self.ctx.session_zone(),
         )?;
-        let (physical, cost) = crate::optimizer::do_optimize_physical(
+        let (mut physical, cost) = crate::optimizer::do_optimize_physical(
             &logical,
             self.plan_ids,
             self.column_ids,
@@ -493,6 +508,8 @@ impl BuilderParts<'_> {
             col_ref_from_update_plan,
             &crate::optimizer::StatementUsedStats { catalog: self.catalog, context: self.ctx },
         )?;
+        self.hooks
+            .cut_tiforth_segments(&mut physical, self.ctx, in_write_stmt)?;
         Ok((logical, physical, cost))
     }
 
@@ -1986,7 +2003,7 @@ pub fn record_relevant_opt_vars_and_fixes(
 /// visited; another operator's expressions are not planned. A DML
 /// statement's source plan and a scalar subquery's plan are optimized, and
 /// planned, on their own. The executor's segmenter calls this before it
-/// cuts `plan` ([`TiForthSegmenter::cut`]); it does nothing unless
+/// cuts `plan` ([`PlanningHooks::cut_tiforth_segments`]); it does nothing unless
 /// [`tidb_expr::plans_tiforth_calls`]. `statement` is the statement being
 /// planned.
 pub fn plan_tiforth_calls(plan: &mut PhysicalPlan, statement: &dyn tidb_exprctx::Columns) {
@@ -2004,6 +2021,7 @@ fn plan_final_calls(plan: &mut PhysicalPlan, statement: &dyn tidb_exprctx::Colum
             tidb_expr::plan_tiforth_calls(&mut selection.conditions, statement);
         }
         PhysicalPlan::HashJoin(join) => {
+            let join = &mut **join;
             for conditions in [
                 &mut join.left_conditions,
                 &mut join.right_conditions,
@@ -2013,6 +2031,7 @@ fn plan_final_calls(plan: &mut PhysicalPlan, statement: &dyn tidb_exprctx::Colum
             }
         }
         PhysicalPlan::MergeJoin(join) => {
+            let join = &mut **join;
             for conditions in [
                 &mut join.left_conditions,
                 &mut join.right_conditions,
@@ -2022,13 +2041,13 @@ fn plan_final_calls(plan: &mut PhysicalPlan, statement: &dyn tidb_exprctx::Colum
             }
         }
         PhysicalPlan::CTE(cte) => {
-            plan_final_calls(cte.seed_plan.as_mut(), statement);
-            if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+            plan_final_calls(&mut cte.seed_plan, statement);
+            if let Some(recursive) = cte.recur_plan.as_mut() {
                 plan_final_calls(recursive, statement);
             }
         }
         PhysicalPlan::ShuffleReceiver(receiver) => {
-            plan_final_calls(receiver.data_source.as_mut(), statement);
+            plan_final_calls(&mut receiver.data_source, statement);
         }
         _ => {}
     }
@@ -2073,6 +2092,7 @@ fn plan_execution_calls(
             tidb_expr::plan_tiforth_calls_for_execution(&mut selection.conditions, statement)?;
         }
         PhysicalPlan::HashJoin(join) => {
+            let join = &mut **join;
             for conditions in [
                 &mut join.left_conditions,
                 &mut join.right_conditions,
@@ -2082,6 +2102,7 @@ fn plan_execution_calls(
             }
         }
         PhysicalPlan::MergeJoin(join) => {
+            let join = &mut **join;
             for conditions in [
                 &mut join.left_conditions,
                 &mut join.right_conditions,
@@ -2091,16 +2112,16 @@ fn plan_execution_calls(
             }
         }
         PhysicalPlan::CTE(cte) => {
-            plan_execution_calls(cte.seed_plan.as_mut(), statement)?;
-            if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+            plan_execution_calls(&mut cte.seed_plan, statement)?;
+            if let Some(recursive) = cte.recur_plan.as_mut() {
                 plan_execution_calls(recursive, statement)?;
             }
         }
         PhysicalPlan::ShuffleReceiver(receiver) => {
-            plan_execution_calls(receiver.data_source.as_mut(), statement)?;
+            plan_execution_calls(&mut receiver.data_source, statement)?;
         }
         PhysicalPlan::Dml(dml) => {
-            if let Some(select_plan) = dml.select_plan.as_deref_mut() {
+            if let Some(select_plan) = dml.select_plan.as_mut() {
                 plan_execution_calls(select_plan, statement)?;
             }
         }

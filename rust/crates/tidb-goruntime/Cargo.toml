@@ -7,9 +7,6 @@ license.workspace = true
 repository.workspace = true
 description = "The Go runtime and standard-library semantics the TiDB Rust rewrite reproduces."
 
-[features]
-test-util = []
-
 [dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"], optional = true }
 bytes.workspace = true

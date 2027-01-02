@@ -15,8 +15,8 @@
 //! GROUP_CONCAT on the TiForth HashAgg (#refine:#203): DISTINCT, ORDER BY,
 //! computed, constant and ENUM arguments, and the cut at
 //! `group_concat_max_len`. Expected rows and warnings are Go TiDB
-//! 455ad14a's. Every ORDER BY places all rows, so the text does not depend
-//! on how equal keys are ordered.
+//! 455ad14a's unless noted. Every ORDER BY places all rows, so the text does
+//! not depend on how equal keys are ordered.
 
 use crate::tests_support::{assert_tiforth_route, row_text};
 use crate::Session;
@@ -91,11 +91,12 @@ fn every_form_returns_go_rows() {
             "GROUP_CONCAT((SELECT e FROM g WHERE id = 2), id ORDER BY id)",
             ["b1,b2,b3", "b4,b5,b6"],
         ),
-        // ENUM keys compare their labels, not their numbers.
-        ("GROUP_CONCAT(e ORDER BY e)", ["a,b,z", "a,b,z"]),
+        // ENUM keys compare their numbers, as in MySQL. 455ad14a compares the
+        // labels.
+        ("GROUP_CONCAT(e ORDER BY e)", ["z,b,a", "z,b,a"]),
         (
             "GROUP_CONCAT(DISTINCT e ORDER BY e DESC)",
-            ["z,b,a", "z,b,a"],
+            ["a,b,z", "a,b,z"],
         ),
         // BIT keys compare their bytes without leading zeros: '' < 02 00 <
         // 03. A NULL comes first.

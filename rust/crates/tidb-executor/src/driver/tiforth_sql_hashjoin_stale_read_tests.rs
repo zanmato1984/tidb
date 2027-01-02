@@ -3,11 +3,12 @@ use super::super::tests::{is_adapter, native_projection, CopSnapshot, GrantRecor
 use super::*;
 use std::time::Duration;
 use tidb_datatype::Datum;
-use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
-use tidb_txnkv::{
+use tidb_gocontext::GoContext;
+use tidb_kv::{
     CancelHandle, Client, QueryResponseError, QueryResultSubset, Response, TransportBinding,
     TransportRequest,
 };
+use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -61,7 +62,7 @@ impl Response for JoinResponse {
             self.reads.entered.send(()).unwrap();
             // Model a successful result already in flight when Close cancels
             // the actual transport request. A missing cancel fails boundedly.
-            if !self.request.unary_cancellation().wait_timeout(TIMEOUT) {
+            if !GoContext::sleep(&self.request.context(), TIMEOUT) {
                 return Err(QueryResponseError::Source("join read missed Close".into()));
             }
             self.reads.late_pages.fetch_add(1, Ordering::SeqCst);
@@ -72,7 +73,7 @@ impl Response for JoinResponse {
         let rows = (start..start + 32)
             .map(|key| vec![Datum::Int(handle_offset + key), Datum::Int(key)])
             .collect::<Vec<_>>();
-        Ok(Some(crate::test_region::canned_rows(&rows)))
+        Ok(Some(crate::tiforth_test_store::canned_rows(&rows)))
     }
 
     fn close(&mut self) -> Result<(), QueryResponseError> {
@@ -124,9 +125,8 @@ fn stale_read_hashjoin_retires_late_build_and_probe_pages_before_reopen() {
             retired: 0.into(),
             late_pages: 0.into(),
         });
-        let store =
-            ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
-                .with_client(Arc::new(JoinClient(reads.clone())));
+        let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
+            .with_client(Arc::new(JoinClient(reads.clone())));
         let statement = crate::StatementMemory::default().with_tmp_storage_on_oom(false);
         let ctx = crate::StmtContext::for_query_with_memory(statement.clone())
             .with_txn_store(Box::new(store));

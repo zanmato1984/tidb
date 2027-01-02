@@ -224,7 +224,7 @@ fn setup() -> Vec<String> {
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
 }
 
 struct Run {
@@ -262,7 +262,7 @@ impl Fixture {
                     .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             } else {
                 let ctx = fixture.ctx();
-                crate::run_insert_on(&sql, &mut fixture.catalog, &ctx)
+                crate::tiforth_test_store::run_insert_on(&sql, &mut fixture.catalog, &ctx)
                     .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             }
         }
@@ -274,7 +274,7 @@ impl Fixture {
         use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = 1.0;
-        env.session.projection_concurrency = 1.0;
+        env.session.projection_concurrency = crate::tiforth_test_store::SERIAL_PROJECTION;
         env.session.shuffle_options.window_concurrency = 1;
         let memory = tidb_variable::mem_quota::StatementMemory::new(
             1 << 30,
@@ -283,7 +283,7 @@ impl Fixture {
         );
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_projection_push_down(false)
+            .with_vars(|vars| vars.allow_projection_push_down = false)
             .with_executor_chunk_sizes(32, 32)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
@@ -297,11 +297,11 @@ impl Fixture {
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut physical, &self.catalog, &ctx)
+            .unwrap();
         let window = window_id(&physical).unwrap_or_else(|| panic!("{sql}: no Window"));
         let (rows, events) = crate::host_parity::record_events(|| {
-            let state = query_build_state();
-            let mut executor = build_root(&physical, &self.catalog, &ctx, state)
+            let mut executor = build_root(&physical, &self.catalog, &ctx)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];

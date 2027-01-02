@@ -1,6 +1,6 @@
 //! Resolved SQL declarations and native scalar adaptations for the registry.
 use tidb_charset::Collation;
-use tidb_datatype::{Datum, Decimal, Time, TimeType};
+use tidb_datatype::{Datum, Decimal, EvalType, Time, TimeType};
 use tidb_exprctx::{Columns, EvalError};
 use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_functions::scalar::{KernelError, ResultType, RowResources, Scalar};
@@ -9,9 +9,8 @@ use tiforth_types::{
 };
 
 use crate::{
-    builtin::AdvisoryCall,
     scalar_function::ScalarFunction,
-    tiforth_binding::{decimal_words, my_decimal, time_kind},
+    tiforth_binding::{decimal_words, my_decimal, packed_civil, time_kind},
 };
 
 /// State downcast by a registered resolver. Both the ordinary executor
@@ -20,17 +19,15 @@ pub struct NativeFunctionContext<C> {
     /// Statement state used to evaluate the native call.
     pub ctx: C,
     /// Original MySQL error for the executor to return after kernel failure.
-    pub error: std::sync::Arc<std::sync::Mutex<Option<tidb_terror::MysqlError>>>,
+    pub error: std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_terror::MysqlError>>>,
 }
 
 #[derive(Clone, Copy)]
 /// A SQL call that TiForth hands to the host, which registers one callback for
 /// each.
 pub enum NativeScalar {
-    /// `GET_LOCK`.
-    AdvisoryAcquire,
-    /// `RELEASE_LOCK`, `IS_FREE_LOCK` or `IS_USED_LOCK`.
-    AdvisoryAccess,
+    /// `GET_LOCK`, `RELEASE_LOCK`, `IS_FREE_LOCK` or `IS_USED_LOCK`.
+    AdvisoryLock,
     /// The value of a user variable.
     VariableRead,
     /// An assignment to a user variable.
@@ -45,9 +42,8 @@ pub enum NativeScalar {
 
 impl NativeScalar {
     /// Every one of them.
-    pub const ALL: [Self; 7] = [
-        Self::AdvisoryAcquire,
-        Self::AdvisoryAccess,
+    pub const ALL: [Self; 6] = [
+        Self::AdvisoryLock,
         Self::VariableRead,
         Self::VariableWrite,
         Self::PreviousLastId,
@@ -57,11 +53,8 @@ impl NativeScalar {
 
     /// The host call that `function` is, if it is one.
     pub fn resolved(function: &ScalarFunction) -> Option<Self> {
-        if let Some(call) = function.advisory_call() {
-            return Some(match call {
-                AdvisoryCall::Acquire => Self::AdvisoryAcquire,
-                AdvisoryCall::Access => Self::AdvisoryAccess,
-            });
+        if function.is_advisory_lock() {
+            return Some(Self::AdvisoryLock);
         }
         if let Some(write) = function.tiforth_user_variable() {
             return Some(if write {
@@ -86,8 +79,7 @@ impl NativeScalar {
     /// The name its callback is registered under.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::AdvisoryAcquire => "tidb/advisory/acquire",
-            Self::AdvisoryAccess => "tidb/advisory/access",
+            Self::AdvisoryLock => "tidb/advisory_lock",
             Self::VariableRead => "tidb/variable/read",
             Self::VariableWrite => "tidb/variable/write",
             Self::PreviousLastId => "tidb/last_insert_id/read",
@@ -106,12 +98,12 @@ impl NativeScalar {
         };
         let bytes = |ty: &ResultType| matches!(ty.sql_type.kind, SqlKind::Binary(_));
         match (self, arguments) {
-            (Self::AdvisoryAcquire, [name, timeout]) => {
+            (Self::AdvisoryLock, [name, timeout]) => {
                 bytes(name)
                     && integer(timeout)
                     && matches!(result.sql_type.kind, SqlKind::Signed { .. })
             }
-            (Self::AdvisoryAccess, [name]) => {
+            (Self::AdvisoryLock, [name]) => {
                 bytes(name) && matches!(result.sql_type.kind, SqlKind::Signed { .. })
             }
             (Self::VariableRead, [name]) => bytes(name) && variable_kind(result).is_some(),
@@ -151,17 +143,6 @@ pub fn native_arguments<'a>(
     .collect()
 }
 
-/// The lock name and timeout of an advisory lock call.
-pub fn advisory_arguments<'a>(
-    function: &ScalarFunction,
-    arguments: impl Iterator<Item = Scalar<'a>>,
-    ctx: &dyn Columns,
-) -> Result<(String, std::time::Duration), NativeScalarError> {
-    let values = native_arguments(arguments)?;
-    crate::scalar_function::class_kernels::get_lock_arguments(function, &values, ctx)
-        .map_err(NativeScalarError::Native)
-}
-
 /// CRC32 consumes bytes already coerced by the resolved SQL call.
 pub fn crc32(value: Scalar<'_>, result: ResultType) -> Result<Scalar<'static>, KernelError> {
     let value = value.as_bytes().ok_or(KernelError::TypeMismatch)?;
@@ -183,7 +164,7 @@ pub fn invoke_native<'a>(
 ) -> Result<Scalar<'static>, NativeScalarError> {
     let values = native_arguments(arguments)?;
     let value = match kind {
-        NativeScalar::AdvisoryAccess | NativeScalar::PreviousLastId | NativeScalar::SetLastId => {
+        NativeScalar::AdvisoryLock | NativeScalar::PreviousLastId | NativeScalar::SetLastId => {
             function.eval_for_tiforth(values, native)
         }
         _ => return Err(NativeScalarError::Kernel(KernelError::TypeMismatch)),
@@ -230,15 +211,13 @@ fn variable_kind(result: ResultType) -> Option<VariableKind> {
 }
 
 impl VariableKind {
-    /// The name `uservar_as_kind` has for it.
-    const fn name(self) -> &'static str {
+    const fn eval_type(self) -> EvalType {
         match self {
-            Self::Int => "int",
-            Self::Uint => "uint",
-            Self::Real => "real",
-            Self::Decimal => "decimal",
-            Self::Time => "time",
-            Self::String => "string",
+            Self::Int | Self::Uint => EvalType::Int,
+            Self::Real => EvalType::Real,
+            Self::Decimal => EvalType::Decimal,
+            Self::Time => EvalType::Datetime,
+            Self::String => EvalType::String,
         }
     }
 
@@ -310,10 +289,13 @@ pub fn write_user_variable<'a>(
             _ => return Err(KernelError::TypeMismatch),
         },
     };
-    context.set_uservar(name, kept.clone());
+    if let Some(variables) = context.user_vars() {
+        variables.set_user_var_val(&tidb_hack::go_to_lower(name), kept.clone());
+    }
     match kept {
         Datum::String(_) | Datum::Time(_) if value.matches_type(result) => Ok(value),
-        kept => variable_scalar(kept, result, None),
+        // A value that came from TiForth goes back.
+        kept => variable_scalar(kept, result, None).map_err(|_| KernelError::TypeMismatch),
     }
 }
 
@@ -327,10 +309,15 @@ pub fn read_user_variable(
 ) -> Result<Scalar<'static>, NativeScalarError> {
     let mismatch = NativeScalarError::Kernel(KernelError::TypeMismatch);
     let kind = variable_kind(result).ok_or(mismatch)?;
-    let value = context.get_uservar(name).unwrap_or(Datum::Null);
-    let value = crate::scalar_function::uservar_as_kind(kind.name(), value, context)
-        .map_err(NativeScalarError::Native)?;
-    variable_scalar(value, result.sql_type, resources).map_err(NativeScalarError::Kernel)
+    let value = context.get_user_var_val(name).unwrap_or(Datum::Null);
+    let value = crate::scalar_function::uservar_as_kind(
+        kind.eval_type(),
+        kind == VariableKind::Uint,
+        value,
+        context,
+    )
+    .map_err(NativeScalarError::Native)?;
+    variable_scalar(value, result.sql_type, resources)
 }
 
 /// `value`, one of the kinds a user variable is read as, in the type `ty`.
@@ -338,9 +325,10 @@ fn variable_scalar(
     value: Datum,
     ty: SqlType,
     resources: Option<&RowResources>,
-) -> Result<Scalar<'static>, KernelError> {
+) -> Result<Scalar<'static>, NativeScalarError> {
+    let mismatch = || NativeScalarError::Kernel(KernelError::TypeMismatch);
     let bytes = match &value {
-        Datum::Null => return Scalar::null_for_type(ty),
+        Datum::Null => return Scalar::null_for_type(ty).map_err(NativeScalarError::Kernel),
         Datum::Int(value) if matches!(ty.kind, SqlKind::Unsigned { .. }) => {
             return Ok(Scalar::U64(Some(*value as u64)));
         }
@@ -351,20 +339,18 @@ fn variable_scalar(
         Datum::UInt(value) => return Ok(Scalar::U64(Some(*value))),
         Datum::Real(value) => return Ok(Scalar::F64(Some(*value))),
         Datum::Decimal(value) => {
-            return decimal_words(&value.to_chunk_my_decimal_lossy())
+            return decimal_words(&value.to_my_decimal())
                 .map(Scalar::DecimalIntermediate)
-                .map_err(|_| KernelError::TypeMismatch);
+                .map_err(|_| mismatch());
         }
         Datum::Time(time) => {
-            let packed = time
-                .to_packed_uint()
-                .map_err(|_| KernelError::TypeMismatch)?;
+            let packed = packed_civil(time).map_err(NativeScalarError::Native)?;
             let own = time_kind(time.kind(), time.fsp());
             let value = match own == ty.kind {
                 true => DateTimeValue::from_packed(packed, time.fsp()),
                 false => DateTimeValue::from_cell(packed, own),
             }
-            .map_err(|_| KernelError::TypeMismatch)?;
+            .map_err(|_| mismatch())?;
             return Ok(match ty.kind {
                 SqlKind::Date => Scalar::Date(value.date()),
                 SqlKind::Timestamp { .. } => Scalar::Timestamp(value),
@@ -373,10 +359,12 @@ fn variable_scalar(
         }
         Datum::String(text) => text.bytes(),
         Datum::Bytes(bytes) => bytes,
-        _ => return Err(KernelError::TypeMismatch),
+        _ => return Err(mismatch()),
     };
     match resources {
-        Some(resources) => Scalar::Bytes(Some(bytes)).into_owned(resources),
+        Some(resources) => Scalar::Bytes(Some(bytes))
+            .into_owned(resources)
+            .map_err(NativeScalarError::Kernel),
         None => Ok(Scalar::OwnedBytes(bytes.to_vec().into())),
     }
 }

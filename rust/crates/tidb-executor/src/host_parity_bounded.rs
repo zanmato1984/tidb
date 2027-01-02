@@ -1,13 +1,7 @@
 //! Planner-level replay of the bounded SELECT cases from verify_push.py.
 use super::{collect_query, context, Fixture, EVENTS};
 use serde_json::{json, Value};
-use std::{env, fs, sync::Arc};
-use tidb_execdetails::ruv2_metrics::RUV2Metrics;
-
-pub(crate) fn ru(metrics: &RUV2Metrics) -> Value {
-    json!({"l1": super::meters::executor_units(metrics, "l1"),
-           "l2": super::meters::executor_units(metrics, "l2")})
-}
+use std::{env, fs};
 
 pub(super) fn go_case(id: &str) -> &'static Value {
     static CASES: std::sync::LazyLock<Value> =
@@ -49,7 +43,7 @@ fn sql_shapes() {
         source.push((a, b));
     }
     let insert = format!("INSERT INTO sparse_rows VALUES {}", inserts.join(","));
-    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     let scan_sql = "SELECT _tidb_rowid, a, b, tag FROM sparse_rows ORDER BY _tidb_rowid";
     let (mut scan_fields, mut stored, mut scan_chunks) = (vec![], vec![], vec![]);
     collect_query(
@@ -112,8 +106,7 @@ fn sql_shapes() {
         };
         let sql = format!("SELECT {projection} FROM sparse_rows WHERE {predicate}{suffix}");
         let prepared = matches!(id, "prepared" | "prepared_cursor");
-        let metrics = Arc::new(RUV2Metrics::new());
-        let run_ctx = ctx.clone().with_ruv2_metrics(Some(metrics.clone()));
+        let run_ctx = ctx.clone();
         let run_ctx = if prepared {
             run_ctx.with_prepared_params(vec![].into())
         } else {
@@ -166,7 +159,7 @@ fn sql_shapes() {
         assert_eq!(native, !routed, "{id} result operator: {events:?}");
         observations.push(json!({
             "id":format!("bounded/{id}"), "sql":sql, "route":if opens > 0 {"tiforth"} else {"native"},
-            "rows":rows, "fields":fields, "chunks":chunks, "events":events, "ruv2":ru(&metrics),
+            "rows":rows, "fields":fields, "chunks":chunks, "events":events,
             "warnings":warnings, "prepared":prepared, "error":error,
         }));
         if id == "all" {

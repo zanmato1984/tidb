@@ -20,8 +20,8 @@ pub(super) type Cause = Cow<'static, str>;
 pub(super) type Noted = (&'static str, Cause);
 
 #[cfg(feature = "tiforth")]
-thread_local! {
-    // What the check that last declined on this thread noted. A route
+tidb_goruntime::goroutine_local! {
+    // What the check that last declined on this goroutine noted. A route
     // attempt clears it first (`forget`), and the plan-time cut that ran the
     // attempt takes it (`noted`).
     static DECLINED: RefCell<Option<Noted>> = const { RefCell::new(None) };
@@ -39,7 +39,7 @@ thread_local! {
 /// only the refusal it ends with is reported ([`noted`]).
 pub(super) fn report_fallback(stage: &'static str, refusal: tidb_expr::tiforth_binding::Refusal) {
     if CUTTING.get() {
-        FALLBACK.set(Some((stage, refusal)));
+        FALLBACK.with(|fallback| fallback.replace(Some((stage, refusal))));
     } else {
         super::tiforth_sql_projection::trace_fallback(stage, &refusal);
     }
@@ -71,15 +71,15 @@ pub(super) fn noted<R, E: From<crate::ExecError>>(
             CUTTING.set(self.0);
         }
     }
-    let _restore = Restore(CUTTING.replace(true));
+    let _restore = Restore(CUTTING.with(|cutting| cutting.replace(true)));
     forget();
     IMPOSSIBLE.set(None);
     let result = attempt()?;
-    if let Some(check) = IMPOSSIBLE.take() {
+    if let Some(check) = IMPOSSIBLE.with(std::cell::Cell::take) {
         let error = format!("TiForth: a plan failed the check {check}");
         return Err(crate::ExecError::internal(error).into());
     }
-    if let Some((stage, refusal)) = FALLBACK.take() {
+    if let Some((stage, refusal)) = FALLBACK.with(RefCell::take) {
         super::tiforth_sql_projection::trace_fallback(stage, &refusal);
     }
     Ok((result, declined()))
@@ -90,7 +90,7 @@ pub(super) fn noted<R, E: From<crate::ExecError>>(
 /// `reason`. Nothing when no receipt is recorded.
 pub(super) fn note_as(reason: &'static str, cause: impl Into<Cause>) {
     if noting() {
-        DECLINED.set(Some((reason, cause.into())));
+        DECLINED.with(|declined| declined.replace(Some((reason, cause.into()))));
     }
 }
 
@@ -117,7 +117,6 @@ fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'sta
     Some(match refusal {
         Refusal::Constant(..)
         | Refusal::ColumnSlot(..)
-        | Refusal::ResultIncompatible(_)
         | Refusal::CallNotPlanned(
             _,
             PlanRule::Unplanned
@@ -127,11 +126,53 @@ fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'sta
             | PlanRule::BranchSign
             | PlanRule::Statement,
         ) => return None,
-        Refusal::FieldType(_) => "R24",
+        // The score of a full text search is a FLOAT column that the plan can
+        // hand up as DOUBLE.
+        Refusal::FieldType(_) | Refusal::ResultIncompatible(_) => "R24",
         Refusal::CallNotPlanned(..) | Refusal::CatalogRejected(..) => "R26",
         Refusal::ExpressionVariant(_) => "R28",
         Refusal::Registry(_) => "R29",
     })
+}
+
+/// An error of the native evaluator on its way through a run.
+#[cfg(feature = "tiforth")]
+#[derive(Debug)]
+pub(super) struct Raised(tidb_exprctx::EvalError);
+
+#[cfg(feature = "tiforth")]
+impl std::fmt::Display for Raised {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+#[cfg(feature = "tiforth")]
+impl std::error::Error for Raised {}
+
+#[cfg(feature = "tiforth")]
+impl Raised {
+    pub(super) fn arrow(error: tidb_exprctx::EvalError) -> arrow_schema::ArrowError {
+        arrow_schema::ArrowError::ExternalError(Box::new(Self(error)))
+    }
+
+    /// What the statement reports for `error`, if it carries a SQL condition.
+    pub(super) fn of(error: &arrow_schema::ArrowError) -> Option<crate::ExecError> {
+        let arrow_schema::ArrowError::ExternalError(cause) = error else {
+            return None;
+        };
+        condition(&cause.downcast_ref::<Self>()?.0).ok()
+    }
+}
+
+/// What the statement reports for `error`, the one place that decides it. An
+/// error without a code is the text of an internal one (1105) of its stage.
+#[cfg(feature = "tiforth")]
+pub(super) fn condition(error: &tidb_exprctx::EvalError) -> Result<crate::ExecError, String> {
+    match error {
+        tidb_exprctx::EvalError::Raw(text) => Err(text.clone()),
+        error => Ok(error.clone().into()),
+    }
 }
 
 /// Notes the binder's `refusal` of a `stage` (`Projection` or `Selection`)
@@ -141,12 +182,18 @@ fn refusal_reason(refusal: &tidb_expr::tiforth_binding::Refusal) -> Option<&'sta
 ///
 /// # Errors
 ///
-/// A refusal that no plan leads to is an internal error of the statement.
+/// A constant that no DATETIME holds fails with its condition. Another
+/// refusal that no plan leads to is an internal error of the statement.
 #[cfg(feature = "tiforth")]
 pub(super) fn note_refusal(
     stage: &str,
     refusal: &tidb_expr::tiforth_binding::Refusal,
 ) -> Result<(), crate::ExecError> {
+    if let tidb_expr::tiforth_binding::Refusal::Constant(_, error) = refusal {
+        if let Ok(error) = condition(error) {
+            return Err(error);
+        }
+    }
     let Some(reason) = refusal_reason(refusal) else {
         return Err(crate::ExecError::internal(format!(
             "TiForth {stage}: {refusal}"
@@ -170,7 +217,7 @@ pub(super) fn note_refusal(
 }
 
 /// `CamelCase` as `camel_case`.
-fn snake(name: &str) -> String {
+pub(super) fn snake(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for (i, c) in name.chars().enumerate() {
         if c.is_ascii_uppercase() {
@@ -188,13 +235,13 @@ fn snake(name: &str) -> String {
 #[cfg(feature = "tiforth")]
 /// Clears the noted cause before a route attempt.
 pub(super) fn forget() {
-    FALLBACK.set(None);
-    DECLINED.take();
+    FALLBACK.with(RefCell::take);
+    DECLINED.with(RefCell::take);
 }
 
 #[cfg(feature = "tiforth")]
-fn declined() -> Option<Noted> {
-    DECLINED.take()
+pub(super) fn declined() -> Option<Noted> {
+    DECLINED.with(RefCell::take)
 }
 
 #[cfg(feature = "tiforth")]
@@ -280,7 +327,7 @@ pub(super) fn recording() -> bool {
 // Unit fixtures may build multiple unrelated queries with one StmtContext.
 // Use a fresh identity per root build there. Workers and reopened inners
 // inherit the identity. An explicit replay subject always takes precedence.
-pub(super) struct Decisions {
+pub(crate) struct Decisions {
     plans: HashMap<i32, Decision>,
     label: Option<Arc<str>>,
     // Of a worker: the capture of the test that built its statement.
@@ -391,7 +438,7 @@ impl Decisions {
         }
     }
 
-    pub(super) fn take(&mut self, plan: &PhysicalPlan, memory: &crate::StatementMemory) -> Opens {
+    pub(crate) fn take(&mut self, plan: &PhysicalPlan, memory: &crate::StatementMemory) -> Opens {
         if !self.recording() {
             return Opens::default();
         }
@@ -502,7 +549,7 @@ pub(super) struct Closed {
 }
 
 #[derive(Default)]
-pub(super) struct Opens {
+pub(crate) struct Opens {
     // Only a traced instance carries state. DML's open takes a shared reference.
     lines: Option<Box<Mutex<Option<String>>>>,
     // The node's rows as the events a host parity test records.
@@ -512,14 +559,14 @@ pub(super) struct Opens {
 
 impl Opens {
     #[cfg(test)]
-    pub(super) fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         self.lines
             .as_ref()
             .is_some_and(|p| p.lock().unwrap().is_some())
     }
 
     #[cfg(test)]
-    pub(super) fn new(lines: String) -> Self {
+    pub(crate) fn new(lines: String) -> Self {
         Self {
             lines: Some(Box::new(Mutex::new(Some(lines)))),
             events: Vec::new(),
@@ -535,7 +582,7 @@ impl Opens {
 
     /// Records a successful open: its receipt lines the first time, its
     /// events every time.
-    pub(super) fn record(&self) -> Result<(), crate::ExecError> {
+    pub(crate) fn record(&self) -> Result<(), crate::ExecError> {
         #[cfg(test)]
         for event in &self.events {
             crate::host_parity::trace(format_args!("{event}"));
@@ -805,7 +852,7 @@ pub(super) mod record {
     }
 
     /// Leaves the entry when dropped.
-    pub(in super::super) struct Entered(bool);
+    pub(in crate::builder) struct Entered(bool);
 
     impl Drop for Entered {
         fn drop(&mut self) {
@@ -816,7 +863,7 @@ pub(super) mod record {
     }
 
     /// Records the entry into `plan`, if this thread records.
-    pub(in super::super) fn enter(plan: &PhysicalPlan) -> Entered {
+    pub(in crate::builder) fn enter(plan: &PhysicalPlan) -> Entered {
         let recording = ENTRIES.with_borrow_mut(|entries| {
             let Some(entries) = entries else {
                 return false;
@@ -847,7 +894,8 @@ pub(super) mod record {
 pub(super) mod capture {
     use super::{Closed, Row};
     use std::cell::RefCell;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     /// The rows one `rows` captures. An index join's workers record the
     /// nodes of their tasks in it too.

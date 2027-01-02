@@ -17,7 +17,9 @@ use super::tiforth_host_rows::{append_rows, append_runs, ChunkColumns};
 use super::tiforth_route_stats::{Boundary, RouteStats};
 use super::tiforth_routes::OrDecline;
 use super::tiforth_sort::{read, KeyColumns};
-use super::tiforth_sql_count::{native_error, plan_window, PlannedStage, StageKind};
+use super::tiforth_sql_count::{
+    native_error, plan_window, reads_null, untyped, PlannedStage, StageKind,
+};
 use super::tiforth_sql_projection::{
     condition_reporter, describe_enum_or_set, describe_vector, members::MemberFailure, mysql_error,
     serial::SerialRun, statement_context, with_plan_nullability, write_selection_page,
@@ -28,14 +30,15 @@ use crate::ExecError;
 use arrow_buffer::i256;
 use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::{OpOutput, PipeOperator, SharedPipeOp, TaskContext, ThreadId};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
 use tidb_datatype::Datum;
 use tidb_executor_aggfuncs::agg_builder::lead_lag_default;
 use tidb_executor_windows::WindowPlan;
 use tidb_expr::tiforth_binding::{self, field_type, wire, AttachOptions};
 use tidb_exprctx::Columns;
+use tidb_goruntime::sync::Mutex;
 use tidb_memory::Tracker;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, WindowFrame};
 use tiforth_expression::BoundExpression;
@@ -77,9 +80,9 @@ impl Settings {
     pub(super) fn of(ctx: &crate::StmtContext) -> Self {
         Self {
             pipelined: ctx.enable_pipelined_window_exec(),
-            high_precision: Columns::windowing_use_high_precision(ctx),
+            high_precision: ctx.get_windowing_use_high_precision(),
             division_increment: u8::try_from(ctx.div_precision_increment()).unwrap_or(u8::MAX),
-            sql_mode: ctx.session_sql_mode().0,
+            sql_mode: ctx.sql_mode().0,
         }
     }
 }
@@ -176,6 +179,8 @@ struct Computed<'a> {
     input: &'a [LogicalField<'a>],
     logical: LogicalSchema<'a>,
     columns: Vec<ComputedColumn>,
+    /// The condition of a constant that TiForth has no value for.
+    raised: &'a RefCell<Option<ExecError>>,
 }
 
 /// A column a Window reads.
@@ -264,10 +269,19 @@ impl Computed<'_> {
     fn bound(&self, expression: &Expression) -> Option<BoundExpression> {
         let mut expressions = [expression.clone()];
         expressions[0].detach_parameter_markers();
-        let options = AttachOptions::default();
-        let attached = tiforth_binding::attach(&mut expressions, self.logical, options).ok();
+        let options = AttachOptions {
+            functions: Some(&super::tiforth_sql_projection::tiforth_sql_functions::FUNCTIONS),
+            ..AttachOptions::default()
+        };
+        let attached = tiforth_binding::attach(&mut expressions, self.logical, options);
+        if let Err(tiforth_binding::Refusal::Constant(_, error)) = &attached {
+            if let Ok(error) = super::tiforth_routes::condition(error) {
+                *self.raised.borrow_mut() = Some(error);
+                return None;
+            }
+        }
         let (mut bound, _) = attached.or_decline_as("R46", "window.expression")?;
-        bound.pop()
+        bound.pop().map(tiforth_binding::untyped_cell)
     }
 
     /// `expression` as the type `ty`.
@@ -300,7 +314,7 @@ impl Computed<'_> {
             ty.set_code(FieldTypeCode::VarString);
         }
         let build = tidb_expr::wrap_cast::ColumnsBuildContext(self.ctx);
-        tidb_expr::wrap_cast::build_cast_to(&build, expression.clone(), ty)
+        tidb_expr::builtin_cast::build_cast_function(&build, expression.clone(), ty)
             .or_decline_as("R46", "window.expression")
     }
 
@@ -518,12 +532,14 @@ impl Computed<'_> {
                 self.ctx,
                 operand,
                 &[],
-                tidb_expr::explain::ExpressionTextStyle::StringWithCtx,
+                tidb_expr::explain::ExpressionTextStyle::StringWithCtx(
+                    tidb_expr::explain::RedactionMode::Disabled,
+                ),
             )
         };
         let operands = [text(&call.args[0])?, text(&call.args[1])?];
         let offset = RangeOffset { op, value };
-        let sql_mode = self.ctx.session_sql_mode().0 as u64;
+        let sql_mode = self.ctx.sql_mode().0 as u64;
         Some((offset.with_statement_sql_mode(sql_mode), operands))
     }
 }
@@ -557,6 +573,10 @@ pub(super) struct Bound {
 /// Binds the Window `plan` over the rows its child hands it: `input`, of the
 /// native types `native`. `output` are the names and types of its results.
 /// `None`, noted why, where it stays native.
+///
+/// # Errors
+///
+/// The condition of a constant that TiForth has no value for.
 pub(super) fn bind(
     plan: &WindowPlan,
     output: &[(String, FieldType)],
@@ -564,6 +584,21 @@ pub(super) fn bind(
     native: &[FieldType],
     handed: HandedUp,
     ctx: &crate::StmtContext,
+) -> Result<Option<Bound>, ExecError> {
+    let raised = RefCell::new(None);
+    let bound = bind_or_raise(plan, output, input, native, handed, ctx, &raised);
+    raised.into_inner().map_or(Ok(bound), Err)
+}
+
+/// [`bind`], which leaves the condition of a constant in `raised`.
+fn bind_or_raise(
+    plan: &WindowPlan,
+    output: &[(String, FieldType)],
+    input: &MemberOutput,
+    native: &[FieldType],
+    handed: HandedUp,
+    ctx: &crate::StmtContext,
+    raised: &RefCell<Option<ExecError>>,
 ) -> Option<Bound> {
     let fields = input.logical_fields();
     let logical = LogicalSchema::new(&fields)
@@ -577,6 +612,7 @@ pub(super) fn bind(
         input: &fields,
         logical,
         columns: Vec::new(),
+        raised,
     };
     let key = |computed: &Computed<'_>, column: &Column| {
         let slot = computed.input(column).or_impossible("window.key_slot")?;
@@ -646,15 +682,25 @@ pub(super) fn bind(
                 }
             }
             let decimal = decimals.get_mut(at).and_then(Option::take);
-            let is_float = |ty: &FieldType| ty.code() == FieldTypeCode::Float;
+            let as_double =
+                |ty: &FieldType| matches!(ty.code(), FieldTypeCode::Float | FieldTypeCode::Null);
             read.push(Read::Column(match decimal {
                 Some(decimal) => computed.computed(decimal, ty.clone()),
-                // Go reads a FLOAT as a double.
+                // Go reads a FLOAT as a double. The planner puts no cast over
+                // a column of the type NULL, and Go then fails to read it
+                // (`index out of range`): it is converted as `m + 0` is.
                 None if ty.code() == FieldTypeCode::Double
-                    && argument.static_type().is_some_and(is_float) =>
+                    && argument.static_type().is_some_and(as_double) =>
                 {
                     let argument = computed.converted(argument, ty)?;
                     computed.column(&argument)?
+                }
+                None if matches!(argument, Expression::Column(_))
+                    && untyped(argument)
+                    && reads_null(function, at) =>
+                {
+                    let null = tidb_expr::constant::Constant::new(Datum::Null, ty.clone());
+                    computed.column(&Expression::Constant(null))?
                 }
                 None => computed.argument(argument, ty)?,
             }));
@@ -763,7 +809,7 @@ fn stored_alike(argument: SqlKind, result: SqlKind) -> bool {
 fn rounded(function: &str, ty: &FieldType) -> DecimalWrite {
     match (function, ty.decimal()) {
         ("sum" | "avg" | "max" | "min", -1) => {
-            DecimalWrite::Rounded(tidb_datatype::MAX_DECIMAL_SCALE as i32)
+            DecimalWrite::Rounded(tidb_mysql::consts::MaxDecimalScale as i32)
         }
         ("sum" | "avg" | "max" | "min", scale) => DecimalWrite::Rounded(scale as i32),
         _ => DecimalWrite::Computed,
@@ -942,7 +988,12 @@ pub(super) fn handed_up(
         .map_err(|_| ExecError::internal("a Window's column has no child index"))?;
     let results = results
         .iter()
-        .map(|column| Some((column.orig_name.clone(), column.ret_type.clone()?)))
+        .map(|column| {
+            Some((
+                column.orig_name.to_string(),
+                column.ret_type.as_deref()?.clone(),
+            ))
+        })
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| ExecError::internal("a Window's result has no type"))?;
     Ok((passed, results))
@@ -995,7 +1046,7 @@ impl std::fmt::Debug for PlannedWindow {
 /// `input`. `None`, noted why, where it stays native.
 pub(super) fn plan(
     plan: &PhysicalPlan,
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     ctx: &crate::StmtContext,
 ) -> Result<Option<PlannedWindow>, DriverError> {
     let (schema, native) = (input.schema(), input.ret_field_types());
@@ -1012,7 +1063,7 @@ pub(super) fn plan(
 impl Alone {
     fn bind(
         plan: &PhysicalPlan,
-        child: &ExecutorMeta,
+        child: &BaseExecutorV2,
         ctx: &crate::StmtContext,
     ) -> Result<Option<Self>, DriverError> {
         let native = child.ret_field_types();
@@ -1033,7 +1084,7 @@ impl Alone {
         };
         let resolved = resolved(plan, columns.schema())?;
         let handed = HandedUp::Results;
-        let Some(bound) = bind(&resolved, &output, &input, &types, handed, ctx) else {
+        let Some(bound) = bind(&resolved, &output, &input, &types, handed, ctx)? else {
             return Ok(None);
         };
         let nullable = output.iter().map(|(_, ty)| tiforth_binding::nullable(ty));
@@ -1080,7 +1131,7 @@ pub(super) fn lower(
     chain_cut: Option<&'static str>,
     child: Box<dyn Executor>,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let statement = ctx.statement_memory();
     let schema = super::tiforth_segments::executor_schema(plan)?;
@@ -1111,15 +1162,15 @@ pub(super) fn lower(
     let executor = RouteStats::default()
         .boundary(state, &statement, plan.id(), &boundary)
         .wrap(Box::new(exec));
-    state.decisions.delegated(plan, &[]);
+    state.tiforth.decisions.delegated(plan, &[]);
     if let Some(cause) = chain_cut {
-        state.decisions.segment_cut(plan, cause);
+        state.tiforth.decisions.segment_cut(plan, cause);
     }
-    Ok(state.meter(plan, executor, statement))
+    Ok(state.meter(plan, executor))
 }
 
 struct SqlWindowExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     id: i32,
     child: Box<dyn Executor>,
     alone: Alone,
@@ -1255,23 +1306,7 @@ impl Executor for SqlWindowExec {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }

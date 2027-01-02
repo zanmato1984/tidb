@@ -3,7 +3,7 @@ use super::{statement_replay, Fixture};
 use serde_json::{json, Value};
 use std::{env, fs};
 use tidb_kv::storage::TableStorage;
-use tidb_txnkv::Key;
+use tidb_kv::Key;
 
 fn bytes(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -20,12 +20,7 @@ fn hex(value: &[u8]) -> String {
 /// (`encodeFromOldRow`). Upstream Rust unistore stores it as written, so the
 /// archived Go records are converted before they reach the native store.
 fn go_unistore_row_value(key: &[u8], value: Vec<u8>) -> Vec<u8> {
-    let key = tidb_rowcodec::remove_keyspace_prefix(
-        key,
-        tidb_config_kerneltype::is_classic(),
-        tidb_intest::IN_TEST,
-        tidb_txnkv::standalone_tidb(),
-    );
+    let key = tidb_rowcodec::remove_keyspace_prefix(key);
     if !tidb_rowcodec::is_row_key(key) {
         return value;
     }
@@ -47,6 +42,7 @@ fn go_unistore_row_value(key: &[u8], value: Vec<u8>) -> Vec<u8> {
         Some(&tidb_datatype::SessionTimeZone::utc()),
         &ids,
         &datums,
+        &tidb_rowcodec::RowChecksumPolicy::None,
         &mut encoded,
     )
     .unwrap();

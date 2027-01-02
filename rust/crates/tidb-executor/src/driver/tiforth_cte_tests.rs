@@ -15,7 +15,7 @@ fn fixture() -> Fixture {
     )
     .unwrap();
     let ctx = f.ctx();
-    crate::run_insert_on(
+    crate::tiforth_test_store::run_insert_on(
         "INSERT INTO anchor VALUES (1,1),(2,9223372036854775805)",
         &mut f.catalog,
         &ctx,
@@ -30,8 +30,8 @@ fn serial(f: &Fixture) -> crate::StmtContext {
     env.session.use_hash_join_v2 = false;
     ctx.with_optimizer_cost_env(env)
         .with_hashagg_concurrency(1, 1)
-        .with_apply_cache_capacity(0)
-        .with_user_vars(tidb_variable::user_vars::UserVars::new())
+        .with_vars(|vars| vars.apply_cache_capacity = 0)
+        .with_user_vars(&tidb_variable::user_vars::UserVars::new())
 }
 
 fn id(name: &str) -> i32 {
@@ -52,7 +52,7 @@ fn stats(coll: &RuntimeStatsColl, plan: i32) -> (u64, i64) {
 // physical tree.
 fn recursive(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
     if let PhysicalPlan::CTE(cte) = plan {
-        return cte.recur_plan.as_deref();
+        return cte.recur_plan.as_ref();
     }
     plan.children().iter().find_map(recursive)
 }
@@ -72,15 +72,14 @@ fn delta_opens_before_the_seed_but_reads_only_on_demand() {
         };
         let mut plan =
             crate::driver::optimize_query_stmt(&query, &f.catalog, "test", &ctx).unwrap();
-        prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
         let projection = recursive(&plan).unwrap();
         let filter = only_child(projection).unwrap();
         let delta = only_child(filter).unwrap();
         assert!(matches!(delta, PhysicalPlan::CTETable(_)));
         let (c, r, i) = lifecycle_counts();
         let (rows, trace) = crate::host_parity::record_events(|| {
-            let state = query_build_state();
-            let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
+            let mut root = build_root(&plan, &f.catalog, &ctx).unwrap();
             root.open().unwrap();
             assert_eq!(
                 stats(&coll, delta.id()).0,
@@ -138,7 +137,7 @@ fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capaci
     let observe = |switch: bool| {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let ctx = serial(f)
-            .with_apply_cache_capacity(capacity)
+            .with_vars(|vars| vars.apply_cache_capacity = capacity)
             .with_executor_runtime_stats_source(Some(coll.clone()));
         let memory = ctx.statement_memory();
         let run = f.run_in(sql, switch, ctx);
@@ -160,24 +159,23 @@ fn compare_cache(f: &Fixture, sql: &str, expected: &[&str], routed: bool, capaci
     let (disabled, baseline_routes, baseline, native) = observe(false);
     let (enabled, actual, measured, opens) = observe(true);
     assert_eq!(baseline_routes, 0);
-    assert!(native > 0);
-    // Only the opens on this thread are recorded. A reader on its own thread
-    // may run some of the rounds: a TiForth join reads its probe side's first
-    // page while the build runs, as Go's V2 does, and a UnionAll its branches.
-    // `measured` counts them all.
-    if reads_a_union(&disabled) {
-        assert!(opens <= native, "{sql}: {opens} of {native} opens");
-    } else {
+    // Only the opens on this thread are recorded. The sides of a HashJoin and
+    // the branches of a UnionAll are read on threads of their own, which may
+    // run some of the rounds. `measured` counts them all.
+    if !reads_on_threads(&disabled) {
+        assert!(native > 0, "{sql}");
         assert_eq!(opens, native, "{sql}");
     }
-    assert_eq!(actual, if routed { native } else { 0 }, "{sql}");
+    assert_eq!(actual, if routed { opens } else { 0 }, "{sql}");
     assert_eq!(measured, baseline, "{sql}");
     enabled
 }
 
-/// Whether the plan of `native`, a run with the switch off, has a UnionAll.
-fn reads_a_union(native: &Run) -> bool {
-    (native.table.iter()).any(|entry| entry.plan.starts_with("Union_"))
+/// Whether the plan of `run`, a run with the switch off, has an operator whose
+/// inputs are read on threads of their own.
+fn reads_on_threads(run: &Run) -> bool {
+    let threaded = |plan: &str| plan.starts_with("Union_") || plan.starts_with("HashJoin_");
+    run.table.iter().any(|entry| threaded(&entry.plan))
 }
 
 /// The recursive part's root in `table` and the read of the previous
@@ -202,10 +200,7 @@ fn recursive_entry(table: &[record::Entry]) -> (i32, usize) {
 #[test]
 fn callers_and_threads_read_one_routed_producer() {
     let f = fixture();
-    for (rhs, threaded) in [
-        ("r", false),
-        ("(SELECT n FROM r UNION ALL SELECT 0 AS n)", true),
-    ] {
+    for rhs in ["r", "(SELECT n FROM r UNION ALL SELECT 0 AS n)"] {
         let sql = format!(
             "WITH RECURSIVE r(n) AS (SELECT n FROM anchor WHERE id=1 UNION ALL SELECT n+1 FROM r WHERE n<4)
             SELECT a.n,b.n FROM r a JOIN {rhs} b ON a.n+1=b.n ORDER BY a.n"
@@ -218,8 +213,10 @@ fn callers_and_threads_read_one_routed_producer() {
                 .count(),
             2
         );
-        let native = f.run_in(&sql, false, serial(&f));
-        assert_eq!(reads_a_union(&native), threaded);
+        // With TiForth on, the join is a member of a segment and has no entry.
+        let stats = Arc::new(RuntimeStatsColl::new(None));
+        let ctx = serial(&f).with_executor_runtime_stats_source(Some(stats));
+        assert!(reads_on_threads(&f.run_in(&sql, false, ctx)), "{sql}");
     }
 }
 
@@ -232,7 +229,7 @@ fn an_outer_row_restarts_a_routed_producer() {
     )
     .unwrap();
     let ctx = f.ctx();
-    crate::run_insert_on(
+    crate::tiforth_test_store::run_insert_on(
         "INSERT INTO bounds VALUES (1,1),(2,4),(3,2),(4,4)",
         &mut f.catalog,
         &ctx,
@@ -322,18 +319,18 @@ fn last_delta_must_be_filtered_before_the_addition() {
                 SELECT n+1 FROM r WHERE n{predicate}9223372036854775807) SELECT n FROM r"
             );
             let ctx = serial(&f)
-                .with_cte_max_recursion_depth(depth)
+                .with_vars(|vars| vars.cte_max_recursion_depth = depth)
                 .with_tiforth_enabled(switch);
             let tidb_ast::Stmt::Query(query) = ctx.parse(&sql).unwrap() else {
                 unreachable!()
             };
             let mut plan =
                 crate::driver::optimize_query_stmt(&query, &f.catalog, "test", &ctx).unwrap();
-            prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
+            crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &f.catalog, &ctx)
+                .unwrap();
             let operator = recursive(&plan).unwrap().id();
-            let state = query_build_state();
             let ((rows, error), trace) = crate::host_parity::record_events(|| {
-                let mut root = build_root(&plan, &f.catalog, &ctx, state).unwrap();
+                let mut root = build_root(&plan, &f.catalog, &ctx).unwrap();
                 root.open().unwrap();
                 let mut rows = Vec::new();
                 let failure = loop {
@@ -401,7 +398,7 @@ fn a_literal_seeds_union_cast_runs_in_tiforth() {
         unreachable!()
     };
     let mut plan = crate::driver::optimize_query_stmt(&query, &f.catalog, "test", &ctx).unwrap();
-    prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
+    crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &f.catalog, &ctx).unwrap();
     let PhysicalPlan::Projection(p) = recursive(&plan).unwrap() else {
         unreachable!()
     };

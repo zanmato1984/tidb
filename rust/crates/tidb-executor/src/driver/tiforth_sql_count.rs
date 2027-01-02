@@ -6,7 +6,7 @@ use super::tiforth_sql_projection::{
     inner::ReopenRounds,
     members::{
         AggregateResult, InputMembers, JoinPages, MemberFailure, MemberPipes, MiddleMembers,
-        OpenInput, OpenMembers, OpenMiddle, OpenResult, ResultMembers,
+        OpenInput, OpenMembers, OpenResult, ResultMembers,
     },
     second_row_error,
     serial::SerialRun,
@@ -16,9 +16,7 @@ use super::tiforth_sql_projection::{
     },
     FragmentMember, MemberOutput,
 };
-use super::tiforth_sql_projection::{
-    ChildChunk, ChildChunks, ChunkCap, ChunkCharge, HeldError, InputMeter,
-};
+use super::tiforth_sql_projection::{ChildChunk, ChildChunks, ChunkCap, ChunkCharge, HeldError};
 use super::tiforth_tasks::SpillKind;
 use super::*;
 use crate::ExecError;
@@ -27,8 +25,7 @@ use arrow_schema::{ArrowError, SchemaRef};
 use broken_pipeline::SharedPipeOp;
 use product::Proof;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
-use tidb_executor_internal_exec::ruv2;
+use tidb_goruntime::sync::Mutex;
 use tidb_tiforth_statement::{bind_page_reopened, ChargeFloor, ReopenReserve};
 use tiforth_memory::HostMemory;
 use tiforth_operator::{limit::Limit, ordering::OrderingError, TiForthTypes};
@@ -40,7 +37,7 @@ mod product;
 #[path = "tiforth_sorted_side.rs"]
 pub(super) mod sorted_side;
 #[path = "tiforth_spill.rs"]
-pub(in crate::driver) mod spill_io;
+pub(in crate::builder::tiforth) mod spill_io;
 #[path = "tiforth_hash_agg_binding.rs"]
 mod typed;
 pub(super) use product::native_error;
@@ -48,6 +45,7 @@ pub(super) use product::native_error;
 pub(crate) use product::pause_next_spill_seal;
 pub(super) use typed::StageDecimals;
 pub(super) use typed::StageKind;
+pub(super) use typed::{reads_null, untyped};
 
 /// Execution settings shared by the declared and nullable aggregate binds.
 #[derive(Clone, Copy)]
@@ -148,7 +146,7 @@ impl PlannedStage {
     /// executor's meta is `meta`: what a member over the native executor
     /// reads. `None` where TiForth cannot declare it, or lays a result out
     /// in another way.
-    pub(super) fn output(&self, meta: &ExecutorMeta) -> Option<MemberOutput> {
+    pub(super) fn output(&self, meta: &BaseExecutorV2) -> Option<MemberOutput> {
         if !self.kind.is_aggregate() {
             // Its pages reach that member under the names of its schema, not
             // of the columns a Projection below it computed.
@@ -197,7 +195,7 @@ fn aggregate_tasks(agg: typed::Planned<'_>, ctx: &crate::StmtContext) -> tiforth
 /// check noted.
 pub(super) fn plan_aggregate(
     agg_plan: &PhysicalPlan,
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     ctx: &crate::StmtContext,
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedStage>, DriverError> {
@@ -219,7 +217,7 @@ thread_local!(pub(super) static BOUND: std::cell::Cell<usize> = const { std::cel
 /// [`plan_aggregate`]'s binding, with GROUP_CONCAT's too.
 fn bind_plan(
     agg_plan: &PhysicalPlan,
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     ctx: &crate::StmtContext,
     member: Option<MemberOutput>,
 ) -> Result<Option<PlannedStage>, DriverError> {
@@ -233,7 +231,7 @@ fn bind_plan(
     BOUND.set(BOUND.get() + 1);
     let binding = typed::bind(
         agg,
-        &plan_schema(agg_plan)?,
+        plan_schema(agg_plan)?.as_ref(),
         input,
         member.as_ref(),
         ctx,
@@ -306,7 +304,7 @@ pub(super) fn plan_window(
         return Ok(None);
     }
     let handed = tiforth_window::HandedUp::Rows;
-    let Some(bound) = tiforth_window::bind(&resolved, &output, &input, native, handed, ctx) else {
+    let Some(bound) = tiforth_window::bind(&resolved, &output, &input, native, handed, ctx)? else {
         return Ok(None);
     };
     let types = native.iter().chain(output.iter().map(|(_, ty)| ty));
@@ -413,7 +411,7 @@ pub(super) fn lower(
     chain_cut: Option<&'static str>,
     input: SegmentInput<'_>,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
     reopen: bool,
 ) -> Result<Box<dyn Executor>, DriverError> {
     let statement = ctx.statement_memory();
@@ -481,7 +479,7 @@ pub(super) fn lower(
             None => None,
         };
         let decimals = binding.decimals.clone();
-        let own = AggregateResult::new(plan, owner, agg_meta, decimals, ctx, state);
+        let own = AggregateResult::new(plan, owner, agg_meta, decimals, state);
         result = Some((own, aggregate));
         // The native HashAgg's worker stats, when it would run parallel (#17).
         route = route.hash_agg_workers(state, plan.id(), workers);
@@ -599,20 +597,19 @@ pub(super) fn lower(
         .chain(join_plans)
         .filter(|plan| plan.id() != owner.id())
         .collect();
-    state.decisions.delegated(owner, &folded);
+    state.tiforth.decisions.delegated(owner, &folded);
     if let Some(cause) = chain_cut {
-        state.decisions.segment_cut(owner, cause);
+        state.tiforth.decisions.segment_cut(owner, cause);
     }
     // Takes the receipt.
-    Ok(state.meter(owner, executor, ctx.statement_memory()))
+    Ok(state.meter(owner, executor))
 }
 
 /// The partial and final workers of the native HashAgg `agg` stands for, when
 /// it runs parallel; the other stages have none.
 fn native_workers(agg: typed::Planned<'_>, ctx: &crate::StmtContext) -> Option<(usize, usize)> {
-    (agg.kind == StageKind::HashAgg)
-        .then(|| native_hash_agg_workers(agg.calls, ctx))
-        .flatten()
+    (agg.kind == StageKind::HashAgg && !is_unparallel_hash_agg(agg.calls, ctx))
+        .then(|| ctx.hashagg_concurrency())
 }
 
 /// The chunks of its child's rows that a native aggregate over a member takes
@@ -688,7 +685,7 @@ struct OpenStage {
     spill: Option<product::Spill>,
     /// A Sort's or a TopN's.
     sort_spill: Option<tiforth_sort::SortSpill>,
-    below: Option<OpenMiddle>,
+    below: Option<OpenInput>,
 }
 
 impl Drop for Run {
@@ -809,7 +806,7 @@ impl RunInput {
     }
 }
 
-fn lock_input(reader: &Mutex<AggRead>) -> std::sync::MutexGuard<'_, AggRead> {
+fn lock_input(reader: &Mutex<AggRead>) -> tidb_goruntime::sync::MutexGuard<'_, AggRead> {
     reader
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -823,14 +820,17 @@ fn diagnostic(statement: &crate::StatementMemory, error: impl std::fmt::Display)
 }
 
 /// How the native HashAgg at a route's position takes chunks of its child's
-/// rows (`ChildChunks`), at its `workers` (`native_hash_agg_workers`). On
+/// rows (`ChildChunks`), at its `workers` ([`native_workers`]). On
 /// its serial path (no workers): its `childResult` and its
 /// `tmpChkForSpill`, each from the pool at Open (`agg_hash_executor.rs`
 /// `init_for_unparallel_exec`, Go `initForUnparallelExec`). On its
 /// parallel path: each partial worker's chunk from the pool at Open, of no
 /// capacity (`init_for_parallel_exec`, Go `NewChunkWithCapacity(child, 0,
 /// max)`), and its fetcher's input chunks never from it (`chunk.New`).
-pub(super) fn hash_agg_chunks(workers: Option<(usize, usize)>, meta: &ExecutorMeta) -> ChildChunks {
+pub(super) fn hash_agg_chunks(
+    workers: Option<(usize, usize)>,
+    meta: &BaseExecutorV2,
+) -> ChildChunks {
     match workers {
         None => ChildChunks::at_open(ChildChunk::Pooled).holding(meta, [ChunkCap::Child]),
         Some((partial, _)) => ChildChunks::at_open(ChildChunk::First)
@@ -855,8 +855,6 @@ struct AggRead {
     _held: Vec<Chunk>,
     chunk: Option<Chunk>,
     chunk_charge: Option<ChunkCharge>,
-    // What these rows count toward while a Next waits for them.
-    meter: Option<InputMeter>,
     /// The child's Next failed.
     read_failed: bool,
 }
@@ -877,7 +875,6 @@ impl AggRead {
             _held: Vec::new(),
             chunk: None,
             chunk_charge: None,
-            meter: None,
             read_failed: false,
         }))
     }
@@ -886,14 +883,12 @@ impl AggRead {
     fn release(&mut self) {
         self.input = None;
         self.chunk = None;
-        self.meter = None;
         self.chunk_charge = None;
     }
 }
 
 impl NativeRead for AggRead {
     fn read(&mut self) -> Result<Option<Arc<RecordBatch>>, ExecError> {
-        let _next_io = ruv2::with_next_io_acc(self.meter.as_ref().and_then(InputMeter::current));
         // It has ended.
         let Some(chunk) = self.chunk.as_mut() else {
             return Ok(None);
@@ -920,7 +915,7 @@ impl NativeRead for AggRead {
             // An aggregate reads its one child.
             .page(chunk, self.boundary.inlet(0))
             .map(Some)
-            .map_err(|e| diagnostic(&self.statement, e))
+            .map_err(|e| producer_error(&self.statement, e, &[]))
     }
 }
 
@@ -944,26 +939,24 @@ fn producer_error(
 
 impl Run {
     /// The next rows of the result, at most `limit`. The first call starts a
-    /// run that chooses its tasks. `meter`: what the rows it reads count
-    /// toward.
+    /// run that chooses its tasks.
     fn next_page(
         &mut self,
         segment: &mut Segment<'_>,
         limit: NonZeroUsize,
-        meter: InputMeter,
     ) -> Result<Option<Arc<RecordBatch>>, ExecError> {
         if self.finished {
             return Ok(None);
         }
-        // Each aggregate's child hands it rows; the lowest reads the input.
-        let below = self.stages.iter_mut().rev();
-        let meter = below
+        for below in self
+            .stages
+            .iter_mut()
             .filter_map(|stage| stage.below.as_mut())
-            .fold(meter, |meter, below| below.begin_next(meter));
-        match (&mut self.input, &self.join) {
-            (RunInput::Members(input), _) => input.members.begin_next(meter),
-            (RunInput::Native(_), Some(join)) => join.begin_next(meter),
-            (RunInput::Native(reader), None) => lock_input(reader).meter = Some(meter),
+        {
+            below.members.begin_next();
+        }
+        if let RunInput::Members(input) = &mut self.input {
+            input.members.begin_next();
         }
         if let Some(open) = self.unstarted.take() {
             segment.start_by_first_pages(self, open)?;
@@ -992,7 +985,7 @@ impl Run {
         for stage in self.stages.iter_mut().rev() {
             ended |= !stage.kind.is_stream();
             if let Some(below) = stage.below.as_mut().filter(|_| ended) {
-                below.input.members.end();
+                below.members.end();
             }
         }
         if ended {
@@ -1060,7 +1053,7 @@ struct Stage {
     memory: Option<HostMemory>,
     /// A Sort's or a TopN's own, for all openings as natively.
     sort_tracker: Option<Arc<tidb_memory::Tracker>>,
-    /// The native aggregate's `DefaultVal` (`physical_builder::default_val`),
+    /// The native aggregate's `DefaultVal` (`builder::default_val`),
     /// taken from the pool when the route is built, as native takes it when
     /// the executor is built, and held as long. The run answers the default
     /// row itself.
@@ -1209,7 +1202,7 @@ impl Stage {
 }
 
 struct SqlCountExec {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     input: AggInput,
     /// The join or UnionAll the segment starts with, whose rows the lowest
     /// aggregate, or the members below it, read in its run.
@@ -1448,7 +1441,7 @@ impl SqlCountExec {
     fn open_sides(
         &mut self,
         memories: &[StageMemory],
-    ) -> Result<(RunInput, Vec<Option<OpenMiddle>>, Option<OpenResult>), ExecError> {
+    ) -> Result<(RunInput, Vec<Option<OpenInput>>, Option<OpenResult>), ExecError> {
         if let Some(join) = &mut self.join {
             join.open()?;
         }
@@ -1499,16 +1492,12 @@ impl SqlCountExec {
                 let mut below = None;
                 if let Some(members) = &mut stage.below {
                     let mut open = members.open(&taken.memory)?;
-                    open.input.charge_chunk(taken.chunk_charge());
+                    open.charge_chunk(taken.chunk_charge());
                     below = Some(open);
                 }
                 opened.push(below);
             }
-            let result = self
-                .result
-                .as_mut()
-                .map(|result| result.open(Arc::default()))
-                .transpose()?;
+            let result = self.result.as_mut().map(ResultMembers::open).transpose()?;
             Ok::<_, ExecError>((opened, result))
         };
         match open_rest() {
@@ -1630,10 +1619,8 @@ impl Executor for SqlCountExec {
         });
         let joined = match (&mut self.join, &round) {
             (Some(join), Some((_, host))) => Some(match &run_input {
-                RunInput::Members(members) => {
-                    join.feed(host, members.pages.clone(), members.lowest_meter())
-                }
-                RunInput::Native(_) => join.feed(host, self.stages[0].binding.schema.clone(), None),
+                RunInput::Members(members) => join.feed(host, members.pages.clone()),
+                RunInput::Native(_) => join.feed(host, self.stages[0].binding.schema.clone()),
             }),
             _ => None,
         };
@@ -1668,7 +1655,7 @@ impl Executor for SqlCountExec {
         let mut windows = Vec::new();
         for ((stage, taken), mut below) in self.stages.iter().zip(memories).zip(below) {
             let input = match &mut below {
-                Some(below) => pipes(&mut below.input.members),
+                Some(below) => pipes(&mut below.members),
                 None => lowest.take().unwrap_or_default(),
             };
             let values = stage.binding.values.as_ref().map(|values| {
@@ -1764,8 +1751,8 @@ impl Executor for SqlCountExec {
             serial: &mut self.serial,
         };
         if let (Some(result), Some(mut open)) = (&self.result, run.result.take()) {
-            let filled = result.next(&mut open, req, |limit, meter| {
-                run.next_page(&mut segment, limit, meter).map_err(|error| {
+            let filled = result.next(&mut open, req, |limit| {
+                run.next_page(&mut segment, limit).map_err(|error| {
                     // A HashAgg's input has ended before its first row.
                     let read_failed = run.streams() && run.input.read_failed();
                     (error, read_failed)
@@ -1794,7 +1781,7 @@ impl Executor for SqlCountExec {
         // page can hold fewer rows: a StreamAgg's are small, and each merge
         // task of a HashAgg ends with what it has left.
         let Some(ctx) = &self.stream else {
-            let read = |demand| run.next_page(&mut segment, demand, InputMeter::of_next());
+            let read = |demand| run.next_page(&mut segment, demand);
             return fill_aggregate_chunk(req, limit, read, write);
         };
         run.held.release(ctx);
@@ -1802,7 +1789,7 @@ impl Executor for SqlCountExec {
         let mut failed = None;
         let read = |demand| {
             let reported = ctx.warning_count();
-            run.next_page(&mut segment, demand, InputMeter::of_next())
+            run.next_page(&mut segment, demand)
                 .inspect_err(|_| failed = Some(reported))
         };
         let mut result = fill_aggregate_chunk(req, limit, read, write);
@@ -1849,20 +1836,8 @@ impl Executor for SqlCountExec {
         joined.and(closed)
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -1883,8 +1858,9 @@ mod tiforth_time_zone {
 
     #[test]
     fn timestamp_keys_use_the_session_rules_at_each_instant() {
-        let ctx = crate::StmtContext::for_query()
-            .with_time_zone(SessionTimeZone::Named(chrono_tz::America::New_York));
+        let ctx = crate::StmtContext::for_query().with_time_zone(SessionTimeZone::Named(
+            tidb_go_zoneinfo::Location::load("America/New_York").unwrap(),
+        ));
         let zone = AggregateSettings::for_groups(&ctx, &[key(FieldTypeCode::Timestamp)])
             .unwrap()
             .time_zone;
@@ -1904,7 +1880,7 @@ mod tiforth_time_zone {
     fn only_timestamp_keys_require_a_valid_offset() {
         let context = |name: &str, offset_secs| {
             crate::StmtContext::for_query().with_time_zone(SessionTimeZone::Fixed {
-                name: name.to_owned(),
+                name: name.to_owned().into(),
                 offset_secs,
             })
         };

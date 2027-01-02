@@ -162,7 +162,11 @@ impl StatementMemory {
 
     /// Embedded clients may run a statement without the node's config loader.
     pub fn check_tiforth_config(&self) -> Result<(), String> {
-        self.tiforth.enabled.as_ref().map(|_| ()).map_err(Clone::clone)
+        self.tiforth
+            .enabled
+            .as_ref()
+            .map(|_| ())
+            .map_err(Clone::clone)
     }
 
     /// The host switch, including when no operator is eligible on this plan.
@@ -175,9 +179,10 @@ impl StatementMemory {
     /// compares both engines in one process.
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
-    pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
-        Arc::make_mut(&mut self.0).tiforth.enabled = Ok(enabled);
-        self
+    pub fn with_tiforth_enabled(self, enabled: bool) -> Self {
+        let mut parts = self.into_parts();
+        Arc::make_mut(&mut parts).tiforth.enabled = Ok(enabled);
+        Self::from_parts(parts)
     }
 
     /// Capture this specific statement. A block holds the account, not a
@@ -207,8 +212,8 @@ mod tests {
     use super::*;
     use crate::mem_quota::StatementMemory;
     use std::sync::mpsc;
-    use tidb_vardef::OomAction;
     use std::time::Duration;
+    use tidb_vardef::OomAction;
 
     const WAIT: Duration = Duration::from_secs(10);
     // Long enough for a waiting thread to have got past an unheld gate.

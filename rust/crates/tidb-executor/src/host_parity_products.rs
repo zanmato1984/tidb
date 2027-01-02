@@ -18,14 +18,8 @@ fn fetch_traced(
         panic!("expected a SELECT");
     };
     let (rows, events) = record_events(|| {
-        let mut rs = driver::open_query_meta_stmt_with_physical(
-            &query,
-            None,
-            &fixture.catalog,
-            "test",
-            &ctx,
-        )
-        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
         let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
         let mut rows = Vec::new();
         let mut batch = rs.new_chunk();
@@ -89,7 +83,7 @@ fn fetch_traced(
 // A result scale of zero makes the otherwise hidden fractional digit
 // distinguish the exact i128 path from the rounded nine-word path.
 fn check_i128_boundary() {
-    use tiforth_types::{DecimalIntermediate, DecimalProductStorage};
+    use tiforth_types::DecimalIntermediate;
     let one = DecimalIntermediate::from_words(false, 1, 0, 0, [1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
     for sign in ["", "-"] {
         for (tenths, retained) in [(7, 700_000_000), (8, 0)] {
@@ -99,9 +93,9 @@ fn check_i128_boundary() {
             let mut raw = value.to_raw_bytes();
             raw[2] = 0;
             let native = Decimal::from_my_decimal(&MyDecimal::from_raw_bytes(raw).unwrap());
-            let (oracle, warning) = native.mul_mysql(&Decimal::from_literal("1"));
+            let (oracle, warning) = native.decimal_mul(&Decimal::from_literal("1"));
             assert_eq!(warning, None);
-            let expected = oracle.to_chunk_my_decimal_lossy().to_raw_bytes();
+            let expected = oracle.to_my_decimal().to_raw_bytes();
             let words = raw[4..].as_chunks::<4>().0;
             let left = DecimalIntermediate::from_words(
                 raw[3] != 0,
@@ -111,9 +105,7 @@ fn check_i128_boundary() {
                 std::array::from_fn(|i| u32::from_ne_bytes(words[i])),
             )
             .unwrap();
-            let product = left
-                .multiply_words_with_storage(one, DecimalProductStorage::MulMysql)
-                .unwrap();
+            let product = left.multiply_words(one).unwrap();
             let (neg, integer, fraction, result, limbs) = product.words().unwrap();
             let mut got = [0; 40];
             got[..4].copy_from_slice(&[integer, fraction, result, u8::from(neg)]);
@@ -169,11 +161,11 @@ fn product_and_civil_outputs() {
             (half.clone(), half)
         };
         let (native, warning) =
-            Decimal::from_literal(&left).mul_mysql(&Decimal::from_literal(&right));
+            Decimal::from_literal(&left).decimal_mul(&Decimal::from_literal(&right));
         assert_eq!(warning, None);
         assert_eq!(
             row["chunk"],
-            json!(native.to_chunk_my_decimal_lossy().to_raw_bytes().to_vec()),
+            json!(native.to_my_decimal().to_raw_bytes().to_vec()),
             "{sql}"
         );
         report[format!("{expr} where")] = output;
@@ -258,7 +250,7 @@ fn product_and_civil_outputs() {
         if matches!(expr, "p*p" | "s/t*t") {
             // R11/R32 still prevent the complete SQL plan. Feed the
             // actual projection cell to both group-result writers.
-            let grouped = driver::physical_builder::check_first_row_product(raw);
+            let grouped = crate::builder::tiforth::check_first_row_product(raw);
             assert_eq!(&grouped[1..3], &[visible, visible], "{sql}");
             report[format!("first_row({expr})")] = json!(grouped.to_vec());
         }
@@ -272,13 +264,9 @@ fn product_and_civil_outputs() {
             // A SQL +0 parent prevents child takeover. Feed the actual
             // projection cell to the native addition kernel instead.
             let returned = Decimal::from_my_decimal(&MyDecimal::from_raw_bytes(raw).unwrap());
-            let (added, warning) = returned.add_mysql(&Decimal::from_literal("0"));
+            let (added, warning) = returned.decimal_add(&Decimal::from_literal("0"));
             assert_eq!(warning, None);
-            assert_eq!(
-                raw,
-                added.to_chunk_my_decimal_lossy().to_raw_bytes(),
-                "{sql}"
-            );
+            assert_eq!(raw, added.to_my_decimal().to_raw_bytes(), "{sql}");
         }
         report[expr] = output;
     }
@@ -576,8 +564,9 @@ fn product_keys_have_thirty_fraction_digits() {
 fn an_expression_computed_twice_is_equal_to_itself() {
     let mut fixture = Fixture::new();
     fixture.setup(&json!({"setup":[
-        "CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(38,18), qty DECIMAL(38,18))",
-        "INSERT INTO t VALUES (1,1.234567890123456789,2.000000000000000001),(2,3.141592653589793238,1.000000000000000007),(3,10.5,2.0),(4,2.718281828459045235,1.414213562373095049)"
+        // `total` is the product, rounded to the 30 digits a column can hold.
+        "CREATE TABLE t (id INT PRIMARY KEY, price DECIMAL(38,18), qty DECIMAL(38,18), total DECIMAL(65,30), KEY (total))",
+        "INSERT INTO t VALUES (1,1.234567890123456789,2.000000000000000001,2.469135780246913579234567890123),(2,3.141592653589793238,1.000000000000000007,3.141592653589793259991148575129),(3,10.5,2.0,21),(4,2.718281828459045235,1.414213562373095049,3.844231028159116824893214146446)"
     ]}));
     let enabled = (fixture.ctx(&Value::Null).statement_memory()).tiforth_enabled();
     let check = |sql: &str, expected: Value| {
@@ -599,7 +588,8 @@ fn an_expression_computed_twice_is_equal_to_itself() {
         "price*id",
         "-price*qty",
         "IF(id>1,price*qty,price)",
-        "CAST(price*qty AS DECIMAL(65,30))",
+        // A CAST of `price*qty` cuts digits and warns.
+        "CAST(price*id AS DECIMAL(65,30))",
         "COALESCE(price*qty,0)",
         "price*qty*100000000",
     ] {
@@ -618,8 +608,8 @@ fn an_expression_computed_twice_is_equal_to_itself() {
             );
         }
         // A native join refuses a key with more than 30 fraction digits, which
-        // a quotient has.
-        if !enabled && expr.contains('/') {
+        // a quotient and the product of the two columns have.
+        if !enabled && (expr.contains('/') || expr.contains("price*qty")) {
             continue;
         }
         check(
@@ -676,12 +666,91 @@ fn an_expression_computed_twice_is_equal_to_itself() {
                 .collect::<Vec<_>>()),
         );
     }
-    for hint in ["HASH_JOIN(a, b)", "MERGE_JOIN(a, b)", "INL_HASH_JOIN(b)"] {
+    // A native join refuses such keys, cuts them or drops their rows.
+    if !enabled {
+        return;
+    }
+    for hint in [
+        "HASH_JOIN(a, b)",
+        "MERGE_JOIN(a, b)",
+        "INL_HASH_JOIN(b)",
+        "INL_JOIN(b)",
+    ] {
+        // The index join looks up by `id`, or by the stored product.
+        for on in [
+            "a.id = b.id AND a.price*a.qty = b.price*b.qty",
+            "a.id = b.id AND a.price/7 = b.price/7",
+            "a.id = b.id AND a.qty/a.price = b.qty/b.price",
+            "a.id = b.id AND a.total = b.price*b.qty",
+            "a.price*a.qty = b.total",
+        ] {
+            check(
+                &format!("SELECT /*+ {hint} */ a.id FROM t a JOIN t b ON {on} ORDER BY a.id"),
+                ids(4),
+            );
+        }
+    }
+}
+
+/// A product has up to 36 fraction digits while it is computed. One that the
+/// native engine computes and one that TiForth computes agree in all of them,
+/// whichever of the two engines compares them.
+#[test]
+fn a_native_product_is_equal_to_a_tiforth_one_past_thirty_digits() {
+    let mut fixture = Fixture::new();
+    fixture.setup(&json!({"setup":[
+        "CREATE TABLE t (id INT PRIMARY KEY, p DECIMAL(38,18), q DECIMAL(38,18))",
+        "INSERT INTO t VALUES (1,1.234567890123456789,2.000000000000000001),(2,-3.141592653589793238,1.000000000000000007),(3,0.000000000000000999,0.000000000000000999),(4,2.718281828459045235,1.414213562373095049)"
+    ]}));
+    let enabled = (fixture.ctx(&Value::Null).statement_memory()).tiforth_enabled();
+    // TiForth has no LIKE, so the Projection that computes one is native.
+    let native = "(SELECT id, p, q, p*q AS v, id LIKE '%' AS l FROM t ORDER BY id LIMIT 10)";
+    let tiforth = "(SELECT id, p, q, p*q AS v, id > 0 AS l FROM t ORDER BY id LIMIT 10)";
+    // `projected`: a TiForth Projection computes a product. Otherwise only the
+    // Selection does, which records no list of its functions.
+    let check = |sql: &str, projected: bool| {
+        let ctx = fixture.ctx(&Value::Null);
+        let mut rows = Vec::new();
+        let (result, events) = record_events(|| {
+            let (names, chunks) = (&mut Vec::new(), &mut Vec::new());
+            collect_query(sql, &fixture, &ctx, false, names, &mut rows, chunks)
+        });
+        result.unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert_eq!(json!(rows), json!([[4]]), "{sql}: {events:?}");
+        let products = events.iter().filter(|event| {
+            event.starts_with("TiForth SQL bound ") && event.contains("MultiplyDecimal")
+        });
+        let expected = usize::from(enabled && projected);
+        assert_eq!(products.count(), expected, "{sql}: {events:?}");
+        let selection = |event: &String| event.contains(" Selection tiforth");
+        assert!(
+            projected || events.iter().any(selection) == enabled,
+            "{sql}: {events:?}"
+        );
+    };
+    // The products differ from what SQL shows of them.
+    check(
+        &format!("SELECT COUNT(*) FROM {tiforth} x WHERE v <> CAST(v AS DECIMAL(65,30)) AND l"),
+        true,
+    );
+    check(
+        &format!("SELECT COUNT(*) FROM {native} x WHERE v = p*q AND l"),
+        false,
+    );
+    check(
+        &format!("SELECT COUNT(*) FROM {tiforth} x WHERE v = p*q AND id LIKE '%'"),
+        true,
+    );
+    // A native hash join refuses such keys.
+    if !enabled {
+        return;
+    }
+    for build in ["a", "b"] {
         check(
-            &format!(
-                "SELECT /*+ {hint} */ a.id FROM t a JOIN t b ON a.id = b.id AND a.price*a.qty = b.price*b.qty ORDER BY a.id"
+        &format!(
+            "SELECT /*+ HASH_JOIN_BUILD({build}) */ COUNT(*) FROM {native} a JOIN {tiforth} b ON a.v = b.v WHERE a.l AND b.l"
             ),
-            ids(4),
+            true,
         );
     }
 }

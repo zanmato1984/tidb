@@ -370,8 +370,10 @@ fn a_stored_key_joins_a_computed_one() {
             &["2", "4", "5"],
             &["1", "3", "6"],
         ),
-        // 0.33333333 is not 1 / 3, which has a ninth digit. As the argument
-        // of IN, whose values are made distinct first, it is.
+        // 0.33333333 is not 1 / 3, which has a ninth digit. Go 455ad14a and
+        // MySQL 8.4.8 return row 3 for IN. Row 3 is not met here: Go makes the
+        // quotients distinct before the join, which rounds them to 8 digits,
+        // and this planner joins first and makes `l.id` distinct after it.
         (
             "s8",
             "d / 3 q FROM r",
@@ -381,7 +383,7 @@ fn a_stored_key_joins_a_computed_one() {
                 "5 3 0.00000000 0.00000000",
                 "6 7 3.33330000 3.33330000",
             ],
-            &["1", "3", "4", "5", "6"],
+            &["1", "4", "5", "6"],
             &["2", "3"],
         ),
         (
@@ -424,5 +426,10 @@ fn a_stored_key_joins_a_computed_one() {
                 assert_eq!(rows, expected, "{sql} on {tasks}");
             }
         }
+        // Made distinct before the join, the quotients have 8 digits.
+        let sql = "SELECT id FROM l WHERE s8 IN (SELECT DISTINCT d / 3 FROM r)";
+        let mut rows = read(&mut session, sql, &[]);
+        rows.sort();
+        assert_eq!(rows, ["1", "3", "4", "5", "6"], "{sql} on {tasks}");
     }
 }

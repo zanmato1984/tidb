@@ -7,19 +7,23 @@ use crate::{
     expression::Expression,
     Columns,
 };
+use chrono::{Offset, TimeZone};
 use std::{
     borrow::Cow,
     collections::HashMap,
     fmt,
-    sync::{Arc, LazyLock, RwLock},
+    sync::{Arc, LazyLock},
 };
 use tidb_datatype::{
-    Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone, TimeType,
+    Datum, FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, SessionTimeZone, Time, TimeType,
 };
+use tidb_exprctx::EvalError;
+use tidb_go_zoneinfo::Location;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_proto::tipb::ScalarFuncSig;
 use tiforth_expression::{BoundExpression, ExpressionError, RuntimeInputKind};
 use tiforth_functions::{
-    cast::CivilTimeZone,
+    cast::{CivilTimeZone, ZoneRules},
     scalar::{
         BoundCall, CallOptions, FunctionRegistry, FunctionRequirements, GroupingMarks,
         GroupingMode, RegistryError, ResultType, Scalar, ScalarFunction, SessionCapabilities,
@@ -52,16 +56,46 @@ pub const TIDB_CARRIERS: CarrierSupport = CarrierSupport::new(
     DecimalCarrier::Fitted,
 );
 
+/// A named zone, or the process's own, with the rules native operators read.
+#[derive(Debug)]
+struct HostRules(Option<Location>);
+
+impl ZoneRules for HostRules {
+    fn offset_at(&self, utc: i64) -> i32 {
+        let utc = chrono::DateTime::from_timestamp(utc, 0).expect("the second of a date");
+        let utc = utc.naive_utc();
+        match self.0 {
+            Some(zone) => zone.offset_from_utc_datetime(&utc).fix(),
+            None => chrono::Local.offset_from_utc_datetime(&utc).fix(),
+        }
+        .local_minus_utc()
+    }
+}
+
+/// The one [`HostRules`] of a zone: bound plans compare zones by it.
+fn host_zone(zone: Option<Location>) -> CivilTimeZone {
+    static ZONES: LazyLock<RwLock<HashMap<Option<Location>, &'static HostRules>>> =
+        LazyLock::new(Default::default);
+    if let Some(rules) = ZONES.read().unwrap().get(&zone) {
+        return CivilTimeZone::host(*rules);
+    }
+    let mut zones = ZONES.write().unwrap();
+    let rules = zones
+        .entry(zone)
+        .or_insert_with(|| Box::leak(Box::new(HostRules(zone))));
+    CivilTimeZone::host(*rules)
+}
+
 /// Resolve the session zone before taking ownership of native operands.
 /// Keep historical and daylight-saving rules for named and local zones.
 /// An invalid fixed offset reports its original session name.
 pub fn execution_zone(zone: SessionTimeZone) -> Result<CivilTimeZone, String> {
     match zone {
         SessionTimeZone::Fixed { name, offset_secs } => {
-            CivilTimeZone::fixed(offset_secs).ok_or(name)
+            CivilTimeZone::fixed(offset_secs).ok_or_else(|| name.into_owned())
         }
-        SessionTimeZone::Named(zone) => Ok(CivilTimeZone::Named(zone)),
-        SessionTimeZone::Local => Ok(CivilTimeZone::Local),
+        SessionTimeZone::Named(zone) => Ok(host_zone(Some(zone))),
+        SessionTimeZone::Local => Ok(host_zone(None)),
     }
 }
 
@@ -77,12 +111,33 @@ fn collate(name: &str) -> i32 {
     }
 }
 
-/// TiDB's field declaration as the plan states it, in the form every host
-/// passes to the shared binding.
+/// The type of the cells of a column declared `ty`. A column of the type NULL
+/// can hold values: `SELECT 1, NULL UNION ALL SELECT n + 1, n` declares a
+/// recursive CTE's column by its seed, and the recursion writes into it. Such
+/// a column is a nullable binary string wherever TiForth reads or writes it.
+/// Only a constant NULL, and a cell of an outer row, which Go reads as NULL
+/// (`chunk.Row.GetDatum`), keep the type NULL.
+pub fn column_declaration(ty: &FieldType) -> &FieldType {
+    static UNTYPED: LazyLock<FieldType> = LazyLock::new(|| {
+        FieldType::new(FieldTypeCode::VarString).with_collation(tidb_charset::Collation::Binary)
+    });
+    match ty.code() {
+        FieldTypeCode::Null => &UNTYPED,
+        _ => ty,
+    }
+}
+
+/// TiDB's field declaration of a column or a call's result, in the form every
+/// host passes to the shared binding.
+pub fn wire(ty: &FieldType) -> WireField<'_> {
+    wire_constant_type(column_declaration(ty))
+}
+
+/// TiDB's field declaration as the plan states it, [`wire`]'s for a constant.
 ///
 /// A TINYINT merged from a YEAR is a SMALLINT there, which holds the YEAR, and a
 /// signed integer with the values of an UNSIGNED one a BIGINT.
-pub fn wire(ty: &FieldType) -> WireField<'_> {
+fn wire_constant_type(ty: &FieldType) -> WireField<'_> {
     let mut field = WireField {
         ty: wire_field(ty),
         collate: collate(ty.collation_name()),
@@ -136,7 +191,12 @@ pub fn wire_field(ty: &FieldType) -> WireFieldType {
 /// BIGINT (`CAST(d AS YEAR)` over a DATE is 20240229), and a chunk stores all
 /// of it. Only the YEAR of a table is UNSIGNED, and it fits 16 bits.
 pub fn evaluated(ty: &FieldType) -> WireField<'_> {
-    let mut field = wire(ty);
+    evaluated_constant(column_declaration(ty))
+}
+
+/// [`evaluated`] for a constant.
+fn evaluated_constant(ty: &FieldType) -> WireField<'_> {
+    let mut field = wire_constant_type(ty);
     if ty.code() == FieldTypeCode::Year && !ty.is_unsigned() {
         field.ty.code = i32::from(FieldTypeCode::LongLong.mysql_type());
         field.ty.flen = 20;
@@ -239,13 +299,28 @@ pub fn time_kind(kind: TimeType, fsp: u8) -> SqlKind {
     }
 }
 
+/// `Time.ToPackedUint` of `time`, the value TiForth takes of it.
+///
+/// # Errors
+///
+/// 1292 past the year 9999, the last one of a DATETIME in MySQL and TiForth:
+/// native's CONVERT_TZ goes on to the year 10000.
+pub fn packed_civil(time: &Time) -> Result<u64, EvalError> {
+    if time.core_time().year() > 9999 {
+        let message = format!("Incorrect datetime value: '{time}'");
+        return Err(EvalError::TruncatedWrongValue(message));
+    }
+    time.to_packed_uint()
+        .map_err(|error| EvalError::Raw(format!("{error:?}")))
+}
+
 /// `value` as the shared rule for constants reads it ([`WireConstant`]).
 /// `encoded` takes the bytes of a JSON or a VECTOR.
 fn wire_constant<'a>(
     value: &'a Datum,
     encoded: &'a mut Vec<u8>,
-) -> Result<WireConstant<'a>, String> {
-    let invalid = |error: &dyn fmt::Debug| format!("constant {value:?}: {error:?}");
+) -> Result<WireConstant<'a>, EvalError> {
+    let invalid = |error: &dyn fmt::Debug| EvalError::Raw(format!("constant {value:?}: {error:?}"));
     Ok(match value {
         Datum::Null => WireConstant::Null,
         Datum::Int(value) => WireConstant::Int64(*value),
@@ -253,14 +328,14 @@ fn wire_constant<'a>(
         Datum::Float32(value) => WireConstant::Float32(*value),
         Datum::Real(value) => WireConstant::Float64(*value),
         Datum::Decimal(decimal) => WireConstant::Decimal(
-            decimal_words(&decimal.to_chunk_my_decimal_lossy()).map_err(|error| invalid(&error))?,
+            decimal_words(&decimal.to_my_decimal()).map_err(|error| invalid(&error))?,
         ),
         Datum::String(text) => WireConstant::Bytes(text.bytes()),
         Datum::Bytes(bytes) => WireConstant::Bytes(bytes),
         Datum::BinaryLiteral(bytes) => WireConstant::Bytes(bytes.as_bytes()),
         Datum::Bit(bytes) => WireConstant::Bit(bytes.as_bytes()),
         Datum::Time(time) => WireConstant::TypedTime {
-            packed: time.to_packed_uint().map_err(|error| invalid(&error))?,
+            packed: packed_civil(time)?,
             kind: time_kind(time.kind(), time.fsp()),
         },
         Datum::Duration(duration) => WireConstant::Duration(duration.nanoseconds()),
@@ -286,33 +361,50 @@ fn wire_constant<'a>(
     })
 }
 
+/// An error that no plan leads to: an internal one (1105) with this text.
+fn malformed(error: impl fmt::Display) -> EvalError {
+    EvalError::Raw(error.to_string())
+}
+
 /// The value Go evaluates for `value` declared `ty`, and its type.
-pub fn constant_value(value: &Datum, ty: &FieldType) -> Result<(SqlType, Scalar<'static>), String> {
+pub fn constant_value(
+    value: &Datum,
+    ty: &FieldType,
+) -> Result<(SqlType, Scalar<'static>), EvalError> {
     let mut encoded = Vec::new();
     wire_constant(value, &mut encoded)?
-        .value(&evaluated(ty))
-        .map_err(|error| error.to_string())
+        .value(&evaluated_constant(ty))
+        .map_err(malformed)
 }
 
 /// The literal of `value` declared `ty`.
-fn literal(value: &Datum, ty: &FieldType) -> Result<BoundExpression, String> {
+fn literal(value: &Datum, ty: &FieldType) -> Result<BoundExpression, EvalError> {
     let mut encoded = Vec::new();
     wire_constant(value, &mut encoded)?
-        .bind(&evaluated(ty))
-        .map_err(|error| error.to_string())
+        .bind(&evaluated_constant(ty))
+        .map_err(malformed)
 }
 
 /// What a runtime input of a binding is: the type and the nullability of its
 /// values, and their layout.
 pub type InputType = (ResultType, PhysicalLayout);
 
+/// The value this execution has of `constant`.
+fn value_of(constant: &Constant) -> Result<&Datum, EvalError> {
+    use crate::eval_error_sql::EvalErrorSql as _;
+
+    constant
+        .stored()
+        .map_err(|error| malformed(error.to_sql_error().message))
+}
+
 /// The input that `value` declared `ty` is; only NULL is nullable.
-fn constant_type(value: &Datum, ty: &FieldType) -> Result<InputType, String> {
+fn constant_type(value: &Datum, ty: &FieldType) -> Result<InputType, EvalError> {
     let (sql_type, scalar) = match value {
         // The bytes of a string are not copied for its type.
         Datum::String(_) | Datum::Bytes(_) | Datum::BinaryLiteral(_) => WireConstant::Bytes(&[])
-            .value(&wire(ty))
-            .map_err(|error| error.to_string())?,
+            .value(&wire_constant_type(ty))
+            .map_err(malformed)?,
         _ => constant_value(value, ty)?,
     };
     let nullable = scalar.is_null();
@@ -324,21 +416,23 @@ pub fn input_value(
     value: &Datum,
     ty: &FieldType,
     (input, layout): InputType,
-) -> Result<Scalar<'static>, String> {
+) -> Result<Scalar<'static>, EvalError> {
     let (sql_type, scalar) = constant_value(value, ty)?;
     if sql_type != input.sql_type || (scalar.is_null() && !input.nullable) {
         let bound = input.sql_type.kind;
-        return Err(format!("{value:?} is no value of its input {bound:?}"));
+        return Err(malformed(format!(
+            "{value:?} is no value of its input {bound:?}"
+        )));
     }
     scalar
         .into_physical_layout(layout)
-        .map_err(|error| format!("{value:?}: {error:?}"))
+        .map_err(|error| malformed(format!("{value:?}: {error:?}")))
 }
 
 /// The input that cells declared `ty` are, `value` among them. A cell can be
 /// NULL and is read as a constant, so a FLOAT is a DOUBLE, and a DECIMAL has
 /// every digit of the cell.
-pub fn cell_type(value: &Datum, ty: &FieldType) -> Result<InputType, String> {
+pub fn cell_type(value: &Datum, ty: &FieldType) -> Result<InputType, EvalError> {
     let (mut input, _) = constant_type(value, ty)?;
     input.nullable = true;
     let layout = match input.sql_type.kind {
@@ -442,7 +536,7 @@ pub enum PlanRule {
 #[derive(Clone, Debug)]
 pub enum Refusal {
     /// A constant of the node has no value of its declared type.
-    Constant(Site, String),
+    Constant(Site, EvalError),
     /// The declared field type has no shared SQL mapping.
     FieldType(Site),
     /// A column is not the matching reader slot.
@@ -553,7 +647,8 @@ impl fmt::Display for Refusal {
             write!(f, " error={:?}", error.to_string())?;
         }
         if let Self::Constant(_, error) = self {
-            write!(f, " error={error:?}")?;
+            use crate::eval_error_sql::EvalErrorSql as _;
+            write!(f, " error={:?}", error.to_sql_error().message)?;
         }
         Ok(())
     }
@@ -568,7 +663,7 @@ pub enum PlanRefusal {
     /// A host check declined to offer the call.
     Host(PlanRule),
     /// A constant operand has no value of its declared type.
-    Constant(String),
+    Constant(EvalError),
 }
 
 impl From<PlanRule> for PlanRefusal {
@@ -620,10 +715,12 @@ pub(crate) struct OperandText {
 
 impl OperandText {
     fn render(&self) -> Option<String> {
-        let parameters = self
-            .marked
-            .as_ref()
-            .and_then(|marked| Some((marked, PARAMETER_VALUES.with_borrow(Clone::clone)?)));
+        let parameters = self.marked.as_ref().and_then(|marked| {
+            Some((
+                marked,
+                PARAMETER_VALUES.with(|values| values.borrow().clone())?,
+            ))
+        });
         match &parameters {
             Some((marked, values)) => self.text(marked, &tidb_exprctx::PlanCacheParams(values)),
             None => self.text(&self.operands, &crate::NoColumns),
@@ -631,7 +728,9 @@ impl OperandText {
     }
 
     fn text(&self, [left, right]: &[Expression; 2], values: &dyn Columns) -> Option<String> {
-        let style = crate::explain::ExpressionTextStyle::ErrorText;
+        let style = crate::explain::ExpressionTextStyle::StringWithCtx(
+            crate::explain::RedactionMode::Disabled,
+        );
         let text = |operand| {
             crate::explain::physical_expression_text_with_columns(values, operand, &[], style)
         };
@@ -639,13 +738,13 @@ impl OperandText {
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     /// Set inside [`with_parameter_values`].
     static PARAMETER_VALUES: std::cell::RefCell<Option<Arc<[Datum]>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Runs `deliver`, which renders a condition's text on this thread, for the
+/// Runs `deliver`, which renders a condition's text on this goroutine, for the
 /// execution whose parameters have `values`, by marker order: Go's overflow
 /// text names the value the failing execution read (`Constant.StringWithCtx`).
 /// Without it a text names the values its call was planned with.
@@ -653,10 +752,10 @@ pub fn with_parameter_values<T>(values: Option<&Arc<[Datum]>>, deliver: impl FnO
     struct Restore(Option<Arc<[Datum]>>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            PARAMETER_VALUES.set(self.0.take());
+            PARAMETER_VALUES.with(|values| values.replace(self.0.take()));
         }
     }
-    let _restore = Restore(PARAMETER_VALUES.replace(values.cloned()));
+    let _restore = Restore(PARAMETER_VALUES.with(|outer| outer.replace(values.cloned())));
     deliver()
 }
 
@@ -855,7 +954,7 @@ enum Attempt {
 /// call over a parameter has a binding for each set of types its values
 /// give, at most [`EXECUTION_BINDINGS`]; past that it binds each time.
 #[derive(Default)]
-pub(crate) struct ExecutionBindings(std::sync::Mutex<Vec<(BindingInput, BindingOutcome)>>);
+pub(crate) struct ExecutionBindings(Mutex<Vec<(BindingInput, BindingOutcome)>>);
 
 type BindingOutcome = Result<BoundCall, PlanRefusal>;
 
@@ -952,8 +1051,7 @@ impl BindingInput {
 /// [`plan_for_execution`] planned, its parameters rendered by their values,
 /// and the thread that planned it.
 #[cfg(any(test, feature = "tiforth-plan-check"))]
-static EXECUTION_PLANS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
-    std::sync::Mutex::new(Vec::new());
+static EXECUTION_PLANS: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
 
 /// The calls planned for an execution so far in this process, by their
 /// text: a test counts how often one execution plans each (#refine:#172).
@@ -967,7 +1065,7 @@ pub fn execution_plans() -> Vec<String> {
 /// Test builds with the built-plan check: the text of each call
 /// [`plan_for_execution`] served from an earlier execution's binding.
 #[cfg(any(test, feature = "tiforth-plan-check"))]
-static EXECUTION_REUSES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static EXECUTION_REUSES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The calls an execution reused an earlier binding for so far in this
 /// process, by their text: with [`execution_plans`], a test counts that one
@@ -994,13 +1092,14 @@ fn carries_marker(expr: &Expression) -> bool {
 /// wider DECIMAL serves a narrower value (`checkTypesCompatibility4PC`).
 /// The same holds for a parameter an executor's copy detached
 /// ([`Expression::detach_parameter_markers`]), at a root or not; any other
-/// constant has its declared type.
+/// constant has its declared type, but for the DECIMAL of a folded call over a
+/// parameter ([`Constant::typed_by_value`]).
 fn parameter_type(c: &Constant) -> Option<FieldType> {
-    if c.param_marker.is_none() && !c.detached_parameter {
+    if !c.typed_by_value() {
         return None;
     }
     let ty = tidb_datatype::infer_param_type_from_datum(&c.value);
-    (c.ret_type.as_ref().and_then(field_type) != field_type(&ty)).then_some(ty)
+    (c.ret_type.as_deref().and_then(field_type) != field_type(&ty)).then_some(ty)
 }
 
 /// Whether `c` is a parameter or a deferred constant, whose value an
@@ -1174,8 +1273,8 @@ fn retyped(arg: &Expression, ty: &FieldType) -> Expression {
     let mut arg = arg.clone();
     if arg.static_type() != Some(ty) {
         match &mut arg {
-            Expression::Constant(c) => c.ret_type = Some(ty.clone()),
-            Expression::ScalarFunction(function) => function.ret_type = Some(ty.clone()),
+            Expression::Constant(c) => c.ret_type = Some(ty.clone().into()),
+            Expression::ScalarFunction(function) => function.ret_type = Some(ty.clone().into()),
             _ => {}
         }
     }
@@ -1192,11 +1291,11 @@ impl crate::builtin::BuildContext for ExecutionBuild<'_> {
         self.0.connection_charset_info()
     }
 
-    fn no_unsigned_subtraction(&self) -> bool {
+    fn has_no_unsigned_subtraction_mode(&self) -> bool {
         self.0.no_unsigned_subtraction()
     }
 
-    fn div_precision_increment(&self) -> i64 {
+    fn get_div_precision_increment(&self) -> i64 {
         i64::from(self.0.div_precision_increment())
     }
 
@@ -1457,7 +1556,6 @@ fn bind_call(
     let code = signature(call);
     let sig = ScalarSig::from_raw(code as i32);
     let native = as_nullable(execution_type.as_ref().unwrap_or(declared_result));
-    let binding = BINDING.read().unwrap();
     let operands = args
         .iter()
         .zip(operands)
@@ -1494,7 +1592,7 @@ fn bind_call(
         .map(|((arg, (_, ty)), bound)| WireOperand {
             bound: bound.result_type(),
             layout: bound.physical_layout(),
-            declared: wire(ty),
+            declared: wire_operand(arg, ty),
             node: operand_node(arg),
         })
         .collect::<Vec<_>>();
@@ -1526,7 +1624,7 @@ fn bind_call(
     let bind = || {
         #[cfg(test)]
         tests::BINDS.set(tests::BINDS.get() + 1);
-        binding
+        BINDING
             .bind_node(
                 &wire_call,
                 SessionCapabilities::default(),
@@ -1564,7 +1662,6 @@ fn bind_call(
             bind()
         }
     }?;
-    drop(binding);
     let (call, operand_text) = match &args[..] {
         [left, right] if tiforth_host_binding::has_arithmetic_diagnostic(sig) => {
             // Go's overflow text names each operand's `StringWithCtx`.
@@ -1664,13 +1761,11 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
         Decline::Catalog(RegistryError::Standard(error)) => {
             return PlanRefusal::Catalog(Arc::new(error));
         }
-        // Both sides are built from one protocol, which
-        // `tiforth_knows_every_protocol_number` checks.
+        // A number of a protocol newer than TiForth's stays native;
+        // `tiforth_knows_every_protocol_number` lists those.
         Decline::UnknownScalar(_)
         | Decline::UnknownExprType(_)
-        | Decline::Catalog(RegistryError::UnknownScalar(_)) => {
-            unreachable!("TiForth planning of {}: {decline}", code.as_str_name())
-        }
+        | Decline::Catalog(RegistryError::UnknownScalar(_)) => Unsupported,
         Decline::Catalog(_) => {
             return PlanRefusal::Catalog(Arc::new(UnsupportedCall::unavailable(
                 code.as_str_name(),
@@ -1696,27 +1791,25 @@ fn declined(code: ScalarFuncSig, decline: Decline) -> PlanRefusal {
 /// path carries.
 fn host_binding() -> HostBinding {
     HostBinding::new(TIDB_CARRIERS)
-        .with_decimal_product_storage(tiforth_types::DecimalProductStorage::MulMysql)
 }
 
-static BINDING: LazyLock<RwLock<HostBinding>> = LazyLock::new(|| RwLock::new(host_binding()));
+/// What a plan's calls bind with ([`bind_call`]): TiForth's own functions.
+/// Planning cannot reach the host's: [`with_functions`] hands the table that
+/// has them to its caller, and only [`attach`] takes one.
+static BINDING: LazyLock<HostBinding> = LazyLock::new(host_binding);
 
-/// Install the native overloads into the SQL planner's registry.
-pub fn install_functions(install: impl FnOnce(&mut FunctionRegistry)) {
-    // The executor test binary also links the normal executor through
-    // tidb-session. Both callers share this binding, so the guard must
-    // have the same lifetime and linkage as the registry itself.
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        let mut binding = BINDING.write().unwrap();
-        let current = std::mem::replace(&mut *binding, host_binding());
-        *binding = current
-            .with_host_functions(|registry| {
-                install(registry);
-                Ok(())
-            })
-            .unwrap_or_else(|_| unreachable!("the installer reports no registry error"));
-    });
+/// Builds the table [`bind_call`] reads, which its first call would build
+/// otherwise.
+pub fn initialize() {
+    LazyLock::force(&BINDING);
+}
+
+/// TiForth's own functions and those that `register` adds, which the host
+/// evaluates: what an executor attaches with ([`AttachOptions::functions`]).
+pub fn with_functions(
+    register: impl FnOnce(&mut FunctionRegistry) -> Result<(), RegistryError>,
+) -> Result<HostBinding, RegistryError> {
+    host_binding().with_host_functions(register)
 }
 
 /// The logical type of an operand while the plan is cached.
@@ -1748,7 +1841,8 @@ fn operand(arg: &Expression, ty: &FieldType) -> Result<BoundExpression, PlanRefu
                 Some(_) => PlanRefusal::Constant(error),
                 None => Declaration.into(),
             };
-            let input = constant_type(&c.value, ty).map_err(unread)?;
+            let value = value_of(c).map_err(unread)?;
+            let input = constant_type(value, ty).map_err(unread)?;
             if input.0.nullable {
                 return literal(&Datum::Null, ty).map_err(unread);
             }
@@ -1770,6 +1864,14 @@ fn operand(arg: &Expression, ty: &FieldType) -> Result<BoundExpression, PlanRefu
         .map_err(|_| Declaration.into())
 }
 
+/// The declaration of operand `arg` of the type `ty`.
+fn wire_operand<'a>(arg: &Expression, ty: &'a FieldType) -> WireField<'a> {
+    match arg {
+        Expression::Constant(_) | Expression::CorrelatedColumn(_) => wire_constant_type(ty),
+        _ => wire(ty),
+    }
+}
+
 /// `operands`, those of `args` with their types, as the call `sig` that
 /// returns `result` reads them: an ENUM as its number where Go marks it, and
 /// each under the casts that Go's plan does not spell out.
@@ -1789,7 +1891,7 @@ fn call_operands(
             } else {
                 bound
             };
-            Ok((bound, wire(ty)))
+            Ok((bound, wire_operand(arg, ty)))
         })
         .collect::<Result<Vec<_>, ExpressionError>>()?;
     cast_operands(sig, operands, result)
@@ -1904,8 +2006,8 @@ impl ParameterSlots {
         path: &[usize],
         constant: &Constant,
         ty: &FieldType,
-    ) -> Result<Option<(usize, InputType)>, String> {
-        let input = constant_type(&constant.value, ty)?;
+    ) -> Result<Option<(usize, InputType)>, EvalError> {
+        let input = constant_type(value_of(constant)?, ty)?;
         if input.0.nullable {
             return Ok(None);
         }
@@ -1933,13 +2035,18 @@ impl ParameterSlots {
     ///
     /// A slot whose place holds no constant, or a value of another type or
     /// nullability.
-    pub fn values(&self, sources: &[&[Expression]]) -> Result<Vec<Scalar<'static>>, String> {
+    pub fn values(&self, sources: &[&[Expression]]) -> Result<Vec<Scalar<'static>>, EvalError> {
         self.slots
             .iter()
             .map(|(source, path, input)| {
-                let (constant, ty) = constant_at(sources.get(*source).copied(), path)
-                    .ok_or_else(|| format!("no constant at {source}:{}", ExprPath(path.clone())))?;
-                input_value(&constant.value, &ty, *input)
+                let (constant, ty) =
+                    constant_at(sources.get(*source).copied(), path).ok_or_else(|| {
+                        malformed(format!(
+                            "no constant at {source}:{}",
+                            ExprPath(path.clone())
+                        ))
+                    })?;
+                input_value(value_of(constant)?, &ty, *input)
             })
             .collect()
     }
@@ -1978,7 +2085,7 @@ pub fn parameter_types(expressions: &[Expression], types: &mut Vec<BoundParamete
         match expr {
             Expression::Constant(c) if is_marked(c) => types.push((
                 c.param_marker.as_ref().map_or(-1, |marker| marker.order),
-                produced_type(expr).and_then(|ty| constant_type(&c.value, &ty).ok()),
+                produced_type(expr).and_then(|ty| constant_type(value_of(c).ok()?, &ty).ok()),
             )),
             Expression::ScalarFunction(function) => parameter_types(&function.args, types),
             _ => {}
@@ -2016,7 +2123,7 @@ impl CorrelatedSlots {
         let ty = column.column.ret_type.clone();
         let index = self.slots.len();
         self.slots
-            .push((id, ty.ok_or(Refusal::FieldType(HERE))?, input));
+            .push((id, ty.ok_or(Refusal::FieldType(HERE))?.into_inner(), input));
         Ok((index, input))
     }
 
@@ -2064,7 +2171,7 @@ impl CorrelatedCells {
     /// # Errors
     ///
     /// A value its column does not declare.
-    pub fn snapshot(&self) -> Result<Vec<Scalar<'static>>, String> {
+    pub fn snapshot(&self) -> Result<Vec<Scalar<'static>>, EvalError> {
         self.cells
             .iter()
             .map(|(cell, ty, input)| {
@@ -2127,7 +2234,8 @@ impl Attachments<'_> {
                             .map_err(undeclared)
                     }),
                     None => self.intern(PhysicalNode::Literal(c), || {
-                        literal(&c.value, &ty).map_err(unread)
+                        let value = value_of(c).map_err(unread)?;
+                        literal(value, &ty).map_err(unread)
                     }),
                 }
             }
@@ -2260,6 +2368,9 @@ impl Attachments<'_> {
 /// What a set of expressions may bind besides the columns of its input.
 #[derive(Default)]
 pub struct AttachOptions<'a> {
+    /// The functions the host evaluates ([`with_functions`]); without them a
+    /// call to one is refused.
+    pub functions: Option<&'a HostBinding>,
     /// The session's capabilities, for the outputs of a Projection and the
     /// conditions of a Selection: only they may call the host's functions
     /// that need a session.
@@ -2282,9 +2393,8 @@ pub fn attach(
     input: LogicalSchema<'_>,
     options: AttachOptions<'_>,
 ) -> Result<(Vec<BoundExpression>, FunctionRequirements), Refusal> {
-    let registry = BINDING.read().unwrap();
     let mut bindings = Attachments {
-        registry: Some(&registry),
+        registry: Some(options.functions.unwrap_or(&BINDING)),
         session: options.capabilities.is_some(),
         correlated: options.correlated,
         parameters: options.parameters,
@@ -2317,10 +2427,10 @@ fn bind_native(
 /// (`evalOneVec`, pkg/expression/chunk_executor.go) into the column the plan
 /// declares, and never compares the two: every integer is an 8-byte word
 /// whatever its sign, every DATE, DATETIME and TIMESTAMP one packed cell, and
-/// a width, a scale, a precision or a collation is no part of a cell. A NULL
-/// fits every column. A FLOAT and a DOUBLE have cells of different widths.
+/// a width, a scale, a precision or a collation is no part of a cell. A FLOAT
+/// and a DOUBLE have cells of different widths.
 fn stores(column: SqlKind, value: SqlKind) -> bool {
-    use SqlKind::{Boolean, Date, DateTime, Null, Signed, Timestamp, Unsigned, Year};
+    use SqlKind::{Boolean, Date, DateTime, Signed, Timestamp, Unsigned, Year};
     let word = |kind| {
         matches!(
             kind,
@@ -2328,10 +2438,22 @@ fn stores(column: SqlKind, value: SqlKind) -> bool {
         )
     };
     let time = |kind| matches!(kind, Date | DateTime { .. } | Timestamp { .. });
-    value == Null
-        || (word(column) && word(value))
+    (word(column) && word(value))
         || (time(column) && time(value))
         || std::mem::discriminant(&column) == std::mem::discriminant(&value)
+}
+
+/// `bound` as a cell of a column of the type NULL: an untyped NULL is one of
+/// the column's type ([`column_declaration`]).
+pub fn untyped_cell(bound: BoundExpression) -> BoundExpression {
+    static NULL: LazyLock<BoundExpression> = LazyLock::new(|| {
+        let ty = column_declaration(&FieldType::new(FieldTypeCode::Null)).clone();
+        literal(&Datum::Null, &ty).expect("a NULL string")
+    });
+    match bound.result_type().sql_type.kind {
+        SqlKind::Null => NULL.clone(),
+        _ => bound,
+    }
 }
 
 /// `bound`, the values of `expr`, as output `index` of a Projection stores
@@ -2343,7 +2465,7 @@ fn stores(column: SqlKind, value: SqlKind) -> bool {
 /// TINYINT UNSIGNED. The output keeps the declared type as its metadata, as
 /// Go's does, and each value its own scale and width. Only an expression whose
 /// values the column cannot store ([`stores`]) is refused, and the refusal
-/// names the output.
+/// names the output. An untyped NULL fits every column.
 pub fn output(
     index: usize,
     expr: &Expression,
@@ -2355,9 +2477,14 @@ pub fn output(
     let (Some(produced), Some(output)) = (declared, field_type(wire_type)) else {
         return Err(refuse(Refusal::FieldType(Site::UNLOCATED)));
     };
-    if !stores(output.kind, produced.kind) {
+    let untyped = bound.result_type().sql_type.kind == SqlKind::Null;
+    if !untyped && !stores(output.kind, produced.kind) {
         return Err(refuse(Refusal::ResultIncompatible(Site::UNLOCATED)));
     }
+    let bound = match wire_type.code() {
+        FieldTypeCode::Null => untyped_cell(bound),
+        _ => bound,
+    };
     stored(bound, &wire(wire_type))
         .map_err(|_| refuse(Refusal::ResultIncompatible(Site::UNLOCATED)))
 }
@@ -2366,6 +2493,7 @@ pub fn output(
 mod tests {
     use super::*;
     use crate::new_function::new_function;
+    use chrono::{Datelike, Timelike};
     use tidb_charset::Collation;
     use tidb_datatype::{BinaryLiteral, Decimal, MySqlDuration, MysqlEnum, MysqlSet, Time};
     use tiforth_expression::RuntimeBindings;
@@ -2377,10 +2505,12 @@ mod tests {
     fn tiforth_knows_every_protocol_number() {
         use tidb_proto::tipb::ExprType;
         use tiforth_host_binding::ExprTypeId;
+        // Nothing in TiDB makes a call of it yet.
+        let newer = [ScalarFuncSig::LocalMatchAgainstBoolean as i32];
         for raw in -1..=20_000 {
             assert_eq!(
                 ScalarSig::from_raw(raw).is_known(),
-                ScalarFuncSig::try_from(raw).is_ok(),
+                ScalarFuncSig::try_from(raw).is_ok() && !newer.contains(&raw),
                 "scalar signature {raw}"
             );
             assert_eq!(
@@ -2429,14 +2559,9 @@ mod tests {
     }
 
     #[test]
-    fn execution_zone_keeps_named_rules_and_checks_offset_seconds() {
-        let ny = chrono_tz::America::New_York;
-        assert_eq!(
-            execution_zone(SessionTimeZone::Named(ny)),
-            Ok(CivilTimeZone::Named(ny))
-        );
+    fn execution_zone_checks_offset_seconds() {
         let fixed = |offset_secs| SessionTimeZone::Fixed {
-            name: String::new(),
+            name: Cow::Borrowed(""),
             offset_secs,
         };
         for seconds in [0, 20_700, -12_601] {
@@ -2450,17 +2575,98 @@ mod tests {
         }
     }
 
+    fn location(name: &str) -> Location {
+        Location::load(name).unwrap()
+    }
+
+    /// The TIMESTAMP key of a civil time in `zone`.
+    fn timestamp_key(zone: CivilTimeZone, civil: chrono::NaiveDateTime) -> Option<u64> {
+        zone.timestamp_key(DateTimeValue::from_packed(pack(civil), 0).unwrap())
+    }
+
+    fn pack(civil: chrono::NaiveDateTime) -> u64 {
+        (u64::from(civil.year() as u32 * 13 + civil.month()) << 46)
+            | (u64::from(civil.day()) << 41)
+            | (u64::from(civil.hour()) << 36)
+            | (u64::from(civil.minute()) << 30)
+            | (u64::from(civil.second()) << 24)
+    }
+
     #[test]
-    fn local_execution_zone_uses_the_process_rules() {
-        assert_eq!(
-            execution_zone(SessionTimeZone::Local),
-            Ok(CivilTimeZone::Local)
+    fn a_plan_binds_without_the_hosts_functions() {
+        with_functions(|registry| {
+            for kind in NativeScalar::ALL {
+                assert!(!registry.contains(kind.name()), "{}", kind.name());
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_zone_is_one_value() {
+        let zone = |zone| execution_zone(zone).unwrap();
+        let named = |name| zone(SessionTimeZone::Named(location(name)));
+        assert_eq!(named("America/New_York"), named("America/New_York"));
+        assert_ne!(named("America/New_York"), named("America/Los_Angeles"));
+        assert_eq!(zone(SessionTimeZone::Local), zone(SessionTimeZone::Local));
+        assert_ne!(zone(SessionTimeZone::Local), named("America/New_York"));
+    }
+
+    /// The rules of Los Angeles are the same in every table since 1970: around
+    /// each change of its clocks, the skipped and the repeated hour included,
+    /// the host's rules and the table of TiForth give the same keys.
+    #[test]
+    fn host_rules_agree_with_the_table_around_every_change() {
+        let name = "America/Los_Angeles";
+        let (host, table) = (
+            execution_zone(SessionTimeZone::Named(location(name))).unwrap(),
+            CivilTimeZone::named(name).unwrap(),
         );
+        let rules = HostRules(Some(location(name)));
+        let (mut changes, mut skipped) = (0, 0);
+        let hour = 3600;
+        // The hours of 1970 to 2037.
+        for hours in 1..(68 * 365 + 17) * 24 {
+            let change = hours * hour;
+            let before = rules.offset_at(change - 1);
+            if before == rules.offset_at(change) {
+                continue;
+            }
+            changes += 1;
+            let clock = change + i64::from(before);
+            for quarter in -8..=8 {
+                for second in -1..=1 {
+                    let civil = clock + quarter * 900 + second;
+                    let civil = chrono::DateTime::from_timestamp(civil, 0).unwrap();
+                    let key = timestamp_key(host, civil.naive_utc());
+                    assert_eq!(key, timestamp_key(table, civil.naive_utc()), "{civil}");
+                    skipped += usize::from(key.is_none());
+                }
+            }
+        }
+        assert_eq!(changes, 2 * 68);
+        assert_ne!(skipped, 0);
+    }
+
+    /// Vancouver stays on summer time from 2026-11-01 in tables of 2026 and
+    /// later, and not in older ones: whichever the host has, TiForth agrees.
+    #[test]
+    fn host_rules_are_those_of_native_operators() {
+        let zone = location("America/Vancouver");
+        let bound = execution_zone(SessionTimeZone::Named(zone)).unwrap();
+        for (month, day) in [(10, 31), (11, 2)] {
+            let civil = chrono::NaiveDate::from_ymd_opt(2026, month, day)
+                .and_then(|date| date.and_hms_opt(12, 0, 0))
+                .unwrap();
+            let native = tidb_go_zoneinfo::date(&zone, civil).naive_utc();
+            assert_eq!(timestamp_key(bound, civil), Some(pack(native)), "{civil}");
+        }
     }
 
     struct Context;
     impl tidb_exprctx::Columns for Context {
-        fn get(&self, _: &[String]) -> Option<Datum> {
+        fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
     }
@@ -2470,7 +2676,7 @@ mod tests {
         // Go ToPBFieldType converts the default uint32 maximum to -1.
         for code in [FieldTypeCode::Json, FieldTypeCode::LongBlob] {
             let mut ty = FieldType::new(code);
-            let (width, scale) = code.default_length_and_decimal();
+            let (width, scale) = code.get_default_field_length_and_decimal();
             assert_eq!(width, i64::from(u32::MAX));
             ty.set_flen(width);
             ty.set_decimal(scale);
@@ -2665,7 +2871,7 @@ mod tests {
             (Datum::Real(1.1), declared(Float), Scalar::F64(Some(1.1))),
             (Datum::Real(1.1), declared(Double), Scalar::F64(Some(1.1))),
             (
-                Datum::new_decimal(Decimal::from_signed_literal("-3.25")),
+                Datum::new_decimal(Decimal::from_literal("-3.25")),
                 decimal(10, 4),
                 Scalar::Decimal {
                     coefficient: "-32500".parse().unwrap(),
@@ -2886,7 +3092,7 @@ mod tests {
         let mut ty = FieldType::new(FieldTypeCode::NewDecimal);
         ty.set_flen(flen);
         ty.set_decimal(scale);
-        Constant::new(Datum::new_decimal(Decimal::from_signed_literal(text)), ty)
+        Constant::new(Datum::new_decimal(Decimal::from_literal(text)), ty)
     }
 
     /// Go pads a DECIMAL to its declaration and never rounds it to it.
@@ -2910,7 +3116,7 @@ mod tests {
         }
         // More fraction digits, and more integer digits, than declared.
         for (text, flen, scale) in [("3.255", 10, 2), ("123.45", 4, 2)] {
-            let decimal = Decimal::from_signed_literal(text).to_chunk_my_decimal_lossy();
+            let decimal = Decimal::from_literal(text).to_my_decimal();
             assert_eq!(
                 value(text, flen, scale),
                 Scalar::DecimalIntermediate(decimal_words(&decimal).unwrap())
@@ -2976,7 +3182,7 @@ mod tests {
             Ok(bound) => &bound.call,
             Err(PlanRefusal::Catalog(error)) => panic!("catalog refused: {error}"),
             Err(PlanRefusal::Host(rule)) => panic!("host declined: {rule:?}"),
-            Err(PlanRefusal::Constant(error)) => panic!("malformed constant: {error}"),
+            Err(PlanRefusal::Constant(error)) => panic!("malformed constant: {error:?}"),
         }
     }
 
@@ -3217,12 +3423,12 @@ mod tests {
             second,
         ];
         let function = ScalarFunction::from_pb(
-            PbBuiltin::new(ScalarFuncSig::IfInt).unwrap(),
+            PbBuiltin::get_signature_by_pb(ScalarFuncSig::IfInt).unwrap(),
             result.clone(),
             args,
         )
         .unwrap();
-        let mut expr = Expression::ScalarFunction(function);
+        let mut expr = Expression::ScalarFunction(function.into());
         plan_unplanned(std::slice::from_mut(&mut expr), 4);
         expr
     }
@@ -3358,13 +3564,13 @@ mod tests {
                 Expression::Constant(decimal_constant("6", 10, 0)),
             ];
             let function = ScalarFunction::from_pb(
-                PbBuiltin::new(ScalarFuncSig::DivideDecimal).unwrap(),
+                PbBuiltin::get_signature_by_pb(ScalarFuncSig::DivideDecimal).unwrap(),
                 result,
                 args,
             )
             .unwrap();
             let input = LogicalSchema::new(&[]).unwrap();
-            let mut roots = [Expression::ScalarFunction(function)];
+            let mut roots = [Expression::ScalarFunction(function.into())];
             plan_unplanned(&mut roots, increment);
             let roots = attach(&mut roots, input).unwrap();
             let program = Programs::from_bound(&roots, input).unwrap();
@@ -3382,7 +3588,7 @@ mod tests {
     fn a_cached_division_follows_the_increment_of_each_execution() {
         struct Increment(u32);
         impl tidb_exprctx::Columns for Increment {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
             fn div_precision_increment(&self) -> u32 {
@@ -3644,7 +3850,7 @@ mod tests {
     /// A prepared statement's DECIMAL parameter, typed by its first value as
     /// the planner types it (Go `InferParamTypeFromDatum`).
     fn decimal_parameter(text: &str) -> Constant {
-        let value = Datum::new_decimal(Decimal::from_signed_literal(text));
+        let value = Datum::new_decimal(Decimal::from_literal(text));
         let ty = tidb_datatype::infer_param_type_from_datum(&value);
         let mut parameter = Constant::new(value, ty);
         parameter.param_marker = Some(crate::constant::ParamMarker { order: 0 });
@@ -3664,7 +3870,7 @@ mod tests {
         let Expression::Constant(parameter) = node else {
             panic!("expected the parameter");
         };
-        parameter.replace_cached_value(Datum::new_decimal(Decimal::from_signed_literal(text)));
+        parameter.replace_cached_value(Datum::new_decimal(Decimal::from_literal(text)));
     }
 
     /// The constant at argument `index` of call `expr`.
@@ -3829,7 +4035,7 @@ mod tests {
         let mut parameter = decimal_parameter("1.25");
         let declared = parameter.ret_type.clone().unwrap();
         for (value, coefficient, scale) in [("1.25", "125", 2), ("1.5", "15", 1)] {
-            parameter.replace_cached_value(Datum::new_decimal(Decimal::from_signed_literal(value)));
+            parameter.replace_cached_value(Datum::new_decimal(Decimal::from_literal(value)));
             let mut root = Expression::Constant(parameter.clone());
             root.detach_parameter_markers();
             let input = LogicalSchema::new(&[]).unwrap();
@@ -3913,10 +4119,10 @@ mod tests {
         // `getExpressionFsp`), so the statement serves the parameter.
         struct Parameter(Datum);
         impl tidb_exprctx::Columns for Parameter {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, order: usize) -> Result<Datum, crate::EvalError> {
+            fn get_param_value(&self, order: usize) -> Result<Datum, crate::EvalError> {
                 assert_eq!(order, 0);
                 Ok(self.0.clone())
             }
@@ -4061,25 +4267,26 @@ mod tests {
     /// A constant that is not a parameter binds at its declared type, at a
     /// root and below a call, whatever scale its value has: Go pads a
     /// DECIMAL constant to its type (`adjustDecimal`), so
-    /// `SELECT CAST(1.5 AS DECIMAL(10,2))` gives `1.50` (#refine:#172). So
-    /// does a deferred constant once the executor's copy detached it, as
-    /// `CAST(? AS DECIMAL(10,2))` folds to.
+    /// `SELECT CAST(1.5 AS DECIMAL(10,2))` gives `1.50` (#refine:#172). A call
+    /// folded over a parameter has the scale of its value, also once the
+    /// executor's copy detached it: `? + 1`, planned for 1.25, gives `2.5`
+    /// for 1.5.
     #[test]
     fn a_constant_that_is_no_parameter_keeps_its_declared_type() {
         let mut ty = FieldType::new(FieldTypeCode::NewDecimal);
         ty.set_flen(10);
         ty.set_decimal(2);
-        let narrow = Datum::new_decimal(Decimal::from_signed_literal("1.5"));
+        let narrow = Datum::new_decimal(Decimal::from_literal("1.5"));
         let literal = Constant::new(narrow.clone(), ty.clone());
         let mut deferred = Constant::new(narrow, ty.clone());
         deferred.deferred_expr = Some(Box::new(Expression::Constant(decimal_parameter("1.5"))));
-        for constant in [literal, deferred] {
+        for (constant, coefficient, scale) in [(literal, "150", 2), (deferred, "15", 1)] {
             let mut root = Expression::Constant(constant);
             root.detach_parameter_markers();
             let Expression::Constant(c) = &root else {
                 unreachable!()
             };
-            assert_eq!(parameter_type(c), None);
+            assert_eq!(parameter_type(c).is_some(), scale == 1);
             let input = LogicalSchema::new(&[]).unwrap();
             let bound = attach(std::slice::from_mut(&mut root), input).unwrap();
             assert!(output(0, &root, bound[0].clone(), &ty).is_ok());
@@ -4087,36 +4294,39 @@ mod tests {
             assert_eq!(
                 program.execute_row(&[]).unwrap(),
                 [Scalar::Decimal {
-                    coefficient: "150".parse().unwrap(),
-                    scale: 2,
+                    coefficient: coefficient.parse().unwrap(),
+                    scale,
                 }]
             );
         }
     }
 
     /// A folded deferred division keeps more digits than its DECIMAL scale
-    /// declares. The input binds in the words that hold them, and an
-    /// execution whose value fits its declaration, or is NULL, does not share
-    /// the binding.
+    /// declares. The input binds at the type of the value, which holds them,
+    /// and an execution with another value, or with NULL, does not share the
+    /// binding.
     #[test]
     fn a_deferred_value_past_its_declaration_binds_with_every_digit() {
         let mut deferred = decimal_constant("0.625", 6, 2);
         deferred.deferred_expr = Some(Box::new(Expression::Constant(decimal_parameter("1.25"))));
-        let sql_type = deferred.ret_type.as_ref().and_then(field_type).unwrap();
-        let input = |nullable, layout| Some((ResultType { sql_type, nullable }, layout));
-        let words = PhysicalLayout::DecimalIntermediate(DecimalIntermediateLayout::Words);
-        for (value, expected) in [
-            (Some("0.625"), input(false, words)),
-            (Some("1.25"), input(false, PhysicalLayout::Default)),
-            (None, input(true, PhysicalLayout::Default)),
-        ] {
+        let declared = deferred.ret_type.as_deref().cloned().unwrap();
+        for (value, scale) in [(Some("0.625"), 3), (Some("1.25"), 2), (None, 2)] {
             let datum = value.map_or(Datum::Null, |text| {
-                Datum::new_decimal(Decimal::from_signed_literal(text))
+                Datum::new_decimal(Decimal::from_literal(text))
             });
+            let ty = match value {
+                Some(_) => tidb_datatype::infer_param_type_from_datum(&datum),
+                None => declared.clone(),
+            };
             deferred.replace_cached_value(datum);
             let mut root = [Expression::Constant(deferred.clone())];
             let mut types = Vec::new();
             parameter_types(&root, &mut types);
+            let sql_type = field_type(&ty).unwrap();
+            assert!(matches!(sql_type.kind, SqlKind::Decimal { scale: s, .. } if s == scale));
+            let nullable = value.is_none();
+            let expected = ResultType { sql_type, nullable };
+            let expected = Some((expected, PhysicalLayout::Default));
             assert_eq!(types, [(-1, expected)], "{value:?}");
             let schema = LogicalSchema::new(&[]).unwrap();
             let mut slots = ParameterSlots::default();
@@ -4140,8 +4350,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-            let ty = deferred.ret_type.as_ref().unwrap();
-            assert_eq!(values, [constant_value(&deferred.value, ty).unwrap().1]);
+            assert_eq!(values, [constant_value(&deferred.value, &ty).unwrap().1]);
         }
     }
 
@@ -4464,10 +4673,10 @@ mod tests {
         // cast into a constant that defers to it, as the executor's does.
         struct Execution;
         impl tidb_exprctx::Columns for Execution {
-            fn get(&self, _: &[String]) -> Option<Datum> {
+            fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn param_value(&self, _: usize) -> Result<Datum, crate::EvalError> {
+            fn get_param_value(&self, _: usize) -> Result<Datum, crate::EvalError> {
                 Ok(Datum::Int(5))
             }
         }
@@ -4689,7 +4898,7 @@ mod tests {
             (members(Enum, &["a", "b"]), members(Enum, &["a"])),
             (members(Set, &["a"]), members(Set, &["a", "b"])),
             (sized(VectorFloat32, 2, -1), sized(VectorFloat32, -1, -1)),
-            (FieldType::new(Null), FieldType::new(LongLong)),
+            (FieldType::new(Null), FieldType::new(Null)),
             (FieldType::new(Null), FieldType::new(VarString)),
         ] {
             let not_null = column.clone().with_added_flags(FieldTypeFlags::NOT_NULL);
@@ -4709,6 +4918,7 @@ mod tests {
             (LongLong, NewDecimal),
             (LongLong, VarString),
             (LongLong, Null),
+            (Null, LongLong),
             (Bit, LongLong),
             (Enum, LongLong),
             (Enum, VarString),
@@ -4741,6 +4951,18 @@ mod tests {
         let bound = output(0, &one, bound, &count).unwrap();
         let program = Programs::from_bound(&[bound], input).unwrap();
         assert_eq!(program.execute_row(&[]).unwrap(), [Scalar::U64(Some(1))]);
+        // A constant NULL fits every column, and is a value of one of its own
+        // type.
+        let null = Constant::new(Datum::Null, FieldType::new(Null));
+        let mut root = [Expression::Constant(null)];
+        let bound = attach(&mut root, LogicalSchema::new(&[]).unwrap()).unwrap();
+        for (column, kind) in [
+            (LongLong, SqlKind::Null),
+            (Null, field_type(&FieldType::new(Null)).unwrap().kind),
+        ] {
+            let stored = output(0, &root[0], bound[0].clone(), &FieldType::new(column)).unwrap();
+            assert_eq!(stored.result_type().sql_type.kind, kind);
+        }
     }
 
     #[test]

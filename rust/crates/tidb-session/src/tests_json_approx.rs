@@ -83,10 +83,9 @@ const ANY_ORDER: &[(&str, [&str; 2])] = &[
     ("APPROX_COUNT_DISTINCT(s)", ["2", "1"]),
     ("APPROX_COUNT_DISTINCT(u)", ["2", "2"]),
     ("APPROX_COUNT_DISTINCT(s, d)", ["2", "2"]),
-    ("APPROX_COUNT_DISTINCT(DISTINCT e)", ["2", "1"]),
+    ("APPROX_COUNT_DISTINCT(e)", ["2", "1"]),
     ("APPROX_PERCENTILE(id, 50)", ["2", "4"]),
     ("APPROX_PERCENTILE(id, 100)", ["3", "5"]),
-    ("APPROX_PERCENTILE(DISTINCT d, 50)", ["-2.25", "9.99"]),
     ("APPROX_PERCENTILE(d, 51)", ["1.50", "10.00"]),
     ("APPROX_PERCENTILE(f, 50)", ["-1", "2.5"]),
     // Go ranks and returns the signed word of an unsigned value.

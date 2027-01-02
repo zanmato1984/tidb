@@ -91,7 +91,7 @@ pub mod single_scan_index_join;
 pub mod storage_engine_usage;
 pub use shuffle::{PhysicalShuffle, PhysicalShuffleReceiverStub};
 pub mod tiforth;
-pub use tiforth::{TiForthCut, TiForthMark, TiForthSegment, TiForthSegmenter};
+pub use tiforth::{TiForthCut, TiForthMark, TiForthSegment};
 
 use tidb_expr::expression::Expression;
 use tidb_expr::expression::{Column, CorrelatedColumn};

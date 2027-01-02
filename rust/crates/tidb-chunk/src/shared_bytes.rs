@@ -712,8 +712,8 @@ impl SharedBytes {
 
     pub(crate) fn frozen_slice(&self) -> Option<bytes::Bytes> {
         match &self.backing {
-            Backing::Frozen(bytes) => Some(bytes.slice(self.start..self.start + self.len)),
-            Backing::Owned(_) | Backing::Shared(_) => None,
+            Backing::Frozen(bytes) => Some(bytes.bytes().slice(self.start..self.start + self.len)),
+            Backing::Owned(_) | Backing::Retained { .. } | Backing::Shared(_) => None,
         }
     }
 

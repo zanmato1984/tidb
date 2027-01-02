@@ -222,6 +222,7 @@ impl PartialResult4ApproxCountDistinct {
     pub(crate) fn insert_hash64(&mut self, x: u64) {
         self.insert_hash(x as u32);
     }
+
     /// Go `MemUsage`: the hash buffer's `uint32`s.
     #[must_use]
     pub fn mem_usage(&self) -> i64 {

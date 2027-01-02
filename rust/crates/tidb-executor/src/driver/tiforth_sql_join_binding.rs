@@ -44,7 +44,7 @@ struct OuterFilter {
 
 /// How a join runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::driver::physical_builder) enum Algorithm {
+pub(in crate::builder::tiforth) enum Algorithm {
     /// `v2`: the native join is V2 (`native_hash_join_uses_v2`).
     Hash { v2: bool },
     /// Over two inputs sorted by the keys, both `descending` or both
@@ -58,10 +58,10 @@ pub(in crate::driver::physical_builder) enum Algorithm {
 /// A join of the plan as the binder takes it: what Go's builders of a
 /// HashJoin, of a MergeJoin, of an IndexJoin and of an Apply read alike.
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) struct JoinNode<'a> {
+pub(in crate::builder::tiforth) struct JoinNode<'a> {
     source: JoinSource<'a>,
     pub(super) algorithm: Algorithm,
-    join_type: LogicalJoinType,
+    join_type: JoinType,
     /// The child whose rows are matched, by the plan.
     inner: usize,
     /// The other child builds.
@@ -72,7 +72,7 @@ pub(in crate::driver::physical_builder) struct JoinNode<'a> {
     left_conditions: &'a [Expression],
     right_conditions: &'a [Expression],
     /// Of an Apply, its equalities too: it has no keys.
-    pub(in crate::driver::physical_builder) pair_conditions: Cow<'a, [Expression]>,
+    pub(in crate::builder::tiforth) pair_conditions: Cow<'a, [Expression]>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,18 +84,31 @@ enum JoinSource<'a> {
     Apply(&'a PhysicalApply),
 }
 
+/// Whether `plan` is a FULL JOIN, which TiForth does not run.
+pub(in crate::builder::tiforth) fn is_full_outer(plan: &PhysicalPlan) -> bool {
+    let join_type = match plan {
+        PhysicalPlan::HashJoin(join) => join.join_type,
+        PhysicalPlan::MergeJoin(join) => join.join_type,
+        PhysicalPlan::IndexJoin(join) => join.join_type,
+        PhysicalPlan::IndexHashJoin(join) => join.physical_index_join.join_type,
+        PhysicalPlan::Apply(apply) => apply.hash_join.join_type,
+        _ => return false,
+    };
+    join_type == JoinType::FullOuter
+}
+
 impl<'a> JoinNode<'a> {
     /// `plan` as this execution's native builder would build it; `None` for
-    /// any other node.
-    pub(in crate::driver::physical_builder) fn of(
+    /// any other node, and for a FULL JOIN.
+    pub(in crate::builder::tiforth) fn of(
         plan: &'a PhysicalPlan,
         ctx: &crate::StmtContext,
     ) -> Option<Self> {
-        match plan {
+        let node = match plan {
             PhysicalPlan::HashJoin(join) => Some(Self {
                 source: JoinSource::Hash(join),
                 algorithm: Algorithm::Hash {
-                    v2: native_hash_join_uses_v2(join, ctx),
+                    v2: uses_hash_join_v2(ctx, join),
                 },
                 join_type: join.join_type,
                 inner: join.inner_child_idx,
@@ -115,7 +128,7 @@ impl<'a> JoinNode<'a> {
                     descending: join.desc,
                 },
                 join_type: join.join_type,
-                inner: usize::from(join.join_type != LogicalJoinType::RightOuter),
+                inner: usize::from(join.join_type != JoinType::RightOuter),
                 outer_builds: false,
                 left_keys: &join.left_join_keys,
                 right_keys: &join.right_join_keys,
@@ -132,7 +145,8 @@ impl<'a> JoinNode<'a> {
             }),
             PhysicalPlan::Apply(apply) => Some(Self::of_apply(apply)),
             _ => None,
-        }
+        };
+        node.filter(|_| !is_full_outer(plan))
     }
 
     /// Go `buildIndexLookUpJoin`: it matches by its hash keys, where it has
@@ -191,14 +205,14 @@ impl<'a> JoinNode<'a> {
         }
     }
 
-    pub(in crate::driver::physical_builder) fn index_join(&self) -> Option<&'a PhysicalIndexJoin> {
+    pub(in crate::builder::tiforth) fn index_join(&self) -> Option<&'a PhysicalIndexJoin> {
         match self.source {
             JoinSource::Index(join, _) => Some(join),
             JoinSource::Hash(_) | JoinSource::Merge(_) | JoinSource::Apply(_) => None,
         }
     }
 
-    pub(in crate::driver::physical_builder) fn apply(&self) -> Option<&'a PhysicalApply> {
+    pub(in crate::builder::tiforth) fn apply(&self) -> Option<&'a PhysicalApply> {
         match self.source {
             JoinSource::Apply(apply) => Some(apply),
             JoinSource::Hash(_) | JoinSource::Merge(_) | JoinSource::Index(..) => None,
@@ -206,7 +220,7 @@ impl<'a> JoinNode<'a> {
     }
 
     /// The conditions of the plan's inner side alone.
-    pub(in crate::driver::physical_builder) fn inner_conditions(&self) -> &'a [Expression] {
+    pub(in crate::builder::tiforth) fn inner_conditions(&self) -> &'a [Expression] {
         if self.inner == 0 {
             self.left_conditions
         } else {
@@ -215,7 +229,7 @@ impl<'a> JoinNode<'a> {
     }
 
     /// The conditions of the plan's outer side alone.
-    pub(in crate::driver::physical_builder) fn outer_conditions(&self) -> &'a [Expression] {
+    pub(in crate::builder::tiforth) fn outer_conditions(&self) -> &'a [Expression] {
         if self.inner == 0 {
             self.right_conditions
         } else {
@@ -223,13 +237,13 @@ impl<'a> JoinNode<'a> {
         }
     }
 
-    pub(in crate::driver::physical_builder) fn inner(&self) -> usize {
+    pub(in crate::builder::tiforth) fn inner(&self) -> usize {
         self.inner
     }
 
     /// The other child, whose rows the plan's join keeps where it is an outer
     /// one.
-    pub(in crate::driver::physical_builder) fn outer(&self) -> usize {
+    pub(in crate::builder::tiforth) fn outer(&self) -> usize {
         usize::from(self.inner == 0)
     }
 
@@ -276,7 +290,7 @@ impl<'a> JoinNode<'a> {
     }
 
     /// The lists its conditions are bound from.
-    pub(in crate::driver::physical_builder) fn condition_lists(&self) -> Vec<&[Expression]> {
+    pub(in crate::builder::tiforth) fn condition_lists(&self) -> Vec<&[Expression]> {
         std::iter::once(self.outer_conditions())
             .chain(self.pair_conditions.chunks(1))
             .collect()
@@ -380,7 +394,7 @@ impl BoundPair {
 }
 
 /// A join the cut bound.
-pub(in crate::driver::physical_builder) struct PlannedJoin {
+pub(in crate::builder::tiforth) struct PlannedJoin {
     mode: JoinMode,
     build: BuildSide,
     /// The inner child of the plan's join: the one that is looked up, if this
@@ -479,35 +493,25 @@ impl KeptColumns {
 
 /// The core join's mode, and the plan's inner child where the join type
 /// fixes it.
-fn join_mode(join_type: LogicalJoinType, outer_builds: bool) -> (JoinMode, Option<usize>) {
+fn join_mode(join_type: JoinType, outer_builds: bool) -> (JoinMode, Option<usize>) {
     let mode = |probes, builds| if outer_builds { builds } else { probes };
     match join_type {
-        LogicalJoinType::Inner => (JoinMode::Inner, None),
-        LogicalJoinType::LeftOuter => (mode(JoinMode::ProbeOuter, JoinMode::BuildOuter), Some(1)),
-        LogicalJoinType::RightOuter => (mode(JoinMode::ProbeOuter, JoinMode::BuildOuter), Some(0)),
-        LogicalJoinType::Semi => (mode(JoinMode::Semi, JoinMode::BuildSemi), Some(1)),
-        LogicalJoinType::AntiSemi => (mode(JoinMode::Anti, JoinMode::BuildAnti), Some(1)),
-        LogicalJoinType::LeftOuterSemi => (mode(JoinMode::Mark, JoinMode::BuildMark), Some(1)),
-        LogicalJoinType::AntiLeftOuterSemi => {
-            (mode(JoinMode::AntiMark, JoinMode::BuildAntiMark), Some(1))
-        }
+        JoinType::Inner => (JoinMode::Inner, None),
+        JoinType::LeftOuter => (mode(JoinMode::ProbeOuter, JoinMode::BuildOuter), Some(1)),
+        JoinType::RightOuter => (mode(JoinMode::ProbeOuter, JoinMode::BuildOuter), Some(0)),
+        JoinType::Semi => (mode(JoinMode::Semi, JoinMode::BuildSemi), Some(1)),
+        JoinType::AntiSemi => (mode(JoinMode::Anti, JoinMode::BuildAnti), Some(1)),
+        JoinType::LeftOuterSemi => (mode(JoinMode::Mark, JoinMode::BuildMark), Some(1)),
+        JoinType::AntiLeftOuterSemi => (mode(JoinMode::AntiMark, JoinMode::BuildAntiMark), Some(1)),
+        JoinType::FullOuter => unreachable!("a FULL JOIN is no `JoinNode`"),
     }
 }
 
 /// The conditions of a join resolved against what its children produce: the
 /// outer side's against that child's schema, the pairs' against both.
-pub(in crate::driver::physical_builder) struct ResolvedConditions {
-    pub(in crate::driver::physical_builder) outer: Vec<Expression>,
-    pub(in crate::driver::physical_builder) pairs: Vec<Expression>,
-}
-
-/// Where `input` has `column`.
-fn position(input: &ExecutorMeta, column: &Column) -> Option<usize> {
-    input
-        .schema()
-        .columns
-        .iter()
-        .position(|of_input| of_input.unique_id == column.unique_id)
+pub(in crate::builder::tiforth) struct ResolvedConditions {
+    pub(in crate::builder::tiforth) outer: Vec<Expression>,
+    pub(in crate::builder::tiforth) pairs: Vec<Expression>,
 }
 
 /// The slot of the key `column` in `input`, and the type the join compares
@@ -515,17 +519,19 @@ fn position(input: &ExecutorMeta, column: &Column) -> Option<usize> {
 /// under `collation`, the equality's own. An ENUM that the planner compares
 /// with an integer has the flag that makes it its number.
 fn key_side(
-    input: &ExecutorMeta,
+    input: &BaseExecutorV2,
     column: &Column,
     collation: Option<tidb_charset::Collation>,
 ) -> Option<(usize, SqlType)> {
-    let slot = position(input, column).or_impossible("hashjoin.input.key_not_column")?;
+    let slot = crate::builder::position_in_child(column, input.schema())
+        .or_impossible("hashjoin.input.key_not_column")?;
     let flags = column
         .ret_type
         .as_ref()
         .or_decline_as("R24", "input.field_type")?
         .flags();
-    let mut ty = input.ret_field_types()[slot].clone().with_flags(flags);
+    let ty = tiforth_binding::column_declaration(&input.ret_field_types()[slot]);
+    let mut ty = ty.clone().with_flags(flags);
     if let Some(collation) = collation {
         ty = ty.with_collation(collation);
     }
@@ -537,7 +543,7 @@ fn key_side(
 
 /// The key that compares the columns `[left, right]` of `inputs`.
 fn join_key(
-    inputs: [&ExecutorMeta; 2],
+    inputs: [&BaseExecutorV2; 2],
     [left, right]: [&Column; 2],
     collation: Option<tidb_charset::Collation>,
     equality: KeyEquality,
@@ -575,10 +581,10 @@ fn laid_out<'a>(
 /// it; its conditions read `slots`. `None` where a check declines, which
 /// notes why. An error is a malformed plan's, and the statement fails with
 /// it.
-pub(in crate::driver::physical_builder) fn plan_join(
+pub(in crate::builder::tiforth) fn plan_join(
     plan: &PhysicalPlan,
     join: &JoinNode<'_>,
-    inputs: [&ExecutorMeta; 2],
+    inputs: [&BaseExecutorV2; 2],
     sides: [Option<MemberOutput>; 2],
     mut conditions: ResolvedConditions,
     ctx: &crate::StmtContext,
@@ -645,16 +651,11 @@ pub(in crate::driver::physical_builder) fn plan_join(
     }
     let null_aware = join.hash_join().map(|join| &join.na_equal_conditions[..]);
     for equality in null_aware.unwrap_or_default() {
-        let [Expression::Column(first), Expression::Column(second)] = equality.get_args() else {
+        let [Expression::Column(left), Expression::Column(right)] = equality.get_args() else {
             return tiforth_routes::impossible("hashjoin.null_aware_key");
         };
-        let columns = if position(inputs[0], first).is_some() {
-            [first, second]
-        } else {
-            [second, first]
-        };
         let collation = Some(equality.derived_collation());
-        keys.push(join_key(inputs, columns, collation, KeyEquality::In)?);
+        keys.push(join_key(inputs, [left, right], collation, KeyEquality::In)?);
     }
     let first_keys = keys
         .first()
@@ -664,10 +665,7 @@ pub(in crate::driver::physical_builder) fn plan_join(
     let mut filter = if conditions.outer.is_empty() {
         None
     } else {
-        let preserved = !matches!(
-            join.join_type,
-            LogicalJoinType::Inner | LogicalJoinType::Semi
-        );
+        let preserved = !matches!(join.join_type, JoinType::Inner | JoinType::Semi);
         match bind_outer_filter(&reads[outer], &mut conditions.outer, &mut slots)? {
             Ok(predicates) => Some(OuterFilter {
                 predicates,
@@ -779,11 +777,11 @@ fn attach(
 ) -> Option<Result<Vec<BoundExpression>, DriverError>> {
     slots.parameters.bind_source(source);
     let options = tiforth_binding::AttachOptions {
+        functions: Some(&tiforth_sql_functions::FUNCTIONS),
         correlated: slots.correlated.as_mut(),
         parameters: Some(&mut slots.parameters),
         ..tiforth_binding::AttachOptions::default()
     };
-    tiforth_sql_functions::install();
     match tiforth_binding::attach(conditions, input, options) {
         Ok((bound, _)) => Some(Ok(bound)),
         Err(refusal) => {
@@ -826,7 +824,7 @@ fn bind_outer_filter(
 /// outputs pairs, and a semi join, take UNKNOWN as FALSE.
 fn bind_pair(
     join: &JoinNode<'_>,
-    inputs: [&ExecutorMeta; 2],
+    inputs: [&BaseExecutorV2; 2],
     reads: &[MemberOutput; 2],
     condition: &mut Expression,
     index: usize,
@@ -834,9 +832,7 @@ fn bind_pair(
 ) -> Option<Result<BoundPair, DriverError>> {
     let marks_unknown = matches!(
         join.join_type,
-        LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::AntiSemi | JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let null = if marks_unknown && is_eq_cond_from_in(condition) {
         NullCondition::Unknown
@@ -872,8 +868,14 @@ fn bind_pair(
         .map(|column| {
             let input = inputs[usize::from(column.side == BuildSide::Right)];
             let own = input.schema().columns[column.slot].clone();
-            let name = own.orig_name.clone();
-            (own, (name, input.ret_field_types()[column.slot].clone()))
+            let name = own.orig_name.to_string();
+            (
+                own,
+                (
+                    name,
+                    FieldType::clone(&input.ret_field_types()[column.slot]),
+                ),
+            )
         })
         .unzip();
     let schema = Schema::new(schema);
@@ -908,10 +910,10 @@ fn bind_pair(
 fn bind_output(
     plan: &PhysicalPlan,
     join: &JoinNode<'_>,
-    metas: [&ExecutorMeta; 2],
+    metas: [&BaseExecutorV2; 2],
     inputs: &[JoinInput; 2],
 ) -> Option<(Box<[OutputColumn]>, SchemaRef)> {
-    let [left, right] = metas.map(ExecutorMeta::schema);
+    let [left, right] = metas.map(BaseExecutorV2::schema);
     let offsets = physical_join_output_offsets(plan, join.join_type, left, right)
         .or_impossible("hashjoin.output.offsets")?;
     let declared = plan_schema(plan).or_impossible("hashjoin.output.schema")?;
@@ -920,11 +922,11 @@ fn bind_output(
     }
     let marks = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+        JoinType::LeftOuterSemi | JoinType::AntiLeftOuterSemi
     );
     let extended = match join.join_type {
-        LogicalJoinType::LeftOuter => Some(BuildSide::Right),
-        LogicalJoinType::RightOuter => Some(BuildSide::Left),
+        JoinType::LeftOuter => Some(BuildSide::Right),
+        JoinType::RightOuter => Some(BuildSide::Left),
         _ => None,
     };
     let mut output = Vec::with_capacity(offsets.len());
@@ -945,7 +947,7 @@ fn bind_output(
             .get(input.slot)
             .or_impossible("hashjoin.output.schema")?;
         let nullable =
-            extended == Some(input.side) || column.ret_type.as_ref().is_none_or(nullable);
+            extended == Some(input.side) || column.ret_type.as_deref().is_none_or(nullable);
         output.push(OutputColumn::Input(input));
         fields.push(field.as_ref().clone().with_nullable(nullable));
     }
@@ -953,7 +955,7 @@ fn bind_output(
 }
 
 impl PlannedJoin {
-    pub(in crate::driver::physical_builder) fn build_index(&self) -> usize {
+    pub(in crate::builder::tiforth) fn build_index(&self) -> usize {
         usize::from(self.build == BuildSide::Right)
     }
 
@@ -1216,7 +1218,7 @@ impl PlannedJoin {
     /// (docs/requirements.md, "Design decisions at semantic boundaries"). A
     /// MergeJoin, an IndexJoin and an Apply read their outer input first, as Go's
     /// do.
-    pub(in crate::driver::physical_builder) fn settled_by_empty_build(&self) -> bool {
+    pub(in crate::builder::tiforth) fn settled_by_empty_build(&self) -> bool {
         matches!(self.algorithm, Algorithm::Hash { .. }) && self.mode.settled_by_empty_build()
     }
 
@@ -1242,17 +1244,14 @@ impl PlannedJoin {
 
     /// Whether this execution's native join would be another one, or run
     /// other tasks, than the cut bound it for.
-    pub(in crate::driver::physical_builder) fn stale(&self, join: &JoinNode<'_>) -> bool {
+    pub(in crate::builder::tiforth) fn stale(&self, join: &JoinNode<'_>) -> bool {
         // The Shuffle's own member tells whether its workers are others.
         self.algorithm != join.algorithm || (!self.shuffled && self.tasks != join.tasks())
     }
 
     /// The tasks it can run on in the `workers` workers of a Shuffle: one
     /// without keys, where any two rows can match.
-    pub(in crate::driver::physical_builder) fn shuffle_tasks(
-        &self,
-        workers: NonZeroUsize,
-    ) -> NonZeroUsize {
+    pub(in crate::builder::tiforth) fn shuffle_tasks(&self, workers: NonZeroUsize) -> NonZeroUsize {
         if self.keys.is_empty() {
             NonZeroUsize::MIN
         } else {
@@ -1261,7 +1260,7 @@ impl PlannedJoin {
     }
 
     /// It over Sorts that split its inputs among `tasks` tasks.
-    pub(in crate::driver::physical_builder) fn shuffled(self, tasks: NonZeroUsize) -> Self {
+    pub(in crate::builder::tiforth) fn shuffled(self, tasks: NonZeroUsize) -> Self {
         Self {
             tasks: TaskPlan {
                 tasks,
@@ -1281,18 +1280,18 @@ impl PlannedJoin {
 
 impl PlannedJoin {
     /// The tasks that probe it, and run the members over it in its segment.
-    pub(in crate::driver::physical_builder) fn probe_tasks(&self) -> NonZeroUsize {
+    pub(in crate::builder::tiforth) fn probe_tasks(&self) -> NonZeroUsize {
         self.tasks.tasks
     }
 
     /// Whether the host looks the rows of its inner side up, or runs that side.
-    pub(in crate::driver::physical_builder) fn looks_up(&self) -> bool {
+    pub(in crate::builder::tiforth) fn looks_up(&self) -> bool {
         self.algorithm == Algorithm::Lookup
     }
 
     /// Whether several tasks hand its rows up in the order of its outer side:
     /// what counts them does it one input after the other.
-    pub(in crate::driver::physical_builder) fn takes_turns(&self) -> bool {
+    pub(in crate::builder::tiforth) fn takes_turns(&self) -> bool {
         self.looks_up() && !self.hashes_batch() && self.probe_tasks().get() > 1
     }
 
@@ -1302,13 +1301,13 @@ impl PlannedJoin {
     }
 
     /// Whether it reads its child `side` as an input, and not by lookups.
-    pub(in crate::driver::physical_builder) fn reads(&self, side: usize) -> bool {
+    pub(in crate::builder::tiforth) fn reads(&self, side: usize) -> bool {
         !self.looks_up() || side != self.inner
     }
 
     /// The tasks that read its child `side`, and run the members of its
     /// segment on that side.
-    pub(in crate::driver::physical_builder) fn side_tasks(&self, side: usize) -> NonZeroUsize {
+    pub(in crate::builder::tiforth) fn side_tasks(&self, side: usize) -> NonZeroUsize {
         if side == self.build_index() {
             self.tasks.build_tasks
         } else {
@@ -1355,9 +1354,9 @@ impl PlannedJoin {
     /// executor's meta is `meta`: what a member over the native join reads,
     /// each column laid out as the join read it. `None` where TiForth cannot
     /// declare it so.
-    pub(in crate::driver::physical_builder) fn output(
+    pub(in crate::builder::tiforth) fn output(
         &self,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
     ) -> Option<MemberOutput> {
         let mut output = MemberOutput::of_input(meta)?;
         if output.fields.len() != self.output.len() {
@@ -1397,8 +1396,9 @@ impl PlannedJoin {
         output: [InputColumn; 2],
     ) -> Self {
         let inputs = children.map(|(id, child)| {
-            let read = MemberOutput::of_input(&ExecutorMeta::new(child.schema().clone(), 0, 0, 0))
-                .unwrap();
+            let read =
+                MemberOutput::of_input(&BaseExecutorV2::new(child.schema().clone(), 0, 0, 0))
+                    .unwrap();
             let pages = declared(&read, page_schema).unwrap();
             JoinInput {
                 id,

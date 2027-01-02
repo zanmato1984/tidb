@@ -39,7 +39,7 @@ const SETUP: &[&str] = &[
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
 }
 
 /// One run: the result rows (Go's `ResultSetToStringSlice` text), the
@@ -61,7 +61,7 @@ impl Fixture {
                 crate::run_create_table_on(sql, &mut fixture.catalog).unwrap();
             } else {
                 let ctx = fixture.ctx();
-                crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
+                crate::tiforth_test_store::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
             }
         }
         fixture
@@ -87,12 +87,12 @@ impl Fixture {
     ) -> crate::StmtContext {
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = if parallel { 3.0 } else { 1.0 };
-        env.session.projection_concurrency = 1.0;
+        env.session.projection_concurrency = crate::tiforth_test_store::SERIAL_PROJECTION;
         env.session.shuffle_options.window_concurrency = 1;
         env.session.shuffle_options.stream_agg_concurrency = 1;
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_projection_push_down(false)
+            .with_vars(|vars| vars.allow_projection_push_down = false)
             .with_executor_chunk_sizes(32, 32)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
@@ -118,10 +118,9 @@ impl Fixture {
             let mut physical =
                 crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
                     .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-            prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
-            let state = query_build_state();
-            let (built, table) =
-                record::entries(|| build_root(&physical, &self.catalog, &ctx, state));
+            crate::mem_table_retrieval::prepare_execution_plan(&mut physical, &self.catalog, &ctx)
+                .unwrap();
+            let (built, table) = record::entries(|| build_root(&physical, &self.catalog, &ctx));
             let mut executor = built.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
@@ -313,12 +312,11 @@ fn answer(
     };
     let mut plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx)
         .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-    prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
+    crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
     let mut rows = vec![];
     let ((result, nodes), events) = crate::host_parity::record_events(|| {
         tiforth_routes::capture::rows(|| {
-            let state = query_build_state();
-            let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+            let mut executor = build_root(&plan, &fixture.catalog, &ctx).unwrap();
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut drain = || -> Result<(), crate::ExecError> {
                 executor.open()?;
@@ -446,7 +444,11 @@ fn an_apply_runs_its_inner_side_in_tiforth_for_each_outer_row() {
     for &(sql, operators, expected) in INNER_SIDES {
         for (parallel, cache) in [(false, 0), (false, 1 << 30), (true, 0), (true, 1 << 30)] {
             let at = format!("parallel {parallel}, cache {cache}: {sql}");
-            let ctx = || fixture.apply_ctx(parallel).with_apply_cache_capacity(cache);
+            let ctx = || {
+                fixture
+                    .apply_ctx(parallel)
+                    .with_vars(|vars| vars.apply_cache_capacity = cache)
+            };
             let (off, _, native) = answer(&fixture, sql, false, ctx(), End::Drained);
             assert_eq!(off.rows, expected, "{at}");
             assert_eq!(off.error, None, "{at}");
@@ -481,7 +483,11 @@ fn an_apply_inner_side_fails_and_warns_at_its_outer_row() {
     let overflow = "SELECT a, (SELECT /*+ NO_DECORRELATE() HASH_AGG() */ MAX(9223372036854775707 + u.v * t.a) FROM u WHERE u.a = t.a) FROM t";
     let warning = "SELECT a, (SELECT /*+ NO_DECORRELATE() HASH_AGG() */ SUM(u.v / (t.a - 2)) FROM u WHERE u.a = t.a) FROM t";
     for parallel in [false, true] {
-        let ctx = || fixture.apply_ctx(parallel).with_apply_cache_capacity(0);
+        let ctx = || {
+            fixture
+                .apply_ctx(parallel)
+                .with_vars(|vars| vars.apply_cache_capacity = 0)
+        };
         for chunk in [1, 32] {
             let ctx = || ctx().with_executor_chunk_sizes(chunk, chunk);
             let at = format!("parallel {parallel}, chunk {chunk}");
@@ -579,7 +585,11 @@ fn a_recursive_part_runs_in_tiforth_for_each_round() {
         ),
     ];
     for &(sql, expected) in cases {
-        let ctx = || fixture.apply_ctx(false).with_apply_cache_capacity(0);
+        let ctx = || {
+            fixture
+                .apply_ctx(false)
+                .with_vars(|vars| vars.apply_cache_capacity = 0)
+        };
         let (off, ..) = answer(&fixture, sql, false, ctx(), End::Drained);
         assert_eq!(off.rows, expected, "{sql}");
         let (on, nodes, _) = answer(&fixture, sql, true, ctx(), End::Drained);
@@ -605,7 +615,6 @@ pub(super) fn prepared_below_apply(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> PhysicalPlan {
-    use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
     let sql =
         "SELECT a, (SELECT /*+ NO_DECORRELATE() */ SUM(v) FROM u WHERE u.a = t.a) AS s FROM t";
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
@@ -618,10 +627,8 @@ pub(super) fn prepared_below_apply(
     let apply = apply_in(&mut plan).expect("an Apply");
     let index = apply.hash_join.inner_child_idx;
     apply.hash_join.base.children_mut()[index] = inner;
-    Segmenter::new(ctx, StatementRole::Query)
-        .cut(&mut plan)
-        .unwrap();
-    prepare_execution_plan(&mut plan, catalog, ctx).unwrap();
+    segment(&mut plan, ctx, false).unwrap();
+    crate::mem_table_retrieval::prepare_execution_plan(&mut plan, catalog, ctx).unwrap();
     let apply = apply_in(&mut plan).expect("an Apply");
     apply.hash_join.base.children_mut().swap_remove(index)
 }
@@ -640,7 +647,7 @@ fn reopened(
     };
     let plan = crate::driver::optimize_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     let plan = prepared_below_apply(plan, &fixture.catalog, &ctx);
-    build_with_state(&plan, &fixture.catalog, &ctx, &mut query_build_state()).unwrap()
+    build_root(&plan, &fixture.catalog, &ctx).unwrap()
 }
 
 // Between two openings a segment of an Apply's inner side keeps one reserve
@@ -661,7 +668,7 @@ fn a_reopened_segment_keeps_one_reserve() {
             .collect();
         let sql = format!("INSERT INTO {table} VALUES {}", rows.join(","));
         let ctx = fixture.ctx();
-        crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
     }
     for sql in [
         "SELECT v + 1 FROM t WHERE v >= 0",

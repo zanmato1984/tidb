@@ -1151,22 +1151,21 @@ fn the_default_frame_follows_each_keys_direction() {
     }
 }
 
-/// A window checks the percentile as the aggregate does. Go's window path
-/// dereferences a nil pointer instead.
+/// The grammar has no window form of APPROX_PERCENTILE, as Go's.
 #[test]
-fn approx_percentile_over_a_window_refuses_a_percentage_out_of_range() {
+fn approx_percentile_refuses_a_window_and_a_percentage_out_of_range() {
     let mut session = Session::new();
     session.run("CREATE TABLE w (a INT)").unwrap();
     session.run("INSERT INTO w VALUES (1), (1)").unwrap();
-    for sql in [
-        "SELECT APPROX_PERCENTILE(a, 101) OVER () FROM w",
-        "SELECT APPROX_PERCENTILE(a, 101) FROM w",
-    ] {
-        let error = session.run(sql).unwrap_err().to_mysql_error();
-        assert_eq!(error.code, 1105, "{sql}");
-        assert_eq!(
-            error.message, "Percentage value 101 is out of range [1, 100]",
-            "{sql}"
-        );
-    }
+    let mut error = |sql| session.run(sql).unwrap_err().to_mysql_error();
+    assert_eq!(
+        error("SELECT APPROX_PERCENTILE(a, 50) OVER () FROM w").code,
+        1064
+    );
+    let error = error("SELECT APPROX_PERCENTILE(a, 101) FROM w");
+    assert_eq!(error.code, 1105);
+    assert_eq!(
+        error.message,
+        "Percentage value 101 is out of range [1, 100]"
+    );
 }

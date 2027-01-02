@@ -132,7 +132,7 @@ fn read_projection<T>(ch: &Receiver<T>, finish_ch: &Receiver<()>) -> Option<T> {
 /// Go `isUnparallelExec`: a ProjectionExec of `num_workers` workers and
 /// output `fields` runs on its serial path. The TiForth routes that stand
 /// for one take their child chunks by it (`ChildChunk::of_projection`).
-pub(crate) fn is_unparallel_exec(num_workers: usize, fields: &[FieldType]) -> bool {
+pub(crate) fn is_unparallel_exec(num_workers: usize, fields: &[tidb_datatype::FieldType]) -> bool {
     num_workers == 0 || fields.is_empty()
 }
 

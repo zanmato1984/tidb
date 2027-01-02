@@ -742,7 +742,11 @@ pub fn spill_action(
     partition: &SortPartition,
     spill_limit: i64,
 ) -> (Arc<SpillDiskAction>, Arc<AtomicBool>) {
-    spill_action_of(partition.mem_tracker(), spill_limit)
+    let tracker = partition.mem_tracker.as_ref();
+    spill_action_of(
+        tracker.expect("a run that spills by this action has its tracker"),
+        spill_limit,
+    )
 }
 
 /// [`spill_action`] for rows charged to `tracker`, whoever holds them.

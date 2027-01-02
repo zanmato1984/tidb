@@ -22,5 +22,11 @@ go_answers! { "fix_a07_go.txt":
     range_frame_offset_above_int64,
     recursive_cte_null_typed_column,
     recursive_cte_null_typed_column_consumers,
+    /// Go's sums and variances fail inside: the planner puts no cast over an
+    /// argument of the type NULL (`WrapCastForAggArgs`), and the function then
+    /// reads the column's empty cells as doubles. TiForth reads such an argument
+    /// as `m + 0`, in an aggregate and in a window.
+    recursive_cte_null_typed_column_arguments,
+    columns_of_nulls_only,
     table_constraints_lists_checks,
 }

@@ -2,33 +2,17 @@
 use super::*;
 use serde_json::{json, Value};
 use std::{env, fs};
-use tidb_session::domain::{mock_store::MockStoreDomain, resultset_source::TryDetach};
-
-#[cfg(feature = "jemalloc")]
-#[global_allocator]
-static SERVER_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-#[cfg(not(feature = "jemalloc"))]
-#[global_allocator]
-static SERVER_ALLOCATOR: std::alloc::System = std::alloc::System;
-
-pub(super) fn process_allocator_type() -> &'static str {
-    std::any::type_name_of_val(&SERVER_ALLOCATOR)
-}
+use tidb_format_textrow::result_encoder::ResultEncoder;
+use tidb_session::domain::mock_store::MockStoreDomain;
 
 #[derive(Default)]
 struct Packets(Vec<Vec<u8>>);
 
-impl ConnectionPacketOutput for Packets {
-    fn write_packet(&mut self, sequence: u8, payload: &[u8]) -> Result<u8, MysqlConnectionError> {
-        assert_eq!(usize::from(sequence), self.0.len() + 1);
+impl crate::resultset_writer::ResultSetSink for Packets {
+    fn write_payload(&mut self, payload: &[u8]) -> Result<(), MysqlError> {
         self.0.push(payload.to_vec());
-        Ok(sequence.wrapping_add(1))
+        Ok(())
     }
-}
-fn status(packet: &[u8]) -> u16 {
-    assert_eq!(packet.len(), 5);
-    assert_eq!(packet[0], 0xfe);
-    u16::from_le_bytes([packet[3], packet[4]])
 }
 fn binary_row(data: &[u8], width: usize) -> Value {
     assert_eq!(data[0], 0);
@@ -123,67 +107,40 @@ fn fetch_seventeen() {
         let width = prep.result_fields().len();
         let mut registry = PreparedStatementRegistry::default();
         let statement_id = registry.insert(prep).unwrap();
-        let mut bytes = Vec::from(statement_id.to_le_bytes());
-        bytes.push(crate::prepared_statement::CURSOR_TYPE_READ_ONLY);
-        bytes.extend(1u32.to_le_bytes());
-        let command =
-            crate::prepared_statement::decode_prepared_statement_execute(&bytes, 0, None).unwrap();
-        assert_eq!(
-            command.cursor_flags,
-            crate::prepared_statement::CURSOR_TYPE_READ_ONLY
-        );
-        let prep = registry
-            .get(command.statement_id)
-            .unwrap()
-            .statement
-            .clone();
+        let prep = registry.get(statement_id).unwrap().statement.clone();
         let GeneralExecuteOutcome::Rows(mut result) =
             QuerySession::execute_general(&mut session, &prep, &[]).unwrap()
         else {
             panic!("prepared SELECT returned no rows")
         };
-        let framing = WireFraming {
-            protocol_41: true,
-            deprecate_eof: false,
-        };
         let encoder = ResultEncoder::null();
-        let mut out = Packets::default();
-        let (cursor, delivery) = match result.try_detach() {
-            TryDetach::Detached(source) => {
-                let authority = result.take_cursor_materialization().unwrap();
-                drop(result);
-                let cursor = open_lazy_cursor(
-                    source,
-                    (authority.init_chunk_size, authority.max_chunk_size),
-                    QuerySession::wire_status(&session),
-                    QuerySession::warning_count(&session),
-                    &mut out,
-                    framing,
-                    encoder.clone(),
+        let (cursor, delivery) = match execute_with_cursor(&mut result, true) {
+            Executed::Detached(source, (capacity, max_chunk_size)) => {
+                let cursor =
+                    LazyCursorState::wrap_with_lazy_cursor(source, capacity, max_chunk_size);
+                (
+                    CursorResultSet::Lazy(cursor.expect("open lazy cursor")),
+                    "lazy",
                 )
-                .ok()
-                .expect("open lazy cursor");
-                (cursor, "lazy")
             }
-            TryDetach::NotDetached => {
-                let cursor = open_prepared_cursor(&mut result, &mut out, framing, encoder.clone())
-                    .ok()
-                    .expect("materialize cursor while the statement owns its account");
-                drop(result);
-                (cursor, "materialized")
-            }
-            TryDetach::Failed(error) => panic!("server cursor detach failed: {error:?}"),
+            Executed::Cursor(cursor) => (cursor, "materialized"),
+            Executed::CursorFailed(error) => panic!("server cursor failed: {error:?}"),
+            _ => unreachable!("a cursor was asked for"),
         };
-        assert!(registry.open_cursor(command.statement_id, cursor).is_none());
-        assert_eq!(out.0.len(), width + 2);
-        assert_eq!(out.0[0], [width as u8]);
-        let metadata: Vec<_> = out.0[1..width + 1]
-            .iter()
-            .map(|field| field.iter().map(|b| format!("{b:02x}")).collect::<String>())
-            .collect();
-        let open_eof = out.0.last().unwrap();
-        let opened = status(open_eof);
-        let execute_warning_count = u16::from_le_bytes([open_eof[1], open_eof[2]]);
+        drop(result);
+        let mut metadata = vec![];
+        write_column_info(cursor.columns(), &encoder, &mut vec![], |field| {
+            metadata.push(field.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            Ok::<_, MysqlError>(())
+        })
+        .unwrap();
+        assert_eq!(metadata.remove(0), format!("{width:02x}"));
+        assert_eq!(metadata.len(), width);
+        assert!(registry.open_cursor(statement_id, cursor).is_none());
+        let opened = QuerySession::wire_status(&session)
+            .with(SERVER_STATUS_CURSOR_EXISTS)
+            .bits();
+        let execute_warning_count = QuerySession::warning_count(&session);
         assert_eq!(opened & 0xc0, 0x40);
         let mut rows = vec![];
         let mut sizes = vec![];
@@ -195,36 +152,27 @@ fn fetch_seventeen() {
         let page_size = size as usize;
         let flags = QuerySession::wire_status(&session);
         loop {
-            out.0.clear();
+            let mut out = Packets::default();
             let mut cursor = registry
                 .take_cursor(fetch_id)
                 .expect("FETCH must resolve the live prepared handle");
             let completed = cursor
-                .write_fetch(
-                    &mut out,
-                    size,
-                    framing.result_set(flags.with(SERVER_STATUS_CURSOR_EXISTS), 0, encoder.clone()),
-                    framing.result_set(
-                        flags
-                            .with(SERVER_STATUS_LAST_ROW_SEND)
-                            .without(SERVER_STATUS_CURSOR_EXISTS),
-                        0,
-                        encoder.clone(),
-                    ),
-                )
-                .ok()
+                .write_fetch(&mut out, size, encoder.clone())
                 .expect("server cursor FETCH failed");
-            let eof = status(out.0.last().unwrap());
+            let status = if completed {
+                flags
+                    .with(SERVER_STATUS_LAST_ROW_SEND)
+                    .without(SERVER_STATUS_CURSOR_EXISTS)
+            } else {
+                flags.with(SERVER_STATUS_CURSOR_EXISTS)
+            };
+            let eof = status.bits();
             assert_eq!(eof & 0xc0, if completed { 0x80 } else { 0x40 });
-            let fetched = out.0.len() - 1;
+            let fetched = out.0.len();
             assert!(fetched <= page_size && (completed || fetched == page_size));
             sizes.push(fetched);
             statuses.push(eof);
-            rows.extend(
-                out.0[..fetched]
-                    .iter()
-                    .map(|packet| binary_row(packet, width)),
-            );
+            rows.extend(out.0.iter().map(|packet| binary_row(packet, width)));
             if completed {
                 break;
             }

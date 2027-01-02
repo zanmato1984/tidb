@@ -8,15 +8,15 @@ use tiforth_functions::scalar::Scalar;
 use tiforth_operator::max_one_row::{MaxOneRow, MaxOneRowPlan};
 
 #[derive(Default)]
-pub(in crate::driver::physical_builder) struct Bindings {
-    pub(in crate::driver::physical_builder) parameters: Vec<Scalar<'static>>,
-    pub(in crate::driver::physical_builder) correlated: Vec<Scalar<'static>>,
+pub(in crate::builder::tiforth) struct Bindings {
+    pub(in crate::builder::tiforth) parameters: Vec<Scalar<'static>>,
+    pub(in crate::builder::tiforth) correlated: Vec<Scalar<'static>>,
 }
 
-pub(in crate::driver::physical_builder) type Provide =
+pub(in crate::builder::tiforth) type Provide =
     Box<dyn FnMut() -> Result<Bindings, ExecError> + Send>;
 
-pub(in crate::driver::physical_builder) struct Worker {
+pub(in crate::builder::tiforth) struct Worker {
     provide: Provide,
     rounds: ReopenRounds,
     scoped_child: bool,
@@ -52,25 +52,25 @@ pub(super) fn count_instance() {
 
 /// The members' programs compiled.
 #[cfg(test)]
-pub(in crate::driver::physical_builder) fn program_count() -> usize {
+pub(in crate::builder::tiforth) fn program_count() -> usize {
     PROGRAMS.get()
 }
 
 /// The templates of executors that open repeatedly, and their I/O lanes.
 #[cfg(test)]
-pub(in crate::driver::physical_builder) fn build_counts() -> (usize, usize) {
+pub(in crate::builder::tiforth) fn build_counts() -> (usize, usize) {
     (TEMPLATES.get(), RUNS.get())
 }
 
 /// [`build_counts`], and the openings of such executors.
 #[cfg(test)]
-pub(in crate::driver::physical_builder) fn lifecycle_counts() -> (usize, usize, usize) {
+pub(in crate::builder::tiforth) fn lifecycle_counts() -> (usize, usize, usize) {
     let (templates, runs) = build_counts();
     (templates, runs, INSTANCES.get())
 }
 
 impl Worker {
-    pub(in crate::driver::physical_builder) fn new(provide: Provide) -> Self {
+    pub(in crate::builder::tiforth) fn new(provide: Provide) -> Self {
         Self {
             provide,
             rounds: ReopenRounds::default(),
@@ -86,7 +86,7 @@ impl Worker {
         }
     }
 
-    pub(in crate::driver::physical_builder) fn input(&mut self) -> Result<Bindings, ExecError> {
+    pub(in crate::builder::tiforth) fn input(&mut self) -> Result<Bindings, ExecError> {
         self.rounds.check()?;
         (self.provide)()
     }
@@ -100,7 +100,7 @@ impl Worker {
     }
 
     /// The round of an opening whose child has opened.
-    pub(in crate::driver::physical_builder) fn begin(
+    pub(in crate::builder::tiforth) fn begin(
         &mut self,
         statement: &crate::StatementMemory,
         options: host_run::RunOptions,
@@ -112,13 +112,13 @@ impl Worker {
         }
     }
 
-    pub(in crate::driver::physical_builder) fn wait(&self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn wait(&self) -> Result<(), ExecError> {
         self.rounds.wait()
     }
 }
 
 /// Lazily retain the I/O lanes of an executor that opens repeatedly.
-pub(in crate::driver::physical_builder) struct ReopenRounds {
+pub(in crate::builder::tiforth) struct ReopenRounds {
     run: Option<host_run::StatementRun>,
     lanes: usize,
 }
@@ -131,17 +131,17 @@ impl Default for ReopenRounds {
 
 impl ReopenRounds {
     /// For a run that reads as many children at once.
-    pub(in crate::driver::physical_builder) fn with_lanes(lanes: usize) -> Self {
+    pub(in crate::builder::tiforth) fn with_lanes(lanes: usize) -> Self {
         Self { run: None, lanes }
     }
 
-    pub(in crate::driver::physical_builder) fn check(&self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn check(&self) -> Result<(), ExecError> {
         self.run
             .as_ref()
             .map_or(Ok(()), host_run::StatementRun::check)
     }
 
-    pub(in crate::driver::physical_builder) fn begin(
+    pub(in crate::builder::tiforth) fn begin(
         &mut self,
         statement: &crate::StatementMemory,
         options: host_run::RunOptions,
@@ -149,7 +149,7 @@ impl ReopenRounds {
         self.worker_run().begin(statement, options)
     }
 
-    pub(in crate::driver::physical_builder) fn begin_scoped(
+    pub(in crate::builder::tiforth) fn begin_scoped(
         &mut self,
         statement: &crate::StatementMemory,
         options: host_run::RunOptions,
@@ -157,7 +157,7 @@ impl ReopenRounds {
         self.worker_run().begin_scoped(statement, options)
     }
 
-    pub(in crate::driver::physical_builder) fn begin_renewed(
+    pub(in crate::builder::tiforth) fn begin_renewed(
         &mut self,
         statement: &crate::StatementMemory,
         options: host_run::RunOptions,
@@ -174,7 +174,7 @@ impl ReopenRounds {
         })
     }
 
-    pub(in crate::driver::physical_builder) fn wait(&self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn wait(&self) -> Result<(), ExecError> {
         self.run
             .as_ref()
             .map_or(Ok(()), host_run::StatementRun::wait)
@@ -305,7 +305,7 @@ pub(super) struct Template {
 }
 
 /// The bytes of a new chunk of the rows of an executor of `meta`.
-fn chunk_bytes(meta: &ExecutorMeta) -> i64 {
+fn chunk_bytes(meta: &BaseExecutorV2) -> i64 {
     meta.new_first_chunk().memory_usage()
 }
 
@@ -399,7 +399,7 @@ impl Template {
     pub(super) fn compile(
         binding: &Binding,
         input: LogicalSchema<'_>,
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         statement: &crate::StatementMemory,
         reserve: Option<&Arc<ReopenReserve>>,
         report: impl Fn(usize, ConditionLevel, RenderedCondition<'_>) -> Result<(), KernelError>
@@ -521,11 +521,11 @@ impl Template {
 impl Binding {
     /// Test providers can supply different bindings each round.
     #[cfg(test)]
-    pub(in crate::driver::physical_builder) fn reopenable_executor(
+    pub(in crate::builder::tiforth) fn reopenable_executor(
         self,
         child: Box<dyn Executor>,
         provide: Provide,
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         statement: crate::StatementMemory,
         reader_id: i32,
         operator_id: i32,
@@ -538,7 +538,7 @@ impl Binding {
 
 /// A fragment's child by its schema and types alone, what a binding reads
 /// of it: the aggregate whose result pipes the fragment's members are.
-pub(super) struct PlannedReader(pub(super) ExecutorMeta);
+pub(super) struct PlannedReader(pub(super) BaseExecutorV2);
 
 impl Executor for PlannedReader {
     fn open(&mut self) -> Result<(), ExecError> {
@@ -550,19 +550,8 @@ impl Executor for PlannedReader {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.0.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.0.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.0.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.0.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.0.new_chunk()
+
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.0
     }
 }

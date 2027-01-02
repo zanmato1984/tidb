@@ -359,7 +359,7 @@ fn a_limit_ends_a_join_within_the_matches_of_one_row() {
         "INSERT INTO one VALUES (1,7)".to_owned(),
         format!("INSERT INTO many VALUES {}", rows.join(",")),
     ] {
-        crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     }
     for hint in [
         "INL_JOIN(many)",
@@ -449,7 +449,7 @@ fn explain_analyze_counts_a_join_below_a_limit_as_the_native_one() {
             panic!("not a SELECT: {sql}")
         };
         let format = crate::ExplainFormat::Brief;
-        let (_, lines) =
+        let lines =
             crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format)
                 .unwrap();
         ctx.statement_memory().finish_statement();

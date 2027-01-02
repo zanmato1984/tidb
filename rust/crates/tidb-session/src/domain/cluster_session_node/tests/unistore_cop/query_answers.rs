@@ -75,6 +75,12 @@ go_answers! { "query_answers_go.txt":
     a_gap_after_the_last_timestamp,
     a_timestamp_out_of_its_range,
     time_values_compare_with_their_fraction,
+    /// Native's CONVERT_TZ goes on past the year 9999, the last one of a
+    /// DATETIME. TiForth takes no such value from a constant, a column or a
+    /// user variable: error 1292, core docs/requirements.md "Design decisions at
+    /// semantic boundaries". MySQL 8.4.8 keeps the value unconverted.
+    a_datetime_past_the_last_year,
+    /// As [`a_datetime_past_the_last_year`].
     convert_tz_of_the_last_days,
     str_to_date_with_trailing_blanks,
     timediff_of_a_zero_timestamp,

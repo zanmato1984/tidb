@@ -9,7 +9,7 @@
 
 use super::*;
 use std::ops::Range;
-use std::task::{Context, Wake, Waker};
+use std::task::Poll;
 use tiforth_operator::batch_rows::host_rows;
 use tiforth_pipeline::push::{Breaker, PushRun, Turn};
 use tiforth_types::HostPage;
@@ -18,7 +18,7 @@ use tiforth_types::HostPage;
 #[path = "tiforth_serial_run_tests.rs"]
 mod tests;
 
-pub(in crate::driver::physical_builder) struct SerialRun {
+pub(in crate::builder::tiforth) struct SerialRun {
     name: &'static str,
     statement: crate::StatementMemory,
     // Kept for all openings, which give it new operators.
@@ -34,9 +34,9 @@ pub(in crate::driver::physical_builder) struct SerialRun {
 
 /// A page of the result: its columns, and the rows of those the host kept.
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) struct ResultPage {
-    pub(in crate::driver::physical_builder) columns: Arc<RecordBatch>,
-    pub(in crate::driver::physical_builder) host: HostPage,
+pub(in crate::builder::tiforth) struct ResultPage {
+    pub(in crate::builder::tiforth) columns: Arc<RecordBatch>,
+    pub(in crate::builder::tiforth) host: HostPage,
 }
 
 /// Why a run stops before the end of its result.
@@ -53,7 +53,7 @@ impl From<ArrowError> for Failure {
 }
 
 impl SerialRun {
-    pub(in crate::driver::physical_builder) fn new(
+    pub(in crate::builder::tiforth) fn new(
         name: &'static str,
         statement: &crate::StatementMemory,
     ) -> Self {
@@ -71,7 +71,7 @@ impl SerialRun {
     /// which reads the native input and each other one the result of the one
     /// before it, and `pipes`, which read the last one's; without a breaker
     /// they read the native input. Nothing runs before the first Next.
-    pub(in crate::driver::physical_builder) fn open(
+    pub(in crate::builder::tiforth) fn open(
         &mut self,
         breakers: Vec<Breaker<TiForthTypes>>,
         pipes: Vec<SharedPipeOp<TiForthTypes>>,
@@ -86,7 +86,7 @@ impl SerialRun {
     }
 
     /// Drops this opening's operators and pages.
-    pub(in crate::driver::physical_builder) fn close(&mut self) {
+    pub(in crate::builder::tiforth) fn close(&mut self) {
         if let Some(run) = &mut self.run {
             run.close();
         }
@@ -103,7 +103,7 @@ impl SerialRun {
     /// the operators and pages, and each later Next fails too. A panic of
     /// the child unwinds through `read` to the caller, as through a native
     /// executor, and the run holds its pages until it is closed.
-    pub(in crate::driver::physical_builder) fn take(
+    pub(in crate::builder::tiforth) fn take(
         &mut self,
         rows: usize,
         mut read: impl FnMut() -> Result<Option<Arc<RecordBatch>>, ExecError>,
@@ -115,7 +115,7 @@ impl SerialRun {
     }
 
     /// [`Self::take`] for an input whose pages carry rows the host kept.
-    pub(in crate::driver::physical_builder) fn take_page(
+    pub(in crate::builder::tiforth) fn take_page(
         &mut self,
         rows: usize,
         read: impl FnMut() -> Result<Option<Batch>, ExecError>,
@@ -127,7 +127,7 @@ impl SerialRun {
     /// [`Self::take_page`] of a run whose operators ask for native work that
     /// this thread does, such as a run of an Apply's inner side: `work` does
     /// what they wait for, between two turns, and says whether there was any.
-    pub(in crate::driver::physical_builder) fn take_page_beside(
+    pub(in crate::builder::tiforth) fn take_page_beside(
         &mut self,
         rows: usize,
         read: impl FnMut() -> Result<Option<Batch>, ExecError>,
@@ -210,29 +210,22 @@ fn check(statement: &crate::StatementMemory) -> Result<(), ArrowError> {
         .map_err(|stop| ArrowError::ComputeError(stop.to_mysql_error().to_string()))
 }
 
-/// Waits until `run` can go on: for a spill file, or for the lock of a
-/// GET_LOCK. A KILL ends the wait.
+/// Waits until `run` can go on, for a spill file. A KILL ends the wait.
 fn wait_outside(
     run: &PushRun<TiForthTypes>,
     statement: &crate::StatementMemory,
 ) -> Result<(), ArrowError> {
-    struct Unpark(std::thread::Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
+    let mut killed = None;
+    tidb_goruntime::proc::block_on(std::future::poll_fn(|cx| {
+        killed.get_or_insert_with(|| {
+            let waker = cx.waker().clone();
+            statement
+                .sql_killer()
+                .subscribe_kill(move |_| waker.wake_by_ref())
+        });
+        if run.poll_resumed(cx).is_ready() {
+            return Poll::Ready(Ok(()));
         }
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let killed = waker.clone();
-    let _killed = statement
-        .sql_killer()
-        .subscribe_kill(move |_| killed.wake_by_ref());
-    let mut cx = Context::from_waker(&waker);
-    // Each wake after the poll or the check ends the park, or keeps the next
-    // one from blocking.
-    while run.poll_resumed(&mut cx).is_pending() {
-        check(statement)?;
-        std::thread::park();
-    }
-    Ok(())
+        check(statement).map_or_else(|stop| Poll::Ready(Err(stop)), |()| Poll::Pending)
+    }))
 }

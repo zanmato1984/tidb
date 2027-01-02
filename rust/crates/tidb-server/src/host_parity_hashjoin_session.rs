@@ -53,9 +53,10 @@ fn run(
         .zip(types)
         .map(|(field, ty)| {
             json!({
-                "schema": field.schema, "table": field.table, "org_table": field.org_table,
-                "org_name": field.org_name, "empty_org_name": field.empty_org_name,
-                "name": field.name, "type": ty.code().mysql_type(), "flags": ty.raw_flags(),
+                "schema": field.schema.as_str(), "table": field.table.as_str(),
+                "org_table": field.org_table.as_str(),
+                "org_name": field.org_name.as_str(), "empty_org_name": field.empty_org_name,
+                "name": field.name.as_str(), "type": ty.code().mysql_type(), "flags": ty.raw_flags(),
                 "width": ty.flen(), "decimal": ty.decimal(), "charset": ty.charset_name(),
                 "collation": ty.collation_name(),
             })
@@ -114,11 +115,7 @@ fn hashjoin_session() {
             .run(sql)
             .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
     }
-    let allocator = if cfg!(feature = "jemalloc") {
-        "jemalloc"
-    } else {
-        "platform"
-    };
+    let allocator = "jemalloc";
     let cancel = env::var("TIFORTH_HASHJOIN_CANCEL").as_deref() == Ok("on");
     let on = |name: &str| env::var(name).as_deref() == Ok("on");
     let fail = on("TIFORTH_HASHJOIN_FAIL_BUILD");
@@ -163,7 +160,7 @@ fn hashjoin_session() {
         let record = json!({
             "id":query.id, "sql":query.sql, "allocator":allocator, "fields":fields, "rows":rows, "pages":pages, "error":error,
             "session_bytes":session_bytes, "reuse":reuse,
-            "runtime_allocator":super::legacy_cursor::process_allocator_type(),
+            "runtime_allocator":"tikv_jemallocator::Jemalloc",
         });
         serde_json::to_writer(&mut out, &record).unwrap();
         writeln!(out).unwrap();

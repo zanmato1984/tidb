@@ -9,9 +9,7 @@ fn drain(fixture: &Fixture, spec: &Value, retained: usize, deny: bool, selected:
         panic!("expected the original LOCATE SELECT");
     };
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let mut rs =
-        driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx)
-            .unwrap();
+    let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     let fields: Vec<_> = rs.columns().iter().map(field).collect();
     let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
     let mut saved = Vec::new();

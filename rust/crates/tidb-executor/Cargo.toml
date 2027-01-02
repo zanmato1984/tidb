@@ -17,7 +17,7 @@ tiforth-jemalloc = ["tiforth", "tidb-tiforth-statement/jemalloc"]
 tiforth = [
     "dep:arrow-array", "dep:arrow-data", "dep:arrow-schema", "dep:broken-pipeline",
     "dep:tiforth-memory", "dep:tiforth-collation",
-    "dep:tidb-tiforth-statement", "dep:broken-pipeline-schedule",
+    "dep:tidb-tiforth-statement", "dep:tidb-disk", "dep:broken-pipeline-schedule",
     "dep:tiforth-functions", "dep:arrow-buffer", "dep:tiforth-operator", "dep:tiforth-pipeline", "dep:tiforth-expression", "dep:tiforth-types", "dep:tiforth-host-binding", "tidb-expr/tiforth-binding",
 ]
 # Test hooks other crates' tests read (the digest-call counter).
@@ -64,6 +64,7 @@ tiforth-host-binding = { path = "../../../../tiforth/crates/tiforth-host-binding
 tiforth-memory = { path = "../../../../tiforth/crates/tiforth-memory", optional = true }
 tiforth-collation = { path = "../../../../tiforth/crates/tiforth-collation", optional = true }
 tidb-tiforth-statement = { path = "../tidb-tiforth-statement", optional = true }
+tidb-disk = { path = "../tidb-disk", optional = true }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
@@ -256,7 +257,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 tidb-goruntime = { path = "../tidb-goruntime", features = ["count-allocations", "lock-count", "testify"] }
-tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
+tidb-expr = { path = "../tidb-expr", features = ["test-util", "tiforth-plan-check"] }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec", features = ["test-util"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }
@@ -267,8 +268,6 @@ hex = "0.4"
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 # With `tiforth`, the TiForth route checks each call's plan against a fresh one
 # (#refine:#142, #refine:#177); this crate's tests and the workspace's test build only.
-tidb-expr = { path = "../tidb-expr", features = ["tiforth-plan-check"] }
-tidb-executor-join = { path = "../tidb-executor-join", features = ["test-util"] }
 # This crate's host-parity tests arm and read the statement allocator's hooks
 # (#216); the test build only.
 tidb-tiforth-statement = { path = "../tidb-tiforth-statement", features = ["test-util"] }

@@ -238,6 +238,9 @@ pub struct CachedPlanRebuildContext<'a> {
     /// The first reason the ranger passed to Go's `SetSkipPlanCache` while
     /// rebuilding; like Go, the rebuild goes on to its range checks.
     skip_plan_cache: std::sync::OnceLock<String>,
+    /// Whether only the deferred constants without a value are evaluated
+    /// ([`evaluate_deferred`]).
+    unevaluated_only: bool,
 }
 
 impl<'a> CachedPlanRebuildContext<'a> {
@@ -256,6 +259,7 @@ impl<'a> CachedPlanRebuildContext<'a> {
                 fix_54337: false,
             },
             skip_plan_cache: std::sync::OnceLock::new(),
+            unevaluated_only: false,
         }
     }
 
@@ -455,6 +459,9 @@ fn bind_expression(
     expression: &mut Expression,
     context: &CachedPlanRebuildContext<'_>,
 ) -> Result<(), PlanCacheRebuildError> {
+    if context.unevaluated_only && !expression.has_unevaluated() {
+        return Ok(());
+    }
     match expression {
         Expression::Column(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {
             Ok(())
@@ -1058,6 +1065,50 @@ fn rebuild_index_plans_head(
     }
     for child in children {
         bind_subtree_expressions(child, context)?;
+    }
+    Ok(())
+}
+
+/// Evaluates the deferred constants of `plan`'s root operators that have no
+/// value yet, for the execution of `statement` about to run it: a plan just
+/// built has none for a masking policy's `CURRENT_USER()`. They stay deferred,
+/// so a cached plan's next execution evaluates them again
+/// ([`rebuild_ranges_for_cached_plan`]), whoever runs it.
+pub fn evaluate_deferred(
+    plan: &mut PhysicalPlan,
+    statement: &StmtContext,
+) -> Result<(), PlanCacheRebuildError> {
+    let evaluator =
+        |expression: &Expression| tidb_expr::eval_expression_once(expression, statement);
+    let mut context = CachedPlanRebuildContext::new(&[]).with_deferred_evaluator(&evaluator);
+    context.unevaluated_only = true;
+    evaluate_subtree(plan, &context)
+}
+
+fn evaluate_subtree(
+    plan: &mut PhysicalPlan,
+    context: &CachedPlanRebuildContext<'_>,
+) -> Result<(), PlanCacheRebuildError> {
+    bind_plan_expressions(plan, context)?;
+    match plan {
+        PhysicalPlan::CTE(cte) => {
+            evaluate_subtree(&mut cte.seed_plan, context)?;
+            if let Some(recursive) = cte.recur_plan.as_mut() {
+                evaluate_subtree(recursive, context)?;
+            }
+        }
+        PhysicalPlan::ShuffleReceiver(receiver) => {
+            evaluate_subtree(&mut receiver.data_source, context)?
+        }
+        PhysicalPlan::Dml(dml) => {
+            if let Some(source) = dml.select_plan.as_mut() {
+                evaluate_subtree(source, context)?;
+            }
+        }
+        _ => {}
+    }
+    for child in plan.base_mut().children_mut() {
+        evaluate_subtree(child, context)?;
     }
     Ok(())
 }

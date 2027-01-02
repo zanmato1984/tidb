@@ -636,7 +636,8 @@ impl Column {
         let appended = data.append_owned(|data| {
             let sizes = (0..rows).map(|row| if is_valid(row) { cell(row).len() } else { 0 });
             crate::go_append::go_reserve_extends(data, sizes);
-            crate::go_append::go_reserve_pushes(ends, rows);
+            let ends = ends.make_owned();
+            ends.go_reserve_pushes(rows);
             let base = i64::try_from(data.len()).expect("column offset overflow");
             // A valid row ends at the data's length, a NULL repeats the last
             // offset (`append_bytes`, `append_null`): with the last offset
@@ -814,8 +815,12 @@ impl Column {
     /// first, set for a row that is not NULL: Arrow's validity layout) and,
     /// for a variable-length column, the row offsets into those bytes (row
     /// `i` is `offsets[i]..offsets[i + 1]`; empty for a fixed column).
-    pub fn with_buffers<R>(&self, f: impl FnOnce(&[u8], &[u8], &[i64]) -> R) -> R {
-        f(self.data.read().as_ref(), &self.null_bitmap, &self.offsets)
+    pub fn with_buffers<R>(&self, f: impl FnOnce(&[u8], &[u8], OffsetSlice<'_>) -> R) -> R {
+        f(
+            self.data.read().as_ref(),
+            &self.null_bitmap,
+            self.offsets.as_slice(),
+        )
     }
 
     /// Go `GetTime`: the `types.Time` in the specific row.
@@ -2818,10 +2823,15 @@ fn bit(bits: &[u8], index: usize) -> bool {
 /// [`append_null_bit`] for each: the bitmap grows a byte at a time as Go's
 /// appends grow it, and each valid row sets its bit. `valid` is an LSB-first
 /// bitmap and the bit of the first row; `None` is every row valid.
-fn or_validity(bitmap: &mut ColumnBuffer<u8>, length: usize, rows: usize, valid: Option<(&[u8], usize)>) {
+fn or_validity(
+    bitmap: &mut ColumnBuffer<u8>,
+    length: usize,
+    rows: usize,
+    valid: Option<(&[u8], usize)>,
+) {
     let needed = (length + rows + 7) >> 3;
     if needed > bitmap.len() {
-        crate::go_append::go_reserve_pushes(bitmap, needed - bitmap.len());
+        bitmap.go_reserve_pushes(needed - bitmap.len());
         bitmap.resize(needed, 0);
     }
     let mut row = 0;

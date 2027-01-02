@@ -158,7 +158,7 @@ tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-ddl-serverstate = { path = "../tidb-ddl-serverstate" }
 tidb-planner = { path = "../tidb-planner" }
 tidb-unistore = { path = "../tidb-unistore" }
-tidb-executor = { path = "../tidb-executor", features = ["tiforth"] }
+tidb-executor = { path = "../tidb-executor", features = ["tiforth-jemalloc"] }
 tidb-meta = { path = "../tidb-meta" }
 tidb-stmtsummary = { path = "../tidb-stmtsummary" }
 tidb-log = { path = "../tidb-log" }
@@ -206,7 +206,6 @@ tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 rand = "0.10"
 tidb-planner-init = { path = "../tidb-planner-init" }
 tikv-client = { workspace = true, features = ["failpoints"] }
-tidb-executor = { path = "../tidb-executor", features = ["tiforth-count-test"] }
 flate2 = "1"
 tidb-sem-v2 = { path = "../tidb-sem-v2", features = ["intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }
@@ -248,7 +247,7 @@ tidb-disk = { path = "../tidb-disk", features = ["failpoints", "intest"] }
 tidb-domain-core = { path = "../tidb-domain-core", features = ["test-util"] }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler", features = ["failpoints", "mock"] }
 tidb-encrypt = { path = "../tidb-encrypt", features = ["testexport"] }
-tidb-executor = { path = "../tidb-executor", features = ["test-util"] }
+tidb-executor = { path = "../tidb-executor", features = ["test-util", "tiforth-count-test"] }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec", features = ["test-util"] }
 tidb-expr = { path = "../tidb-expr", features = ["test-util"] }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation", features = ["test-util"] }

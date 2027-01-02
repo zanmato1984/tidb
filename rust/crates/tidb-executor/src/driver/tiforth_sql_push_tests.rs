@@ -4,12 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
-use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
-use tidb_txnkv::{
+use tidb_kv::{
     CancelHandle, Client, Key, QueryResponseError, QueryResultSubset, Response, TransportBinding,
     TransportRequest,
 };
+use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
 
+use tidb_goruntime::worker_pool::LanePool;
 use tiforth_functions::scalar::{BOOLEAN_VALIDITY_SITE, BOOLEAN_VALUES_SITE};
 use tiforth_memory::SiteId;
 use tiforth_operator::RecordBatchRows;
@@ -36,10 +37,10 @@ impl ClusterSnapshot for CopSnapshot {
     fn start_ts(&self) -> u64 {
         SNAPSHOT_TS
     }
-    fn get(&mut self, _: &Key) -> Result<Option<Vec<u8>>, StorageError> {
+    fn get(&self, _: &Key) -> Result<Option<Vec<u8>>, StorageError> {
         panic!("expected a coprocessor read")
     }
-    fn scan(&mut self, _: &Key, _: &Key, _: Option<usize>) -> Result<SnapshotPairs, StorageError> {
+    fn scan(&self, _: &Key, _: &Key, _: Option<usize>) -> Result<SnapshotPairs, StorageError> {
         panic!("expected a coprocessor read")
     }
 }
@@ -50,7 +51,7 @@ enum ReadEnd {
 }
 
 struct ReadStarted {
-    range: tidb_txnkv::KeyRange,
+    range: tidb_kv::KeyRange,
     start_ts: u64,
     request: Arc<CancelHandle>,
     labels: Option<labels::LabelSet>,
@@ -90,7 +91,7 @@ impl Client for BlockingCop {
 }
 
 struct BlockingResponse {
-    range: tidb_txnkv::KeyRange,
+    range: tidb_kv::KeyRange,
     start_ts: u64,
     cop: BlockingCop,
     request: Arc<CancelHandle>,
@@ -138,7 +139,7 @@ fn two_columns() -> Schema {
 /// table.
 pub(super) fn native_projection(
     ctx: &crate::StmtContext,
-) -> (Binding, Box<dyn Executor>, ExecutorMeta) {
+) -> (Binding, Box<dyn Executor>, BaseExecutorV2) {
     let (reader, meta) = native_reader_of(ctx, two_columns());
     let fields = input_fields(reader.as_ref()).unwrap();
     let input = LogicalSchema::new(&fields).unwrap();
@@ -175,15 +176,18 @@ fn projection_stage(id: i32, outputs: Vec<(String, BoundExpression)>) -> Fragmen
     FragmentStage::new(id, StageOperator::Projection(projection))
 }
 
-fn native_reader_of(ctx: &crate::StmtContext, schema: Schema) -> (Box<dyn Executor>, ExecutorMeta) {
+fn native_reader_of(
+    ctx: &crate::StmtContext,
+    schema: Schema,
+) -> (Box<dyn Executor>, BaseExecutorV2) {
     use tidb_model::{GoShared, GoSharedPointerSlice, TableInfo};
-    use tidb_planner_core_operator_physicalop::PhysicalTableScan;
+    use tidb_planner_core_operator_physicalop::{PhysicalTableScan, PlanBox};
     let columns: Vec<_> = schema
         .columns
         .iter()
         .map(|col| GoShared::new(col.to_info()))
         .collect();
-    let scan = PhysicalPlan::TableScan(PhysicalTableScan {
+    let scan = PhysicalPlan::TableScan(PlanBox::new(PhysicalTableScan {
         physical_table_id: 7,
         table: Some(GoShared::new(TableInfo {
             id: 7,
@@ -192,11 +196,11 @@ fn native_reader_of(ctx: &crate::StmtContext, schema: Schema) -> (Box<dyn Execut
             ),
             ..Default::default()
         })),
-        columns,
-        ranges: tidb_ranger::points::full_int_range(false),
+        columns: columns.into(),
+        ranges: tidb_ranger::points::full_int_range(false).into(),
         ..Default::default()
-    });
-    let meta = ExecutorMeta::new(schema, 1, 32, 32);
+    }));
+    let meta = BaseExecutorV2::new(schema, 1, 32, 32);
     let catalog = tidb_infoschema_perfschema::mock_catalog();
     let reader = crate::table_reader::TableReaderExecutor::over_plan(
         meta.clone(),
@@ -217,10 +221,9 @@ fn native_reader_of(ctx: &crate::StmtContext, schema: Schema) -> (Box<dyn Execut
 fn fused_decimal_product_matches_native_chunk() {
     use tidb_datatype::{Datum, Decimal};
     use tiforth_functions::scalar::{CallOptions, ScalarFunction};
-    use tiforth_types::DecimalProductStorage;
 
     let (steps, reads) = mpsc::channel();
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
         .with_client(Arc::new(ScriptedCop(Arc::new(Mutex::new(reads)))));
     let parent = crate::StatementMemory::default()
         .with_tmp_storage_on_oom(false)
@@ -257,15 +260,8 @@ fn fused_decimal_product_matches_native_chunk() {
     let mut product_type = decimal.clone();
     product_type.set_flen(65);
     let multiply = |args| {
-        BoundExpression::call_with_options(
-            ScalarFunction::MultiplyDecimal,
-            args,
-            CallOptions {
-                decimal_product: DecimalProductStorage::MulMysql,
-                ..CallOptions::result(field_type(&product_type).unwrap())
-            },
-        )
-        .unwrap()
+        let result = CallOptions::result(field_type(&product_type).unwrap());
+        BoundExpression::call_with_options(ScalarFunction::MultiplyDecimal, args, result).unwrap()
     };
     let outputs = vec![
         ("a".into(), a.clone()),
@@ -283,15 +279,24 @@ fn fused_decimal_product_matches_native_chunk() {
         correlated: None,
         place: Place::Whole,
     };
-    let meta = ExecutorMeta::new(
+    let meta = BaseExecutorV2::new(
         schema(vec![decimal, product_type.clone(), product_type]),
         3,
         32,
         32,
     );
     let mut fragment = binding.fragment(reader, meta, ctx.statement_memory(), 1, 3, 1);
-    let half = Decimal::from_literal("0.500000000000000000000000000000");
-    let b = Decimal::from_literal("0.750000000000000000000000000000");
+    // As the store's encoding hands them up: without an integer digit.
+    let stored = |text| {
+        let value = Datum::Decimal(Decimal::from_literal(text));
+        let encoded = tidb_codec::encode_value(&[value]).unwrap();
+        match tidb_codec::decode_one(&encoded).unwrap() {
+            (_, Datum::Decimal(value)) => value,
+            other => panic!("{other:?}"),
+        }
+    };
+    let half = stored("0.500000000000000000000000000000");
+    let b = stored("0.750000000000000000000000000000");
     let row = |x| {
         vec![
             Datum::Int(x),
@@ -302,16 +307,20 @@ fn fused_decimal_product_matches_native_chunk() {
         ]
     };
     steps
-        .send(Ok(crate::test_region::canned_rows(&[row(2), row(1)])))
+        .send(Ok(crate::tiforth_test_store::canned_rows(&[
+            row(2),
+            row(1),
+        ])))
         .unwrap();
     drop(steps);
-    let (native, warning) = half.mul_mysql(&b);
+    let (native, warning) = half.decimal_mul(&b);
     assert_eq!(warning, None);
-    let product = native.to_chunk_my_decimal_lossy().to_raw_bytes();
-    let (native, warning) = half.mul_mysql(&half);
+    let product = native.to_my_decimal().to_raw_bytes();
+    let (native, warning) = half.decimal_mul(&half);
     assert_eq!(warning, None);
-    let bytes = native.to_chunk_my_decimal_lossy().to_raw_bytes();
-    assert_eq!(&bytes[1..3], &[60, 30]);
+    let bytes = native.to_my_decimal().to_raw_bytes();
+    // Go `DecimalMul` holds at most `notFixedDec` fraction digits.
+    assert_eq!(&bytes[1..3], &[31, 30]);
     fragment.open().unwrap();
     let mut chunk = fragment.new_chunk();
     fragment.next(&mut chunk).unwrap();
@@ -319,7 +328,7 @@ fn fused_decimal_product_matches_native_chunk() {
     let row = chunk.get_row(0);
     assert_eq!(
         row.get_my_decimal(0).to_raw_bytes(),
-        half.to_chunk_my_decimal_lossy().to_raw_bytes()
+        half.to_my_decimal().to_raw_bytes()
     );
     assert_eq!(row.get_my_decimal(1).to_raw_bytes(), product);
     assert_eq!(row.get_my_decimal(2).to_raw_bytes(), bytes);
@@ -344,8 +353,8 @@ struct BlockedReader {
 }
 
 fn reader_for(client: Arc<dyn Client>) -> (SqlFragment, crate::StatementMemory) {
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
-        .with_client(client);
+    let store =
+        ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot)).with_client(client);
     let parent = crate::StatementMemory::default()
         .with_tmp_storage_on_oom(false)
         .with_coprocessor_worker_scope();
@@ -380,11 +389,8 @@ fn blocking_reader() -> BlockedReader {
 // The native read inside Response::next, over the whole table.
 fn native_read(reads: &mpsc::Receiver<ReadStarted>) -> ReadStarted {
     let read = reads.recv_timeout(STATE_WAIT).expect("native table read");
-    use tidb_distsql::{signed_handle_ranges_to_kv_ranges, SignedHandleRange};
-    let expected = signed_handle_ranges_to_kv_ranges(
-        7,
-        &[SignedHandleRange::inclusive(i64::MIN, i64::MAX).unwrap()],
-    );
+    let all = tidb_ranger::points::full_int_range(false);
+    let expected = tidb_distsql::table_ranges_to_kv_ranges(7, &all).unwrap();
     assert_eq!(read.range, expected[0]);
     assert_eq!(read.start_ts, SNAPSHOT_TS);
     read
@@ -1312,10 +1318,10 @@ fn a_statement_short_of_memory_queues_one_chunk_per_task() {
     let statement = crate::StatementMemory::new(1000, crate::OomAction::Cancel, 1);
     let outlet = Outlet::new().filled(8);
     outlet.lanes(3);
-    statement.stmt_tracker().consume(500);
+    statement.stmt_tracker().consume(500).unwrap();
     let (_first, pages) = fill_lane(&outlet, 0, 0, Some(&statement));
     assert_eq!(pages, LANE_CHUNKS);
-    statement.stmt_tracker().consume(1);
+    statement.stmt_tracker().consume(1).unwrap();
     let (mut second, pages) = fill_lane(&outlet, 1, 100, Some(&statement));
     assert_eq!(pages, 1);
     let (mut third, pages) = fill_lane(&outlet, 2, 200, Some(&statement));
@@ -1325,14 +1331,14 @@ fn a_statement_short_of_memory_queues_one_chunk_per_task() {
     }
     assert!(second.woken() && !third.woken());
     assert!(second.goes_on() && !third.goes_on());
-    statement.stmt_tracker().consume(-501);
+    statement.stmt_tracker().consume(-501).unwrap();
     assert!(third.goes_on());
     // No quota: all of its room.
     let statement = crate::StatementMemory::new(0, crate::OomAction::Cancel, 1);
-    statement.stmt_tracker().consume(1 << 40);
+    statement.stmt_tracker().consume(1 << 40).unwrap();
     let (_second, pages) = fill_lane(&outlet, 1, 100, Some(&statement));
     assert_eq!(pages, LANE_CHUNKS);
-    statement.stmt_tracker().consume(-(1 << 40));
+    statement.stmt_tracker().consume(-(1 << 40)).unwrap();
 }
 
 // One task, a run that delivers in input order and one whose steps run only
@@ -1390,7 +1396,7 @@ fn no_wake_is_lost_between_the_writer_and_the_tasks() {
     const TASKS: i64 = 4;
     const PAGES: i64 = 10_000;
     let short = crate::StatementMemory::new(1000, crate::OomAction::Cancel, 1);
-    short.stmt_tracker().consume(600);
+    short.stmt_tracker().consume(600).unwrap();
     let spacious = crate::StatementMemory::new(0, crate::OomAction::Cancel, 1);
     for (statement, large) in [(&spacious, false), (&short, false), (&spacious, true)] {
         let statement = statement.clone();
@@ -1444,7 +1450,7 @@ fn no_wake_is_lost_between_the_writer_and_the_tasks() {
             assert_eq!(lanes(&outlet), vec![(0, 0); TASKS as usize]);
         });
     }
-    short.stmt_tracker().consume(-600);
+    short.stmt_tracker().consume(-600).unwrap();
 }
 
 // A failure and a close wake the tasks that wait for room. After a failure
@@ -1525,20 +1531,9 @@ impl Executor for CountNativeNext {
     fn close(&mut self) -> Result<(), ExecError> {
         self.reader.close()
     }
-    fn schema(&self) -> &Schema {
-        self.reader.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.reader.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.reader.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.reader.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.reader.new_chunk()
+
+    fn base(&self) -> &BaseExecutorV2 {
+        self.reader.base()
     }
 }
 
@@ -1844,7 +1839,7 @@ fn a_page_without_the_rows_of_its_kept_columns_fails() {
 // chunk goes back. With half of its rows or more it stays.
 #[test]
 fn few_rows_of_a_kept_chunk_are_copied_out_of_it() {
-    use crate::driver::physical_builder::tiforth_host_rows::append_column;
+    use crate::builder::tiforth::tiforth_host_rows::append_column;
     use arrow_array::{cast::AsArray, types::Int64Type};
     use tiforth_operator::batch_rows::materialized;
     use tiforth_types::Batch;
@@ -1937,12 +1932,12 @@ fn short_of_memory_a_join_that_keeps_columns_hands_over_its_page() {
         assert!(before > empty);
         drop([(); 3].map(|()| writer.write(&page, 0..rows, &host)));
         assert!(statement.bytes_consumed() > before, "spare");
-        statement.stmt_tracker().consume(1 << 19);
+        statement.stmt_tracker().consume(1 << 19).unwrap();
         let outlet = Outlet::new();
         let published = (page, host);
         let published = host_run::publish_written(&outlet, &writer, published, 0, &statement);
         futures::executor::block_on(published).unwrap();
-        statement.stmt_tracker().consume(-(1 << 19));
+        statement.stmt_tracker().consume(-(1 << 19)).unwrap();
         let page = lock(&outlet.state).page.take().unwrap();
         // Behind rows that the parent has, a part at a time.
         let mut req = Chunk::new(&types, 8, 8);
@@ -1993,9 +1988,10 @@ fn keeping_round(
         let writer = outlet.lane_writer.get().unwrap();
         for (page, short) in pages {
             let short = i64::from(short) << 19;
-            charged.stmt_tracker().consume(short);
+            // Counted also where it reports that the statement was killed.
+            let _ = charged.stmt_tracker().consume(short);
             let handed = host_run::publish_written(&outlet, writer, page, 0, &charged).await;
-            charged.stmt_tracker().consume(-short);
+            let _ = charged.stmt_tracker().consume(-short);
             if handed.is_err() {
                 break;
             }
@@ -2273,7 +2269,7 @@ fn each_task_has_one_chunk_that_is_not_full() {
 fn short_of_memory_few_rows_go_behind_those_that_wait() {
     let statement = keeping_statement();
     let empty = statement.bytes_consumed();
-    statement.stmt_tracker().consume(1 << 19);
+    statement.stmt_tracker().consume(1 << 19).unwrap();
     {
         let outlet = Outlet::new().filled(8);
         outlet.lanes(2);
@@ -2287,7 +2283,7 @@ fn short_of_memory_few_rows_go_behind_those_that_wait() {
         drop(outlet.close(None));
         writer.release_spare();
     }
-    statement.stmt_tracker().consume(-(1 << 19));
+    statement.stmt_tracker().consume(-(1 << 19)).unwrap();
     assert_eq!(statement.bytes_consumed(), empty);
 }
 
@@ -2471,7 +2467,7 @@ fn rows_in(range: Range<i64>, passes_selection: bool) -> QueryResultSubset {
             ]
         })
         .collect::<Vec<_>>();
-    crate::test_region::canned_rows(&rows)
+    crate::tiforth_test_store::canned_rows(&rows)
 }
 
 fn storage_failure() -> QueryResponseError {
@@ -2801,7 +2797,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         let lane = Arc::new(LanePool::new("tidb-tiforth-help-test", 2));
         let pulls = Arc::downgrade(&outlet);
         let pull_lane = Arc::downgrade(&lane);
-        outlet.set_repost(Arc::new(move |io, _queue| {
+        outlet.set_repost(Arc::new(move |io| {
             let (Some(outlet), Some(lane)) = (pulls.upgrade(), pull_lane.upgrade()) else {
                 return;
             };
@@ -2851,7 +2847,7 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
             .clone()
             .unwrap();
         for _ in 0..missing[0] {
-            repost(false, false);
+            repost(false);
         }
         second
             .recv_timeout(TIMEOUT)
@@ -3268,7 +3264,7 @@ fn pull_reopen_without_close_joins_the_previous_run() {
 
 fn reopen_without_close(tasks: usize) {
     const PAGES: usize = 4;
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
         .with_client(Arc::new(CannedCop(PAGES)));
     let parent = crate::StatementMemory::default().with_tmp_storage_on_oom(false);
     let ctx = crate::StmtContext::for_query_with_memory(parent).with_txn_store(Box::new(store));
@@ -3371,10 +3367,7 @@ fn wait_on(
 /// Runs `test` on a thread of its own: a run that never ends (a lost
 /// release) fails the test after `limit` instead of hanging it, its join
 /// in a panicking drop included.
-pub(in crate::driver::physical_builder) fn in_time(
-    limit: Duration,
-    test: impl FnOnce() + Send + 'static,
-) {
+pub(in crate::builder::tiforth) fn in_time(limit: Duration, test: impl FnOnce() + Send + 'static) {
     let (done, finished) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         test();
@@ -3424,7 +3417,7 @@ fn ordered_pull_with(
 ) -> OrderedPull {
     let (steps, script) = mpsc::channel();
     let cop = ScriptedCop(Arc::new(Mutex::new(script)));
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
         .with_client(Arc::new(cop));
     let parent = crate::StatementMemory::default()
         .with_tmp_storage_on_oom(false)
@@ -3464,7 +3457,7 @@ impl OrderedPull {
     /// writer is away.
     fn start_reads(&mut self) {
         let run = self.fragment.run.as_ref().expect("an open fragment");
-        run.ask.next.lock().unwrap().0 = 32;
+        run.ask.rows.store(32, Ordering::Relaxed);
         self.fragment.start_planned().unwrap();
         assert!(self.outlet.get().is_some(), "a run of several tasks");
     }
@@ -3703,20 +3696,9 @@ impl Executor for PagedChild {
     fn close(&mut self) -> Result<(), ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.reader.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.reader.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.reader.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.reader.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.reader.new_chunk()
+
+    fn base(&self) -> &BaseExecutorV2 {
+        self.reader.base()
     }
 }
 
@@ -3732,7 +3714,7 @@ struct PagedPull {
 fn paged_pull(selects: bool) -> PagedPull {
     // The native reader it stands for is made, but never read.
     let unread = ScriptedCop(Arc::new(Mutex::new(mpsc::channel().1)));
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
         .with_client(Arc::new(unread));
     let parent = crate::StatementMemory::default().with_tmp_storage_on_oom(false);
     let ctx =
@@ -4105,7 +4087,7 @@ fn pull_tasks_projecting_at_once_keep_the_read_order() {
         const TASKS: usize = 3;
         let mut pull = ordered_pull(TASKS);
         // The first inputs of all tasks enter the Projection together.
-        let arrived = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let arrived = Arc::new((Mutex::new(0), tidb_goruntime::sync::Condvar::new()));
         pull.fragment.hooks.projection = Some(Arc::new(move |page: &Batch| {
             if first_a(page).is_none_or(|a| a >= 32 * TASKS as i64) {
                 return;
@@ -4317,7 +4299,7 @@ fn pairs(a: impl Fn(i64) -> i64, b: impl Fn(i64) -> i64) -> QueryResultSubset {
     let rows: Vec<_> = (0..32)
         .map(|row| vec![Datum::Int(a(row)), Datum::Int(b(row))])
         .collect();
-    crate::test_region::canned_rows(&rows)
+    crate::tiforth_test_store::canned_rows(&rows)
 }
 
 const OUT_OF_RANGE: i64 = 1 << 62;
@@ -4558,7 +4540,7 @@ fn bare_pull(tasks: usize) -> OrderedPull {
 
 /// The native parallel path's chunks at `workers` workers over `child`
 /// (`ProjectionExec::parallel_next`).
-fn native_parallel_charge(workers: i64, child: &dyn Executor, meta: &ExecutorMeta) -> i64 {
+fn native_parallel_charge(workers: i64, child: &dyn Executor, meta: &BaseExecutorV2) -> i64 {
     workers
         * (tidb_executor_internal_exec::new_first_chunk(child).memory_usage()
             + meta.new_first_chunk().memory_usage())
@@ -5074,7 +5056,7 @@ fn rows_with_nulls(start: i64) -> QueryResultSubset {
             _ => vec![Datum::Int(a), Datum::Int(a + 1)],
         })
         .collect();
-    crate::test_region::canned_rows(&rows)
+    crate::tiforth_test_store::canned_rows(&rows)
 }
 
 // After a reject: the Selection rejects every row of the first page, then
@@ -5137,36 +5119,31 @@ fn the_projection_refuses_a_column_above_a_lowered_floor() {
     });
 }
 
-pub(in crate::driver::physical_builder) mod executor_thread_rules {
+pub(in crate::builder::tiforth) mod executor_thread_rules {
     use super::*;
     use std::process::{Command, Stdio};
-    use std::thread::{self, ThreadId};
+    use std::thread;
     use std::time::Instant;
     use tidb_datatype::Datum;
-    use tidb_executor_join::executor::{HashJoinV2Executor, HashJoinV2Plan};
-    use tidb_executor_join::joiner::JoinType;
-    use tidb_goruntime::worker_pool;
+    use tidb_executor_join::hash_join_v2::{HashJoinV2Exec, HashJoinV2Plan};
+    use tidb_goruntime::{goroutine, proc};
+    use tidb_planner_core_base::JoinType;
 
-    // The process pool is global and cannot be resized after initialization.
-    // Isolate these tests from other tests and bound a potential deadlock.
-    fn with_one_public_worker(test: &str, run: impl FnOnce()) {
-        with_public_workers(module_path!(), test, 1, run);
-    }
-
-    /// Runs `module::test` alone in a child test process whose shared CPU
-    /// pool has `workers` workers, failing it if it stalls for 30 s.
-    pub(in crate::driver::physical_builder) fn with_public_workers(
+    /// Runs `module::test` in a goroutine of a child test process that has
+    /// `threads` threads for all its goroutines, failing it if it stalls for
+    /// 30 s: nothing that a goroutine waits for may hold its thread.
+    pub(in crate::builder::tiforth) fn with_goroutine_threads(
         module: &str,
         test: &str,
-        workers: usize,
-        run: impl FnOnce(),
+        threads: usize,
+        run: impl FnOnce() + Send + 'static,
     ) {
         const CHILD: &str = "TIDB_EXECUTOR_THREAD_RULES_TEST";
         let (_, module) = module.split_once("::").unwrap();
         let name = format!("{module}::{test}");
         if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
-            worker_pool::start_public_workers_for_test(workers);
-            run();
+            proc::set_gomaxprocs(threads);
+            goroutine::spawn(run).join().unwrap();
             return;
         }
 
@@ -5181,7 +5158,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
             if Instant::now() >= deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("{name} stalled with {workers} public worker(s)");
+                panic!("{name} stalled on {threads} goroutine thread(s)");
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -5193,186 +5170,23 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         );
     }
 
-    struct Probe {
-        fragment: SqlFragment,
-        pool_rows: Arc<AtomicUsize>,
-    }
-
-    impl Executor for Probe {
-        fn open(&mut self) -> Result<(), ExecError> {
-            self.fragment.open()
-        }
-
-        fn next(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
-            self.fragment.next(chunk)?;
-            if thread::current().name() == Some("tidb-exec-pool") {
-                self.pool_rows
-                    .fetch_add(chunk.num_rows(), Ordering::Relaxed);
-            }
-            Ok(())
-        }
-
-        fn close(&mut self) -> Result<(), ExecError> {
-            self.fragment.close()
-        }
-
-        fn schema(&self) -> &Schema {
-            self.fragment.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.fragment.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.fragment.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.fragment.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.fragment.new_chunk()
-        }
-    }
-
-    #[test]
-    fn native_hash_join_probe_can_pull_tiforth_on_the_only_public_worker() {
-        with_one_public_worker(
-            "native_hash_join_probe_can_pull_tiforth_on_the_only_public_worker",
-            || {
-                let mut pull = ordered_pull(2);
-                for start in [0, 32, 64] {
-                    pull.steps.send(Ok(rows_from(start, true))).unwrap();
-                }
-                pull.end_input();
-                let pool_rows = Arc::new(AtomicUsize::new(0));
-                let probe = Probe {
-                    fragment: pull.fragment,
-                    pool_rows: Arc::clone(&pool_rows),
-                };
-                let ty = probe.ret_field_types()[0].clone();
-                let build_schema = Schema::new(vec![Column::new(101, ty.clone())]);
-                let output_schema = Schema::new(vec![
-                    Column::new(102, ty.clone()),
-                    Column::new(101, ty.clone()),
-                ]);
-                let keys = [1, 35, 69];
-                let build = crate::mem_table::MemTableSourceExec::new(
-                    ExecutorMeta::new(build_schema, 102, 32, 32),
-                    keys.iter().map(|&key| vec![Datum::Int(key)]).collect(),
-                );
-                let ctx = crate::StmtContext::for_query_with_memory(pull.parent.clone());
-                let mut join = HashJoinV2Executor::new(
-                    ExecutorMeta::new(output_schema, 103, 32, 32),
-                    HashJoinV2Plan {
-                        concurrency: 1,
-                        join_type: JoinType::Inner,
-                        right_as_build_side: true,
-                        build_key_indices: vec![0],
-                        probe_key_indices: vec![0],
-                        build_key_types: vec![ty.clone()],
-                        probe_key_types: vec![ty],
-                        l_used: vec![0],
-                        r_used: vec![0],
-                        l_used_in_other_condition: vec![],
-                        r_used_in_other_condition: vec![],
-                        build_filter: vec![],
-                        probe_filter: vec![],
-                        other_condition: vec![],
-                        vectorized: true,
-                    },
-                    Box::new(probe),
-                    Box::new(build),
-                    ctx,
-                    pull.parent,
-                );
-                join.open().unwrap();
-                let mut chunk = join.new_chunk();
-                let mut rows = Vec::new();
-                loop {
-                    join.next(&mut chunk).unwrap();
-                    if chunk.num_rows() == 0 {
-                        break;
-                    }
-                    rows.extend(writer_rows(&chunk));
-                }
-                join.close().unwrap();
-                rows.sort_unstable();
-                assert_eq!(rows, keys.map(|key| (key, key)));
-                assert!(
-                    pool_rows.load(Ordering::Relaxed) > 0,
-                    "the native probe fetcher read no rows on the public pool"
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn next_caller_advances_tiforth_with_no_public_worker_available() {
-        with_one_public_worker(
-            "next_caller_advances_tiforth_with_no_public_worker_available",
-            || {
-                let (entered, worker_running) = mpsc::channel();
-                let (release_worker, release) = mpsc::channel::<()>();
-                worker_pool::enqueue_public(Box::new(move || {
-                    entered.send(()).unwrap();
-                    let _ = release.recv();
-                }));
-                worker_running.recv_timeout(TIMEOUT).unwrap();
-
-                let mut pull = ordered_pull(2);
-                let projection_threads = Arc::new(Mutex::new(Vec::<ThreadId>::new()));
-                let observed = Arc::clone(&projection_threads);
-                pull.fragment.hooks.projection = Some(Arc::new(move |_page: &Batch| {
-                    lock(&observed).push(thread::current().id());
-                }));
-                for start in [0, 32, 64] {
-                    pull.steps.send(Ok(rows_from(start, true))).unwrap();
-                }
-                pull.end_input();
-                pull.open();
-                let rows: Vec<_> = pull.chunks(1).into_iter().flatten().collect();
-                pull.fragment.close().unwrap();
-                drop(release_worker);
-
-                assert_eq!(rows, (1..=96).collect::<Vec<_>>());
-                let threads = lock(&projection_threads);
-                assert!(!threads.is_empty());
-                assert!(threads.iter().all(|id| *id == thread::current().id()));
-            },
-        );
-    }
-
-    // V2 HashJoin probe: the TiForth fragment under the probe fetcher is
-    // pulled from the shared CPU pool (`probe_stage.rs` `run_batch`). A
-    // fragment of one task reads its child on that thread, as a native
-    // serial probe child does, and has no lane. With several tasks the pool
-    // thread may wait on the run's outlet, but never runs a native read
-    // itself and never waits for a lane slot (#tiforth-general:#34 item 3,
-    // PR 1).
-
-    /// The thread of every coprocessor response the fragment's native
-    /// reader takes, and the pages the test releases. `killed`: the
-    /// response fails once the statement is killed, as a real transport's
-    /// cancellation does.
+    /// A reader's responses, which the test releases one by one. Once the
+    /// statement is killed a response fails, as a real transport's cancellation
+    /// does.
     #[derive(Clone)]
-    struct ThreadCop {
+    struct LateCop {
         cop: ScriptedCop,
-        threads: Arc<Mutex<Vec<String>>>,
-        killed: Option<crate::StatementMemory>,
+        reads: Arc<AtomicUsize>,
+        statement: crate::StatementMemory,
     }
 
-    impl std::fmt::Debug for ThreadCop {
+    impl std::fmt::Debug for LateCop {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("ThreadCop")
-                .field("killable", &self.killed.is_some())
-                .finish()
+            f.write_str("LateCop")
         }
     }
 
-    impl Client for ThreadCop {
+    impl Client for LateCop {
         fn send(&self, _: &TransportRequest) -> Box<dyn Response + Send> {
             Box::new(self.clone())
         }
@@ -5382,21 +5196,19 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         }
     }
 
-    impl Response for ThreadCop {
+    impl Response for LateCop {
         fn next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
-            let name = thread::current().name().unwrap_or("unnamed").to_owned();
-            lock(&self.threads).push(name);
-            let Some(statement) = &self.killed else {
-                return self.cop.next();
-            };
+            self.reads.fetch_add(1, Ordering::SeqCst);
             let deadline = Instant::now() + TIMEOUT;
             loop {
-                match lock(&self.cop.0).recv_timeout(Duration::from_millis(5)) {
+                // The guard goes before the goroutine sleeps.
+                let step = lock(&self.cop.0).try_recv();
+                match step {
                     Ok(step) => return step.map(Some),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+                    Err(mpsc::TryRecvError::Empty) => {}
                 }
-                if statement.sql_killer().get_kill_signal()
+                if self.statement.sql_killer().get_kill_signal()
                     != tidb_sqlkiller::KillSignal::UnspecifiedKillSignal
                 {
                     return Err(QueryResponseError::Source("cancelled by KILL".into()));
@@ -5406,6 +5218,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
                         "test cop response timed out".into(),
                     ));
                 }
+                proc::sleep(Duration::from_millis(1));
             }
         }
 
@@ -5414,22 +5227,21 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         }
     }
 
-    /// [`ordered_pull`] over a [`ThreadCop`].
-    fn recorded_pull(tasks: usize, killable: bool) -> (OrderedPull, Arc<Mutex<Vec<String>>>) {
+    /// [`ordered_pull`] over a [`LateCop`], and the number of its reads.
+    fn late_pull(tasks: usize) -> (OrderedPull, Arc<AtomicUsize>) {
         let (steps, script) = mpsc::channel();
         let parent = crate::StatementMemory::default()
             .with_tmp_storage_on_oom(false)
             .with_coprocessor_worker_scope();
         parent.renew_coprocessor_worker_scope();
-        let threads = Arc::new(Mutex::new(Vec::new()));
-        let cop = ThreadCop {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let cop = LateCop {
             cop: ScriptedCop(Arc::new(Mutex::new(script))),
-            threads: Arc::clone(&threads),
-            killed: killable.then(|| parent.clone()),
+            reads: Arc::clone(&reads),
+            statement: parent.clone(),
         };
-        let store =
-            ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
-                .with_client(Arc::new(cop));
+        let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
+            .with_client(Arc::new(cop));
         let ctx = crate::StmtContext::for_query_with_memory(parent.clone())
             .with_txn_store(Box::new(store));
         let (binding, reader, meta) = native_projection(&ctx);
@@ -5439,7 +5251,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
             steps,
             outlet: Arc::default(),
         };
-        (pull, threads)
+        (pull, reads)
     }
 
     /// Sends one page of rows from each of `starts`, `gap` apart, then the
@@ -5460,13 +5272,12 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         })
     }
 
-    /// A V2 HashJoin probing `probe`, built over `keys`, as in
-    /// `native_hash_join_probe_can_pull_tiforth_on_the_only_public_worker`.
+    /// A V2 HashJoin probing `probe`, built over `keys`.
     fn v2_join(
         probe: impl Executor + 'static,
         keys: &[i64],
         parent: crate::StatementMemory,
-    ) -> HashJoinV2Executor<crate::StmtContext> {
+    ) -> HashJoinV2Exec<crate::StmtContext> {
         let ty = probe.ret_field_types()[0].clone();
         let build_schema = Schema::new(vec![Column::new(101, ty.clone())]);
         let output_schema = Schema::new(vec![
@@ -5474,12 +5285,12 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
             Column::new(101, ty.clone()),
         ]);
         let build = crate::mem_table::MemTableSourceExec::new(
-            ExecutorMeta::new(build_schema, 102, 32, 32),
+            BaseExecutorV2::new(build_schema, 102, 32, 32),
             keys.iter().map(|&key| vec![Datum::Int(key)]).collect(),
         );
         let ctx = crate::StmtContext::for_query_with_memory(parent.clone());
-        HashJoinV2Executor::new(
-            ExecutorMeta::new(output_schema, 103, 32, 32),
+        HashJoinV2Exec::new(
+            BaseExecutorV2::new(output_schema, 103, 32, 32),
             HashJoinV2Plan {
                 concurrency: 1,
                 join_type: JoinType::Inner,
@@ -5506,7 +5317,7 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
 
     /// The join's rows to the end, sorted, or its first error.
     fn join_rows(
-        join: &mut HashJoinV2Executor<crate::StmtContext>,
+        join: &mut HashJoinV2Exec<crate::StmtContext>,
     ) -> Result<Vec<(i64, i64)>, ExecError> {
         join.open()?;
         let mut chunk = join.new_chunk();
@@ -5522,349 +5333,113 @@ pub(in crate::driver::physical_builder) mod executor_thread_rules {
         Ok(rows)
     }
 
-    /// Whether a fragment of `tasks` tasks under a V2 probe may read its
-    /// child on a thread of this name: one task on the threads that call its
-    /// Next, the pool's and the join's caller's; several on the run's I/O
-    /// lane or on that caller, never on the pool.
-    fn may_read(tasks: usize, thread: &str) -> bool {
-        let forbidden = match tasks {
-            1 => "tidb-tiforth-reader",
-            _ => "tidb-exec-pool",
-        };
-        thread != forbidden
-    }
-
+    /// The native join's probe fetcher, the fragment it pulls, the fragment's
+    /// tasks and its reads share one thread.
     #[test]
-    fn probe_pool_thread_leaves_several_tasks_reads_to_the_lane() {
-        let name = "probe_pool_thread_leaves_several_tasks_reads_to_the_lane";
-        with_one_public_worker(name, || {
-            for tasks in [1, 2] {
-                let (mut pull, threads) = recorded_pull(tasks, false);
-                let feeder = feed_late(&mut pull, vec![0, 32, 64], Duration::from_millis(20));
-                let pool_rows = Arc::new(AtomicUsize::new(0));
+    fn a_native_probe_pulls_a_fragment_on_one_thread() {
+        let name = "a_native_probe_pulls_a_fragment_on_one_thread";
+        with_goroutine_threads(module_path!(), name, 1, || {
+            for (tasks, pages) in [(1, 3), (2, 3), (2, 8)] {
+                let (mut pull, reads) = late_pull(tasks);
+                let starts = (0..pages).map(|page| page * 32).collect::<Vec<_>>();
+                let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(15));
                 let parent = pull.parent.clone();
-                let probe = Probe {
-                    fragment: pull.fragment,
-                    pool_rows: Arc::clone(&pool_rows),
-                };
-                let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+                let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
+                let mut join = v2_join(pull.fragment, &keys, parent.clone());
                 let rows = join_rows(&mut join).unwrap();
                 join.close().unwrap();
                 feeder.join().unwrap();
-                assert_eq!(rows, vec![(1, 1), (35, 35), (69, 69)], "tasks {tasks}");
-                assert!(
-                    pool_rows.load(Ordering::Relaxed) > 0,
-                    "tasks {tasks}: the probe fetcher pulled no rows on the pool"
-                );
-                let threads = lock(&threads);
-                assert!(!threads.is_empty(), "tasks {tasks}: no native read");
-                assert!(
-                    threads.iter().all(|name| may_read(tasks, name)),
-                    "tasks {tasks}: a native read ran on another thread: {threads:?}"
-                );
+                let expected = keys.iter().map(|&key| (key, key)).collect::<Vec<_>>();
+                assert_eq!(rows, expected, "tasks {tasks}");
+                assert!(reads.load(Ordering::SeqCst) > 0, "tasks {tasks}");
                 assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
             }
         });
     }
 
-    /// Rule 2 with a one-wide reader lane and two tasks whose pages come
-    /// late: no native read runs on the pool thread, and the statement
-    /// returns every row. Whether the pool thread meets the lane full here
-    /// depends on timing; `host_run`'s
-    /// `a_shared_pool_thread_queues_io_on_a_full_lane` forces it.
+    /// A step that panics is caught where it runs (`tiforth_pipeline_run.rs`
+    /// `caught`; with one task, the core's `PushRun::turn`): the statement
+    /// fails, and the next one on the thread runs as if alone.
     #[test]
-    fn probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row() {
-        with_one_public_worker(
-            "probe_pool_thread_with_a_one_wide_reader_lane_returns_every_row",
-            || {
-                let (mut pull, threads) = recorded_pull(2, false);
-                let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
-                let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(15));
-                let parent = pull.parent.clone();
-                let probe = Probe {
-                    fragment: pull.fragment,
-                    pool_rows: Arc::default(),
-                };
-                let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
-                let mut join = v2_join(probe, &keys, parent.clone());
-                let rows = join_rows(&mut join).unwrap();
-                join.close().unwrap();
-                feeder.join().unwrap();
-                assert_eq!(rows, keys.iter().map(|&key| (key, key)).collect::<Vec<_>>());
-                let threads = lock(&threads);
-                assert!(
-                    threads.iter().all(|name| name != "tidb-exec-pool"),
-                    "{threads:?}"
-                );
-                assert_eq!(parent.bytes_consumed(), 0);
-            },
-        );
-    }
-
-    /// A step that panics on the pool thread is caught where it runs
-    /// (`tiforth_pipeline_run.rs` `caught`; with one task, the core's
-    /// `PushRun::turn`): the statement fails and the same pool thread then
-    /// runs the next statement as if alone, its help marks clear.
-    #[test]
-    fn probe_pool_thread_survives_a_panicking_step_with_clear_marks() {
-        with_one_public_worker(
-            "probe_pool_thread_survives_a_panicking_step_with_clear_marks",
-            || [1, 2].into_iter().for_each(survives_a_panicking_step),
-        );
+    fn a_panicking_step_fails_only_its_statement() {
+        let name = "a_panicking_step_fails_only_its_statement";
+        with_goroutine_threads(module_path!(), name, 1, || {
+            [1, 2].into_iter().for_each(survives_a_panicking_step);
+        });
     }
 
     fn survives_a_panicking_step(tasks: usize) {
-        let (mut first, _) = recorded_pull(tasks, false);
-        let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let once = Arc::clone(&panicked);
+        let (mut first, _) = late_pull(tasks);
+        let panicked = std::sync::atomic::AtomicBool::new(false);
         first.fragment.hooks.projection = Some(Arc::new(move |_page: &Batch| {
-            let on_pool = thread::current().name() == Some("tidb-exec-pool");
-            if on_pool && !once.swap(true, Ordering::SeqCst) {
-                panic!("injected step panic on the pool thread");
-            }
+            assert!(panicked.swap(true, Ordering::SeqCst), "injected step panic");
         }));
         let feeder = feed_late(&mut first, vec![0, 32, 64], Duration::from_millis(10));
-        let parent = first.parent.clone();
-        let probe = Probe {
-            fragment: first.fragment,
-            pool_rows: Arc::default(),
-        };
-        let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
+        let mut join = v2_join(first.fragment, &[1, 35, 69], first.parent);
         let error = join_rows(&mut join).expect_err("the panicking step fails the statement");
         let _ = join.close();
         feeder.join().unwrap();
-        assert!(
-            panicked.load(Ordering::SeqCst),
-            "no step ran on the pool thread"
-        );
         assert!(format!("{error:?}").contains("panicked"), "{error:?}");
+        assert_eq!(super::help_marks(), (0, 0));
 
-        assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
-        let (mut second, threads) = recorded_pull(tasks, false);
+        let (mut second, _) = late_pull(tasks);
         let feeder = feed_late(&mut second, vec![0, 32, 64], Duration::from_millis(10));
         let parent = second.parent.clone();
-        let pool_rows = Arc::new(AtomicUsize::new(0));
-        let probe = Probe {
-            fragment: second.fragment,
-            pool_rows: Arc::clone(&pool_rows),
-        };
-        let mut join = v2_join(probe, &[1, 35, 69], parent.clone());
-        assert_eq!(
-            join_rows(&mut join).unwrap(),
-            vec![(1, 1), (35, 35), (69, 69)]
-        );
+        let mut join = v2_join(second.fragment, &[1, 35, 69], parent.clone());
+        let rows = join_rows(&mut join).unwrap();
+        assert_eq!(rows, vec![(1, 1), (35, 35), (69, 69)]);
         join.close().unwrap();
         feeder.join().unwrap();
-        assert!(pool_rows.load(Ordering::Relaxed) > 0);
-        assert!(lock(&threads).iter().all(|name| may_read(tasks, name)));
-        assert_eq!(worker_pool::submit(super::help_marks), (0, 0));
+        assert_eq!(super::help_marks(), (0, 0));
         assert_eq!(parent.bytes_consumed(), 0);
     }
 
-    /// KILL while the pool thread waits on the outlet for a lane read: the
-    /// statement returns the kill error at once, and its memory returns to 0.
+    /// KILL while the probe waits for a read: the statement returns the kill
+    /// error at once, and its memory returns to 0.
     #[test]
-    fn kill_wakes_the_probe_pool_thread_waiting_for_the_lane() {
-        with_one_public_worker(
-            "kill_wakes_the_probe_pool_thread_waiting_for_the_lane",
-            || {
-                let (pull, threads) = recorded_pull(2, true);
-                // The first page answers the probe's first chunk on the caller;
-                // the rest never comes, so the pool thread waits for the lane.
-                pull.steps.send(Ok(rows_from(0, true))).unwrap();
-                let parent = pull.parent.clone();
-                let pool_waiting = Arc::new(AtomicUsize::new(0));
-                let probe = Probe {
-                    fragment: pull.fragment,
-                    pool_rows: Arc::clone(&pool_waiting),
-                };
-                let mut join = v2_join(probe, &[1, 35], parent.clone());
-                let killer = {
-                    let parent = parent.clone();
-                    let threads = Arc::clone(&threads);
-                    thread::spawn(move || {
-                        // Kill once the lane is inside its second read.
-                        let deadline = Instant::now() + TIMEOUT;
-                        while lock(&threads).len() < 2 && Instant::now() < deadline {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        thread::sleep(Duration::from_millis(20));
-                        let killed = Instant::now();
-                        parent
-                            .sql_killer()
-                            .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
-                        killed
-                    })
-                };
-                let error = join_rows(&mut join).expect_err("KILL fails the statement");
-                let returned = Instant::now();
-                let killed = killer.join().unwrap();
-                assert!(
-                    returned.duration_since(killed) < Duration::from_secs(20),
-                    "the statement returned {:?} after KILL",
-                    returned.duration_since(killed)
-                );
-                assert_eq!(
-                    crate::driver::DriverError::from(error.clone())
-                        .to_mysql_error()
-                        .code,
-                    1317,
-                    "{error:?}"
-                );
-                let _ = join.close();
-                drop(pull.steps);
-                assert!(lock(&threads).iter().all(|name| name != "tidb-exec-pool"));
-                let deadline = Instant::now() + TIMEOUT;
-                while parent.bytes_consumed() != 0 && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                assert_eq!(parent.bytes_consumed(), 0, "memory after KILL and close");
-            },
-        );
-    }
-
-    /// A probe child that records the thread and the help marks left after
-    /// each `next` on a pool thread, and after its first pool call that
-    /// returns rows moves the following calls to the other of two pool
-    /// workers ([`move_next_call`]).
-    struct MovingProbe {
-        fragment: SqlFragment,
-        calls: Arc<Mutex<Vec<(ThreadId, (usize, usize))>>>,
-        /// The pool thread of the first pool call.
-        first: Option<ThreadId>,
-        triggered: bool,
-        /// A pool call has started on a thread other than `first`.
-        moved: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl Executor for MovingProbe {
-        fn open(&mut self) -> Result<(), ExecError> {
-            self.fragment.open()
-        }
-
-        fn next(&mut self, chunk: &mut Chunk) -> Result<(), ExecError> {
-            let on_pool = thread::current().name() == Some("tidb-exec-pool");
-            let here = thread::current().id();
-            if on_pool && *self.first.get_or_insert(here) != here {
-                self.moved.store(true, Ordering::SeqCst);
-            }
-            self.fragment.next(chunk)?;
-            if on_pool {
-                lock(&self.calls).push((here, super::help_marks()));
-                if !self.triggered && chunk.num_rows() > 0 {
-                    self.triggered = true;
-                    move_next_call(&self.moved);
-                }
-            }
-            Ok(())
-        }
-
-        fn close(&mut self) -> Result<(), ExecError> {
-            self.fragment.close()
-        }
-
-        fn schema(&self) -> &Schema {
-            self.fragment.schema()
-        }
-
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.fragment.ret_field_types()
-        }
-
-        fn init_cap(&self) -> usize {
-            self.fragment.init_cap()
-        }
-
-        fn max_chunk_size(&self) -> usize {
-            self.fragment.max_chunk_size()
-        }
-
-        fn new_chunk(&self) -> Chunk {
-            self.fragment.new_chunk()
-        }
-    }
-
-    /// Called on pool worker X inside a probe call, with two workers: parks
-    /// the other worker Y in a blocker job (X is busy, so only Y can take
-    /// it), then queues a holder job. X takes the holder when its fetch
-    /// batch ends, ahead of the probe's next batch, which the fetcher queues
-    /// behind it. The holder releases Y and waits until a probe call has
-    /// started on another thread, so only Y can run the next batch.
-    fn move_next_call(moved: &Arc<std::sync::atomic::AtomicBool>) {
-        let (parked_tx, parked) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        worker_pool::enqueue_public(Box::new(move || {
-            parked_tx.send(()).unwrap();
-            let _ = released.recv_timeout(TIMEOUT);
-        }));
-        parked
-            .recv_timeout(TIMEOUT)
-            .expect("the other pool worker parks");
-        let moved = Arc::clone(moved);
-        worker_pool::enqueue_public(Box::new(move || {
-            drop(release);
+    fn kill_wakes_a_probe_that_waits_for_a_read() {
+        let name = "kill_wakes_a_probe_that_waits_for_a_read";
+        with_goroutine_threads(module_path!(), name, 1, || {
+            let (pull, reads) = late_pull(2);
+            // The first page answers the probe's first chunk; the rest never
+            // comes.
+            pull.steps.send(Ok(rows_from(0, true))).unwrap();
+            let parent = pull.parent.clone();
+            let mut join = v2_join(pull.fragment, &[1, 35], parent.clone());
+            let killer = {
+                let parent = parent.clone();
+                thread::spawn(move || {
+                    // Kill once the second read runs.
+                    let deadline = Instant::now() + TIMEOUT;
+                    while reads.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    let killed = Instant::now();
+                    parent
+                        .sql_killer()
+                        .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
+                    killed
+                })
+            };
+            let error = join_rows(&mut join).expect_err("KILL fails the statement");
+            let waited = Instant::now().duration_since(killer.join().unwrap());
+            assert!(
+                waited < Duration::from_secs(1),
+                "returned {waited:?} after KILL"
+            );
+            let code = crate::driver::DriverError::from(error.clone())
+                .to_mysql_error()
+                .code;
+            assert_eq!(code, 1317, "{error:?}");
+            let _ = join.close();
+            drop(pull.steps);
             let deadline = Instant::now() + TIMEOUT;
-            while !moved.load(Ordering::SeqCst) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
+            while parent.bytes_consumed() != 0 && Instant::now() < deadline {
+                proc::sleep(Duration::from_millis(1));
             }
-        }));
-    }
-
-    /// R1-threads (#34 item 3, PR 2): run state lives on the run, not on the
-    /// thread. The probe's calls of one fragment run on both pool workers
-    /// (later calls are moved to the other worker), every page arrives once,
-    /// and the thread's help marks are clear after each call. One and two
-    /// tasks, pages arriving late.
-    #[test]
-    fn probe_calls_on_two_pool_threads_keep_the_run() {
-        with_public_workers(
-            module_path!(),
-            "probe_calls_on_two_pool_threads_keep_the_run",
-            2,
-            || {
-                for tasks in [1, 2] {
-                    let (mut pull, threads) = recorded_pull(tasks, false);
-                    let starts = (0..8).map(|page| page * 32).collect::<Vec<_>>();
-                    let feeder = feed_late(&mut pull, starts.clone(), Duration::from_millis(5));
-                    let parent = pull.parent.clone();
-                    let calls = Arc::new(Mutex::new(Vec::new()));
-                    let probe = MovingProbe {
-                        fragment: pull.fragment,
-                        calls: Arc::clone(&calls),
-                        first: None,
-                        triggered: false,
-                        moved: Arc::default(),
-                    };
-                    let keys = starts.iter().map(|start| start + 1).collect::<Vec<_>>();
-                    let mut join = v2_join(probe, &keys, parent.clone());
-                    let rows = join_rows(&mut join).unwrap();
-                    join.close().unwrap();
-                    feeder.join().unwrap();
-                    assert_eq!(
-                        rows,
-                        keys.iter().map(|&key| (key, key)).collect::<Vec<_>>(),
-                        "tasks {tasks}"
-                    );
-                    let calls = lock(&calls);
-                    let pool_threads: std::collections::HashSet<_> =
-                        calls.iter().map(|(thread, _)| *thread).collect();
-                    assert!(
-                        pool_threads.len() >= 2,
-                        "tasks {tasks}: the probe ran on {} pool thread(s)",
-                        pool_threads.len()
-                    );
-                    assert!(
-                        calls.iter().all(|(_, marks)| *marks == (0, 0)),
-                        "tasks {tasks}: marks left after a call: {calls:?}"
-                    );
-                    assert!(
-                        lock(&threads).iter().all(|name| may_read(tasks, name)),
-                        "tasks {tasks}"
-                    );
-                    assert_eq!(parent.bytes_consumed(), 0, "tasks {tasks}");
-                }
-            },
-        );
+            assert_eq!(parent.bytes_consumed(), 0, "memory after KILL and close");
+        });
     }
 }
 

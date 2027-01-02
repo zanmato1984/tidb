@@ -1,14 +1,14 @@
 //! A Sort and a TopN in TiForth against the native SortExec and TopNExec:
 //! rows in order, memory and temporary files.
 use super::*;
-use crate::driver::physical_builder::tiforth_shuffle_tests::sorted;
+use crate::builder::tiforth::tiforth_shuffle_tests::sorted;
 use tidb_datatype::Datum;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 use tidb_vardef::OomAction;
 
 /// A column of each type a key can have. Its values repeat, one in seven is
 /// NULL, and `id` is unique.
-pub(in crate::driver::physical_builder) const COLUMNS: &[(&str, &str)] = &[
+pub(in crate::builder::tiforth) const COLUMNS: &[(&str, &str)] = &[
     ("i", "BIGINT"),
     ("u", "BIGINT UNSIGNED"),
     ("f", "FLOAT"),
@@ -68,32 +68,34 @@ fn value(column: &str, id: usize) -> String {
     }
 }
 
-pub(in crate::driver::physical_builder) const ROWS: usize = 700;
+pub(in crate::builder::tiforth) const ROWS: usize = 700;
 
-pub(in crate::driver::physical_builder) struct Fixture {
+pub(in crate::builder::tiforth) struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
     /// `tidb_projection_concurrency`.
-    pub(in crate::driver::physical_builder) workers: usize,
+    pub(in crate::builder::tiforth) workers: usize,
     /// The workers of a Shuffle over a Window or a StreamAgg.
-    pub(in crate::driver::physical_builder) shuffle: usize,
+    pub(in crate::builder::tiforth) shuffle: usize,
     /// The workers of a Shuffle over a MergeJoin, with hash joins off.
-    pub(in crate::driver::physical_builder) merge_join: Option<usize>,
-    pub(in crate::driver::physical_builder) zone: tidb_datatype::SessionTimeZone,
+    pub(in crate::builder::tiforth) merge_join: Option<usize>,
+    pub(in crate::builder::tiforth) zone: tidb_datatype::SessionTimeZone,
     /// Those of a HashAgg, partial and final.
-    pub(in crate::driver::physical_builder) hash_agg: usize,
+    pub(in crate::builder::tiforth) hash_agg: usize,
     /// `tidb_opt_derive_topn`.
-    pub(in crate::driver::physical_builder) derive_topn: bool,
+    pub(in crate::builder::tiforth) derive_topn: bool,
+    /// The logical rules that are off.
+    rules_off: &'static [&'static str],
     /// Changes the optimized plan.
-    pub(in crate::driver::physical_builder) plan: fn(&mut PhysicalPlan),
+    pub(in crate::builder::tiforth) plan: fn(&mut PhysicalPlan),
 }
 
-pub(in crate::driver::physical_builder) struct Run {
-    pub(in crate::driver::physical_builder) rows: Result<Vec<String>, String>,
-    pub(in crate::driver::physical_builder) events: Vec<String>,
+pub(in crate::builder::tiforth) struct Run {
+    pub(in crate::builder::tiforth) rows: Result<Vec<String>, String>,
+    pub(in crate::builder::tiforth) events: Vec<String>,
     /// The Sort's or TopN's peak, or the statement's without one.
-    pub(in crate::driver::physical_builder) peak: i64,
-    pub(in crate::driver::physical_builder) after_close: i64,
+    pub(in crate::builder::tiforth) peak: i64,
+    pub(in crate::builder::tiforth) after_close: i64,
 }
 
 impl Run {
@@ -107,7 +109,7 @@ impl Run {
         self.opens("TiForth SQL TopN opened")
     }
 
-    pub(in crate::driver::physical_builder) fn opens(&self, trace: &str) -> usize {
+    pub(in crate::builder::tiforth) fn opens(&self, trace: &str) -> usize {
         let opened = |event: &&String| event.starts_with(trace);
         self.events.iter().filter(opened).count()
     }
@@ -122,7 +124,7 @@ impl Run {
     }
 
     /// `field` of each opening's spill trace.
-    pub(in crate::driver::physical_builder) fn spill(&self, field: &str) -> Vec<i64> {
+    pub(in crate::builder::tiforth) fn spill(&self, field: &str) -> Vec<i64> {
         let traces = (self.events.iter()).filter(|event| {
             event.contains(" native spill sort=") || event.contains(" native spill topn=")
         });
@@ -139,12 +141,12 @@ impl Run {
 }
 
 impl Fixture {
-    pub(in crate::driver::physical_builder) fn new() -> Self {
+    pub(in crate::builder::tiforth) fn new() -> Self {
         Self::of(ROWS)
     }
 
     /// With `rows` rows in `t`.
-    pub(in crate::driver::physical_builder) fn of(rows: usize) -> Self {
+    pub(in crate::builder::tiforth) fn of(rows: usize) -> Self {
         let mut fixture = Self {
             catalog: tidb_infoschema_perfschema::mock_catalog(),
             store: Default::default(),
@@ -154,6 +156,7 @@ impl Fixture {
             zone: tidb_datatype::SessionTimeZone::utc(),
             hash_agg: 1,
             derive_topn: false,
+            rules_off: &[],
             plan: |_| (),
         };
         let columns: Vec<_> = COLUMNS
@@ -177,13 +180,13 @@ impl Fixture {
         fixture
     }
 
-    pub(in crate::driver::physical_builder) fn create(&mut self, sql: &str) {
+    pub(in crate::builder::tiforth) fn create(&mut self, sql: &str) {
         crate::run_create_table_on(sql, &mut self.catalog).unwrap();
     }
 
-    pub(in crate::driver::physical_builder) fn insert(&mut self, sql: &str) {
+    pub(in crate::builder::tiforth) fn insert(&mut self, sql: &str) {
         let ctx = self.ctx(memory(1 << 30));
-        crate::run_insert_on(sql, &mut self.catalog, &ctx)
+        crate::tiforth_test_store::run_insert_on(sql, &mut self.catalog, &ctx)
             .unwrap_or_else(|e| panic!("{e:?}: {}", &sql[..sql.len().min(600)]));
     }
 
@@ -196,18 +199,22 @@ impl Fixture {
         env.session.shuffle_options.merge_join_concurrency = self.merge_join.unwrap_or(1);
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_enable_hash_join(self.merge_join.is_none())
+            .with_vars(|vars| vars.enable_hash_join = self.merge_join.is_none())
             // A statement that reads the clock runs in UTC.
             .with_clock((1_600_000_000, 0, 0), self.zone.clone())
             .with_hashagg_concurrency(self.hash_agg, self.hash_agg)
             .with_executor_chunk_sizes(32, 32)
-            .with_allow_derive_topn(self.derive_topn)
+            .with_vars(|vars| vars.allow_derive_topn = self.derive_topn)
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                Default::default(),
+                self.rules_off.iter().map(|&rule| rule.into()).collect(),
+            ))
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_txn_store(Box::new(self.store.clone()))
     }
 
-    pub(in crate::driver::physical_builder) fn run(
+    pub(in crate::builder::tiforth) fn run(
         &self,
         sql: &str,
         on: bool,
@@ -223,15 +230,12 @@ impl Fixture {
         (self.plan)(&mut physical);
         if physical.id() != root {
             // What was a member of the old root's segment has a new one.
-            use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
-            Segmenter::new(&ctx, StatementRole::Query)
-                .cut(&mut physical)
-                .unwrap();
+            segment(&mut physical, &ctx, false).unwrap();
         }
-        prepare_execution_plan(&mut physical, &self.catalog, &ctx).unwrap();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut physical, &self.catalog, &ctx)
+            .unwrap();
         let (rows, events) = crate::host_parity::record_events(|| {
-            let state = query_build_state();
-            let mut executor = build_root(&physical, &self.catalog, &ctx, state)
+            let mut executor = build_root(&physical, &self.catalog, &ctx)
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut rows = vec![];
@@ -268,7 +272,7 @@ impl Fixture {
 
     /// The rows of `sql`, which are the native ones in the native order, and
     /// its run in TiForth.
-    pub(in crate::driver::physical_builder) fn compare(&self, sql: &str) -> (Vec<String>, Run) {
+    pub(in crate::builder::tiforth) fn compare(&self, sql: &str) -> (Vec<String>, Run) {
         let native = self.run(sql, false, memory(1 << 30));
         let tiforth = self.run(sql, true, memory(1 << 30));
         assert_eq!((native.sorts(), native.topns()), (0, 0), "{sql}");
@@ -278,7 +282,7 @@ impl Fixture {
     }
 }
 
-pub(in crate::driver::physical_builder) fn memory(quota: i64) -> crate::StatementMemory {
+pub(in crate::builder::tiforth) fn memory(quota: i64) -> crate::StatementMemory {
     crate::StatementMemory::new(quota, OomAction::Cancel, 1)
 }
 
@@ -332,6 +336,55 @@ fn a_sort_below_other_operators_and_opened_again_matches_native() {
         let (_, run) = fixture.compare(sql);
         assert!(run.sorts() >= sorts, "{sql}: {:?}", run.events);
     }
+}
+
+/// The rule that prunes columns also drops constant keys. Without it a Sort can
+/// have no other key. A TopN never does: the planner makes it a Limit.
+#[test]
+fn a_sort_by_constants_only_hands_up_its_input() {
+    let mut fixture = Fixture::new();
+    fixture.rules_off = &["column_prune", "predicate_push_down"];
+    for rows in ["0", "id = 1"] {
+        let sql = format!("SELECT id FROM t WHERE {rows} ORDER BY -646041453");
+        let (_, run) = fixture.compare(&sql);
+        assert_eq!(run.sorts(), 1, "{sql}: {:?}", run.events);
+        let sql = format!("{sql} LIMIT 3");
+        let (_, run) = fixture.compare(&sql);
+        assert_eq!(run.topns(), 0, "{sql}: {:?}", run.events);
+    }
+    // Of a constant alone, which is the column of its rows.
+    for (sql, rows) in [
+        ("SELECT 1 FROM DUAL ORDER BY 1 + 1", 1),
+        ("SELECT 1 FROM DUAL WHERE 0 ORDER BY -5", 0),
+    ] {
+        let (read, run) = fixture.compare(sql);
+        assert_eq!(read.len(), rows, "{sql}");
+        assert_eq!(run.sorts(), 1, "{sql}: {:?}", run.events);
+    }
+}
+
+/// No statement is known to plan a Sort over no column at all. Such a one is
+/// left to the native operator.
+#[test]
+fn a_sort_without_a_column_stays_native() {
+    let sort = PhysicalPlan::Sort(tidb_planner_core_operator_physicalop::PlanBox::new(
+        Default::default(),
+    ));
+    let none = Schema::new(Vec::new());
+    let input = BaseExecutorV2::new(none.clone(), 1, 32, 32);
+    let five = Expression::Constant(tidb_expr::constant::Constant::new(
+        Datum::Int(5),
+        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+    ));
+    use crate::builder::tiforth::tiforth_routes::{capture, declined};
+    let (declined, _) = capture::rows(|| {
+        assert!(plan(&sort, &none, &[(five, false)], &input).is_none());
+        declined()
+    });
+    assert_eq!(
+        declined.map(|(rule, cause)| (rule, cause.into_owned())),
+        Some(("R24", "sort.no_column".to_owned()))
+    );
 }
 
 /// Shapes in which a Sort is a stage between other members of its segment.
@@ -567,12 +620,12 @@ fn a_chained_sort_over_its_quota_spills() {
 /// A quota for the statement of `resident` that holds what it does not spill:
 /// the reader's response and the pages of `workers` tasks. Of the peak of four
 /// tasks, native needs 3/4 to finish a TopN and 9/10 a Shuffle.
-pub(in crate::driver::physical_builder) fn spilling_quota(resident: &Run, workers: usize) -> i64 {
+pub(in crate::builder::tiforth) fn spilling_quota(resident: &Run, workers: usize) -> i64 {
     let twentieths = if workers == 1 { 12 } else { 17 };
     resident.peak * twentieths / 20
 }
 
-pub(in crate::driver::physical_builder) fn spilling(
+pub(in crate::builder::tiforth) fn spilling(
     quota: i64,
     dir: &std::path::Path,
 ) -> crate::StatementMemory {

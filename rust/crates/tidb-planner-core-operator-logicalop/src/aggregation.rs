@@ -463,7 +463,7 @@ impl LogicalAggregation {
             };
             let mut column = Column::default();
             column.unique_id = i64::MIN;
-            column.ret_type = Some(func.ret_type().clone());
+            column.ret_type = Some(func.ret_type().clone().into());
             self.agg_funcs.push(func);
             self_schema.columns.push(column);
         }

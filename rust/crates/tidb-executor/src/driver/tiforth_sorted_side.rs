@@ -3,14 +3,14 @@
 //! join's tasks, as the Shuffle its data source among its workers.
 
 use super::*;
-use crate::driver::physical_builder::tiforth_sql_projection::members::SideRead;
+use crate::builder::tiforth::tiforth_sql_projection::members::SideRead;
 use broken_pipeline::{Pipeline, PipelineChannel, SharedPipeOp, SharedSourceOp, TaskContext};
 use tidb_memory::Tracker;
 use tiforth_operator::merge_join::MergeJoinSplit;
 use tiforth_pipeline::push::Breaker;
 
 /// It, lowered for one execution.
-pub(in crate::driver::physical_builder) struct SortedSide {
+pub(in crate::builder::tiforth) struct SortedSide {
     /// The Sort's plan id.
     id: i32,
     bound: product::BoundStage,
@@ -32,20 +32,20 @@ struct OpenSorted {
     memory: HostMemory,
     // The pages go before the files they were written to.
     input: OpenInput,
-    result: OpenMiddle,
+    result: OpenInput,
     spill: Option<tiforth_sort::SortSpill>,
 }
 
 /// One opening of it, for the run's producer.
-pub(in crate::driver::physical_builder) struct SortedFeed {
-    pub(in crate::driver::physical_builder) sort: SideSort,
+pub(in crate::builder::tiforth) struct SortedFeed {
+    pub(in crate::builder::tiforth) sort: SideSort,
     /// From the Sort to the join.
-    pub(in crate::driver::physical_builder) pipes: Vec<SharedPipeOp<TiForthTypes>>,
-    pub(in crate::driver::physical_builder) failure: MemberFailure,
+    pub(in crate::builder::tiforth) pipes: Vec<SharedPipeOp<TiForthTypes>>,
+    pub(in crate::builder::tiforth) failure: MemberFailure,
 }
 
 /// The pipeline into the Sort.
-pub(in crate::driver::physical_builder) struct SideSort {
+pub(in crate::builder::tiforth) struct SideSort {
     breaker: Breaker<TiForthTypes>,
     tasks: usize,
 }
@@ -53,7 +53,7 @@ pub(in crate::driver::physical_builder) struct SideSort {
 impl SideSort {
     /// Runs it over `source`. Returns the sorted rows, a stream for each task
     /// of the join.
-    pub(in crate::driver::physical_builder) async fn run(
+    pub(in crate::builder::tiforth) async fn run(
         self,
         source: SharedSourceOp<TiForthTypes>,
         host: &RunHost,
@@ -72,7 +72,7 @@ impl SortedSide {
     /// first, over `child`, the input edge `edge` of the route. The join
     /// reads pages of `pages`.
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::driver::physical_builder) fn lower(
+    pub(in crate::builder::tiforth) fn lower(
         join: &PhysicalPlan,
         stage: &SegmentStage<'_>,
         members: &[FragmentMember<'_>],
@@ -80,7 +80,7 @@ impl SortedSide {
         edge: u32,
         pages: &SchemaRef,
         ctx: &crate::StmtContext,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         boundary: &Arc<tiforth_route_stats::Boundary>,
         route: tiforth_route_stats::RouteStats,
     ) -> Result<(Self, tiforth_route_stats::RouteStats), DriverError> {
@@ -94,7 +94,7 @@ impl SortedSide {
             plan,
             super::super::tiforth_segments::executor_schema(plan)?,
         );
-        let sorted = AggregateResult::new(plan, join, own, binding.decimals, ctx, state);
+        let sorted = AggregateResult::new(plan, join, own, binding.decimals, state);
         // Go's MergeJoin takes the chunk it reads its child into.
         let held = (1, ChunkCap::Child);
         let lanes = planned.result_tasks();
@@ -114,7 +114,7 @@ impl SortedSide {
     }
 
     /// Splits its rows as the join does.
-    pub(in crate::driver::physical_builder) fn split_for(
+    pub(in crate::builder::tiforth) fn split_for(
         self,
         split: &MergeJoinSplit,
     ) -> Result<Self, OrderingError> {
@@ -127,7 +127,7 @@ impl SortedSide {
 
     /// The spill of an opening of both sides of a join. As the native Sorts',
     /// it starts before their children open.
-    pub(in crate::driver::physical_builder) fn spills(
+    pub(in crate::builder::tiforth) fn spills(
         sides: [&Self; 2],
         statement: &crate::StatementMemory,
     ) -> [Option<tiforth_sort::SortSpill>; 2] {
@@ -145,7 +145,7 @@ impl SortedSide {
     }
 
     /// Opens its native input.
-    pub(in crate::driver::physical_builder) fn open(
+    pub(in crate::builder::tiforth) fn open(
         &mut self,
         statement: &crate::StatementMemory,
         join: i32,
@@ -160,7 +160,7 @@ impl SortedSide {
         let mut input = self.input.open(held_chunks(StageKind::Sort, None))?;
         input.charge_chunk(ChunkCharge::on(reads, None));
         let mut result = self.result.open(&memory)?;
-        result.input.charge_chunk(ChunkCharge::on(joined, None));
+        result.charge_chunk(ChunkCharge::on(joined, None));
         self.open = Some(OpenSorted {
             memory,
             input,
@@ -171,15 +171,15 @@ impl SortedSide {
     }
 
     /// The run of this opening starts.
-    pub(in crate::driver::physical_builder) fn begin(&mut self) {
+    pub(in crate::builder::tiforth) fn begin(&mut self) {
         if let Some(open) = &mut self.open {
-            let below = open.result.begin_next(InputMeter::uncounted());
-            open.input.members.begin_next(below);
+            open.result.members.begin_next();
+            open.input.members.begin_next();
         }
     }
 
     /// The native input, as the run reads it.
-    pub(in crate::driver::physical_builder) fn read(&self) -> Result<SideRead, ExecError> {
+    pub(in crate::builder::tiforth) fn read(&self) -> Result<SideRead, ExecError> {
         match &self.open {
             Some(open) => Ok(open.input.side_read()),
             None => Err(ExecError::internal("a sorted side of a join is not open")),
@@ -187,7 +187,7 @@ impl SortedSide {
     }
 
     /// What the run takes of this opening.
-    pub(in crate::driver::physical_builder) fn feed(
+    pub(in crate::builder::tiforth) fn feed(
         &mut self,
         statement: &crate::StatementMemory,
     ) -> Result<SortedFeed, ExecError> {
@@ -217,16 +217,16 @@ impl SortedSide {
                 breaker,
                 tasks: self.tasks.get(),
             },
-            pipes: open.result.input.members.take_pipes(),
+            pipes: open.result.members.take_pipes(),
             failure: open.input.members.failure(),
         })
     }
 
     /// Closes it once its run has joined.
-    pub(in crate::driver::physical_builder) fn close(&mut self) -> Result<(), ExecError> {
+    pub(in crate::builder::tiforth) fn close(&mut self) -> Result<(), ExecError> {
         if let Some(mut open) = self.open.take() {
             open.input.members.end();
-            open.result.input.members.end();
+            open.result.members.end();
             let spill = open.spill.take();
             drop(open);
             if let (Some(spill), Some([own, ..])) = (spill, &self.trackers) {

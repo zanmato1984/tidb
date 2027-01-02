@@ -17,7 +17,6 @@ fn select_context(fixture: &Fixture, spec: &Value) -> StmtContext {
     // capture executes SET sql_mode='' before planning each equivalent SELECT.
     fixture
         .ctx(spec)
-        .with_ddl_sql_mode(0)
         .with_sql_mode(Default::default())
         .with_strict(false)
         .with_only_full_group_by(false)
@@ -63,7 +62,7 @@ fn read_thread(
     let tidb_ast::Stmt::Query(query) = parse.parse(&sql).unwrap() else {
         panic!("expected a SELECT")
     };
-    let physical = driver::plan_query_meta_stmt(&query, &reader.catalog, "test", &parse).unwrap();
+    let physical = driver::compile_query_plan(&query, &reader.catalog, "test", &parse).unwrap();
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Projection(project) = &physical else {
         panic!("expected bound projection: {physical:?}");
     };
@@ -89,23 +88,17 @@ fn read_thread(
     let tidb_expr::expression::Expression::Column(haystack) = &call.args[1] else {
         panic!("expected a bound haystack column");
     };
-    let binding = json!({"sql_mode":parse.session_sql_mode().0,"signature":format!("{:?}",call.pb_code()),"operands":bound,
-                         "haystack":{"id":haystack.id, "index":haystack.index, "name":haystack.orig_name}});
+    let binding = json!({"sql_mode":parse.sql_mode().0,"signature":format!("{:?}",call.pb_code()),"operands":bound,
+                         "haystack":{"id":haystack.id, "index":haystack.index, "name":haystack.orig_name.as_str()}});
     drop(parse);
     for round in 0..ROUNDS {
         let ctx = select_context(&reader, spec);
         let memory = ctx.statement_memory();
         let before = memory.bytes_consumed();
         EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-        let mut request = physical.clone();
-        let mut rs = driver::open_query_meta_stmt_with_physical(
-            &query,
-            Some(&mut request),
-            &reader.catalog,
-            "test",
-            &ctx,
-        )
-        .unwrap();
+        let mut request = Arc::new(physical.clone());
+        let mut rs =
+            driver::open_compiled_query(&query, &mut request, &reader.catalog, &ctx).unwrap();
         let at_open = memory.bytes_consumed();
         let open_events = EVENTS.with_borrow(|events| events.clone().unwrap());
         let fields: Vec<_> = rs.columns().iter().map(field).collect();
@@ -159,7 +152,7 @@ fn read_thread(
         memory.finish_statement();
         let after = memory.bytes_consumed();
         assert_eq!(after, before);
-        calls.push(json!({"round":round,"sql_mode":ctx.session_sql_mode().0,"rows":rows,"fields":fields,"events":events,"open_events":open_events,
+        calls.push(json!({"round":round,"sql_mode":ctx.sql_mode().0,"rows":rows,"fields":fields,"events":events,"open_events":open_events,
                           "warnings":warnings,"account_before":before,"account_open":at_open,"account_page":at_page,
                           "account_close":after_close,"account_after":after,"eof_rows":eof_rows}));
     }

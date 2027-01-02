@@ -1291,8 +1291,9 @@ fn rows_before_an_evaluation_error_reach_the_client() {
             let sql = "SELECT id, a + b*2 FROM prefix_t ORDER BY id";
             let statement = session.parse_statement(sql).unwrap();
             session.bind_committed_snapshot().unwrap();
-            let OpenedStatement::Rows(mut result) =
-                session.open_record_set_parsed(statement, sql).unwrap()
+            let OpenedStatement::Rows(mut result) = session
+                .open_record_set_parsed(statement, sql, None)
+                .unwrap()
             else {
                 panic!("SELECT returns a record set");
             };

@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tidb_session::domain::mock_store::MockStoreDomain;
+use tikv_client::proto::coprocessor::{Request, Response};
 
 #[derive(Deserialize)]
 struct Packet {
@@ -65,8 +66,13 @@ fn consume_tikv_diagnostics() {
         let undelivered = Arc::new(Mutex::new(Some(raw)));
         let replay = Arc::clone(&undelivered);
         domain
-            .rpc()
-            .set_cop_response_hook(Some(Arc::new(move |request, response| {
+            .stack()
+            .rpc
+            .set_response_hook(Some(Arc::new(move |request, response| {
+                let Some(request) = request.as_any().downcast_ref::<Request>() else {
+                    return;
+                };
+                let response = response.downcast_mut::<Response>().unwrap();
                 let reads_table = request.tp == 103
                     && request.ranges.iter().any(|range| {
                         tidb_tablecodec::table_key::decode_table_id(&range.start) == table_id
@@ -78,7 +84,7 @@ fn consume_tikv_diagnostics() {
                 }
             })));
         let statement = observe(&mut session, &format!("SELECT * FROM {table}"), false, 32);
-        domain.rpc().set_cop_response_hook(None);
+        domain.stack().rpc.set_response_hook(None);
         assert!(
             undelivered.lock().unwrap().is_none(),
             "{id}: no DistSQL reader asked for the packet"

@@ -154,6 +154,38 @@ fn explain_shows_a_plan_of_an_unevaluated_subquery() {
     }
 }
 
+/// Text that is not UTF-8 goes into a JSON aggregate as it is, and the client
+/// reads each bad byte as `\ufffd`, as in Go. The native aggregate refuses it.
+#[test]
+fn a_json_aggregate_takes_text_that_is_not_utf8() {
+    let mut session = Session::new();
+    for sql in [
+        "SET tidb_skip_utf8_check = 1",
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, s VARCHAR(20))",
+        "INSERT INTO t VALUES (1, x'e9'), (2, x'41e18042'), (3, 'ok')",
+    ] {
+        session.run(sql).unwrap();
+    }
+    for (call, text) in [
+        ("JSON_ARRAYAGG(s)", r#"["\ufffd", "A\ufffd\ufffdB", "ok"]"#),
+        (
+            "JSON_OBJECTAGG(s, id)",
+            r#"{"A\ufffd\ufffdB": 2, "ok": 3, "\ufffd": 1}"#,
+        ),
+    ] {
+        let sql = format!("SELECT {call} FROM t");
+        if tidb_expr::plans_tiforth_calls() {
+            check(&mut session, &sql, "HashAgg", &[&[text]]);
+        } else {
+            let error = session.run(&sql).expect_err(&sql);
+            assert!(
+                format!("{error:?}").contains("cannot be encoded"),
+                "{error:?}"
+            );
+        }
+    }
+}
+
 /// Without grouping keys the one group is in memory whatever spills, so a
 /// quota below it cancels the statement, with TiForth and natively.
 #[test]
@@ -167,7 +199,12 @@ fn one_group_over_the_quota_cancels_the_statement() {
     session
         .run(&format!("INSERT INTO big VALUES {}", rows.join(",")))
         .unwrap();
-    session.run("SET tidb_max_chunk_size = 32").unwrap();
+    for sql in [
+        "SET GLOBAL tidb_mem_oom_action = 'CANCEL'",
+        "SET tidb_max_chunk_size = 32",
+    ] {
+        session.run(sql).unwrap();
+    }
     for concurrency in [1, 4] {
         for setting in ["partial", "final"] {
             session
@@ -229,14 +266,14 @@ fn correlated_arguments_and_keys_follow_the_outer_row() {
         );
     }
     for key in ["d", "r", "s", "ts", "e", "j"] {
-        for (hint, operator) in [("HASH_AGG()", "HashAgg"), ("STREAM_AGG()", "StreamAgg")] {
-            let sql = format!(
-                "SELECT o.id, (SELECT /*+ NO_DECORRELATE() {hint} */ MAX(i.id) FROM v i \
-                     WHERE i.id > o.id GROUP BY o.{key}) FROM v o ORDER BY o.id"
-            );
-            let expected: &[&[&str]] = &[&["1", "3"], &["2", "3"], &["3", "NULL"]];
-            check(&mut session, &sql, operator, expected);
-        }
+        // The planner has only a HashAgg for a key that no column of the
+        // child is.
+        let sql = format!(
+            "SELECT o.id, (SELECT /*+ NO_DECORRELATE() */ MAX(i.id) FROM v i \
+                 WHERE i.id > o.id GROUP BY o.{key}) FROM v o ORDER BY o.id"
+        );
+        let expected: &[&[&str]] = &[&["1", "3"], &["2", "3"], &["3", "NULL"]];
+        check(&mut session, &sql, "HashAgg", expected);
     }
 }
 
@@ -294,5 +331,86 @@ fn parameters_follow_each_execution() {
                 &[&["3", "3"]],
             );
         }
+    }
+}
+
+/// Go casts no argument of the type NULL, and a sum or a variance then fails on
+/// the values that a recursive CTE can write into such a column. TiForth reads
+/// the column as `m + 0`, with its warnings.
+#[test]
+fn a_column_of_the_type_null_adds_as_m_plus_zero() {
+    let mut session = fixture();
+    if !tidb_expr::plans_tiforth_calls() {
+        return;
+    }
+    let cte = "WITH RECURSIVE c(n, m) AS \
+               (SELECT 1, NULL UNION ALL SELECT n + 1, n FROM c WHERE n < 4)";
+    let mut answer = |sql: &str| {
+        let rows = row_text(session.run(sql));
+        (rows, row_text(session.run("SHOW WARNINGS")))
+    };
+    for call in [
+        "SUM",
+        "AVG",
+        "VAR_POP",
+        "VAR_SAMP",
+        "STDDEV_POP",
+        "STDDEV_SAMP",
+        "SUM(DISTINCT",
+    ] {
+        for (hint, over, tail) in [
+            ("HASH_AGG()", "", ""),
+            ("HASH_AGG()", "", " GROUP BY n ORDER BY n"),
+            ("STREAM_AGG()", "", " GROUP BY n ORDER BY n"),
+            ("HASH_AGG()", " OVER (ORDER BY n)", " ORDER BY n"),
+        ] {
+            let of = |argument: &str| {
+                let call = match call.strip_suffix("(DISTINCT") {
+                    Some(call) => format!("{call}(DISTINCT {argument})"),
+                    None => format!("{call}({argument})"),
+                };
+                answer(&format!(
+                    "{cte} SELECT /*+ {hint} */ {call}{over} FROM c{tail}"
+                ))
+            };
+            if over.is_empty() || !call.ends_with("DISTINCT") {
+                let [column, number] = ["m", "m + 0"].map(of);
+                assert_eq!(column, number, "{call} {hint}{over}{tail}");
+                assert!(!column.1.is_empty(), "{call} {hint}{over}{tail}");
+            }
+        }
+    }
+    // Two functions over the one column warn as often as over two sums.
+    let [column, number] = ["m", "m + 0"].map(|argument| {
+        answer(&format!(
+            "{cte} SELECT SUM({argument}), AVG({argument}) FROM c"
+        ))
+    });
+    assert_eq!(column.1.len(), number.1.len());
+    assert_eq!(column, number);
+    // What is computed of such a column has the type NULL too, as has the
+    // column of an outer row.
+    for (argument, from) in [
+        ("IF(n > 1, m, m)", "c"),
+        ("IFNULL(m, m)", "c"),
+        ("(SELECT c.m)", "c"),
+    ] {
+        for call in ["SUM", "AVG", "VAR_POP"] {
+            let [column, number] = [argument.to_owned(), format!("{argument} + 0")]
+                .map(|argument| answer(&format!("{cte} SELECT {call}({argument}) FROM {from}")));
+            assert_eq!(column, number, "{call}({argument})");
+            assert!(!column.1.is_empty(), "{call}({argument})");
+        }
+    }
+    // A sum of `c.m` alone would be the outer query's.
+    for hint in ["HASH_AGG()", "STREAM_AGG()"] {
+        let of = "IF(v.id > 0, c.m, c.m)";
+        let [column, number] = [of.to_owned(), format!("{of} + 0")].map(|argument| {
+            answer(&format!(
+                "{cte} SELECT n, (SELECT /*+ NO_DECORRELATE() {hint} */ SUM({argument}) FROM v) \
+                 FROM c ORDER BY n"
+            ))
+        });
+        assert_eq!(column, number, "{hint}");
     }
 }

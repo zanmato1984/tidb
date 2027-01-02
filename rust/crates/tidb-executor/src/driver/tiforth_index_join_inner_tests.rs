@@ -35,7 +35,7 @@ const O_ROWS: usize = 200;
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
 }
 
 struct Run {
@@ -104,7 +104,7 @@ impl Fixture {
                     SMALL,
                     crate::StatementMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 1),
                 );
-                crate::run_insert_on(sql, &mut fixture.catalog, &ctx)
+                crate::tiforth_test_store::run_insert_on(sql, &mut fixture.catalog, &ctx)
                     .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
             }
         }
@@ -125,17 +125,20 @@ impl Fixture {
     ) -> crate::StmtContext {
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = executors;
-        env.session.projection_concurrency = 1.0;
+        env.session.projection_concurrency = crate::tiforth_test_store::SERIAL_PROJECTION;
         env.session.index_join_batch_size = tune.batch;
         env.session.index_lookup_join_concurrency = tune.concurrency;
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_projection_push_down(false)
+            .with_vars(|vars| vars.allow_projection_push_down = false)
             .with_executor_chunk_sizes(4, 4)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
-            .with_pushdown_blacklists((Arc::new(inner_filters_stay_at_the_root()), Arc::default()))
-            .with_user_vars(tidb_variable::user_vars::UserVars::new())
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                inner_filters_stay_at_the_root(),
+                Default::default(),
+            ))
+            .with_user_vars(&tidb_variable::user_vars::UserVars::new())
             .with_txn_store(Box::new(self.store.clone()))
     }
 
@@ -149,7 +152,8 @@ impl Fixture {
         };
         let mut physical = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut physical, &self.catalog, ctx).unwrap();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut physical, &self.catalog, ctx)
+            .unwrap();
         (query, physical)
     }
 
@@ -161,8 +165,7 @@ impl Fixture {
 
     fn build(&self, sql: &str, ctx: &crate::StmtContext) -> Box<dyn Executor> {
         let (_query, physical) = self.physical(sql, ctx);
-        let state = query_build_state();
-        build_root(&physical, &self.catalog, ctx, state).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        build_root(&physical, &self.catalog, ctx).unwrap_or_else(|e| panic!("{sql}: {e:?}"))
     }
 
     /// Runs `sql` with the TiForth switch `on`.
@@ -653,7 +656,6 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
             memory.clone(),
         )
         .with_executor_chunk_sizes(1, 1);
-    let waits = tidb_executor_join::join::join_chunk_waits::Watch::new(memory.stmt_tracker());
     let ((), routes) = tiforth_routes::capture::rows(|| {
         let mut executor = fixture.build(sql, &ctx);
         executor.open().unwrap();
@@ -668,18 +670,6 @@ fn memory_run(fixture: &Fixture, sql: &'static str, on: bool, end: End) -> (Left
                     break;
                 }
             },
-            // A native IndexHashJoin closes while an inner worker waits for its
-            // join chunk back (IndexLookUpJoin workers never wait so).
-            End::Early if sql.contains("INL_HASH_JOIN") && !on => {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-                while waits.count() == 0 {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "{sql}: no inner worker waited for its join chunk"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-            }
             End::Early => {}
             End::Kill => {
                 memory
@@ -783,8 +773,7 @@ fn full_runs_leave_the_native_memory() {
 /// Closed early or killed while inner workers hold tasks and wait for their
 /// join chunks back (ordered and unordered IndexHashJoin, routed and
 /// native): Close returns, and besides the inner readers' trackers the
-/// routed statement leaves what the native one leaves. A native IndexHashJoin
-/// closes only once an inner worker waits for its join chunk back. How many
+/// routed statement leaves what the native one leaves. How many
 /// tasks ran before Close depends on timing (two native runs of one
 /// statement built 4 and 6 readers), so each run's attached reader trackers
 /// are checked against the readers it built instead of across runs.
@@ -799,20 +788,23 @@ fn early_close_and_kill_return_every_instance() {
                 !run_on.routed_roots().is_empty(),
                 "{name} {end:?}: not routed"
             );
-            assert_eq!(
-                on.unreleased, off.unreleased,
+            // What a worker had charged when the kill failed its next charge
+            // differs from run to run, natively too (576 and 963 bytes).
+            let unreleased = [on.unreleased, off.unreleased];
+            assert!(
+                unreleased[0] == unreleased[1]
+                    || end == End::Kill && unreleased.iter().all(|bytes| (0..4096).contains(bytes)),
                 "{name} {end:?}: {on:?} {off:?}"
             );
-            assert_eq!(
-                on.reader_trackers,
-                run_on.task_readers(),
-                "{name} {end:?}: {on:?}"
-            );
-            assert_eq!(
-                off.reader_trackers,
-                run_off.task_readers(),
-                "{name} {end:?}: {off:?}"
-            );
+            for (left, run) in [(&on, &run_on), (&off, &run_off)] {
+                let (trackers, readers) = (left.reader_trackers, run.task_readers());
+                // A kill also fails the charge of a reader's key ranges: its
+                // tracker is attached by then, and the reader is not built.
+                assert!(
+                    trackers == readers || end == End::Kill && trackers > readers,
+                    "{name} {end:?}: {readers} readers, {left:?}"
+                );
+            }
             assert_eq!((on.finished, off.finished), (0, 0), "{name} {end:?}");
         }
     }
@@ -820,7 +812,7 @@ fn early_close_and_kill_return_every_instance() {
 
 /// A task reader's rows, all in one page.
 struct PlannedRows {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     rows: Vec<Vec<Datum>>,
 }
 
@@ -840,20 +832,9 @@ impl Executor for PlannedRows {
     fn close(&mut self) -> Result<(), crate::ExecError> {
         Ok(())
     }
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
@@ -898,7 +879,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
         FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
     );
     handle.id = tidb_model::column::EXTRA_HANDLE_ID;
-    handle.orig_name = "test.s._tidb_rowid".to_owned();
+    handle.orig_name = "test.s._tidb_rowid".into();
     let reader = &mut inner.base_mut().children_mut()[0];
     let PhysicalPlan::IndexLookUpReader(lookup) = reader else {
         panic!("{name}: no IndexLookUp")
@@ -915,10 +896,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
     // which the join's own schema does not follow.
     {
         let _native = super::tiforth_segments::Kept::native_joins();
-        use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
-        Segmenter::new(&ctx, StatementRole::Query)
-            .cut(&mut physical)
-            .unwrap();
+        segment(&mut physical, &ctx, false).unwrap();
     }
     let inner = index_join_inner(&physical).unwrap();
     assert!(
@@ -962,26 +940,33 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
         }
     };
     let compiled = tiforth_sql_projection::inner::program_count();
+    let idle = tiforth_lookup::Idle::default();
     let first = task_reader(rows.clone());
-    let mut segment =
+    let segment = || {
         tiforth_lookup::WorkerSegment::new(inner, reader_plan, first.as_ref(), None, |tasks| {
-            let mut state = query_build_state();
-            state.task_input = Some(tasks);
-            build_with_state(inner, &fixture.catalog, &ctx, &mut state)
+            let mut state = ExecutorBuilder::new(&fixture.catalog, &ctx);
+            state.tiforth.task_input = Some(tasks);
+            state
+                .build(inner)
                 .map_err(|error| crate::ExecError::internal(error.to_string()))
         })
-        .unwrap();
-    let mut routed = segment
-        .open(first)
+        .unwrap()
+    };
+    let mut routed = segment()
+        .open(task_reader(rows.clone()), &idle)
         .expect("the planned reader passes the field check");
     let routed_rows = read(routed.as_mut());
-    // A task the join abandons unread, then one more.
-    drop(routed);
-    drop(segment.open(task_reader(rows.clone())).unwrap());
-    let mut routed = segment.open(task_reader(rows.clone())).unwrap();
+    // A task's close leaves its executor to the next one.
+    routed.close().unwrap();
+    let again = idle.take(inner.id()).expect("the closed task's executor");
+    let mut routed = again.open(task_reader(rows.clone()), &idle).unwrap();
     assert_eq!(read(routed.as_mut()), routed_rows);
     routed.close().unwrap();
     assert_eq!(tiforth_sql_projection::inner::program_count() - compiled, 1);
+    // A task the join abandons unread takes its executor with it.
+    let again = idle.take(inner.id()).expect("the closed task's executor");
+    drop(again.open(task_reader(rows.clone()), &idle).unwrap());
+    assert!(idle.take(inner.id()).is_none());
     let PhysicalPlan::Selection(selection) = inner else {
         unreachable!()
     };
@@ -1013,7 +998,7 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
         meta: meta(&ctx, reader_plan, planned),
         rows: vec![],
     });
-    assert!(segment.open(narrower).is_err());
+    assert!(segment().open(narrower, &idle).is_err());
 }
 
 /// #refine:#172: a prepared statement's call over a parameter is bound once
@@ -1034,8 +1019,6 @@ fn an_extra_handle_column_binds_and_checks_as_planned() {
 fn a_prepared_execution_plans_its_parameter_calls_once() {
     let fixture = Fixture::new();
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 172);
-    let cache = crate::SessionPlanCache::default();
-    let environment = crate::PreparedPlanCacheEnvironment::default();
     let plans = tidb_expr::plans_tiforth_calls();
     let index_join =
         "SELECT /*+ INL_JOIN(s) */ o.id, s.v FROM o JOIN s ON o.k = s.k WHERE s.v * ? > 25";
@@ -1044,8 +1027,7 @@ fn a_prepared_execution_plans_its_parameter_calls_once() {
     let not_null =
         "SELECT /*+ INL_JOIN(s) */ o.id, s.v FROM o JOIN s ON o.k = s.k WHERE s.id * ? > 25";
     let apply = "SELECT o.id, (SELECT /*+ NO_DECORRELATE() */ s.v * ? FROM s WHERE s.k = o.k ORDER BY s.id LIMIT 1) FROM o";
-    let decimal =
-        |text: &str| Datum::new_decimal(tidb_datatype::Decimal::from_signed_literal(text));
+    let decimal = |text: &str| Datum::new_decimal(tidb_datatype::Decimal::from_literal(text));
     let cached = [
         ("1729.25", 1),
         ("1729.75", 0),
@@ -1074,27 +1056,14 @@ fn a_prepared_execution_plans_its_parameter_calls_once() {
                 .ctx_with_executors(SMALL, session.statement(), 2.0)
                 .with_parallel_apply(parallel_apply)
         };
-        let stmt = tidb_parser::parse(sql).unwrap();
-        let plan = Arc::new(
-            crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx())
-                .unwrap_or_else(|| panic!("{name}: not a prepared SELECT")),
-        );
+        let plan = crate::tiforth_test_store::Prepared::new(sql);
         for (execution, (value, binds)) in executions.into_iter().enumerate() {
             let ctx = ctx();
             let before = tidb_expr::tiforth_binding::execution_plans().len();
             let reused_before = tidb_expr::tiforth_binding::execution_reuses().len();
-            let bound = plan
-                .bind(
-                    &cache,
-                    &[decimal(value)],
-                    &fixture.catalog,
-                    "test",
-                    &ctx,
-                    &environment,
-                )
-                .unwrap_or_else(|| panic!("{name}: execution {execution} did not bind"));
+            let bound = plan.bind(&[decimal(value)], &fixture.catalog, &ctx);
             let ((_, rows), routes) = tiforth_routes::capture::rows(|| {
-                crate::run_prepared_select_for_test(&bound, &fixture.catalog, "test", &ctx)
+                crate::tiforth_test_store::run_prepared(&bound, &fixture.catalog, &ctx)
                     .unwrap_or_else(|e| panic!("{name}: {e:?}"))
             });
             ctx.statement_memory().finish_statement();

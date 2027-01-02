@@ -47,7 +47,6 @@
 // of the `Send` check, and the futures of a TiForth run hold what their
 // statement holds.
 #![recursion_limit = "256"]
-#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
@@ -399,6 +398,8 @@ tidb_planner_init::link!();
 
 #[cfg(test)]
 mod host_parity;
+#[cfg(test)]
+mod tiforth_test_store;
 
 #[cfg(feature = "tiforth")]
 mod tiforth_hashjoin_tcp_probe;
@@ -408,4 +409,16 @@ mod tiforth_hashjoin_tcp_probe;
 /// with the process switch.
 pub fn tiforth_built() -> bool {
     cfg!(feature = "tiforth")
+}
+
+/// Builds TiForth's two tables of functions, the one plans bind with and the
+/// one executors run with, on a node with TiForth on. The server calls it
+/// before it takes connections: a function registered twice then stops the
+/// start, not a statement.
+pub fn initialize_tiforth() {
+    #[cfg(feature = "tiforth")]
+    if tidb_expr::plans_tiforth_calls() {
+        tidb_expr::tiforth_binding::initialize();
+        crate::builder::tiforth::initialize_functions();
+    }
 }

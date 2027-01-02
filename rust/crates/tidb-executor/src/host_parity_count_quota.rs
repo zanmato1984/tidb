@@ -22,13 +22,7 @@ fn execute(fixture: &Fixture, spec: &Value, cap: i64, selected: bool) -> Value {
     let (mut fields, mut types, mut saved) = (vec![], vec![], vec![]);
     // The aggregate charges its input Chunk at its open, as the native one
     // does, so a quota below that refuses the statement there.
-    let (at_open, error) = match driver::open_query_meta_stmt_with_physical(
-        &query,
-        None,
-        &fixture.catalog,
-        "test",
-        &ctx,
-    ) {
+    let (at_open, error) = match driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx) {
         Err(error) => (true, Some(failure(error.to_mysql_error()))),
         Ok(mut rs) => {
             fields = rs.columns().iter().map(field).collect();
@@ -616,10 +610,8 @@ fn count_route_at_native_partial_workers() {
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
-/// #refine:#49 B2 PR4: native parallel DISTINCT registers no spill action,
-/// so the route takes it under temporary storage too and runs resident at
-/// the partial workers: over the quota CANCEL fails with 8175 as natively,
-/// and LOG runs on to the native rows.
+/// A parallel DISTINCT spills over the quota, as natively, and hands up the
+/// native rows.
 #[cfg(feature = "tiforth")]
 #[test]
 fn count_route_parallel_distinct_over_quota() {
@@ -628,96 +620,26 @@ fn count_route_parallel_distinct_over_quota() {
         return;
     }
     let (fixture, _dir) = tasked_fixture("count_tasks/distinct");
-    let normal = 1 << 30;
-    let native = tasked(
-        &fixture,
-        TASKED_DISTINCT,
-        (4, 3),
-        normal,
-        OomAction::Cancel,
-        true,
-    );
-    assert!(
-        native.error.is_none() && native.rows.len() == 6000,
-        "{:?}",
-        native.message
-    );
-    let resident = tasked(
-        &fixture,
-        TASKED_DISTINCT,
-        (4, 3),
-        normal,
-        OomAction::Cancel,
-        false,
-    );
-    assert!(resident.error.is_none(), "{:?}", resident.message);
-    assert!(
-        resident.opened("TiForth experimental SQL HashAgg opened"),
-        "{:#?}",
-        resident.events
-    );
-    assert_eq!(
-        resident.field("TiForth BP aggregate=", "tasks"),
-        Some(4),
-        "{:#?}",
-        resident.events
-    );
-    assert!(
-        resident.event("TiForth BP native spill").is_none(),
-        "{:#?}",
-        resident.events
-    );
-    assert_eq!(resident.rows, native.rows);
-    assert_filled("DISTINCT at (4, 3)", &resident, &native);
-
-    let quota = resident.peak.min(native.peak) / 4;
-    let cancelled = tasked(
-        &fixture,
-        TASKED_DISTINCT,
-        (4, 3),
-        quota,
-        OomAction::Cancel,
-        false,
-    );
-    assert!(
-        cancelled.opened("TiForth experimental SQL HashAgg opened"),
-        "{:#?}",
-        cancelled.events
-    );
-    assert_eq!(cancelled.error, Some(8175), "quota {quota}");
-    let native_cancelled = tasked(
-        &fixture,
-        TASKED_DISTINCT,
-        (4, 3),
-        quota,
-        OomAction::Cancel,
-        true,
-    );
-    assert_eq!(
-        native_cancelled.error,
-        Some(8175),
-        "native at quota {quota}"
-    );
-
-    let logged = tasked(
-        &fixture,
-        TASKED_DISTINCT,
-        (4, 3),
-        quota,
-        OomAction::Log,
-        false,
-    );
-    assert!(logged.error.is_none(), "{:?}", logged.message);
-    assert!(
-        logged.opened("TiForth experimental SQL HashAgg opened"),
-        "{:#?}",
-        logged.events
-    );
-    assert!(
-        logged.peak > quota,
-        "LOG ran over the quota: {} of {quota}",
-        logged.peak
-    );
-    assert_eq!(logged.rows, native.rows);
-    assert_filled("DISTINCT LOG at (4, 3)", &logged, &native);
+    let run = |quota, native| {
+        let action = OomAction::Cancel;
+        tasked(&fixture, TASKED_DISTINCT, (4, 3), quota, action, native)
+    };
+    let native = run(1 << 30, true);
+    assert!(native.error.is_none(), "{:?}", native.message);
+    assert_eq!(native.rows.len(), 6000);
+    let resident = run(1 << 30, false);
+    for (run, spills) in [
+        (&resident, false),
+        (&run(resident.peak * 3 / 5, false), true),
+    ] {
+        assert!(run.error.is_none(), "{:?}", run.message);
+        let opened = run.opened("TiForth experimental SQL HashAgg opened");
+        assert!(opened, "{:#?}", run.events);
+        let tasks = run.field("TiForth BP aggregate=", "tasks");
+        assert_eq!(tasks, Some(4), "{:#?}", run.events);
+        let writes = run.field("TiForth BP native spill aggregate=", "writes");
+        assert_eq!(writes > Some(0), spills, "{:#?}", run.events);
+        assert_eq!(run.rows, native.rows);
+        assert_filled("DISTINCT at (4, 3)", run, &native);
+    }
 }

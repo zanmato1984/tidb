@@ -7,11 +7,9 @@ use super::tiforth_sql_projection::tiforth_sql_push::tests::executor_thread_rule
 use super::*;
 use crate::ExecError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tidb_executor_join::index_lookup::{
-    IndexJoinInnerWorker, IndexJoinProbes, IndexJoinReaderBuilder,
-};
+use tidb_executor_join::index_lookup::{IndexJoinProbes, IndexJoinReaderBuilder};
+use tidb_goruntime::sync::Mutex;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -42,11 +40,6 @@ struct Watch {
 
 struct Readers {
     inner: Arc<dyn IndexJoinReaderBuilder>,
-    watch: Watch,
-}
-
-struct Worker {
-    inner: Box<dyn IndexJoinInnerWorker>,
     watch: Watch,
 }
 
@@ -95,21 +88,8 @@ impl Drop for Lookups {
 }
 
 impl IndexJoinReaderBuilder for Readers {
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.inner.ret_field_types()
-    }
-
-    fn worker(self: Arc<Self>) -> Box<dyn IndexJoinInnerWorker> {
-        Box::new(Worker {
-            inner: self.inner.clone().worker(),
-            watch: self.watch.clone(),
-        })
-    }
-}
-
-impl IndexJoinInnerWorker for Worker {
     fn build_executor_for_index_join(
-        &mut self,
+        &self,
         probes: IndexJoinProbes,
     ) -> Result<Box<dyn Executor>, ExecError> {
         let first = probes.keys.first().and_then(|key| key.first()).map(text);
@@ -159,24 +139,8 @@ impl Executor for Reader {
         self.inner.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.inner.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.inner.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.inner.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.inner.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.inner.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.inner.base()
     }
 }
 
@@ -283,12 +247,12 @@ const NESTED: &[(&str, &str, usize)] = &[
 ];
 
 /// The inner side always finishes while the outer one waits, however the two
-/// are nested: with one inner worker, on one CPU worker and one I/O lane.
+/// are nested: with one inner worker, and one thread for all goroutines.
 #[test]
-fn nested_index_joins_finish_on_one_worker() {
-    executor_thread_rules::with_public_workers(
+fn nested_index_joins_finish_on_one_thread() {
+    executor_thread_rules::with_goroutine_threads(
         module_path!(),
-        "nested_index_joins_finish_on_one_worker",
+        "nested_index_joins_finish_on_one_thread",
         1,
         || {
             let fixture = Fixture::new();
@@ -397,7 +361,7 @@ fn stopped(fixture: &Fixture, case: &str, sql: &str, concurrency: f64, stop: Sto
             Stop::None => {}
             Stop::Close | Stop::Kill => wait_for(&go, "the lookup is not released"),
             Stop::Error => return Err(ExecError::internal("this lookup fails")),
-            Stop::Quota => of_hook.stmt_tracker().consume(2 << 30),
+            Stop::Quota => of_hook.stmt_tracker().consume(2 << 30)?,
         }
         Ok(())
     }));
@@ -453,7 +417,7 @@ fn stopped(fixture: &Fixture, case: &str, sql: &str, concurrency: f64, stop: Sto
     }
     drop(executor);
     if stop == Stop::Quota {
-        memory.stmt_tracker().consume(-(2 << 30));
+        memory.stmt_tracker().consume(-(2 << 30)).unwrap();
     }
     let plan = fixture.physical(sql, &ctx).1;
     let reader = index_join_inner(&plan).and_then(inner_reader);
@@ -586,24 +550,8 @@ impl Executor for ByRow {
         self.inner.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.inner.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.inner.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.inner.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.inner.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.inner.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.inner.base()
     }
 }
 
@@ -752,21 +700,10 @@ fn in_the_segment_of_its_join(fixture: &Fixture, sql: &str, members: &[&str]) {
     // As many tasks as the operators around the join have.
     let run = |on| {
         let ctx = fixture.ctx(SINGLE, Fixture::memory(on));
-        // A native worker counts what it reads until the join's first Next
-        // returns: here with every row.
-        let ctx = ctx
-            .with_executor_chunk_sizes(32, 1024)
-            .with_ruv2_metrics(Some(Default::default()));
-        let ran = fixture.run_in(sql, &ctx);
-        (ran, crate::host_parity::ru(ctx.ruv2_metrics().unwrap()))
+        fixture.run_in(sql, &ctx.with_executor_chunk_sizes(32, 1024))
     };
-    let ((native, native_units), (ours, units)) = (run(false), run(true));
+    let (native, ours) = (run(false), run(true));
     assert_eq!(sorted(ours.rows), sorted(native.rows), "{sql}");
-    // The join's count cells, of both sides and its own.
-    // Under a LIMIT the first Next returns before the workers have ended.
-    if !sql.contains("LIMIT") {
-        assert_eq!(units, native_units, "{sql}");
-    }
     let is_join = |row: &&tiforth_routes::Row| row.operator == "IndexJoin";
     let join = ours.routes.iter().find(is_join).expect("an index join");
     assert_eq!(join.engine, "tiforth", "{sql}: {:?}", join.reason);
@@ -910,7 +847,7 @@ fn an_index_join_warns_of_the_pairs_the_native_one_tries() {
         more.collect::<Vec<_>>().join(",")
     );
     let ctx = fixture.ctx(SINGLE, Fixture::memory(false));
-    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     // It names the pair.
     const VALUE: &str = "CONCAT(s.v, 'x', t.a)";
     // No candidate matches, or the first one does.

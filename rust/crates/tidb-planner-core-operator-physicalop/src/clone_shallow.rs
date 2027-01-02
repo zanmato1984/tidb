@@ -28,6 +28,7 @@ impl BasePhysicalPlan {
             probe_parents: self.probe_parents.clone(),
             tiflash_fine_grained_shuffle_stream_count: self
                 .tiflash_fine_grained_shuffle_stream_count,
+            tiforth: self.tiforth.clone(),
         }
     }
 }

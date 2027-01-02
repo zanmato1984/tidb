@@ -15,12 +15,12 @@
 //! A statement's kill as a callback, for a run that no goroutine waits on
 //! (TiForth's): [`SqlKiller::get_kill_event_chan`] needs one that receives.
 
-use std::sync::{Arc, atomic::Ordering::SeqCst};
+use std::sync::{atomic::Ordering::SeqCst, Arc};
 
 use tidb_goruntime::sync::Mutex;
 use tidb_terror::TerrorError;
 
-use crate::{KillEventShared, SqlKiller, lock_unpoison};
+use crate::{lock_unpoison, KillEventShared, SqlKiller};
 
 type KillCallback = Box<dyn FnOnce(TerrorError) + Send>;
 
@@ -94,7 +94,8 @@ mod tests {
             killer.conn_id.store(41, SeqCst);
             let (errors, received) = bounded(8);
             let late = errors.clone();
-            let _first = killer.subscribe_kill(move |error| errors.send(error.to_sql_error()).unwrap());
+            let _first =
+                killer.subscribe_kill(move |error| errors.send(error.to_sql_error()).unwrap());
             assert!(received.try_recv().is_err());
             if plain_first {
                 killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -104,7 +105,8 @@ mod tests {
             killer.send_kill_signal(KillSignal::MaxExecTimeExceeded);
             let expected = killer.handle_signal().unwrap().to_sql_error();
             assert_eq!(received.try_recv().unwrap(), expected);
-            let _late = killer.subscribe_kill(move |error| late.send(error.to_sql_error()).unwrap());
+            let _late =
+                killer.subscribe_kill(move |error| late.send(error.to_sql_error()).unwrap());
             assert_eq!(received.try_recv().unwrap(), expected);
             killer.reset();
             killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -116,7 +118,9 @@ mod tests {
     fn a_dropped_or_reset_subscription_hears_nothing() {
         let killer = SqlKiller::default();
         drop(killer.subscribe_kill(|_| panic!("dropped")));
-        assert!(lock_unpoison(&killer.kill_event.state).subscribers.is_empty());
+        assert!(lock_unpoison(&killer.kill_event.state)
+            .subscribers
+            .is_empty());
         let _reset = killer.subscribe_kill(|_| panic!("reset"));
         killer.reset();
         killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -152,7 +156,8 @@ mod tests {
         let stale = query.begin(Arc::clone(&killer), || {});
         let current = query.begin(Arc::clone(&killer), || {});
         let (sent, received) = bounded(2);
-        let _subscription = killer.subscribe_kill(move |error| sent.send(error.to_sql_error()).unwrap());
+        let _subscription =
+            killer.subscribe_kill(move |error| sent.send(error.to_sql_error()).unwrap());
         stale.cancel();
         assert!(received.try_recv().is_err());
         current.cancel_with(KillSignal::MaxExecTimeExceeded);

@@ -2,17 +2,13 @@
 use prost::Message;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use tidb_proto::kvrpcpb::ScanRequest;
 use tidb_session::domain::mock_store::MockStoreDomain;
+use tikv_client::proto::coprocessor::{Request, Response};
+use tikv_client::proto::kvrpcpb::ScanRequest;
 
 const TIKV_TEST: &str = "coprocessor::endpoint::tests::tiforth_sql_storage_requests";
 
-fn endpoint(
-    binary: &std::path::Path,
-    id: &str,
-    request: &Value,
-    mode: &str,
-) -> (Value, tidb_proto::coprocessor::Response) {
+fn endpoint(binary: &std::path::Path, id: &str, request: &Value, mode: &str) -> (Value, Response) {
     let temp = tempfile::tempdir().expect("native TiKV request directory");
     let input = temp.path().join("request.json");
     let output = temp.path().join("endpoint.json");
@@ -49,8 +45,7 @@ fn endpoint(
         raw.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
     }
     assert_eq!(raw.len() * 2, hex.len());
-    let response = tidb_proto::coprocessor::Response::decode(&raw[..])
-        .expect("decode the actual endpoint reply");
+    let response = Response::decode(&raw[..]).expect("decode the actual endpoint reply");
     assert_eq!(super::hex(&response.data), pair[mode]["packet_hex"]);
     (pair.clone(), response)
 }
@@ -62,7 +57,7 @@ pub(super) struct Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.domain.rpc().set_cop_response_hook(None);
+        self.domain.stack().rpc.set_response_hook(None);
     }
 }
 
@@ -93,9 +88,13 @@ impl Capture {
         let id = id.to_owned();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let collected = Arc::clone(&requests);
-        let rpc = domain.rpc();
+        let rpc = &domain.stack().rpc;
         let store = Arc::clone(rpc.handler());
-        rpc.set_cop_response_hook(Some(Arc::new(move |request, response| {
+        rpc.set_response_hook(Some(Arc::new(move |request, response| {
+            let Some(request) = request.as_any().downcast_ref::<Request>() else {
+                return;
+            };
+            let response = response.downcast_mut::<Response>().unwrap();
             let range_tables: Vec<_> = request
                 .ranges
                 .iter()
@@ -108,17 +107,17 @@ impl Capture {
             {
                 return;
             }
-            let dag = tidb_proto::tipb::DagRequest::decode(request.data.as_slice())
+            let dag = tidb_proto::tipb::DagRequest::decode(&request.data[..])
                 .expect("decode the SQL-issued DAG");
             if !dag.executors.iter().any(|op| op.selection.is_some()) {
                 return;
             }
             let mut records = std::collections::BTreeMap::new();
             for range in &request.ranges {
-                let scan = store.lock().unwrap().kv_scan(&ScanRequest {
+                let scan = store.kv_scan(&ScanRequest {
                     context: request.context.clone(),
-                    start_key: range.start.clone(),
-                    end_key: range.end.clone(),
+                    start_key: range.start.to_vec(),
+                    end_key: range.end.to_vec(),
                     version: request.start_ts,
                     limit: u32::MAX,
                     ..ScanRequest::default()
@@ -166,7 +165,7 @@ impl Capture {
     }
 
     pub(super) fn finish(self) -> Vec<Value> {
-        self.domain.rpc().set_cop_response_hook(None);
+        self.domain.stack().rpc.set_response_hook(None);
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 }

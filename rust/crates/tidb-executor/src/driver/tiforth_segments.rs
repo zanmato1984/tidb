@@ -1,7 +1,7 @@
 //! Plan-time TiForth segments (#refine:#189).
 //!
-//! Where `physical_optimize` ends, the [`Segmenter`] of the statement that
-//! planned a plan plans its TiForth calls and cuts it: once for every
+//! Where the planner's physical optimization ends, [`segment`] plans the
+//! TiForth calls of the statement's plan and cuts it: once for every
 //! execution of the plan, it decides which Selection, Projection, Limit,
 //! MaxOneRow, HashAgg, StreamAgg, Sort, TopN, Window, HashJoin, MergeJoin,
 //! IndexJoin, IndexHashJoin and Apply nodes TiForth runs, chains them into
@@ -20,7 +20,7 @@
 //! reads this one's values, and none reads a row (#refine:#207). An index
 //! join's inner worker keeps one executor of a segment over its lookup
 //! readers and opens it for each task ([`super::tiforth_lookup`]). Nor does
-//! the thread that reads it: the shared CPU pool, a Shuffle's worker, an
+//! the thread that reads it: the worker pool, a Shuffle's worker, an
 //! Apply's worker and a join's own lane read one as the statement's thread
 //! does (bp-framework-contracts *Thread rules*).
 //! Going up, it checks each Selection, Projection, Limit, MaxOneRow and aggregate
@@ -72,35 +72,34 @@ use super::*;
 use std::num::NonZeroUsize;
 #[cfg(feature = "tiforth")]
 use tidb_planner_core_operator_physicalop::{
-    shuffle::PartitionSplitterType, PhysicalHashAgg, PhysicalHashJoin, PhysicalIndexJoin,
-    PhysicalStreamAgg, TiForthCut, TiForthMark, TiForthSegment,
+    shuffle::PartitionSplitterType, PhysicalHashJoin, PhysicalIndexJoin, TiForthCut, TiForthMark,
+    TiForthSegment,
 };
 
-/// The segmenter of one statement's plan: `role` is what the statement runs
-/// the plan as.
-#[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
-pub(crate) struct Segmenter<'a> {
-    ctx: &'a crate::StmtContext,
-    role: StatementRole,
-}
-
-impl<'a> Segmenter<'a> {
-    pub(crate) fn new(ctx: &'a crate::StmtContext, role: StatementRole) -> Self {
-        Self { ctx, role }
-    }
-}
-
-impl tidb_planner_core_operator_physicalop::TiForthSegmenter for Segmenter<'_> {
-    /// The calls are planned first (#refine:#177): a binder reads each
-    /// call's plan. The plan is then cut before the execution that planned
-    /// it plans its calls over parameters ([`Planning::Optimized`]).
-    fn cut(&self, plan: &mut PhysicalPlan) -> Result<(), tidb_planner_core_base::PlanError> {
-        tidb_planner::optimize::plan_tiforth_calls(plan, self.ctx);
-        #[cfg(feature = "tiforth")]
-        cut(plan, self.ctx, self.role, Planning::Optimized)
-            .map_err(super::super::planner_bridge::driver_error_to_plan)?;
-        Ok(())
-    }
+/// Plans the TiForth calls of `plan` and cuts it, for the statement of `ctx`
+/// that planned it. `in_write_stmt`: it is the source of a write (Go
+/// `executorBuilder.inInsertStmt` and the like).
+///
+/// The calls are planned first (#refine:#177): a binder reads each call's plan.
+/// The plan is then cut before the execution that planned it plans its calls
+/// over parameters ([`Planning::Optimized`]).
+///
+/// # Errors
+///
+/// An internal error of a binder.
+#[cfg_attr(
+    not(feature = "tiforth"),
+    allow(unused_variables, clippy::unnecessary_wraps)
+)]
+pub(crate) fn segment(
+    plan: &mut PhysicalPlan,
+    ctx: &crate::StmtContext,
+    in_write_stmt: bool,
+) -> Result<(), DriverError> {
+    tidb_planner::optimize::plan_tiforth_calls(plan, ctx);
+    #[cfg(feature = "tiforth")]
+    cut(plan, ctx, in_write_stmt, Planning::Optimized)?;
+    Ok(())
 }
 
 /// The execution about to run `plan` reads the inputs its cut read again
@@ -115,7 +114,7 @@ pub(super) fn refresh(
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
     if let PhysicalPlan::Dml(dml) = plan {
-        return match dml.select_plan.as_deref_mut() {
+        return match dml.select_plan.as_mut() {
             Some(source) => refresh(source, ctx),
             None => Ok(()),
         };
@@ -125,13 +124,13 @@ pub(super) fn refresh(
     let Some(first) = cuts.first() else {
         return Ok(());
     };
-    let role = first.role;
-    let current = CutInputs::of(plan, ctx, role, Planning::Execution);
+    let in_write_stmt = first.in_write_stmt;
+    let current = CutInputs::of(plan, ctx, in_write_stmt, Planning::Execution)?;
     let stale = cuts.iter().any(|cut| **cut != current) || stale_tasks(plan, ctx)?;
     if stale {
         #[cfg(test)]
         EXECUTION_CUTS.set(EXECUTION_CUTS.get() + 1);
-        cut(plan, ctx, role, Planning::Execution)?;
+        cut(plan, ctx, in_write_stmt, Planning::Execution)?;
     }
     Ok(())
 }
@@ -224,7 +223,7 @@ fn parts(plan: &PhysicalPlan) -> Vec<&PhysicalPlan> {
     match plan {
         PhysicalPlan::CTE(cte) => {
             parts.push(&cte.seed_plan);
-            parts.extend(cte.recur_plan.as_deref());
+            parts.extend(cte.recur_plan.as_ref());
         }
         PhysicalPlan::ShuffleReceiver(receiver) => parts.push(&receiver.data_source),
         _ => {}
@@ -318,7 +317,7 @@ enum Planning {
 /// | Input | Column | Why |
 /// |---|---|---|
 /// | TiForth switch (the statement's snapshot, `StatementMemory::tiforth_enabled`) | snapshot | Off marks every node native. |
-/// | statement role | snapshot | A write's Projections run one task; a plan is always run in the role that planned it. |
+/// | whether it is the source of a write | snapshot | Its Projections run one task then; a plan is always run as it was planned. |
 /// | `tidb_projection_concurrency`, `tidb_hashagg_*_concurrency` | snapshot | They decide the native workers, hence each pipeline's tasks. |
 /// | `tidb_enable_parallel_hashagg_spill`, `tidb_track_aggregate_memory_usage` | snapshot | They decide the native HashAgg's spill action: the bound aggregate's shape. |
 /// | `tidb_enable_tmp_storage_on_oom` | snapshot | It decides the same spill action; the spill store itself is the lowering's. |
@@ -337,7 +336,7 @@ enum Planning {
 #[derive(Debug, PartialEq)]
 pub(super) struct CutInputs {
     switch: bool,
-    role: StatementRole,
+    in_write_stmt: bool,
     projection_concurrency: usize,
     hash_agg_concurrency: (usize, usize),
     parallel_hash_agg_spill: bool,
@@ -352,7 +351,8 @@ pub(super) struct CutInputs {
     /// that planned the plan planned its calls over them.
     parameters: Option<Vec<tidb_expr::tiforth_binding::BoundParameter>>,
     /// The values that bound operators hold: the percentage of each
-    /// APPROX_PERCENTILE, and a Window's parameters and deferred constants.
+    /// APPROX_PERCENTILE, and a Window's parameters and deferred constants;
+    /// empty where `parameters` is `None`.
     held: Vec<tidb_datatype::Datum>,
     /// What the Windows bind with, of a plan that has one.
     window: Option<tiforth_window::Settings>,
@@ -366,16 +366,27 @@ impl CutInputs {
     fn of(
         plan: &PhysicalPlan,
         ctx: &crate::StmtContext,
-        role: StatementRole,
+        in_write_stmt: bool,
         planning: Planning,
-    ) -> Self {
+    ) -> Result<Self, DriverError> {
         let gates = native_hash_agg(&[], ctx).gates;
         let (mut parameters, mut held, mut window) = (Vec::new(), Vec::new(), None);
         collect_values(plan, ctx, &mut parameters, &mut held, &mut window);
         let has_parameters = !parameters.is_empty();
-        Self {
+        // Before the execution that planned the plan, a deferred constant has
+        // no value yet; that execution cuts the plan again.
+        let planned = planning == Planning::Execution || !has_parameters;
+        let held = if planned {
+            (held.into_iter())
+                .map(|constant| constant.stored().cloned())
+                .collect::<Result<_, _>>()
+                .map_err(crate::ExecError::from)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
             switch: ctx.tiforth_enabled(),
-            role,
+            in_write_stmt,
             projection_concurrency: ctx.projection_concurrency(),
             hash_agg_concurrency: ctx.hashagg_concurrency(),
             parallel_hash_agg_spill: gates.enable_parallel_hashagg_spill,
@@ -387,11 +398,11 @@ impl CutInputs {
                 .session
                 .use_hash_join_v2,
             time_zone: ctx.session_zone(),
-            parameters: (planning == Planning::Execution || !has_parameters).then_some(parameters),
+            parameters: planned.then_some(parameters),
             held,
             window,
             literal_parameters: has_parameters && ctx.skip_plan_cache(),
-        }
+        })
     }
 }
 
@@ -407,15 +418,33 @@ impl TiForthCut for CutInputs {
 /// operators hold, and what the Windows bind with, its CTE parts' and Shuffle
 /// data sources' included.
 #[cfg(feature = "tiforth")]
-fn collect_values(
-    plan: &PhysicalPlan,
-    ctx: &crate::StmtContext,
+fn collect_aggregate<'a>(
+    calls: &'a [AggFuncDesc],
+    group_by: &[Expression],
     types: &mut Vec<tidb_expr::tiforth_binding::BoundParameter>,
-    held: &mut Vec<tidb_datatype::Datum>,
-    window: &mut Option<tiforth_window::Settings>,
+    held: &mut Vec<&'a tidb_expr::constant::Constant>,
 ) {
     use tidb_expression_aggregation::names::APPROX_PERCENTILE;
 
+    tidb_expr::tiforth_binding::parameter_types(group_by, types);
+    for call in calls {
+        tidb_expr::tiforth_binding::parameter_types(&call.base.args, types);
+        if let (APPROX_PERCENTILE, Some(Expression::Constant(percentage))) =
+            (call.base.name.as_str(), call.base.args.get(1))
+        {
+            held.push(percentage);
+        }
+    }
+}
+
+#[cfg(feature = "tiforth")]
+fn collect_values<'a>(
+    plan: &'a PhysicalPlan,
+    ctx: &crate::StmtContext,
+    types: &mut Vec<tidb_expr::tiforth_binding::BoundParameter>,
+    held: &mut Vec<&'a tidb_expr::constant::Constant>,
+    window: &mut Option<tiforth_window::Settings>,
+) {
     match plan {
         PhysicalPlan::Projection(projection) => {
             tidb_expr::tiforth_binding::parameter_types(&projection.exprs, types);
@@ -423,33 +452,17 @@ fn collect_values(
         PhysicalPlan::Selection(selection) => {
             tidb_expr::tiforth_binding::parameter_types(&selection.conditions, types);
         }
-        PhysicalPlan::HashAgg(PhysicalHashAgg {
-            agg_funcs,
-            group_by_items,
-            ..
-        })
-        | PhysicalPlan::StreamAgg(PhysicalStreamAgg {
-            agg_funcs,
-            group_by_items,
-            ..
-        }) => {
-            tidb_expr::tiforth_binding::parameter_types(group_by_items, types);
-            for call in agg_funcs {
-                tidb_expr::tiforth_binding::parameter_types(&call.base.args, types);
-                if let (APPROX_PERCENTILE, Some(Expression::Constant(percentage))) =
-                    (call.base.name.as_str(), call.base.args.get(1))
-                {
-                    // This execution's value: a cached plan's rebuild
-                    // evaluates its deferred constants before the cut.
-                    held.push(percentage.value.clone());
-                }
-            }
+        PhysicalPlan::HashAgg(agg) => {
+            collect_aggregate(&agg.agg_funcs, &agg.group_by_items, types, held)
+        }
+        PhysicalPlan::StreamAgg(agg) => {
+            collect_aggregate(&agg.agg_funcs, &agg.group_by_items, types, held);
         }
         PhysicalPlan::Window(plan) => {
             *window = Some(tiforth_window::Settings::of(ctx));
-            let arguments = (plan.window_func_descs.iter()).map(|call| &call.base.args);
+            let arguments = (plan.window_func_descs.iter()).map(|call| &call.base.args[..]);
             let edges = (plan.frame.iter()).flat_map(|frame| [&frame.start, &frame.end]);
-            let bounds = edges.flatten().map(|edge| &edge.calc_funcs);
+            let bounds = edges.flatten().map(|edge| &edge.calc_funcs[..]);
             for expressions in arguments.chain(bounds) {
                 tidb_expr::tiforth_binding::parameter_types(expressions, types);
                 collect_runtime_constants(expressions, held);
@@ -468,33 +481,35 @@ fn collect_values(
     }
 }
 
-/// This execution's value of each parameter and deferred constant of
-/// `expressions`.
+/// The parameters and deferred constants of `expressions`.
 #[cfg(feature = "tiforth")]
-fn collect_runtime_constants(expressions: &[Expression], values: &mut Vec<tidb_datatype::Datum>) {
+fn collect_runtime_constants<'a>(
+    expressions: &'a [Expression],
+    constants: &mut Vec<&'a tidb_expr::constant::Constant>,
+) {
     for expression in expressions {
         match expression {
             Expression::Constant(constant)
                 if constant.param_marker.is_some() || constant.deferred_expr.is_some() =>
             {
-                values.push(constant.value.clone());
+                constants.push(constant);
             }
-            Expression::ScalarFunction(call) => collect_runtime_constants(&call.args, values),
+            Expression::ScalarFunction(call) => collect_runtime_constants(&call.args, constants),
             _ => {}
         }
     }
 }
 
-/// Cuts `plan` for a statement running it in `role`, replacing every mark
+/// Cuts `plan` for a statement, a write's source or not, replacing every mark
 /// a cut set before.
 #[cfg(feature = "tiforth")]
 fn cut(
     plan: &mut PhysicalPlan,
     ctx: &crate::StmtContext,
-    role: StatementRole,
+    in_write_stmt: bool,
     planning: Planning,
 ) -> Result<(), DriverError> {
-    let inputs = Arc::new(CutInputs::of(plan, ctx, role, planning));
+    let inputs = Arc::new(CutInputs::of(plan, ctx, in_write_stmt, planning)?);
     let cutter = Cutter {
         ctx,
         cut: inputs.clone(),
@@ -1249,8 +1264,8 @@ impl Cutter<'_> {
         }
         match plan {
             PhysicalPlan::CTE(cte) => {
-                self.visit_closed(cte.seed_plan.as_mut(), self.descend(context))?;
-                if let Some(recursive) = cte.recur_plan.as_deref_mut() {
+                self.visit_closed(&mut cte.seed_plan, self.descend(context))?;
+                if let Some(recursive) = cte.recur_plan.as_mut() {
                     let part = Context {
                         reopen: true,
                         ..self.descend(context)
@@ -1259,7 +1274,7 @@ impl Cutter<'_> {
                 }
             }
             PhysicalPlan::ShuffleReceiver(receiver) if !self.source_closed.get() => {
-                self.visit_closed(receiver.data_source.as_mut(), self.descend(context))?;
+                self.visit_closed(&mut receiver.data_source, self.descend(context))?;
             }
             _ => {}
         }
@@ -1682,7 +1697,7 @@ impl Cutter<'_> {
     fn split_columns(
         &self,
         keys: &[Expression],
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Option<Vec<usize>>, DriverError> {
         let keys = self.expressions(keys, input.schema())?;
         let slot = |key: &Expression| match key {
@@ -1736,7 +1751,7 @@ impl Cutter<'_> {
         nodes: &[&PhysicalPlan],
         lanes: NonZeroUsize,
         context: Context,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
         open: &mut Open,
     ) -> Result<bool, DriverError> {
         let PhysicalPlan::Shuffle(shuffle) = plan else {
@@ -1830,8 +1845,9 @@ impl Cutter<'_> {
             PhysicalPlan::Apply(apply) if index == apply.hash_join.inner_child_idx => {
                 below.reopen = true;
             }
-            PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)
-                if plan.inner_child_idx() == Some(index) =>
+            PhysicalPlan::IndexJoin(join) if index == join.inner_child_idx => below.reopen = true,
+            PhysicalPlan::IndexHashJoin(join)
+                if index == join.physical_index_join.inner_child_idx =>
             {
                 below.reopen = true;
             }
@@ -1843,7 +1859,7 @@ impl Cutter<'_> {
     /// Whether a Projection's native ProjectionExec, built now, may run
     /// workers.
     fn workers_allowed(&self) -> bool {
-        self.inputs.role.projection_workers() && !self.locked.get()
+        !self.inputs.in_write_stmt && !self.locked.get()
     }
 
     /// The UnionAll `plan` as a member, and the output it hands the one above
@@ -1858,7 +1874,7 @@ impl Cutter<'_> {
         if HOST_UNIONS.get() > 0 {
             return Ok(None);
         }
-        let output = |plan: &PhysicalPlan, schema: Schema| {
+        let output = |plan: &PhysicalPlan, schema: Arc<Schema>| {
             // Its pages have one layout for every branch, whatever each reads.
             let meta = meta(self.ctx, plan, schema).with_stored(false);
             tiforth_sql_projection::MemberOutput::of_input(&meta)
@@ -2006,6 +2022,9 @@ impl Cutter<'_> {
         context: Context,
         sides: [Option<tiforth_sql_projection::MemberOutput>; 2],
     ) -> Result<Option<PlannedJoin>, DriverError> {
+        if join_binding::is_full_outer(plan) {
+            return Ok(tiforth_routes::decline_as("R41", "hashjoin.full_outer"));
+        }
         let (Some(join), [left, right]) = (JoinNode::of(plan, self.ctx), plan.children()) else {
             return Ok(tiforth_routes::impossible("hashjoin.child_count"));
         };
@@ -2097,7 +2116,7 @@ impl Cutter<'_> {
         operator: Operator,
         context: Context,
         open: &Open,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Join, DriverError> {
         let limits = operator == Operator::Limit && open.stage().is_none();
         let keeps_rows = matches!(
@@ -2240,7 +2259,7 @@ impl Cutter<'_> {
         &self,
         plan: &PhysicalPlan,
         open: &Open,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Join, DriverError> {
         if open.probe_tasks().is_some() {
             return Ok(Join::Cut("segment.chain_shape"));
@@ -2270,7 +2289,7 @@ impl Cutter<'_> {
     fn bind_window(
         &self,
         plan: &PhysicalPlan,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
         declared: tiforth_sql_projection::MemberOutput,
     ) -> Result<Option<tiforth_sql_count::PlannedStage>, DriverError> {
         let (schema, native) = (input.schema(), input.ret_field_types());
@@ -2283,7 +2302,7 @@ impl Cutter<'_> {
         &self,
         plan: &PhysicalPlan,
         open: &Open,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Join, DriverError> {
         // It stops its input itself (`tiforth_sort`).
         if matches!(plan, PhysicalPlan::TopN(topn) if topn.prefix_col.is_some()) {
@@ -2317,7 +2336,7 @@ impl Cutter<'_> {
     fn sort_keys(
         &self,
         plan: &PhysicalPlan,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Vec<(Expression, bool)>, DriverError> {
         let items = match plan {
             PhysicalPlan::Sort(sort) => &sort.by_items,
@@ -2340,7 +2359,7 @@ impl Cutter<'_> {
         &self,
         plan: &PhysicalPlan,
         open: &Open,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Join, DriverError> {
         let Some(declared) = open.output.clone() else {
             return Ok(Join::Cut("segment.chain_declaration"));
@@ -2385,7 +2404,7 @@ impl Cutter<'_> {
     fn bind_aggregate(
         &self,
         plan: &PhysicalPlan,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
         member: Option<tiforth_sql_projection::MemberOutput>,
     ) -> Result<Option<tiforth_sql_count::PlannedStage>, DriverError> {
         tiforth_sql_count::plan_aggregate(plan, input, self.ctx, member)
@@ -2406,7 +2425,7 @@ impl Cutter<'_> {
     fn bind_selection(
         &self,
         plan: &PhysicalPlan,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
         slots: tiforth_sql_projection::RuntimeSlots,
         read: &tiforth_sql_projection::MemberOutput,
     ) -> Result<Option<BoundMember>, DriverError> {
@@ -2432,7 +2451,7 @@ impl Cutter<'_> {
     fn bind_projection(
         &self,
         plan: &PhysicalPlan,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
         slots: tiforth_sql_projection::RuntimeSlots,
         read: &tiforth_sql_projection::MemberOutput,
     ) -> Result<Option<BoundMember>, DriverError> {
@@ -2442,7 +2461,6 @@ impl Cutter<'_> {
         let mut expressions = self.expressions(&projection.exprs, input.schema())?;
         let output = meta(self.ctx, plan, plan_schema(plan)?);
         let bound = tiforth_sql_projection::plan_projection(
-            plan,
             read,
             &mut expressions,
             &output,
@@ -2461,7 +2479,7 @@ impl Cutter<'_> {
     fn bind_expand(
         &self,
         plan: &PhysicalPlan,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
         slots: tiforth_sql_projection::RuntimeSlots,
         read: &tiforth_sql_projection::MemberOutput,
     ) -> Result<Option<BoundMember>, DriverError> {
@@ -2472,7 +2490,6 @@ impl Cutter<'_> {
             .map(|level| self.expressions(level, input.schema()))
             .collect::<Result<Vec<_>, _>>()?;
         let bound = tiforth_sql_projection::expand::plan_expand(
-            plan,
             read,
             &levels,
             &meta(self.ctx, plan, plan_schema(plan)?),
@@ -2488,7 +2505,7 @@ impl Cutter<'_> {
         plan: &PhysicalPlan,
         operator: Operator,
         context: Context,
-        input: &ExecutorMeta,
+        input: &BaseExecutorV2,
     ) -> Result<Option<BoundMember>, DriverError> {
         let slots = self.fresh_slots(context);
         // `None` is an input TiForth cannot declare (R24), which is noted.
@@ -2552,7 +2569,7 @@ impl Cutter<'_> {
             .cloned()
             .map(|mut expression| {
                 if self.inputs.literal_parameters {
-                    super::super::planner_bridge::materialize_physical_expression(&mut expression);
+                    crate::driver::planner_bridge::materialize_physical_expression(&mut expression);
                 }
                 resolve_by_identity_or_bound_position(&mut expression, schema)?;
                 Ok(expression)
@@ -2691,7 +2708,7 @@ fn handed_up(
 /// its own takes its child's (`unary_schema`); any other node's is its plan
 /// schema. Their plan schemas can differ from those.
 #[cfg(feature = "tiforth")]
-pub(super) fn executor_schema(plan: &PhysicalPlan) -> Result<Schema, DriverError> {
+pub(super) fn executor_schema(plan: &PhysicalPlan) -> Result<Arc<Schema>, DriverError> {
     match (plan, plan.children()) {
         (PhysicalPlan::UnionScan(_) | PhysicalPlan::Lock(_), [child]) => executor_schema(child),
         (_, [child]) if plan.base().base.schema().is_none() => executor_schema(child),
@@ -2940,10 +2957,9 @@ impl TiForthSegment for Segment {
 #[cfg(feature = "tiforth")]
 pub(super) fn lower(
     root: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<Box<dyn Executor>, DriverError> {
+    let ctx = state.ctx;
     let internal =
         |message: &str| DriverError::from(crate::ExecError::internal(message.to_owned()));
     let TiForthMark::Root(segment) = &root.base().tiforth else {
@@ -2983,7 +2999,7 @@ pub(super) fn lower(
                 register_workers(plan, workers, ctx, state);
             }
         }
-        let join = start.lower(segment, lowest, catalog, ctx, state)?;
+        let join = start.lower(segment, lowest, ctx, state)?;
         return tiforth_sql_projection::hashjoin::lower(
             join,
             &above,
@@ -2997,7 +3013,7 @@ pub(super) fn lower(
     let scoped = (reopen && start.is_none()).then(|| ctx.clone().with_coprocessor_worker_scope());
     let ctx = scoped.as_ref().unwrap_or(ctx);
     if let Some(members) = segment.fragment(root) {
-        let child = build_with_state(input_plan, catalog, ctx, state)?;
+        let child = build_with_state(input_plan, ctx, state)?;
         return tiforth_sql_projection::lower_fragment(
             &members,
             child,
@@ -3011,7 +3027,7 @@ pub(super) fn lower(
         ..
     }] = segment.members.as_slice()
     {
-        let child = build_with_state(input_plan, catalog, ctx, state)?;
+        let child = build_with_state(input_plan, ctx, state)?;
         return match bound {
             BoundMember::Window(planned) => {
                 tiforth_window::lower(root, planned, segment.chain_cut, child, ctx, state)
@@ -3061,12 +3077,10 @@ pub(super) fn lower(
         aggregate.above.reverse();
     }
     let input = match start {
-        Some(start) => tiforth_sql_count::SegmentInput::Join(
-            start.lower(segment, lowest, catalog, ctx, state)?,
-        ),
-        None => tiforth_sql_count::SegmentInput::Native(build_with_state(
-            input_plan, catalog, ctx, state,
-        )?),
+        Some(start) => {
+            tiforth_sql_count::SegmentInput::Join(start.lower(segment, lowest, ctx, state)?)
+        }
+        None => tiforth_sql_count::SegmentInput::Native(build_with_state(input_plan, ctx, state)?),
     };
     tiforth_sql_count::lower(
         root,
@@ -3088,16 +3102,19 @@ fn register_workers(
     plan: &PhysicalPlan,
     workers: usize,
     ctx: &crate::StmtContext,
-    state: &BuildState,
+    state: &ExecutorBuilder<'_>,
 ) {
-    if state.untraced {
+    let Some(stats) = ctx.executor_runtime_stats_source() else {
         return;
-    }
-    register_concurrency_info(ctx, plan, "ShuffleConcurrency", workers);
+    };
+    stats.register_stats(
+        i64::from(plan.id()),
+        Box::new(concurrency_info("ShuffleConcurrency", workers)),
+    );
     let mut nodes: Vec<&PhysicalPlan> = plan.children().iter().collect();
     while let Some(node) = nodes.pop() {
         for _ in 1..workers {
-            state.covered_stats(node.id());
+            state.segment_stats(node.id());
         }
         nodes.extend(node.children());
     }
@@ -3118,20 +3135,19 @@ impl<'a> Start<'a> {
         self,
         segment: &'a Segment,
         plan: &'a PhysicalPlan,
-        catalog: &SessionExtendedInfoSchema,
         ctx: &crate::StmtContext,
-        state: &mut BuildState,
+        state: &mut ExecutorBuilder<'_>,
     ) -> Result<LoweredStart<'a>, DriverError> {
         Ok(match self {
             Self::Join(planned) if planned.looks_up() => {
-                let join = lower_lookup(segment, plan, planned, catalog, ctx, state)?;
+                let join = lower_lookup(segment, plan, planned, ctx, state)?;
                 LoweredStart::Lookup(Box::new(join))
             }
             Self::Join(planned) => {
-                LoweredStart::Join(lower_join(segment, plan, planned, catalog, ctx, state)?)
+                LoweredStart::Join(lower_join(segment, plan, planned, ctx, state)?)
             }
             Self::Union(bound) => {
-                LoweredStart::Union(lower_union(segment, plan, bound, catalog, ctx, state)?)
+                LoweredStart::Union(lower_union(segment, plan, bound, ctx, state)?)
             }
         })
     }
@@ -3156,9 +3172,8 @@ fn lower_side<'a>(
     segment: &'a Segment,
     plan: &'a PhysicalPlan,
     side: usize,
-    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<LoweredSide<'a>, DriverError> {
     let internal =
         |message: &str| DriverError::from(crate::ExecError::internal(message.to_owned()));
@@ -3194,7 +3209,7 @@ fn lower_side<'a>(
     for node in &nodes {
         input = input_of(node)?;
     }
-    let input = build_with_state(input, catalog, ctx, state)?;
+    let input = build_with_state(input, ctx, state)?;
     #[cfg(test)]
     let input = SIDE_INPUT.with_borrow(|wrap| match wrap {
         Some(wrap) => wrap(side, input),
@@ -3214,13 +3229,12 @@ fn lower_union<'a>(
     segment: &'a Segment,
     plan: &'a PhysicalPlan,
     bound: &BoundUnion,
-    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<LoweredUnion<'a>, DriverError> {
     let mut branches = Vec::with_capacity(plan.children().len());
     for index in 0..plan.children().len() {
-        let side = lower_side(segment, plan, index, catalog, ctx, state)?;
+        let side = lower_side(segment, plan, index, ctx, state)?;
         branches.push((side.members, side.input));
     }
     Ok(LoweredUnion {
@@ -3241,9 +3255,8 @@ fn lower_join<'a>(
     segment: &'a Segment,
     plan: &'a PhysicalPlan,
     planned: &'a PlannedJoin,
-    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<LoweredJoin<'a>, DriverError> {
     let internal =
         |message: &str| DriverError::from(crate::ExecError::internal(message.to_owned()));
@@ -3260,7 +3273,7 @@ fn lower_join<'a>(
             Some(warnings) if index == probe => warnings.context(),
             _ => ctx,
         };
-        lower_side(segment, plan, index, catalog, ctx, state)
+        lower_side(segment, plan, index, ctx, state)
     };
     let (left, right) = (side(0)?, side(1)?);
     Ok(LoweredJoin {
@@ -3285,19 +3298,16 @@ fn lower_lookup<'a>(
     segment: &'a Segment,
     plan: &'a PhysicalPlan,
     planned: &'a PlannedJoin,
-    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<LoweredLookup<'a>, DriverError> {
     let (Some(join), [left, right]) = (JoinNode::of(plan, ctx), plan.children()) else {
         let text = "a TiForth lookup join segment holds another plan";
         return Err(crate::ExecError::internal(text).into());
     };
     let (side, inner) = if let Some(index_join) = join.index_join() {
-        // Go `newDataReaderBuilder`'s `getSnapshotTS`.
-        get_snapshot_ts(ctx);
-        let side = lower_side(segment, plan, join.outer(), catalog, ctx, state)?;
-        let lookups = lower_index_lookups(plan, index_join, &join, catalog, ctx, state)?;
+        let side = lower_side(segment, plan, join.outer(), ctx, state)?;
+        let lookups = lower_index_lookups(plan, index_join, &join, ctx, state)?;
         (side, LoweredInner::Index(Box::new(lookups)))
     } else {
         // An inner side that has no copy runs serially, as in Go's `buildApply`.
@@ -3309,17 +3319,19 @@ fn lower_lookup<'a>(
         let inner_ctx = scoped.as_ref().unwrap_or(ctx);
         // The children are built in their order, as there.
         let inner_first = match join.inner() {
-            0 => Some(build_with_state(left, catalog, inner_ctx, state)?),
+            0 => Some(build_with_state(left, inner_ctx, state)?),
             _ => None,
         };
-        let side = lower_side(segment, plan, join.outer(), catalog, ctx, state)?;
+        let side = lower_side(segment, plan, join.outer(), ctx, state)?;
         let inner = match inner_first {
             Some(inner) => inner,
-            None => build_with_state(right, catalog, inner_ctx, state)?,
+            None => build_with_state(right, inner_ctx, state)?,
         };
         let mut inners = if parallel {
             let outer = executor_schema([left, right][join.outer()])?;
-            build_apply_workers(inner_plan, copies, &outer, catalog, inner_ctx, state)?
+            (0..copies)
+                .map(|_| state.build_apply_worker(inner_plan, &outer, inner_ctx))
+                .collect::<Result<Vec<_>, _>>()?
         } else {
             let columns = join.apply().map(|apply| apply.outer_schema.clone());
             vec![(inner, columns.unwrap_or_default())]
@@ -3369,35 +3381,35 @@ fn lower_index_lookups(
     plan: &PhysicalPlan,
     index_join: &PhysicalIndexJoin,
     join: &JoinNode<'_>,
-    catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
-    state: &mut BuildState,
+    state: &mut ExecutorBuilder<'_>,
 ) -> Result<IndexLookups, DriverError> {
     let [left, right] = plan.children() else {
         return Err(crate::ExecError::internal("an IndexJoin has two children").into());
     };
-    let outer = executor_schema([left, right][join.outer()])?;
-    let (lookup, equalities) =
-        index_join_lookup(index_join, [left, right], &outer, catalog, ctx, state)?;
+    let outer_plan = [left, right][join.outer()];
+    let outer_meta = meta(ctx, outer_plan, executor_schema(outer_plan)?);
+    let inner_plan = [left, right][join.inner()];
+    let contexts = state.with_ctx(ctx, |state| {
+        state.index_join_contexts(index_join, inner_plan, &outer_meta)
+    });
+    let (outer, inner) = contexts?;
     #[cfg(test)]
-    let lookup = INNER_READERS.with_borrow(|wrap| match wrap {
-        Some(wrap) => {
-            let IndexLookupSource::Builder(readers) = lookup.source;
-            let source = IndexLookupSource::Builder(wrap(readers));
-            IndexLookupPlan { source, ..lookup }
-        }
-        None => lookup,
+    let inner = INNER_READERS.with_borrow(|wrap| match wrap {
+        Some(wrap) => InnerCtx {
+            reader_builder: wrap(inner.reader_builder),
+            ..inner
+        },
+        None => inner,
     });
     let ranges = &index_join.ranges;
     let ranges_bytes = (ranges.first()).map_or(0, |range| {
         2 * tidb_datatype::estimated_mem_usage(&range.low_val, ranges.len())
     });
-    let child = |plan: &PhysicalPlan| Ok::<_, DriverError>(meta(ctx, plan, executor_schema(plan)?));
     Ok(IndexLookups {
-        lookup,
-        equalities,
+        outer,
+        inner,
         ranges_bytes,
-        children: [child(left)?, child(right)?],
         hashes_outer: matches!(plan, PhysicalPlan::IndexHashJoin(_)),
     })
 }

@@ -1,11 +1,7 @@
 //! Replay the two original Projection sources at the SQL driver's physical entry.
-use super::{
-    cell, collect_query, context, field, meters::executor_units, read_fixture, values, Fixture,
-    EVENTS,
-};
+use super::{cell, collect_query, context, field, read_fixture, values, Fixture, EVENTS};
 use serde_json::{json, Value};
-use std::{env, fs, sync::Arc};
-use tidb_execdetails::ruv2_metrics::RUV2Metrics;
+use std::{env, fs};
 
 #[test]
 #[ignore = "changes to the two fragment switches require a fresh process"]
@@ -24,22 +20,18 @@ fn original_queries() {
             &context(&fixture.store, &Value::Null),
         )
         .unwrap();
-        let metrics = Arc::new(RUV2Metrics::new());
-        let ctx = fixture.ctx(case).with_ruv2_metrics(Some(metrics.clone()));
+        let ctx = fixture.ctx(case);
         let tidb_ast::Stmt::Query(q) = ctx.parse(sql).unwrap() else {
             panic!("expected SELECT")
         };
         let tidb_ast::QueryStmt::Select(select) = &*q else {
             panic!("expected SELECT")
         };
-        let (cols, plan) = crate::explain_select_stmt(
-            select,
-            &fixture.catalog,
-            "test",
-            &ctx,
-            crate::ExplainFormat::parse("row").unwrap(),
-        )
-        .unwrap();
+        let format = crate::ExplainFormat::parse("row").unwrap();
+        let cols = crate::explain::explain_schema(format, false).unwrap();
+        let cols = tidb_planner::show_schema::result_columns(&cols);
+        let plan =
+            crate::explain_select_stmt(select, &fixture.catalog, "test", &ctx, format).unwrap();
         let slot = |key| cols.iter().position(|(name, _)| name == key).unwrap();
         let plan: Vec<_> = plan
             .iter()
@@ -69,7 +61,7 @@ fn original_queries() {
         ctx.statement_memory().finish_statement();
         observations[id] = json!({"sql":sql,"rows":rows,"fields":fields,"error":error,"warnings":warnings,
             "plan":plan,"chunks":chunks,"events":events,"scan_rows":values(&source),
-            "scan_fields":scan_fields.iter().map(field).collect::<Vec<_>>(),"ru":executor_units(&metrics,"l2")});
+            "scan_fields":scan_fields.iter().map(field).collect::<Vec<_>>()});
     }
     fs::write(
         env::var("TIFORTH_LEGACY_RESULT").unwrap(),

@@ -24,7 +24,7 @@ impl Counts {
 }
 
 struct ChildRows {
-    meta: ExecutorMeta,
+    meta: BaseExecutorV2,
     counts: Arc<Counts>,
     first: i64,
     at: usize,
@@ -32,7 +32,7 @@ struct ChildRows {
 }
 
 impl ChildRows {
-    fn new(meta: &ExecutorMeta, counts: &Arc<Counts>, first: i64) -> Self {
+    fn new(meta: &BaseExecutorV2, counts: &Arc<Counts>, first: i64) -> Self {
         Self {
             meta: meta.clone(),
             counts: counts.clone(),
@@ -77,26 +77,14 @@ impl Executor for ChildRows {
         Ok(())
     }
 
-    fn schema(&self) -> &Schema {
-        self.meta.schema()
-    }
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.meta.ret_field_types()
-    }
-    fn init_cap(&self) -> usize {
-        self.meta.init_cap()
-    }
-    fn max_chunk_size(&self) -> usize {
-        self.meta.max_chunk_size()
-    }
-    fn new_chunk(&self) -> Chunk {
-        self.meta.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        &self.meta
     }
 }
 
-fn fixture(statement: &crate::StatementMemory) -> (Binding, ExecutorMeta) {
+fn fixture(statement: &crate::StatementMemory) -> (Binding, BaseExecutorV2) {
     let cop = ScriptedCop(Arc::new(Mutex::new(mpsc::channel().1)));
-    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(Mutex::new(CopSnapshot)))
+    let store = ClusterTableStorage::new(MutationBuffer::new(), Arc::new(CopSnapshot))
         .with_client(Arc::new(cop));
     let ctx = crate::StmtContext::for_query_with_memory(statement.clone())
         .with_txn_store(Box::new(store));
@@ -353,7 +341,7 @@ fn an_input_the_plan_was_not_compiled_for_is_an_error() {
     let (planned, output) = swapped_columns(&meta);
     let mut wider = meta.schema().clone();
     wider.columns[1].ret_type.as_mut().unwrap().set_flen(7);
-    let wider = ExecutorMeta::new(wider, 1, 32, 32);
+    let wider = BaseExecutorV2::new(wider, 1, 32, 32);
     let pages = |meta| {
         let child = ChildRows::new(meta, &counts, 0);
         let fields = input_fields(&child).unwrap();
@@ -392,7 +380,7 @@ fn an_input_the_plan_was_not_compiled_for_is_an_error() {
 
 /// A plan's Projection that hands up the two columns of a child of `meta`
 /// in the other order, and its meta.
-fn swapped_columns(meta: &ExecutorMeta) -> (PlannedBinding, ExecutorMeta) {
+fn swapped_columns(meta: &BaseExecutorV2) -> (PlannedBinding, BaseExecutorV2) {
     let mut columns = meta.schema().columns.clone();
     for (index, column) in (0..).zip(&mut columns) {
         column.index = index;
@@ -400,7 +388,12 @@ fn swapped_columns(meta: &ExecutorMeta) -> (PlannedBinding, ExecutorMeta) {
     columns.reverse();
     let outputs = columns
         .iter()
-        .map(|column| (column.orig_name.clone(), column.ret_type.clone().unwrap()))
+        .map(|column| {
+            (
+                column.orig_name.to_string(),
+                FieldType::clone(column.ret_type.as_ref().unwrap()),
+            )
+        })
         .collect();
     let mut expressions: Vec<_> = columns.iter().cloned().map(Expression::Column).collect();
     let planned = bind_projection(
@@ -413,7 +406,10 @@ fn swapped_columns(meta: &ExecutorMeta) -> (PlannedBinding, ExecutorMeta) {
     )
     .unwrap()
     .expect("two columns bind");
-    (planned, ExecutorMeta::new(Schema::new(columns), 3, 32, 32))
+    (
+        planned,
+        BaseExecutorV2::new(Schema::new(columns), 3, 32, 32),
+    )
 }
 
 #[test]
@@ -675,7 +671,7 @@ fn fused_cte_follows_the_native_copy_charge_within_a_round() {
 
     let statement = crate::StatementMemory::default();
     let (binding, meta) = fixture(&statement);
-    let meta = ExecutorMeta::new(meta.schema().clone(), 1, 4, 4);
+    let meta = BaseExecutorV2::new(meta.schema().clone(), 1, 4, 4);
     let mut storage = CteStorage::new(meta.ret_field_types().to_vec(), 4, statement.clone());
     storage.open_and_ref().unwrap();
     storage.set_iter(1);
@@ -693,7 +689,7 @@ fn fused_cte_follows_the_native_copy_charge_within_a_round() {
     // Use a separate reader of the same delta. Disable column swaps so
     // ProjectionExec measures the actual copy through the next read.
     let tracker = statement.operator_tracker(4);
-    let mut native = ProjectionExec::new_projection_exec(
+    let mut native = ProjectionExec::with_column_evaluator(
         meta.clone(),
         meta.schema()
             .columns
@@ -836,7 +832,7 @@ mod child_chunk_draws {
     }
 
     /// `meta`, taking its chunks from `pool`.
-    fn pooled_meta(pool: &Arc<DrawnPool>, meta: &ExecutorMeta) -> ExecutorMeta {
+    fn pooled_meta(pool: &Arc<DrawnPool>, meta: &BaseExecutorV2) -> BaseExecutorV2 {
         let pool: Arc<dyn Allocator> = pool.clone();
         meta.clone().with_alloc_pool(Some(pool))
     }
@@ -861,7 +857,7 @@ mod child_chunk_draws {
     /// The native ProjectionExec of `workers` workers over `child`, its
     /// output `meta`'s columns.
     fn projection(
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         child: Box<dyn Executor>,
         statement: &crate::StatementMemory,
         workers: usize,
@@ -874,7 +870,7 @@ mod child_chunk_draws {
             .map(Expression::Column)
             .collect();
         Box::new(
-            crate::projection::ProjectionExec::new_projection_exec(
+            crate::projection::ProjectionExec::with_column_evaluator(
                 meta.clone(),
                 columns,
                 child,
@@ -887,7 +883,7 @@ mod child_chunk_draws {
 
     /// The native SelectionExec over `child`, passing every row.
     fn selection(
-        meta: &ExecutorMeta,
+        meta: &BaseExecutorV2,
         child: Box<dyn Executor>,
         statement: &crate::StatementMemory,
     ) -> Box<dyn Executor> {
@@ -1019,7 +1015,7 @@ mod child_chunk_draws {
             let native = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&native, &meta), &counts, 0);
             let selected = selection(&pooled_meta(&native, &meta), Box::new(child), &statement);
-            let limit_meta = ExecutorMeta::new(
+            let limit_meta = BaseExecutorV2::new(
                 meta.schema().clone(),
                 4,
                 count.min(meta.max_chunk_size()),
@@ -1050,7 +1046,7 @@ mod child_chunk_draws {
     fn a_join_takes_each_sides_chunks_as_the_native_join() {
         let statement = crate::StatementMemory::default();
         let (_, meta) = fixture(&statement);
-        let join = ExecutorMeta::new(meta.schema().clone(), 5, 4, 32);
+        let join = BaseExecutorV2::new(meta.schema().clone(), 5, 4, 32);
         let counts = Arc::new(Counts::default());
         let routed = |build: bool, algorithm: Algorithm| {
             let pool = Arc::new(DrawnPool::default());
@@ -1110,7 +1106,7 @@ mod child_chunk_draws {
         let draws = |workers: Option<(usize, usize)>| {
             let pool = Arc::new(DrawnPool::default());
             let child = ChildRows::new(&pooled_meta(&pool, &meta), &counts, 0);
-            let mut chunks = crate::driver::physical_builder::tiforth_sql_count::hash_agg_chunks(
+            let mut chunks = crate::builder::tiforth::tiforth_sql_count::hash_agg_chunks(
                 workers,
                 &pooled_meta(&pool, &meta),
             );

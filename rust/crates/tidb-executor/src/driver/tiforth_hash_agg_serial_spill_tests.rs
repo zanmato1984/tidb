@@ -31,11 +31,11 @@ fn native_spill_serial_action_preserves_sticky_requests_and_native_limits() {
     // Another operator takes the Session past its soft limit while this
     // aggregate is below the native minimum resident fraction.
     let sibling = statement.operator_tracker(5);
-    spill.tracker.consume(1_600);
-    sibling.consume(6_500);
+    spill.tracker.consume(1_600).unwrap();
+    sibling.consume(6_500).unwrap();
     assert!(!(binding.requested)());
     assert!(statement.check().is_ok());
-    spill.tracker.consume(600);
+    spill.tracker.consume(600).unwrap();
     assert!((binding.requested)());
     assert!((binding.requested)());
     assert_eq!(spill.action.spill_times(), 1);
@@ -46,7 +46,7 @@ fn native_spill_serial_action_preserves_sticky_requests_and_native_limits() {
     assert!(!(binding.requested)());
 
     for round in 2..=MAX_SPILL_TIMES {
-        spill.tracker.consume(8_200);
+        spill.tracker.consume(8_200).unwrap();
         assert!((binding.requested)());
         assert_eq!(spill.action.spill_times(), round);
         spill.tracker.release(8_200);
@@ -54,13 +54,16 @@ fn native_spill_serial_action_preserves_sticky_requests_and_native_limits() {
         assert!(!(binding.requested)());
     }
 
-    spill.tracker.consume(8_200);
+    spill.tracker.consume(8_200).unwrap();
     assert!(
         !(binding.requested)(),
         "the native round cap is still in force"
     );
     assert!(statement.check().is_ok());
-    spill.tracker.consume(1_900);
+    assert!(matches!(
+        spill.tracker.consume(1_900),
+        Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
+    ));
     assert!(matches!(
         statement.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
@@ -540,10 +543,10 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
     // `tasks` write the rest of their chunks on fresh lanes, range by
     // range, each asked to spill again after every range.
     let mut write_rest = |tasks: std::ops::Range<usize>| {
-        other.consume(tasks.len() as i64 * ITEM3);
+        other.consume(tasks.len() as i64 * ITEM3).unwrap();
         for _ in 0..RANGES {
             for task in tasks.clone() {
-                agg.consume(ITEM1 + ITEM2);
+                agg.consume(ITEM1 + ITEM2).unwrap();
                 fed[task] += RANGE_ROWS;
             }
             for task in tasks.clone() {
@@ -562,10 +565,10 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
     };
 
     // The four partial states reach the soft limit: one request.
-    (0..TASKS).for_each(|_| agg.consume(LANE));
-    other.consume(SOFT - 1 - TASKS as i64 * LANE);
+    (0..TASKS).for_each(|_| agg.consume(LANE).unwrap());
+    other.consume(SOFT - 1 - TASKS as i64 * LANE).unwrap();
     assert_eq!(action.spill_times(), 0);
-    other.consume(1);
+    other.consume(1).unwrap();
     assert_eq!(session.bytes_consumed(), SOFT);
     assert_eq!(action.spill_times(), 1);
     assert!(flag.load(Ordering::SeqCst));
@@ -581,7 +584,7 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
     // memory takes the statement past the soft limit again while the
     // aggregate holds less than a fifth: served by the set flag.
     agg.release(3 * LANE);
-    other.consume(SOFT + 1 - session.bytes_consumed());
+    other.consume(SOFT + 1 - session.bytes_consumed()).unwrap();
     assert!(agg.bytes_consumed() < ENOUGH);
     assert_eq!(action.spill_times(), 1);
     assert!(!killed() && statement.check().is_ok());
@@ -621,14 +624,14 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
     // aggregate holds less than a fifth asks for nothing (the soft slot
     // has no fallback here) ...
     let below = SOFT + 1 - session.bytes_consumed();
-    other.consume(below);
+    other.consume(below).unwrap();
     assert!(agg.bytes_consumed() < ENOUGH);
     assert_eq!(action.spill_times(), 1);
     assert!(!flag.load(Ordering::SeqCst));
     assert!((0..TASKS).all(|task| !generations.requested(task)));
     other.release(below);
     // ... and one with a fifth is a new request, a new generation.
-    agg.consume(ENOUGH);
+    agg.consume(ENOUGH).unwrap();
     assert!(session.bytes_consumed() > SOFT);
     assert_eq!(action.spill_times(), 2);
     assert!(flag.load(Ordering::SeqCst));
@@ -636,7 +639,10 @@ fn spilling_generation_holds_every_task_until_every_write_ends() {
     assert_eq!(generations.generations(), 2);
     assert!(!killed() && statement.check().is_ok());
     // The hard limit still cancels.
-    other.consume(QUOTA - session.bytes_consumed());
+    assert!(matches!(
+        other.consume(QUOTA - session.bytes_consumed()),
+        Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
+    ));
     assert!(matches!(
         statement.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
@@ -671,20 +677,20 @@ fn spilling_registers_the_native_flag_action() {
     // Another operator past the soft limit while this aggregate is below
     // the native minimum resident fraction asks for nothing.
     let sibling = statement.operator_tracker(5);
-    spill.tracker.consume(1_600);
-    sibling.consume(6_500);
+    spill.tracker.consume(1_600).unwrap();
+    sibling.consume(6_500).unwrap();
     assert!(!(binding.requested)(0) && !(binding.requested)(1));
     sibling.release(6_500);
     spill.tracker.release(1_600);
 
     for round in 1..=MAX_SPILL_TIMES + 2 {
-        spill.tracker.consume(8_200);
+        spill.tracker.consume(8_200).unwrap();
         assert_eq!(action.spill_times(), round);
         assert!((binding.requested)(1));
         // Task 1 wrote: it is asked again after its next range.
         assert!((binding.requested)(1));
         // Another overrun while task 0 has not taken it is served.
-        spill.tracker.consume(100);
+        spill.tracker.consume(100).unwrap();
         spill.tracker.release(100);
         assert_eq!(action.spill_times(), round);
         assert!(statement.check().is_ok());
@@ -699,9 +705,12 @@ fn spilling_registers_the_native_flag_action() {
     }
     assert_eq!(generations.generations(), u64::from(MAX_SPILL_TIMES + 2));
 
-    spill.tracker.consume(8_200);
+    spill.tracker.consume(8_200).unwrap();
     assert!((binding.requested)(0));
-    spill.tracker.consume(1_900);
+    assert!(matches!(
+        spill.tracker.consume(1_900),
+        Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
+    ));
     assert!(matches!(
         statement.check(),
         Err(KillStop::MemoryExceedForQuery { conn_id: 1 })
@@ -793,8 +802,10 @@ fn spilling_growth_refuses_a_hard_crossing_without_charging() {
     let other = growth.statement.operator_tracker(5);
     // The aggregate holds a fifth; the statement is 1,000 B below the soft
     // limit, 105,858 B below the hard limit.
-    growth.spill.tracker.consume(Growth::ENOUGH);
-    other.consume(Growth::SOFT - 1_000 - Growth::ENOUGH);
+    growth.spill.tracker.consume(Growth::ENOUGH).unwrap();
+    other
+        .consume(Growth::SOFT - 1_000 - Growth::ENOUGH)
+        .unwrap();
     let before = growth.books();
     assert_eq!(before.4, 0);
     // 128 KiB more would pass the hard limit at once.
@@ -837,9 +848,9 @@ fn spilling_growth_admits_one_of_two_that_fit_only_alone() {
     let growth = Growth::new();
     let other = growth.statement.operator_tracker(5);
     let base = Growth::SOFT - 60_000;
-    other.consume(base);
+    other.consume(base).unwrap();
     assert!(base + EACH as i64 * 2 >= Growth::SOFT && base + EACH as i64 * 2 < Growth::QUOTA);
-    let barrier = std::sync::Barrier::new(2);
+    let barrier = tidb_goruntime::sync::Barrier::new(2);
     let results: Vec<_> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..2)
             .map(|_| {
@@ -893,8 +904,10 @@ fn spilling_growth_refusal_has_no_lasting_effect() {
     };
     // The aggregate holds a fifth: a charge reaching the soft limit would
     // raise a spill request.
-    growth.spill.tracker.consume(Growth::ENOUGH);
-    other.consume(Growth::SOFT - EACH as i64 - Growth::ENOUGH);
+    growth.spill.tracker.consume(Growth::ENOUGH).unwrap();
+    other
+        .consume(Growth::SOFT - EACH as i64 - Growth::ENOUGH)
+        .unwrap();
     let before = growth.books();
     assert!(matches!(
         growth.grow(EACH),

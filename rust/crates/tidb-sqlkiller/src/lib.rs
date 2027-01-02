@@ -230,13 +230,22 @@ impl SqlKiller {
             .compare_exchange(0, reason.raw(), SeqCst, SeqCst)
             .is_ok()
         {
-            (true, state.desc.clone(), std::mem::take(&mut state.subscribers))
+            (
+                true,
+                state.desc.clone(),
+                std::mem::take(&mut state.subscribers),
+            )
         } else {
             (false, String::new(), Vec::new())
         }
     }
 
-    fn log_kill_signal(&self, reason: KillSignal, desc: &str, subscribers: Vec<kill_subscription::Subscriber>) {
+    fn log_kill_signal(
+        &self,
+        reason: KillSignal,
+        desc: &str,
+        subscribers: Vec<kill_subscription::Subscriber>,
+    ) {
         let err = self
             .kill_error(reason.raw(), desc, false)
             .expect("a newly installed kill signal must map to an error");

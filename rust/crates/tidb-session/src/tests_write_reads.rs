@@ -221,6 +221,11 @@ fn a_planned_subquery_and_a_show_run_in_tiforth() {
         let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(show));
         let names: Vec<_> = row_text(result).iter().map(|row| row[0].clone()).collect();
         assert_eq!(names, expected, "{show}");
-        assert_tiforth_route(&routes, "Selection");
+        // That statement has a Selection too, over `lower(table_schema)`,
+        // which TiForth does not evaluate. The SHOW's own comes last.
+        let last = routes
+            .iter()
+            .rposition(|route| route.operator == "Selection");
+        assert_tiforth_route(&routes[last.unwrap()..], "Selection");
     }
 }

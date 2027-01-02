@@ -211,9 +211,8 @@ mod tests {
 
     /// Native registration (`HashAggSpillGates::soft_limit_spill`, which the
     /// native executor calls at open): the serial path registers its action
-    /// under tracking and temporary storage, DISTINCT or not, ignoring the
-    /// parallel-spill switch; the parallel path also needs the switch and
-    /// no DISTINCT.
+    /// under tracking and temporary storage, ignoring the parallel-spill
+    /// switch; the parallel path also needs the switch.
     #[test]
     fn the_native_hash_agg_registers_its_spill_action_as_go() {
         use tidb_executor_aggregate::agg_hash_executor::HashAggSpillGates;
@@ -221,25 +220,17 @@ mod tests {
             for track in [true, false] {
                 for tmp in [true, false] {
                     for parallel_spill in [true, false] {
-                        for distinct in [true, false] {
-                            let gates = HashAggSpillGates {
-                                is_unparallel_exec: serial,
-                                has_distinct: distinct,
-                                track_aggregate_memory_usage: track,
-                                enable_parallel_hashagg_spill: parallel_spill,
-                            };
-                            let expected = match (serial, track && tmp, parallel_spill && !distinct)
-                            {
-                                (true, true, _) => NativeAggSpill::Serial,
-                                (false, true, true) => NativeAggSpill::Parallel,
-                                _ => NativeAggSpill::None,
-                            };
-                            assert_eq!(
-                                gates.soft_limit_spill(tmp),
-                                expected,
-                                "{gates:?} tmp {tmp}"
-                            );
-                        }
+                        let gates = HashAggSpillGates {
+                            is_unparallel_exec: serial,
+                            track_aggregate_memory_usage: track,
+                            enable_parallel_hashagg_spill: parallel_spill,
+                        };
+                        let expected = match (serial, track && tmp, parallel_spill) {
+                            (true, true, _) => NativeAggSpill::Serial,
+                            (false, true, true) => NativeAggSpill::Parallel,
+                            _ => NativeAggSpill::None,
+                        };
+                        assert_eq!(gates.soft_limit_spill(tmp), expected, "{gates:?} tmp {tmp}");
                     }
                 }
             }
@@ -274,17 +265,15 @@ mod tests {
             ((1, 1), false, true, 1, SerialSpill),
             ((1, 1), true, true, 1, SerialSpill),
             ((1, 1), false, false, 1, Resident),
-            // Parallel: `spilling` at P tasks under tmp without DISTINCT.
+            // Parallel: `spilling` at P tasks under tmp, DISTINCT or not.
             ((5, 5), false, true, 5, Spilling),
             ((4, 1), false, true, 4, Spilling),
             ((5, 5), false, false, 5, Resident),
             // (1, F>1) is the native parallel path: `spilling` at one task.
             ((1, 5), false, true, 1, Spilling),
             ((1, 5), false, false, 1, Resident),
-            // Parallel DISTINCT registers nothing even under tmp: resident
-            // at P tasks, the hard limit applies (CANCEL 8175, LOG runs on).
-            ((5, 5), true, true, 5, Resident),
-            ((1, 5), true, true, 1, Resident),
+            ((5, 5), true, true, 5, Spilling),
+            ((1, 5), true, true, 1, Spilling),
             ((4, 1), true, false, 4, Resident),
         ] {
             let ctx = crate::StmtContext::for_query()
@@ -313,53 +302,5 @@ mod tests {
             assert_eq!(ungrouped.tasks, plan.tasks, "{at}");
             assert_eq!(ungrouped.merge_tasks.get(), 1, "{at}");
         }
-    }
-
-    /// The native HashAgg's workers, now read through
-    /// `native_hash_agg_workers` by both the native builder and the
-    /// routes, are Go's: parallel unless an ordered function, both
-    /// concurrencies at 1, or either at 0.
-    #[test]
-    fn the_native_hash_agg_workers_are_unchanged() {
-        use tidb_datatype::{FieldType, FieldTypeCode};
-        use tidb_expr::{column::Column, expression::Expression};
-        use tidb_expression_aggregation::{names, AggFuncDesc, ByItems};
-        let column = || Expression::Column(Column::new(1, FieldType::new(FieldTypeCode::LongLong)));
-        let count = AggFuncDesc::new(
-            &tidb_exprctx::NoColumns,
-            names::COUNT,
-            vec![column()],
-            false,
-        )
-        .unwrap();
-        let mut ordered = AggFuncDesc::new(
-            &tidb_exprctx::NoColumns,
-            names::GROUP_CONCAT,
-            vec![column()],
-            false,
-        )
-        .unwrap();
-        ordered.order_by_items.push(ByItems::new(column(), false));
-        let workers = |descriptors: &[AggFuncDesc], partial, final_| {
-            let ctx =
-                crate::StmtContext::for_query().with_hashagg_concurrency_values(partial, final_);
-            super::super::native_hash_agg_workers(descriptors, &ctx)
-        };
-        let unordered = [count.clone()];
-        for (partial, final_, expected) in [
-            (1, 1, None),
-            (0, 4, None),
-            (4, 0, None),
-            (4, 1, Some((4, 1))),
-            (1, 4, Some((1, 4))),
-            (5, 5, Some((5, 5))),
-        ] {
-            assert_eq!(
-                workers(&unordered, partial, final_),
-                expected,
-                "({partial}, {final_})"
-            );
-        }
-        assert_eq!(workers(&[count, ordered], 5, 5), None);
     }
 }

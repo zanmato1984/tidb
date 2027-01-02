@@ -4,6 +4,7 @@ mod count_quota;
 #[path = "host_parity_locate_resources.rs"]
 mod locate_resources;
 
+use crate::tiforth_test_store::SharedMemStorage;
 use crate::{driver, StmtContext};
 use serde_json::{json, Value};
 use std::{cell::RefCell, collections::HashMap, env, fmt, fs};
@@ -11,7 +12,6 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_planner::{find_best_task::coster::CostEnv, stmt_ctx::PlannerStmtCtx};
-use tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage;
 use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::{SessionMemory, StatementMemory};
 
@@ -28,11 +28,6 @@ mod meter_queries;
 #[path = "host_parity_statement_replay.rs"]
 mod statement_replay;
 
-// Use the same allocator as the corresponding Rust TiDB binary in each build.
-#[cfg(feature = "tiforth-jemalloc")]
-#[global_allocator]
-static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
 #[cfg(feature = "tiforth")]
 #[path = "host_parity_products.rs"]
 mod products;
@@ -41,7 +36,7 @@ thread_local! {
     static EVENTS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     // Set while a host worker runs a statement's TiForth step, so the step's
     // events reach the statement's recorder instead of the worker's own.
     static FORWARD: RefCell<Option<Forward>> = const { RefCell::new(None) };
@@ -53,7 +48,7 @@ pub(crate) type Forward = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 /// A nested step that discards events must clear only its own buffer.
 /// Steps that keep events share the parent buffer to preserve their order.
 pub(crate) fn forward(keep_events: bool) -> Option<Forward> {
-    FORWARD.with_borrow(|parent| match parent {
+    FORWARD.with(|parent| match &*parent.borrow() {
         Some(buffer) if keep_events => Some(buffer.clone()),
         Some(_) => Some(Forward::default()),
         None => recording().then(Forward::default),
@@ -65,10 +60,10 @@ pub(crate) fn with_forward<R>(forward: Option<&Forward>, f: impl FnOnce() -> R) 
     struct Restore(Option<Forward>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            FORWARD.set(self.0.take());
+            FORWARD.with(|forward| forward.replace(self.0.take()));
         }
     }
-    let _restore = Restore(FORWARD.replace(forward.cloned()));
+    let _restore = Restore(FORWARD.with(|outer| outer.replace(forward.cloned())));
     f()
 }
 
@@ -82,7 +77,7 @@ pub(crate) fn flush_forward(forward: Option<&Forward>) {
 }
 
 fn push_event(event: String) {
-    if let Some(forward) = FORWARD.with_borrow(Clone::clone) {
+    if let Some(forward) = FORWARD.with(|forward| forward.borrow().clone()) {
         forward.lock().unwrap().push(event);
         return;
     }
@@ -95,7 +90,7 @@ fn push_event(event: String) {
 
 /// Whether this thread's events are recorded.
 pub(crate) fn observing() -> bool {
-    FORWARD.with_borrow(Option::is_some) || recording()
+    FORWARD.with(|forward| forward.borrow().is_some()) || recording()
 }
 
 pub(crate) fn trace(message: fmt::Arguments<'_>) {
@@ -432,15 +427,18 @@ fn statement(
     let mut ctx = ctx
         .with_optimizer_cost_env(env)
         .with_hashagg_concurrency(hashagg.0, hashagg.1)
-        .with_projection_push_down(false)
+        .with_vars(|vars| vars.allow_projection_push_down = false)
         .with_executor_chunk_sizes(chunk_rows, max_chunk_rows)
         .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
         .with_new_collation_enabled(true)
-        .with_pushdown_blacklists((blacklist.into(), Default::default()))
+        .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+            blacklist,
+            Default::default(),
+        ))
         .with_tmp_storage_on_oom(spec["spill"] == true)
         .with_txn_store(Box::new(store.clone()));
     if spec["truncate_error"] == true {
-        ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Error);
+        ctx = ctx.with_truncate_level(tidb_exprctx::Level::Error);
     }
     if !spec["fetch"].is_null() || spec["prepared"] == true {
         ctx = ctx.with_prepared_params(vec![].into());
@@ -516,8 +514,12 @@ impl Fixture {
             if sql.starts_with("CREATE TABLE") {
                 crate::run_create_table_on(sql, &mut self.catalog).unwrap();
             } else {
-                crate::run_insert_on(sql, &mut self.catalog, &context(&self.store, &Value::Null))
-                    .unwrap_or_else(|e| panic!("setup {}: {e:?}", spec["id"]));
+                crate::tiforth_test_store::run_insert_on(
+                    sql,
+                    &mut self.catalog,
+                    &context(&self.store, &Value::Null),
+                )
+                .unwrap_or_else(|e| panic!("setup {}: {e:?}", spec["id"]));
             }
         }
         // SQL cannot store a NULL under NOT NULL. Like the Go record, declare
@@ -595,8 +597,7 @@ fn collect_query_with_fetch_size(
     let tidb_ast::Stmt::Query(query) = ctx.parse(sql)? else {
         panic!("not a SELECT: {sql}")
     };
-    let mut rs =
-        driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", ctx)?;
+    let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", ctx)?;
     fields.extend(rs.columns().iter().map(field));
     let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
     let mut batch = rs.new_chunk();
@@ -629,7 +630,7 @@ fn collect_query_with_fetch_size(
             }));
         }
         detached.close()?;
-        assert!(tracker.cursor(id).is_none());
+        assert!(tracker.get_cursor(id).is_none());
     } else {
         // A materialized cursor drains the live statement first. These are the
         // actual executor pages. The server test observes the later FETCH packets.
@@ -667,9 +668,7 @@ fn stop_query_after_first_page(fixture: &Fixture, spec: &Value, interrupt: bool)
         panic!("expected the original SELECT");
     };
     EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-    let mut rs =
-        driver::open_query_meta_stmt_with_physical(&query, None, &fixture.catalog, "test", &ctx)
-            .unwrap();
+    let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
     let fields: Vec<_> = rs.columns().iter().map(field).collect();
     let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
     let mut first = rs.new_chunk();
@@ -765,7 +764,9 @@ fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> V
     // The host builds, opens, drains and closes the target under its real
     // RuntimeStatsColl. Keep the plan identity and actRows, omitting timings.
     EVENTS.with_borrow_mut(|e| *e = Some(vec![]));
-    let (columns, rows) =
+    let columns = crate::explain::explain_schema(format, true).unwrap();
+    let columns = tidb_planner::show_schema::result_columns(&columns);
+    let rows =
         crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format).unwrap();
     let events = EVENTS.with_borrow_mut(|e| e.take().unwrap());
     let slot = |name| columns.iter().position(|(n, _)| n == name).unwrap();
@@ -809,9 +810,7 @@ fn analyze_count_as_plain_route(fixture: &Fixture, spec: &Value, sql: &str) -> V
             tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None),
         )));
     EVENTS.with_borrow_mut(|e| *e = Some(vec![]));
-    let mut rs =
-        driver::open_query_meta_stmt_with_physical(query, None, &fixture.catalog, "test", &plain)
-            .unwrap();
+    let mut rs = driver::open_query_stmt(query, &fixture.catalog, "test", &plain).unwrap();
     let mut chunk = rs.new_chunk();
     loop {
         rs.next(&mut chunk).unwrap();
@@ -846,14 +845,7 @@ fn dense_projection_resources(spec: &Value, fixture: &Fixture, full_fields: &[Va
             unreachable!()
         };
         EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-        let mut rs = driver::open_query_meta_stmt_with_physical(
-            &query,
-            None,
-            &fixture.catalog,
-            "test",
-            &ctx,
-        )
-        .unwrap();
+        let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
         let fields: Vec<_> = rs.columns().iter().map(field).collect();
         assert_eq!(fields, full_fields);
         let types: Vec<_> = rs.columns().iter().map(|(_, ty)| ty.clone()).collect();
@@ -993,7 +985,7 @@ fn run_case(spec: &Value, fixture: &mut Fixture, mode: &str) -> Value {
         // guards an INSERT ... SELECT whose third input page raises an error.
         use tidb_kv::storage::TableStorage;
         let handle = fixture.store.staging();
-        let inserted = crate::run_insert_on(sql, &mut fixture.catalog, &ctx);
+        let inserted = crate::tiforth_test_store::run_insert_on(sql, &mut fixture.catalog, &ctx);
         if inserted.is_ok() {
             fixture.store.release(handle);
         } else {
@@ -1365,7 +1357,7 @@ fn projection_first_error_order() {
             let sql = format!("SELECT {first},{second} FROM mixed_ordered");
             let ctx = fixture
                 .ctx(&spec)
-                .with_enable_vectorized_expression(vectorized);
+                .with_vars(|vars| vars.enable_vectorized_expression = vectorized);
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
             let (mut fields, mut rows, mut chunks) = (vec![], vec![], vec![]);
             let error = collect_query(
@@ -1823,20 +1815,13 @@ fn native_hash_agg_spill_pending_kill() {
             let memory = ctx.statement_memory();
             let opening = memory.stmt_tracker().bytes_consumed();
             let storage = memory.configured_spill_storage().unwrap();
-            let pause = enabled.then(crate::driver::physical_builder::pause_next_spill_seal);
+            let pause = enabled.then(crate::builder::tiforth::pause_next_spill_seal);
             let sql = spec["sql"].as_str().unwrap();
             let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
                 panic!("expected the original SELECT");
             };
             EVENTS.with_borrow_mut(|events| *events = Some(vec![]));
-            let mut rs = driver::open_query_meta_stmt_with_physical(
-                &query,
-                None,
-                &fixture.catalog,
-                "test",
-                &ctx,
-            )
-            .unwrap();
+            let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
             opened
                 .send((memory.sql_killer().clone(), storage.clone(), pause))
                 .unwrap();
@@ -1935,7 +1920,6 @@ fn system_allocator() {
 
 #[path = "host_parity_bounded.rs"]
 mod bounded;
-pub(crate) use bounded::ru;
 
 #[path = "host_parity_meters.rs"]
 mod meters;

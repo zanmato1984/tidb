@@ -317,8 +317,8 @@ impl BaseExecutorV2 {
     pub fn of_columns(&self, slots: &[usize]) -> Self {
         let columns = slots.iter().map(|&at| self.schema.columns[at].clone());
         let types = slots.iter().map(|&at| self.ret_field_types[at].clone());
-        ExecutorMeta {
-            schema: Schema::new(columns.collect()),
+        Self {
+            schema: Schema::new(columns.collect()).into(),
             ret_field_types: types.collect(),
             id: self.id,
             init_cap: self.init_cap,
@@ -339,7 +339,15 @@ impl BaseExecutorV2 {
         max_chunk_size: usize,
     ) -> Self {
         debug_assert_eq!(schema.columns.len(), ret_field_types.len());
-        BaseExecutorV2 { schema, ret_field_types, id, init_cap, max_chunk_size, alloc_pool: None }
+        BaseExecutorV2 {
+            schema,
+            ret_field_types,
+            id,
+            init_cap,
+            max_chunk_size,
+            alloc_pool: None,
+            stored: false,
+        }
     }
 
     /// Go `newExecutorChunkAllocator`'s `AllocPool: vars.GetChunkAllocator()`.

@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
-use tidb_executor_join::stats::{HashJoinRuntimeStatsV2, SharedHashJoinRuntimeStatsV2};
+use tidb_executor_join::hash_join_stats::{HashJoinRuntimeStatsV2, SharedHashJoinRuntimeStatsV2};
 
 use super::{lock, TaskPlan};
 

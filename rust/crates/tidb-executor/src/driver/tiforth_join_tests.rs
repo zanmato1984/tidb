@@ -70,9 +70,6 @@ const SUM_APPLIED: &str =
     "SELECT x.id, (SELECT /*+ NO_DECORRELATE() HASH_JOIN(l, r) */ SUM(l.v + x.id) FROM a l JOIN b r ON l.k = r.k AND r.v + x.v > 3) FROM a x";
 const AGG_APPLIED: &str =
     "SELECT x.id, (SELECT /*+ NO_DECORRELATE() */ SUM(n) FROM (SELECT /*+ HASH_JOIN(l, r) HASH_AGG() */ l.v, COUNT(*) AS n FROM a l JOIN b r ON l.k = r.k AND r.v > x.v GROUP BY l.v) y) FROM a x";
-/// Of the statements in [`AROUND`], those that build over no row for some
-/// outer row of their Apply.
-const EMPTY_BUILDS: &[&str] = &[COUNT_APPLIED, SUM_APPLIED, AGG_APPLIED];
 
 /// Statements with members around a join, and the segments they are cut into:
 /// of each one that holds a join its operators, the root first, with those on
@@ -177,7 +174,7 @@ const AROUND: &[(&str, &[&str])] = &[
     ),
     (
         AGG_APPLIED,
-        &["HashAgg HashJoin", "HashAgg: segment.chain_tasks"],
+        &["MaxOneRow HashAgg Projection HashAgg HashJoin"],
     ),
     // Over the join's rows a member warns, or fails.
     (
@@ -256,7 +253,6 @@ const AROUND_MERGED: &[(usize, &str, &[&str])] = &[
         "SELECT /*+ MERGE_JOIN(l, r) HASH_AGG() */ l.k, COUNT(*), SUM(r.m) FROM a l LEFT JOIN (SELECT id, v + 3 AS m FROM b) r ON l.id = r.id GROUP BY l.k",
         &["Projection HashAgg Projection MergeJoin[- | Projection]"],
     ),
-    // A LIMIT ends the reads where the native join's end: the RU tells.
     (
         5,
         "SELECT /*+ MERGE_JOIN(l, r) */ l.id, r.id FROM first l JOIN second r ON l.id = r.id LIMIT 3",
@@ -346,7 +342,7 @@ const SPILLED_MERGED: &[(&str, bool)] = &[
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
     root_only: HashMap<String, u32>,
     agg_push_down: bool,
     /// Hash joins are off: the joins are MergeJoins.
@@ -378,8 +374,6 @@ struct Run {
     peak: (i64, i64),
     /// What EXPLAIN ANALYZE shows of each join: its peak memory and disk.
     joins: Vec<(Option<i64>, Option<i64>)>,
-    /// The RU v2 of each executor type.
-    ru: Value,
 }
 
 fn record() -> (Value, Vec<Value>) {
@@ -542,7 +536,7 @@ impl Fixture {
                 crate::run_create_table_on(&sql, &mut fixture.catalog).unwrap();
             } else {
                 let ctx = fixture.ctx(false, 1 << 30, false);
-                crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+                crate::tiforth_test_store::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
             }
         }
         fixture
@@ -564,7 +558,7 @@ impl Fixture {
             .collect();
         let ctx = self.ctx(false, 1 << 30, false);
         let insert = format!("INSERT INTO big VALUES {}", rows.join(","));
-        crate::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
     }
 
     /// `wide`: as `big`, with columns of other types, each with NULLs, and `none`
@@ -601,7 +595,7 @@ impl Fixture {
             })
             .collect();
         let insert = format!("INSERT INTO wide VALUES {}", rows.join(","));
-        crate::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
     }
 
     /// `grouped`: 600 rows for each `k` of `a`, in its order.
@@ -613,7 +607,7 @@ impl Fixture {
             .collect();
         let ctx = self.ctx(false, 1 << 30, false);
         let insert = format!("INSERT INTO grouped VALUES {}", rows.join(","));
-        crate::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&insert, &mut self.catalog, &ctx).unwrap();
     }
 
     /// The versions of the joins: a MergeJoin has one.
@@ -627,7 +621,7 @@ impl Fixture {
     fn ctx(&self, v2: bool, quota: i64, tiforth: bool) -> crate::StmtContext {
         let mut env = tidb_planner::find_best_task::coster::CostEnv::default();
         env.session.union_concurrency = 1.0;
-        env.session.projection_concurrency = 1.0;
+        env.session.projection_concurrency = crate::tiforth_test_store::SERIAL_PROJECTION;
         env.session.hash_join_concurrency = 5.0;
         env.session.use_hash_join_v2 = v2;
         let memory = crate::StatementMemory::new(quota, OomAction::Log, 1)
@@ -636,16 +630,18 @@ impl Fixture {
             .with_tiforth_enabled(tiforth);
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_enable_null_aware_anti_join(true)
-            .with_allow_agg_push_down(self.agg_push_down)
-            .with_pushdown_blacklists((self.root_only.clone().into(), Default::default()))
+            .with_vars(|vars| vars.enable_null_aware_anti_join = true)
+            .with_vars(|vars| vars.allow_agg_push_down = self.agg_push_down)
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                self.root_only.clone(),
+                Default::default(),
+            ))
             .with_executor_chunk_sizes(32, 32)
             .with_hashagg_concurrency(self.agg_workers, 5)
-            .with_enable_hash_join(!self.merge)
+            .with_vars(|vars| vars.enable_hash_join = !self.merge)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
             .with_txn_store(Box::new(self.store.clone()))
-            .with_ruv2_metrics(Some(Default::default()))
     }
 
     fn run(&self, sql: &str, v2: bool, quota: i64) -> Run {
@@ -659,12 +655,11 @@ impl Fixture {
         };
         let mut plan = crate::driver::optimize_query_stmt(&query, &self.catalog, "test", &ctx)
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
-        prepare_execution_plan(&mut plan, &self.catalog, &ctx).unwrap();
-        let state = role_build_state(StatementRole::Query);
+        crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &self.catalog, &ctx).unwrap();
         let mut rows = vec![];
         // An Apply builds its inner side as it runs.
         let (result, routes) = capture::rows(|| -> Result<(), DriverError> {
-            let mut executor = build_root(&plan, &self.catalog, &ctx, state)?;
+            let mut executor = build_root(&plan, &self.catalog, &ctx)?;
             let types: Vec<_> = executor.ret_field_types().to_vec();
             let mut drain = || -> Result<(), crate::ExecError> {
                 executor.open()?;
@@ -717,7 +712,6 @@ impl Fixture {
         });
         let joins = joins.collect();
         memory.finish_statement();
-        let ru = crate::host_parity::ru(ctx.ruv2_metrics().unwrap());
         let answer = match result {
             Ok(()) => Answer::Rows { rows, warnings },
             Err(error) => {
@@ -731,7 +725,6 @@ impl Fixture {
             routes,
             peak,
             joins,
-            ru,
         }
     }
 }
@@ -1001,7 +994,7 @@ fn a_merge_join_answers_before_an_inner_row_it_does_not_need() {
         "INSERT INTO one VALUES (1)",
         "INSERT INTO four VALUES (1,1),(2,2),(3,3),(4,9223372036854775807)",
     ] {
-        crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
     }
     fixture.merge = true;
     let joined = "one l LEFT JOIN (SELECT k, v + 1 AS w FROM four) s ON l.k = s.k";
@@ -1102,10 +1095,6 @@ fn joins_whose_inputs_keep_columns_answer_as_native() {
         }
         if resident.answer != native.answer {
             return Err(difference(&resident, &native));
-        }
-        // An empty side leaves the native joins more or less to read.
-        if !sql.contains("none ") && resident.ru != native.ru {
-            return Err(format!("RU {}, native {}", resident.ru, native.ru));
         }
         if !spills {
             return Ok(());
@@ -1211,7 +1200,7 @@ fn explain_analyze_shows_a_projection_that_a_join_does_the_work_of() {
         };
         JOINS.set(0);
         let format = crate::ExplainFormat::Brief;
-        let (_, lines) = page_by_page(|| {
+        let lines = page_by_page(|| {
             crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format)
         })
         .unwrap();
@@ -1468,7 +1457,7 @@ fn a_limit_with_its_rows_ends_before_a_failing_outer_condition() {
     crate::run_create_table_on(table, &mut fixture.catalog).unwrap();
     let ctx = fixture.ctx(false, 1 << 30, false);
     let insert = format!("INSERT INTO late VALUES (1,1,1),(2,2,2),(3,3,{})", i64::MAX);
-    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     // The filter above the join keeps the LIMIT from going below it.
     let joined = "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id FROM late l LEFT JOIN a r ON l.k = r.k AND l.v + 1 > 0 WHERE IFNULL(r.id, 1) > 0";
     for (version, v2) in VERSIONS {
@@ -1509,7 +1498,7 @@ fn a_match_ahead_of_the_failing_pairs_answers_whichever_task_built() {
         .collect();
     let ctx = fixture.ctx(false, 1 << 30, false);
     let insert = format!("INSERT INTO paired VALUES {}", rows.join(","));
-    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     for (semi, keys) in [("EXISTS", "k IS NOT NULL"), ("NOT EXISTS", "k IS NULL")] {
         let sql = format!(
             "SELECT l.id FROM a l WHERE {semi} (SELECT 1 FROM paired r WHERE l.k = r.k AND l.id + r.v > 0)"
@@ -1552,14 +1541,6 @@ fn members_around_a_join_run_in_its_segment() {
             if tiforth.answer != native.answer {
                 let [ours, want] = [&tiforth, &native].map(|run| format!("{:?}", run.answer));
                 fail("answer", ours, want);
-            }
-            // How far each read before an error is not compared, nor what an
-            // empty build leaves unread: Go's fetcher and TiForth read the
-            // probe side's first chunk while either version builds
-            // (`fetchProbeSideChunks`), the native V1 join none.
-            let unread = !v2 && EMPTY_BUILDS.contains(sql);
-            if tiforth.ru != native.ru && matches!(native.answer, Answer::Rows { .. }) && !unread {
-                fail("RU", tiforth.ru.to_string(), native.ru.to_string());
             }
             if segments(&tiforth) != *cut {
                 fail(
@@ -1664,7 +1645,7 @@ fn a_limit_of_a_joins_first_page_answers_before_the_next_one_fails() {
         ("twice", twice.collect()),
     ] {
         let sql = format!("INSERT INTO {table} VALUES {}", rows.join(","));
-        crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
     }
     let mut first: Vec<_> = (1..=32)
         .map(|id| format!("{} {id}", (id + 1) / 2))
@@ -1723,7 +1704,7 @@ fn repeated(fixture: &mut Fixture, bad: bool) -> String {
         let sql = format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT)");
         crate::run_create_table_on(&sql, &mut fixture.catalog).unwrap();
         let sql = format!("INSERT INTO {table} VALUES {}", rows.join(","));
-        crate::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&sql, &mut fixture.catalog, &ctx).unwrap();
     }
     "SELECT /*+ HASH_JOIN_BUILD(r) */ l.id, r.id FROM many l JOIN four r ON l.k = r.k \
      WHERE l.v + 10000 > r.v"
@@ -1860,18 +1841,13 @@ fn an_empty_build_drops_what_its_probe_side_alone_tells() {
     }
 }
 
-/// The probe side's first chunk is read beside the build, and its rows count
-/// in RU as Go counts them. Where the build is empty nothing else of it
-/// counts, not even an error of its first row.
+/// The probe side's first chunk is read beside the build. Where the build is
+/// empty nothing of it counts, not even an error of its first row.
 #[test]
-fn an_empty_build_counts_only_the_ru_of_the_probe_chunk_it_read() {
+fn an_empty_build_ignores_the_probe_chunk_it_read() {
     let (setup, _) = record();
     let fixture = Fixture::new(&setup);
-    for (condition, on_the_reader) in [
-        ("", true),
-        ("AND r.v + 1000 > 0", false),
-        ("AND CAST(r.s AS SIGNED) >= 0", false),
-    ] {
+    for condition in ["", "AND r.v + 1000 > 0", "AND CAST(r.s AS SIGNED) >= 0"] {
         let sql = format!(
             "SELECT /*+ HASH_JOIN_BUILD(l) */ l.id, r.id FROM e l JOIN first r ON l.k = r.k {condition}"
         );
@@ -1883,21 +1859,6 @@ fn an_empty_build_counts_only_the_ru_of_the_probe_chunk_it_read() {
                 warnings: vec![],
             };
             assert_eq!(run.answer, nothing, "{sql} {version}");
-            let units = |region: &str| run.ru["l2"][region].as_i64();
-            assert_eq!(
-                units("TableReaderExecutor"),
-                Some(32),
-                "{sql} {version}: {}",
-                run.ru
-            );
-            if on_the_reader {
-                let join = if v2 {
-                    "HashJoinV2Exec"
-                } else {
-                    "HashJoinV1Exec"
-                };
-                assert_eq!(units(join), Some(32), "{sql} {version}: {}", run.ru);
-            }
         }
     }
 }

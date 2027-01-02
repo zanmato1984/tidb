@@ -131,7 +131,7 @@ fn decimal_keys_of_two_scales_match() {
 #[test]
 fn a_timestamp_key_matches_a_datetime_in_the_session_zone() {
     let zone = tidb_datatype::SessionTimeZone::Fixed {
-        name: "+08:00".to_owned(),
+        name: "+08:00".into(),
         offset_secs: 8 * 3600,
     };
     let (rows, _) = compare(&mut fixture(JOINED, zone), &joined_on("l.t = r.t"));
@@ -373,24 +373,8 @@ impl Executor for Side {
         self.child.close()
     }
 
-    fn schema(&self) -> &Schema {
-        self.child.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.child.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.child.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.child.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.child.new_chunk()
+    fn base(&self) -> &BaseExecutorV2 {
+        self.child.base()
     }
 }
 

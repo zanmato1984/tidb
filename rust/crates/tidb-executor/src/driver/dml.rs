@@ -110,6 +110,9 @@ pub fn run_insert_stmt_with_physical(
     let target_layout = InsertTargetLayout::of(insert, catalog, current_db, ctx, Some(&root.exec_memo))?;
     let mut fk_triggers = root.fk_triggers.clone();
     let written = dml.next(|| {
+        if root.select_plan.is_none() {
+            dml.opened_without_source()?;
+        }
         run_insert_exec(
             insert,
             &target_layout,

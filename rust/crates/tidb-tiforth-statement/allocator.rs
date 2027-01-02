@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use tidb_memory::Tracker;
-use tidb_variable::mem_quota::{KeptReserve, StatementMemory, TiForthStatementAccount};
+use tidb_variable::mem_quota::StatementMemory;
+use tidb_variable::tiforth_account::{KeptReserve, TiForthStatementAccount};
 use tiforth_memory::{HostAllocator, HostBlock, HostRelease, MemoryError, RetainedLayout, SiteId};
 #[cfg(feature = "jemalloc")]
 use tikv_jemalloc_sys as ffi;
@@ -317,8 +318,9 @@ impl HostRelease for Lane {
 }
 
 /// One spill binding's growth requests check the session's soft limit and
-/// charge under this lock, one at a time.
-type GrowthLock = Arc<std::sync::Mutex<()>>;
+/// charge under this lock, one at a time. The charge may run a memory action,
+/// which may wait: a goroutine's lock.
+type GrowthLock = Arc<tidb_goruntime::sync::Mutex<()>>;
 
 /// Where a grant is charged: the statement tracker, an operator tracker
 /// attached to it, or an operator's [`ChargeFloor`].
@@ -368,6 +370,12 @@ impl Owner {
     }
 }
 
+/// The standard mutex blocks the thread, and with it the goroutines that wait
+/// for a turn on it. Here nothing suspends while it is held: a few additions, or
+/// a list of the tests.
+#[allow(clippy::disallowed_types)]
+type LeafMutex<T> = std::sync::Mutex<T>;
+
 /// One operator's charge of `max(floor, live)` on its own tracker, attached
 /// to the statement tracker: `live` is what the operator holds (its native
 /// chunk and the grants bound to this floor), `floor` what the native
@@ -377,7 +385,7 @@ impl Owner {
 /// and the floor is never added to them.
 pub struct ChargeFloor {
     tracker: Arc<Tracker>,
-    state: std::sync::Mutex<FloorState>,
+    state: LeafMutex<FloorState>,
     /// Of an operator that opens again and again: its statement and reserve.
     reopens: Option<(StatementMemory, Arc<ReopenReserve>)>,
 }
@@ -416,7 +424,7 @@ impl ChargeFloor {
     pub fn new(tracker: Arc<Tracker>) -> Arc<Self> {
         Arc::new(Self {
             tracker,
-            state: std::sync::Mutex::default(),
+            state: LeafMutex::default(),
             reopens: None,
         })
     }
@@ -431,7 +439,7 @@ impl ChargeFloor {
     ) -> Arc<Self> {
         let floor = Arc::new(Self {
             tracker,
-            state: std::sync::Mutex::default(),
+            state: LeafMutex::default(),
             reopens: Some((statement.clone(), reserve.clone())),
         });
         let kept: Weak<Self> = Arc::downgrade(&floor);
@@ -468,7 +476,9 @@ impl ChargeFloor {
 
     fn adjust(&self, delta: i64) {
         if delta > 0 {
-            self.tracker.consume(delta);
+            // The bytes count even under a kill, which the statement's next
+            // check reports.
+            let _ = self.tracker.consume(delta);
         } else if delta < 0 {
             self.tracker.release(-delta);
         }
@@ -620,8 +630,8 @@ fn discard_dropped<T>(
 
 // Armed sessions, each with the site it limits (`None`: any site).
 #[cfg(any(test, feature = "test-util"))]
-static LIMIT_NEXT_GRANT: std::sync::Mutex<Vec<(HostParitySession, Option<SiteId>)>> =
-    std::sync::Mutex::new(Vec::new());
+static LIMIT_NEXT_GRANT: LeafMutex<Vec<(HostParitySession, Option<SiteId>)>> =
+    LeafMutex::new(Vec::new());
 // Armed hooks; the allocation path reads only this while none is armed.
 #[cfg(any(test, feature = "test-util"))]
 static LIMITS_ARMED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -677,8 +687,7 @@ fn take_limit_next_grant(statement: &StatementMemory, site: SiteId) -> bool {
 type GrantLog = Vec<(SiteId, i64, i64)>;
 
 #[cfg(any(test, feature = "test-util"))]
-static GRANT_LOGS: std::sync::Mutex<Vec<(HostParitySession, GrantLog)>> =
-    std::sync::Mutex::new(Vec::new());
+static GRANT_LOGS: LeafMutex<Vec<(HostParitySession, GrantLog)>> = LeafMutex::new(Vec::new());
 // Recording sessions; the allocation path reads only this while none records.
 #[cfg(any(test, feature = "test-util"))]
 static GRANTS_RECORDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -760,8 +769,7 @@ fn consume_limited(statement: &StatementMemory, tracker: &Arc<Tracker>, grow: i6
 
 // Each refusal: its session, and its site and bytes.
 #[cfg(any(test, feature = "test-util"))]
-static REFUSALS: std::sync::Mutex<Vec<(HostParitySession, (SiteId, i64))>> =
-    std::sync::Mutex::new(Vec::new());
+static REFUSALS: LeafMutex<Vec<(HostParitySession, (SiteId, i64))>> = LeafMutex::new(Vec::new());
 
 /// The refused allocation recorded for this statement's session, if any.
 #[cfg(any(test, feature = "test-util"))]
@@ -970,7 +978,8 @@ fn retain_for(
                 .ok_or(MemoryError::InvalidLayout)?;
         }
         origin.bytes = bytes;
-        tracker.consume(bytes);
+        // `statement.check` reports a kill.
+        let _ = tracker.consume(bytes);
         row_budget_event!("charge", bytes, tracker);
         let outcome = statement.check().map_err(|_| MemoryError::Denied);
         #[cfg(any(test, feature = "test-util"))]
@@ -1024,7 +1033,8 @@ pub fn try_spill_buffer(
         }
         // Keep the ordinary accounting and OOM actions on both paths.
         origin.bytes = bytes;
-        tracker.consume(bytes);
+        // `statement.check` reports a kill.
+        let _ = tracker.consume(bytes);
         row_budget_event!("charge", bytes, tracker);
         if statement.check().is_err() {
             #[cfg(any(test, feature = "test-util"))]
@@ -1051,7 +1061,7 @@ pub fn try_spill_buffer(
 pub struct SpillBuffer {
     pub buffer: Box<[u8]>,
     _charge: RetainedBytes,
-    _permit: tidb_variable::mem_quota::SpillBufferPermit,
+    _permit: tidb_variable::tiforth_account::SpillBufferPermit,
 }
 
 impl Drop for Origin {
@@ -1128,7 +1138,7 @@ unsafe fn free(ptr: NonNull<u8>, layout: Layout) {
 fn grants_watched(statement: &StatementMemory) -> bool {
     fn watches<T>(
         armed: &AtomicUsize,
-        entries: &std::sync::Mutex<Vec<(HostParitySession, T)>>,
+        entries: &LeafMutex<Vec<(HostParitySession, T)>>,
         statement: &StatementMemory,
     ) -> bool {
         armed.load(Ordering::SeqCst) != 0
@@ -1267,7 +1277,8 @@ impl StatementAllocator {
             if to_limit {
                 return tracker.consume_below_limit(statement.session_tracker(), grow);
             }
-            tracker.consume(grow);
+            // `statement.check` below reports a kill.
+            let _ = tracker.consume(grow);
             true
         };
         let charge_here = |statement_tracker: &Arc<Tracker>| {
@@ -1520,6 +1531,8 @@ fn charge_bytes(layout: Layout) -> Result<i64, MemoryError> {
 }
 
 #[cfg(test)]
+// The threads of these tests are the system's own.
+#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use std::sync::Barrier;
@@ -1747,7 +1760,7 @@ mod tests {
         let host = bind_page(stmt).unwrap();
         let barrier = Barrier::new(threads);
         let refused_seen = std::sync::atomic::AtomicBool::new(false);
-        let granted = std::sync::Mutex::new(Vec::new());
+        let granted = LeafMutex::new(Vec::new());
         let refusals = std::sync::atomic::AtomicUsize::new(0);
         let late = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
@@ -1946,8 +1959,7 @@ mod tests {
         let stmt = StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
         let host = bind_page(&stmt).unwrap();
         let request = RetainedLayout::new(1000, 8, 0).unwrap();
-        let shares: [std::sync::Mutex<Vec<tiforth_memory::HostAllocation>>; THREADS] =
-            Default::default();
+        let shares: [LeafMutex<Vec<tiforth_memory::HostAllocation>>; THREADS] = Default::default();
         let start = Barrier::new(THREADS + 1);
         let end = Barrier::new(THREADS + 1);
         let kept = std::thread::scope(|scope| {
@@ -2633,7 +2645,7 @@ mod tests {
     /// limit actions of a refused charge run.
     struct LimitProbe {
         session: Arc<Tracker>,
-        seen: std::sync::Mutex<Vec<i64>>,
+        seen: LeafMutex<Vec<i64>>,
     }
 
     impl tidb_memory::ActionOnExceed for LimitProbe {
@@ -2659,7 +2671,7 @@ mod tests {
     fn probe_limit(stmt: &StatementMemory) -> Arc<LimitProbe> {
         let probe = Arc::new(LimitProbe {
             session: Arc::clone(stmt.session_tracker()),
-            seen: std::sync::Mutex::new(Vec::new()),
+            seen: LeafMutex::new(Vec::new()),
         });
         stmt.session_tracker()
             .fallback_old_and_set_new_action_for_soft_limit(probe.clone());
@@ -2723,8 +2735,8 @@ mod tests {
     /// limit actions of a refused charge, after the session's cancel: the
     /// other thread looks while that charge has not returned.
     struct StopObserver {
-        ask: std::sync::Mutex<std::sync::mpsc::Sender<std::sync::mpsc::Sender<Seen>>>,
-        seen: std::sync::Mutex<Vec<Seen>>,
+        ask: LeafMutex<std::sync::mpsc::Sender<std::sync::mpsc::Sender<Seen>>>,
+        seen: LeafMutex<Vec<Seen>>,
     }
 
     impl tidb_memory::ActionOnExceed for StopObserver {
@@ -2766,8 +2778,8 @@ mod tests {
                 StatementMemory::new(1 << 20, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
             let (ask, asks) = std::sync::mpsc::channel();
             let observer = Arc::new(StopObserver {
-                ask: std::sync::Mutex::new(ask),
-                seen: std::sync::Mutex::new(Vec::new()),
+                ask: LeafMutex::new(ask),
+                seen: LeafMutex::new(Vec::new()),
             });
             stmt.session_tracker()
                 .fallback_old_and_set_new_action_for_soft_limit(observer.clone());

@@ -1,6 +1,6 @@
 //! Run the statement's aggregate pipelines on the adapter's runner.
 
-use super::typed::{GroupConcatCut, InputValue, InputValues};
+use super::typed::{InputValue, InputValues};
 use crate::ExecError;
 use arrow_array::RecordBatch;
 use arrow_schema::{ArrowError, SchemaRef};
@@ -9,11 +9,12 @@ use broken_pipeline::{
     SinkOperator, SourceOperator, TaskContext, ThreadId,
 };
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use tidb_datatype::Datum;
-use tidb_executor_aggregate::agg_spill::{AggSpillDiskAction, ParallelAggSpillDiskAction};
-use tidb_memory::{ActionOnExceed, ArcAction, Tracker};
+use tidb_executor_aggregate::agg_spill::{has_enough_data_to_spill, AggSpillDiskAction};
+use tidb_goruntime::sync::Mutex;
+use tidb_memory::{ActionOnExceed, ArcAction, BaseOomAction, Tracker, DEF_SPILL_PRIORITY};
 use tiforth_functions::{
     aggregate::DistinctCountError,
     diagnostic,
@@ -62,9 +63,72 @@ enum SpillAction {
     },
     /// The native parallel flag action and its per-task generations.
     Spilling {
-        action: Arc<ParallelAggSpillDiskAction>,
+        action: Arc<ParallelSpillAction>,
         flag: Arc<AtomicBool>,
     },
+}
+
+/// The native `ParallelAggSpillDiskAction` without its wait: that one blocks
+/// the allocating thread until the spill ends, which a BP task must never do.
+struct ParallelSpillAction {
+    base: BaseOomAction,
+    need_spill: Arc<AtomicBool>,
+    spill_times: AtomicU32,
+    agg_tracker: Arc<Tracker>,
+}
+
+impl ParallelSpillAction {
+    /// The action and the flag the tasks read.
+    fn new(agg_tracker: &Arc<Tracker>) -> (Arc<Self>, Arc<AtomicBool>) {
+        let need_spill = Arc::<AtomicBool>::default();
+        let action = Self {
+            base: BaseOomAction::default(),
+            need_spill: need_spill.clone(),
+            spill_times: AtomicU32::new(0),
+            agg_tracker: agg_tracker.clone(),
+        };
+        (Arc::new(action), need_spill)
+    }
+
+    fn spill_times(&self) -> u32 {
+        self.spill_times.load(Ordering::SeqCst)
+    }
+}
+
+impl ActionOnExceed for ParallelSpillAction {
+    fn action(&self, triggered: &Arc<Tracker>) {
+        // A request that no task has met yet must not fall through to the
+        // statement's cancellation.
+        if self.need_spill.load(Ordering::SeqCst) {
+            return;
+        }
+        if has_enough_data_to_spill(&self.agg_tracker, triggered) {
+            self.spill_times.fetch_add(1, Ordering::SeqCst);
+            self.need_spill.store(true, Ordering::SeqCst);
+        } else if let Some(fallback) = self.get_fallback() {
+            fallback.action(triggered);
+        }
+    }
+
+    fn set_fallback(&self, action: Option<ArcAction>) {
+        self.base.set_fallback(action);
+    }
+
+    fn get_fallback(&self) -> Option<ArcAction> {
+        self.base.get_fallback()
+    }
+
+    fn get_priority(&self) -> i64 {
+        DEF_SPILL_PRIORITY
+    }
+
+    fn set_finished(&self) {
+        self.base.set_finished();
+    }
+
+    fn is_finished(&self) -> bool {
+        self.base.is_finished()
+    }
 }
 
 impl SpillAction {
@@ -105,13 +169,11 @@ impl Spill {
 
     /// For the native parallel position with parallel spill
     /// (`SpillKind::Spilling`). The native
-    /// executor registers `ParallelAggSpillDiskAction` on the same slot;
-    /// its flag-only variant: the helper variant blocks the allocating
-    /// thread until the spill ends, which a BP task must never do.
+    /// executor registers `ParallelAggSpillDiskAction` on the same slot.
     pub(super) fn spilling(statement: &crate::StatementMemory, id: i64) -> Self {
         let service = Arc::new(spill_io::NativeSpill::new(statement, id));
         let tracker = statement.operator_tracker(id);
-        let (action, flag) = ParallelAggSpillDiskAction::new(&tracker);
+        let (action, flag) = ParallelSpillAction::new(&tracker);
         statement
             .session_tracker()
             .fallback_old_and_set_new_action_for_soft_limit(action.clone() as ArcAction);
@@ -291,7 +353,7 @@ impl SpillGenerations {
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, GenerationState> {
+    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, GenerationState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -686,15 +748,15 @@ fn spilling_input(
 /// What the native executor reports for `error`, a failure of the
 /// aggregate's run (`From<AggregateError> for ArrowError`), where it is not a
 /// diagnostic of the route.
-pub(in crate::driver) fn native_error(error: &ArrowError) -> Option<ExecError> {
+pub(in crate::builder::tiforth) fn native_error(error: &ArrowError) -> Option<ExecError> {
+    if let Some(error) = crate::builder::tiforth::tiforth_routes::Raised::of(error) {
+        return Some(error);
+    }
     let error = match error {
         ArrowError::ExternalError(error) => error.as_ref(),
         ArrowError::IoError(_, error) => return Some(ExecError::SpillFailed(error.to_string())),
         _ => return None,
     };
-    if let Some(cut) = error.downcast_ref::<GroupConcatCut>() {
-        return Some(ExecError::Eval(cut.0.clone()));
-    }
     if let Some(error) = error.downcast_ref::<tidb_chunk::chunk_in_disk::DiskError>() {
         return Some(ExecError::SpillFailed(error.to_string()));
     }

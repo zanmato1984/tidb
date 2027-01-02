@@ -3999,14 +3999,7 @@ fn prepared_overflow_text_names_each_parameter_as_go_does() {
 /// misses the cache (`checkTypesCompatibility4PC`); an integer misses it
 /// too, and the next narrower DECIMAL hits the first plan again. Go computes
 /// each hit with the value's own scale, through a call over the parameter
-/// as well (`d * ? * ?`, `d * (? + a)`). With TiForth on, each execution
-/// binds its parameters at their own types.
-///
-/// Where a narrower hit gives another result, the task that owns the gap:
-/// native evaluation computes it at the cached scale (#refine:#214), and
-/// TiForth has no PlusDecimal signature (refusal inventory R-ADD,
-/// #refine:#205), so a statement with a DECIMAL addition stays native with
-/// TiForth on too.
+/// as well (`d * ? * ?`, `d * (? + a)`).
 #[test]
 fn prepared_decimal_parameters_compute_with_each_value_scale_as_go_does() {
     let mut session = Session::new();
@@ -4018,49 +4011,27 @@ fn prepared_decimal_parameters_compute_with_each_value_scale_as_go_does() {
     ] {
         session.run(sql).unwrap();
     }
-    let tiforth = tidb_expr::plans_tiforth_calls();
     let values = ["1.25", "1.5", "1.25", "2", "1.5"];
     let hits = ["0", "1", "1", "0", "1"];
-    let narrower = [false, true, false, false, true];
-    // Go's results, the native result of a narrower hit, and whether the
-    // statement adds DECIMALs.
-    for (name, (text, results, native, addition)) in [
-        (
-            "d * ?",
-            ["1.8750", "2.250", "1.8750", "3.00", "2.250"],
-            "2.2500",
-            false,
-        ),
+    for (name, (text, results)) in [
+        ("d * ?", ["1.8750", "2.250", "1.8750", "3.00", "2.250"]),
         (
             "d / ?",
             ["1.200000", "1.000000", "1.200000", "0.750000", "1.000000"],
-            "1.000000",
-            false,
         ),
         (
             "d * (? + 1)",
             ["3.3750", "3.750", "3.3750", "4.50", "3.750"],
-            "3.7500",
-            true,
         ),
         (
             "d * ? * ?",
             ["2.343750", "3.3750", "2.343750", "6.00", "3.3750"],
-            "3.375000",
-            false,
         ),
         (
             "d * (? + a)",
             ["4.8750", "5.250", "4.8750", "6.00", "5.250"],
-            "5.2500",
-            true,
         ),
-        (
-            "a + d * ?",
-            ["3.8750", "4.250", "3.8750", "5.00", "4.250"],
-            "4.2500",
-            true,
-        ),
+        ("a + d * ?", ["3.8750", "4.250", "3.8750", "5.00", "4.250"]),
     ]
     .into_iter()
     .enumerate()
@@ -4069,16 +4040,11 @@ fn prepared_decimal_parameters_compute_with_each_value_scale_as_go_does() {
             .run(&format!("PREPARE s{name} FROM 'SELECT {text} FROM t'"))
             .unwrap();
         let using = vec!["@v"; text.matches('?').count()].join(", ");
-        for (((value, go), hit), narrower) in values.iter().zip(results).zip(hits).zip(narrower) {
-            let result = if narrower && (!tiforth || addition) {
-                native
-            } else {
-                go
-            };
+        for ((value, go), hit) in values.iter().zip(results).zip(hits) {
             session.run(&format!("SET @v = {value}")).unwrap();
             assert_eq!(
                 row_text(session.run(&format!("EXECUTE s{name} USING {using}"))),
-                [[result]],
+                [[go]],
                 "{text} with {value}"
             );
             assert_eq!(cache_flag(&mut session), hit, "{text} with {value}");
@@ -4094,8 +4060,6 @@ fn prepared_decimal_parameters_compute_with_each_value_scale_as_go_does() {
 /// gives `2.250` in it; the integer 2 misses the cache and plans length 32
 /// with 2 decimals. A bare parameter is
 /// described by its cached type too, and its value keeps its own scale.
-/// Native evaluation computes a narrower hit at the cached scale
-/// (#refine:#214).
 #[test]
 fn prepared_decimal_results_keep_the_cached_column_definition_as_go_does() {
     let mut session = Session::new();
@@ -4108,31 +4072,27 @@ fn prepared_decimal_results_keep_the_cached_column_definition_as_go_does() {
     ] {
         session.run(sql).unwrap();
     }
-    let tiforth = tidb_expr::plans_tiforth_calls();
     let decimal = |length, decimals| (FieldTypeCode::NewDecimal, length, decimals);
-    // Go's (type, length, decimals) of each column, its row, its
-    // `@@last_plan_from_cache`, and the native `x` and `p` of a narrower hit.
-    for (value, columns, row, hit, native) in [
+    // Go's (type, length, decimals) of each column, its row and its
+    // `@@last_plan_from_cache`.
+    for (value, columns, row, hit) in [
         (
             "1.25",
             [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
             ["1.50", "1.8750", "1.25"],
             "0",
-            None,
         ),
         (
             "1.5",
             [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
             ["1.50", "2.250", "1.5"],
             "1",
-            Some(["2.2500", "1.50"]),
         ),
         (
             "1.25",
             [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
             ["1.50", "1.8750", "1.25"],
             "1",
-            None,
         ),
         (
             "2",
@@ -4143,21 +4103,18 @@ fn prepared_decimal_results_keep_the_cached_column_definition_as_go_does() {
             ],
             ["1.50", "3.00", "2"],
             "0",
-            None,
         ),
         (
             "1.5",
             [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
             ["1.50", "2.250", "1.5"],
             "1",
-            Some(["2.2500", "1.50"]),
         ),
         (
             "0.5",
             [decimal(12, 2), decimal(17, 4), decimal(7, 2)],
             ["1.50", "0.750", "0.5"],
             "1",
-            Some(["0.7500", "0.50"]),
         ),
     ] {
         session.run(&format!("SET @v = {value}")).unwrap();
@@ -4181,11 +4138,6 @@ fn prepared_decimal_results_keep_the_cached_column_definition_as_go_does() {
             })
             .collect::<Vec<_>>();
         assert_eq!(described, columns, "{value}");
-        let mut row = row.map(str::to_owned);
-        if let (false, Some([x, p])) = (tiforth, native) {
-            row[1] = x.to_owned();
-            row[2] = p.to_owned();
-        }
         assert_eq!(
             rows.iter()
                 .map(|row| row
@@ -4204,8 +4156,7 @@ fn prepared_decimal_results_keep_the_cached_column_definition_as_go_does() {
 /// parameter is typed by its value. Any other constant keeps its declared
 /// type, to which Go pads a DECIMAL value: `CAST(1.5 AS DECIMAL(10,2))`
 /// gives `1.50`, and so does `CAST(? AS DECIMAL(10,2))` for 1.5, beside
-/// `d * ?`, whose parameter keeps its own scale on a hit. Native evaluation
-/// computes `d * ?` for a narrower hit at the cached scale (#refine:#214).
+/// `d * ?`, whose parameter keeps its own scale on a hit.
 #[test]
 fn prepared_decimal_constants_keep_their_declared_scale_as_go_does() {
     let mut session = Session::new();
@@ -4226,19 +4177,9 @@ fn prepared_decimal_constants_keep_their_declared_scale_as_go_does() {
     ] {
         assert_eq!(row_text(session.run(sql)), [row], "{sql}");
     }
-    let tiforth = tidb_expr::plans_tiforth_calls();
     let values = ["1.25", "1.5", "1.25", "2", "1.5", "0.5"];
-    // Go's `d * ?`, the native one of a narrower hit, and `CAST(? AS
-    // DECIMAL(10,2))`, for each value.
+    // Go's `d * ?` and `CAST(? AS DECIMAL(10,2))`, for each value.
     let products = ["1.8750", "2.250", "1.8750", "3.00", "2.250", "0.750"];
-    let native = [
-        None,
-        Some("2.2500"),
-        None,
-        None,
-        Some("2.2500"),
-        Some("0.7500"),
-    ];
     let casts = ["1.25", "1.50", "1.25", "2.00", "1.50", "0.50"];
     let hits = ["0", "1", "1", "0", "1", "1"];
     for (name, text) in [
@@ -4257,10 +4198,7 @@ fn prepared_decimal_constants_keep_their_declared_scale_as_go_does() {
             .unwrap();
         let using = vec!["@v"; text.matches('?').count()].join(", ");
         for (index, value) in values.iter().enumerate() {
-            let product = match (tiforth, native[index]) {
-                (false, Some(native)) => native,
-                _ => products[index],
-            };
+            let product = products[index];
             let row = match name {
                 "c1" => vec![casts[index]],
                 "c2" => vec!["1.50", product, casts[index]],
@@ -4435,7 +4373,7 @@ fn a_prepared_window_cursor_returns_each_row_once() {
             panic!("SELECT must retain its executor");
         };
         let source = result.source();
-        let mut chunk = source.new_chunk().expect("an executor's chunk");
+        let mut chunk = source.new_chunk();
         let mut rows = Vec::new();
         let mut pulls = 0;
         loop {

@@ -961,8 +961,8 @@ mod field_name_tests {
 }
 
 #[cfg(any(all(test, feature = "tiforth"), feature = "tiforth-count-test"))]
-pub use physical_builder::JoinTest;
+pub use crate::builder::tiforth::JoinTest;
 #[cfg(any(test, feature = "test-util"))]
-pub use physical_builder::{capture_routes, CapturedRoute};
+pub use crate::builder::tiforth::{capture_routes, CapturedRoute};
 #[cfg(all(test, feature = "tiforth"))]
-pub(crate) use physical_builder::{record_next_rows, run_steps_off_writer};
+pub(crate) use crate::builder::tiforth::{record_next_rows, run_steps_off_writer};

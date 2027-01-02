@@ -1,5 +1,6 @@
 //! Run the shared SQL inputs through the jemalloc server's real session API.
-use super::{GeneralExecuteOutcome, QueryResult, QuerySession};
+use super::{GeneralExecuteOutcome, QuerySession};
+use crate::QueryResult;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, env, fs, io::Write};
@@ -165,7 +166,7 @@ pub(super) fn observe(session: &mut Session, sql: &str, prepared: bool, chunk: u
                         let value = match types.get(index) {
                             Some(ty) => field_value(&field.name, ty),
                             None => {
-                                json!({"name":field.name,"type":ft.code.mysql_type(),"flags":ft.flags,
+                                json!({"name":field.name.as_str(),"type":ft.code.mysql_type(),"flags":ft.flags,
                                 "width":ft.flen.map_or(-1, i64::from),"decimal":ft.decimal.map_or(-1, i64::from),
                                 "charset":ft.collation.charset().name(),"collation":ft.collation.name()})
                             }

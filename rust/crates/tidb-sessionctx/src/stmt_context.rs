@@ -4804,7 +4804,10 @@ impl StmtContext {
             warnings: Arc::clone(&self.warnings),
             cop_warnings: self.cop_warnings.clone(),
         });
-        let held = WarningSinks { warnings: Arc::default(), cop_warnings: WarningCollector::new() };
+        let held = WarningSinks {
+            warnings: Arc::default(),
+            cop_warnings: WarningCollector::new(),
+        };
         self.with_warning_sinks(held, Some(from))
     }
 
@@ -6770,8 +6773,8 @@ impl StmtContext {
     }
 
     /// Installs the current session's process-plan publication cell.
-    #[cfg(test)]
-    fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
         self.handles_mut().process_plan_info = Some(sink);
         self
     }
@@ -9113,6 +9116,10 @@ impl Columns for StmtContext {
     }
 
     fn limits_avg_scale(&self) -> bool {
+        self.tiforth_enabled()
+    }
+
+    fn casts_null_columns(&self) -> bool {
         self.tiforth_enabled()
     }
 

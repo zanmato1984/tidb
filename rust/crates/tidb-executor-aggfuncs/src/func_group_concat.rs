@@ -122,10 +122,12 @@ pub fn report_cut(ctx: &AggFuncUpdateContext, argument: &Expression) -> Result<(
         ctx,
         argument,
         &[],
-        tidb_expr::explain::ExpressionTextStyle::StringWithCtx,
+        tidb_expr::explain::ExpressionTextStyle::StringWithCtx(
+            tidb_expr::explain::RedactionMode::Disabled,
+        ),
     )
     .unwrap_or_default();
-    let error = EvalError::GroupConcatCut(format!("Some rows were cut by GROUPCONCAT({text})"));
+    let error = EvalError::GroupConcatCut(text);
     if !ctx.type_flags().truncate_as_warning() {
         return Err(error);
     }

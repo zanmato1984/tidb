@@ -13,19 +13,18 @@ use tiforth_types::DecimalIntermediateLayout;
 
 /// A UnionAll of a segment as it is lowered: its node, and of each branch the
 /// segment's members, the top one first, and the built native input.
-pub(in crate::driver::physical_builder) struct LoweredUnion<'a> {
-    pub(in crate::driver::physical_builder) plan: &'a PhysicalPlan,
+pub(in crate::builder::tiforth) struct LoweredUnion<'a> {
+    pub(in crate::builder::tiforth) plan: &'a PhysicalPlan,
     #[allow(clippy::type_complexity)]
-    pub(in crate::driver::physical_builder) branches:
-        Vec<(Vec<FragmentMember<'a>>, Box<dyn Executor>)>,
+    pub(in crate::builder::tiforth) branches: Vec<(Vec<FragmentMember<'a>>, Box<dyn Executor>)>,
     /// The workers of the native UnionExec.
-    pub(in crate::driver::physical_builder) concurrency: usize,
+    pub(in crate::builder::tiforth) concurrency: usize,
     /// The tasks that take its rows.
-    pub(in crate::driver::physical_builder) tasks: NonZeroUsize,
+    pub(in crate::builder::tiforth) tasks: NonZeroUsize,
     /// The pages it hands on.
-    pub(in crate::driver::physical_builder) pages: SchemaRef,
+    pub(in crate::builder::tiforth) pages: SchemaRef,
     /// Of the native UnionExec.
-    pub(in crate::driver::physical_builder) meta: ExecutorMeta,
+    pub(in crate::builder::tiforth) meta: BaseExecutorV2,
 }
 
 impl<'a> LoweredUnion<'a> {
@@ -39,7 +38,7 @@ impl<'a> LoweredUnion<'a> {
     pub(super) fn build(
         self,
         scoped: &crate::StmtContext,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         boundary: &Arc<Boundary>,
         mut route: RouteStats,
     ) -> Result<(SegmentUnion, RouteStats), DriverError> {
@@ -75,7 +74,6 @@ impl<'a> LoweredUnion<'a> {
             statement: scoped.statement_memory(),
             tracker: None,
             required: Arc::default(),
-            read_charge: Arc::default(),
             opened: false,
         };
         Ok((union, route))
@@ -128,8 +126,6 @@ pub(super) struct SegmentUnion {
     /// As `SegmentJoin::required`; a worker fills its own chunk, whatever
     /// the parent asks for.
     pub(super) required: Arc<AtomicUsize>,
-    /// The rows read that its next handoff counts as its input.
-    pub(super) read_charge: Arc<ReadCharge>,
     opened: bool,
 }
 
@@ -159,7 +155,7 @@ impl SegmentUnion {
                 open: Some(open), ..
             } = branch
             {
-                open.members.begin_next(InputMeter::uncounted());
+                open.members.begin_next();
             }
         }
     }
@@ -170,13 +166,6 @@ impl SegmentUnion {
         let tracker = self.tracker.clone().ok_or_else(not_open)?;
         let memory = tidb_tiforth_statement::bind_page_on(&self.statement, tracker)
             .map_err(|error| diagnostic(&self.statement, error))?;
-        self.read_charge = Arc::default();
-        // As `ChargedRows::FirstPage`: the first Next returns with the first
-        // chunk, and no other Next has the workers' reads in its input.
-        let rows = Arc::new(BranchRows {
-            charge: self.read_charge.clone(),
-            charged: ChargedRows::FirstPage(AtomicBool::new(false)),
-        });
         let mut feed = UnionFeed {
             branches: Vec::with_capacity(self.branches.len()),
             meters: Vec::new(),
@@ -192,7 +181,6 @@ impl SegmentUnion {
                         reader: reader.clone(),
                         id: self.id,
                         pages: self.pages.clone(),
-                        rows: rows.clone(),
                     };
                     (reader, Vec::new())
                 }
@@ -202,7 +190,6 @@ impl SegmentUnion {
                     pipes.push(Arc::new(BranchPages {
                         schema: self.pages.clone(),
                         written: written.clone(),
-                        rows: rows.clone(),
                         memory: memory.clone(),
                     }));
                     feed.failures.push(open.members.failure());
@@ -270,18 +257,6 @@ impl BranchReader {
     }
 }
 
-/// The rows the branches hand on, as the union's input.
-struct BranchRows {
-    charge: Arc<ReadCharge>,
-    charged: ChargedRows,
-}
-
-impl BranchRows {
-    fn count(&self, rows: usize) {
-        self.charge.add(self.charged.of(rows), 0);
-    }
-}
-
 /// The pipe over the top member of a branch: its pages as those of the
 /// union, of the same columns. A computed DECIMAL, or one of another layout,
 /// becomes the words of the cell its native executor would write.
@@ -289,7 +264,6 @@ struct BranchPages {
     schema: SchemaRef,
     /// The columns that are written as such cells.
     written: Arc<[bool]>,
-    rows: Arc<BranchRows>,
     memory: HostMemory,
 }
 
@@ -305,7 +279,6 @@ impl PipeOperator<TiForthTypes> for BranchPages {
         input: Option<Batch>,
     ) -> Result<OpOutput<Batch>, ArrowError> {
         let input = input.ok_or_else(|| ArrowError::host("a union branch pipe has no input"))?;
-        self.rows.count(input.len());
         let own = self.schema.fields().iter().map(|field| field.data_type());
         let read = input.page().schema_ref().fields().iter();
         if !self.written.contains(&true) && read.map(|field| field.data_type()).eq(own) {
@@ -348,7 +321,6 @@ enum BranchChild {
         /// The union's.
         id: i32,
         pages: SchemaRef,
-        rows: Arc<BranchRows>,
     },
     Members(SideRead),
 }
@@ -379,23 +351,13 @@ impl BranchRead {
 
 impl NativeRead for BranchRead {
     fn read(&mut self) -> Result<Option<Page>, ExecError> {
-        self.read_for(0)
-    }
-
-    fn read_for(&mut self, task: usize) -> Result<Option<Page>, ExecError> {
         check(&self.scope.statement)?;
         self.scope.outlet.check_producer()?;
         let page = match &self.child {
-            BranchChild::Native {
-                reader,
-                id,
-                pages,
-                rows,
-            } => {
-                let page = lock(reader).read(*id, pages, &self.memory, &self.scope)?;
-                page.inspect(|page| rows.count(page.num_rows()))
+            BranchChild::Native { reader, id, pages } => {
+                lock(reader).read(*id, pages, &self.memory, &self.scope)?
             }
-            BranchChild::Members(read) => read.read(task, None)?,
+            BranchChild::Members(read) => read.read(None)?,
         };
         if page.is_none() {
             self.take_next();

@@ -15,6 +15,7 @@ jemalloc = ["dep:tikv-jemalloc-sys"]
 test-util = ["tidb-memory/test-util"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-variable = { path = "../tidb-variable" }
 tiforth-memory = { path = "../../../../tiforth/crates/tiforth-memory" }

@@ -10,8 +10,8 @@ use super::tiforth_sql_projection::tiforth_sql_push::has_spare_memory;
 use super::*;
 use arrow_schema::ArrowError;
 use std::io::{self, Read};
-use std::sync::Mutex;
 use tidb_chunk::row::Row;
+use tidb_goruntime::sync::Mutex;
 use tidb_memory::Tracker;
 use tidb_tiforth_statement::{retain_bytes_on, RetainedBytes};
 use tiforth_memory::{MemoryError, SiteId};
@@ -45,7 +45,7 @@ struct Spare {
     wanted: bool,
 }
 
-fn lock(spare: &Mutex<Spare>) -> std::sync::MutexGuard<'_, Spare> {
+fn lock(spare: &Mutex<Spare>) -> tidb_goruntime::sync::MutexGuard<'_, Spare> {
     spare
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -214,7 +214,9 @@ pub(super) fn append_runs(rows: &HostRows, output: &mut Chunk) {
                 let chunk = run.chunk.expect("a row of the host");
                 let (first, count) = (run.first as usize, run.count as usize);
                 let chunk = &chunks[chunk as usize].chunk;
-                output.append_partial_range_from(0, chunk, first, first + count);
+                for column in 0..chunk.num_cols() {
+                    output.append_column_range_from(column, chunk, column, first, first + count);
+                }
             }
         }
         RowMap::Indexed { .. } => {

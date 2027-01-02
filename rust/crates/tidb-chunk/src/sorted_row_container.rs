@@ -278,10 +278,11 @@ mod tests {
 
     use tidb_datatype::FieldTypeCode;
 
-    use tidb_memory::ActionOnExceed;
+    use tidb_memory::{ActionOnExceed, ArcAction};
 
     use super::*;
     use crate::compare::get_compare_func;
+    use crate::row_container::tests::CountingFallback;
     use crate::test_temp_storage::{isolated_storage, storage};
     use tidb_spill_storage::SpillEncryptionMethod;
     use tidb_sqlkiller::KillSignal;
@@ -644,8 +645,8 @@ mod tests {
 
     /// #45: the sorted container's spill sorts first (the pre-spill hook,
     /// inside `Spilling`). Neither that, the reset of the spilled container
-    /// nor a close consumes memory: see the plain container's
-    /// `spilling_resetting_disk_and_closing_never_consume_memory`.
+    /// nor a close consumes memory, which could run an action that waits for
+    /// the spill to end.
     #[test]
     fn sort_and_spill_reset_and_close_never_consume_memory() {
         let statement_tracker = Tracker::new(-1, -1);
@@ -667,13 +668,13 @@ mod tests {
         };
 
         let mut rows = filled();
-        rows.mem_tracker().consume(1);
+        rows.mem_tracker().consume(1).unwrap();
         assert_eq!(
             counting.calls.load(SeqCst),
             1,
             "a positive consume above quota counts"
         );
-        rows.mem_tracker().consume(-1);
+        rows.mem_tracker().consume(-1).unwrap();
         rows.spill_to_disk();
         assert!(rows.already_spilled());
         assert_eq!(
@@ -689,6 +690,8 @@ mod tests {
             "the reset of a spilled container consumed memory"
         );
         rows.close();
+        // As in Go, a reset forgets the row pointers but not their charge.
+        let after_reset = statement_tracker.bytes_consumed();
 
         for spill in [false, true] {
             let mut rows = filled();
@@ -704,6 +707,6 @@ mod tests {
                 "the close (spilled: {spill}) consumed memory"
             );
         }
-        assert_eq!(statement_tracker.bytes_consumed(), 0);
+        assert_eq!(statement_tracker.bytes_consumed(), after_reset);
     }
 }

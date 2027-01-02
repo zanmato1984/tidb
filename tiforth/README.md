@@ -1,6 +1,6 @@
 # TiForth adapter for Rust TiDB
 
-This branch is Rust TiDB `9100a7caf2eda512ea67c0330ef48f5759337752` plus one
+This branch is Rust TiDB `8ab30949458628c4a7313125c6e9ff03c1d51138` plus one
 commit that holds the whole TiForth host adapter as ordinary source. TiForth
 (<https://github.com/zanmato1984/tiforth>) pins this branch's commit in
 `tests/host-parity/pins.json` and runs its Rust TiDB host tests against it.

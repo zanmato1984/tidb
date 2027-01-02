@@ -568,7 +568,9 @@ impl SessionMemory {
                 retained: OnceLock::new(),
             }),
             tiforth: TiForthSettings {
-                enabled: tidb_config::config_tree::config::get_global_config().tiforth_enabled.clone(),
+                enabled: tidb_config::config_tree::config::get_global_config()
+                    .tiforth_enabled
+                    .clone(),
                 log_quota: (!arbitrated && oom_action == OomAction::Log)
                     .then(|| self.roots.session.get_bytes_limit()),
             },

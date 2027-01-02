@@ -21,7 +21,7 @@
 //! Each test installs the process loggers over its own files; nextest runs
 //! every test in its own process, so they do not share them.
 
-use crate::tests_support::{one, row_text};
+use crate::tests_support::{one, ran_natively, row_text};
 use crate::Session;
 
 /// A fresh directory holding this test's log files.
@@ -675,6 +675,10 @@ fn a_string_extremum_projection_peaks_like_gos_ping_pong() {
 /// 28230).
 #[test]
 fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
+    // Go's own chunks and groups, which only the native operators lay out.
+    if ran_natively("tests_slow_log::an_index_lookups_partial_aggregate_request_peaks_like_go") {
+        return;
+    }
     // Byte counts pinned from Go's classic kernel: NextGen keys carry the
     // keyspace prefix, so every buffered key is four bytes longer.
     if tidb_config_kerneltype::is_next_gen() {
@@ -728,6 +732,10 @@ fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
 /// table at id 129, Go master's first user table).
 #[test]
 fn a_global_index_lookup_peaks_like_go() {
+    // Go's own chunks and groups, which only the native operators lay out.
+    if ran_natively("tests_slow_log::a_global_index_lookup_peaks_like_go") {
+        return;
+    }
     // Byte counts pinned from Go's classic kernel: NextGen keys carry the
     // keyspace prefix, so every buffered key is four bytes longer.
     if tidb_config_kerneltype::is_next_gen() {

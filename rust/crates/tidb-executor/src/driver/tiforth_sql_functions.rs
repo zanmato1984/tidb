@@ -1,18 +1,17 @@
-//! Install Rust TiDB's SQL resolvers and the state supplied at Projection open.
-use std::sync::{Arc, Mutex};
+//! The functions Rust TiDB evaluates for TiForth, and the state supplied at Projection open.
+use std::sync::LazyLock;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_expr::{
     scalar_function::ScalarFunction,
     tiforth_scalar::{self, NativeScalar, NativeScalarError},
     EvalErrorSql,
 };
-use tidb_exprctx::Columns;
-use tidb_sessionctx::{advisory_lock_state::AdvisoryLockError, AdvisoryLockAcknowledgement};
 use tiforth_functions::scalar::{
     BindingRequest, BoundCall, Determinism, FunctionRequirements, KernelError, RegisteredScalar,
-    RegistryError, RowCallProgress, Scalar, ScalarCallAcknowledgement, ScalarCallCompletion,
-    ScalarCallContext, ScalarCallFuture, SessionCapabilities, SessionEffect,
+    RegistryError, Scalar, ScalarCallContext, SessionCapabilities, SessionEffect,
 };
+use tiforth_host_binding::HostBinding;
 
 const VARIABLES: SessionCapabilities = SessionCapabilities::service(0);
 const LAST_ID: SessionCapabilities = SessionCapabilities::service(1);
@@ -20,21 +19,16 @@ const LOCKS: SessionCapabilities = SessionCapabilities::service(2);
 
 pub(super) type NativeFunctionContext = tiforth_scalar::NativeFunctionContext<crate::StmtContext>;
 
-pub(super) fn install() {
-    tidb_expr::tiforth_binding::install_functions(|registry| {
+/// TiForth's own functions and [`NativeScalar`]s, which Rust TiDB evaluates.
+pub(in crate::builder::tiforth) static FUNCTIONS: LazyLock<HostBinding> = LazyLock::new(|| {
+    tidb_expr::tiforth_binding::with_functions(|registry| {
         for kind in NativeScalar::ALL {
-            registry
-                .register_resolver(kind.name(), move |request| bind(kind, request))
-                .expect("each native resolved signature is registered once");
+            registry.register_resolver(kind.name(), move |request| bind(kind, request))?;
         }
-    });
-}
-
-#[test]
-fn the_planner_registry_is_installed_once_across_executor_callers() {
-    install();
-    tidb_expr::tiforth_binding::install_functions(|_| panic!("duplicate resolver installation"));
-}
+        Ok(())
+    })
+    .expect("each native resolved signature is registered once")
+});
 
 fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, RegistryError> {
     use NativeScalar::*;
@@ -60,13 +54,13 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
             FunctionRequirements::default(),
             move |args, _, _| tiforth_scalar::crc32(args.next().ok_or(KernelError::Arity)?, result),
         ),
-        PreviousLastId | SetLastId | AdvisoryAccess => {
+        PreviousLastId | SetLastId | AdvisoryLock => {
             let function = function()?;
-            let (needs, order) = match kind {
-                AdvisoryAccess => (LOCKS, OutputMajor),
-                _ => (LAST_ID, OutputMajor),
+            let needs = match kind {
+                AdvisoryLock => LOCKS,
+                _ => LAST_ID,
             };
-            let requirements = FunctionRequirements::new(needs, order, false);
+            let requirements = FunctionRequirements::new(needs, OutputMajor, false);
             RegisteredScalar::synchronous(
                 Determinism::MayVary,
                 arguments,
@@ -132,19 +126,6 @@ fn bind(kind: NativeScalar, request: &BindingRequest<'_>) -> Result<BoundCall, R
             .and_then(RegisteredScalar::null_propagating)
             .map(RegisteredScalar::with_every_digit)
         }
-        AdvisoryAcquire => {
-            let function = function()?;
-            let requirements = FunctionRequirements::new(LOCKS, OutputMajor, true);
-            RegisteredScalar::resumable(
-                Determinism::MayVary,
-                arguments,
-                result,
-                requirements,
-                move |args, _, context| {
-                    start_lock(state(context)?, &function, args).map(RowCallProgress::Pending)
-                },
-            )
-        }
     }
     .map_err(|_| unsupported())?;
     Ok(registered.into())
@@ -164,42 +145,12 @@ fn state<'call>(
         .ok_or(KernelError::MissingStatementContext)
 }
 
-struct LockLease {
-    native: AdvisoryLockAcknowledgement,
-    error: Arc<Mutex<Option<tidb_terror::MysqlError>>>,
-}
-
 fn native_error(
     error: tidb_exprctx::EvalError,
     slot: &Mutex<Option<tidb_terror::MysqlError>>,
 ) -> KernelError {
     *slot.lock().unwrap() = Some(error.to_mysql_error());
     KernelError::DiagnosticSink
-}
-
-impl ScalarCallAcknowledgement for LockLease {
-    fn accept(self: Box<Self>) -> Result<(), KernelError> {
-        let Self { native, error } = *self;
-        native.accept().map_err(|failure| {
-            failure
-                .into_eval_error()
-                .map_or(KernelError::TypeMismatch, |failure| {
-                    native_error(failure, &error)
-                })
-        })?;
-        Ok(())
-    }
-}
-
-fn lock_failure(
-    failure: AdvisoryLockError,
-    error: &Mutex<Option<tidb_terror::MysqlError>>,
-) -> ScalarCallCompletion {
-    let value = failure.into_eval_error().map_or_else(
-        || Ok(Scalar::I64(Some(0))),
-        |failure| Err(native_error(failure, error)),
-    );
-    ScalarCallCompletion::new(value, Vec::new())
 }
 
 pub(super) fn capabilities(ctx: &crate::StmtContext) -> SessionCapabilities {
@@ -216,29 +167,3 @@ fn map_error(host: &NativeFunctionContext, error: NativeScalarError) -> KernelEr
         NativeScalarError::Native(error) => native_error(error, &host.error),
     }
 }
-
-fn start_lock<'a>(
-    host: &mut NativeFunctionContext,
-    function: &ScalarFunction,
-    arguments: &mut dyn Iterator<Item = Scalar<'a>>,
-) -> Result<ScalarCallFuture, KernelError> {
-    let (name, timeout) = tiforth_scalar::advisory_arguments(function, arguments, &host.ctx)
-        .map_err(|error| map_error(host, error))?;
-    let wait = host.ctx.start_advisory_lock(name, timeout);
-    let error = host.error.clone();
-    Ok(Box::pin(async move {
-        let permit = match wait {
-            Ok(wait) => wait.await,
-            Err(failure) => Err(failure),
-        };
-        match permit {
-            Ok(native) => ScalarCallCompletion::new(Ok(Scalar::I64(Some(1))), Vec::new())
-                .with_acknowledgement(Box::new(LockLease { native, error })),
-            Err(failure) => lock_failure(failure, &error),
-        }
-    }))
-}
-
-#[cfg(test)]
-#[path = "shared_wait_contexts.rs"]
-mod shared_wait_contexts;

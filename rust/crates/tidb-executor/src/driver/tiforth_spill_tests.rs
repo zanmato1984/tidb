@@ -4,7 +4,7 @@ use arrow_schema::{DataType, Field, Schema};
 use futures::executor::block_on;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorageSpec};
 use tidb_vardef::OomAction;
-use tidb_variable::mem_quota::SPILL_BUFFER_BUDGET_BYTES;
+use tidb_variable::tiforth_account::SPILL_BUFFER_BUDGET_BYTES;
 use tiforth_memory::ScalarLayout;
 
 use std::cell::RefCell;
@@ -523,8 +523,8 @@ fn native_spill_drops_a_queued_append_and_discards_the_healthy_tail_after_cancel
         assert!(storage.global_tracker().bytes_consumed() > 0);
         let observer = observe_unsealed_file(&dir);
 
-        let (started_tx, started_rx) = crossbeam_channel::bounded(2);
-        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+        let (started_tx, started_rx) = tidb_goruntime::chan::bounded(2);
+        let (release_tx, release_rx) = tidb_goruntime::chan::bounded::<()>(0);
         for _ in 0..2 {
             let started = started_tx.clone();
             let release = release_rx.clone();

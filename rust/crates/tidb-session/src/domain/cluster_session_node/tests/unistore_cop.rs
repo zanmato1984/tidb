@@ -198,6 +198,7 @@ mod lockstats;
 mod masking_policy;
 mod masking_policy_ddl;
 mod masking_policy_diagnostics;
+mod masking_policy_identity;
 mod masking_policy_projection;
 mod masking_policy_restrict;
 mod materialized_view;
@@ -5961,15 +5962,17 @@ fn trace_records_go_statement_path_regions() {
         expected
     };
 
-    // TiForth runs the StreamAgg and the Limit below it as one executor, the
-    // StreamAgg's.
+    // TiForth runs the MaxOneRow, the StreamAgg and the Limit as one executor,
+    // the MaxOneRow's.
     let reads: &[&str] = if tidb_config::config_tree::config::global_tiforth_enabled() {
-        &["  │ │     │ └─*executor.IndexReaderExecutor.Next"]
+        &["  │ │     └─*executor.IndexReaderExecutor.Next"]
     } else {
         &[
+            "  │ │     ├─*aggregate.StreamAggExec.Next",
             "  │ │     │ ├─*executor.LimitExec.Next",
             "  │ │     │ │ └─*executor.IndexReaderExecutor.Next",
             "  │ │     │ └─*executor.LimitExec.Next",
+            "  │ │     └─*aggregate.StreamAggExec.Next",
         ]
     };
     let subquery = [
@@ -5981,10 +5984,8 @@ fn trace_records_go_statement_path_regions() {
         "  │ │ └─executor.EvalSubQuery",
         "  │ │   ├─distsql.Select",
         "  │ │   └─*executor.MaxOneRowExec.Next",
-        "  │ │     ├─*aggregate.StreamAggExec.Next",
     ];
     let statement = [
-        "  │ │     └─*aggregate.StreamAggExec.Next",
         "  │ └─session.runStmt",
         "  │   └─TableReaderExecutor.Open",
         "  │     └─distsql.Select",

@@ -6,7 +6,7 @@
 //! takes it as it is when it needs it (`Outlet::reopen`): no task holds rows back.
 
 use super::*;
-use crate::driver::physical_builder::tiforth_host_rows::append_column;
+use crate::builder::tiforth::tiforth_host_rows::append_column;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -26,7 +26,7 @@ const CHUNKS: usize = 2;
 /// Whether `rows`, of a chunk of `max_chunk_size` rows or fewer, are better copied
 /// at once than kept as rows of their input's chunks: a page of few rows holds as
 /// many of those as a full one.
-pub(in crate::driver::physical_builder) fn few_rows(rows: usize, max_chunk_size: usize) -> bool {
+pub(in crate::builder::tiforth) fn few_rows(rows: usize, max_chunk_size: usize) -> bool {
     2 * rows < max_chunk_size
 }
 
@@ -92,7 +92,7 @@ impl Delivery {
 
 /// Of a run whose tasks may write their rows. They hand over pages until the
 /// writer finds that it falls behind.
-pub(in crate::driver::physical_builder) struct LaneWriter {
+pub(in crate::builder::tiforth) struct LaneWriter {
     schema: SchemaRef,
     computed: Vec<bool>,
     types: Vec<FieldType>,
@@ -118,12 +118,12 @@ pub(in crate::driver::physical_builder) struct LaneWriter {
 /// What the pages of a join do not have, because its inputs keep it in their
 /// chunks (`PlannedJoin::kept`).
 #[derive(Clone)]
-pub(in crate::driver::physical_builder) struct KeptOutput {
+pub(in crate::builder::tiforth) struct KeptOutput {
     /// For each source of the pages' host rows the output and the input column of
     /// what it has.
-    pub(in crate::driver::physical_builder) sources: Vec<Vec<(usize, usize)>>,
+    pub(in crate::builder::tiforth) sources: Vec<Vec<(usize, usize)>>,
     /// The outputs that the pages have.
-    pub(in crate::driver::physical_builder) read: Vec<usize>,
+    pub(in crate::builder::tiforth) read: Vec<usize>,
 }
 
 /// How the rows of such a join are written: the kept columns, those of each source
@@ -145,13 +145,13 @@ struct KeptWriter {
 thread_local! {
     /// How often this thread took rows of joins that keep columns: written by
     /// their tasks, and as pages.
-    pub(in crate::driver::physical_builder) static HANDED_UP: std::cell::Cell<[usize; 2]> =
+    pub(in crate::builder::tiforth) static HANDED_UP: std::cell::Cell<[usize; 2]> =
         const { std::cell::Cell::new([0; 2]) };
 }
 
 /// How often a task wrote rows behind those of an earlier page, in all tests.
 #[cfg(test)]
-pub(in crate::driver::physical_builder) static REOPENED: AtomicUsize = AtomicUsize::new(0);
+pub(in crate::builder::tiforth) static REOPENED: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -162,7 +162,7 @@ thread_local! {
 /// own. How many pages share a chunk, and so how many Nexts take the rows, otherwise
 /// depends on when the writer takes it.
 #[cfg(test)]
-pub(in crate::driver::physical_builder) fn page_by_page<T>(test: impl FnOnce() -> T) -> T {
+pub(in crate::builder::tiforth) fn page_by_page<T>(test: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -208,7 +208,7 @@ pub(super) struct Written {
 
 impl LaneWriter {
     /// For a segment whose columns are `computed` or handed on.
-    pub(in crate::driver::physical_builder) fn new(
+    pub(in crate::builder::tiforth) fn new(
         (schema, computed): (&SchemaRef, &[bool]),
         types: &[FieldType],
         max_chunk_size: usize,
@@ -234,7 +234,7 @@ impl LaneWriter {
     }
 
     /// For a join whose inputs keep what `kept` says.
-    pub(in crate::driver::physical_builder) fn keeping(mut self, kept: &KeptOutput) -> Self {
+    pub(in crate::builder::tiforth) fn keeping(mut self, kept: &KeptOutput) -> Self {
         let KeptOutput { sources, read } = kept;
         let outputs = sources.iter().flatten().map(|(output, _)| *output);
         let order: Vec<usize> = outputs.chain(read.iter().copied()).collect();
@@ -386,7 +386,7 @@ impl LaneWriter {
     pub(super) fn release_spare(&self) {
         let spare = std::mem::take(&mut *lock(&self.spare));
         self.tracker
-            .consume(-spare.iter().map(|(_, held)| held).sum::<i64>());
+            .release(spare.iter().map(|(_, held)| held).sum());
     }
 }
 
@@ -438,8 +438,9 @@ impl Written {
             Err(_) => chunk.truncate_to(self.rows),
         }
         let held = std::mem::replace(&mut self.charged, chunk.memory_usage());
-        writer.tracker.consume(self.charged - held);
-        written
+        let charged = writer.tracker.consume(self.charged - held);
+        written?;
+        Ok(charged?)
     }
 
     /// Its rows `rows` go to `req`: all of them into an empty one by its
@@ -469,7 +470,7 @@ impl Drop for Written {
         chunk.reset();
         // Of the columns that `hand_up` got for its own.
         let held = chunk.memory_usage();
-        self.writer.tracker.consume(held - self.charged);
+        self.writer.tracker.release(self.charged - held);
         lock(&self.writer.spare).push((chunk, held));
     }
 }

@@ -18,7 +18,7 @@
 
 use super::host_run::{HostError, StepTasks};
 use super::*;
-use crate::driver::physical_builder::tiforth_sql_projection::overlap::PAYS;
+use crate::builder::tiforth::tiforth_sql_projection::overlap::PAYS;
 use broken_pipeline::{
     OpOutput, SharedResumer, SharedSourceOp, SourceOperator, TaskContext, TaskGroup, ThreadId,
 };
@@ -415,7 +415,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(in crate::driver::physical_builder) mod tests {
+pub(in crate::builder::tiforth) mod tests {
     use super::*;
 
     /// The numbers, from 1, of the pages after which the join changes.
@@ -423,15 +423,15 @@ pub(in crate::driver::physical_builder) mod tests {
 
     /// How often a task rested, and was woken by the last one at the end of the
     /// input, in all tests.
-    pub(in crate::driver::physical_builder) static RESTED: AtomicUsize = AtomicUsize::new(0);
-    pub(in crate::driver::physical_builder) static WOKEN_LAST: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::builder::tiforth) static RESTED: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::builder::tiforth) static WOKEN_LAST: AtomicUsize = AtomicUsize::new(0);
 
     /// How often a join had more rows after its probe side.
-    pub(in crate::driver::physical_builder) static WENT_AHEAD: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::builder::tiforth) static WENT_AHEAD: AtomicUsize = AtomicUsize::new(0);
 
     /// Runs `test`, on whose thread the probes of joins start with one task or
     /// `all`, and change from one to all and back after the pages of `changes`.
-    pub(in crate::driver::physical_builder) fn changing_at<T>(
+    pub(in crate::builder::tiforth) fn changing_at<T>(
         all: bool,
         changes: Changes,
         test: impl FnOnce() -> T,

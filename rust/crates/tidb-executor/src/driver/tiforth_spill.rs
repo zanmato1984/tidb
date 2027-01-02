@@ -7,14 +7,15 @@ use std::num::NonZeroU64;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use tidb_goruntime::sync::{Condvar, Mutex};
 
 use arrow_schema::ArrowError;
-use crossbeam_channel::{unbounded, Sender};
 use futures::channel::oneshot;
 use tidb_chunk::chunk_in_disk::DiskError;
 use tidb_chunk::chunk_util::{DiskFileReaderWriter, SealedDiskFile, SealedDiskReader};
+use tidb_goruntime::chan::{unbounded, Sender};
 use tidb_memory::LABEL_FOR_CHUNK_DATA_IN_DISK_BY_CHUNKS;
 use tidb_spill_storage::SpillStorage;
 use tidb_tiforth_statement::{retain_bytes, RetainedBytes};
@@ -42,13 +43,19 @@ fn queue(threads: usize, name: &'static str) -> Sender<Job> {
     let (send, recv) = unbounded::<Job>();
     for _ in 0..threads {
         let recv = recv.clone();
-        tidb_goruntime::worker_pool::spawn_lane_detached(name, move || {
+        // Threads of their own, not goroutines: these outlive every statement,
+        // and a job blocks its thread on the file.
+        let run = move || {
             for job in recv {
                 // Unwind drops the operation's completion and local state
                 // before the lane accepts its next job.
                 let _ = catch_unwind(AssertUnwindSafe(job));
             }
-        });
+        };
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(run)
+            .expect("spawn a native spill thread");
     }
     send
 }
@@ -192,10 +199,10 @@ impl Origin {
 }
 
 /// A spill binding for one operator and its original statement.
-pub(in crate::driver) struct NativeSpill(Arc<Origin>);
+pub(in crate::builder::tiforth) struct NativeSpill(Arc<Origin>);
 
 impl NativeSpill {
-    pub(in crate::driver) fn new(statement: &crate::StatementMemory, id: i64) -> Self {
+    pub(in crate::builder::tiforth) fn new(statement: &crate::StatementMemory, id: i64) -> Self {
         // Use the same server-owned or lazy standalone storage as the native executor.
         let storage = statement.spill_storage();
         // Reopens share one tracker, and so its peak.
@@ -221,7 +228,7 @@ impl NativeSpill {
     /// Native executor Close, after dropping the pull graph, can wait for
     /// the actual files to be gone before native statement teardown detaches
     /// its disk root. This method is never called from the BP callbacks.
-    pub(in crate::driver) fn drain(&self) {
+    pub(in crate::builder::tiforth) fn drain(&self) {
         #[cfg(debug_assertions)]
         self.drain_with_timeout(std::time::Duration::from_secs(10));
         #[cfg(not(debug_assertions))]
@@ -252,7 +259,7 @@ impl NativeSpill {
         }
     }
 
-    pub(in crate::driver) fn stats(&self) -> (usize, usize, i64, i64) {
+    pub(in crate::builder::tiforth) fn stats(&self) -> (usize, usize, i64, i64) {
         (
             self.0.writes.load(Relaxed),
             self.0.reads.load(Relaxed),
@@ -300,7 +307,7 @@ impl Drop for Live {
 
 struct Charge {
     tracker: Arc<tidb_disk::Tracker>,
-    account: Arc<tidb_variable::mem_quota::TiForthStatementAccount>,
+    account: Arc<tidb_variable::tiforth_account::TiForthStatementAccount>,
     bytes: i64,
 }
 

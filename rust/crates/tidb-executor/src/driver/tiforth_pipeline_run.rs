@@ -5,9 +5,10 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::{pin, Pin};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
+use tidb_goruntime::sync::Mutex;
 
 use broken_pipeline::{
     compile, CompileError, Pipeline, PipelineExec, PipelineTypes, Pipelinexe, SharedAwaiter,

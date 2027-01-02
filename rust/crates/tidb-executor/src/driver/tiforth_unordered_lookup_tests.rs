@@ -26,7 +26,7 @@ fn fixture() -> Fixture {
         "INSERT INTO t VALUES (13,30,13,13),(14,30,14,14),(15,40,15,15),(16,NULL,16,16)".to_owned(),
     ] {
         let ctx = fixture.ctx(SINGLE, Fixture::memory(false));
-        crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     }
     fixture
 }
@@ -118,7 +118,7 @@ fn ended(fixture: &Fixture, Case { sql, key, .. }: Case, concurrency: f64, at: A
             At::Error(at) if at == read => return Err(ExecError::internal("this read fails")),
             At::Panic(at) if at == read => panic!("this read panics"),
             At::Quota(at) if at == read && !charged.swap(true, SeqCst) => {
-                of_hook.stmt_tracker().consume(2 << 30);
+                of_hook.stmt_tracker().consume(2 << 30).unwrap();
             }
             _ => {}
         }
@@ -143,7 +143,7 @@ fn ended(fixture: &Fixture, Case { sql, key, .. }: Case, concurrency: f64, at: A
     assert_eq!(lookups.unclosed(), 0, "{case}: a lookup is not closed");
     drop(executor);
     if quota.load(SeqCst) {
-        memory.stmt_tracker().consume(-(2 << 30));
+        memory.stmt_tracker().consume(-(2 << 30)).unwrap();
     }
     let plan = fixture.physical(sql, &ctx).1;
     let reader = index_join_inner(&plan).and_then(inner_reader);
@@ -305,7 +305,7 @@ fn keyless() -> Fixture {
         rows.collect::<Vec<_>>().join(",")
     );
     let ctx = fixture.ctx(SINGLE, Fixture::memory(false));
-    crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+    crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     fixture
 }
 
@@ -452,7 +452,7 @@ fn with_nulls() -> Fixture {
         "INSERT INTO m VALUES (900,NULL,0,1900),(901,NULL,1,1901),(902,NULL,2,1902)",
         "INSERT INTO t VALUES (17,NULL,17,17)",
     ] {
-        crate::run_insert_on(insert, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(insert, &mut fixture.catalog, &ctx).unwrap();
     }
     fixture
 }

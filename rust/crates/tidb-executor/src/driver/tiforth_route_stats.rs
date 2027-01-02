@@ -20,37 +20,33 @@
 //! receipt is recorded, its close record (`tiforth_routes::Closes`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tidb_goruntime::sync::Mutex;
 
 use arrow_array::RecordBatch;
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::FieldType;
 #[cfg(test)]
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_execdetails::runtime_stats::{ExecutorRuntimeStats, ExecutorRuntimeStatsSource};
 use tidb_executor_internal_exec::Executor;
-use tidb_expr::schema::Schema;
 
 use super::tiforth_routes::Closes;
-use super::BuildState;
+use super::ExecutorBuilder;
+use tidb_executor_internal_exec::BaseExecutorV2;
 
-impl BuildState {
-    /// Go `RuntimeStatsColl.GetBasicRuntimeStats(id, true)` for a plan id a
-    /// TiForth route covers, as `meter` takes it for a built executor;
-    /// `None` when the statement collects no runtime stats.
-    pub(super) fn covered_stats(&self, plan_id: i32) -> Option<Arc<dyn ExecutorRuntimeStats>> {
-        if plan_id <= 0 || self.untraced {
-            return None;
-        }
-        self.executor_runtime_stats_source
-            .as_ref()
-            .and_then(|source| source.for_executor(i64::from(plan_id)))
-    }
-
-    /// [`Self::covered_stats`] of an id a route runs as a segment.
+impl ExecutorBuilder<'_> {
+    /// Go `RuntimeStatsColl.GetBasicRuntimeStats(id, true)` of a plan id that a
+    /// TiForth route runs as a segment, as `meter` takes it for a built
+    /// executor; `None` when the statement collects no runtime stats.
     pub(super) fn segment_stats(&self, plan_id: i32) -> Option<Arc<SegmentStats>> {
-        self.covered_stats(plan_id).map(SegmentStats::of)
+        let source = self
+            .ctx
+            .executor_runtime_stats_source()
+            .filter(|_| plan_id > 0)?;
+        source
+            .for_executor(i64::from(plan_id))
+            .map(SegmentStats::of)
     }
 }
 
@@ -365,24 +361,21 @@ impl RouteStats {
         self
     }
 
-    /// Go `ProjectionExec.Close` registers `Concurrency` (`OFF` for the
-    /// serial path) as the native Projection at `plan_id` with `workers`
-    /// workers would (`native_projection_from_child`), but not one that an
-    /// index join's inner worker builds for each task.
-    pub(super) fn projection_concurrency(
+    /// Go `ProjectionExec.Close` and `ExpandExec.Close` register `Concurrency`
+    /// (`OFF` for the serial path, an Expand's only one) as the native operator
+    /// at `plan_id` with `workers` workers would. One that an index join's inner
+    /// worker builds for each task has none.
+    pub(super) fn concurrency(
         mut self,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         plan_id: i32,
         workers: usize,
     ) -> Self {
-        if !state.untraced && !state.above_task_input.contains(&plan_id) {
-            self.concurrency.extend(
-                state
-                    .executor_runtime_stats_source
-                    .clone()
-                    .map(|source| (source, i64::from(plan_id), workers)),
-            );
-        }
+        let inner = state.tiforth.above_task_input.contains(&plan_id);
+        let workers = if inner { 0 } else { workers };
+        let source = state.ctx.executor_runtime_stats_source().cloned();
+        self.concurrency
+            .extend(source.map(|source| (source, i64::from(plan_id), workers)));
         self
     }
 
@@ -396,18 +389,16 @@ impl RouteStats {
     /// keys) are the native ones, each with no task and no time.
     pub(super) fn hash_agg_workers(
         mut self,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         plan_id: i32,
         workers: Option<(usize, usize)>,
     ) -> Self {
-        if !state.untraced {
-            self.hash_aggs.extend(workers.and_then(|workers| {
-                state
-                    .executor_runtime_stats_source
-                    .clone()
-                    .map(|source| (source, i64::from(plan_id), workers))
-            }));
-        }
+        let source = state.ctx.executor_runtime_stats_source().cloned();
+        self.hash_aggs.extend(
+            source
+                .zip(workers)
+                .map(|(source, workers)| (source, i64::from(plan_id), workers)),
+        );
         self
     }
 
@@ -416,15 +407,13 @@ impl RouteStats {
     /// last, and writes it as the root's close record.
     pub(super) fn boundary(
         mut self,
-        state: &BuildState,
+        state: &ExecutorBuilder<'_>,
         memory: &crate::StatementMemory,
         plan_id: i32,
         boundary: &Arc<Boundary>,
     ) -> Self {
-        let source = (!state.untraced)
-            .then(|| state.executor_runtime_stats_source.clone())
-            .flatten();
-        let closes = state.decisions.closes(memory, plan_id);
+        let source = state.ctx.executor_runtime_stats_source().cloned();
+        let closes = state.tiforth.decisions.closes(memory, plan_id);
         let stats = source
             .filter(|_| plan_id > 0)
             .map(|source| (source, i64::from(plan_id)));
@@ -486,12 +475,6 @@ impl RouteStats {
         for (source, plan_id, (partial, final_)) in &self.hash_aggs {
             use tidb_executor_aggregate::stats::HashAggRuntimeStats;
             let stats = HashAggRuntimeStats::new(*partial, *final_);
-            for _ in 0..*partial {
-                drop(stats.partial_worker());
-            }
-            for _ in 0..*final_ {
-                drop(stats.final_worker());
-            }
             // The wall times take an instant: the one `total` before now.
             let since = Instant::now()
                 .checked_sub(total)
@@ -565,36 +548,6 @@ impl Executor for RouteStatsExec {
         result.and(recorded)
     }
 
-    fn schema(&self) -> &Schema {
-        self.child.schema()
-    }
-
-    fn ret_field_types(&self) -> &[FieldType] {
-        self.child.ret_field_types()
-    }
-
-    fn init_cap(&self) -> usize {
-        self.child.init_cap()
-    }
-
-    fn max_chunk_size(&self) -> usize {
-        self.child.max_chunk_size()
-    }
-
-    fn new_chunk(&self) -> Chunk {
-        self.child.new_chunk()
-    }
-
-    fn new_first_chunk(&self) -> Chunk {
-        self.child.new_first_chunk()
-    }
-
-    fn table_access(
-        &mut self,
-    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
-        self.child.table_access()
-    }
-
     fn union_scan_reader(&mut self) -> Option<&mut dyn std::any::Any> {
         self.child.union_scan_reader()
     }
@@ -602,16 +555,22 @@ impl Executor for RouteStatsExec {
     fn agg_tree_input_empty(&self) -> bool {
         self.child.agg_tree_input_empty()
     }
+
+    fn base(&self) -> &BaseExecutorV2 {
+        self.child.base()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_executor_internal_exec::ExecutorMeta;
+    use crate::SessionExtendedInfoSchema;
+    use tidb_datatype::FieldType;
+    use tidb_expr::schema::Schema;
 
     /// A route's output: these pages, of so many rows each, then its end.
     struct Pages {
-        meta: ExecutorMeta,
+        meta: BaseExecutorV2,
         pages: std::collections::VecDeque<usize>,
         // Called before each Next returns: what the segments hand up then.
         handed_up: Box<dyn FnMut(usize) + Send>,
@@ -634,20 +593,9 @@ mod tests {
         fn close(&mut self) -> Result<(), crate::ExecError> {
             Ok(())
         }
-        fn schema(&self) -> &Schema {
-            self.meta.schema()
-        }
-        fn ret_field_types(&self) -> &[FieldType] {
-            self.meta.ret_field_types()
-        }
-        fn init_cap(&self) -> usize {
-            self.meta.init_cap()
-        }
-        fn max_chunk_size(&self) -> usize {
-            self.meta.max_chunk_size()
-        }
-        fn new_chunk(&self) -> Chunk {
-            self.meta.new_chunk()
+
+        fn base(&self) -> &BaseExecutorV2 {
+            &self.meta
         }
     }
 
@@ -670,11 +618,8 @@ mod tests {
     fn a_close_records_an_unfilled_chunk() {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let source: Arc<dyn ExecutorRuntimeStatsSource> = coll.clone();
-        let state = BuildState {
-            executor_runtime_stats_source: Some(source),
-            ..BuildState::default()
-        };
-        let segment = state.segment_stats(5).unwrap();
+        let segment_stats = |id| source.for_executor(id).map(SegmentStats::of);
+        let segment = segment_stats(5).unwrap();
         segment.handed_up(1, 32);
         segment.route_next(Duration::ZERO);
         segment.handed_up(0, 3);
@@ -695,22 +640,25 @@ mod tests {
     fn covered_ids_record_their_pages() {
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let source: Arc<dyn ExecutorRuntimeStatsSource> = coll.clone();
-        let state = BuildState {
-            executor_runtime_stats_source: Some(source),
-            ..BuildState::default()
-        };
-        let (selection, agg) = (state.segment_stats(5), state.segment_stats(6));
+        let (catalog, ctx) = (
+            SessionExtendedInfoSchema::new(),
+            crate::StmtContext::for_query(),
+        );
+        let ctx = ctx.with_executor_runtime_stats_source(Some(source.clone()));
+        let state = ExecutorBuilder::new(&catalog, &ctx);
+        let segment_stats = |id| source.for_executor(id).map(SegmentStats::of);
+        let (selection, agg) = (segment_stats(5), segment_stats(6));
         agg.as_ref().unwrap().handed_up(2, 14);
         let segment = selection.clone().unwrap();
         let route = RouteStats::default()
             .segment(selection)
             .segment(agg)
-            .projection_concurrency(&state, 7, 3)
+            .concurrency(&state, 7, 3)
             .hash_agg_workers(&state, 6, Some((2, 3)));
         // The Selection hands up three pages in the route's first Next, none
         // in its second and its end (with no row) in its last.
         let pages = Pages {
-            meta: ExecutorMeta::new(Schema::new(vec![]), 7, 32, 32),
+            meta: BaseExecutorV2::new(Schema::new(vec![]), 7, 32, 32),
             pages: [10, 4].into(),
             handed_up: Box::new(move |call| match call {
                 0 => segment.handed_up(3, 11),
@@ -752,10 +700,16 @@ mod tests {
         }
 
         // Collection off: no handle, and nothing to wrap the route with.
-        let state = BuildState::default();
+        let ctx = crate::StmtContext::for_query();
+        let state = ExecutorBuilder::new(&catalog, &ctx);
+        let source = ctx.executor_runtime_stats_source();
         let route = RouteStats::default()
-            .segment(state.segment_stats(5))
-            .projection_concurrency(&state, 7, 3)
+            .segment(
+                source
+                    .and_then(|source| source.for_executor(5))
+                    .map(SegmentStats::of),
+            )
+            .concurrency(&state, 7, 3)
             .hash_agg_workers(&state, 6, Some((2, 3)))
             .boundary(
                 &state,
@@ -780,10 +734,12 @@ mod tests {
         use tidb_datatype::FieldTypeCode;
         let coll = Arc::new(RuntimeStatsColl::new(None));
         let source: Arc<dyn ExecutorRuntimeStatsSource> = coll.clone();
-        let state = BuildState {
-            executor_runtime_stats_source: Some(source),
-            ..BuildState::default()
-        };
+        let (catalog, ctx) = (
+            SessionExtendedInfoSchema::new(),
+            crate::StmtContext::for_query(),
+        );
+        let ctx = ctx.with_executor_runtime_stats_source(Some(source.clone()));
+        let state = ExecutorBuilder::new(&catalog, &ctx);
         let boundary = Arc::<Boundary>::default();
         let types = [FieldType::new(FieldTypeCode::LongLong)];
         // One page of four BIGINTs in over input edge `edge` and its rows
@@ -819,7 +775,7 @@ mod tests {
             let mut route = RouteStats::default()
                 .boundary(&state, &memory, 7, &boundary)
                 .wrap(Box::new(Pages {
-                    meta: ExecutorMeta::new(Schema::new(vec![]), 7, 32, 32),
+                    meta: BaseExecutorV2::new(Schema::new(vec![]), 7, 32, 32),
                     pages: [].into(),
                     handed_up: Box::new(|_| {}),
                     calls: 0,

@@ -67,8 +67,7 @@ use tidb_datatype::{Datum, EvalType, FieldType};
 
 const MAX_ADVISORY_LOCK_TIMEOUT_SECS: i64 = 1_073_741_824;
 
-/// Validates and normalizes a value already converted to an advisory-lock name.
-pub fn advisory_lock_name(value: Datum) -> Result<String, EvalError> {
+fn advisory_lock_name(value: Datum) -> Result<String, EvalError> {
     let bytes = crate::arg_eval_type::eval_string(&value)?;
     let Some(bytes) = bytes else {
         return Err(EvalError::AdvisoryLock {
@@ -429,7 +428,9 @@ impl ScalarFunction {
         if self.cannot_convert_string_as_warning() == warning {
             return;
         }
-        self.extra.get_mut_or_init().cannot_convert_string_as_warning = warning;
+        self.extra
+            .get_mut_or_init()
+            .cannot_convert_string_as_warning = warning;
         // The FromBinary factory sets this *after* constructing its scalar.
         // Its explicit-cast warning mode is not the implicit fatal signature,
         // so a plan made for the old mode is dropped.
@@ -442,7 +443,9 @@ impl ScalarFunction {
     }
 
     pub(crate) fn cannot_convert_string_as_warning(&self) -> bool {
-        self.extra.get().is_some_and(|extra| extra.cannot_convert_string_as_warning)
+        self.extra
+            .get()
+            .is_some_and(|extra| extra.cannot_convert_string_as_warning)
     }
 
     /// Go `BuildJSONSumCrc32FunctionWithCheck`'s node: a `BIGINT` result over
@@ -1112,11 +1115,8 @@ impl ScalarFunction {
     }
 
     #[cfg(feature = "tiforth-binding")]
-    pub(crate) fn advisory_call(&self) -> Option<crate::builtin::AdvisoryCall> {
-        match self.sig {
-            crate::builtin::SigFields::AdvisoryLock(call) => Some(call),
-            _ => None,
-        }
+    pub(crate) fn is_advisory_lock(&self) -> bool {
+        self.sig == crate::builtin::SigFields::AdvisoryLock
     }
 
     #[cfg(feature = "tiforth-binding")]

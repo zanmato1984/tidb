@@ -75,7 +75,7 @@ fn run(
         .zip(types)
         .map(|(field, ty)| {
             json!({
-                "name": field.name, "type": ty.code().mysql_type(), "flags": ty.raw_flags(),
+                "name": field.name.as_str(), "type": ty.code().mysql_type(), "flags": ty.raw_flags(),
                 "width": ty.flen(), "decimal": ty.decimal(), "charset": ty.charset_name(),
                 "collation": ty.collation_name(),
             })
@@ -116,11 +116,7 @@ fn window_session() {
             .run(sql)
             .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
     }
-    let allocator = if cfg!(feature = "jemalloc") {
-        "jemalloc"
-    } else {
-        "platform"
-    };
+    let allocator = "jemalloc";
     for query in &fixture.queries {
         for sql in &query.before {
             session

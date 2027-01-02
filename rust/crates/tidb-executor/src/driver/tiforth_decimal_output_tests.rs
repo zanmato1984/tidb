@@ -1,5 +1,5 @@
 use super::*;
-use tidb_datatype::MyDecimal;
+use tidb_datatype::{MyDecimal, RoundMode};
 use tidb_exprctx::NoColumns;
 use tidb_expression_aggregation::names;
 use tiforth_types::DecimalIntermediateLayout;
@@ -63,8 +63,13 @@ fn check_distinct_output(name: &str, distinct: bool) {
         &Boundary::default(),
     )
     .unwrap();
-    let (expected, error) = MyDecimal::from_string(b"-1.123456789012345678901234567891");
-    assert_eq!(error, None);
+    // Go rounds to the declared scale.
+    let mut expected = value.clone();
+    assert_eq!(expected.round_in_place(30, RoundMode::HalfUp), None);
+    assert_eq!(
+        expected.to_string_bytes(),
+        b"-1.123456789012345678901234567891"
+    );
     let row = result.get_row(0);
     for (i, call) in descriptors.iter().enumerate() {
         let wanted = match call.mode {

@@ -710,7 +710,8 @@ mod tests {
     /// e4a966185b2959f67ad89dd1553aa025cf7a71fafd8e10eee217c6a2e81e7cdd).
     #[test]
     fn an_unregistered_select_response_code_reaches_sql_as_1105() {
-        use tidb_distsql::select_response::SelectResult;
+        use tidb_distsql::select_response::{select_response_error, SelectResult};
+        use tidb_kv::storage::StorageError;
         const PACKET: &str = "0a34088e1e122f43616e6e6f7420636f6e7665727420737472696e67\
                               20275c784646272066726f6d2062696e61727920746f2067626b";
         let packet: Vec<u8> = (0..PACKET.len())

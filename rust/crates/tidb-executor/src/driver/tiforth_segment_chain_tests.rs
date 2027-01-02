@@ -20,7 +20,8 @@ use super::*;
 use tidb_datatype::Datum;
 use tidb_expr::infer_pushdown::blacklist_store_mask;
 use tidb_planner_core_operator_physicalop::{
-    BasePhysicalPlan, PhysicalMaxOneRow, PhysicalProjection, PhysicalSelection,
+    BasePhysicalPlan, PhysicalLimit, PhysicalMaxOneRow, PhysicalProjection, PhysicalSelection,
+    PlanBox,
 };
 use tidb_sessionctx::explain_format::ExplainFormat;
 
@@ -34,9 +35,11 @@ const SETUP: &[&str] = &[
     // the outputs of the layer below, by position.
     "CREATE TABLE d (x BIGINT, y BIGINT)",
     "CREATE TABLE k (a BIGINT PRIMARY KEY, b BIGINT NOT NULL)",
+    "CREATE TABLE z (ts TIMESTAMP)",
     "INSERT INTO t VALUES (1,10,1,1),(2,20,2,NULL),(3,30,3,3),(4,40,4,4),(5,50,NULL,5),(6,60,6,0),(7,70,7,7),(8,80,8,8),(9,90,9,9),(10,100,10,0),(11,110,11,NULL),(12,120,12,12)",
     "INSERT INTO u VALUES (1,10,5,3),(2,20,6,2),(3,20,7,1)",
     "INSERT INTO k VALUES (1,10),(2,20)",
+    "INSERT INTO z VALUES ('2026-10-31 09:30:00'),('2027-03-14 09:30:00'),('2027-03-14 09:30:00'),('2027-03-14 10:30:00')",
 ];
 
 /// `t`'s `v` and `w`, in three child chunks: the mock store answers each
@@ -63,7 +66,7 @@ use Layer::{Limit, One, Pick, P, S};
 
 struct Fixture {
     catalog: SessionExtendedInfoSchema,
-    store: tidb_store_driver_txn::cluster_storage_test_util::SharedMemStorage,
+    store: crate::tiforth_test_store::SharedMemStorage,
     projection_concurrency: f64,
     /// The native HashAgg's partial and final workers.
     hashagg_concurrency: (usize, usize),
@@ -90,8 +93,6 @@ struct Run {
     error: Option<(u16, String)>,
     routes: Vec<Row>,
     events: Vec<String>,
-    /// The RU v2 of each executor type.
-    ru: serde_json::Value,
     /// `@chain` after the statement.
     chain: Option<String>,
 }
@@ -116,19 +117,6 @@ impl Run {
             .find_map(|event| event.strip_prefix(&prefix))
             .map_or(1, |tasks| tasks.parse().unwrap())
     }
-
-    /// The RU of the hand-built layers. The native UNION ALL of [`SOURCE`]
-    /// reads ahead on its own thread, so how many rows it charges below it
-    /// when a LIMIT stops the chain depends on timing: 1 RU a row for its
-    /// readers, 5 for its Projections.
-    fn layers_ru(&self) -> serde_json::Value {
-        let mut ru = self.ru.clone();
-        let units = ru["l2"].as_object_mut().unwrap();
-        let read = units.remove("TableReaderExecutor").unwrap();
-        let projection = units["ProjectionExec"].as_i64().unwrap() - 5 * read.as_i64().unwrap();
-        units["ProjectionExec"] = projection.into();
-        ru
-    }
 }
 
 /// Set in the process that runs every case over rows
@@ -145,7 +133,7 @@ impl Fixture {
         let mut fixture = Self {
             catalog: tidb_infoschema_perfschema::mock_catalog(),
             store: Default::default(),
-            projection_concurrency: 1.0,
+            projection_concurrency: crate::tiforth_test_store::SERIAL_PROJECTION,
             hashagg_concurrency: (1, 1),
             stream_agg_concurrency: 1,
             hash_join: (1, false),
@@ -158,7 +146,7 @@ impl Fixture {
                 crate::run_create_table_on(sql, &mut fixture.catalog).unwrap();
             } else {
                 let ctx = fixture.ctx(false);
-                crate::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
+                crate::tiforth_test_store::run_insert_on(sql, &mut fixture.catalog, &ctx).unwrap();
             }
         }
         fixture
@@ -197,15 +185,17 @@ impl Fixture {
             .collect();
         crate::StmtContext::for_query_with_memory(memory)
             .with_optimizer_cost_env(env)
-            .with_projection_push_down(false)
-            .with_pushdown_blacklists((root_only.into(), Default::default()))
+            .with_vars(|vars| vars.allow_projection_push_down = false)
+            .refresh_pushdown_blacklists(&crate::tiforth_test_store::blacklists(
+                root_only,
+                Default::default(),
+            ))
             .with_executor_chunk_sizes(4, 4)
             .with_hashagg_concurrency(self.hashagg_concurrency.0, self.hashagg_concurrency.1)
             .with_connection_charset_info("utf8mb4", "utf8mb4_bin")
             .with_new_collation_enabled(true)
-            .with_user_vars(tidb_variable::user_vars::UserVars::new())
+            .with_user_vars(&tidb_variable::user_vars::UserVars::new())
             .with_txn_store(Box::new(self.store.clone()))
-            .with_ruv2_metrics(Some(Default::default()))
     }
 
     fn plan(&self, sql: &str, ctx: &crate::StmtContext) -> PhysicalPlan {
@@ -253,7 +243,7 @@ impl Fixture {
     ) -> PhysicalPlan {
         let mut plan = self.plan(source, ctx);
         for (id, layer) in (FIRST_LAYER..).zip(layers) {
-            let lower = plan_schema(&plan).unwrap();
+            let lower = crate::builder::plan_schema_owned(&plan).unwrap();
             let base = |name, schema, child| {
                 let mut base = BasePhysicalPlan::with_id(id, name, 0);
                 base.base.set_schema(Some(schema));
@@ -266,11 +256,11 @@ impl Fixture {
                     for (column, unique) in schema.columns.iter_mut().zip(i64::from(id) * 100..) {
                         column.unique_id = unique;
                     }
-                    let mut plan = PhysicalPlan::Projection(PhysicalProjection {
+                    let mut plan = PhysicalPlan::Projection(PlanBox::new(PhysicalProjection {
                         base: base("Projection", schema, plan),
                         exprs,
                         ..Default::default()
-                    });
+                    }));
                     plan.set_stats(
                         rows.map(|rows| {
                             tidb_planner_property::stats_info::StatsInfo::new(rows, [])
@@ -278,26 +268,26 @@ impl Fixture {
                     );
                     plan
                 }
-                S(list) => PhysicalPlan::Selection(PhysicalSelection {
-                    conditions: self.expressions(list, &lower, ctx).0,
+                S(list) => PhysicalPlan::Selection(PlanBox::new(PhysicalSelection {
+                    conditions: self.expressions(list, &lower, ctx).0.into(),
                     base: base("Selection", lower, plan),
                     ..Default::default()
-                }),
-                Limit(offset, count) => PhysicalPlan::Limit(PhysicalLimit {
+                })),
+                Limit(offset, count) => PhysicalPlan::Limit(PlanBox::new(PhysicalLimit {
                     base: base("Limit", lower, plan),
                     offset,
                     count,
                     ..Default::default()
-                }),
+                })),
                 Pick(offset, count, columns) => {
                     let picked = lower.columns_by_indices(columns);
                     let schema = Schema::new(picked.into_iter().cloned().collect());
-                    PhysicalPlan::Limit(PhysicalLimit {
+                    PhysicalPlan::Limit(PlanBox::new(PhysicalLimit {
                         base: base("Limit", schema, plan),
                         offset,
                         count,
                         ..Default::default()
-                    })
+                    }))
                 }
                 One => {
                     // As the planner resets them: an empty input is a row of
@@ -308,24 +298,20 @@ impl Fixture {
                             ty.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
                         }
                     }
-                    PhysicalPlan::MaxOneRow(PhysicalMaxOneRow {
+                    PhysicalPlan::MaxOneRow(PlanBox::new(PhysicalMaxOneRow {
                         base: base("MaxOneRow", schema, plan),
-                    })
+                    }))
                 }
             };
         }
         // The cut binds the chain as the test shapes it.
-        use tidb_planner_core_operator_physicalop::TiForthSegmenter as _;
-        Segmenter::new(ctx, StatementRole::Query)
-            .cut(&mut plan)
-            .unwrap();
+        segment(&mut plan, ctx, false).unwrap();
         plan
     }
 
     fn run(&self, mut plan: PhysicalPlan, ctx: &crate::StmtContext) -> Run {
-        prepare_execution_plan(&mut plan, &self.catalog, ctx).unwrap();
-        let state = role_build_state(StatementRole::Query);
-        let (built, routes) = capture::rows(|| build_root(&plan, &self.catalog, ctx, state));
+        crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &self.catalog, ctx).unwrap();
+        let (built, routes) = capture::rows(|| build_root(&plan, &self.catalog, ctx));
         let mut executor = built.unwrap_or_else(|e| panic!("{e:?}"));
         let types: Vec<_> = executor.ret_field_types().to_vec();
         let mut rows = vec![];
@@ -357,7 +343,6 @@ impl Fixture {
             .collect();
         warnings.sort();
         ctx.statement_memory().finish_statement();
-        let ru = crate::host_parity::ru(ctx.ruv2_metrics().unwrap());
         use tidb_variable::user_vars::UserVarsReader as _;
         let chain = ctx
             .user_vars()
@@ -368,7 +353,6 @@ impl Fixture {
             error,
             routes,
             events,
-            ru,
             chain: chain.as_ref().map(text),
         }
     }
@@ -379,9 +363,6 @@ impl Fixture {
         let [off, on] = [false, true].map(|on| self.run_layers(layers, rows, on));
         let name = format!("{name}: {layers:?}");
         agree(&name, &off, &on);
-        if on.error.is_none() {
-            assert_eq!(on.layers_ru(), off.layers_ru(), "{name}: RU");
-        }
         on
     }
 
@@ -399,10 +380,6 @@ impl Fixture {
     fn sql_parity(&self, sql: &str) -> Run {
         let [off, on] = [false, true].map(|on| self.run_sql(sql, on));
         agree(sql, &off, &on);
-        // How far each side read before an error is not compared.
-        if on.error.is_none() {
-            assert_eq!(on.ru, off.ru, "{sql}: RU");
-        }
         on
     }
 
@@ -415,7 +392,7 @@ impl Fixture {
         let tidb_ast::QueryStmt::Select(select) = &*query else {
             panic!("not a SELECT: {sql}")
         };
-        let ((_, lines), routes) = capture::rows(|| {
+        let (lines, routes) = capture::rows(|| {
             let format = ExplainFormat::Row;
             crate::explain_analyze_select_stmt(select, &self.catalog, "test", &ctx, format).unwrap()
         });
@@ -668,6 +645,78 @@ fn chains_run_as_one_segment() {
     }
 }
 
+/// The session's zone has the host's rules in TiForth too. In the host's
+/// tables of 2026 and later, Vancouver stays on summer time from 2026-11-01:
+/// 02:30 on 2027-03-14 exists there, and not in an older table.
+#[test]
+fn a_named_zone_has_the_hosts_rules() {
+    let fixture = Fixture::new();
+    let zone = tidb_go_zoneinfo::Location::load("America/Vancouver").unwrap();
+    let zone = tidb_datatype::SessionTimeZone::Named(zone);
+    // 2026-12-15 20:00 UTC.
+    let clock = (1_797_364_800, 0, 0);
+    let ctx = |on| fixture.ctx(on).with_clock(clock, zone.clone());
+    for (sql, operator) in [
+        (
+            "SELECT v, HOUR(NOW()), CURRENT_DATE() FROM t ORDER BY v",
+            "Projection",
+        ),
+        (
+            "SELECT ts, count(*) FROM z GROUP BY ts ORDER BY ts",
+            "HashAgg",
+        ),
+    ] {
+        let [off, on] = [false, true].map(|on| {
+            let ctx = ctx(on);
+            fixture.run(fixture.plan(sql, &ctx), &ctx)
+        });
+        agree(sql, &off, &on);
+        assert_eq!(on.error, None, "{sql}");
+        let ran = |row: &Row| row.operator == operator && row.engine == "tiforth";
+        assert!(on.routes.iter().any(ran), "{sql}: {:?}", on.routes);
+    }
+}
+
+/// A window calls a function that Rust TiDB evaluates in the first statement
+/// of a process as in a later one: no statement brings the functions in for
+/// the others.
+#[test]
+fn the_first_statement_has_the_hosts_functions() {
+    const FIRST: &str = "TIDB_TEST_FIRST_STATEMENT";
+    if std::env::var_os(FIRST).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::the_first_statement_has_the_hosts_functions");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(FIRST, "on")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("1 passed; 0 failed"), "{stdout}");
+        return;
+    }
+    let fixture = Fixture::new();
+    let run = |sql: &str, on| {
+        let ctx = fixture.ctx(on);
+        fixture.run(fixture.plan(sql, &ctx), &ctx)
+    };
+    let window = "SELECT a, SUM(CRC32(v)) OVER (ORDER BY a), \
+                  LAG(w, 1, CRC32(v)) OVER (ORDER BY a) FROM t ORDER BY a";
+    let first = run(window, true);
+    let projection = run("SELECT CRC32(v) + 1 FROM t", true);
+    assert_eq!(projection.error, None);
+    let later = run(window, true);
+    agree("first", &run(window, false), &first);
+    assert_eq!((&first.error, &first.rows), (&None, &later.rows));
+    let engines = |run: &Run| -> Vec<(String, String)> {
+        let engine = |row: &Row| (row.operator.to_string(), row.engine.to_string());
+        run.routes.iter().map(engine).collect()
+    };
+    assert_eq!(engines(&first), engines(&later));
+    let ran = |(operator, engine): &(String, String)| operator == "Window" && engine == "tiforth";
+    assert!(engines(&first).iter().any(ran), "{:?}", first.routes);
+}
+
 /// CAST AS UNSIGNED of a negative number is above every BIGINT, and a
 /// difference of its result below 0 is out of range.
 #[test]
@@ -767,9 +816,9 @@ fn an_error_waits_behind_the_rows_before_it() {
     for (kill, next) in [(false, Some(1690)), (true, Some(1317)), (false, None)] {
         let ctx = fixture.ctx(true);
         let mut plan = fixture.chain(&layers, None, &ctx);
-        prepare_execution_plan(&mut plan, &fixture.catalog, &ctx).unwrap();
-        let state = role_build_state(StatementRole::Query);
-        let mut executor = build_root(&plan, &fixture.catalog, &ctx, state).unwrap();
+        crate::mem_table_retrieval::prepare_execution_plan(&mut plan, &fixture.catalog, &ctx)
+            .unwrap();
+        let mut executor = build_root(&plan, &fixture.catalog, &ctx).unwrap();
         executor.open().unwrap();
         let mut chunk = executor.new_chunk();
         executor.next(&mut chunk).unwrap();
@@ -801,8 +850,8 @@ fn a_limit_above_stops_a_chain_before_a_later_error() {
         assert_eq!(on.rows.len(), 2, "{name}");
         one_segment(&name, &on, layers.len() - 1);
         // Its last row ends a child chunk: the native Selection reads the next
-        // one before it finds its parent full, which costs RU
-        // (docs/requirements.md, "Design decisions at semantic boundaries").
+        // one before it finds its parent full (docs/requirements.md, "Design
+        // decisions at semantic boundaries").
         *layers.last_mut().unwrap() = Limit(1, 3);
         let [off, on] = [false, true].map(|on| fixture.run_layers(&layers, None, on));
         agree(&name, &off, &on);
@@ -827,8 +876,7 @@ fn chains_run_over_a_limit() {
         one_segment("over a limit", &on, layers.len() - 1);
     }
     // The upper Limit has its row in the second child chunk. The native lower
-    // Selection reads the third to fill the chunk the upper one asked for,
-    // which costs RU.
+    // Selection reads the third to fill the chunk the upper one asked for.
     let layers = [S("x > 1"), Limit(1, 6), S("y > 3"), Limit(1, 1)];
     let [off, on] = [false, true].map(|on| fixture.run_layers(&layers, None, on));
     agree("over a limit", &off, &on);
@@ -965,7 +1013,7 @@ fn a_scalar_subquery_is_its_one_row_or_null() {
                 panic!("not a SELECT: {sql}")
             };
             let format = ExplainFormat::Brief;
-            let (_, lines) =
+            let lines =
                 crate::explain_analyze_select_stmt(select, &fixture.catalog, "test", &ctx, format)
                     .unwrap();
             ctx.statement_memory().finish_statement();
@@ -1056,7 +1104,6 @@ fn explain_analyze_shows_each_members_memory() {
             error: None,
             routes,
             events: vec![],
-            ru: serde_json::Value::Null,
             chain: None,
         };
         let uppers = stacked(&run, operator, below);
@@ -1349,10 +1396,6 @@ fn a_limit_over_a_hash_agg_counts_its_result() {
             for run in [&off, &on] {
                 assert_eq!(run.error, None, "{sql}");
                 assert_eq!(run.rows.len(), rows, "{sql}");
-            }
-            // Several native workers hand up what the first of them grouped.
-            if workers == (1, 1) {
-                assert_eq!(on.ru, off.ru, "{sql}: RU");
             }
             assert!(
                 aggregate_uppers(&sql, &on).contains(&"Limit"),
@@ -1720,7 +1763,7 @@ fn members_over_a_stream_agg_read_its_result() {
 }
 
 /// A StreamAgg reads no more once a Limit above it has its rows, as the
-/// native one: RU counts what it reads.
+/// native one.
 #[test]
 fn a_limit_over_a_stream_agg_stops_it() {
     let fixture = Fixture::new();
@@ -1794,7 +1837,7 @@ fn a_session_effect_around_a_stream_agg_records_its_cut() {
         on.routes
     );
     // The Limit has its row in the first chunk, the StreamAgg its groups in
-    // the second: RU counts what the assigning Projection evaluated.
+    // the second.
     let sql = "SELECT /*+ STREAM_AGG() */ a, MAX(k) FROM (SELECT a, @chain := v AS k FROM (SELECT a, v FROM t ORDER BY a LIMIT 10) i) s GROUP BY a HAVING MAX(k) > 1 LIMIT 1";
     let on = fixture.sql_parity(sql);
     let upper = one_stacked(sql, &on, "Selection", "StreamAgg");
@@ -1815,7 +1858,7 @@ fn a_hash_agg_over_a_comparison_records_its_cut() {
 }
 
 /// Projections whose native executors run workers: one segment of as many
-/// tasks, its rows, warnings, error and RU those of the native operators. Those
+/// tasks, its rows, warnings and error those of the native operators. Those
 /// run without workers here: native ones lose warnings now and then.
 #[test]
 fn chains_run_several_tasks() {
@@ -1831,7 +1874,6 @@ fn chains_run_several_tasks() {
             let off = serial.run_layers(&layers, Some(12.0), false);
             let on = fixture.run_layers(&layers, Some(12.0), true);
             agree(&name, &off, &on);
-            assert_eq!(on.layers_ru(), off.layers_ru(), "{name}: RU");
             let root = layers.len() - 1;
             one_segment(&name, &on, root);
             assert_eq!(on.tasks(layer(&on, root)), 3, "{name}: {:?}", on.events);
@@ -1943,8 +1985,8 @@ fn several_tasks_answer_the_first_error() {
 }
 
 /// Projections whose one task runs alone for some pages, and then the planned
-/// ones: the rows in order, the warnings and the RU are those of one task, and
-/// so is the error, whichever of them meets it.
+/// ones: the rows in order and the warnings are those of one task, and so is
+/// the error, whichever of them meets it.
 #[test]
 fn tasks_that_take_over_answer_as_one() {
     let serial = Fixture::new();
@@ -1972,7 +2014,6 @@ fn tasks_that_take_over_answer_as_one() {
             agree(&name, &off, &on);
             one_segment(&name, &on, 1);
             if !fails {
-                assert_eq!(on.layers_ru(), off.layers_ru(), "{name}: RU");
                 // There are three chunks, and a read that ends them.
                 let tasks = if after <= 3 { 3 } else { 1 };
                 assert_eq!(on.tasks(layer(&on, 1)), tasks, "{name}: {:?}", on.events);
@@ -1982,11 +2023,10 @@ fn tasks_that_take_over_answer_as_one() {
     assert!(warned, "no case warns");
 }
 
-/// A LIMIT that has its rows in the first chunk: the Projection below it reads
-/// no other, although several tasks are planned, and the RU are those of a
-/// native ProjectionExec without workers.
+/// A LIMIT that has its rows in the first chunk, over a Projection of several
+/// planned tasks, answers as over a native ProjectionExec without workers.
 #[test]
-fn a_limit_over_planned_tasks_reads_as_over_one() {
+fn a_limit_over_planned_tasks_answers_as_over_one() {
     let serial = Fixture::new();
     let mut fixture = Fixture::new();
     fixture.projection_concurrency = 3.0;
@@ -1996,7 +2036,6 @@ fn a_limit_over_planned_tasks_reads_as_over_one() {
         let run = || fixture.run_layers(&layers, Some(12.0), true);
         let on = tiforth_sql_projection::overlap::several_after(after, run);
         agree("limit", &off, &on);
-        assert_eq!(on.layers_ru(), off.layers_ru(), "after {after}: RU");
     }
 }
 
@@ -2006,8 +2045,7 @@ fn a_limit_over_planned_tasks_reads_as_over_one() {
 fn a_limit_and_several_tasks_record_their_cut() {
     let mut fixture = Fixture::new();
     fixture.projection_concurrency = 3.0;
-    // Each Limit needs a row of the last child chunk: a Projection of several
-    // workers reads ahead, so RU would depend on timing otherwise.
+    // Each Limit needs a row of the last child chunk.
     for (projection, layers) in [
         (0, vec![P("x + 1, y"), Limit(1, 11)]),
         (1, vec![Limit(1, 9), P("x + 1, y")]),
@@ -2026,8 +2064,8 @@ fn a_limit_and_several_tasks_record_their_cut() {
         assert_eq!(on.tasks(layer(&on, 1)), 1, "{list}: {:?}", on.events);
     }
     fixture.root_only = &["gt"];
-    // RU is not compared: this Limit has its rows before the last child
-    // chunk, and the Projection's workers read ahead.
+    // This Limit has its rows before the last child chunk, and the
+    // Projection's workers read ahead.
     let sql = "SELECT v, a < b FROM t WHERE a > 2 LIMIT 9";
     let [off, on] = [false, true].map(|on| fixture.run_sql(sql, on));
     agree(sql, &off, &on);
@@ -2266,7 +2304,7 @@ fn an_arbitrated_statement_answers_its_rows_or_the_arbitrators_error() {
         let table = create.split(' ').nth(2).unwrap();
         let insert = format!("INSERT INTO {table} VALUES {}", values.join(","));
         let ctx = fixture.ctx(false);
-        crate::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
+        crate::tiforth_test_store::run_insert_on(&insert, &mut fixture.catalog, &ctx).unwrap();
     }
 
     // Three child chunks, of eight rows each.
@@ -2496,12 +2534,17 @@ fn a_chain_reads_each_executions_parameter() {
     }
 }
 
-/// A prepared filter over no table: the Selection reads the one-row dual
-/// table, which has no columns, and one value drops its row.
+/// A prepared filter over no table: the planner evaluates it for each
+/// execution, and one value drops the row of the dual table, which has no
+/// columns.
 #[test]
 fn a_prepared_filter_over_the_dual_table_runs() {
     let sql = "SELECT 1 WHERE ? > 0";
-    each_executions_parameter(&Fixture::new(), sql, [1, 0], "Projection", "Selection");
+    let run = |on| executions(&Fixture::new(), sql, [(1, 4), (0, 4)], on);
+    for ((rows, ..), expected) in run(true).into_iter().zip(run(false)) {
+        assert!(rows.is_ok(), "{rows:?}");
+        assert_eq!(rows, expected.0);
+    }
 }
 
 /// The rows or the error of an execution, its receipts and close records.
@@ -2521,35 +2564,19 @@ fn executions<const N: usize>(
 ) -> [Execution; N] {
     let session = crate::SessionMemory::new(1 << 30, tidb_vardef::OomAction::Cancel, 46)
         .with_tmp_storage_on_oom(false);
-    let environment = crate::PreparedPlanCacheEnvironment::default();
-    let stmt = tidb_parser::parse(sql).unwrap();
     let statement = |chunk| {
         fixture
             .ctx_with(session.statement())
             .with_executor_chunk_sizes(chunk, chunk)
             .with_tiforth_enabled(on)
     };
-    let ctx = statement(runs[0].1);
-    let plan = Arc::new(
-        crate::build_prepared_select_plan(&stmt, 1, &fixture.catalog, "test", &ctx).unwrap(),
-    );
-    ctx.statement_memory().finish_statement();
-    let cache = crate::SessionPlanCache::default();
+    let plan = crate::tiforth_test_store::Prepared::new(sql);
     runs.map(|(value, chunk)| {
         let ctx = statement(chunk);
-        let execution = plan
-            .bind(
-                &cache,
-                &[Datum::Int(value)],
-                &fixture.catalog,
-                "test",
-                &ctx,
-                &environment,
-            )
-            .unwrap();
+        let execution = plan.bind(&[Datum::Int(value)], &fixture.catalog, &ctx);
         let ((result, routes), closes) = capture::closes(|| {
             capture::rows(|| {
-                crate::run_prepared_select_for_test(&execution, &fixture.catalog, "test", &ctx)
+                crate::tiforth_test_store::run_prepared(&execution, &fixture.catalog, &ctx)
                     .map(|meta| meta.1)
                     .map_err(|error| error.to_string())
             })
@@ -2653,7 +2680,6 @@ fn each_executions_parameter(
             error: None,
             routes,
             events: vec![],
-            ru: serde_json::Value::Null,
             chain: None,
         };
         let uppers = stacked(&on, operator, below);

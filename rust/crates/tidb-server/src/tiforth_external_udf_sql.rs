@@ -5,9 +5,6 @@ use tidb_datatype::Datum;
 use tidb_executor::{stmt_ctx_build::StmtCtxSession, StmtOutput};
 use tidb_session::{Session, StmtResult};
 
-// The lib test's process allocator is the one host_parity_legacy_cursor.rs
-// installs (Jemalloc with the `jemalloc` feature), shared by every fixture.
-
 const CASES: [&str; 4] = ["flow", "fresh", "null_only", "without_explain"];
 const UNKNOWN_COLUMN: &str =
     "SELECT CAST(LAST_INSERT_ID(v) AS SIGNED) FROM udf6 WHERE udf6_missing_column=1";

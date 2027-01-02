@@ -1044,13 +1044,24 @@ impl Expression {
         self.detach_markers();
     }
 
+    /// Whether it holds a deferred constant that has no value yet
+    /// ([`crate::constant::Constant::stored`]).
+    pub fn has_unevaluated(&self) -> bool {
+        match self {
+            Expression::Constant(constant) => constant.unevaluated,
+            Expression::ScalarFunction(function) => function.args.iter().any(Self::has_unevaluated),
+            _ => false,
+        }
+    }
+
     pub(crate) fn detach_markers(&mut self) {
         match self {
             Expression::Column(_)
             | Expression::CorrelatedColumn(_)
             | Expression::ScalarSubQuery(_) => {}
             Expression::Constant(constant) => {
-                constant.detached_parameter |= constant.param_marker.take().is_some();
+                constant.detached_parameter = constant.typed_by_value();
+                constant.param_marker = None;
                 constant.deferred_expr = None;
             }
             Expression::ScalarFunction(function) => {

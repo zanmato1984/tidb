@@ -116,7 +116,11 @@ fn literals_of_every_type_return_go_values() {
         let sql = format!("SELECT {literal}, id FROM t");
         let (result, routes) = capture_routes(|| session.run(&sql));
         assert_eq!(row_text(result), [[expected, "1"]], "{sql}");
-        assert_tiforth_route(&routes, "Projection");
+        // The planner folds no cast to JSON, as Go's, and TiForth has none of
+        // a string.
+        if !literal.contains("AS JSON") {
+            assert_tiforth_route(&routes, "Projection");
+        }
     }
     ran_natively("tests_value_types::literals_of_every_type_return_go_values");
 }
@@ -289,10 +293,13 @@ fn outer_columns_of_every_type_follow_the_outer_row() {
                  FROM v o ORDER BY o.id"
             );
             check(&mut session, &sql, operator, &[&["1"], &["0"]]);
-            let sql =
-                format!("SELECT (SELECT {hint} MAX(t.id) FROM t GROUP BY o.{column}) FROM v o");
-            check(&mut session, &sql, operator, &[&["1"], &["1"]]);
         }
+        // The planner has only a HashAgg for a key that no column of the
+        // child is.
+        let sql = format!(
+            "SELECT (SELECT /*+ NO_DECORRELATE() */ MAX(t.id) FROM t GROUP BY o.{column}) FROM v o"
+        );
+        check(&mut session, &sql, "HashAgg", &[&["1"], &["1"]]);
     }
     // The sum adds the double of the FLOAT, and the calls read it.
     check(

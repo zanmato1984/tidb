@@ -115,7 +115,7 @@ mod tests {
     fn next_error(session: &mut Session, sql: &str) -> tidb_terror::MysqlError {
         let mut result = execute_stmt(session, sql).expect("ExecuteStmt must return a record set");
         let source = result.source();
-        let mut chunk = source.new_chunk().expect("result-set chunk");
+        let mut chunk = source.new_chunk();
         let error = source.next_chunk(&mut chunk).expect_err("Next must fail");
         source.close().expect("close after Next failure");
         error
@@ -184,7 +184,7 @@ mod tests {
             let mut result =
                 execute_stmt(&mut session, sql).expect("ExecuteStmt must return a record set");
             let source = result.source();
-            let mut chunk = source.new_chunk().expect("result-set chunk");
+            let mut chunk = source.new_chunk();
             source
                 .next_chunk(&mut chunk)
                 .expect("the row before the error");

@@ -4,7 +4,7 @@
 //! is capacity.
 
 use super::*;
-use crate::driver::physical_builder::tiforth_host_rows::ChunkColumns;
+use crate::builder::tiforth::tiforth_host_rows::ChunkColumns;
 use futures::channel::oneshot;
 use futures::future::{poll_fn, BoxFuture, FutureExt};
 use futures::task::{waker_ref, ArcWake};
@@ -12,22 +12,23 @@ use lane_writer::{Delivery, LaneWriter, Written};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{mpsc, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use tidb_cpuprofile::labels;
-use tidb_goruntime::worker_pool::{self, LanePool};
+use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
+use tidb_goruntime::worker_pool;
 use tiforth_pipeline::wake::GroupNotify;
 use tiforth_types::HostPage;
 #[path = "tiforth_enough.rs"]
-pub(in crate::driver::physical_builder) mod enough;
+pub(in crate::builder::tiforth) mod enough;
 #[path = "tiforth_sql_run.rs"]
-pub(in crate::driver::physical_builder) mod host_run;
+pub(in crate::builder::tiforth) mod host_run;
 #[path = "tiforth_lane_writer.rs"]
-pub(in crate::driver::physical_builder) mod lane_writer;
+pub(in crate::builder::tiforth) mod lane_writer;
 #[path = "tiforth_pipeline_run.rs"]
 mod pipeline_run;
 #[path = "tiforth_probe_tasks.rs"]
-pub(in crate::driver::physical_builder) mod probe_tasks;
+pub(in crate::builder::tiforth) mod probe_tasks;
 
 /// Test probe, on for the current thread: counts deliveries whose `take`
 /// still counted its demand after releasing the outlet.
@@ -100,7 +101,7 @@ mod test_jobs {
         // Runs on a lane thread (true: I/O) after a pulled step returned and
         // before it is counted done.
         pub(super) before_step_done:
-            std::sync::Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>>,
+            tidb_goruntime::sync::Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>>,
     }
 
     impl Jobs {
@@ -135,7 +136,7 @@ mod test_jobs {
 
 #[cfg(test)]
 #[path = "tiforth_sql_push_tests.rs"]
-pub(in crate::driver::physical_builder) mod tests;
+pub(in crate::builder::tiforth) mod tests;
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -214,9 +215,7 @@ impl OutletLane {
 
 /// Whether a statement has memory to spare for pages that only save thread
 /// switches: with them it uses at most half of its quota.
-pub(in crate::driver::physical_builder) fn has_spare_memory(
-    statement: &crate::StatementMemory,
-) -> bool {
+pub(in crate::builder::tiforth) fn has_spare_memory(statement: &crate::StatementMemory) -> bool {
     let quota = statement.quota();
     quota <= 0 || statement.bytes_consumed() <= quota / 2
 }
@@ -517,11 +516,6 @@ struct RunHelp {
     // running work: queued work up to this many needs no lane pull, and a
     // producer wake needs no pool poll.
     idle: usize,
-    // Those of `idle` that are threads of the shared CPU pool (the V2
-    // HashJoin's probe fetcher waits here from one): they take CPU steps and
-    // producer polls, never an I/O step, which may block on a native read
-    // (`worker_pool::on_shared_pool`).
-    idle_pool: usize,
     running: usize,
     // Lane pulls submitted and not yet run, [CPU, I/O].
     pulls: [usize; 2],
@@ -540,21 +534,7 @@ enum Help {
 }
 
 impl RunHelp {
-    /// Counts the calling thread as idle in this run's waiting loop.
-    fn add_idle(&mut self) {
-        self.idle += 1;
-        self.idle_pool += usize::from(worker_pool::on_shared_pool());
-    }
-
-    /// The calling thread, counted by `add_idle`, leaves the idle count.
-    fn remove_idle(&mut self) {
-        self.idle -= 1;
-        self.idle_pool -= usize::from(worker_pool::on_shared_pool());
-    }
-
-    /// The next piece of work for the calling waiting thread. A thread of
-    /// the shared CPU pool takes no I/O step: it would block a pool thread
-    /// on a native read, which goes to the run's I/O lane instead.
+    /// The next piece of work for the calling waiting thread.
     fn take(&mut self) -> Option<Help> {
         if !self.assist {
             return None;
@@ -569,11 +549,7 @@ impl RunHelp {
             }
             return Some(Help::Poll(producer));
         }
-        let step = if worker_pool::on_shared_pool() {
-            self.cpu.pop_front()?
-        } else {
-            self.cpu.pop_front().or_else(|| self.io.pop_front())?
-        };
+        let step = self.cpu.pop_front().or_else(|| self.io.pop_front())?;
         #[cfg(test)]
         {
             self.helped_steps += 1;
@@ -704,25 +680,12 @@ impl OutletState {
             return [0, 0];
         }
         let this = usize::from(here && helping(outlet));
-        let (capacity, pool) = if help.assist {
-            let this_pool = if worker_pool::on_shared_pool() {
-                this
-            } else {
-                0
-            };
-            (help.idle + this, help.idle_pool + this_pool)
-        } else {
-            (0, 0)
-        };
+        let capacity = if help.assist { help.idle + this } else { 0 };
         let cpu = help.cpu.len().saturating_sub(help.pulls[0]);
         let io = help.io.len().saturating_sub(help.pulls[1]);
-        // A waiting thread takes CPU steps first (`RunHelp::take`), and a
-        // shared pool thread takes nothing else: count the CPU steps it
-        // takes against it first, so the I/O steps left to the others are
-        // those that other idle threads can take.
+        // A waiting thread takes CPU steps first (`RunHelp::take`).
         let cpu_kept = capacity.min(cpu);
-        let cpu_by_others = cpu_kept - pool.min(cpu_kept);
-        let io_kept = (capacity - pool - cpu_by_others).min(io);
+        let io_kept = (capacity - cpu_kept).min(io);
         let missing = [cpu - cpu_kept, io - io_kept];
         help.pulls[0] += missing[0];
         help.pulls[1] += missing[1];
@@ -756,7 +719,6 @@ impl OutletState {
             pulls,
             repost,
             producers,
-            queue_io: false,
         }
     }
 
@@ -769,11 +731,9 @@ impl OutletState {
     }
 }
 
-/// Submits one more pull of a helped run to a lane: `(io, queue)`. `io`: an
-/// I/O pull, which goes to the run's I/O lanes. `queue`: the caller must
-/// not wait for a lane slot, so on a full lane the pull is queued and the
-/// lane task that frees a slot starts it (`LanePool::submit_or_queue`).
-type Repost = Arc<dyn Fn(bool, bool) + Send + Sync>;
+/// Submits one more pull of a helped run, of an I/O step or not. It does not
+/// wait.
+type Repost = Arc<dyn Fn(bool) + Send + Sync>;
 
 /// Work handed to the lanes and the host pool, submitted after the outlet
 /// lock is released.
@@ -782,18 +742,16 @@ struct Handoff {
     pulls: [usize; 2],
     repost: Option<Repost>,
     producers: Vec<Arc<HostTask>>,
-    // Never wait for a lane slot (`Outlet::close`).
-    queue_io: bool,
 }
 
 impl Handoff {
     fn submit(self) {
         if let Some(repost) = self.repost {
             for _ in 0..self.pulls[0] {
-                repost(false, self.queue_io);
+                repost(false);
             }
             for _ in 0..self.pulls[1] {
-                repost(true, self.queue_io);
+                repost(true);
             }
         }
         for task in &self.producers {
@@ -802,7 +760,7 @@ impl Handoff {
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     // The outlet whose help work (a queued step or a producer poll) this
     // thread is running from a waiting loop, if any.
     static HELPING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -833,8 +791,8 @@ impl HelpMarks {
     fn enter(outlet: &Outlet, polling: bool) -> Self {
         let here = std::ptr::from_ref(outlet) as usize;
         Self {
-            outer: HELPING.replace(here),
-            outer_poll: POLLING.replace(if polling { here } else { 0 }),
+            outer: HELPING.with(|mark| mark.replace(here)),
+            outer_poll: POLLING.with(|mark| mark.replace(if polling { here } else { 0 })),
         }
     }
 }
@@ -862,19 +820,12 @@ struct WriterDemand<'a> {
 
 impl<'a> WriterDemand<'a> {
     fn enter(outlet: &'a Outlet) -> Self {
-        // A writer waits here, and may run native reads when it is not a
-        // shared CPU pool thread: never from an async runtime's worker,
-        // which the coprocessor client's responses need.
-        debug_assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "a TiForth writer waits on an async runtime thread"
-        );
         let mut counted = false;
         if let Some(help) = lock(&outlet.state).help.as_mut() {
             help.waiting += 1;
             counted = help.assist;
             if counted {
-                help.add_idle();
+                help.idle += 1;
             }
         }
         Self {
@@ -891,7 +842,7 @@ impl<'a> WriterDemand<'a> {
         }
         let outlet = self.outlet?;
         self.counted = false;
-        state.help.as_mut()?.remove_idle();
+        state.help.as_mut()?.idle -= 1;
         Some(state.handoff(outlet))
     }
 
@@ -901,7 +852,7 @@ impl<'a> WriterDemand<'a> {
             return;
         }
         if let Some(help) = state.help.as_mut().filter(|help| help.assist) {
-            help.add_idle();
+            help.idle += 1;
             self.counted = true;
         }
     }
@@ -911,7 +862,7 @@ impl<'a> WriterDemand<'a> {
         let help = state.help.as_mut()?;
         help.waiting -= 1;
         if std::mem::take(&mut self.counted) {
-            help.remove_idle();
+            help.idle -= 1;
         }
         Some(state.handoff(outlet))
     }
@@ -1063,15 +1014,8 @@ impl Outlet {
     /// calling thread is this run's waiting thread polling its producer and
     /// the gate is open. A wake of the producer meanwhile is kept as for any
     /// wake during a poll, so the producer is polled again after it.
-    ///
-    /// `io`: an I/O step or a native read. Those never run on a shared CPU
-    /// pool thread (the V2 HashJoin's probe fetcher polls from one): they go
-    /// to the run's I/O lane.
-    fn runs_inline(&self, io: bool) -> bool {
+    fn runs_inline(&self) -> bool {
         if POLLING.get() != std::ptr::from_ref(self) as usize {
-            return false;
-        }
-        if io && worker_pool::on_shared_pool() {
             return false;
         }
         #[cfg(test)]
@@ -1131,7 +1075,6 @@ impl Outlet {
             pulls,
             repost,
             producers: Vec::new(),
-            queue_io: false,
         })
     }
 
@@ -1160,7 +1103,7 @@ impl Outlet {
         // loop right after, so it keeps what was left to it. A step may run
         // long: what was left to this thread goes to the lanes and the pool,
         // unless another waiting thread is idle.
-        state.help.as_mut().expect("a helped run").remove_idle();
+        state.help.as_mut().expect("a helped run").idle -= 1;
         let handoff = matches!(work, Help::Step(_)).then(|| state.handoff(self));
         drop(state);
         if let Some(handoff) = handoff {
@@ -1181,7 +1124,7 @@ impl Outlet {
             }
         }
         let mut state = lock(&self.state);
-        state.help.as_mut().expect("a helped run").add_idle();
+        state.help.as_mut().expect("a helped run").idle += 1;
         (state, true)
     }
 
@@ -1203,7 +1146,7 @@ impl Outlet {
         let help = state.help.as_mut().expect("a helped run");
         let counted = help.assist;
         if counted {
-            help.add_idle();
+            help.idle += 1;
         }
         loop {
             if !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)) {
@@ -1225,7 +1168,7 @@ impl Outlet {
             }
         }
         if counted {
-            state.help.as_mut().expect("a helped run").remove_idle();
+            state.help.as_mut().expect("a helped run").idle -= 1;
         }
     }
 
@@ -1788,14 +1731,7 @@ impl Outlet {
                 .unwrap_or_default(),
         );
         // The gate is open now: the run ends without another `take`.
-        let mut handoff = state.handoff(self);
-        // A memory-quota KILL closes the run from its kill callback, which
-        // runs under the statement tracker's action lock (`CancelOnExceed`
-        // in `ActionSlot::try_action`) on whichever thread crossed the
-        // quota. A lane read that charges the statement waits for that
-        // lock, so waiting here for its lane slot would deadlock: queue the
-        // close's lane pulls instead.
-        handoff.queue_io = true;
+        let handoff = state.handoff(self);
         drop(state);
         handoff.submit();
         for publisher in wake {
@@ -2250,7 +2186,7 @@ impl HostTask {
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     // The run a pool thread runs a job of (a CPU lane pull or a producer
     // poll), the producer poll it keeps for after that job (`carry`), and
     // whether it keeps one now: not while a pulled step runs.
@@ -2271,7 +2207,7 @@ const CARRIED_POLLS: usize = 16;
 /// once it returns (`carry_from_here`).
 fn carrying(outlet: &Outlet, open: bool, job: impl FnOnce()) {
     let here = std::ptr::from_ref(outlet) as usize;
-    let carried = Carried(CARRIED.replace(Some((here, None, open))));
+    let carried = Carried(CARRIED.with(|carried| carried.replace(Some((here, None, open)))));
     job();
     for _ in 0..CARRIED_POLLS {
         let next = CARRIED.with(|carried| {
@@ -2298,7 +2234,8 @@ struct Carried(Option<(usize, Option<Arc<HostTask>>, bool)>);
 
 impl Drop for Carried {
     fn drop(&mut self) {
-        if let Some((_, Some(task), _)) = CARRIED.replace(self.0.take()) {
+        let kept = CARRIED.with(|carried| carried.replace(self.0.take()));
+        if let Some((_, Some(task), _)) = kept {
             HostTask::enqueue(&task);
         }
     }
@@ -2340,63 +2277,7 @@ struct ChargedChunk {
 
 impl Drop for ChargedChunk {
     fn drop(&mut self) {
-        self.tracker.replace_bytes_used(0);
-    }
-}
-
-// NativeCopResponse retains its request-local leaf, but not the execution
-// handle its transport bound it under. CancelHandle registers children weakly.
-// Keep that intermediate owner alive exactly as long as the real response;
-// otherwise retiring the fragment cannot wake an already running RPC.
-#[derive(Debug)]
-struct ScopedClient(Arc<dyn tidb_txnkv::Client>);
-
-impl tidb_txnkv::Client for ScopedClient {
-    fn send(&self, request: &tidb_txnkv::TransportRequest) -> Box<dyn tidb_txnkv::Response + Send> {
-        Box::new(ScopedResponse {
-            response: self.0.send(request),
-            _execution: Arc::clone(request.execution_cancellation()),
-        })
-    }
-
-    fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
-        self.0.is_request_type_supported(request_type, sub_type)
-    }
-}
-
-struct ScopedResponse {
-    response: Box<dyn tidb_txnkv::Response + Send>,
-    _execution: Arc<tidb_txnkv::CancelHandle>,
-}
-
-impl tidb_txnkv::Response for ScopedResponse {
-    fn next(
-        &mut self,
-    ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
-        self.response.next()
-    }
-
-    fn next_with_required_rows(
-        &mut self,
-        rows: usize,
-    ) -> Result<Option<tidb_txnkv::QueryResultSubset>, tidb_txnkv::QueryResponseError> {
-        self.response.next_with_required_rows(rows)
-    }
-
-    fn close(&mut self) -> Result<(), tidb_txnkv::QueryResponseError> {
-        self.response.close()
-    }
-
-    fn limiter_wait_stats(&self) -> tidb_txnkv::LimiterWaitStats {
-        self.response.limiter_wait_stats()
-    }
-
-    fn cop_info(&self) -> Option<tidb_txnkv::CopInfo> {
-        self.response.cop_info()
-    }
-
-    fn store_batch_counts(&self) -> Option<Arc<tidb_txnkv::StoreBatchCounts>> {
-        self.response.store_batch_counts()
+        self.tracker.release(self.tracker.bytes_consumed());
     }
 }
 
@@ -2413,9 +2294,6 @@ struct Source {
     // `edge` (`Boundary::inlet`).
     boundary: Arc<Boundary>,
     edge: u32,
-    /// What its reads count in, if they do: the Next of the native operator
-    /// that reads it, on whatever thread.
-    next_io: Option<Arc<ruv2::NextIoAcc>>,
 }
 
 impl Source {
@@ -2435,7 +2313,6 @@ impl Source {
             _held: Vec::new(),
             boundary: boundary.clone(),
             edge,
-            next_io: None,
         }
     }
 
@@ -2458,7 +2335,7 @@ impl Source {
                 .get_or_insert_with(|| statement.operator_tracker(i64::from(operator)))
                 .clone(),
         };
-        input.tracker.consume(input.chunk.memory_usage());
+        input.tracker.consume(input.chunk.memory_usage())?;
         // After it, as the native operators above the reading one open
         // after it.
         let held = self.chunks.take_held(self.reader.as_ref());
@@ -2489,18 +2366,13 @@ impl Source {
             let replaced = std::mem::replace(&mut input.chunk, read);
             input
                 .tracker
-                .consume(input.chunk.memory_usage() - replaced.memory_usage());
+                .consume(input.chunk.memory_usage() - replaced.memory_usage())?;
         }
         let before = input.chunk.memory_usage();
-        let result = {
-            // No other Next counts this read, wherever the step runs. A step
-            // the writer runs inline would otherwise add the native rows to
-            // the input of the Next the writer is in.
-            let _next_io = ruv2::with_next_io_acc(self.next_io.clone());
-            self.reader.next(&mut input.chunk)
-        };
-        input.tracker.consume(input.chunk.memory_usage() - before);
+        let result = self.reader.next(&mut input.chunk);
+        let charged = input.tracker.consume(input.chunk.memory_usage() - before);
         result?;
+        charged?;
         let rows = input.chunk.num_rows();
         self.chunks.read_returned(rows);
         if rows == 0 {
@@ -2519,7 +2391,7 @@ impl Source {
             );
             return page
                 .map(|page| Some((page, HostPage::default())))
-                .map_err(|e| diagnostic(statement, e));
+                .map_err(|e| run_error(statement, e));
         };
         let inlet = self.boundary.inlet(self.edge);
         // A reader that reads anew gets its next chunk before the read.
@@ -2527,10 +2399,10 @@ impl Source {
             true => Chunk::default(),
             false => kept.next_chunk(self.reader.as_ref()),
         };
-        let consume = |bytes| input.tracker.consume(bytes);
+        let consume = |bytes| drop(input.tracker.consume(bytes));
         kept.take(&mut input.chunk, next, consume, memory, inlet)
             .map(Some)
-            .map_err(|e| diagnostic(statement, e))
+            .map_err(|e| run_error(statement, e))
     }
 }
 

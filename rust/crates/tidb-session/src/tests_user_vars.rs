@@ -563,7 +563,8 @@ fn session_of_small_chunks() -> Session {
 
 /// A LIMIT asks the Selection below it for the rows it still needs, and that
 /// one reads no input past the chunk with the last of them: `@c` is the last
-/// `x` that was read. A row further on may fail.
+/// `x` that was read. A row further on may fail. The native Projection reads
+/// ahead in a worker, as Go's, so natively only the rows are checked.
 #[test]
 fn a_limit_bounds_the_rows_a_selection_reads() {
     let mut session = session_of_small_chunks();
@@ -615,6 +616,9 @@ fn a_limit_bounds_the_rows_a_selection_reads() {
         session.run("SET @c = NULL").unwrap();
         let read = row_text(session.run(&sql));
         assert_eq!(read.len(), rows, "{sql}");
+        if !tidb_config::config_tree::config::global_tiforth_enabled() {
+            continue;
+        }
         assert_eq!(one_row(&mut session, "SELECT @c"), [last.to_string()], "{sql}");
         if rows < 32 && read[0].len() == 2 && sql.contains("x, @c") {
             assert!(read.iter().all(|row| row[1] == last.to_string()), "{sql}: {read:?}");
