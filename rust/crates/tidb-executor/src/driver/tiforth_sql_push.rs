@@ -501,6 +501,8 @@ type Step = Box<dyn FnOnce() + Send>;
 struct RunHelp {
     cpu: VecDeque<Step>,
     io: VecDeque<Step>,
+    // The run's I/O lanes have failed: `io` stays empty.
+    io_closed: bool,
     // Held until it finishes: a wake left to a waiting thread queues no
     // pool job that would keep it alive.
     producers: Vec<Arc<HostTask>>,
@@ -984,9 +986,15 @@ impl Outlet {
     /// closed (the thread that opens it submits them), and none for what an
     /// idle waiting thread, or this thread returning to its waiting loop,
     /// takes itself. `busy`: this thread goes on with its own step first.
-    fn queue_step(&self, io: bool, busy: bool, step: Step) -> [usize; 2] {
+    /// An error: the run's I/O lanes have failed, and the step is dropped here.
+    fn queue_step(&self, io: bool, busy: bool, step: Step) -> Result<[usize; 2], ()> {
         let mut state = lock(&self.state);
         let help = state.help.as_mut().expect("a helped run");
+        if io && help.io_closed {
+            drop(state);
+            drop(step);
+            return Err(());
+        }
         if io {
             help.io.push_back(step)
         } else {
@@ -995,7 +1003,7 @@ impl Outlet {
         let missing = state.missing_pulls(self, !busy);
         drop(state);
         self.changed.notify_all();
-        missing
+        Ok(missing)
     }
 
     /// Whether a producer wake leaves the poll to this run's waiting

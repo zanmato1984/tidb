@@ -343,25 +343,19 @@ impl HostDispatch {
             // A lane gets one pull per queued step that no idle waiting
             // thread takes. Whichever thread removes a step first runs it; a
             // later pull finds another step or nothing.
-            let [cpu, io_pulls] = self.outlet.queue_step(io, busy, work);
-            // Pair with the failure path draining this queue. A concurrent
-            // enqueue either precedes that drain or observes the failure.
-            if io
-                && self
-                    .failure
-                    .as_ref()
-                    .is_some_and(|f| f.failed.load(Ordering::Acquire))
-            {
-                discard_io(&self.outlet);
-                return Err(());
-            }
+            let [cpu, io_pulls] = self.outlet.queue_step(io, busy, work)?;
             for (lane, pulls) in [(false, cpu), (true, io_pulls)] {
                 for _ in 0..pulls {
                     #[cfg(test)]
                     self.outlet.jobs.pool_job();
                     let pull = Self::pull(self.outlet.clone(), lane);
                     if lane {
-                        submit_io(&self.io, &self.failure, pull)?;
+                        let submitted = submit_io(&self.io, &self.failure, pull);
+                        // Lanes that fail from here on drop the queued step
+                        // (`discard_io`), if no thread has taken it.
+                        if self.failure.is_none() {
+                            submitted?;
+                        }
                     } else {
                         worker_pool::enqueue_public(Box::new(pull));
                     }
@@ -1790,13 +1784,14 @@ struct LaneFailure {
     scope: Weak<ReaderScope>,
 }
 
-// A failed lane can leave deferred reads holding admissions. Release the
-// captures off the outlet lock: dropping a sender can wake its producer.
+// A failed lane can leave deferred reads holding admissions, and the queue
+// takes no more of them. Release the captures off the outlet lock: dropping a
+// sender can wake its producer.
 fn discard_io(outlet: &Outlet) {
-    let pending = lock(&outlet.state)
-        .help
-        .as_mut()
-        .map(|help| std::mem::take(&mut help.io));
+    let pending = lock(&outlet.state).help.as_mut().map(|help| {
+        help.io_closed = true;
+        std::mem::take(&mut help.io)
+    });
     drop(pending);
 }
 
@@ -5968,13 +5963,15 @@ mod tests {
         // Queued while no writer waits: the gate is closed, so no lane pull
         // yet. The close opens the gate and hands this step to the lane.
         let (queued_ran, queued) = mpsc::channel();
-        let missing = outlet.queue_step(
-            true,
-            false,
-            Box::new(move || {
-                let _ = queued_ran.send(());
-            }),
-        );
+        let missing = outlet
+            .queue_step(
+                true,
+                false,
+                Box::new(move || {
+                    let _ = queued_ran.send(());
+                }),
+            )
+            .unwrap();
         assert_eq!(missing, [0, 0]);
 
         // The lane's one slot: a read that charges the statement once it

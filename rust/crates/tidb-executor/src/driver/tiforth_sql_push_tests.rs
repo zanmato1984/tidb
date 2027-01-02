@@ -2812,14 +2812,16 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
         let (release_first, held) = mpsc::channel::<()>();
         let (first_started, first) = mpsc::channel();
         // Queued while no writer waits: the gate is closed.
-        let missing = outlet.queue_step(
-            false,
-            false,
-            Box::new(move || {
-                let _ = first_started.send(());
-                let _ = held.recv();
-            }),
-        );
+        let missing = outlet
+            .queue_step(
+                false,
+                false,
+                Box::new(move || {
+                    let _ = first_started.send(());
+                    let _ = held.recv();
+                }),
+            )
+            .unwrap();
         assert_eq!(missing, [0, 0]);
         // The close opens the gate and the first step runs on a lane.
         let _ = outlet.close(None);
@@ -2832,13 +2834,15 @@ fn an_on_demand_writer_waiting_for_a_running_step_leaves_queued_steps_to_the_lan
             std::thread::sleep(Duration::from_millis(1));
         }
         let (second_started, second) = mpsc::channel();
-        let missing = outlet.queue_step(
-            false,
-            false,
-            Box::new(move || {
-                let _ = second_started.send(());
-            }),
-        );
+        let missing = outlet
+            .queue_step(
+                false,
+                false,
+                Box::new(move || {
+                    let _ = second_started.send(());
+                }),
+            )
+            .unwrap();
         let repost = lock(&outlet.state)
             .help
             .as_ref()
@@ -3038,7 +3042,7 @@ fn helped_outlet() -> Arc<Outlet> {
 // Queues a step of the run and, unless `starved`, hands one pull to the host
 // pool (CPU) or to `lane` (I/O), as the partition route's dispatch does.
 fn dispatch_helped(outlet: &Arc<Outlet>, lane: &LanePool, io: bool, starved: bool, step: Step) {
-    outlet.queue_step(io, false, step);
+    outlet.queue_step(io, false, step).unwrap();
     if starved {
         return;
     }
