@@ -1803,9 +1803,10 @@ struct LaneTicket(Option<LaneFailure>);
 impl Drop for LaneTicket {
     fn drop(&mut self) {
         let Some(failure) = self.0.take() else { return };
-        if failure.failed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+        // Also where the lanes have failed before: an earlier round can learn
+        // late that no thread starts for a pull it has no step for, and this
+        // one's own failure must still end it.
+        failure.failed.store(true, Ordering::Release);
         if let Some(scope) = failure.scope.upgrade() {
             scope
                 .outlet
@@ -5779,6 +5780,66 @@ mod tests {
             let error = worker.begin(&statement, on_demand()).err().unwrap();
             assert!(format!("{error:?}").contains("inner I/O lane failed"));
         }
+    }
+
+    // A lane failure of the round before can be recorded late: a pull with no
+    // step left to run found no thread to start on.
+    #[test]
+    fn a_round_reads_on_after_a_late_failure_of_the_one_before() {
+        let statement = crate::StatementMemory::default().with_coprocessor_worker_scope();
+        statement.renew_coprocessor_worker_scope();
+        let memory = tidb_tiforth_statement::bind_page(&statement).unwrap();
+        let mut worker = StatementRun::new(1);
+        let (round, host) = worker.begin(&statement, on_demand()).unwrap();
+        worker.failed.store(true, Ordering::Release);
+        start_reader(
+            &round,
+            host,
+            FiniteCharged {
+                memory,
+                reads: Arc::default(),
+                pages: 2,
+            },
+        );
+        // No lane takes a pull now. The waiting writer reads itself.
+        let (done, rows) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let mut round = round;
+            let mut values = Vec::new();
+            while let Some((page, _)) = round.take(256).unwrap() {
+                values.push(value(&page));
+            }
+            drop(round);
+            done.send(values).unwrap();
+        });
+        let values = rows.recv_timeout(TIMEOUT).expect("the round hangs");
+        writer.join().unwrap();
+        assert_eq!(values, [1, 2]);
+        assert!(worker.wait().is_err());
+        assert!(worker.begin(&statement, on_demand()).is_err());
+    }
+
+    #[test]
+    fn a_round_fails_by_its_own_lane_after_a_late_failure_of_the_one_before() {
+        let statement = crate::StatementMemory::default();
+        let mut worker = StatementRun::new(1);
+        let (mut round, host) = worker.begin(&statement, read_ahead()).unwrap();
+        let token = host.statement().coprocessor_request_cancellation();
+        let (fail, held) = mpsc::channel::<()>();
+        host.dispatch
+            .spawn(true, move || {
+                held.recv().unwrap();
+                panic!("injected lane failure");
+            })
+            .unwrap();
+        worker.failed.store(true, Ordering::Release);
+        fail.send(()).unwrap();
+        assert!(GoContext::sleep(&token.context(), TIMEOUT));
+        let error = round.take(1).unwrap_err();
+        assert!(format!("{error:?}").contains("inner I/O lane failed"));
+        drop(host);
+        drop(round);
+        assert!(worker.wait().is_err());
     }
 
     fn start_reader(round: &StatementRound, host: RunHost, reader: impl NativeRead + 'static) {
