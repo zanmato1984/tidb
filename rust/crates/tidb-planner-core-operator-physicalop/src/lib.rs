@@ -90,6 +90,8 @@ pub mod shuffle;
 pub mod single_scan_index_join;
 pub mod storage_engine_usage;
 pub use shuffle::{PhysicalShuffle, PhysicalShuffleReceiverStub};
+pub mod tiforth;
+pub use tiforth::{TiForthCut, TiForthMark, TiForthSegment, TiForthSegmenter};
 
 use tidb_expr::expression::Expression;
 use tidb_expr::expression::{Column, CorrelatedColumn};
@@ -130,6 +132,9 @@ pub struct BasePhysicalPlan {
     probe_parents: Vec<i32>,
     /// Go `TiFlashFineGrainedShuffleStreamCount`.
     pub tiflash_fine_grained_shuffle_stream_count: u64,
+    /// How the node runs with TiForth, as the executor's segmenter decided
+    /// it ([`TiForthMark`]). Every copy of the node shares the decision.
+    pub tiforth: TiForthMark,
 }
 
 /// A physical operator as the plan tree holds it: Go's `*PhysicalXxx`

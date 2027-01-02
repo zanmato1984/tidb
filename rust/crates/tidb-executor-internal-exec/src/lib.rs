@@ -234,6 +234,9 @@ pub struct BaseExecutorV2 {
     /// allocator when the executor was built, else plain `chunk.New` (Go's
     /// `NewEmptyAllocator`).
     alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
+    /// Not in Go: whether the rows are a table's or an index's, as it stores
+    /// them ([`Self::is_stored`]).
+    stored: bool,
 }
 
 impl std::fmt::Debug for BaseExecutorV2 {
@@ -245,6 +248,7 @@ impl std::fmt::Debug for BaseExecutorV2 {
             .field("init_cap", &self.init_cap)
             .field("max_chunk_size", &self.max_chunk_size)
             .field("alloc_pool", &self.alloc_pool.is_some())
+            .field("stored", &self.stored)
             .finish()
     }
 }
@@ -281,6 +285,46 @@ impl BaseExecutorV2 {
             init_cap,
             max_chunk_size,
             alloc_pool: None,
+            stored: false,
+        }
+    }
+
+    /// With rows that are a table's or an index's, as it stores them.
+    #[must_use]
+    pub fn with_stored(mut self, stored: bool) -> Self {
+        self.stored = stored;
+        self
+    }
+
+    /// Whether the values of the column `at` are read from storage, where
+    /// each is written with the scale and within the precision its column
+    /// declares. A computed value can have more digits than its declaration.
+    #[must_use]
+    pub fn is_stored(&self, at: usize) -> bool {
+        self.stored
+            && self
+                .schema
+                .columns
+                .get(at)
+                .is_some_and(|column| column.id > 0 && column.virtual_expr.is_none())
+    }
+
+    /// The rows' columns `slots` alone.
+    ///
+    /// # Panics
+    /// If a slot is no column.
+    #[must_use]
+    pub fn of_columns(&self, slots: &[usize]) -> Self {
+        let columns = slots.iter().map(|&at| self.schema.columns[at].clone());
+        let types = slots.iter().map(|&at| self.ret_field_types[at].clone());
+        ExecutorMeta {
+            schema: Schema::new(columns.collect()),
+            ret_field_types: types.collect(),
+            id: self.id,
+            init_cap: self.init_cap,
+            max_chunk_size: self.max_chunk_size,
+            alloc_pool: self.alloc_pool.clone(),
+            stored: self.stored,
         }
     }
 

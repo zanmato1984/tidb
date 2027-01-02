@@ -544,3 +544,135 @@ fn a_user_variable_a_select_only_reads_is_planned_as_its_constant() {
     );
     assert_eq!(one_row(&mut session, "SELECT * FROM rv WHERE b = @x"), ["1", "A", "1.5"]);
 }
+
+/// A session with `t`, whose `x` counts from 1 to 200, that reads 32 rows at
+/// a time in one worker.
+fn session_of_small_chunks() -> Session {
+    let mut session = Session::new();
+    let rows: Vec<_> = (1..=200).map(|x| format!("({x}, {})", x % 7)).collect();
+    for sql in [
+        "CREATE TABLE t (x INT PRIMARY KEY, y INT)",
+        &format!("INSERT INTO t VALUES {}", rows.join(", ")),
+        "SET tidb_init_chunk_size = 32, tidb_max_chunk_size = 32",
+        "SET tidb_executor_concurrency = 1, tidb_projection_concurrency = 1",
+    ] {
+        session.run(sql).unwrap();
+    }
+    session
+}
+
+/// A LIMIT asks the Selection below it for the rows it still needs, and that
+/// one reads no input past the chunk with the last of them: `@c` is the last
+/// `x` that was read. A row further on may fail.
+#[test]
+fn a_limit_bounds_the_rows_a_selection_reads() {
+    let mut session = session_of_small_chunks();
+    session.run("CREATE TABLE g (k INT, x INT)").unwrap();
+    session.run("INSERT INTO g SELECT x, x FROM t").unwrap();
+    let joined = "JOIN t b ON a.x = b.x WHERE b.x % 3 = 0";
+    let set = "(SELECT @c := x AS x, y FROM t) d";
+    let grouped = "SELECT /*+ STREAM_AGG() */ k, MAX(x) FROM (SELECT k, @c := x AS x FROM (SELECT k, x FROM g ORDER BY k LIMIT 150) i) d GROUP BY k";
+    // The rows each statement returns, and `@c` after it.
+    for (sql, rows, last) in [
+        (format!("SELECT x, @c FROM {set} WHERE x % 2 = 0 LIMIT 7"), 7, 32),
+        (
+            format!("SELECT x, @c FROM {set} WHERE x % 2 = 0 AND x + 9223372036854775707 > 0 LIMIT 40"),
+            40,
+            96,
+        ),
+        // The rows it skips count too.
+        (format!("SELECT x, @c FROM {set} WHERE x % 2 = 0 LIMIT 14, 1"), 1, 32),
+        // A condition that assigns a variable: one row at a time.
+        ("SELECT x FROM t WHERE (@c := x) > 3 LIMIT 5".to_owned(), 5, 8),
+        ("SELECT x FROM (SELECT x FROM t UNION ALL SELECT x FROM g) d WHERE (@c := x) > 3 LIMIT 5".to_owned(), 5, 8),
+        // The join fills the chunk of the Selection, which has its rows in
+        // the first 32.
+        (
+            format!("SELECT x, @c FROM (SELECT /*+ MERGE_JOIN(a, b) */ @c := a.x AS x FROM t a {joined}) d WHERE x % 2 = 0 LIMIT 5"),
+            5,
+            96,
+        ),
+        (
+            format!("SELECT x, @c FROM (SELECT /*+ HASH_JOIN(a, b) */ @c := a.x AS x FROM t a {joined}) d WHERE x % 2 = 0 LIMIT 5"),
+            5,
+            96,
+        ),
+        (
+            "SELECT x, @c FROM (SELECT @c := x AS x, y FROM (SELECT x, y FROM t ORDER BY x LIMIT 150) c) d WHERE x % 2 = 0 LIMIT 7".to_owned(),
+            7,
+            32,
+        ),
+        (
+            "SELECT x, @c FROM (SELECT /*+ STREAM_AGG() */ @c := x AS x, COUNT(*) FROM t GROUP BY x) d WHERE x % 2 = 0 LIMIT 7".to_owned(),
+            7,
+            32,
+        ),
+        // Row 33 ends the 32nd group. The Selection has no session effect of
+        // its own, so the LIMIT is a member with it.
+        (format!("{grouped} HAVING MAX(x) > 0 LIMIT 1"), 1, 64),
+        (format!("{grouped} HAVING MAX(x) % 2 = 0 LIMIT 3, 2"), 2, 64),
+    ] {
+        session.run("SET @c = NULL").unwrap();
+        let read = row_text(session.run(&sql));
+        assert_eq!(read.len(), rows, "{sql}");
+        assert_eq!(one_row(&mut session, "SELECT @c"), [last.to_string()], "{sql}");
+        if rows < 32 && read[0].len() == 2 && sql.contains("x, @c") {
+            assert!(read.iter().all(|row| row[1] == last.to_string()), "{sql}: {read:?}");
+        }
+    }
+}
+
+/// So does a Selection at the bottom of its segment: it evaluates all the
+/// rows of a full chunk of its source, however few the LIMIT asks for.
+#[test]
+fn a_selection_reads_full_chunks_of_its_source() {
+    let mut session = session_of_small_chunks();
+    let sorted = "ORDER BY y, x LIMIT 120";
+    let ranked = "SELECT x, ROW_NUMBER() OVER (ORDER BY y, x) r FROM t";
+    for source in [format!("SELECT x, y FROM t {sorted}"), ranked.to_owned()] {
+        for limit in ["LIMIT 1", "LIMIT 3", "LIMIT 5, 4"] {
+            session.run("SELECT LAST_INSERT_ID(77)").unwrap();
+            let sql = format!(
+                "SELECT @v := x, @c FROM ({source}) s WHERE LAST_INSERT_ID(x) % 2 = 1 {limit}"
+            );
+            session.run(&sql).unwrap();
+            // The 32nd row: 28 have `y` 0, and 1, 8, 15 and 22 follow.
+            assert_eq!(
+                one_row(&mut session, "SELECT LAST_INSERT_ID()"),
+                ["22"],
+                "{sql}"
+            );
+        }
+    }
+}
+
+/// The plan gives `@c` the type of the value it assigns to it, NOT NULL
+/// included. The variable is NULL until a row assigns it.
+#[test]
+fn a_variable_no_row_assigned_is_null() {
+    let mut session = session_of_small_chunks();
+    let assigned = "(SELECT @c := x AS x, y FROM t WHERE x < 3) d";
+    for (sql, expected) in [
+        ("SELECT @c", "NULL"),
+        ("SELECT @c, y FROM t WHERE x = 1", "NULL,1"),
+        ("SELECT @c + 1, CAST(@c AS DECIMAL(5, 1)), -@c FROM t WHERE x = 1", "NULL,NULL,NULL"),
+        ("SELECT IFNULL(@c, @c), IF(x > 0, @c, x), COALESCE(@c, x) FROM t WHERE x = 1", "NULL,NULL,1"),
+        ("SELECT x, GREATEST(@c, 1), GREATEST(@c, @c) + 1 FROM t WHERE x < 2", "1,NULL,NULL"),
+        ("SELECT x, LEAST(@c, 1), LEAST(@c, @c) FROM t WHERE x < 2", "1,NULL,NULL"),
+        ("SELECT @c IS NULL, @c <=> x, @c <=> NULL FROM t WHERE x < 2", "1,0,1"),
+        (&format!("SELECT x, (SELECT @c) FROM {assigned} LIMIT 1"), "1,NULL"),
+        ("SELECT MAX(c), COUNT(*) FROM (SELECT @c AS c FROM t WHERE x < 3) d", "NULL,2"),
+        (
+            "SELECT c, LAG(c, 1, x) OVER (ORDER BY x DESC) FROM (SELECT @c AS c, x FROM t WHERE x < 3) d LIMIT 1",
+            "NULL,2",
+        ),
+        ("SELECT c FROM (SELECT @c AS c, y FROM t ORDER BY y, x LIMIT 1) d", "NULL"),
+    ] {
+        session.run("SET @c = NULL").unwrap();
+        // It assigns no row, and gives `@c` its type.
+        assert!(row_text(session.run("SELECT @c := x, @c FROM t WHERE x < 1")).is_empty());
+        let rows = row_text(session.run(sql));
+        assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+        assert_eq!(rows[0].join(","), expected, "{sql}");
+    }
+}

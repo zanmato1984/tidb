@@ -6218,6 +6218,38 @@ mod tests {
         assert_eq!(object.to_string(), r#"{"\u2028": "\u2029"}"#);
     }
 
+    #[test]
+    fn json_text_escapes_each_invalid_utf8_byte_like_go() {
+        for (bytes, text) in [
+            (b"\xe9".as_slice(), r#""\ufffd""#),
+            (b"\xe1\x80A\xf0\x9f", r#""\ufffd\ufffdA\ufffd\ufffd""#),
+            (
+                b"\xef\xbf\xbd\xe1\x80\"\xf0\x9f\x98\x80\xe2\x80\xa8",
+                r#""�\ufffd\ufffd\"😀\u2028""#,
+            ),
+        ] {
+            let mut payload = vec![bytes.len() as u8];
+            payload.extend_from_slice(bytes);
+            let value = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, payload.clone());
+            assert_eq!(value.to_string(), text);
+            assert_eq!(value.value(), payload);
+            assert_eq!(value.to_value(), Err(BinaryJSONError::InvalidBinary));
+        }
+    }
+
+    #[test]
+    fn json_text_escapes_invalid_utf8_in_nested_values_and_keys() {
+        let string = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, vec![1, 0xe9]);
+        let array = encode_binary_array(&[string, literal(JSON_LITERAL_TRUE)]).unwrap();
+        let mut object = encode_binary_object(&[("x", array)]).unwrap();
+        let key_offset = HEADER_SIZE + KEY_ENTRY_SIZE + VALUE_ENTRY_SIZE;
+        object.value[key_offset] = 0xff;
+        let nested = encode_binary_array(&[object]).unwrap();
+        let encoded = nested.encoded();
+        assert_eq!(nested.to_string(), r#"[{"\ufffd": ["\ufffd", true]}]"#);
+        assert_eq!(nested.encoded(), encoded);
+    }
+
     /// Complete translation of
     /// `pkg/types/json_binary_functions_test.go::TestBinaryCompare`.
     #[test]

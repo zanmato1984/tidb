@@ -336,6 +336,7 @@ impl DecorrelateSolver {
     /// carrying its columns through `firstrow`. Answers the aggregation's child,
     /// the apply's new inner plan.
     fn pull_up_aggregation(
+        ctx: &RuleContext<'_>,
         apply: &mut LogicalApply,
         outer_columns: &Schema,
         agg: &mut LogicalAggregation,
@@ -381,7 +382,7 @@ impl DecorrelateSolver {
                 })
                 .collect();
             new_agg_funcs.push(
-                AggFuncDesc::new(&NoColumns, func.name(), agg_args, func.has_distinct)
+                AggFuncDesc::new(ctx.eval_context, func.name(), agg_args, func.has_distinct)
                     .map_err(|error| PlanError::internal(error.to_string()))?,
             );
         }

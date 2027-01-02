@@ -44,13 +44,14 @@
 //! `RuntimeStatsColl` when execution-info collection is enabled.
 
 // The parallel scans' spawned tasks nest a plan's types past the default depth
-// of the `Send` check.
+// of the `Send` check, and the futures of a TiForth run hold what their
+// statement holds.
 #![recursion_limit = "256"]
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
-
 pub mod executor_errors;
 mod expression_codec_fn;
 pub mod inspection_profile;
@@ -395,3 +396,16 @@ pub mod brie_utils;
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 #[cfg(test)]
 tidb_planner_init::link!();
+
+#[cfg(test)]
+mod host_parity;
+
+#[cfg(feature = "tiforth")]
+mod tiforth_hashjoin_tcp_probe;
+
+/// Whether this build carries the TiForth adapter (`tiforth` feature): a
+/// test whose expectation differs on the TiForth route reads it together
+/// with the process switch.
+pub fn tiforth_built() -> bool {
+    cfg!(feature = "tiforth")
+}

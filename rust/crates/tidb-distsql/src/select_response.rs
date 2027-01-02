@@ -43,6 +43,14 @@ use crate::WarningCollector;
 
 use tidb_copr::response_channel::*;
 
+/// Decode the optional full MySQL diagnostic bytes. The original UTF-8 `msg`
+/// remains a valid reply from a producer that has not set the new field.
+pub fn sql_diagnostic_message(diagnostic: &tidb_proto::tipb::Error) -> String {
+    match diagnostic.mysql_message.as_deref() {
+        Some(raw) => tidb_hack::raw_bytes::bytes_to_str(raw).into_owned(),
+        None => diagnostic.msg().to_owned(),
+    }
+}
 /// A response's error as its select result's.
 fn response_channel_error(error: QueryResponseError) -> ResponseChannelError {
     match error {
@@ -1017,7 +1025,7 @@ impl SelectResponseIter {
             }
             return Err(ResponseChannelError::SelectResponse {
                 code: error.code.unwrap_or_default(),
-                message: error.msg.clone().unwrap_or_default(),
+                message: sql_diagnostic_message(error),
             });
         }
         if response.intermediate_outputs.len() != self.intermediate_output_types.len() {
@@ -1029,7 +1037,7 @@ impl SelectResponseIter {
         for warning in &response.warnings {
             self.warnings.append_tikv_warning(
                 warning.code.unwrap_or_default(),
-                warning.msg.clone().unwrap_or_default(),
+                sql_diagnostic_message(warning),
             );
         }
         // Go `selectResult.fetchResp`: an MPP gather whose coordinator does

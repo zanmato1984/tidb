@@ -158,7 +158,7 @@ tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-ddl-serverstate = { path = "../tidb-ddl-serverstate" }
 tidb-planner = { path = "../tidb-planner" }
 tidb-unistore = { path = "../tidb-unistore" }
-tidb-executor = { path = "../tidb-executor" }
+tidb-executor = { path = "../tidb-executor", features = ["tiforth"] }
 tidb-meta = { path = "../tidb-meta" }
 tidb-stmtsummary = { path = "../tidb-stmtsummary" }
 tidb-log = { path = "../tidb-log" }
@@ -206,6 +206,7 @@ tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 rand = "0.10"
 tidb-planner-init = { path = "../tidb-planner-init" }
 tikv-client = { workspace = true, features = ["failpoints"] }
+tidb-executor = { path = "../tidb-executor", features = ["tiforth-count-test"] }
 flate2 = "1"
 tidb-sem-v2 = { path = "../tidb-sem-v2", features = ["intest"] }
 tidb-ddl = { path = "../tidb-ddl", features = ["failpoints"] }

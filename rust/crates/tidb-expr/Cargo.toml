@@ -15,12 +15,20 @@ workspace = true
 [features]
 # Test helpers for the crates above (`testutil`).
 test-util = []
-
+tiforth-binding = ["dep:tiforth-expression", "dep:tiforth-functions", "dep:tiforth-types", "dep:tiforth-host-binding"]
+# Test builds only (tidb-executor's dev-dependency): with `tiforth-binding`, the
+# TiForth route checks that each call planned while it was built plans the same
+# when it is bound.
+tiforth-plan-check = []
 [dependencies]
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 smallvec = { workspace = true }
 md-5 = { workspace = true }
 tidb-failpoint = { path = "../tidb-failpoint" }
+tiforth-expression = { path = "../../../../tiforth/crates/tiforth-expression", optional = true }
+tiforth-functions = { path = "../../../../tiforth/crates/tiforth-functions", optional = true }
+tiforth-host-binding = { path = "../../../../tiforth/crates/tiforth-host-binding", optional = true }
+tiforth-types = { path = "../../../../tiforth/crates/tiforth-types", optional = true }
 tikv-client.workspace = true
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-kv = { path = "../tidb-kv" }
@@ -88,6 +96,7 @@ tidb-expropt = { path = "../tidb-expropt", features = ["mock"] }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
+tiforth-test-expression = { path = "../../../../tiforth/test-support/expression" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }
 prost = { workspace = true }
 tempfile = { workspace = true }
