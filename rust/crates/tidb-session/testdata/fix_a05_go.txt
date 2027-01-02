@@ -67,21 +67,28 @@ select /*+ stream_agg() */ p/q,count(*) from pq group by p/q
 => ROWS 0.33333333333333|2
 select count(distinct p/q) from pq
 => ERR 8029 Bad Number
+=> TIFORTH RS 1
 select sum(distinct p/q) from pq
 => ERR 8029 Bad Number
+=> TIFORTH RS 0.33333333333333
 select avg(distinct p/q) from pq
 => ERR 8029 Bad Number
+=> TIFORTH RS 0.333333333333333333
 select approx_count_distinct(p/q) from pq
 => ERR 8029 Bad Number
+=> TIFORTH RS 1
 select /*+ hash_join(a,b) */ a.id,b.id from pq a join pq b on a.p/a.q=b.p/b.q
 => ERR 8029 Bad Number
+=> TIFORTH RS 1|2;1|1;2|2;2|1
 select id from pq where p/q in (select p/q from pq)
 => ERR 8029 Bad Number
+=> TIFORTH RS 1;2
 with recursive c as (select p/q x, 1 n from pq union distinct select x,n+1 from c where n<3) select * from c
 => ERR 8029 Bad Number
 set tidb_hash_join_version='legacy'
 select /*+ hash_join(a,b) */ a.id,b.id from pq a join pq b on a.p/a.q=b.p/b.q
 => ERR 8029 Bad Number
+=> TIFORTH RS 1|2;1|1;2|2;2|1
 ## recursive_cte_quotient
 create table cn(a decimal(10,4), b int)
 insert into cn values(1,3)
@@ -146,14 +153,17 @@ select /*+ hash_join(a,b) */ a.id,vec_as_text(a.v),vec_as_text(b.v) from a left 
 => ROWS 1|[1,2]|[1,2];2|NULL|NULL;3|[5,6]|NULL
 select /*+ hash_join(a,b) */ a.id,b.id,a.v,b.v from b right join a on a.id=b.id and a.v=b.v order by a.id
 => ERR 1105 unsupport column type for pre-alloc 225
+=> TIFORTH ROWS 1|1|[1,2]|[1,2];2|NULL|NULL|NULL;3|NULL|[5,6]|NULL
 select /*+ hash_join(a,b) */ a.id from a join b on a.id=b.id and vec_l2_distance(a.v,b.v)<1
 => ROWS 1
 with c as (select id,v from a) select x.id,vec_as_text(x.v),vec_as_text(y.v) from c x join c y on x.id=y.id order by x.id
 => ROWS 1|[1,2]|[1,2];2|NULL|NULL;3|[5,6]|[5,6]
 select /*+ hash_join(a,b) */ a.id from a join b on a.v=b.v
 => ERR 1105 unsupport column type for pre-alloc 225
+=> TIFORTH ROWS 1
 select a.id from a where v in (select v from b)
 => ERR 1105 unsupport column type for pre-alloc 225
+=> TIFORTH ROWS 1
 select /*+ hash_join(a,b) */ a.id from a join b on a.i=b.v
 => ERR 1105 cannot cast from int to vector
 select hex(v) from a

@@ -938,6 +938,24 @@ pub trait Columns {
         4
     }
 
+    /// Whether AVG of a DECIMAL is declared with at most 30 fraction digits,
+    /// the most a DECIMAL column has. Go's declaration has no such limit
+    /// (`UpdateFlenAndDecimalUnderLimit`): over a DECIMAL(40,30) it has 34. A
+    /// statement that runs TiForth has the limit, in every plan node, also one
+    /// that stays native (TiForth docs/decimal-representation.md#avg-of-a-decimal).
+    fn limits_avg_scale(&self) -> bool {
+        false
+    }
+
+    /// Whether the sums and the variances at the root read a column of the type
+    /// NULL as `m + 0` does. Go casts no argument of that type
+    /// (`WrapCastForAggArgs`) and fails on the first value of such a column
+    /// (`index out of range`); only a recursive CTE's holds one. A statement
+    /// that runs TiForth casts it, in every plan node.
+    fn casts_null_columns(&self) -> bool {
+        false
+    }
+
     /// Advances this session's `RAND()` generator.
     fn rand_next(&self) -> Option<f64> {
         None

@@ -278,10 +278,11 @@ mod tests {
 
     use tidb_datatype::FieldTypeCode;
 
-    use tidb_memory::ActionOnExceed;
+    use tidb_memory::{ActionOnExceed, ArcAction};
 
     use super::*;
     use crate::compare::get_compare_func;
+    use crate::row_container::tests::CountingFallback;
     use crate::test_temp_storage::{isolated_storage, storage};
     use tidb_spill_storage::SpillEncryptionMethod;
     use tidb_sqlkiller::KillSignal;
@@ -640,5 +641,72 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.to_string(), "sort meet error");
+    }
+
+    /// #45: the sorted container's spill sorts first (the pre-spill hook,
+    /// inside `Spilling`). Neither that, the reset of the spilled container
+    /// nor a close consumes memory, which could run an action that waits for
+    /// the spill to end.
+    #[test]
+    fn sort_and_spill_reset_and_close_never_consume_memory() {
+        let statement_tracker = Tracker::new(-1, -1);
+        let counting = Arc::new(CountingFallback::default());
+        statement_tracker.set_action_on_exceed(Some(Arc::clone(&counting) as ArcAction));
+        let filled = || {
+            statement_tracker.set_bytes_limit(-1);
+            let mut rows = sorted(1, vec![false], vec![0]);
+            rows.mem_tracker().attach_to(&statement_tracker);
+            for start in [8_i64, 0, 4] {
+                let mut chunk = Chunk::new_chunk_with_capacity(&fields(1), 4);
+                for value in start..start + 4 {
+                    chunk.append_int64(0, value);
+                }
+                rows.add(chunk).expect("add");
+            }
+            statement_tracker.set_bytes_limit(1);
+            rows
+        };
+
+        let mut rows = filled();
+        rows.mem_tracker().consume(1).unwrap();
+        assert_eq!(
+            counting.calls.load(SeqCst),
+            1,
+            "a positive consume above quota counts"
+        );
+        rows.mem_tracker().consume(-1).unwrap();
+        rows.spill_to_disk();
+        assert!(rows.already_spilled());
+        assert_eq!(
+            counting.calls.load(SeqCst),
+            1,
+            "the sort and spill consumed memory"
+        );
+        rows.reset();
+        assert!(!rows.already_spilled());
+        assert_eq!(
+            counting.calls.load(SeqCst),
+            1,
+            "the reset of a spilled container consumed memory"
+        );
+        rows.close();
+        // As in Go, a reset forgets the row pointers but not their charge.
+        let after_reset = statement_tracker.bytes_consumed();
+
+        for spill in [false, true] {
+            let mut rows = filled();
+            if spill {
+                statement_tracker.set_bytes_limit(-1);
+                rows.spill_to_disk();
+                statement_tracker.set_bytes_limit(1);
+            }
+            rows.close();
+            assert_eq!(
+                counting.calls.load(SeqCst),
+                1,
+                "the close (spilled: {spill}) consumed memory"
+            );
+        }
+        assert_eq!(statement_tracker.bytes_consumed(), after_reset);
     }
 }

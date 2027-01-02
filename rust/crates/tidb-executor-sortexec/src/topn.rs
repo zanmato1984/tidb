@@ -223,7 +223,7 @@ fn spill_parallel_worker_heap(
 /// column index and type instead of re-evaluating an expression on every row,
 /// while the source package's multi-key surface keeps more than one.
 #[derive(Clone, Debug)]
-struct RankPrefix {
+pub struct RankPrefix {
     columns: Vec<RankPrefixColumn>,
 }
 
@@ -233,6 +233,67 @@ struct RankPrefixColumn {
     column_idx: usize,
     prefix_len: i64,
     field_type: FieldType,
+}
+
+impl RankPrefix {
+    /// Of the child column `column_idx`: `prefix_len` as
+    /// [`TopNExec::with_rank_prefix`] takes it.
+    #[must_use]
+    pub fn new(column_idx: usize, prefix_len: i64, field_type: FieldType) -> Self {
+        Self {
+            columns: vec![RankPrefixColumn {
+                column_idx,
+                prefix_len,
+                field_type,
+            }],
+        }
+    }
+
+    /// Returns Go's truncated RankTopN prefix keys for one child row.
+    #[must_use]
+    pub fn key(&self, row: tidb_chunk::row::Row<'_>) -> Vec<Datum> {
+        self.columns
+            .iter()
+            .map(|column| {
+                let mut value = row.get_datum(column.column_idx, &column.field_type);
+                tidb_tablecodec::cut_datum_by_prefix_len(
+                    &mut value,
+                    column.prefix_len,
+                    &column.field_type,
+                );
+                value
+            })
+            .collect()
+    }
+
+    /// Compares two truncated prefix-key vectors under each source column's
+    /// rule. Go's `slices.Equal` requires equal lengths and equal elements;
+    /// NULL remains equal to NULL and ordered below every value, exactly as
+    /// Go's `truncateKey` marker behaves.
+    pub fn equal(&self, left: &[Datum], right: &[Datum]) -> Result<bool, ExecError> {
+        if left.len() != self.columns.len() || right.len() != self.columns.len() {
+            return Ok(false);
+        }
+        for (index, column) in self.columns.iter().enumerate() {
+            let equal = if column.prefix_len == tidb_datatype::UNSPECIFIED_LENGTH {
+                // Go's `UnspecifiedLength` (`-1`) path compares the hash-encoded
+                // complete datum, not its expression collation. In particular,
+                // `utf8mb4_general_ci` values that differ only by case remain
+                // distinct here; collation folding belongs only to a truncated key.
+                left[index] == right[index]
+            } else {
+                tidb_expr::compare_datums(
+                    &left[index],
+                    &right[index],
+                    column.field_type.collation(),
+                )? == Ordering::Equal
+            };
+            if !equal {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 struct ParallelTopNWorker {
@@ -405,13 +466,7 @@ where
         prefix_len: i64,
         field_type: FieldType,
     ) -> Self {
-        self.rank_prefix = Some(RankPrefix {
-            columns: vec![RankPrefixColumn {
-                column_idx,
-                prefix_len,
-                field_type,
-            }],
-        });
+        self.rank_prefix = Some(RankPrefix::new(column_idx, prefix_len, field_type));
         self
     }
 
@@ -483,54 +538,6 @@ where
         );
     }
 
-    /// Returns Go's truncated RankTopN prefix keys for one child row.
-    fn rank_prefix_key(&self, row: tidb_chunk::row::Row<'_>) -> Vec<Datum> {
-        let prefix = self.rank_prefix.as_ref().expect("rank prefix configured");
-        prefix
-            .columns
-            .iter()
-            .map(|column| {
-                let mut value = row.get_datum(column.column_idx, &column.field_type);
-                tidb_tablecodec::cut_datum_by_prefix_len(
-                    &mut value,
-                    column.prefix_len,
-                    &column.field_type,
-                );
-                value
-            })
-            .collect()
-    }
-
-    /// Compares two truncated prefix-key vectors under each source column's
-    /// rule. Go's `slices.Equal` requires equal lengths and equal elements;
-    /// NULL remains equal to NULL and ordered below every value, exactly as
-    /// Go's `truncateKey` marker behaves.
-    fn rank_prefixes_equal(&self, left: &[Datum], right: &[Datum]) -> Result<bool, ExecError> {
-        let prefix = self.rank_prefix.as_ref().expect("rank prefix configured");
-        if left.len() != prefix.columns.len() || right.len() != prefix.columns.len() {
-            return Ok(false);
-        }
-        for (index, column) in prefix.columns.iter().enumerate() {
-            let equal = if column.prefix_len == tidb_datatype::UNSPECIFIED_LENGTH {
-                // Go's `UnspecifiedLength` (`-1`) path compares the hash-encoded
-                // complete datum, not its expression collation. In particular,
-                // `utf8mb4_general_ci` values that differ only by case remain
-                // distinct here; collation folding belongs only to a truncated key.
-                left[index] == right[index]
-            } else {
-                tidb_expr::compare_datums(
-                    &left[index],
-                    &right[index],
-                    column.field_type.collation(),
-                )? == Ordering::Equal
-            };
-            if !equal {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// Go `chunk.List.Add`: takes a whole child chunk into the store.
     fn add_chunk(&mut self, chunk: Chunk) {
         self.heap.add_chunk(chunk);
@@ -552,6 +559,7 @@ where
     /// Go RankTopN retains the boundary prefix group before sorting results.
     fn fetch_rank_topn(&mut self) -> Result<(), ExecError> {
         self.ensure_heap_init();
+        let rank = self.rank_prefix.clone().expect("rank prefix configured");
         let mut boundary_prefix: Option<Vec<Datum>> = None;
         let mut boundary_complete = false;
         while !boundary_complete || (self.stored_len() as u64) < self.total_limit {
@@ -562,9 +570,9 @@ where
             }
             for row_idx in 0..chunk.num_rows() {
                 let row = chunk.get_row(row_idx);
-                let prefix = self.rank_prefix_key(row);
+                let prefix = rank.key(row);
                 if let Some(boundary) = boundary_prefix.as_ref() {
-                    if !self.rank_prefixes_equal(&prefix, boundary)? {
+                    if !rank.equal(&prefix, boundary)? {
                         boundary_complete = true;
                         break;
                     }
@@ -1353,7 +1361,8 @@ mod tests {
             b"prefix".to_vec(),
             tidb_charset::Collation::Utf8Mb4GeneralCi,
         )];
-        assert!(!exec.rank_prefixes_equal(&upper, &lower).unwrap());
+        let rank = exec.rank_prefix.unwrap();
+        assert!(!rank.equal(&upper, &lower).unwrap());
     }
 
     #[test]
@@ -1374,9 +1383,10 @@ mod tests {
         chunk.append_string(0, "abcXYZ");
         chunk.append_string(0, "abcxyz");
 
-        let left = exec.rank_prefix_key(chunk.get_row(0));
-        let right = exec.rank_prefix_key(chunk.get_row(1));
-        assert!(exec.rank_prefixes_equal(&left, &right).unwrap());
+        let rank = exec.rank_prefix.unwrap();
+        let left = rank.key(chunk.get_row(0));
+        let right = rank.key(chunk.get_row(1));
+        assert!(rank.equal(&left, &right).unwrap());
         assert_eq!(left[0].as_raw_bytes(), Some(&b"abc"[..]));
     }
 

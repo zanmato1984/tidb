@@ -710,6 +710,13 @@ impl SharedBytes {
             if !matches!(bytes, FrozenBytes::Gathered(_) | FrozenBytes::RelocatedRaw(_)))
     }
 
+    pub(crate) fn frozen_slice(&self) -> Option<bytes::Bytes> {
+        match &self.backing {
+            Backing::Frozen(bytes) => Some(bytes.bytes().slice(self.start..self.start + self.len)),
+            Backing::Owned(_) | Backing::Retained { .. } | Backing::Shared(_) => None,
+        }
+    }
+
     pub(crate) fn capacity(&self) -> usize {
         match &self.backing {
             Backing::Owned(bytes) => bytes.capacity().saturating_sub(self.start),

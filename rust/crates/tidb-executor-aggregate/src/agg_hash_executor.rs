@@ -82,6 +82,54 @@ pub struct HashAggExecBuild {
     pub enable_parallel_hashagg_spill: bool,
 }
 
+/// The inputs of the soft-limit spill action a `HashAggExec` registers at
+/// `Open`, as the executor builder sets them. Hosts that replace the
+/// executor read the same decision ([`Self::soft_limit_spill`]), so the two
+/// cannot drift apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HashAggSpillGates {
+    /// Go `IsUnparallelExec`.
+    pub is_unparallel_exec: bool,
+    /// Go `TrackAggregateMemoryUsage`.
+    pub track_aggregate_memory_usage: bool,
+    /// Go `EnableParallelHashaggSpill`.
+    pub enable_parallel_hashagg_spill: bool,
+}
+
+/// The soft-limit spill action a `HashAggExec` registers at `Open`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftLimitSpill {
+    /// None: at the soft limit nothing happens for this aggregate; the
+    /// hard-limit action alone applies.
+    None,
+    /// Go `initForUnparallelExec`: `AggSpillDiskAction`.
+    Serial,
+    /// Go `initForParallelExec`: `ParallelAggSpillDiskAction`.
+    Parallel,
+}
+
+impl HashAggSpillGates {
+    /// Go `initForUnparallelExec` registers the serial action when the
+    /// aggregate's memory is tracked and temporary storage is on.
+    /// `initForParallelExec` registers the parallel action under the same
+    /// two gates only with parallel spill enabled.
+    #[must_use]
+    pub fn soft_limit_spill(self, tmp_storage_on_oom: bool) -> SoftLimitSpill {
+        let is_tracker_enabled = self.track_aggregate_memory_usage && tmp_storage_on_oom;
+        if self.is_unparallel_exec {
+            if is_tracker_enabled {
+                SoftLimitSpill::Serial
+            } else {
+                SoftLimitSpill::None
+            }
+        } else if is_tracker_enabled && self.enable_parallel_hashagg_spill {
+            SoftLimitSpill::Parallel
+        } else {
+            SoftLimitSpill::None
+        }
+    }
+}
+
 /// The parallel path's channels and workers between `Open` and `Close`.
 struct ParallelExec<C: Columns + Send + Sync + 'static> {
     /// Go `finishCh`; dropping it is Go's `close(e.finishCh)`.
@@ -491,6 +539,15 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         self.runtime_stats = source.map(|source| (source, plan_id));
     }
 
+    fn soft_limit_spill(&self) -> SoftLimitSpill {
+        HashAggSpillGates {
+            is_unparallel_exec: self.is_unparallel_exec,
+            track_aggregate_memory_usage: self.track_aggregate_memory_usage,
+            enable_parallel_hashagg_spill: self.enable_parallel_hashagg_spill,
+        }
+        .soft_limit_spill(self.memory.tmp_storage_on_oom())
+    }
+
     fn stmt_child(&mut self) -> &mut Box<dyn Executor> {
         self.child.as_mut().expect("the executor owns its child outside the parallel run")
     }
@@ -535,7 +592,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         let data_in_disk = DataInDiskByChunks::new(self.child_field_types.clone(), "", self.memory.spill_storage());
         let tmp_chk_for_spill = self.stmt_child().new_chunk();
         self.tmp_chk_for_spill = tmp_chk_for_spill;
-        if self.track_aggregate_memory_usage && self.memory.tmp_storage_on_oom() {
+        if self.soft_limit_spill() == SoftLimitSpill::Serial {
             let disk_tracker = self.reset_disk_tracker();
             disk_tracker.attach_to(self.memory.stmt_disk_tracker());
             data_in_disk.disk_tracker().attach_to(&disk_tracker);

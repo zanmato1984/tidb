@@ -101,6 +101,8 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
+    tidb_config::config_tree::config::tiforth_process_switch()
+        .map_err(|reason| invalid("TIDB_TIFORTH_ENABLED", &reason))?;
     let arguments: Vec<String> = arguments.into_iter().map(Into::into).skip(1).collect();
     crate::main_flags::MainFlags::parse(&arguments)
         .map_err(|error| invalid("main.go flags", &error.to_string()))

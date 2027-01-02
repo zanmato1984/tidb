@@ -31,6 +31,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod kill_subscription;
+pub use kill_subscription::KillSubscription;
+
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, PoisonError};
 use tidb_goruntime::sync::{Mutex, MutexGuard};
@@ -85,6 +88,7 @@ struct KillEventState {
     desc: String,
     /// The connection's current kill-event channel, shared until reset.
     channel: Option<(Option<Sender<()>>, Receiver<()>)>,
+    subscribers: Vec<kill_subscription::Subscriber>,
 }
 
 #[derive(Default)]
@@ -198,43 +202,54 @@ impl SqlKiller {
         state.desc.clear();
         // Dropping the sender leaves older receivers permanently ready.
         state.channel = None;
+        state.subscribers.clear();
     }
 
     /// Sets the kill-event reason and sends the signal (Go
     /// `SendKillSignalWithKillEventReason`).
     pub fn send_kill_signal_with_reason(&self, signal: KillSignal, desc: &str) {
-        let (signal_sent, event_desc) = {
+        let (signal_sent, event_desc, subscribers) = {
             let mut state = lock_unpoison(&self.kill_event.state);
             state.desc = desc.to_string();
-            let result = self.send_kill_signal_locked(&state, signal);
+            let result = self.send_kill_signal_locked(&mut state, signal);
             Self::trigger_kill_event_locked(&mut state);
             result
         };
         if signal_sent {
-            self.log_kill_signal(signal, &event_desc);
+            self.log_kill_signal(signal, &event_desc, subscribers);
         }
     }
 
     fn send_kill_signal_locked(
         &self,
-        state: &KillEventState,
+        state: &mut KillEventState,
         reason: KillSignal,
-    ) -> (bool, String) {
+    ) -> (bool, String, Vec<kill_subscription::Subscriber>) {
         if self
             .signal
             .compare_exchange(0, reason.raw(), SeqCst, SeqCst)
             .is_ok()
         {
-            (true, state.desc.clone())
+            (
+                true,
+                state.desc.clone(),
+                std::mem::take(&mut state.subscribers),
+            )
         } else {
-            (false, String::new())
+            (false, String::new(), Vec::new())
         }
     }
 
-    fn log_kill_signal(&self, reason: KillSignal, desc: &str) {
+    fn log_kill_signal(
+        &self,
+        reason: KillSignal,
+        desc: &str,
+        subscribers: Vec<kill_subscription::Subscriber>,
+    ) {
         let err = self
             .kill_error(reason.raw(), desc, false)
             .expect("a newly installed kill signal must map to an error");
+        kill_subscription::notify(subscribers, &err);
         tracing::warn!(
             connection_id = self.conn_id.load(SeqCst),
             reason = %err,
@@ -244,16 +259,16 @@ impl SqlKiller {
 
     /// Sends a kill signal to the query (Go `SendKillSignal`).
     pub fn send_kill_signal(&self, reason: KillSignal) {
-        let (signal_sent, event_desc) = {
+        let (signal_sent, event_desc, subscribers) = {
             let mut state = lock_unpoison(&self.kill_event.state);
-            let result = self.send_kill_signal_locked(&state, reason);
+            let result = self.send_kill_signal_locked(&mut state, reason);
             Self::trigger_kill_event_locked(&mut state);
             result
         };
         if signal_sent {
             #[cfg(feature = "failpoints")]
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", &mut ());
-            self.log_kill_signal(reason, &event_desc);
+            self.log_kill_signal(reason, &event_desc, subscribers);
         }
     }
 

@@ -381,6 +381,12 @@ fn kill_test_tables(tk: &mut Session) {
 /// Go `TestKillDuringProbe` (pkg/executor/test/jointest/hashjoin).
 #[test]
 fn test_kill_during_probe() {
+    // The failpoint is the native join's.
+    if crate::tests_support::ran_natively(
+        "domain::cluster_session_node::tests::unistore_cop::joins::test_kill_during_probe",
+    ) {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 750);
     kill_test_tables(&mut tk);
@@ -400,6 +406,12 @@ fn test_kill_during_probe() {
 /// Go `TestKillDuringBuild` (pkg/executor/test/jointest/hashjoin).
 #[test]
 fn test_kill_during_build() {
+    // The failpoint is the native join's.
+    if crate::tests_support::ran_natively(
+        "domain::cluster_session_node::tests::unistore_cop::joins::test_kill_during_build",
+    ) {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 750);
     kill_test_tables(&mut tk);

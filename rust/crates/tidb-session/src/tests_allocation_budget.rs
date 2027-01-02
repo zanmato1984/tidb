@@ -4,6 +4,7 @@
 //! dearer fails here instead of in a benchmark. The other tests in this file
 //! list where a statement's costs come from.
 
+use crate::tests_support::ran_natively;
 use crate::*;
 
 /// `(allocations, bytes)` per run of `run`, averaged over `runs`.
@@ -329,6 +330,10 @@ impl BudgetSession {
 /// source of each.
 #[test]
 fn statements_stay_within_their_budgets() {
+    // The budgets are those of the native operators.
+    if ran_natively("tests_allocation_budget::statements_stay_within_their_budgets") {
+        return;
+    }
     let stacks = tidb_goruntime::go::spawn(|| {
         let mut session = BudgetSession::new();
         // The shallowest of the runs: a run can go deeper for a reason that

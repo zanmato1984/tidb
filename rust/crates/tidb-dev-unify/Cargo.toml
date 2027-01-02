@@ -14,7 +14,7 @@ adler2 = { version = "=2.0.1", default-features = false }
 aead = { version = "=0.6.1", default-features = false, features = ["alloc"] }
 aes = { version = "=0.9.1", default-features = false }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
-ahash = { version = "=0.8.17", default-features = false, features = ["getrandom", "runtime-rng"] }
+ahash = { version = "=0.8.12", default-features = false, features = ["getrandom", "runtime-rng"] }
 aho-corasick = { version = "=1.1.4", default-features = false, features = ["perf-literal", "std"] }
 aligned-vec = { version = "=0.6.4", features = ["std"] }
 alloc-no-stdlib = { version = "=2.0.4", default-features = false }

@@ -246,7 +246,7 @@ fn append_canonical_args_reversed(output: &mut Vec<u8>, args: &[Vec<u8>]) {
 /// `from_binary` errors where the root-side one would warn.
 pub fn into_coprocessor_form(expr: &mut Expression) {
     if let Expression::ScalarFunction(function) = expr {
-        if let Some(extra) = function.extra.get_mut() { extra.cannot_convert_string_as_warning = false; }
+        function.set_cannot_convert_string_as_warning(false);
         function.args.iter_mut().for_each(into_coprocessor_form);
     }
 }
@@ -369,6 +369,23 @@ impl Clone for LazyScalarFunctionExtra {
 /// Go `ScalarFunction`: the application of a built-in function to arguments.
 #[derive(Clone, Debug)]
 pub struct ScalarFunction {
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) tiforth_call: Option<crate::tiforth_binding::PlannedCall>,
+    /// Whether `tiforth_call` was planned for one execution's parameter and
+    /// deferred values (`tiforth_binding::plan_for_execution`, #refine:#172).
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) tiforth_for_execution: bool,
+    /// The bindings the executions of a cached call over a parameter or a
+    /// deferred constant made, shared by every copy of the cached plan
+    /// (`tiforth_binding::ExecutionBindings`, #refine:#172).
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) tiforth_executions:
+        Option<std::sync::Arc<crate::tiforth_binding::ExecutionBindings>>,
+    /// The `div_precision_increment` of the statement `tiforth_call` was
+    /// planned for, which a DECIMAL division binds with (TiForth
+    /// #refine:#198).
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) tiforth_increment: u32,
     /// Go `FuncName` (an `ast.CIStr`): the function's name.
     pub func_name: CiString,
     /// Go `RetType` (a `*types.FieldType`; `None` mirrors a nil pointer).
@@ -408,7 +425,27 @@ impl ScalarFunction {
 
     /// Go `builtinInternalFromBinarySig.cannotConvertStringAsWarning`.
     pub(crate) fn set_cannot_convert_string_as_warning(&mut self, warning: bool) {
-        if warning || self.extra.get().is_some() { self.extra.get_mut_or_init().cannot_convert_string_as_warning = warning; }
+        if self.cannot_convert_string_as_warning() == warning {
+            return;
+        }
+        self.extra
+            .get_mut_or_init()
+            .cannot_convert_string_as_warning = warning;
+        // The FromBinary factory sets this *after* constructing its scalar.
+        // Its explicit-cast warning mode is not the implicit fatal signature,
+        // so a plan made for the old mode is dropped.
+        #[cfg(feature = "tiforth-binding")]
+        {
+            self.tiforth_call = None;
+            self.tiforth_for_execution = false;
+            self.tiforth_executions = None;
+        }
+    }
+
+    pub(crate) fn cannot_convert_string_as_warning(&self) -> bool {
+        self.extra
+            .get()
+            .is_some_and(|extra| extra.cannot_convert_string_as_warning)
     }
 
     /// Go `BuildJSONSumCrc32FunctionWithCheck`'s node: a `BIGINT` result over
@@ -436,7 +473,7 @@ impl ScalarFunction {
     /// the builtin function a class's `getFunction` returned -- its cast
     /// arguments, its signature and its collation.
     /// Go `sf.Function.(*extensionFuncSig)`.
-    pub(crate) fn is_extension_func(&self) -> bool {
+    pub fn is_extension_func(&self) -> bool {
         self.extension_def().is_some()
     }
 
@@ -468,12 +505,18 @@ impl ScalarFunction {
     /// Go `&ScalarFunction{FuncName, RetType, Function}`.
     fn of_function(
         func_name: CiString,
-        ret_type: FieldType,
+        mut ret_type: FieldType,
         args: Vec<Expression>,
         pb_builtin: PbBuiltin,
         collation: CollationInfo,
         sig: crate::builtin::SigFields,
     ) -> Self {
+        // The NOT NULL a class derives from its arguments' is no more to be
+        // relied on than theirs. The results of these two are never NULL.
+        let of_null = |arg: &Expression| arg.static_type().is_some_and(FieldType::holds_null);
+        if !matches!(func_name.lowercase(), "isnull" | "nulleq") && args.iter().any(of_null) {
+            ret_type.set_holds_null();
+        }
         let mut extra = LazyScalarFunctionExtra::default();
         if let crate::builtin::SigFields::Rand { seed } = sig {
             extra.get_mut_or_init().rand_rng = Some(RandGenerator(std::sync::Arc::new(
@@ -481,6 +524,14 @@ impl ScalarFunction {
             )));
         }
         Self {
+            #[cfg(feature = "tiforth-binding")]
+            tiforth_call: None,
+            #[cfg(feature = "tiforth-binding")]
+            tiforth_for_execution: false,
+            #[cfg(feature = "tiforth-binding")]
+            tiforth_executions: None,
+            #[cfg(feature = "tiforth-binding")]
+            tiforth_increment: 0,
             func_name,
             ret_type: Some(tidb_datatype::SharedFieldType::new(ret_type)),
             args,
@@ -536,6 +587,15 @@ impl ScalarFunction {
 
     /// Go the concrete builtin signature's fields.
     pub(crate) fn signature_fields(&self) -> crate::builtin::SigFields { self.sig }
+
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) fn eval_for_tiforth(
+        &self,
+        args: Vec<Datum>,
+        ctx: &dyn Columns,
+    ) -> Result<Datum, EvalError> {
+        self.coerce_evaluated_result(self.pb_builtin.eval_values(self, args, ctx)?)
+    }
 
     /// Go `Function.PbCode()`.
     #[must_use]
@@ -1054,6 +1114,25 @@ impl ScalarFunction {
         extra.in_string_has_null = has_null;
     }
 
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) fn is_advisory_lock(&self) -> bool {
+        self.sig == crate::builtin::SigFields::AdvisoryLock
+    }
+
+    #[cfg(feature = "tiforth-binding")]
+    pub(crate) fn tiforth_user_variable(&self) -> Option<bool> {
+        let crate::builtin::SigFields::UserVariable { write } = self.sig else {
+            return None;
+        };
+        let Expression::Constant(name) = self.args.first()? else {
+            return None;
+        };
+        let Datum::String(_) = &name.value else {
+            return None;
+        };
+        Some(write)
+    }
+
     /// The user-variable name a `getvar`/`setvar` call carries in its first
     /// argument, which the rewriter built as a constant because the name is a
     /// build-time token rather than a value.
@@ -1108,7 +1187,10 @@ impl ScalarFunction {
             }
             return self.coerce_to_ret_type(value);
         }
-        let value = self.pb_builtin.eval(self, ctx, row)?;
+        self.coerce_evaluated_result(self.pb_builtin.eval(self, ctx, row)?)
+    }
+
+    pub(crate) fn coerce_evaluated_result(&self, value: Datum) -> Result<Datum, EvalError> {
         let domain = match value {
             Datum::Null => return Ok(value),
             Datum::String(_) | Datum::Bytes(_) => Some(EvalType::String),
@@ -1343,7 +1425,12 @@ impl ScalarFunction {
 /// Go typed GETVAR evaluation reads the live value through its already selected
 /// signature. Integer signatures read the carrier; decimal/real/string signatures
 /// apply their source conversions independently of declared display width.
-fn uservar_as_kind(kind: EvalType, unsigned: bool, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn uservar_as_kind(
+    kind: EvalType,
+    unsigned: bool,
+    value: Datum,
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use tidb_ast::CastType;
     if value.is_null() {
         return Ok(Datum::Null);

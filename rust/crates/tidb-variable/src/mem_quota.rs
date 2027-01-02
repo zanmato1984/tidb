@@ -61,6 +61,8 @@ use tidb_sqlkiller::{KillSignal, SqlKiller};
 
 use tidb_vardef::OomAction;
 
+use crate::tiforth_account::{TiForthSettings, TiForthStatementAccount};
+
 
 
 pub use tidb_memory::KillStop;
@@ -177,6 +179,7 @@ type SessionSpillStorage = Arc<Arc<SpillStorage>>;
 
 #[derive(Clone)]
 struct SessionMemoryConfig {
+    route_statement: Option<Arc<str>>,
     log_hook: Option<LogHook>,
     spill_storage: Option<SessionSpillStorage>,
     tmp_storage_on_oom: bool,
@@ -258,6 +261,8 @@ pub struct StatementLifetime {
     /// with a runaway policy executes under. The statement's goroutine sets
     /// it before the executors are built.
     execution: tidb_hack::go_plain::GoPlain<Option<Arc<tidb_kv::CancelHandle>>>,
+    route_statement: Option<Arc<str>>,
+    pub(crate) retained: OnceLock<Arc<TiForthStatementAccount>>,
 }
 
 impl StatementLifetime {
@@ -268,10 +273,23 @@ impl StatementLifetime {
         self.execution.set(execution);
     }
 
+    /// The subject supplied by a replay, shared across all of its workers.
+    pub fn route_statement(&self) -> Option<&str> {
+        self.route_statement.as_deref()
+    }
+
+    /// Whether the originating statement has entered its native teardown.
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(SeqCst)
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, SeqCst) {
             return;
         }
+        // A late release walks the same native tracker parent links as detach.
+        // Unselected statements never create this account or acquire a lock.
+        let _retained = self.retained.get().map(|account| account.retire());
         self.stmt.detach_mem_arbitrator(false);
         self.stmt.detach();
         self.disk_stmt.detach();
@@ -300,6 +318,7 @@ impl SessionMemory {
         Self {
             roots: Arc::new(SessionRoots { session, disk_session, arbitrator: std::sync::OnceLock::new() }),
             config: Arc::new(Mutex::new(SessionMemoryConfig {
+                route_statement: None,
                 log_hook: None,
                 spill_storage: None,
                 tmp_storage_on_oom: true,
@@ -336,6 +355,11 @@ impl SessionMemory {
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
         self.query_cancellation
             .begin(Arc::clone(&self.roots.session.killer), || renew_dispatch(&self.config))
+    }
+
+    /// Label only the subject of a replay, excluding setup and cleanup.
+    pub fn set_route_statement(&self, statement: Option<Arc<str>>) {
+        self.config.lock().unwrap().route_statement = statement;
     }
 
     /// Starts one wire command of a connection: its kill also ends the
@@ -498,11 +522,17 @@ impl SessionMemory {
         digest_id: u64,
     ) -> StatementMemory {
         let connection_id = self.roots.session.session_id.load(SeqCst);
-        let (tmp_storage_on_oom, spill_storage, dispatch) = {
+        let (tmp_storage_on_oom, spill_storage, dispatch, oom_action, route_statement) = {
             let mut config = self.config.lock().unwrap();
             install_oom_action(&self.roots.session, config.oom_action, connection_id, &mut config);
             let dispatch = config.caller.as_ref().unwrap_or(&config.dispatch);
-            (config.tmp_storage_on_oom, config.spill_storage.clone(), Arc::clone(dispatch))
+            (
+                config.tmp_storage_on_oom,
+                config.spill_storage.clone(),
+                Arc::clone(dispatch),
+                config.oom_action,
+                config.route_statement.clone(),
+            )
         };
         if self.query_cancellation.requested() {
             self.roots.session.killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -516,8 +546,9 @@ impl SessionMemory {
 
         // The arbitrator's count is shared by every connection: it is
         // written only while statements register with it.
+        let mut arbitrated = false;
         if let (Some(arbitrator), Some(wait_averse)) = (self.active_arbitrator(), wait_averse) {
-            let _ = stmt.init_mem_arbitrator(
+            arbitrated = stmt.init_mem_arbitrator(
                 Arc::clone(arbitrator),
                 Arc::clone(&self.roots.session.killer),
                 tidb_memory::ArbitrationPriority::Medium,
@@ -533,7 +564,16 @@ impl SessionMemory {
                 disk_stmt,
                 finished: AtomicBool::new(false),
                 execution: Default::default(),
+                route_statement,
+                retained: OnceLock::new(),
             }),
+            tiforth: TiForthSettings {
+                enabled: tidb_config::config_tree::config::get_global_config()
+                    .tiforth_enabled
+                    .clone(),
+                log_quota: (!arbitrated && oom_action == OomAction::Log)
+                    .then(|| self.roots.session.get_bytes_limit()),
+            },
             roots: Arc::clone(&self.roots),
             spill_storage,
             tmp_storage_on_oom,
@@ -579,6 +619,7 @@ pub struct StatementMemoryParts {
     /// Shared final-clone cleanup for this statement's tracker children.
     /// Operators clone `StatementMemory`; only the last handle may detach.
     pub lifetime: Arc<StatementLifetime>,
+    pub(crate) tiforth: TiForthSettings,
     roots: Arc<SessionRoots>,
     spill_storage: Option<SessionSpillStorage>,
     /// `@@tidb_enable_tmp_storage_on_oom` (Go `vardef.EnableTmpStorageOnOOM`,
@@ -888,7 +929,7 @@ impl StatementMemory {
     /// materialization must not be reused as a new statement's tracker.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.lifetime.finished.load(SeqCst)
+        self.lifetime.is_finished()
     }
 
     /// Ends the statement-scoped tracker/action lifetime after every source

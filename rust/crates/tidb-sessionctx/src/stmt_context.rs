@@ -326,6 +326,13 @@ struct StatementRangeFallback {
     cache_started: AtomicBool,
 }
 
+/// Where the warnings of a statement's execution go.
+#[derive(Clone)]
+struct WarningSinks {
+    warnings: Arc<SharedList<SqlWarn>>,
+    cop_warnings: WarningCollector,
+}
+
 struct PlannerWarningAppender {
     warnings: Arc<SharedList<SqlWarn>>,
 }
@@ -3129,6 +3136,9 @@ pub struct StmtContextData {
     /// same place through `DistSQLContext.WarnHandler`, which is the session's
     /// `StatementContext` itself.
     cop_warnings: WarningCollector,
+    /// The statement's own warnings, where this context holds them back
+    /// ([`StmtContext::with_held_warnings`]).
+    held_from: Option<WarningSinks>,
     cop_lite_worker: Arc<AtomicBool>,
     /// The cell [`Self::statement_clock`] points at when the statement has a
     /// lazy clock: reset in place by the pooled reset (Go keeps the clock
@@ -3262,6 +3272,7 @@ impl StmtContextData {
         self.txn_writes = None;
         self.chunk_allocator = None;
         self.result_write_chunk = None;
+        self.held_from = None;
         // The transaction's handles go back to the session, which empties
         // them in place for its next transaction (Go's next `TxnCtx`)
         // once nothing else holds them.
@@ -3590,6 +3601,14 @@ context_configuration! {
 
     /// Go ParallelApply's independently cancellable child request context.
     pub fn with_coprocessor_worker_scope(mut self) -> Self { self.memory = StatementMemorySlot(Some(self.memory.get().clone().with_coprocessor_worker_scope())); self }
+
+    /// This context under `scope`, another scope of the statement's memory:
+    /// what cancels that one's coprocessor requests cancels this one's.
+    #[must_use]
+    pub fn with_memory_scope(mut self, scope: StatementMemory) -> Self {
+        self.memory = StatementMemorySlot(Some(scope));
+        self
+    }
 
     /// Sets the session's `InternalSQLScanUserTable` for this statement.
     #[must_use]
@@ -4528,6 +4547,7 @@ statement_context_fields! {
             statement_class: StatementClass::Write,
             chunk_allocator: None,
             result_write_chunk: None,
+            held_from: None,
     }
 }
 
@@ -4764,6 +4784,65 @@ impl StmtContext {
         let mut context = self.clone();
         context.warnings = Arc::default();
         context
+    }
+
+    fn with_warning_sinks(&self, sinks: WarningSinks, held_from: Option<WarningSinks>) -> Self {
+        let mut context = self.clone();
+        context.warnings = sinks.warnings;
+        context.cop_warnings = sinks.cop_warnings;
+        context.held_from = held_from;
+        context
+    }
+
+    /// This statement for work whose result may turn out not to be needed:
+    /// its warnings, the coprocessor's included, are held in the returned
+    /// context until [`Self::count_held_warnings`] takes them, and are no
+    /// statement's if nothing does.
+    #[must_use]
+    pub fn with_held_warnings(&self) -> Self {
+        let from = self.held_from.clone().unwrap_or_else(|| WarningSinks {
+            warnings: Arc::clone(&self.warnings),
+            cop_warnings: self.cop_warnings.clone(),
+        });
+        let held = WarningSinks {
+            warnings: Arc::default(),
+            cop_warnings: WarningCollector::new(),
+        };
+        self.with_warning_sinks(held, Some(from))
+    }
+
+    /// This statement for work other parts of it need as well: its warnings
+    /// are the statement's whatever holds this context's.
+    #[must_use]
+    pub fn without_held_warnings(&self) -> Self {
+        match &self.held_from {
+            Some(sinks) => self.with_warning_sinks(sinks.clone(), None),
+            None => self.clone(),
+        }
+    }
+
+    /// Takes the warnings `held` holds, in their order, after this context's.
+    pub fn count_held_warnings(&self, held: &Self) {
+        let (local, cop) = held.take_held_warnings();
+        if !local.is_empty() {
+            self.warnings.with(|warnings| {
+                let room = MAX_WARNING_COUNT.saturating_sub(warnings.len());
+                warnings.extend(local.into_iter().take(room));
+            });
+        }
+        for warning in cop {
+            self.cop_warnings.append_owned_warning(warning);
+        }
+    }
+
+    /// Drops the warnings this context holds.
+    pub fn drop_held_warnings(&self) {
+        let _ = self.take_held_warnings();
+    }
+
+    fn take_held_warnings(&self) -> (Vec<SqlWarn>, Vec<tidb_context::Warning>) {
+        debug_assert!(self.held_from.is_some(), "a statement's own warnings");
+        (self.warnings.take(), self.cop_warnings.take())
     }
 
     /// Go `SessionVars.EnableStrictNotNullCheck`, as
@@ -5025,6 +5104,23 @@ impl StmtContext {
     #[must_use]
     pub fn statement_memory(&self) -> StatementMemory {
         self.memory.get().clone()
+    }
+
+    /// Whether this statement may run TiForth: its memory's switch, read
+    /// without cloning the memory handle.
+    #[must_use]
+    pub fn tiforth_enabled(&self) -> bool {
+        self.memory.get().tiforth_enabled()
+    }
+
+    /// This statement with its TiForth switch `enabled`. Set it before the
+    /// statement is planned: a plan is cut for the switch it is planned with.
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn with_tiforth_enabled(mut self, enabled: bool) -> Self {
+        let memory = self.memory.get().clone().with_tiforth_enabled(enabled);
+        self.memory = StatementMemorySlot(Some(memory));
+        self
     }
 
     /// The statement whose trackers an EXPLAIN reads operator memory and disk
@@ -6677,8 +6773,8 @@ impl StmtContext {
     }
 
     /// Installs the current session's process-plan publication cell.
-    #[cfg(test)]
-    fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
         self.handles_mut().process_plan_info = Some(sink);
         self
     }
@@ -9019,6 +9115,14 @@ impl Columns for StmtContext {
         self.vars.div_precision_increment
     }
 
+    fn limits_avg_scale(&self) -> bool {
+        self.tiforth_enabled()
+    }
+
+    fn casts_null_columns(&self) -> bool {
+        self.tiforth_enabled()
+    }
+
     fn get_windowing_use_high_precision(&self) -> bool {
         self.vars.windowing_use_high_precision
     }
@@ -9596,6 +9700,54 @@ mod tests {
         // then drops, rather than evicting the oldest.
         assert_eq!(warnings[0].message(), "value 0");
         assert_eq!(warnings[MAX_WARNING_COUNT - 1].message(), "value 65534");
+    }
+
+    /// Held warnings are the statement's once counted, in every sink and with
+    /// its limit; dropped ones are nobody's. Work inside that the statement
+    /// needs anyway, or that is held again, keeps to its own.
+    #[test]
+    fn held_warnings_are_the_statements_only_once_counted() {
+        let warn = |ctx: &StmtContext, name: &str| {
+            ctx.append_warning_parts(1292, &format!("{name} root"));
+            ctx.cop_warning_sink()
+                .append_tikv_warning(1292, format!("{name} store"));
+        };
+        let texts = |ctx: &StmtContext| {
+            let warnings = ctx.take_warnings();
+            let texts = warnings.iter().map(|warning| warning.message().to_owned());
+            texts.collect::<Vec<_>>()
+        };
+        let ctx = StmtContext::for_query();
+        let held = ctx.with_held_warnings();
+        warn(&held, "dropped");
+        held.drop_held_warnings();
+        ctx.count_held_warnings(&held);
+        assert!(texts(&ctx).is_empty());
+
+        warn(&held, "held");
+        warn(&ctx, "own");
+        assert_eq!(ctx.warning_count(), 1);
+        ctx.count_held_warnings(&held);
+        let all = ["own root", "held root", "own store", "held store"];
+        assert_eq!(texts(&ctx), all);
+
+        let inner = held.with_held_warnings();
+        warn(&inner, "inner");
+        inner
+            .without_held_warnings()
+            .append_warning_parts(1, "shared");
+        assert_eq!(texts(&ctx), ["shared"]);
+        held.count_held_warnings(&inner);
+        assert!(texts(&ctx).is_empty());
+        ctx.count_held_warnings(&held);
+        assert_eq!(texts(&ctx), ["inner root", "inner store"]);
+
+        for index in 0..MAX_WARNING_COUNT {
+            held.append_warning_parts(1292, &format!("held {index}"));
+        }
+        ctx.append_warning_parts(1, "own");
+        ctx.count_held_warnings(&held);
+        assert_eq!(ctx.warning_count(), MAX_WARNING_COUNT);
     }
 
     #[test]

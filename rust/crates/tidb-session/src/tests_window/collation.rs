@@ -8,8 +8,14 @@
 use crate::tests_support::*;
 use crate::*;
 
+/// Go TiDB 455ad14a and the native window compare JSON partition keys by
+/// value inside a chunk and by their encoding across two, so `1` and `1.0`
+/// are two partitions where a chunk ends between them. TiForth compares them
+/// by value wherever a page ends (TiForth docs/requirements.md,
+/// #refine:#203).
 #[test]
 fn window_json_partition_boundary_uses_encoded_identity() {
+    let tiforth = tidb_config::config_tree::config::global_tiforth_enabled();
     let mut session = Session::new();
     for sql in [
         "SET tidb_window_concurrency=1",
@@ -33,7 +39,7 @@ fn window_json_partition_boundary_uses_encoded_identity() {
             .map(|id| {
                 vec![
                     id.to_string(),
-                    if size == 64 {
+                    if size == 64 || tiforth {
                         "33"
                     } else if id <= 32 {
                         "32"

@@ -54,13 +54,13 @@ dependencies = [
 
 [[package]]
 name = "ahash"
-version = "0.8.17"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
+checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "version_check",
  "zerocopy",
@@ -137,6 +137,55 @@ checksum = "c049c0be4daef0b145cb3555416b3b8ef5b7888a38aea1a3a155801fe7b0810b"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "arrow-array"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7a75080e8066219ed2d1e3b8fd2eb0b1a4b35d03b6fa87fb1035e93bd8dac95"
+dependencies = [
+ "ahash",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "chrono",
+ "half",
+ "hashbrown 0.17.1",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-buffer"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c6bf2edf52662586214410c6030204215453eb86b8715037e8951326e173b19"
+dependencies = [
+ "bytes",
+ "half",
+ "num-bigint 0.5.1",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-data"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0a7becabdb9bf3fa058b55845c52e0f792bedc88fd0e28d6580c9730a902b60"
+dependencies = [
+ "arrow-buffer",
+ "arrow-schema",
+ "half",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-schema"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
 
 [[package]]
 name = "asn1-rs"
@@ -845,6 +894,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "broken-pipeline"
+version = "0.2.0"
+source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=f4e8720b758adf52e529da967217507d80dbdbbc#f4e8720b758adf52e529da967217507d80dbdbbc"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+]
+
+[[package]]
+name = "broken-pipeline-schedule"
+version = "0.2.0"
+source = "git+https://github.com/zanmato1984/broken-pipeline-rs?rev=f4e8720b758adf52e529da967217507d80dbdbbc#f4e8720b758adf52e529da967217507d80dbdbbc"
+dependencies = [
+ "arrow-schema",
+ "broken-pipeline",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -870,6 +937,12 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
 name = "byteorder"
@@ -1118,6 +1191,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1249,7 +1331,7 @@ dependencies = [
  "asn1-rs",
  "displaydoc",
  "nom",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "rusticata-macros",
 ]
@@ -2516,6 +2598,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2910,7 +3011,7 @@ dependencies = [
  "half",
  "hashbrown 0.17.1",
  "lz4_flex",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-integer",
  "num-traits",
  "paste",
@@ -6470,7 +6571,7 @@ dependencies = [
  "multimap",
  "nix",
  "nom",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-conv",
  "num-integer",
  "num-traits",
@@ -6761,6 +6862,7 @@ dependencies = [
  "tidb-go-strconv",
  "tidb-gocontext",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -8490,6 +8592,12 @@ name = "tidb-executor"
 version = "0.0.0"
 dependencies = [
  "arc-swap",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "broken-pipeline",
+ "broken-pipeline-schedule",
  "chrono",
  "flate2",
  "futures",
@@ -8575,6 +8683,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-expropt",
+ "tidb-extension",
  "tidb-failpoint",
  "tidb-fixcontrol",
  "tidb-format",
@@ -8702,6 +8811,7 @@ dependencies = [
  "tidb-terror",
  "tidb-tiflash",
  "tidb-tiflashcompute",
+ "tidb-tiforth-statement",
  "tidb-timeutil",
  "tidb-tls",
  "tidb-topsql",
@@ -8717,6 +8827,14 @@ dependencies = [
  "tidb-util-regionsplit",
  "tidb-vardef",
  "tidb-variable",
+ "tiforth-collation",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-host-binding",
+ "tiforth-memory",
+ "tiforth-operator",
+ "tiforth-pipeline",
+ "tiforth-types",
  "tikv-client",
  "tokio",
  "tokio-stream",
@@ -9584,6 +9702,11 @@ dependencies = [
  "tidb-tracing",
  "tidb-variable",
  "tidb-vitess",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-host-binding",
+ "tiforth-test-expression",
+ "tiforth-types",
  "tikv-client",
 ]
 
@@ -17746,6 +17869,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-tiforth-statement"
+version = "0.0.0"
+dependencies = [
+ "tidb-goruntime",
+ "tidb-memory",
+ "tidb-sqlkiller",
+ "tidb-vardef",
+ "tidb-variable",
+ "tiforth-memory",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
 name = "tidb-tikvutil"
 version = "0.0.0"
 dependencies = [
@@ -19062,6 +19198,134 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
+]
+
+[[package]]
+name = "tiforth-collation"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-expression"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "bytes",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-functions"
+version = "0.1.0"
+dependencies = [
+ "ahash",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "ryu",
+ "tiforth-collation",
+ "tiforth-memory",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-host-binding"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "tiforth-collation",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-operator",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-memory"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+]
+
+[[package]]
+name = "tiforth-operator"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "broken-pipeline",
+ "bytemuck",
+ "crc32c",
+ "tiforth-collation",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-pipeline",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-pipeline"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "broken-pipeline",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-test-expression"
+version = "0.0.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "tiforth-expression",
+ "tiforth-functions",
+ "tiforth-memory",
+ "tiforth-test-host",
+ "tiforth-test-statement",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-test-host"
+version = "0.0.0"
+dependencies = [
+ "tiforth-memory",
+]
+
+[[package]]
+name = "tiforth-test-statement"
+version = "0.0.0"
+dependencies = [
+ "tiforth-functions",
+ "tiforth-types",
+]
+
+[[package]]
+name = "tiforth-types"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
 ]
 
 [[package]]

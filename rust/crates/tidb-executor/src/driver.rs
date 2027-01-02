@@ -959,3 +959,10 @@ mod field_name_tests {
         assert_eq!(strip_spec_field_comment_markers("列 + 1"), "列 + 1");
     }
 }
+
+#[cfg(any(all(test, feature = "tiforth"), feature = "tiforth-count-test"))]
+pub use crate::builder::tiforth::JoinTest;
+#[cfg(any(test, feature = "test-util"))]
+pub use crate::builder::tiforth::{capture_routes, CapturedRoute};
+#[cfg(all(test, feature = "tiforth"))]
+pub(crate) use crate::builder::tiforth::{record_next_rows, run_steps_off_writer};

@@ -1327,7 +1327,8 @@ pub(crate) fn prepare_plan_for_explain(
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
     record_tiflash_contained(plan, ctx);
-    prepare_execution_plan_node(plan, catalog, ctx, false)
+    prepare_execution_plan_node(plan, catalog, ctx, false)?;
+    crate::builder::tiforth::prepare(plan, ctx)
 }
 
 /// Go `buildExplain`'s `b.build(v.TargetPlan)` for a plain EXPLAIN: the
@@ -1344,7 +1345,9 @@ pub(crate) fn build_for_explain(
     };
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     if let Some(select) = &root.select_plan {
-        ExecutorBuilder::new(catalog, ctx).build(select).map(drop)?;
+        let mut builder = ExecutorBuilder::new(catalog, ctx);
+        builder.in_write_stmt = true;
+        builder.build(select).map(drop)?;
     }
     crate::update::check_for_explain(root, catalog)
 }

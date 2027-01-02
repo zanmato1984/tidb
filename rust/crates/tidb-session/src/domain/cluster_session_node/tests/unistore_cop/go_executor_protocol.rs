@@ -26,6 +26,10 @@ use super::*;
 /// (issue 30626); an uncorrelated EXISTS is evaluated like a scalar subquery.
 #[test]
 fn insert_values_subqueries_run_while_the_insert_is_planned() {
+    // The trace is of Go's executors.
+    if crate::tests_support::ran_natively("domain::cluster_session_node::tests::unistore_cop::go_executor_protocol::insert_values_subqueries_run_while_the_insert_is_planned") {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(157)).unwrap();
     for sql in [
@@ -112,6 +116,10 @@ fn insert_values_subqueries_run_while_the_insert_is_planned() {
 /// reader again.
 #[test]
 fn apply_and_selection_ask_an_exhausted_child_again() {
+    // The trace is of Go's executors.
+    if crate::tests_support::ran_natively("domain::cluster_session_node::tests::unistore_cop::go_executor_protocol::apply_and_selection_ask_an_exhausted_child_again") {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(158)).unwrap();
     for sql in [

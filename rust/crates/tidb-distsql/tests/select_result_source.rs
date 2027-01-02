@@ -892,6 +892,7 @@ fn select_result_test_file_obligations_publish_warnings_errors_mismatch_and_clos
         warnings: vec![TipbError {
             code: Some(1265),
             msg: Some("truncated".to_owned()),
+            mysql_message: None,
         }],
         ..Default::default()
     };
@@ -924,6 +925,7 @@ fn select_result_test_file_obligations_publish_warnings_errors_mismatch_and_clos
         error: Some(TipbError {
             code: Some(1105),
             msg: Some("cop error".to_owned()),
+            mysql_message: None,
         }),
         ..Default::default()
     };

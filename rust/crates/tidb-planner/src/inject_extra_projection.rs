@@ -34,7 +34,8 @@
 //! table plan too, where the MPP aggregates and unions live.
 
 use crate::resolve_indices::refine_4_neighbour_proj;
-use tidb_expression_aggregation::ByItems;
+use tidb_datatype::FieldTypeCode;
+use tidb_expression_aggregation::{AggFuncDesc, ByItems};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -57,6 +58,8 @@ pub struct InjectContext<'a> {
     /// `StatsInfo::scale_by_expect_cnt` threads alongside Go's expected
     /// count.
     pub skew_ratio: f64,
+    /// [`tidb_exprctx::Columns::casts_null_columns`], outside a TiFlash plan.
+    pub cast_null_columns: bool,
 }
 
 /// Go `InjectExtraProjection` (`rule_inject_extra_projection.go:39`).
@@ -80,6 +83,7 @@ pub fn inject_extra_projection(
         plan_ids,
         column_ids,
         skew_ratio: 1.0,
+        cast_null_columns: expr_ctx.casts_null_columns(),
     };
     inject(&ctx, plan)
 }
@@ -99,6 +103,10 @@ fn inject(ctx: &InjectContext<'_>, plan: PhysicalPlan) -> PhysicalPlan {
     if let PhysicalPlan::TableReader(reader) = &mut plan {
         if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
             if let Some(table_plan) = reader.table_plan.take() {
+                let ctx = &InjectContext {
+                    cast_null_columns: false,
+                    ..*ctx
+                };
                 reader.table_plan = Some(inject(ctx, table_plan));
             }
         }
@@ -171,6 +179,9 @@ fn inject_proj_below_agg(
     // Go `coreusage.WrapCastForAggFuncs(exprCtx, aggFuncs)` — best-effort
     // argument casts, exactly as Go runs them unconditionally here.
     let _ = tidb_planner_coreusage::wrap_cast_for_agg_funcs(&NoColumns, &mut agg.agg_funcs);
+    if ctx.cast_null_columns {
+        cast_null_columns(&mut agg.agg_funcs);
+    }
 
     let mut has_scalar_func = false;
     for func in &agg.agg_funcs {
@@ -266,6 +277,37 @@ fn inject_proj_below_agg(
     proj.base.set_children(vec![child]);
     agg.base.set_children(vec![PhysicalPlan::Projection(PlanBox::new(proj))]);
     PhysicalPlan::HashAgg(PlanBox::new(agg))
+}
+
+/// Casts the arguments of the type NULL of the sums and the variances of
+/// `agg_funcs` to DOUBLE, as `m + 0` does
+/// ([`tidb_exprctx::Columns::casts_null_columns`]): a column, or what is
+/// computed of one. A constant of that type is NULL.
+fn cast_null_columns(agg_funcs: &mut [AggFuncDesc]) {
+    use tidb_expression_aggregation::names::{
+        AVG, STDDEV_POP, STDDEV_SAMP, SUM, VAR_POP, VAR_SAMP,
+    };
+
+    let adds = [SUM, AVG, VAR_POP, VAR_SAMP, STDDEV_POP, STDDEV_SAMP];
+    let build = tidb_expr::wrap_cast::ColumnsBuildContext(&NoColumns);
+    for func in agg_funcs
+        .iter_mut()
+        .filter(|func| adds.contains(&func.base.name.as_str()))
+    {
+        for at in 0..func.base.args.len() {
+            let argument = &func.base.args[at];
+            let untyped = argument
+                .static_type()
+                .is_some_and(|ty| ty.code() == FieldTypeCode::Null);
+            if !untyped || matches!(argument, Expression::Constant(_)) {
+                continue;
+            }
+            if let Ok(cast) = tidb_expr::wrap_cast::wrap_with_cast_as_real(&build, argument.clone())
+            {
+                func.base.args[at] = cast;
+            }
+        }
+    }
 }
 
 /// Go routes `PhysicalStreamAgg` to the same `InjectProjBelowAgg`; the port
@@ -557,6 +599,32 @@ mod tests {
             plan_ids,
             column_ids,
             skew_ratio: 1.0,
+            cast_null_columns: false,
+        }
+    }
+
+    /// Go leaves an argument of the type NULL alone. Where the statement casts
+    /// it, a sum reads it through a projection, and a MAX still does not.
+    #[test]
+    fn a_null_column_below_a_sum_is_cast_where_the_statement_asks() {
+        let plan_ids = PlanIdAllocator::new();
+        let column_ids = ColumnIdAllocator::new();
+        let untyped = || Expression::Column(Column::new(1, FieldType::new(FieldTypeCode::Null)));
+        for (cast_null_columns, name, expected) in [
+            (false, "sum", "HashAgg(dual)"),
+            (true, "sum", "HashAgg(Proj(dual))"),
+            (true, "max", "HashAgg(dual)"),
+        ] {
+            let ctx = InjectContext {
+                cast_null_columns,
+                ..context(&plan_ids, &column_ids)
+            };
+            let mut call = sum(untyped());
+            call.base.name = name.into();
+            call.base.ret_type = FieldType::new(FieldTypeCode::Double);
+            let child = dual(&plan_ids, vec![column(1)]);
+            let plan = agg_node(&plan_ids, vec![call], Vec::new(), child);
+            assert_eq!(shape(&inject(&ctx, plan)), expected, "{name}");
         }
     }
 

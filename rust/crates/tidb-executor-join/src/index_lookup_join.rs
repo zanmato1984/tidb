@@ -939,20 +939,33 @@ impl<C: Columns> IndexTaskShared<C> {
                 hash_key.push(value);
                 continue;
             }
-            let inner_type = &inner_ctx.row_types[inner_ctx.hash.cols[i]];
-            match convert_lookup_key(&self.ctx, &value, inner_type, inner_ctx.hash.types[i].collation()) {
-                Ok(Some(inner_value)) => hash_key.push(inner_value),
-                Ok(None) => return Ok(None),
-                // Go: "We ignore rows with invalid datetime."
-                Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error)))
-                    if tidb_datatype::types_errors::ERR_WRONG_VALUE.equal(Some(&error)) =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
+            match self.convert_hash_key(i, &value)? {
+                Some(inner_value) => hash_key.push(inner_value),
+                None => return Ok(None),
             }
         }
         Ok(Some(hash_key))
+    }
+
+    /// The value of the outer hash key `i` in the inner key's type; `None`
+    /// when it looks nothing up.
+    fn convert_hash_key(&self, i: usize, value: &Datum) -> Result<Option<Datum>, ExecError> {
+        let inner_ctx = &self.inner_ctx;
+        let inner_type = &inner_ctx.row_types[inner_ctx.hash.cols[i]];
+        match convert_lookup_key(
+            &self.ctx,
+            value,
+            inner_type,
+            inner_ctx.hash.types[i].collation(),
+        ) {
+            // Go: "We ignore rows with invalid datetime."
+            Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error)))
+                if tidb_datatype::types_errors::ERR_WRONG_VALUE.equal(Some(&error)) =>
+            {
+                Ok(None)
+            }
+            converted => converted,
+        }
     }
 
     /// Go `fetchInnerResults` and `buildLookUpMap`: the inner rows, up to
@@ -1246,6 +1259,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         &self.meta
     }
 }
+
+#[path = "tiforth_lookup_contents.rs"]
+mod tiforth_lookup_contents;
+pub use tiforth_lookup_contents::{LookupCharge, LookupContents};
 
 #[cfg(test)]
 #[path = "index_lookup_join_tests.rs"]

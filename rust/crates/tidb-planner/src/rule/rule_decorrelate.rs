@@ -285,7 +285,7 @@ impl DecorrelateSolver {
                 let outer_columns = schema_of(&outer_plan)?;
                 let agg_child = agg.base.children().first().ok_or_else(|| PlanError::internal("an aggregation has a child"))?;
                 if apply.can_pull_up_agg(outer_columns) && agg.can_pull_up(ctx.builder, schema_of(agg_child)?) {
-                    let inner_plan = Self::pull_up_aggregation(&mut apply, outer_columns, &mut agg)?;
+                    let inner_plan = Self::pull_up_aggregation(ctx, &mut apply, outer_columns, &mut agg)?;
                     let np = Self::optimize_over(ctx, apply, outer_plan, inner_plan, group_by_column)?;
                     agg.base.set_children(vec![np]);
                     return Ok(LogicalPlan::Aggregation(agg));
@@ -336,6 +336,7 @@ impl DecorrelateSolver {
     /// carrying its columns through `firstrow`. Answers the aggregation's child,
     /// the apply's new inner plan.
     fn pull_up_aggregation(
+        ctx: &RuleContext<'_>,
         apply: &mut LogicalApply,
         outer_columns: &Schema,
         agg: &mut LogicalAggregation,
@@ -381,7 +382,7 @@ impl DecorrelateSolver {
                 })
                 .collect();
             new_agg_funcs.push(
-                AggFuncDesc::new(&NoColumns, func.name(), agg_args, func.has_distinct)
+                AggFuncDesc::new(ctx.eval_context, func.name(), agg_args, func.has_distinct)
                     .map_err(|error| PlanError::internal(error.to_string()))?,
             );
         }
