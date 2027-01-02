@@ -562,6 +562,10 @@ pub(crate) enum SigFields {
     /// Go `builtinAes*Sig.aesModeAttr`: the block encryption mode the class
     /// read at build.
     Aes { mode: tidb_exprctx::BlockEncryptionMode },
+    /// The advisory-lock signatures, which have no protobuf code.
+    AdvisoryLock,
+    /// Native GETVAR and SETVAR signatures, which have no protobuf code.
+    UserVariable { write: bool },
     /// Go `extensionFuncSig`: the extension's definition.
     Extension(crate::extension::ExtensionSig),
 }

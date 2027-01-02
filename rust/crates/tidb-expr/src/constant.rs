@@ -55,6 +55,18 @@ pub struct Constant {
     /// parameter / user variable.
     pub param_marker: Option<ParamMarker>,
 
+    /// Whether this constant is a parameter whose marker an executor's copy
+    /// detached once it held this execution's value
+    /// ([`Expression::detach_parameter_markers`]). Native evaluation reads
+    /// it as the plain literal it now is; a TiForth binding types its value
+    /// as Go types a parameter's, by the value (#refine:#172).
+    pub(crate) detached_parameter: bool,
+
+    /// Whether [`Self::value`] is no value yet: the plan deferred
+    /// [`Self::deferred_expr`] and no execution has evaluated it, as a masking
+    /// policy's `CURRENT_USER()` in a plan just built. See [`Self::stored`].
+    pub(crate) unevaluated: bool,
+
     /// Lazily-filled `HashCode` cache (Go `hashcode`).
     hashcode: Box<[u8]>,
 
@@ -91,7 +103,28 @@ impl Constant {
     /// datum.
     pub fn replace_cached_value(&mut self, value: Datum) {
         self.value = value;
+        self.unevaluated = false;
         self.hashcode = Box::default();
+    }
+
+    /// The constant's value where its deferred expression is not at hand. One
+    /// that nothing evaluated is an error, never the NULL in its place.
+    pub fn stored(&self) -> Result<&Datum, EvalError> {
+        if self.unevaluated {
+            return Err(EvalError::Unsupported(
+                "internal error: a deferred constant is read before it is evaluated",
+            ));
+        }
+        Ok(&self.value)
+    }
+
+    /// Whether TiForth types it by its value: a parameter, as in Go
+    /// (`InferParamTypeFromDatum`), and the DECIMAL of a call over one, folded
+    /// for each execution. The plan declares `? + 1` with the scale its first
+    /// value gave, and a later value has its own.
+    pub(crate) fn typed_by_value(&self) -> bool {
+        let folded = self.deferred_expr.is_some() && matches!(self.value, Datum::Decimal(_));
+        self.param_marker.is_some() || self.detached_parameter || folded
     }
 
     /// Go `NewOne`: the unsigned `TINYINT(1)` constant used by boolean
@@ -166,7 +199,7 @@ impl Constant {
             let field = self.get_type(ctx)?;
             let value = match self.deferred_expr.as_deref() {
                 Some(deferred) => deferred.eval(ctx, row)?,
-                None => self.value.clone(),
+                None => self.stored()?.clone(),
             };
             (field, value)
         };
@@ -355,7 +388,7 @@ impl Constant {
         } else if let Some(deferred) = self.deferred_expr.as_deref() {
             evaluate_deferred(deferred).map_err(|error| (self.value.clone(), error))?
         } else {
-            return Ok(self.value.clone());
+            return self.stored().cloned().map_err(|error| (Datum::Null, error));
         };
         if self.deferred_expr.is_none() || value.is_null() {
             return Ok(value);

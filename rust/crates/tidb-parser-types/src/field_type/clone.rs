@@ -56,6 +56,9 @@ impl FieldType {
             elems_is_binary_literal: copy_members(&self.elems_is_binary_literal),
             array: self.array,
             subtype: self.subtype,
+            holds_year: self.holds_year,
+            holds_unsigned: self.holds_unsigned,
+            holds_null: self.holds_null,
         }
     }
 

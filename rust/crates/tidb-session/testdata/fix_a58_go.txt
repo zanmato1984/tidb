@@ -154,24 +154,34 @@ select LAST_SUCCESS_READ_TSO=@avg_high_read_tso as watermark_preserved from mysq
 update t_mv_avg_high set b = 99999999999999999999999999999999999.123456789012345678901234567889 where id = 5
 refresh materialized view mv_avg_high complete in place
 => ERR 1265 Data truncated for column '%s' at row %d
+=> TIFORTH OK
 select * from mv_avg_high order by a
 => ROWS 1|1.666666666666666666666666666667|5.000000000000000000000000000000|3|3;2|NULL|NULL|0|1
+=> TIFORTH ROWS 1|1.666666666666666666666666666667|5.000000000000000000000000000000|3|3;2|NULL|NULL|0|1;3|99999999999999999999999999999999999.123456789012345678901234567889|99999999999999999999999999999999999.123456789012345678901234567889|1|1
 refresh materialized view mv_avg_high complete out of place
 => ERR 1265 Data truncated for column '%s' at row %d
+=> TIFORTH OK
 select * from mv_avg_high order by a
 => ROWS 1|1.666666666666666666666666666667|5.000000000000000000000000000000|3|3;2|NULL|NULL|0|1
+=> TIFORTH ROWS 1|1.666666666666666666666666666667|5.000000000000000000000000000000|3|3;2|NULL|NULL|0|1;3|99999999999999999999999999999999999.123456789012345678901234567889|99999999999999999999999999999999999.123456789012345678901234567889|1|1
 refresh materialized view mv_avg_high complete delta apply
 => ERR 1265 Data truncated for column '%s' at row %d
+=> TIFORTH OK
 select * from mv_avg_high order by a
 => ROWS 1|1.666666666666666666666666666667|5.000000000000000000000000000000|3|3;2|NULL|NULL|0|1
+=> TIFORTH ROWS 1|1.666666666666666666666666666667|5.000000000000000000000000000000|3|3;2|NULL|NULL|0|1;3|99999999999999999999999999999999999.123456789012345678901234567889|99999999999999999999999999999999999.123456789012345678901234567889|1|1
 set div_precision_increment = 30
 create materialized view mv_avg_high_failed (a, av, s, c, n) refresh fast as select /*+ HASH_AGG() */ a, avg(b), sum(b), count(b), count(*) from t_mv_avg_high group by a
 => ERR 1265 Data truncated for column '%s' at row %d
+=> TIFORTH OK
 select count(*) from information_schema.tables where table_schema='test' and table_name='mv_avg_high_failed'
 => ROWS 0
+=> TIFORTH ROWS 1
 drop materialized view mv_avg_high
 drop materialized view log on t_mv_avg_high
+=> TIFORTH ERR 1105 cannot drop materialized view log on test.t_mv_avg_high: dependent materialized views exist
 drop table t_mv_avg_high
+=> TIFORTH ERR 8200 Unsupported DROP TABLE on base table with materialized view dependencies
 ## mview_avg_scale_cap
 set tidb_mview_enable = on
 set div_precision_increment = 30

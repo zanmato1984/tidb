@@ -51,7 +51,7 @@ tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
 
 [features]
-test-util = []
+test-util = ["tidb-variable/test-util"]
 
 [lints]
 workspace = true

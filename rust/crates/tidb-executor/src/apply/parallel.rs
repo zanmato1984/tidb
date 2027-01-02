@@ -427,6 +427,16 @@ impl Workers {
                 &chk.chk,
                 selected,
             )?;
+            // Match serial Apply: treat the default row of an empty outer
+            // aggregate as a join miss before binding correlated values.
+            let first = chk.chk.get_row(0).idx();
+            if seq == 0
+                && chk.chk.num_rows() == 1
+                && selected[first]
+                && outer.agg_tree_input_empty()
+            {
+                selected[first] = false;
+            }
             let outgoing: Vec<_> = (0..chk.chk.num_rows())
                 .map(|i| OuterRow {
                     chk: Arc::clone(&chk),

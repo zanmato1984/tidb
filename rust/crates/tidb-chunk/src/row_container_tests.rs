@@ -33,9 +33,9 @@ fn int64_chunk(sz: usize) -> Chunk {
 }
 
 #[derive(Default)]
-struct CountingFallback {
+pub(crate) struct CountingFallback {
     base: BaseOomAction,
-    calls: AtomicUsize,
+    pub(crate) calls: AtomicUsize,
 }
 
 impl ActionOnExceed for CountingFallback {

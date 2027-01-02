@@ -626,6 +626,9 @@ pub(crate) use tidb_session::domain::{log_mysql_listening, log_status_listen, lo
 pub(crate) use tidb_logutil::zap_error;
 pub(crate) use tidb_logutil::zap_stack;
 
+#[cfg(test)]
+mod tiforth_external_udf_sql;
+
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 #[cfg(test)]
 tidb_planner_init::link!();

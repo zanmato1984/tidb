@@ -818,4 +818,4 @@ impl<'a> Iterator4RowContainer<'a> {
 
 #[cfg(test)]
 #[path = "row_container_tests.rs"]
-mod tests;
+pub(crate) mod tests;

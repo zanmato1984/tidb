@@ -147,6 +147,7 @@ fn main() -> ExitCode {
             } else {
                 config
             };
+            tidb_executor::initialize_tiforth();
             let result = run_configured_node(config);
             // Go's deferred `standbyController.EndStandby(err)`: a failure
             // before the server is created still answers the activate caller.

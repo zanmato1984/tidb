@@ -81,6 +81,7 @@ fn a_slow_limit_close_records_its_span() {
             }),
             memory: Some(crate::StatementMemory::default()),
             runtime_stats: None,
+            opens: Default::default(),
             next_region: Some("*executor.LimitExec.Next"),
             top_profiling: None,
             trace: Some(Box::new(GoExecutorTrace {
@@ -118,7 +119,10 @@ fn a_write_executor_times_open_next_and_close_apart() {
     let tracker = {
         let dml = DmlExec::new(&plan, &ctx);
         dml.next(|| {
-            dml.open(|| tidb_goruntime::proc::sleep(pause));
+            dml.open(|| {
+                tidb_goruntime::proc::sleep(pause);
+                Ok::<(), DriverError>(())
+            })?;
             dml.close(|| tidb_goruntime::proc::sleep(pause));
             Ok(())
         })
@@ -429,10 +433,30 @@ fn checked_executor(child: Box<dyn Executor>, memory: crate::StatementMemory) ->
         child,
         memory: Some(memory),
         runtime_stats: None,
+        opens: Default::default(),
         next_region: None,
         trace: None,
         top_profiling: None,
     })
+}
+
+/// A failed open leaves its TiForth route receipt for the next one.
+#[test]
+fn failing_open_does_not_consume_the_route_receipt() {
+    let mut checked = SqlKillerCheckExec {
+        child: Box::new(PanickingExec {
+            meta: BaseExecutorV2::new(Schema::new(Vec::new()), 1, 1, 1),
+            panic_at: PanicAt::Open,
+        }),
+        memory: Some(crate::StatementMemory::default()),
+        runtime_stats: None,
+        opens: tiforth::tiforth_routes::Opens::new("unopened".to_owned()),
+        next_region: None,
+        trace: None,
+        top_profiling: None,
+    };
+    assert!(checked.open().is_err());
+    assert!(checked.opens.pending());
 }
 
 #[test]

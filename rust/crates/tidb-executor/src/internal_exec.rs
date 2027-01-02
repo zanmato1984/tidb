@@ -52,6 +52,7 @@ pub(crate) struct SqlKillerCheckExec {
     pub(crate) trace: Option<Box<GoExecutorTrace>>,
     /// Go `exec.Next`'s `RegisterSQLAndPlanInExecForTopProfiling`.
     pub(crate) top_profiling: Option<Arc<dyn tidb_sessionctx::StatementHooks>>,
+    pub(crate) opens: crate::builder::tiforth::tiforth_routes::Opens,
 }
 
 /// The trace a node's Go executor adds to its own `Open`, `Next` and
@@ -203,6 +204,7 @@ impl Executor for SqlKillerCheckExec {
             stats.record_open(start.elapsed());
         }
         if result.is_ok() {
+            self.opens.record()?;
             if let Some(name) = after_open {
                 tidb_tracing::start_thread_region(name).end();
             }
@@ -238,6 +240,8 @@ impl Executor for SqlKillerCheckExec {
         if let (Some(stats), Some(start)) = (&self.runtime_stats, start) {
             stats.record_next(start.elapsed(), req.num_rows() as i64);
         }
+        #[cfg(test)]
+        crate::builder::tiforth::note_next_rows(&self.opens, req.num_rows());
         result
     }
 

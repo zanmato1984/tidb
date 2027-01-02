@@ -11,6 +11,7 @@ select -a+b from d
 => ERR 1265 Data truncated for column '%s' at row %d
 select a*b from d
 => ROWS 15241578753238836750342935775034293577503429356651425097777625363.000000000
+=> TIFORTH ROWS 15241578751714678875171467887517146788751714678875171467887517145.950602050
 select round(a,30) from d
 => ERR 1265 Data truncated for column '%s' at row %d
 select round(a,1) from d

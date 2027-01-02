@@ -433,6 +433,7 @@ pub fn remove_mutable_const(exprs: &mut [Expression], ctx: &dyn Columns) -> Resu
                         }
                     }
                     constant.deferred_expr = None;
+                    constant.unevaluated = false;
                 }
             }
             Expression::ScalarFunction(function) => {

@@ -160,3 +160,94 @@ fn sessions_contend_and_drop_releases_the_physical_lock() {
         row([Datum::Int(1)])
     );
 }
+
+/// GET_LOCK in an operator that TiForth runs waits as the native one does
+/// (#refine:#401). A KILL does not end the wait, as in Go: the statement
+/// fails once it has waited, and its session keeps a lock it got meanwhile.
+#[test]
+fn a_kill_during_a_get_lock_waits_for_the_lock() {
+    use std::time::{Duration, Instant};
+    for released in [false, true] {
+        let service: std::sync::Arc<dyn AdvisoryLockService> =
+            std::sync::Arc::new(LocalAdvisoryLockService::default());
+        let [mut holder, mut waiter] = [42, 7].map(|id| locking_session(id, &service));
+        holder.run("select get_lock('k', 0)").unwrap();
+        let started = Instant::now();
+        let cancellation = waiter.begin_query_cancellation();
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            cancellation.cancel();
+            if released {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(holder);
+                return None;
+            }
+            Some(holder)
+        });
+        let (result, routes) = tidb_executor::driver::capture_routes(|| {
+            waiter.run("select get_lock(name, 1) from t where id = 1")
+        });
+        let waited = started.elapsed();
+        let holder = killer.join().unwrap();
+        assert_eq!(result.unwrap_err().to_mysql_error().code, 1317);
+        crate::tests_support::assert_tiforth_route(&routes, "Projection");
+        assert!(waited >= Duration::from_millis(if released { 400 } else { 1000 }));
+        assert!(
+            !released || waited < Duration::from_millis(1000),
+            "{waited:?}"
+        );
+        let owner = if released { 7 } else { 1 };
+        assert_eq!(
+            waiter.run("select is_used_lock('k')").unwrap(),
+            row([Datum::Int(owner)])
+        );
+        drop(holder);
+    }
+}
+
+/// More sessions wait for one lock than the process has threads for
+/// goroutines, and each gets it in its turn.
+#[test]
+fn many_waiting_get_locks_leave_the_holder_a_thread() {
+    let service: std::sync::Arc<dyn AdvisoryLockService> =
+        std::sync::Arc::new(LocalAdvisoryLockService::default());
+    let mut holder = locking_session(42, &service);
+    holder.run("select get_lock('k', 0)").unwrap();
+    let waiters: Vec<_> = (0..4 * tidb_goruntime::proc::gomaxprocs())
+        .map(|id| {
+            let mut waiter = locking_session(100 + id as u64, &service);
+            tidb_goruntime::goroutine::spawn(move || {
+                let got = waiter.run("select get_lock(name, 30) from t where id = 1");
+                let left = waiter.run("select release_lock(name) from t where id = 1");
+                (got.unwrap(), left.unwrap())
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    // The holder's own statements go on, and its release lets the first go.
+    let release = tidb_goruntime::goroutine::spawn(move || {
+        holder
+            .run("select release_lock(name) from t where id = 1")
+            .unwrap()
+    });
+    assert_eq!(release.join().unwrap(), row([Datum::Int(1)]));
+    for waiter in waiters {
+        assert_eq!(
+            waiter.join().unwrap(),
+            (row([Datum::Int(1)]), row([Datum::Int(1)]))
+        );
+    }
+}
+
+/// A session with a table that holds the lock's name, so that the lock
+/// functions run in a Projection over its rows.
+fn locking_session(id: u64, service: &std::sync::Arc<dyn AdvisoryLockService>) -> Session {
+    let mut session = Session::new();
+    session.set_connection_id(id);
+    session.set_advisory_lock_service(std::sync::Arc::clone(service));
+    session
+        .run("create table t (id int, name varchar(8))")
+        .unwrap();
+    session.run("insert into t values (1, 'k')").unwrap();
+    session
+}

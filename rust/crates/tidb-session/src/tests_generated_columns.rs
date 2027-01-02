@@ -26,7 +26,7 @@
 //! generated-column write rules, and `pkg/planner/core/planbuilder.go`'s
 //! `getInsertColExpr` / `buildUpdateLists`.
 
-use crate::tests_support::{error_code, rows};
+use crate::tests_support::{assert_tiforth_route, error_code, row_text, rows};
 use crate::*;
 
 /// The error message a statement fails with.
@@ -780,4 +780,45 @@ fn delete_over_a_virtual_column_index_projects_the_expanded_lookup() {
     session.run("delete from t where a+1 = 3").unwrap();
     assert_eq!(rows(&mut session, "select a, c, e from t order by a"), [["0", "1", "0"], ["1", "2", "3"]]);
     session.run("admin check table t").unwrap();
+}
+
+/// A Selection and a Projection read a virtual column from the rows that the
+/// reader or the UnionScan below them filled.
+#[test]
+fn a_selection_and_a_projection_read_a_virtual_column() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE gv (id BIGINT PRIMARY KEY, a BIGINT, v BIGINT AS (a + 1) VIRTUAL, \
+         s VARCHAR(10) AS (CONCAT('v', a)) VIRTUAL)",
+        "INSERT INTO gv (id, a) VALUES (1, 1), (2, 2), (3, 3), (4, NULL)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let read = |session: &mut Session, sql: &str, operators: &[&str], expected: &[[&str; 2]]| {
+        let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(sql));
+        assert_eq!(row_text(result), expected, "{sql}");
+        for operator in operators {
+            assert_tiforth_route(&routes, operator);
+        }
+    };
+    read(
+        &mut session,
+        "SELECT v + 1, s FROM gv",
+        &["Projection"],
+        &[["3", "v1"], ["4", "v2"], ["5", "v3"], ["NULL", "NULL"]],
+    );
+    read(
+        &mut session,
+        "SELECT v + 1, s FROM gv WHERE v > 2",
+        &["Projection", "Selection"],
+        &[["4", "v2"], ["5", "v3"]],
+    );
+    session.run("BEGIN").unwrap();
+    session.run("INSERT INTO gv (id, a) VALUES (5, 5)").unwrap();
+    read(
+        &mut session,
+        "SELECT v + 1, s FROM gv WHERE id > 3",
+        &["Projection"],
+        &[["NULL", "NULL"], ["7", "v5"]],
+    );
 }

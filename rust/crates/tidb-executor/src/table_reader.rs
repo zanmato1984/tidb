@@ -986,6 +986,29 @@ fn update_executor_table_id(dag: &mut tipb::DagRequest, pids: &[i64]) -> Result<
         .map_err(|error| ExecError::Internal(error.into()))
 }
 
+#[cfg(feature = "tiforth")]
+impl TableReaderExecutor {
+    /// Native post-processing or merged/key-ordered ranges cannot be bypassed.
+    pub(crate) fn supports_tiforth_input(&self) -> bool {
+        !self.dummy
+            && self.virtual_column_index.is_empty()
+            && !self.keep_order
+            && self.partitions.is_none()
+            && self.grouped_ranges.is_empty()
+            && self.range_rebuild.is_none()
+    }
+
+    /// The reads share `scoped`'s one generation of coprocessor request
+    /// cancellation. The rest of the reader's context stays its own: a join
+    /// may hold back its warnings.
+    pub(crate) fn scope_tiforth_push_reads(&mut self, scoped: &crate::StmtContext) {
+        self.ctx = self
+            .ctx
+            .clone()
+            .with_memory_scope(scoped.statement_memory());
+    }
+}
+
 impl Executor for TableReaderExecutor {
     /// Go `e.plans[0].ID()`, whose cop counts the reader's index usage report
     /// reads.

@@ -228,7 +228,7 @@ impl tidb_kv::Response for UnistoreCopResponse {
 impl tidb_kv::Client for UnistoreCoprocessor {
     fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         let metadata = request.metadata();
-        let ranges = metadata
+        let ranges: Vec<tidb_proto::coprocessor::KeyRange> = metadata
             .key_ranges
             .as_ref()
             .map(|ranges| {
@@ -253,6 +253,7 @@ impl tidb_kv::Client for UnistoreCoprocessor {
                 ..tidb_proto::KvrpcMutation::default()
             })
             .collect();
+        wire_trace_mutations(&mutations);
         if let Some(primary) = mutations.first().map(|mutation| mutation.key.clone()) {
             let keys: Vec<Vec<u8>> = mutations.iter().map(|mutation| mutation.key.clone()).collect();
             store
@@ -264,7 +265,9 @@ impl tidb_kv::Client for UnistoreCoprocessor {
                 })
                 .expect("the snapshot's rows prewrite");
             store.commit(&keys, 1, 2).expect("the snapshot's rows commit");
+            physical_wire_trace_commits(&store, &keys);
         }
+        wire_trace_request(metadata.data.as_deref().unwrap_or_default(), &ranges);
         let response = tidb_unistore_cophandler::handle_cop_request(
             &OneRegionStore(&store),
             &tidb_proto::coprocessor::Request {
@@ -323,5 +326,59 @@ impl<S: crate::transaction::StoreClient> CommitMutations for crate::transaction:
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.stage_mutations(mutations)?;
         self.commit(call)
+    }
+}
+
+// Test-only observers on the upstream SharedMemStorage's ordinary coprocessor path.
+fn wire_trace_line(parts: &[String]) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("TIFORTH_WIRE_COP_TRACE") else {
+        return;
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all((parts.join("\t") + "\n").as_bytes())
+        .unwrap();
+}
+
+fn wire_trace_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn wire_trace_mutations(mutations: &[tidb_proto::KvrpcMutation]) {
+    if std::env::var_os("TIFORTH_WIRE_COP_TRACE").is_some() {
+        for mutation in mutations {
+            wire_trace_line(&[
+                "KV".to_owned(),
+                wire_trace_hex(&mutation.key),
+                wire_trace_hex(&mutation.value),
+            ]);
+        }
+    }
+}
+
+fn wire_trace_request(data: &[u8], ranges: &[tidb_proto::coprocessor::KeyRange]) {
+    if std::env::var_os("TIFORTH_WIRE_COP_TRACE").is_some() {
+        let mut fields = vec!["DAG".to_owned(), wire_trace_hex(data)];
+        for range in ranges {
+            fields.push(wire_trace_hex(&range.start) + ":" + &wire_trace_hex(&range.end));
+        }
+        wire_trace_line(&fields);
+    }
+}
+
+// Passive readback immediately after the ordinary coprocessor snapshot commit.
+fn physical_wire_trace_commits(
+    store: &tidb_unistore_tikv::mvcc_store::MvccStore,
+    keys: &[Vec<u8>],
+) {
+    if std::env::var_os("TIFORTH_WIRE_COP_TRACE").is_some() {
+        for key in keys {
+            let bytes = store.get(key, 2).unwrap().unwrap();
+            wire_trace_line(&["COMMIT".into(), wire_trace_hex(key), wire_trace_hex(&bytes)]);
+        }
     }
 }
