@@ -5585,7 +5585,11 @@ impl Executor for SqlFragment {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         #[cfg(test)]
-        crate::host_parity::record_into(self.hooks.recorder.as_ref());
+        let result = {
+            let recorder = self.hooks.recorder.clone();
+            crate::host_parity::record_into(recorder.as_ref(), || self.read_next(req))
+        };
+        #[cfg(not(test))]
         let result = self.read_next(req);
         if result.is_err() && self.inner.is_some() {
             req.reset();

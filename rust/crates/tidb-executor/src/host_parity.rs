@@ -67,13 +67,15 @@ pub(crate) fn with_forward<R>(forward: Option<&Forward>, f: impl FnOnce() -> R) 
     f()
 }
 
-/// A goroutine of the host that calls a fragment's Next, such as the native
-/// Projection's fetcher, has no recorder. From here on its events go to the
-/// fragment's, which the statement's own thread takes over at close.
-pub(crate) fn record_into(forward: Option<&Forward>) {
-    if !observing() {
-        FORWARD.with(|own| own.replace(forward.cloned()));
+/// Runs a fragment's Next. A goroutine of the host that calls it, such as the
+/// native Projection's fetcher, has no recorder: the events of the call go to
+/// the fragment's, which the statement's own thread takes over at close. Only
+/// those, as the host uses its threads again for other statements.
+pub(crate) fn record_into<R>(forward: Option<&Forward>, f: impl FnOnce() -> R) -> R {
+    if observing() {
+        return f();
     }
+    with_forward(forward, f)
 }
 
 /// Moves the events recorded on host workers into this thread's recorder.
@@ -81,6 +83,11 @@ pub(crate) fn flush_forward(forward: Option<&Forward>) {
     let Some(forward) = forward.filter(|_| observing()) else {
         return;
     };
+    // They are there already.
+    let own = FORWARD.with(|own| own.borrow().clone());
+    if own.is_some_and(|own| std::sync::Arc::ptr_eq(&own, forward)) {
+        return;
+    }
     let events = std::mem::take(&mut *forward.lock().unwrap());
     for event in events {
         push_event(event);
@@ -154,6 +161,25 @@ pub(crate) fn take_grant_marks() -> Vec<(usize, String)> {
 
 pub(crate) fn recording() -> bool {
     EVENTS.with_borrow(|events| events.is_some())
+}
+
+/// The host runs its goroutines on threads that it uses again, so a thread
+/// that called a fragment's Next must not go on recording for it.
+#[test]
+fn a_thread_records_for_a_fragment_only_during_its_next() {
+    let ((), events) = record_events(|| {
+        let fragment = forward(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                record_into(fragment.as_ref(), || trace(format_args!("of the fragment")));
+                assert!(!observing() && forward(true).is_none());
+                trace(format_args!("of another statement"));
+                flush_forward(fragment.as_ref());
+            });
+        });
+        flush_forward(fragment.as_ref());
+    });
+    assert_eq!(events, ["of the fragment"]);
 }
 
 /// Runs `f` with this thread's events recorded, as a host parity statement
