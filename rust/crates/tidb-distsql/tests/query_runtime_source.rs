@@ -554,7 +554,11 @@ fn failed_responses_keep_their_stats() {
 
     let dctx = dist_sql_stats();
     let response = SelectResponse {
-        error: Some(tidb_proto::tipb::Error { code: Some(8274), msg: Some("keys read".to_owned()) }),
+        error: Some(tidb_proto::tipb::Error {
+            code: Some(8274),
+            msg: Some("keys read".to_owned()),
+            mysql_message: None,
+        }),
         ..Default::default()
     };
     let mut iter = select_over(

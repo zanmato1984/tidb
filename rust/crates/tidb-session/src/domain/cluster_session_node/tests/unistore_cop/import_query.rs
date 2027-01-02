@@ -340,11 +340,17 @@ fn test_import_query_plan_execution() {
     exec_all(&mut tk, &["set div_precision_increment=8"]);
     let (tx, rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
     let mut worker = stack.factory.open_session(session_context(18)).expect("session opens");
-    let error = worker
-        .run_import_query(&tidb_gocontext::Context::background(), &import_query(&captured, sql, 1, &Arc::default()), &tx)
-        .unwrap_err();
-    assert!(format!("{error:?}").contains("1265"), "{error:?}");
-    assert!(rx.is_empty());
+    let outcome =
+        worker.run_import_query(&tidb_gocontext::Context::background(), &import_query(&captured, sql, 1, &Arc::default()), &tx);
+    if tidb_expr::plans_tiforth_calls() {
+        // An AVG has at most 30 fraction digits in TiForth, so none is cut.
+        outcome.unwrap();
+        assert!(!rx.is_empty());
+    } else {
+        let error = outcome.unwrap_err();
+        assert!(format!("{error:?}").contains("1265"), "{error:?}");
+        assert!(rx.is_empty());
+    }
 
     // "statement time"
     let sql = "import into unused_target from select unix_timestamp(now())";

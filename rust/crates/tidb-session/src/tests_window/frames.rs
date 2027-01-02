@@ -895,8 +895,11 @@ fn window_range_interval_over_dates_and_nulls() {
 
 /// Captured from Go's ordinary and pipelined executors: their unsigned
 /// FOLLOWING end arithmetic differs because clamping occurs at different times.
+/// TiForth does not wrap: an edge past the partition is its end, as in MySQL
+/// 8.4.8 (TiForth docs/requirements.md, #refine:#204).
 #[test]
 fn window_unsigned_rows_bounds_match_go_execution_mode() {
+    let tiforth = tidb_config::config_tree::config::global_tiforth_enabled();
     let mut session = Session::new();
     session.run("CREATE TABLE t (id INT, v INT)").unwrap();
     session
@@ -911,15 +914,19 @@ fn window_unsigned_rows_bounds_match_go_execution_mode() {
         for (bounds, expected) in [
             (
                 "CURRENT ROW AND 18446744073709551615 FOLLOWING",
-                if pipelined == 0 {
-                    [["10"], ["NULL"], ["NULL"]]
-                } else {
-                    [["NULL"], ["NULL"], ["NULL"]]
+                match (tiforth, pipelined) {
+                    (true, _) => [["10"], ["20"], ["30"]],
+                    (false, 0) => [["10"], ["NULL"], ["NULL"]],
+                    (false, _) => [["NULL"], ["NULL"], ["NULL"]],
                 },
             ),
             (
                 "18446744073709551615 FOLLOWING AND UNBOUNDED FOLLOWING",
-                [["NULL"], ["10"], ["20"]],
+                if tiforth {
+                    [["NULL"], ["NULL"], ["NULL"]]
+                } else {
+                    [["NULL"], ["10"], ["20"]]
+                },
             ),
             (
                 "18446744073709551615 PRECEDING AND CURRENT ROW",
@@ -939,6 +946,7 @@ fn window_unsigned_rows_bounds_match_go_execution_mode() {
 
 /// Go recovers getRows' unsigned slice-bound panic when a wrapped FOLLOWING
 /// frame reaches a released input chunk. Rust returns that error without panic.
+/// TiForth's frame starts past the partition, so it is empty for every row.
 #[test]
 fn window_wrapped_frame_released_input_returns_go_error() {
     let mut session = Session::new();
@@ -952,7 +960,12 @@ fn window_wrapped_frame_released_input_returns_go_error() {
     session
         .vars
         .restore_system(vec![("tidb_max_chunk_size".into(), Some("1".into()))]);
-    let error = session.run("SELECT FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 18446744073709551615 FOLLOWING AND UNBOUNDED FOLLOWING) FROM t").unwrap_err().to_mysql_error();
+    let result = session.run("SELECT FIRST_VALUE(v) OVER (ORDER BY id ROWS BETWEEN 18446744073709551615 FOLLOWING AND UNBOUNDED FOLLOWING) FROM t");
+    if tidb_config::config_tree::config::global_tiforth_enabled() {
+        assert_eq!(row_text(result), [["NULL"], ["NULL"], ["NULL"]]);
+        return;
+    }
+    let error = result.unwrap_err().to_mysql_error();
     assert_eq!(error.code, 1105);
     assert_eq!(
         error.message,
@@ -961,9 +974,12 @@ fn window_wrapped_frame_released_input_returns_go_error() {
 }
 
 /// Results and recovered errors verified against the Go window executor at
-/// chunk sizes 1, 2, and 1024, in both execution and precision modes.
+/// chunk sizes 1, 2, and 1024, in both execution and precision modes. TiForth
+/// raises none of these errors: a frame edge past the partition is its end, so
+/// the rows are MySQL 8.4.8's (TiForth docs/requirements.md).
 #[test]
 fn window_wrapped_sliding_end_preserves_go_error() {
+    let tiforth = tidb_config::config_tree::config::global_tiforth_enabled();
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (id INT, v INT, f DOUBLE)")
@@ -988,15 +1004,15 @@ fn window_wrapped_sliding_end_preserves_go_error() {
                         "SET tidb_enable_pipelined_window_function={pipelined}"
                     ))
                     .unwrap();
-                for (function, empty, whole, suffix) in [
-                    ("SUM(v)", "NULL", "60", "50"),
-                    ("AVG(v)", "NULL", "20.0000", "25.0000"),
-                    ("SUM(f)", "NULL", "60", "50"),
-                    ("AVG(f)", "NULL", "20", "25"),
-                    ("COUNT(v)", "0", "3", "2"),
-                    ("MIN(v)", "NULL", "10", "20"),
-                    ("MAX(v)", "NULL", "30", "30"),
-                    ("BIT_XOR(v)", "0", "0", "10"),
+                for (function, empty, whole, suffix, last) in [
+                    ("SUM(v)", "NULL", "60", "50", "30"),
+                    ("AVG(v)", "NULL", "20.0000", "25.0000", "30.0000"),
+                    ("SUM(f)", "NULL", "60", "50", "30"),
+                    ("AVG(f)", "NULL", "20", "25", "30"),
+                    ("COUNT(v)", "0", "3", "2", "1"),
+                    ("MIN(v)", "NULL", "10", "20", "30"),
+                    ("MAX(v)", "NULL", "30", "30", "30"),
+                    ("BIT_XOR(v)", "0", "0", "10", "30"),
                 ] {
                     for following_start in [false, true] {
                         let bounds = if following_start {
@@ -1023,12 +1039,16 @@ fn window_wrapped_sliding_end_preserves_go_error() {
                         } else {
                             None
                         };
-                        if let Some(expected) = error {
+                        if let Some(expected) = error.filter(|_| !tiforth) {
                             let error = session.run(&sql).unwrap_err().to_mysql_error();
                             assert_eq!(error.code, 1105, "{context}");
                             assert_eq!(error.message, expected, "{context}");
                         } else {
-                            let expected = if following_start {
+                            let expected = if tiforth && following_start {
+                                [[empty], [empty], [empty]]
+                            } else if tiforth {
+                                [[whole], [suffix], [last]]
+                            } else if following_start {
                                 [[empty], [whole], [suffix]]
                             } else if pipelined == 0 {
                                 [[whole], [empty], [empty]]
@@ -1081,5 +1101,71 @@ fn window_range_bound_evaluates_a_non_literal_like_go() {
     assert_eq!(
         (error.code, error.message.as_str()),
         (3590, "Window '<unnamed window>' has a non-constant frame bound.")
+    );
+}
+
+/// The default frame ends with the current row's peers, equal in every key,
+/// whatever each key's direction. Go TiDB 455ad14a and the native window
+/// use the first key's direction for all keys and return 30 twice for the
+/// mixed orders (TiForth docs/requirements.md, #refine:#209).
+#[test]
+fn the_default_frame_follows_each_keys_direction() {
+    let mut session = Session::new();
+    for sql in [
+        "CREATE TABLE w (a INT, b INT, v INT)",
+        "INSERT INTO w VALUES (1, 5, 10), (1, 3, 20)",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let tiforth = tidb_config::config_tree::config::global_tiforth_enabled();
+    for pipelined in [0, 1] {
+        session
+            .run(&format!(
+                "SET tidb_enable_pipelined_window_function={pipelined}"
+            ))
+            .unwrap();
+        // The sums at b = 5 and b = 3, and whether the directions differ.
+        for (order, sums, mixed) in [
+            ("a, b DESC", ["10", "30"], true),
+            ("a DESC, b", ["30", "20"], true),
+            ("a DESC, b DESC", ["10", "30"], false),
+            ("b DESC", ["10", "30"], false),
+            ("a, b", ["30", "20"], false),
+        ] {
+            for frame in ["", " RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"] {
+                let sql = format!(
+                    "SELECT b, SUM(v) OVER (ORDER BY {order}{frame}) FROM w ORDER BY b DESC"
+                );
+                let (result, routes) = tidb_executor::driver::capture_routes(|| session.run(&sql));
+                assert_tiforth_route(&routes, "Window");
+                let rows = row_text(result);
+                if tiforth || !mixed {
+                    assert_eq!(
+                        rows,
+                        [["5", sums[0]], ["3", sums[1]]],
+                        "{sql} pipelined {pipelined}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The grammar has no window form of APPROX_PERCENTILE, as Go's.
+#[test]
+fn approx_percentile_refuses_a_window_and_a_percentage_out_of_range() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE w (a INT)").unwrap();
+    session.run("INSERT INTO w VALUES (1), (1)").unwrap();
+    let mut error = |sql| session.run(sql).unwrap_err().to_mysql_error();
+    assert_eq!(
+        error("SELECT APPROX_PERCENTILE(a, 50) OVER () FROM w").code,
+        1064
+    );
+    let error = error("SELECT APPROX_PERCENTILE(a, 101) FROM w");
+    assert_eq!(error.code, 1105);
+    assert_eq!(
+        error.message,
+        "Percentage value 101 is out of range [1, 100]"
     );
 }

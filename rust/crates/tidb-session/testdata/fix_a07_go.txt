@@ -78,6 +78,7 @@ with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3)
 => ROWS 4
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select count(*) from c a join c b on a.m<=>b.m
 => ERR 1105 unsupport column type for encode 6
+=> TIFORTH ROWS 5
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select k from n where s in (select m from c) order by k
 => ROWS 
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select n from c where m is not null order by n
@@ -143,8 +144,10 @@ with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3)
 set tidb_hash_join_version='legacy'
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select count(*) from c a join c b on a.m=b.m
 => ROWS 0
+=> TIFORTH ROWS 4
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select count(*) from c a join c b on a.m<=>b.m
 => ERR 1105 unsupport column type for encode 6
+=> TIFORTH ROWS 5
 with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select k from n where s in (select m from c) order by k
 => ROWS 
 select (select null) is null
@@ -158,3 +161,99 @@ select constraint_schema,constraint_name,table_name,constraint_type from informa
 => ROWS test|PRIMARY|c|PRIMARY KEY;test|c1|c|CHECK;test|c2|c|CHECK
 select constraint_name from information_schema.table_constraints where table_schema='test' and constraint_name='c1'
 => ROWS c1
+## recursive_cte_null_typed_column_arguments
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select max(m+0),sum(m+0) from c
+=> ROWS 0|0
+show warnings
+=> ROWS Warning|1406|Data Too Long, field len 0, data len 1;Warning|1406|Data Too Long, field len 0, data len 1
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select sum(m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select avg(m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select var_pop(m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select var_samp(m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select stddev_pop(m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select stddev_samp(m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select sum(distinct m) from c
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select n,sum(m+0) over () from c order by n
+=> ROWS 1|0;2|0;3|0
+show warnings
+=> ROWS Warning|1406|Data Too Long, field len 0, data len 1;Warning|1406|Data Too Long, field len 0, data len 1
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select n,sum(m) over () from c order by n
+=> ERR 1105 runtime error: index out of range [0] with length 0
+=> TIFORTH ROWS 1|0;2|0;3|0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select bit_and(m),bit_xor(m) from c
+=> ROWS 0|0
+show warnings
+=> ROWS Warning|1406|Data Too Long, field len 0, data len 1;Warning|1406|Data Too Long, field len 0, data len 1;Warning|1292|Truncated incorrect INTEGER value: '';Warning|1292|Truncated incorrect INTEGER value: '';Warning|1292|Truncated incorrect INTEGER value: '';Warning|1292|Truncated incorrect INTEGER value: ''
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select json_objectagg(m,n) from c
+=> ERR 3158 JSON documents may not contain NULL member names.
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select json_objectagg(m,n) from c where m is not null
+=> ERR 3144 Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select json_objectagg(n,m) from c
+=> ROWS {"1": null, "2": null, "3": null}
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select json_arrayagg(m) over (order by n) from c order by n
+=> ROWS [null];[null, null];[null, null, null]
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select lag(m,1,null) over (order by n) is null from c
+=> ROWS 1;1;0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select lead(m,1,'x') over (order by n) from c
+=> ROWS ;;x
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select nth_value(m,2) over () is null from c
+=> ROWS 0;0;0
+with recursive c(n,m) as (select 1,null union all select n+1,n from c where n<3) select group_concat(distinct m), group_concat(m order by m desc separator '-') from c
+=> ROWS |-
+## columns_of_nulls_only
+select count(x), max(x) is null, min(x) is null from (select null as x) t
+=> ROWS 0|1|1
+select sum(x), avg(x), var_pop(x), stddev_samp(x) from (select null as x) t
+=> ROWS NULL|NULL|NULL|NULL
+select group_concat(x), json_arrayagg(x), bit_or(x) from (select null as x) t
+=> ROWS NULL|[null]|0
+select x is null, hex(x), coalesce(x,'z') from (select null as x) t
+=> ROWS 1|NULL|z
+select json_objectagg(x,1) from (select null as x) t
+=> ERR 3158 JSON documents may not contain NULL member names.
+select count(x) over (), x is null from (select null as x) t
+=> ROWS 0|1
+select count(*), count(x) from (select null as x) t group by x
+=> ROWS 1|0
+select count(x), max(x) is null, min(x) is null from (select null x union all select null) t
+=> ROWS 0|1|1
+select sum(x), avg(x), var_pop(x), stddev_samp(x) from (select null x union all select null) t
+=> ROWS NULL|NULL|NULL|NULL
+select group_concat(x), json_arrayagg(x), bit_or(x) from (select null x union all select null) t
+=> ROWS NULL|[null, null]|0
+select x is null, hex(x), coalesce(x,'z') from (select null x union all select null) t
+=> ROWS 1|NULL|z;1|NULL|z
+select json_objectagg(x,1) from (select null x union all select null) t
+=> ERR 3158 JSON documents may not contain NULL member names.
+select count(x) over (), x is null from (select null x union all select null) t
+=> ROWS 0|1;0|1
+select count(*), count(x) from (select null x union all select null) t group by x
+=> ROWS 2|0
+select count(x), max(x) is null, min(x) is null from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a
+=> ROWS 0|1|1
+select sum(x), avg(x), var_pop(x), stddev_samp(x) from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a
+=> ROWS NULL|NULL|NULL|NULL
+select group_concat(x), json_arrayagg(x), bit_or(x) from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a
+=> ROWS NULL|[null, null]|0
+select x is null, hex(x), coalesce(x,'z') from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a
+=> ROWS 1|NULL|z;1|NULL|z
+select json_objectagg(x,1) from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a
+=> ERR 3158 JSON documents may not contain NULL member names.
+select count(x) over (), x is null from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a
+=> ROWS 0|1;0|1
+select count(*), count(x) from (select 1 a union all select 2) t left join (select 2 a, null x) y on t.a=y.a group by x
+=> ROWS 2|0

@@ -793,6 +793,158 @@ fn cursor_fetch_encoding_error_resets_cursor_atomically() {
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
 
+/// Two rows, one a pull, then an error.
+struct FailingRows(VecDeque<Vec<Datum>>);
+
+impl ResultSetSource for FailingRows {
+    fn new_chunk(&self) -> Chunk {
+        Chunk::new(self.field_types(), 8, 8)
+    }
+
+    fn field_types(&self) -> &[FieldType] {
+        bigint()
+    }
+
+    fn next_chunk(&mut self, chunk: &mut Chunk) -> Result<(), MysqlError> {
+        match self.0.pop_front() {
+            Some(row) => {
+                fill(chunk, Some(row));
+                Ok(())
+            }
+            None => Err(MysqlError::new(
+                1690,
+                *b"22003",
+                "BIGINT value is out of range in '(a + b)'",
+            )),
+        }
+    }
+
+    fn fields(&mut self) -> Result<Vec<ResultFieldMetadata>, MysqlError> {
+        Ok(vec![prepared_balance_column()])
+    }
+
+    fn finish(&mut self) -> Result<(), MysqlError> {
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<(), MysqlError> {
+        Ok(())
+    }
+}
+
+struct FailingRowsSession;
+
+impl FailingRowsSession {
+    fn rows<'a>() -> QueryResult<'a> {
+        QueryResult::new(Box::new(FailingRows(
+            [vec![Datum::Int(1)], vec![Datum::Int(2)]].into(),
+        )))
+    }
+}
+
+impl QuerySession for FailingRowsSession {
+    fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, MysqlError> {
+        Ok(crate::support::any_statement(sql))
+    }
+
+    fn execute_stmt<'a>(
+        &'a mut self,
+        _sql: &str,
+        _stmt: &tidb_ast::Stmt,
+    ) -> Result<Option<QueryResult<'a>>, MysqlError> {
+        Ok(Some(Self::rows()))
+    }
+
+    fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
+        Ok(PreparedGeneral::new(
+            sql.to_owned(),
+            0,
+            vec![prepared_balance_column()],
+        ))
+    }
+
+    fn execute_general<'a>(
+        &'a mut self,
+        _statement: &PreparedGeneral,
+        _values: &[tidb_param::PreparedValue],
+    ) -> Result<GeneralExecuteOutcome<'a>, MysqlError> {
+        Ok(GeneralExecuteOutcome::Rows(Self::rows()))
+    }
+}
+
+struct FailingRowsFactory;
+
+impl QuerySessionFactory for FailingRowsFactory {
+    type Session = FailingRowsSession;
+
+    fn open_session(&self, _context: SessionContext) -> Result<Self::Session, MysqlError> {
+        Ok(FailingRowsSession)
+    }
+}
+
+/// Go `conn.go` `Run`: a result that fails after rows were sent ends with
+/// the ERR packet, numbered after them, and the connection serves the next
+/// command.
+#[test]
+fn an_error_after_rows_follows_them_and_keeps_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (stream, peer_addr) = listener.accept().unwrap();
+        serve_mysql_connection(
+            stream,
+            peer_addr,
+            ConnectionCancellation::default(),
+            &FailingRowsFactory,
+            &alice(),
+            &Arc::new(ConnectionTracker::default()),
+            DEFAULT_MAX_ALLOWED_PACKET,
+        )
+        .unwrap()
+    });
+
+    let mut client = TcpStream::connect(address).unwrap();
+    let mut reader = PacketReader::new(client.try_clone().unwrap());
+    authenticate(&mut client, &mut reader, "alice", b"secret");
+    reader.set_sequence(2);
+    assert_eq!(reader.read_packet().unwrap()[0], 0);
+
+    write_packet(
+        &mut client,
+        0,
+        &[&[ComStmtPrepare][..], b"SELECT a + b FROM t"].concat(),
+    );
+    reader.set_sequence(1);
+    let prepared = reader.read_packet().unwrap();
+    assert_eq!(prepared[0], 0);
+    let statement_id = u32::from_le_bytes(prepared[1..5].try_into().unwrap());
+    assert_ne!(reader.read_packet().unwrap()[0], 0xff);
+    let mut execute = vec![ComStmtExecute];
+    execute.extend_from_slice(&statement_id.to_le_bytes());
+    execute.push(0);
+    execute.extend_from_slice(&1_u32.to_le_bytes());
+
+    let mut query = vec![ComQuery];
+    query.extend_from_slice(b"SELECT a + b FROM t");
+    let text = [b"\x011".to_vec(), b"\x012".to_vec()];
+    let binary = [1_u8, 2].map(|value| [&[0, 0, value][..], &[0; 7]].concat());
+    for (command, rows) in [(&query, &text), (&execute, &binary), (&query, &text)] {
+        write_packet(&mut client, 0, command);
+        reader.set_sequence(1);
+        assert_eq!(reader.read_packet().unwrap(), [1]);
+        assert_ne!(reader.read_packet().unwrap()[0], 0xff);
+        for row in rows {
+            assert_eq!(&reader.read_packet().unwrap(), row);
+        }
+        assert_mysql_error(&reader.read_packet().unwrap(), 1690, b"22003");
+    }
+
+    write_packet(&mut client, 0, &[ComQuit]);
+    drop(client);
+    let summary = worker.join().unwrap();
+    assert_eq!(summary.exit, ConnectionExit::Quit);
+}
+
 struct CursorReaderFailureRows {
     rows: VecDeque<Vec<Datum>>,
     lifecycle: Arc<Mutex<Lifecycle>>,

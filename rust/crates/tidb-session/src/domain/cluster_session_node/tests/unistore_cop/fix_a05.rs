@@ -23,6 +23,8 @@ go_answers! { "fix_a05_go.txt":
     quotient_group_keys,
     recursive_cte_quotient,
     unsupported_conversions,
+    /// Go's hash join cannot hold VECTOR columns as it grows its output
+    /// (pingcap/tidb issue 71473), so a join on them fails; TiForth's answers.
     vector_join_columns,
     json_document_errors,
     round_decimal_columns,

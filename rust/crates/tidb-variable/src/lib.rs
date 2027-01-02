@@ -26,6 +26,7 @@ pub mod domain_slots;
 pub mod error;
 pub mod cloud_storage;
 pub mod mem_quota;
+pub mod tiforth_account;
 pub mod wire_status;
 pub mod savepoints;
 pub mod user_vars;

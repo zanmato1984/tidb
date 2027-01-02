@@ -77,6 +77,97 @@ fn test_parallel_apply_plan() {
     tk.must_query("show warnings").check_empty();
 }
 
+#[test]
+fn apply_empty_outer_aggregate_uses_outer_mismatch() {
+    let mut tk = TestKit::new();
+    for sql in [
+        "use test",
+        "set tidb_executor_concurrency=3",
+        "set tidb_mem_quota_apply_cache=0",
+        "create table t (a int)",
+        "create table s (a int)",
+        "insert into t values (2), (3)",
+        "insert into s values (0), (2), (3)",
+    ] {
+        tk.must_exec(sql);
+    }
+
+    for (outer_row, expected) in [(false, "0 <nil>"), (true, "1 2")] {
+        if outer_row {
+            tk.must_exec("insert into t values (1)");
+        }
+        // Over the derived table the filter runs in TiDB, below the aggregate.
+        for from in ["t", "(select a from t limit 10) t"] {
+            for (hint, aggregate) in [("HASH_AGG", "HashAgg"), ("STREAM_AGG", "StreamAgg")] {
+                let sql = format!(
+                    "select /*+ {hint}() */ count(1), \
+                     (select /*+ NO_DECORRELATE() */ count(1) from s where s.a > t.a) as sub \
+                     from {from} where t.a = 1"
+                );
+                for parallel in [false, true] {
+                    tk.must_exec(&format!("set tidb_enable_parallel_apply={parallel}"));
+                    let plan = tk.must_query(&format!("explain analyze {sql}")).rows();
+                    let apply = plan
+                        .iter()
+                        .find(|row| row[0].contains("Apply_"))
+                        .unwrap_or_else(|| panic!("no Apply: {sql}: {plan:?}"));
+                    let concurrency = if parallel {
+                        "Concurrency:3"
+                    } else {
+                        "concurrency:OFF"
+                    };
+                    assert!(apply.join(" ").contains(concurrency), "{sql}: {plan:?}");
+                    assert!(
+                        plan.iter()
+                            .any(|row| row[0].contains(aggregate) && row[0].contains("(Build)")),
+                        "{sql}: {plan:?}"
+                    );
+                    tk.must_query(&sql).check([expected]);
+                }
+            }
+        }
+    }
+
+    // The outer aggregate below a Projection, and over another aggregate:
+    // the tree is empty wherever the empty aggregate is.
+    // Native Rust executors do not hand that up, unlike Go's.
+    if !tidb_config::config_tree::config::global_tiforth_enabled() {
+        return;
+    }
+    tk.must_exec("delete from t where a = 1");
+    for (outer_row, expected) in [
+        (false, ["1 <nil>", "1 <nil>", "1 <nil>"]),
+        (true, ["2 1", "2 1", "1 2"]),
+    ] {
+        if outer_row {
+            tk.must_exec("insert into t values (1)");
+        }
+        // One segment runs an aggregate and the operators above it.
+        for (from, expected) in [
+            "select /*+ HASH_AGG() */ count(1) + 1 c from t where a = 1",
+            "select /*+ STREAM_AGG() */ count(1) + 1 c from t where a = 1",
+            "select count(c) c from (select count(1) c from t where a = 1) y",
+        ]
+        .into_iter()
+        .zip(expected)
+        {
+            let sql = format!(
+                "select x.c, (select /*+ NO_DECORRELATE() */ count(1) from s where s.a > x.c) \
+                 from ({from}) x"
+            );
+            for parallel in [false, true] {
+                tk.must_exec(&format!("set tidb_enable_parallel_apply={parallel}"));
+                let plan = tk.must_query(&format!("explain {sql}")).rows();
+                assert!(
+                    plan.iter().any(|row| row[0].contains("Apply_")),
+                    "{sql}: {plan:?}"
+                );
+                tk.must_query(&sql).check([expected]);
+            }
+        }
+    }
+}
+
 /// Go `TestApplyColumnType`.
 #[test]
 fn test_apply_column_type() {

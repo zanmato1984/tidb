@@ -108,6 +108,47 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
     }
 }
 
+/// Locking reads under the switch-only statement policy (#refine:#154): the
+/// lock no longer narrows the routes, and the pessimistic lock retry re-runs
+/// the statement, which returns its rows once and locks them, as the native
+/// plan does. A Projection and a Window above the lock run in TiForth.
+#[test]
+fn a_locking_read_retries_and_returns_its_rows_once() {
+    if tidb_intest::isolate_process_globals() {
+        return;
+    }
+    let (mut session, cluster) = open_session();
+    session
+        .node_conn()
+        .execute_write("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)")
+        .unwrap();
+    rows(&mut session, "SET tidb_window_concurrency = 1");
+    let cases: [(&str, &str, fn(i64) -> Vec<Datum>); 2] = [
+        ("SELECT id, v + 1 FROM t FOR UPDATE", "Projection", |i| {
+            vec![Datum::Int(i), Datum::Int(i * 10 + 1)]
+        }),
+        (
+            "SELECT id, v, ROW_NUMBER() OVER (ORDER BY id) AS r FROM t FOR UPDATE",
+            "Window",
+            |i| vec![Datum::Int(i), Datum::Int(i * 10), Datum::Int(i)],
+        ),
+    ];
+    for (sql, operator, row) in cases {
+        session
+            .node_conn()
+            .control_transaction("BEGIN PESSIMISTIC")
+            .unwrap();
+        cluster.lock_waits.lock().unwrap().clear();
+        cluster.retry_pessimistic_locks.store(1, Ordering::Release);
+        let (read, routes) = tidb_executor::driver::capture_routes(|| rows(&mut session, sql));
+        assert_eq!(read, (1..=3).map(row).collect::<Vec<_>>(), "{sql}");
+        // The first lock was told to retry; the re-run locked.
+        assert_eq!(cluster.lock_waits.lock().unwrap().len(), 2, "{sql}");
+        crate::tests_support::assert_tiforth_route(&routes, operator);
+        session.node_conn().control_transaction("COMMIT").unwrap();
+    }
+}
+
 #[test]
 fn changing_session_lock_wait_reaches_an_open_transaction() {
     let (mut session, cluster) = open_session();

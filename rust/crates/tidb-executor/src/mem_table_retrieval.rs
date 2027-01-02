@@ -393,6 +393,9 @@ pub(crate) fn prepare_execution_plan(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
+    ctx.statement_memory()
+        .check_tiforth_config()
+        .map_err(crate::ExecError::internal)?;
     // Go keeps ONE warning buffer in order of occurrence, and planning ends
     // here: what the constant fold raised joins the statement's list before
     // any executor -- on this thread or a worker's -- appends to it.
@@ -402,7 +405,7 @@ pub(crate) fn prepare_execution_plan(
     if crate::mem_table_retrieval::has_pending_retrieval(ctx) {
         return Err(DriverError::MemTableRetrievalNeeded);
     }
-    Ok(())
+    crate::builder::tiforth::prepare(plan, ctx)
 }
 
 /// What the memory-table scan `plan` hands its retriever (Go's

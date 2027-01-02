@@ -667,6 +667,7 @@ fn defer_functions(expr: &mut Expression, functions: &[&'static str]) {
         let call = std::mem::replace(expr, Expression::Constant(crate::expression::Constant::new(tidb_datatype::Datum::Null, ret_type.into_inner())));
         if let Expression::Constant(constant) = expr {
             constant.deferred_expr = Some(Box::new(call));
+            constant.unevaluated = true;
         }
         return;
     }

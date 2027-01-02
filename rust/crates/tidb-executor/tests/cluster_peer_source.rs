@@ -60,6 +60,7 @@ impl Tikv for Service {
                         error: Some(tipb::Error {
                             code: Some(1142),
                             msg: Some("table access denied".into()),
+                            mysql_message: None,
                         }),
                         ..Default::default()
                     }
@@ -83,6 +84,7 @@ impl Tikv for Service {
                 warnings: vec![tipb::Error {
                     code: Some(1234),
                     msg: Some("peer warning".into()),
+                    mysql_message: None,
                 }],
                 ..Default::default()
             }

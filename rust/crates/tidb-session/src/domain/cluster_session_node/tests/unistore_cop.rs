@@ -198,6 +198,7 @@ mod lockstats;
 mod masking_policy;
 mod masking_policy_ddl;
 mod masking_policy_diagnostics;
+mod masking_policy_identity;
 mod masking_policy_projection;
 mod masking_policy_restrict;
 mod materialized_view;
@@ -5961,31 +5962,42 @@ fn trace_records_go_statement_path_regions() {
         expected
     };
 
-    assert_eq!(
-        tidb_trace_tree(
-            &mut session,
-            "SELECT * FROM test.tr WHERE v = (SELECT MAX(k) FROM test.u)"
-        ),
-        [
-            "trace",
-            "  ├─session.ExecuteStmt",
-            "  │ ├─executor.Compile",
-            "  │ │ ├─planner.Preprocess",
-            "  │ │ ├─planner.Optimize",
-            "  │ │ └─executor.EvalSubQuery",
-            "  │ │   ├─distsql.Select",
-            "  │ │   └─*executor.MaxOneRowExec.Next",
+    // TiForth runs the MaxOneRow, the StreamAgg and the Limit as one executor,
+    // the MaxOneRow's.
+    let reads: &[&str] = if tidb_config::config_tree::config::global_tiforth_enabled() {
+        &["  │ │     └─*executor.IndexReaderExecutor.Next"]
+    } else {
+        &[
             "  │ │     ├─*aggregate.StreamAggExec.Next",
             "  │ │     │ ├─*executor.LimitExec.Next",
             "  │ │     │ │ └─*executor.IndexReaderExecutor.Next",
             "  │ │     │ └─*executor.LimitExec.Next",
             "  │ │     └─*aggregate.StreamAggExec.Next",
-            "  │ └─session.runStmt",
-            "  │   └─TableReaderExecutor.Open",
-            "  │     └─distsql.Select",
-            "  ├─*executor.TableReaderExecutor.Next",
-            "  └─*executor.TableReaderExecutor.Next",
         ]
+    };
+    let subquery = [
+        "trace",
+        "  ├─session.ExecuteStmt",
+        "  │ ├─executor.Compile",
+        "  │ │ ├─planner.Preprocess",
+        "  │ │ ├─planner.Optimize",
+        "  │ │ └─executor.EvalSubQuery",
+        "  │ │   ├─distsql.Select",
+        "  │ │   └─*executor.MaxOneRowExec.Next",
+    ];
+    let statement = [
+        "  │ └─session.runStmt",
+        "  │   └─TableReaderExecutor.Open",
+        "  │     └─distsql.Select",
+        "  ├─*executor.TableReaderExecutor.Next",
+        "  └─*executor.TableReaderExecutor.Next",
+    ];
+    assert_eq!(
+        tidb_trace_tree(
+            &mut session,
+            "SELECT * FROM test.tr WHERE v = (SELECT MAX(k) FROM test.u)"
+        ),
+        [&subquery[..], reads, &statement[..]].concat()
     );
     assert_eq!(
         tidb_trace_tree(&mut session, "INSERT INTO test.tr VALUES (300, 'abc', 1)"),

@@ -1242,6 +1242,31 @@ select greatest(cast('12:00:00.7' as time(6)),cast('12:00:00.5' as time(6)))
 set tidb_enable_vectorized_expression=0
 select id,greatest(a,b),least(a,b),greatest(a,c),least(c,b,a) from t
 => RS 1|12:00:00.700000|12:00:00.500000|12:00:00.700000|12:00:00.000000;2|12:00:00.700000|12:00:00.500000|12:00:01.000000|12:00:00.500000;3|NULL|NULL|NULL|NULL;4|00:00:00.500000|-00:00:00.500000|00:00:00.500000|-00:00:00.500000
+## a_datetime_past_the_last_year
+create table t(id int primary key,d datetime)
+insert into t values(1,'9999-12-31 23:59:59'),(2,'2020-01-01 00:00:00')
+select concat(c,'') from (select convert_tz(d,'+00:00','+09:00') c from t limit 10) x order by 1
+=> RS 10000-01-01 08:59:59.00000;2020-01-01 09:00:00.000000
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59.000000'
+select max(c),count(*) from (select convert_tz(d,'+00:00','+09:00') c from t) x
+=> RS 10000-01-01 08:59:59.000000|2
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59.000000'
+select convert_tz(d,'+00:00','+09:00') c from t order by c
+=> RS 2020-01-01 09:00:00.000000;10000-01-01 08:59:59.000000
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59.000000'
+select c,row_number() over (order by c) r from (select convert_tz(d,'+00:00','+09:00') c from t) x order by r
+=> RS 2020-01-01 09:00:00.000000|1;10000-01-01 08:59:59.000000|2
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59.000000'
+select /*+ hash_join(x,y) */ count(*) from (select convert_tz(d,'+00:00','+09:00') c from t) x join (select convert_tz(d,'+00:00','+09:00') c from t) y on x.c=y.c
+=> RS 2
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59.000000'
+set @v=convert_tz('9999-12-31 23:59:59','+00:00','+09:00')
+select id,@v from t order by id
+=> RS 1|10000-01-01 08:59:59;2|10000-01-01 08:59:59
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59'
+select id,lead(d,1,convert_tz('9999-12-31 23:59:59','+00:00','+09:00')) over (order by id) from t order by id
+=> RS 1|2020-01-01 00:00:00;2|10000-01-01 08:59:59
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59'
 ## convert_tz_of_the_last_days
 create table t(id int primary key,d datetime)
 insert into t values (1,'9999-12-31'),(2,'9999-12-31 10:00:00'),(3,'9999-12-30 23:59:59'),(4,'2150-07-01 12:00:00'),(5,'2150-03-08 02:30:00'),(6,'2150-11-01 01:30:00')
@@ -1263,6 +1288,7 @@ select convert_tz('9999-12-31 23:59:59','UTC','UTC'),convert_tz('9999-12-31 00:0
 => RS 9999-12-31 23:59:59|9999-12-30 19:00:00
 select convert_tz('9999-12-31 23:59:59','UTC','Asia/Tokyo'),convert_tz('9999-12-31 23:59:59','+00:00','+08:00')
 => RS 10000-01-01 08:59:59|10000-01-01 07:59:59
+=> TIFORTH ERR 1292 Incorrect datetime value: '10000-01-01 08:59:59'
 select convert_tz('0001-01-01 00:00:00','UTC','Asia/Tokyo'),convert_tz('1800-01-01 00:00:00','UTC','Asia/Tokyo'),convert_tz('0000-01-01 00:00:00','UTC','Asia/Tokyo')
 => RS 0001-01-01 09:18:59|1800-01-01 09:18:59|0000-01-01 09:18:59
 set time_zone='America/New_York'

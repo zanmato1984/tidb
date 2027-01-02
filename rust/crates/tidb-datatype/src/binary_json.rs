@@ -3651,11 +3651,23 @@ impl BinaryJSON {
         if matches!(self.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
             return match self.known_layout() {
                 Some(layout) if layout.is_valid() => format_json_ref(self.view(), formatter, &mut Vec::new()),
-                _ => Ok(()),
+                _ => self.format_invalid_text(formatter),
             };
+        }
+        if self.type_code == JSON_TYPE_CODE_STRING {
+            return self.format_invalid_text(formatter);
         }
         match self.to_value() {
             Ok(value) => formatter.write_str(&format_value(&value)),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// As Go, writes a document that is well formed except for text that is not
+    /// UTF-8, and nothing for any other malformed one.
+    fn format_invalid_text(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.view().validate_layout_at::<false>(0, true) {
+            Ok(_) => format_json_ref(self.view(), formatter, &mut Vec::new()),
             Err(_) => Ok(()),
         }
     }
@@ -3720,9 +3732,7 @@ fn format_json_ref(
             output.write_str(format_float64(number, float_buffer).ok_or(fmt::Error)?)
         }
         JSON_TYPE_CODE_STRING => {
-            let bytes = value.string_bytes().ok_or(fmt::Error)?;
-            let text = simdutf8::basic::from_utf8(bytes).map_err(|_| fmt::Error)?;
-            write_json_string(text, output)
+            write_json_bytes(value.string_bytes().ok_or(fmt::Error)?, output)
         }
         JSON_TYPE_CODE_OPAQUE => {
             let (&type_code, payload) = value.value.split_first().ok_or(fmt::Error)?;
@@ -3754,9 +3764,24 @@ fn write_json_key(key: &[u8], output: &mut impl fmt::Write) -> fmt::Result {
         buffer[len + 2..len + 4].copy_from_slice(b": ");
         return output.write_str(std::str::from_utf8(&buffer[..len + 4]).map_err(|_| fmt::Error)?);
     }
-    let text = simdutf8::basic::from_utf8(key).map_err(|_| fmt::Error)?;
-    write_json_string(text, output)?;
+    write_json_bytes(key, output)?;
     output.write_str(": ")
+}
+
+/// Go's `jsonMarshalStringTo` over any bytes: each byte that is not part of a
+/// UTF-8 character is written as `\ufffd`.
+fn write_json_bytes(bytes: &[u8], output: &mut impl fmt::Write) -> fmt::Result {
+    if let Ok(text) = simdutf8::basic::from_utf8(bytes) {
+        return write_json_string(text, output);
+    }
+    output.write_char('"')?;
+    for chunk in bytes.utf8_chunks() {
+        write_json_string_content(chunk.valid(), output)?;
+        for _ in chunk.invalid() {
+            output.write_str("\\ufffd")?;
+        }
+    }
+    output.write_char('"')
 }
 
 /// Formats a JSON double using TiDB's MySQL-compatible exponent boundary.
@@ -6216,6 +6241,37 @@ mod tests {
 
         let object = BinaryJSON::parse(r#"{"\u2028":"\u2029"}"#).unwrap();
         assert_eq!(object.to_string(), r#"{"\u2028": "\u2029"}"#);
+    }
+
+    #[test]
+    fn json_text_escapes_each_invalid_utf8_byte_like_go() {
+        for (bytes, text) in [
+            (b"\xe9".as_slice(), r#""\ufffd""#),
+            (b"\xe1\x80A\xf0\x9f", r#""\ufffd\ufffdA\ufffd\ufffd""#),
+            (
+                b"\xef\xbf\xbd\xe1\x80\"\xf0\x9f\x98\x80\xe2\x80\xa8",
+                r#""�\ufffd\ufffd\"😀\u2028""#,
+            ),
+        ] {
+            let mut payload = vec![bytes.len() as u8];
+            payload.extend_from_slice(bytes);
+            let value = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, payload.clone());
+            assert_eq!(value.to_string(), text);
+            assert_eq!(value.value(), payload);
+            assert_eq!(value.to_value(), Err(BinaryJSONError::InvalidBinary));
+        }
+    }
+
+    #[test]
+    fn json_text_escapes_invalid_utf8_in_nested_values_and_keys() {
+        let string = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, vec![1, 0xe9]);
+        let truth = literal(JSON_LITERAL_TRUE);
+        let array = encode_view_array([string.view(), truth.view()].into_iter()).unwrap();
+        let object = encode_sorted_object_views([(&b"\xff"[..], array.view())].into_iter());
+        let nested = encode_view_array([object.unwrap().view()].into_iter()).unwrap();
+        let encoded = nested.encoded();
+        assert_eq!(nested.to_string(), r#"[{"\ufffd": ["\ufffd", true]}]"#);
+        assert_eq!(nested.encoded(), encoded);
     }
 
     /// Complete translation of

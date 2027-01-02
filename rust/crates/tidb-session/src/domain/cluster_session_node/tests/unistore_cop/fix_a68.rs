@@ -20,6 +20,10 @@ use super::sql_kit::*;
 
 go_answers! {
     "fix_a68_go.txt":
+    /// One answer differs with TiForth: a window frame that shares no row with
+    /// the frame before it starts from an empty sum, where Go adds its rows to
+    /// the old sum first and overflows ("SUM and AVG on the frame driver" in
+    /// the core's `docs/expression-and-operator-api.md`).
     an_overflowing_decimal_sum,
     a_truncated_decimal_sum,
     decimal_products_and_quotients,

@@ -214,7 +214,11 @@ pub(crate) fn crc32(vals: &[Datum]) -> Result<Datum, EvalError> {
             None => return Ok(Datum::Null),
         },
     };
-    Ok(Datum::UInt(u64::from(crc32fast::hash(&bytes))))
+    Ok(Datum::UInt(u64::from(crc32_bytes(&bytes))))
+}
+
+pub(crate) fn crc32_bytes(bytes: &[u8]) -> u32 {
+    crc32fast::hash(bytes)
 }
 
 /// `ABS(x)`. `absFunctionClass.getFunction` picks the signature from the

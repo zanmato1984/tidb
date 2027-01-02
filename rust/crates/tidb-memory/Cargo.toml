@@ -14,6 +14,8 @@ workspace = true
 enableassert = ["tidb-sqlkiller/enableassert"]
 failpoints = ["tidb-cgroup/failpoints", "tidb-sqlkiller/failpoints"]
 intest = ["tidb-sqlkiller/intest"]
+# `Tracker::run_limit_actions`, for the test hook that refuses one charge.
+test-util = []
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }

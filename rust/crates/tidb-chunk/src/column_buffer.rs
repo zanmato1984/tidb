@@ -82,6 +82,15 @@ impl<T> ColumnBuffer<T> {
         self.compact().extend_from_slice(values);
     }
 
+    /// Room for `count` Go appends of one value each, grown as they grow it.
+    pub(crate) fn go_reserve_pushes(&mut self, count: usize) {
+        crate::go_append::go_reserve_pushes(self.compact(), count);
+    }
+
+    pub(crate) fn extend(&mut self, values: impl Iterator<Item = T>) {
+        self.compact().extend(values);
+    }
+
     pub(crate) fn resize(&mut self, len: usize, value: T)
     where
         T: Clone,
@@ -196,13 +205,25 @@ pub(crate) enum ColumnOffsets {
     Inline { words: [i64; 2], len: usize, capacity: usize },
 }
 
+/// The row offsets of a variable-length column as it holds them.
 #[derive(Clone, Copy)]
-pub(crate) enum OffsetSlice<'a> {
+pub enum OffsetSlice<'a> {
+    /// Words of this process.
     Words(&'a [i64]),
+    /// The words of a response, which need no alignment.
     Wire(&'a [[u8; 8]]),
 }
 
 impl<'a> OffsetSlice<'a> {
+    /// The first `len` offsets, if there are as many.
+    #[must_use]
+    pub fn first(self, len: usize) -> Option<Self> {
+        match self {
+            Self::Words(words) => words.get(..len).map(Self::Words),
+            Self::Wire(words) => words.get(..len).map(Self::Wire),
+        }
+    }
+
     pub(crate) fn len(self) -> usize {
         match self {
             Self::Words(words) => words.len(),
@@ -210,7 +231,12 @@ impl<'a> OffsetSlice<'a> {
         }
     }
 
-    pub(crate) fn at(self, index: usize) -> i64 {
+    /// The offset `index`.
+    ///
+    /// # Panics
+    /// If there is none.
+    #[must_use]
+    pub fn at(self, index: usize) -> i64 {
         match self {
             Self::Words(words) => words[index],
             Self::Wire(words) => i64::from_ne_bytes(words[index]),
@@ -237,7 +263,8 @@ impl<'a> OffsetSlice<'a> {
         }
     }
 
-    pub(crate) fn iter(self) -> impl ExactSizeIterator<Item = i64> + 'a {
+    /// The offsets in order.
+    pub fn iter(self) -> impl ExactSizeIterator<Item = i64> + 'a {
         (0..self.len()).map(move |index| self.at(index))
     }
 

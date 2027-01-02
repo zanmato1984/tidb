@@ -259,6 +259,16 @@ impl tidb_planner::optimize::PlanningHooks for DriverHooks<'_> {
         crate::explain::prepare_plan_for_explain(plan, self.catalog, ctx)
     }
 
+    fn cut_tiforth_segments(
+        &self,
+        plan: &mut PhysicalPlan,
+        ctx: &crate::StmtContext,
+        in_write_stmt: bool,
+    ) -> Result<(), tidb_planner_core_base::PlanError> {
+        crate::builder::tiforth::segment(plan, ctx, in_write_stmt)
+            .map_err(tidb_planner::optimize::driver_error_to_plan)
+    }
+
     fn field_default(
         &self,
         ctx: &crate::StmtContext,
