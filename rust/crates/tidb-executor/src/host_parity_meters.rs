@@ -441,8 +441,9 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
     let below = open_charges(fixture, sql, quota, Arm::Route);
     let serial_below = open_charges(fixture, sql, quota, Arm::NativeSerial);
     let native_below = open_charges(fixture, sql, quota, Arm::Native);
-    // Stopped by the Open charge: the error at Open or, as an Open
-    // consumes without checking, at the first Next before any read.
+    // Stopped by the Open charge: the error at Open, as the native serial
+    // ProjectionExec reports it, or, as the route's Open consumes without
+    // checking, at the first Next before any read.
     for arm in [&below, &serial_below] {
         let at_open = arm["open_error"] == 8175
             || (arm["stopped_at_open"] == true
@@ -452,10 +453,6 @@ fn open_pre_charge(fixture: &Fixture, sql: &str, after_reject: bool, sweep: &Val
         assert_eq!(arm["rows"], 0, "quota {quota}: {arm}");
         assert_eq!(arm["after_close"], 0, "quota {quota}: {arm}");
     }
-    assert_eq!(
-        (&below["open_error"], &below["next_error"]),
-        (&serial_below["open_error"], &serial_below["next_error"])
-    );
     println!("open pre-charge {pre_charge} (native serial path); route Open statement {}, native one-worker Open \
               statement {} and after its first Next {} (ProjectionExec {}); source adapter grants {} of {adapter_bytes} B and Selection \
               grants {} of {selection_bytes} B charged 0; quota {quota}: route and native serial fail at Open; native \
@@ -3755,19 +3752,19 @@ fn route_runtime_stats_match_native() {
             &binary,
         );
         assert_route_stats(&format!("{name} slow-log Plan"), &native_plan, &plan);
-        // The slow log's binary plan is EXPLAIN ANALYZE's operators.
-        assert_eq!(
-            binary.len(),
-            routed.len(),
-            "{name}: {binary:#?}\n{routed:#?}"
-        );
-        for (binary, analyzed) in binary.iter().zip(&routed) {
-            assert_eq!(
-                (&binary["id"], &binary["task"]),
-                (&analyzed["id"], &analyzed["task"]),
-                "{name}"
-            );
-        }
+        // The slow log's binary plan is EXPLAIN ANALYZE's operators, but for
+        // the receiver that only building a Shuffle puts below its workers.
+        let operators = |plan: &[Value]| -> Vec<(String, Value)> {
+            plan.iter()
+                .map(|op| {
+                    let id = op["id"].as_str().unwrap();
+                    let id = id.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
+                    (id.to_owned(), op["task"].clone())
+                })
+                .filter(|(id, _)| !id.starts_with("ShuffleReceiver_"))
+                .collect()
+        };
+        assert_eq!(operators(&binary), operators(&routed), "{name}");
         observed[format!("{name}/slow_log")] = json!({"native_binary":native_binary, "binary":binary,
                                                       "native_plan":native_plan, "plan":plan});
         observed[name] = json!({"native":native, "routed":routed});

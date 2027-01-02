@@ -67,9 +67,20 @@ pub(crate) fn with_forward<R>(forward: Option<&Forward>, f: impl FnOnce() -> R) 
     f()
 }
 
+/// A goroutine of the host that calls a fragment's Next, such as the native
+/// Projection's fetcher, has no recorder. From here on its events go to the
+/// fragment's, which the statement's own thread takes over at close.
+pub(crate) fn record_into(forward: Option<&Forward>) {
+    if !observing() {
+        FORWARD.with(|own| own.replace(forward.cloned()));
+    }
+}
+
 /// Moves the events recorded on host workers into this thread's recorder.
 pub(crate) fn flush_forward(forward: Option<&Forward>) {
-    let Some(forward) = forward else { return };
+    let Some(forward) = forward.filter(|_| observing()) else {
+        return;
+    };
     let events = std::mem::take(&mut *forward.lock().unwrap());
     for event in events {
         push_event(event);

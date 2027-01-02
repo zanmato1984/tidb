@@ -296,10 +296,13 @@ fn run_session_subject(
         spec.chunk_rows
     };
     let concurrency = spec.concurrency.max(1);
+    // A reader has no coprocessor details in EXPLAIN ANALYZE without it.
+    let collect = spec.sql.starts_with("EXPLAIN ANALYZE ");
     command(
         &mut session,
         &format!(
-            "SET tidb_init_chunk_size={chunk},tidb_max_chunk_size={chunk},tidb_opt_projection_push_down=0,tidb_projection_concurrency=1,tidb_executor_concurrency={concurrency},tidb_enable_collect_execution_info=OFF"
+            "SET tidb_init_chunk_size={chunk},tidb_max_chunk_size={chunk},tidb_opt_projection_push_down=0,tidb_projection_concurrency=1,tidb_executor_concurrency={concurrency},tidb_enable_collect_execution_info={}",
+            if collect { "ON" } else { "OFF" }
         ),
     )?;
     let unit_concurrency = unit_concurrency();
@@ -435,7 +438,7 @@ fn run_session_subject(
         observed["prepared"] = json!(spec.prepared);
         observed["session_settings"] = json!({"database":db,"max_chunk_rows":chunk,
             "executor_concurrency":concurrency,"strict":spec.strict,"pushdown_blacklist":spec.blacklist,
-            "projection_concurrency":1,"projection_pushdown":false,"collect_execution_info":false,
+            "projection_concurrency":1,"projection_pushdown":false,"collect_execution_info":collect,
             "charset":"utf8mb4","collation":"utf8mb4_bin","quota":spec.quota,"spill":spec.spill,
             "oom_action":oom_action});
         if let Some((config, _, (executor, projection))) = &unit_concurrency {

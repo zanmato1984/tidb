@@ -1512,6 +1512,12 @@ fn charged_bytes(layout: RetainedLayout) -> Result<i64, MemoryError> {
     Ok(charge_bytes(layout.layout())?.max(charge))
 }
 
+/// What an allocation of `layout` charges, for tests that add up buffers.
+#[cfg(any(test, feature = "test-util"))]
+pub fn host_parity_charge_bytes(layout: Layout) -> i64 {
+    charge_bytes(layout).expect("a valid layout")
+}
+
 fn charge_bytes(layout: Layout) -> Result<i64, MemoryError> {
     #[cfg(feature = "jemalloc")]
     let bytes = if layout.size() == 0 {
@@ -1883,7 +1889,7 @@ mod tests {
                 barrier.wait();
                 stmt.finish_statement();
                 let next = session.statement();
-                next.stmt_tracker().consume(47);
+                next.stmt_tracker().consume(47).unwrap();
                 assert_eq!(next.stmt_tracker().bytes_consumed(), 47);
                 assert_eq!(session.bytes_consumed(), 47);
                 next.finish_statement();
@@ -1998,7 +2004,7 @@ mod tests {
     fn a_refused_grant_leaves_no_reserve_behind_the_last_block() {
         let stmt = StatementMemory::new(-1, OomAction::Cancel, 1).with_tmp_storage_on_oom(false);
         let lane = Lane::new(stmt.tiforth_account(), Owner::Statement, None);
-        stmt.stmt_tracker().consume(5000);
+        stmt.stmt_tracker().consume(5000).unwrap();
         lane.admit(5000, 4000);
         let drawn = lane.draw(3000);
         assert_eq!(drawn.1, 3000);

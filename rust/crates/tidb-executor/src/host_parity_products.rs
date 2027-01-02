@@ -80,13 +80,26 @@ fn fetch_traced(
     json!({"rows":rows,"warnings":warnings})
 }
 
-// A result scale of zero makes the otherwise hidden fractional digit
-// distinguish the exact i128 path from the rounded nine-word path.
+/// The error a statement ends with before its first row.
+fn refused(fixture: &Fixture, sql: &str) -> Value {
+    let ctx = fixture.ctx(&Value::Null);
+    let tidb_ast::Stmt::Query(query) = ctx.parse(sql).unwrap() else {
+        panic!("expected a SELECT");
+    };
+    let mut rs = driver::open_query_stmt(&query, &fixture.catalog, "test", &ctx).unwrap();
+    let mut batch = rs.new_chunk();
+    let error = rs.next(&mut batch).expect_err(sql).to_mysql_error();
+    assert_eq!((error.code, batch.num_rows()), (1690, 0), "{sql}");
+    json!({"error":[error.code, error.message.to_string()]})
+}
+
+// On both sides of the largest i128, a product keeps the fractional digit
+// that its result scale of zero hides, as the native product does.
 fn check_i128_boundary() {
     use tiforth_types::DecimalIntermediate;
     let one = DecimalIntermediate::from_words(false, 1, 0, 0, [1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
     for sign in ["", "-"] {
-        for (tenths, retained) in [(7, 700_000_000), (8, 0)] {
+        for (tenths, retained) in [(7, 700_000_000), (8, 800_000_000)] {
             let text = format!("{sign}17014118346046923173168730371588410572.{tenths}");
             let (value, err) = MyDecimal::from_string(text.as_bytes());
             assert_eq!(err, None);
@@ -138,14 +151,16 @@ fn product_and_civil_outputs() {
 
     check_i128_boundary();
     // Check the actual cell including the storage scale, working digits,
-    // padding and sign. Only the first row survives the selection.
-    for (expr, visible, scale) in [
+    // padding and sign. Only the first row survives the selection. The native
+    // product counts the digits of whole words, also of ones that are zero.
+    for (expr, visible, digits, scale) in [
         (
             "a*b",
             "99999999999999998999999999999999999999999999999900000000000000001",
+            if enabled { 65 } else { 72 },
             0,
         ),
-        ("p*p", "0.250000000000000000000000000000", 60),
+        ("p*p", "0.250000000000000000000000000000", 0, 31),
     ] {
         let sql = format!("SELECT {expr} FROM filtered WHERE x<y");
         let output = fetch_traced(&fixture, &sql, true, usize::from(enabled), true);
@@ -153,21 +168,17 @@ fn product_and_civil_outputs() {
         assert_eq!(output["rows"].as_array().unwrap().len(), 1, "{sql}");
         let row = &output["rows"][0];
         assert_eq!(row["result"], visible, "{sql}");
-        assert_eq!(row["chunk"][1], scale, "{sql}");
-        let (left, right) = if expr == "a*b" {
-            ("9".repeat(48), "9".repeat(17))
+        let mut image = [0u8; 40];
+        if expr == "a*b" {
+            let (value, warning) = MyDecimal::from_string(visible.as_bytes());
+            assert_eq!(warning, None);
+            image = value.to_raw_bytes();
         } else {
-            let half = format!("0.5{}", "0".repeat(29));
-            (half.clone(), half)
-        };
-        let (native, warning) =
-            Decimal::from_literal(&left).decimal_mul(&Decimal::from_literal(&right));
-        assert_eq!(warning, None);
-        assert_eq!(
-            row["chunk"],
-            json!(native.to_my_decimal().to_raw_bytes().to_vec()),
-            "{sql}"
-        );
+            image[1..3].copy_from_slice(&[scale, 30]);
+            image[4..8].copy_from_slice(&250_000_000u32.to_le_bytes());
+        }
+        image[0] = digits;
+        assert_eq!(row["chunk"], json!(image.to_vec()), "{sql}");
         report[format!("{expr} where")] = output;
     }
     // The window reads a real product page. Verify its SQL
@@ -177,14 +188,12 @@ fn product_and_civil_outputs() {
     assert_eq!(lag["warnings"], json!([]));
     assert_eq!(lag["rows"].as_array().unwrap().len(), 3);
     assert_eq!(lag["rows"][0], json!({"result": null, "chunk": null}));
-    // LAG materializes the numeric value again. Unlike Projection's
-    // writer it removes the zero integer word from a proper fraction.
     for (row, expected, limb) in [
         (1, "0.250000000000000000000000000000", 250_000_000u32),
         (2, "0.562500000000000000000000000000", 562_500_000u32),
     ] {
         let mut image = [0u8; 40];
-        image[1..3].copy_from_slice(&[60, 30]);
+        image[1..3].copy_from_slice(&[31, 30]);
         image[4..8].copy_from_slice(&limb.to_le_bytes());
         assert_eq!(lag["rows"][row]["result"], expected);
         assert_eq!(lag["rows"][row]["chunk"], json!(image.to_vec()));
@@ -206,12 +215,12 @@ fn product_and_civil_outputs() {
         ("a*b*c", product, 0, 0),
         ("d*c", product, 0, 0),
         ("e*f", &wide, 0, 0),
-        ("g*h", &wide, 0, 0),
-        ("i*j", &asymmetric, 0, 0),
-        ("j*i", &asymmetric, 0, 0),
-        ("k*l", rounded, 60, 30),
+        ("g*h", &wide, 0, 2),
+        ("i*j", &asymmetric, 0, 18),
+        ("j*i", &asymmetric, 0, 18),
+        ("k*l", rounded, 31, 30),
         ("m*n", "0.25", 2, 2),
-        ("p*p", quarter, 60, 30),
+        ("p*p", quarter, 31, 30),
         ("q*q", quarter, 30, 30),
         ("q*r", quarter, 31, 30),
         ("if(a>0,d*c,d)", product, 0, 0),
@@ -221,12 +230,12 @@ fn product_and_civil_outputs() {
         (
             "u*v",
             "138698367765584515651729919342798354934279834.730711782505183661103729615000",
-            30,
+            27,
             30,
         ),
-        ("p*p*s", quarter, 60, 30),
-        ("k*l*s", rounded, 60, 30),
-        ("p*p*p", "0.125000000000000000000000000000", 72, 30),
+        ("p*p*s", quarter, 31, 30),
+        ("k*l*s", rounded, 31, 30),
+        ("p*p*p", "0.125000000000000000000000000000", 31, 30),
         ("wrapped", product, 0, 0),
     ] {
         let sql = if expr == "wrapped" {
@@ -234,6 +243,13 @@ fn product_and_civil_outputs() {
         } else {
             format!("SELECT {expr} FROM factors")
         };
+        // As Go, the native product adds up the digits that its operands
+        // declare, here 82. TiForth looks at the product, which fits
+        // (docs/decimal-representation.md).
+        if !enabled && matches!(expr, "a*b*c" | "e*f" | "g*h") {
+            report[expr] = refused(&fixture, &sql);
+            continue;
+        }
         let output = fetch(&fixture, &sql, true, opens);
         assert_eq!(output["warnings"], json!([]), "{sql}");
         assert_eq!(output["rows"].as_array().unwrap().len(), 1, "{sql}");
@@ -243,9 +259,13 @@ fn product_and_civil_outputs() {
         let raw: [u8; 40] = raw.try_into().unwrap();
         assert_eq!(&raw[1..3], &[stored, visible], "{sql}");
         if stored == 0 {
+            // The product counts the digits of whole words.
             let (value, warning) = MyDecimal::from_string(expected.as_bytes());
             assert_eq!(warning, None);
-            assert_eq!(raw, value.to_raw_bytes(), "{sql}");
+            let mut image = value.to_raw_bytes();
+            image[0] = image[0].next_multiple_of(9);
+            image[2] = visible;
+            assert_eq!(raw, image, "{sql}");
         }
         if matches!(expr, "p*p" | "s/t*t") {
             // R11/R32 still prevent the complete SQL plan. Feed the
@@ -266,11 +286,17 @@ fn product_and_civil_outputs() {
             let returned = Decimal::from_my_decimal(&MyDecimal::from_raw_bytes(raw).unwrap());
             let (added, warning) = returned.decimal_add(&Decimal::from_literal("0"));
             assert_eq!(warning, None);
-            assert_eq!(raw, added.to_my_decimal().to_raw_bytes(), "{sql}");
+            assert_eq!(returned, added, "{sql}");
+            let image = added.to_my_decimal().to_raw_bytes();
+            assert_eq!(raw[1..3], image[1..3], "{sql}");
         }
         report[expr] = output;
     }
-    for expr in ["k*l=123456788.999999999999999999999876544210", "p*p=q*r"] {
+    // The product has digits past the 30 that it shows.
+    for (expr, equal) in [
+        ("k*l=123456788.999999999999999999999876544210", 0),
+        ("p*p=q*r", 1),
+    ] {
         let output = fetch(
             &fixture,
             &format!("SELECT {expr} FROM factors"),
@@ -279,7 +305,7 @@ fn product_and_civil_outputs() {
         );
         assert_eq!(
             output,
-            json!({"rows":[{"chunk":null,"result":1}],"warnings":[]})
+            json!({"rows":[{"chunk":null,"result":equal}],"warnings":[]})
         );
         report[expr] = output;
     }

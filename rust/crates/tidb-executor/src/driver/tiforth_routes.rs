@@ -386,6 +386,7 @@ impl Decisions {
         }
     }
 
+    #[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
     pub(super) fn delegated(&mut self, owner: &PhysicalPlan, folded: &[&PhysicalPlan]) {
         #[cfg(feature = "tiforth")]
         forget();
@@ -420,6 +421,7 @@ impl Decisions {
     }
 
     /// `plan` runs natively for `reason`, at the check named `cause`.
+    #[cfg_attr(not(feature = "tiforth"), allow(dead_code))]
     pub(super) fn native(
         &mut self,
         plan: &PhysicalPlan,

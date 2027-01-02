@@ -4037,6 +4037,8 @@ struct SqlFragment {
 #[cfg(test)]
 #[derive(Default)]
 struct TestHooks {
+    // The opening thread's recorder, for a Next on another.
+    recorder: Option<crate::host_parity::Forward>,
     selection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
     projection: Option<Arc<dyn Fn(&Batch) + Send + Sync>>,
     // Called with each run of several tasks before its tasks start.
@@ -5564,6 +5566,10 @@ impl Executor for SqlFragment {
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
+        #[cfg(test)]
+        {
+            self.hooks.recorder = crate::host_parity::forward(true);
+        }
         if self.inner.is_none() {
             return self.start(inner::Bindings::default());
         }
@@ -5578,6 +5584,8 @@ impl Executor for SqlFragment {
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        #[cfg(test)]
+        crate::host_parity::record_into(self.hooks.recorder.as_ref());
         let result = self.read_next(req);
         if result.is_err() && self.inner.is_some() {
             req.reset();
@@ -5587,6 +5595,8 @@ impl Executor for SqlFragment {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
+        #[cfg(test)]
+        crate::host_parity::flush_forward(self.hooks.recorder.as_ref());
         if self.inner.is_some() {
             return self.finish_inner();
         }
@@ -6601,7 +6611,12 @@ mod batch_page_tests {
                 .iter()
                 .chain(column.nulls().map(|nulls| nulls.buffer()))
                 .filter(|buffer| !input_buffers.contains(&buffer.data_ptr()))
-                .map(|buffer| buffer.capacity() as i64)
+                .map(|buffer| {
+                    // The statement is charged what the allocator gives.
+                    let align = arrow_buffer::alloc::ALIGNMENT;
+                    let layout = std::alloc::Layout::from_size_align(buffer.capacity(), align);
+                    tidb_tiforth_statement::host_parity_charge_bytes(layout.unwrap())
+                })
                 .sum::<i64>();
             assert!(expected > 0, "{name}");
             assert_eq!(floor.charges(), (0, expected, expected), "{name}");
